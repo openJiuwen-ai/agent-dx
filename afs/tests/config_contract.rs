@@ -580,6 +580,39 @@ fn ownerfs_adopt_on_startup_is_opt_in_and_node_only() {
     assert!(error.to_string().contains("requires Node with fs=ownerfs"));
 }
 
+#[test]
+fn ownerfs_peer_connections_are_checked_again_at_node_startup() {
+    let mut cfg = resolve_toml(
+        Role::Node,
+        "id='node-10-0-0-11'\ncluster_nodes=['10.0.0.11']\ngrpc_listen='10.0.0.11:7500'\n",
+    )
+    .unwrap();
+    cfg.validate_runtime(Role::Node).unwrap();
+    for count in [0, 17] {
+        cfg.ownerfs_peer_connections = count;
+        let error = cfg.validate_runtime(Role::Node).unwrap_err();
+        assert_eq!(error.code(), afs_error::CONFIG_INVALID);
+        assert_eq!(error.message(), "ownerfs_peer_connections must be 1..=16");
+    }
+}
+
+#[test]
+fn ownerfs_peer_connections_defaults_to_five_and_rejects_out_of_range() {
+    let default = Config::resolve(Role::Node, Cli::parse_from(["afs-node"])).unwrap();
+    assert_eq!(default.ownerfs_peer_connections, 5);
+
+    for count in [1, 2, 4, 16] {
+        let cfg = resolve_toml(Role::Node, &format!("ownerfs_peer_connections={count}")).unwrap();
+        assert_eq!(cfg.ownerfs_peer_connections, count);
+    }
+    for count in [0, 17] {
+        let error =
+            resolve_toml(Role::Node, &format!("ownerfs_peer_connections={count}")).unwrap_err();
+        assert_eq!(error.code(), afs_error::CONFIG_INVALID);
+        assert_eq!(error.message(), "ownerfs_peer_connections must be 1..=16");
+    }
+}
+
 /// The storage root used to be hardcoded to `<data_dir>/ownerfs`, which made it
 /// impossible to point adoption at an existing data parent.
 #[test]
