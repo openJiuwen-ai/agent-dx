@@ -1,8 +1,8 @@
 //! OwnerFiles client hooks for the optional HIXL body transport.
 
 use super::{
-    Backend, DataMode, FileAttributes, OwnerPeerClient, PeerError, PeerResult, RemoteFile,
-    RootGrant, WriteOptions, owner_hixl, owner_hixl_direct_unsupported,
+    Backend, Channel, DataMode, FileAttributes, OwnerFilesClient, OwnerPeerClient, PeerError,
+    PeerResult, RemoteFile, RootGrant, WriteOptions, owner_hixl, owner_hixl_direct_unsupported,
     owner_hixl_write_unsupported, select,
 };
 use std::{ffi::OsStr, sync::Arc};
@@ -25,11 +25,15 @@ impl OwnerPeerClient {
             .filter(|_| select(self.data_mode, true, false) == Backend::Hixl)
     }
 
+    // HIXL can decline an operation without sending an RPC. Keep its control
+    // traffic on the primary so a gRPC fallback consumes just one turn.
+    fn hixl_control_client(&self) -> OwnerFilesClient<Channel> {
+        OwnerFilesClient::new(self.channels.primary.clone())
+    }
+
     pub(super) fn warm_body_transport(&self, grant: &RootGrant) {
-        if let Some(hixl) = self.hixl_read_session()
-            && let Ok(client) = self.cloned_client()
-        {
-            hixl.warm(&self.runtime, &client, grant);
+        if let Some(hixl) = self.hixl_read_session() {
+            hixl.warm(&self.runtime, &self.hixl_control_client(), grant);
         }
     }
 
@@ -47,11 +51,7 @@ impl OwnerPeerClient {
         {
             self.hixl_read_session()
                 .ok_or_else(owner_hixl_write_unsupported)?
-                .ensure_session_for_open(
-                    &self.runtime,
-                    &self.cloned_client().map_err(|error| error.0)?,
-                    grant,
-                )?;
+                .ensure_session_for_open(&self.runtime, &self.hixl_control_client(), grant)?;
         }
         let hixl_allows_prefetch = self
             .hixl_read_session()
@@ -81,7 +81,7 @@ impl OwnerPeerClient {
         out: &mut [u8],
     ) -> afs_error::Result<Option<usize>> {
         if let Some(hixl) = self.hixl_read_session() {
-            let client = self.cloned_client().map_err(|error| error.0)?;
+            let client = self.hixl_control_client();
             match hixl.read(&self.runtime, &client, grant, file, offset, out)? {
                 owner_hixl::WindowRead::Done(read) => return Ok(Some(read)),
                 owner_hixl::WindowRead::Fallback { served: 0 } => {}
@@ -110,7 +110,7 @@ impl OwnerPeerClient {
             && let Some(hixl) = self.hixl_read_session()
             && let Some(hit) = hixl.slice_window(
                 &self.runtime,
-                || self.cloned_client().ok(),
+                || Some(self.hixl_control_client()),
                 grant,
                 file,
                 offset,
@@ -136,7 +136,7 @@ impl OwnerPeerClient {
         {
             match session.write(
                 &self.runtime,
-                &self.cloned_client()?,
+                &self.hixl_control_client(),
                 grant,
                 file,
                 offset,

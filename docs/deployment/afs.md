@@ -293,7 +293,7 @@ Redis 使用明文连接、不带认证配置（URL 可带口令，打印配置�
 
 ## 配置分类
 
-Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 拒绝未知键。下表登记全部 92 个顶层键：90 个 TOML 键，加上只在 CLI 上的 `config` 和 `print_config`。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
+Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，CLI 把下划线写成连字符。TOML 拒绝未知键。下表列出配置键，其中 `config` 和 `print_config` 仅支持 CLI。除标注"仅 TOML"的键和这两个 CLI 项外，其余键两边都能设置。
 
 - **产品差异**：不同部署按需选择的功能或拓扑。
 - **调优**：资源与性能预算，默认值可以直接用于部署。
@@ -331,6 +331,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_quota_enforced` | 产品差异 | Node | `false` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。默认关闭：数据卷必须先用 `mkfs.ext4 -O quota,project` 制备并以 `prjquota` 挂载才能启用，这属于显式部署决策，不能靠默认值替运维担保。开启时先探测卷能否执行硬配额：不满足前提（缺 `prjquota` 挂载、默认额度超过卷容量派生上限）则启动失败；create/纳管/调额在打标之前做同一检查，失败一律 503（`quota_not_supported`），workspace 绝不进入可写路径；Meta 还对新建与提额做容量准入（Σ 活跃根限额 ≤ 节点会话启动时 statvfs `f_bavail` 快照，超出返回 503；降额/持平不受容量线约束），存量目录纳管激活豁免该准入并只记 `ownerfs.quota.adopt_overcommitted` 观测日志；调额按方向选择顺序：提额先经 Meta `UpdateRootQuota` 容量准入/落账再改内核，降额/持平先改内核再落 Meta；内核失败时回滚，回滚不完整时保留“内核不高于 Meta”的欠配状态，不封闭 workspace，由重启 reconcile 收敛。关闭后不再为新 create/纳管设置配额；已有 workspace 的内核硬限额仍生效，删除只回收有 Meta 记录（或本次刚打标）的代次，记录已注销的 tombstone 不再清账（残留由运维清零）已有 workspace 的 PUT 调额返回 503（`IO_QUOTA_NOT_SUPPORTED`），启动 reconcile 跳过。`FS_IOC_FSGETXATTR` 不受支持时删除按“未打标”处理，不阻塞删除 |
 | `ownerfs_quota_default_limit_bytes` | 产品差异 | Node | `21474836480` | create 请求未带 `quota_limit_bytes` 时回落到的默认硬配额（字节，默认 20 GiB）；启用配额时必须为正。请求上限还受卷容量约束：节点启动时按卷容量推导一次（statvfs 总量 − 5% 保留），运行期卷扩缩容不刷新；越界返回 400。默认额度超过推导上限时节点启动失败（`CONFIG_INVALID`），因此默认配置下数据卷总容量需大于约 21.05 GiB；较小卷请显式下调本值 |
 | `uds_path` | 产品差异 | Node | `/tmp/afs-<id>/local.sock` | Local SDK 的 Unix socket 路径 |
+| `ownerfs_peer_connections` | 调优 | Node | `5` | 取值范围 `1..=16`。启用 OwnerFs 时，访问节点为每个远端 Home 建立的 OwnerFiles 连接数。同一 Home 的 workspace 共享这些连接。CLI 参数为 `--ownerfs-peer-connections` |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
 | `ownerfs_adopt_on_startup` | 产品差异 | Node | `false` | 启动时把 OwnerFs 数据根下已存在的一级目录纳管为 workspace；隐藏项、`lost+found`、非 ASCII/非 UTF-8 名、挂载点与超长名跳过并告警；Meta tombstone 记录为已删除的 workspace 不纳管，其目录移入 trash 回收；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |

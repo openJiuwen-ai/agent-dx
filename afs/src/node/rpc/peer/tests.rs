@@ -3774,38 +3774,166 @@ async fn peer_stream_shared_work_pins_one_channel_and_drains_after_last_block() 
 
 #[cfg(feature = "ownerfs")]
 #[tokio::test]
-async fn peer_pool_owner_profile_is_separate_but_shares_epoch_fencing() {
-    let pool = PeerConnectionPool::new(
+async fn peer_pool_counts_one_slot_per_home() {
+    let pool = owner_pool(64);
+    let endpoint = "http://127.0.0.1:9";
+    pool.channel("dfs", 1, endpoint).await.unwrap();
+    for home in 0..16 {
+        pool.owner_files_channels(&format!("home-{home}"), 1, endpoint)
+            .await
+            .unwrap();
+    }
+    let state = pool.state.lock().await;
+    assert!(state.channels.keys().any(|key| key.0 == "dfs"));
+    assert_eq!(state.channels.len(), 17);
+}
+
+#[cfg(feature = "ownerfs")]
+fn owner_pool(capacity: usize) -> PeerConnectionPool {
+    PeerConnectionPool::new(
         afs_transport::GrpcConfig::default(),
         afs_transport::TlsConfig::Disabled,
-        4,
+        capacity,
     )
-    .unwrap();
+    .unwrap()
+    .with_channel_runtime(tokio::runtime::Handle::current())
+    .with_owner_files_connections(crate::config::DEFAULT_OWNER_FILES_CONNECTIONS)
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn peer_pool_reuses_evicted_group_only_while_live_and_current() {
+    let pool = owner_pool(1);
     let endpoint = "http://127.0.0.1:9";
-    pool.channel("peer", 1, endpoint).await.unwrap();
-    pool.owner_files_channel("peer", 1, endpoint).await.unwrap();
-    pool.owner_files_channel("peer", 1, endpoint).await.unwrap();
+    let live = pool
+        .owner_files_channels("home", 1, endpoint)
+        .await
+        .unwrap();
+    pool.channel("dfs", 1, endpoint).await.unwrap();
     {
         let state = pool.state.lock().await;
-        assert_eq!(state.channels.len(), 2);
-        assert!(
-            state
-                .channels
-                .contains_key(&("peer".into(), 1, endpoint.into(), false))
-        );
-        assert!(
-            state
-                .channels
-                .contains_key(&("peer".into(), 1, endpoint.into(), true))
-        );
+        assert_eq!(state.channels.len(), 1);
+        assert!(state.channels.keys().all(|key| key.0 == "dfs"));
     }
-    pool.owner_files_channel("peer", 2, endpoint).await.unwrap();
+    let reused = pool
+        .owner_files_channels("home", 1, endpoint)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&live, &reused));
+    pool.channel("dfs", 1, endpoint).await.unwrap();
+    pool.channel("home", 2, endpoint).await.unwrap();
+    assert!(
+        pool.owner_files_channels("home", 1, endpoint)
+            .await
+            .is_err()
+    );
+    let current = pool
+        .owner_files_channels("home", 2, endpoint)
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&live, &current));
+    let weak = Arc::downgrade(&current);
+    pool.channel("dfs", 1, endpoint).await.unwrap();
+    drop(current);
+    assert!(weak.upgrade().is_none());
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn peer_pool_spreads_first_rpc_across_workspaces() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(TestAtomicUsize::new(0));
+    let counter = accepted.clone();
+    let incoming =
+        futures_util::StreamExt::inspect(TcpListenerStream::new(listener), move |socket| {
+            if socket.is_ok() {
+                counter.fetch_add(1, TestOrdering::Relaxed);
+            }
+        });
+    let handler = Arc::new(ReleaseTestHandler::transient_failures(0));
+    let server = tokio::spawn(
+        Server::builder()
+            .add_service(make_owner_files_server_with_handler(
+                handler,
+                Arc::new(AllowPeer),
+            ))
+            .serve_with_incoming(incoming),
+    );
+    let pool = owner_pool(4).with_owner_files_connections(3);
+    // A short-lived caller may dial first. All connection tasks must keep
+    // running on the Node runtime after the caller's runtime is dropped.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(pool.owner_files_channels("node-a", 1, &endpoint))
+                .unwrap();
+        });
+    });
+    let mut requests = Vec::new();
+    for workspace in 0..6 {
+        let channels = pool
+            .owner_files_channels("node-a", 1, &endpoint)
+            .await
+            .unwrap();
+        let client = OwnerPeerClient::from_channels(
+            channels,
+            OwnerRuntime::Existing(tokio::runtime::Handle::current()),
+            None,
+        );
+        let mut grant = test_grant();
+        grant.id = RootId(format!("workspace-{workspace}"));
+        requests.push(async move {
+            client
+                .cloned_client()
+                .unwrap()
+                .release(OwnerReleaseRequest {
+                    access: Some(root_access(&grant)),
+                    handle: Some(OwnerHandle {
+                        opaque: vec![workspace],
+                    }),
+                })
+                .await
+                .unwrap();
+        });
+    }
+    futures_util::future::join_all(requests).await;
+    server.abort();
+    assert_eq!(accepted.load(TestOrdering::Relaxed), 3);
+}
+
+#[cfg(feature = "ownerfs")]
+#[tokio::test]
+async fn peer_pool_owner_profile_is_separate_but_shares_epoch_fencing() {
+    let pool = owner_pool(4);
+    let endpoint = "http://127.0.0.1:9";
+    pool.channel("peer", 1, endpoint).await.unwrap();
+    let first = pool
+        .owner_files_channels("peer", 1, endpoint)
+        .await
+        .unwrap();
+    let second = pool
+        .owner_files_channels("peer", 1, endpoint)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(pool.state.lock().await.channels.len(), 2);
+    pool.owner_files_channels("peer", 2, endpoint)
+        .await
+        .unwrap();
     assert_eq!(pool.state.lock().await.channels.len(), 1);
     assert!(pool.channel("peer", 1, endpoint).await.is_err());
     assert!(pool.long_wait_channel("peer", 1, endpoint).await.is_err());
     pool.channel("peer", 3, endpoint).await.unwrap();
     assert_eq!(pool.state.lock().await.channels.len(), 1);
-    assert!(pool.owner_files_channel("peer", 2, endpoint).await.is_err());
+    assert!(
+        pool.owner_files_channels("peer", 2, endpoint)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
