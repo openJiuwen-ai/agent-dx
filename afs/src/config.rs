@@ -411,6 +411,9 @@ pub struct Cli {
     /// Adopt pre-existing first-level directories as OwnerFs workspaces at startup.
     #[arg(long)]
     pub ownerfs_adopt_on_startup: Option<bool>,
+    /// Preserve read-only peer opens' O_DIRECT on Home (default: false).
+    #[arg(long)]
+    pub ownerfs_peer_forward_o_direct: Option<bool>,
     /// Diagnostics only: the peer that the Node REST `diagnose` route probes.
     #[arg(long, hide = true)]
     pub peer_endpoint: Option<String>,
@@ -709,6 +712,7 @@ struct FileConfig {
     allow_volatile_meta: Option<bool>,
     ownerfs_mkdir_load_balance: Option<bool>,
     ownerfs_adopt_on_startup: Option<bool>,
+    ownerfs_peer_forward_o_direct: Option<bool>,
     peer_endpoint: Option<String>,
     advertise_endpoint: Option<String>,
     tls_encryption_enabled: Option<bool>,
@@ -873,6 +877,7 @@ pub struct Config {
     pub allow_volatile_meta: bool,
     pub ownerfs_mkdir_load_balance: bool,
     pub ownerfs_adopt_on_startup: bool,
+    pub ownerfs_peer_forward_o_direct: bool,
     pub peer_endpoint: Option<String>,
     pub advertise_endpoint: Option<String>,
     pub auth_mode: AuthMode,
@@ -1124,6 +1129,10 @@ impl Config {
             ownerfs_adopt_on_startup: cli
                 .ownerfs_adopt_on_startup
                 .or(file.ownerfs_adopt_on_startup)
+                .unwrap_or(false),
+            ownerfs_peer_forward_o_direct: cli
+                .ownerfs_peer_forward_o_direct
+                .or(file.ownerfs_peer_forward_o_direct)
                 .unwrap_or(false),
             peer_endpoint: cli.peer_endpoint.or(file.peer_endpoint),
             advertise_endpoint: cli.advertise_endpoint.or(file.advertise_endpoint),
@@ -1686,6 +1695,53 @@ mod ownerfs_quota_default_tests {
         )
         .unwrap();
         assert!(cfg.ownerfs_quota_enforced);
+    }
+}
+
+#[cfg(all(test, feature = "ownerfs"))]
+mod ownerfs_peer_o_direct_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_o_direct_is_not_forwarded_by_default() {
+        let cfg =
+            Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--fs", "ownerfs"])).unwrap();
+        assert!(!cfg.ownerfs_peer_forward_o_direct);
+    }
+
+    #[test]
+    fn read_only_o_direct_can_be_forwarded_explicitly() {
+        let cfg = Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--ownerfs-peer-forward-o-direct",
+                "true",
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.ownerfs_peer_forward_o_direct);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "auth_mode='plain'\nownerfs_peer_forward_o_direct = true\n",
+        )
+        .unwrap();
+        let cfg = Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--config",
+                file.path().to_str().unwrap(),
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.ownerfs_peer_forward_o_direct);
     }
 }
 

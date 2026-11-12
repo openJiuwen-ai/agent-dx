@@ -332,6 +332,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_quota_default_limit_bytes` | 产品差异 | Node | `21474836480` | create 请求未带 `quota_limit_bytes` 时回落到的默认硬配额（字节，默认 20 GiB）；启用配额时必须为正。请求上限还受卷容量约束：节点启动时按卷容量推导一次（statvfs 总量 − 5% 保留），运行期卷扩缩容不刷新；越界返回 400。默认额度超过推导上限时节点启动失败（`CONFIG_INVALID`），因此默认配置下数据卷总容量需大于约 21.05 GiB；较小卷请显式下调本值 |
 | `uds_path` | 产品差异 | Node | `/tmp/afs-<id>/local.sock` | Local SDK 的 Unix socket 路径 |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
+| `ownerfs_peer_forward_o_direct` | 产品差异 | Home Node | `false` | 在 Home 节点的 `node.toml` 设置。默认只读远端句柄在 Home 以缓冲方式打开；设为 `true`（或启动时传 `--ownerfs-peer-forward-o-direct true`）恢复透传。可写句柄不受影响 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
 | `ownerfs_adopt_on_startup` | 产品差异 | Node | `false` | 启动时把 OwnerFs 数据根下已存在的一级目录纳管为 workspace；隐藏项、`lost+found`、非 ASCII/非 UTF-8 名、挂载点与超长名跳过并告警；Meta tombstone 记录为已删除的 workspace 不纳管，其目录移入 trash 回收；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
 | `dfs_mount` | 产品差异 | Node | 无 | DFS FUSE 挂载点；不设则不挂载 |

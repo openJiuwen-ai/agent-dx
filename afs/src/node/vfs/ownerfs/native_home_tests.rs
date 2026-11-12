@@ -282,6 +282,7 @@ pub(crate) fn fixture_with_mount_manager(
         disk,
         Arc::new(RejectRemoteFactory),
         egress_root,
+        false,
     );
     (temp, fs, ctx)
 }
@@ -1372,6 +1373,7 @@ impl RemoteCreateFixture {
                 disk,
                 Arc::new(RejectRemoteFactory),
                 path,
+                false,
             ),
             None => base,
         });
