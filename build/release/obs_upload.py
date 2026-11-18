@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Upload immutable ADX build artifacts to Huawei Cloud OBS."""
+"""Upload ADX build artifacts and rolling master nightly packages to OBS."""
 
 import argparse
 import hashlib
@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from urllib.parse import quote
@@ -23,6 +24,11 @@ BOOTSTRAP_ROOTFS_AMD64 = (
     "adx/daily/20261117235108-4104c42e7783/linux/amd64/adx-execd.tar.gz",
     "bc073cceac7c09317ede57110ccbb93522177cba02f24a2ef79ba593c0920fa5",
 )
+NIGHTLY_FILES = {
+    "adx-release.tar.gz", "adx-release.tar.gz.sha256",
+    "adx-execd.tar.gz", "adx-execd.tar.gz.sha256",
+    "release-manifest.json", "build-manifest.json",
+}
 
 
 def digest(path):
@@ -57,8 +63,8 @@ def public_url(endpoint, bucket, object_path):
 
 
 def plan(files, channel, version, platform, arch, timestamp, commit, build_id, bucket, endpoint):
-    if channel not in ("daily", "release"):
-        raise ValueError("channel must be daily or release")
+    if channel not in ("daily", "release", "nightly"):
+        raise ValueError("channel must be daily, release or nightly")
     component(platform, "platform")
     component(arch, "architecture")
     component(bucket, "bucket")
@@ -68,6 +74,8 @@ def plan(files, channel, version, platform, arch, timestamp, commit, build_id, b
     if channel == "release":
         component(version, "release version")
         root = f"adx/release/{version}/{platform}/{arch}"
+    elif channel == "nightly":
+        root = f"adx/daily/master/{platform}/{arch}"
     else:
         if not TIMESTAMP.fullmatch(timestamp):
             raise ValueError("daily timestamp must use YYYYmmddHHMMSS")
@@ -108,6 +116,7 @@ def plan(files, channel, version, platform, arch, timestamp, commit, build_id, b
         "arch": arch,
         "commit": commit,
         "build_id": build_id,
+        "timestamp": timestamp,
         "bucket": bucket,
         "endpoint": endpoint,
         "manifest_object": manifest_object,
@@ -188,12 +197,46 @@ def advance_rootfs_candidate(client, manifest, build_number):
     LOG.info("Updated EROFS reuse candidate for %s to build #%s", arch, build_number)
 
 
+def nightly_artifacts(files, output):
+    """Keep public package names fixed and preserve versioned filenames inside a bundle."""
+    packages = []
+    extras = []
+    for path in map(Path, files):
+        if path.name in NIGHTLY_FILES:
+            packages.append(path)
+        else:
+            extras.append(path)
+    if extras:
+        archive = output.parent / "adx-extras.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            for path in extras:
+                bundle.add(path, arcname=path.name, recursive=False)
+        checksum = archive.with_name(archive.name + ".sha256")
+        checksum.write_text(f"{digest(archive)}  {archive.name}\n")
+        packages.extend([archive, checksum])
+    return packages
+
+
+def require_unversioned_nightly(client, bucket):
+    response = client.getBucketVersioning(bucket)
+    if response.status >= 300:
+        raise RuntimeError(f"cannot check OBS bucket versioning: status={response.status}")
+    if response.body == "Enabled":
+        raise RuntimeError("nightly overwrites require disabled or suspended OBS bucket versioning")
+
+
 def publish(
     *, client, files, output, bucket, endpoint, channel, version, platform, arch, timestamp, commit, build_id, dry_run
 ):
     try:
         manifest = plan(files, channel, version, platform, arch, timestamp, commit, build_id, bucket, endpoint)
         output = Path(output)
+        if channel == "nightly":
+            if not dry_run:
+                require_unversioned_nightly(client, bucket)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            files = nightly_artifacts(files, output)
+            manifest = plan(files, channel, version, platform, arch, timestamp, commit, build_id, bucket, endpoint)
         if not dry_run:
             for path, artifact in zip(map(Path, files), manifest["artifacts"]):
                 checked_upload(client, bucket, artifact["object"], path)
@@ -275,7 +318,7 @@ def advance_rootfs_candidate_main(argv):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--channel", choices=("daily", "release"), default="daily")
+    parser.add_argument("--channel", choices=("daily", "release", "nightly"), default="daily")
     parser.add_argument("--version")
     parser.add_argument("--platform", default="linux")
     parser.add_argument("--arch", required=True)
