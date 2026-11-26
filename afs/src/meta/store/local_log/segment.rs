@@ -3,6 +3,10 @@
 use super::*;
 
 pub(super) fn open_file(path: &Path, create_new: bool) -> Result<File> {
+    #[cfg(test)]
+    if let Some(kind) = super::super::crash_tests::take_open_fault(path) {
+        return Err(std::io::Error::new(kind, "injected open failure").into());
+    }
     Ok(OpenOptions::new()
         .read(true)
         .write(true)
@@ -247,15 +251,36 @@ pub(super) fn read_tail_slots(
     base: LogTip,
 ) -> Result<(Option<Tail>, Option<Tail>)> {
     file.seek(SeekFrom::Start(0))?;
+    let name = wal_name(base)?;
     let mut bytes = [0; LOG_HEADER_BYTES as usize];
-    if let Err(error) = file.read_exact(&mut bytes) {
-        // A segment too short to hold its own fixed header is damaged content,
-        // not an I/O failure: the length and the format are what disagree.
-        return Err(corrupt_log(format!(
-            "{} shorter than its {} byte header: {error}",
-            wal_name(base)?,
-            LOG_HEADER_BYTES
-        )));
+    let read = file.read_exact(&mut bytes);
+    #[cfg(test)]
+    let read = match super::super::crash_tests::take_file_fault(
+        file,
+        super::super::crash_tests::IoOp::Read,
+    ) {
+        Some(kind) => Err(std::io::Error::new(kind, "injected header read failure")),
+        None => read,
+    };
+    if let Err(error) = read {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            // A file that really stops short of its own fixed header is damaged
+            // content: the length and the format disagree.
+            return Err(corrupt_log(format!(
+                "{name} shorter than its {} byte header: {error}",
+                LOG_HEADER_BYTES
+            )));
+        }
+        // Any other failure is the device or the permissions speaking, not the
+        // bytes. Keep its structured code so the operator is not sent looking
+        // for a backup because of an EIO or an EACCES.
+        return Err(log_context(
+            error.into(),
+            format!(
+                "{name} offset 0 at base sequence {} header read",
+                base.sequence
+            ),
+        ));
     }
     // Version first: before the byte-exact header, identity, hash and CRC.
     format::check_tagged_header(

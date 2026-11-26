@@ -11,6 +11,9 @@ pub(super) struct Replay {
     pub(super) manifest: Current,
     /// Set when recovery had to drop history to make the log startable.
     pub(super) rollback: Option<TailRollback>,
+    /// A loss recorded by an earlier open that failed after mutating the WAL.
+    pub(super) pending: Option<TailRollback>,
+    pub(super) history_forks: Vec<HistoryFork>,
 }
 
 /// What one recovery dropped, in the terms an operator needs.
@@ -31,8 +34,12 @@ pub(crate) struct TailRollback {
     pub(crate) declared_sequence: u64,
     pub(crate) actual_len: u64,
     pub(crate) rolled_back_to: u64,
-    /// Bytes that were on disk but not declared durable.
+    /// Bytes physically removed from the active WAL.
     pub(crate) dropped_bytes: u64,
+    /// The part of `dropped_bytes` that lay outside the newest durable
+    /// declaration. A cut that is entirely inside a declared boundary removes
+    /// real durable bytes and reports zero here.
+    pub(crate) dropped_undeclared_bytes: u64,
     /// Records the writer declared durable that recovery could not keep. An
     /// upper bound, not a count of acknowledged writes: the slot's page can
     /// reach the disk before the frames it declares, so some of these were
@@ -175,16 +182,24 @@ fn replay_segment(
     limits: LocalLogOptions,
     segment: &SegmentRef,
     cursor: &mut ReplayCursor<'_>,
+    history_forks: &[HistoryFork],
 ) -> Result<ScannedSegment> {
     if segment.base != cursor.tip || segment.base_revision != cursor.revision {
         return Err(corrupt_log("WAL segment base/revision gap"));
     }
     let name = wal_name(segment.base)?;
     let mut file = open_file(&dir.join(&name), false).map_err(|error| {
-        corrupt_log(format!(
-            "{name} offset 0 at base sequence {} required segment: {error}",
+        let context = format!(
+            "{name} offset 0 at base sequence {} required segment",
             segment.base.sequence
-        ))
+        );
+        if error.code() == afs_error::IO_NOT_FOUND {
+            // The manifest lists this segment as durable, so its absence is
+            // damage to the stored set rather than a transient I/O failure.
+            corrupt_log(format!("{context}: {}", log_detail(&error)))
+        } else {
+            log_context(error, context)
+        }
     })?;
     let length = file.metadata()?.len();
     // A sealed segment is immutable, so any disagreement with the manifest is
@@ -253,6 +268,22 @@ fn replay_segment(
             }
         };
         if size as u64 > length - offset {
+            // `size > remaining` only proves this prefix and the remaining
+            // bytes disagree. If a later, fully verifiable record still chains
+            // inside the same WAL, the break is mid-file damage and cutting
+            // would discard acknowledged history. Refuse and keep the bytes.
+            if verified_successor(
+                &mut file,
+                identity,
+                offset,
+                length,
+                cursor.tip.sequence,
+                limits.record_max_bytes,
+            )? {
+                return Err(corrupt_log(format!(
+                    "{name} offset {offset}: length prefix disagrees with the remaining bytes but a later complete record is present; refusing a mid-file cut"
+                )));
+            }
             break;
         }
         let mut frame = Vec::new();
@@ -283,12 +314,22 @@ fn replay_segment(
                 )
             })?;
         if record.revision_before() != revision {
-            return Err(corrupt_log(format!(
-                "{name} offset {offset} after sequence {}: business revision gap; expected {revision}, found before {} after {}",
-                tip.sequence,
-                record.revision_before(),
-                record.revision_after()
-            )));
+            // A persisted fork means the dropped revisions were never written
+            // back; the next real record legitimately starts above the gap.
+            if let Some(fork) = history_forks.iter().find(|fork| {
+                fork.after_sequence == tip.sequence
+                    && fork.from == revision
+                    && fork.to == record.revision_before()
+            }) {
+                cursor.revision = fork.to;
+            } else {
+                return Err(corrupt_log(format!(
+                    "{name} offset {offset} after sequence {}: business revision gap; expected {revision}, found before {} after {}",
+                    tip.sequence,
+                    record.revision_before(),
+                    record.revision_after()
+                )));
+            }
         }
         cursor.tip = next;
         cursor.term = term;
@@ -337,6 +378,64 @@ fn replay_segment(
         offset,
         length,
     })
+}
+
+/// Decide whether the suffix still contains a fully verifiable later record.
+///
+/// A legal frame that starts at `offset` is at most `limit` bytes long, so any
+/// successor must start within `offset + limit`; that bounds both the scan and
+/// its memory. A candidate is accepted only after its CRC, record hash,
+/// identity, sequence and own predecessor chain all verify, so bytes that
+/// merely resemble a frame header cannot trigger a false refusal.
+fn verified_successor(
+    file: &mut File,
+    identity: StoreIdentity,
+    offset: u64,
+    length: u64,
+    after_sequence: u64,
+    limit: usize,
+) -> Result<bool> {
+    if length <= offset {
+        return Ok(false);
+    }
+    let limit_u64 = limit as u64;
+    let starts_end = length.min(offset.saturating_add(limit_u64));
+    let window_end = length.min(offset.saturating_add(limit_u64.saturating_mul(2)));
+    let mut window = Vec::new();
+    let window_len = usize::try_from(window_end - offset)
+        .map_err(|_| Error::coded(afs_error::IO_OUT_OF_MEMORY, "recovery scan window"))?;
+    window
+        .try_reserve_exact(window_len)
+        .map_err(|_| Error::coded(afs_error::IO_OUT_OF_MEMORY, "recovery scan window"))?;
+    window.resize(window_len, 0);
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut window)?;
+    let mut position = 1usize;
+    while offset + position as u64 <= starts_end && position + 8 <= window.len() {
+        let size = match frame_length(&window[position..position + 8], limit) {
+            Ok(size) => size,
+            Err(_) => {
+                position += 1;
+                continue;
+            }
+        };
+        if position + size <= window.len()
+            && let Ok((sequence, base_sequence, previous_hash)) =
+                verified_frame_head(identity, &window[position..position + size], limit)
+            && sequence > after_sequence
+            && base_sequence.checked_add(1) == Some(sequence)
+        {
+            let tip = LogTip {
+                sequence: base_sequence,
+                record_hash: previous_hash,
+            };
+            if decode_frame(identity, tip, &window[position..position + size], limit).is_ok() {
+                return Ok(true);
+            }
+        }
+        position += 1;
+    }
+    Ok(false)
 }
 
 /// Validate the checkpoint chain against the replayed active segment, then
@@ -396,28 +495,36 @@ fn finish_active_segment(
     let lost_records = newest.map_or(0, |tail| tail.tip.sequence.saturating_sub(tip.sequence));
     let cut = offset != length;
     let rollback = if cut || lost_records > 0 {
-        if cut {
-            // Every byte after `offset` was refused by the chain, so none of it
-            // can carry an acknowledged record. Keep it as evidence, then cut.
-            preserve_tail(dir, &mut file, offset, length)?;
-            file.set_len(offset)?;
-        }
-        Some(TailRollback {
+        let declared_end = newest.map_or(offset, |tail| tail.end);
+        let rollback = TailRollback {
             segment: name.clone(),
             anchor: if declared.is_some() {
                 "tail_slot"
             } else {
                 "frame_chain"
             },
-            declared_end: newest.map_or(0, |tail| tail.end),
+            declared_end,
             declared_sequence: newest.map_or(0, |tail| tail.tip.sequence),
             actual_len: length,
             rolled_back_to: offset,
             dropped_bytes: length - offset,
+            // A cut can lie entirely inside the newest declaration (an external
+            // truncate), so count only the part beyond it as undeclared.
+            dropped_undeclared_bytes: length.saturating_sub(offset.max(declared_end)),
             dropped_declared_records: lost_records,
             recovered_sequence: tip.sequence,
             preserved: cut,
-        })
+        };
+        // The declaration is about to be overwritten. Persist the loss first so
+        // a failure in `CURRENT` (or a crash) cannot erase the only evidence.
+        recovery_store::write_pending(dir, &rollback)?;
+        if cut {
+            // Every byte after `offset` was refused by the chain, so none of it
+            // can carry an acknowledged record. Keep it as evidence, then cut.
+            preserve_tail(dir, &mut file, offset, length)?;
+            file.set_len(offset)?;
+        }
+        Some(rollback)
     } else {
         None
     };
@@ -444,13 +551,18 @@ fn finish_active_segment(
     } else {
         declared.map_or(0, |tail| tail.generation)
     };
-    // Confirm complete but previously unacknowledged same-kernel pages. Only
-    // this recovery's own writes need it: a clean segment was already made
-    // durable by the writer that left it behind. `changed` already covers the
-    // cut (`offset != length` is one of its terms).
-    if changed {
-        file.sync_all()?;
+    // Returning a writable handle is itself a durability claim: after this open
+    // it may ACK a later batch, so the active WAL must be durable even when
+    // recovery itself changed nothing. Same-kernel pages from a writer that
+    // exited before `sync_data` are otherwise readable and would be reported as
+    // already durable. Propagate the failure; never serve on an unconfirmed log.
+    #[cfg(test)]
+    if let Some(kind) =
+        super::super::crash_tests::take_file_fault(&file, super::super::crash_tests::IoOp::Sync)
+    {
+        return Err(std::io::Error::new(kind, "injected active WAL sync failure").into());
     }
+    file.sync_all()?;
     Ok((file, offset, generation, rollback))
 }
 
@@ -466,6 +578,8 @@ pub(super) fn replay(
     manifest.validate()?;
     wal_budget(dir, limits, 0, 0, &manifest.retired_segments)?;
     let prepared_segment = unselected_prepared_segment(dir, &manifest)?;
+    let pending = recovery_store::load_pending(dir)?;
+    let history_forks = recovery_store::load_forks(dir)?;
     let references: Vec<_> = manifest
         .current
         .into_iter()
@@ -491,7 +605,7 @@ pub(super) fn replay(
     };
     let mut active = None;
     for segment in &manifest.segments {
-        let scanned = replay_segment(dir, identity, limits, segment, &mut cursor)?;
+        let scanned = replay_segment(dir, identity, limits, segment, &mut cursor, &history_forks)?;
         if let Some((sealed, business)) = segment.sealed {
             if cursor.tip != sealed.tip
                 || scanned.offset != sealed.end
@@ -530,6 +644,7 @@ pub(super) fn replay(
             tip,
             term: manifest.term,
             records,
+            history_forks: Vec::new(),
         },
         file,
         end,
@@ -537,5 +652,7 @@ pub(super) fn replay(
         revision,
         manifest,
         rollback,
+        pending,
+        history_forks,
     })
 }

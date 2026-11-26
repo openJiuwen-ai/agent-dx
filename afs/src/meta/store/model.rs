@@ -607,6 +607,8 @@ pub struct RecoveryCursor {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecoveryReason {
     WatchCompacted,
+    /// A lossy tail rollback discarded revisions this cursor already passed.
+    HistoryRolledBack,
     NodeSessionRestarted,
     BackendLeaderChanged,
 }

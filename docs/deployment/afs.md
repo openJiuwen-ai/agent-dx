@@ -356,7 +356,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `meta_batch_max_bytes` | 调优 | Meta | `134217728` | 单个持久批次上限 |
 | `meta_wal_max_bytes` | 调优 | Meta | `1073741824`（`etcd` 后端 `536870912`） | WAL 总量上限；空间用尽时写入失败关闭 |
 | `meta_wal_segment_bytes` | 调优 | Meta | `67108864` | 软分段大小，不超过 WAL 上限 |
-| `meta_log_tail_rollback` | 产品差异 | Meta（`local-file`） | `true` | 启动时若 WAL 尾部声明超过文件实际长度，回退到磁盘上真实存在的最后一条完整记录并截断，而不是拒绝启动。设为 `false` 恢复"损坏即拒绝"的行为。非 `local-file` 后端忽略此项 |
+| `meta_log_tail_rollback` | 产品差异 | Meta（`local-file`） | `true` | 启动时若 WAL 尾部声明超过文件实际长度，回退到磁盘上真实存在的最后一条完整记录并截断，而不是拒绝启动。设为 `false` 时仍沿用原有行为：回放声明边界外的完整帧，对其后的不完整碎片留证并截尾；该开关禁止的是回退**已声明的持久前缀**，声明位置超过文件长度即拒绝启动。非 `local-file` 后端忽略此项 |
 | `meta_checkpoint_wal_bytes` | 调优 | Meta | `134217728` | 后台检查点的 WAL 字节阈值 |
 | `meta_checkpoint_wal_records` | 调优 | Meta | `1000000` | 后台检查点的记录数阈值 |
 | `meta_checkpoint_interval_ms` | 调优 | Meta | `60000` | 后台检查点间隔 |
@@ -1068,7 +1068,7 @@ resource_exhausted，停止后不允许等待结果生成新的响应。RPC许�
 | `meta_watch_events_max` | 1000000 | watch历史事件条数上限 |
 | `meta_watch_bytes_max` | 67108864 | watch历史事件持有容量的逻辑字节上限 |
 | `meta_watch_retention_ms` | 3600000 | watch历史最长保留时间；清理仍以完整revision为单位 |
-| `meta_log_tail_rollback` | true | 仅 `local-file`；损坏的 active 段尾部回退到磁盘上真实存在的最后完整记录并截断，见下节 |
+| `meta_log_tail_rollback` | true | 仅 `local-file`；开启时损坏的 active 段尾部回退到磁盘上真实存在的最后完整记录并截断；关闭时只回放声明边界外的完整帧并截掉其后的不完整碎片，不回退已声明的持久前缀，见下节 |
 
 单记录／批次／总WAL上限仍分别使用 `meta_record_max_bytes`、`meta_batch_max_bytes`、
 `meta_wal_max_bytes`。调整总WAL时须同时核对分段目标和原子批次所需空间。
@@ -1106,10 +1106,26 @@ expected 只作约束，不能抬高分配值；水位与 reservation/原结果�
 判据是**断点之后还剩什么**，不是「有没有可用的槽」：只剩不足一帧的碎片即为尾部；
 若后面仍有大量合法帧，说明损坏在中间，拒绝启动。
 
+活跃 WAL 每次打开都会执行一次 `fsync` 屏障（与本次是否截尾无关）；同内核页缓存里
+「已写帧、未同步」的数据不能当作已持久化，同步失败即拒绝交付句柄。
+
+回退决定会在覆盖 tail 槽之前先落到 `tail-rollback-pending`。若随后更新 `CURRENT` 失败
+或进程在两步之间退出，下一次启动仍会报告同一次损失（`declared_sequence`、
+`recovered_sequence`、`dropped_declared_records` 不变），成功打开后清除标记，干净重启
+不会重复计为一次新的损失。
+
+有损回退（`dropped_declared_records>0`）会持久化一段 revision 分叉区间：新的写入从
+丢失区间之上继续编号，持有旧游标的 watch／RootCommand 订阅者不会被判为「没有新事件」，
+而是收到压缩/重新同步信号并取得当前权威快照。
+
 **每次回退都会记录** `meta.log.tail_rolled_back`，含 `anchor`（`tail_slot` 或 `frame_chain`）、
 `declared_end`、`declared_sequence`（写者声称已持久化的位置，取自**被取代的最新槽**）、
-`rolled_back_to`、`actual_len`、`dropped_undeclared_bytes`、
+`rolled_back_to`、`actual_len`、`dropped_bytes`、`dropped_undeclared_bytes`、
 `dropped_declared_records` 与 `preserved`。
+
+`dropped_bytes` 是物理裁剪总量，`dropped_undeclared_bytes` 只统计其中位于**最新声明边界
+之外**的部分（声明位置超过文件长度时为 0）；裁在声明边界内的字节属于已声明前缀，不计入
+未声明字节。
 
 `dropped_declared_records` 是**上界，不是事实**：槽所在页可能先于其所声明的帧数据落盘，
 因此这些记录中有一部分在崩溃前并未真正应答。它的含义是「写者已声明、恢复未能保留」，
@@ -1136,6 +1152,7 @@ expected 只作约束，不能抬高分配值；水位与 reservation/原结果�
 | --- | --- | --- |
 | 帧内容损坏（CRC 或记录哈希不符）——**含最后一帧**，无论其后是否还有记录 | `META_LOG_CORRUPT` | `offset ... after sequence ...: frame CRC mismatch` |
 | 非法长度前缀（无法证明是尾部） | `META_LOG_CORRUPT` | `frame length outside record bound` |
+| 长度前缀与剩余字节不符，但后缀仍能验证出同一 WAL 的完整后续记录（中部损坏） | `META_LOG_CORRUPT` | `length prefix disagrees ... refusing a mid-file cut` |
 | 段文件短于自身的 4096 字节头部 | `META_LOG_CORRUPT` | `shorter than its 4096 byte header` |
 | 回退点早于 checkpoint 覆盖位置 | `META_LOG_CORRUPT` | `recovered tail precedes the selected checkpoint` |
 | 证据**份数**已满（2 份） | `META_LOG_CORRUPT` | `tail evidence slots exhausted after ...` |
@@ -1146,6 +1163,8 @@ expected 只作约束，不能抬高分配值；水位与 reservation/原结果�
 | `CURRENT` 损坏或其身份与本机不符 | `CONFIG_INVALID` | `CURRENT format/hash/CRC` |
 | `IDENTITY` 损坏或与本机不符 | `CONFIG_INVALID` | `IDENTITY format/hash/CRC` |
 | 两个 checkpoint 都无法读取 | `CONFIG_INVALID` | `CURRENT has no valid checkpoint` |
+| WAL 打开或读取返回系统 I/O 错误（如 `EACCES`、`EIO`） | 保留系统 I/O 码（如 `IO_PERMISSION_DENIED`、`IO_OTHER`） | 消息附段名与偏移；不判为内容损坏 |
+| 清单列出的段文件缺失 | `META_LOG_CORRUPT` | `... required segment` |
 
 **两类码的区别**：
 
@@ -1171,8 +1190,11 @@ expected 只作约束，不能抬高分配值；水位与 reservation/原结果�
 恢复前请先停 `afs-meta`、整目录备份 `data_dir/meta-store`，再按报错判断是重试、
 回退二进制还是从备份还原。
 
-`meta_log_tail_rollback=false` 恢复"任何尾部不一致都拒绝启动"的行为，用于需要
-逐字节审查现场的环境。该开关只影响本地日志；`redis`／`etcd`／`memory` 后端忽略它。
+`meta_log_tail_rollback=false` 并不等于"任何尾部不一致都拒绝启动"。关闭后仍沿用原有
+行为：声明边界外的**完整帧**照常回放，对这些帧之后的不完整碎片保留 `incomplete-tail-*`
+证据并截尾；该开关禁止的是回退**已声明的持久前缀**——最新声明位置超过文件长度、或
+恢复点落到已声明记录之前时，拒绝启动并保留原件。用于需要逐字节审查已声明内容的环境。
+该开关只影响本地日志；`redis`／`etcd`／`memory` 后端忽略它。
 当前 Home grant 即使 session 到期仍保留以支持恢复；后继身份切换完成后旧记录可回收。
 普通 holder 已过期或被后继 session 替代时可回收，沿用过期 session ID 不允许续回的既有合同。
 清理批次会在原单记录字节额度内缩小，不扩大配置上限。

@@ -768,6 +768,54 @@ fn p3_watch_test_event(revision: u64, event_index: u32, name: String) -> WatchEv
     }
 }
 #[test]
+fn p1_2_old_cursor_inside_a_history_fork_is_told_to_resynchronise() {
+    let fork = super::journal::HistoryFork {
+        from: StoreRevision(1),
+        to: StoreRevision(5),
+        after_sequence: 2,
+        through_sequence: 6,
+    };
+    let mut state = MemoryState {
+        revision: StoreRevision(5),
+        history_forks: vec![fork],
+        ..MemoryState::default()
+    };
+    state
+        .events
+        .push(p3_watch_test_event(1, 0, "survived".into()));
+
+    // New history has caught up with, but not passed, the old cursor.
+    let WatchBatch::Compacted { recovery, .. } = state.watch(StoreRevision(5), 16).unwrap() else {
+        panic!("equal cursor must be recognised as a rollback");
+    };
+    assert_eq!(recovery.reason, RecoveryReason::HistoryRolledBack);
+    assert_eq!(recovery.resume_after, StoreRevision(5));
+
+    // Lower than the old cursor, still inside the dropped range.
+    assert!(matches!(
+        state.watch(StoreRevision(3), 16).unwrap(),
+        WatchBatch::Compacted {
+            recovery: RecoveryCursor {
+                reason: RecoveryReason::HistoryRolledBack,
+                ..
+            },
+            ..
+        }
+    ));
+
+    // The surviving boundary is still incremental.
+    assert!(matches!(
+        state.watch(StoreRevision(1), 16).unwrap(),
+        WatchBatch::Events { .. }
+    ));
+    // A cursor produced after the resynchronisation is past the fork.
+    assert!(matches!(
+        state.watch(StoreRevision(6), 16).unwrap(),
+        WatchBatch::Events { .. }
+    ));
+}
+
+#[test]
 fn p3_watch_response_zero_limit_still_bounds_count_at_whole_revision() {
     let mut state = MemoryState::default();
     for n in 1..=16_385 {
@@ -1501,6 +1549,169 @@ async fn p3_retention_local_runtime_expiry_checkpoint_reopen_keeps_removal() {
         }
     ));
     stop_local_retention_store(store, local).await;
+}
+/// P1-2 acceptance through the real subscription entry point: after a lossy
+/// rollback reuses a revision a RootCommand subscriber already held, polling
+/// from that cursor must return the authoritative command set instead of an
+/// ordinary empty incremental batch.
+#[tokio::test]
+async fn p1_2_root_command_subscription_resynchronises_over_a_lossy_rollback() {
+    use crate::meta::owner_roots::{
+        OwnerRootAuthority, RootCommandBatch, StoreOwnerRootAuthority, WatchRootCommandsInput,
+    };
+    use std::io::{Read, Seek, SeekFrom};
+
+    let dir = tempfile::tempdir().unwrap();
+    let options = local_log::LocalLogOptions {
+        tolerate_tail_rollback: true,
+        ..local_log::LocalLogOptions::default()
+    };
+    let log = Arc::new(local_log::LocalLog::open(dir.path(), options).unwrap());
+    let store = Store::open_log(log.clone()).await.unwrap();
+    store
+        .register_node_session(RequestKey::new("node-a", "register"), lease("s"))
+        .await
+        .unwrap();
+    for (request, command_id) in [("a", "cmd-a"), ("b", "cmd-b")] {
+        let request = RequestKey::new("node-a", request);
+        let mut txn = MetaTxn::new(request.clone(), StoreOperation::BeginRootRevocation);
+        txn.conditions
+            .push(TxnCondition::RequestAbsent(request.clone()));
+        txn.mutations.push(TxnMutation::Put(MetaEntity::RootCommand(
+            RootCommandRecord {
+                command_id: command_id.into(),
+                home_node_id: "node-a".into(),
+                home_session_id: "s".into(),
+                root_id: "root".into(),
+                root_epoch: 1,
+                old_access_generation: 1,
+                command_type: RootCommandType::RevokeAccess,
+            },
+        )));
+        txn.mutations
+            .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+                request,
+                operation: StoreOperation::BeginRootRevocation,
+                result: OperationResult::Empty,
+            }));
+        assert!(matches!(
+            store.compare_and_commit(txn).await.unwrap(),
+            TxnOutcome::Committed { .. }
+        ));
+    }
+    // The session registration, A and B each take one revision.
+    assert_eq!(store.committed().await.unwrap().revision, StoreRevision(3));
+    stop_local_retention_store(store, log).await;
+
+    // Cut the acknowledged second record (the last frame) at its boundary: the
+    // frames are the session registration, A and B.
+    let path = local_log::LocalLog::active_wal_path(dir.path()).unwrap();
+    let length = std::fs::metadata(&path).unwrap().len();
+    let mut file = std::fs::File::open(&path).unwrap();
+    let mut offset = local_log::LOG_HEADER_BYTES;
+    let mut ends = Vec::new();
+    let mut prefix = [0u8; 8];
+    while offset + 8 <= length {
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.read_exact(&mut prefix).unwrap();
+        let Ok(size) = super::journal::frame_length(&prefix, options.record_max_bytes) else {
+            break;
+        };
+        let size = size as u64;
+        if offset + size > length {
+            break;
+        }
+        ends.push(offset + size);
+        offset += size;
+    }
+    assert_eq!(ends.len(), 3, "session, A and B are one frame each");
+    drop(file);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(ends[1])
+        .unwrap();
+
+    let log = Arc::new(local_log::LocalLog::open(dir.path(), options).unwrap());
+    let rollback = log.rollback().expect("the cut must be reported");
+    assert_eq!(rollback.declared_sequence, 3);
+    assert_eq!(rollback.recovered_sequence, 2);
+    assert_eq!(rollback.dropped_declared_records, 1);
+    let store = Arc::new(Store::open_log(log.clone()).await.unwrap());
+    // The lost revision is never renumbered below the fork.
+    assert_eq!(store.committed().await.unwrap().revision, StoreRevision(3));
+
+    // C reuses the revision B held before the failure.
+    let request = RequestKey::new("node-a", "c");
+    let mut txn = MetaTxn::new(request.clone(), StoreOperation::BeginRootRevocation);
+    txn.conditions
+        .push(TxnCondition::RequestAbsent(request.clone()));
+    txn.mutations.push(TxnMutation::Put(MetaEntity::RootCommand(
+        RootCommandRecord {
+            command_id: "cmd-c".into(),
+            home_node_id: "node-a".into(),
+            home_session_id: "s".into(),
+            root_id: "root".into(),
+            root_epoch: 1,
+            old_access_generation: 1,
+            command_type: RootCommandType::RevokeAccess,
+        },
+    )));
+    txn.mutations
+        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+            request,
+            operation: StoreOperation::BeginRootRevocation,
+            result: OperationResult::Empty,
+        }));
+    assert!(matches!(
+        store.compare_and_commit(txn).await.unwrap(),
+        TxnOutcome::Committed {
+            revision: StoreRevision(4),
+            ..
+        }
+    ));
+
+    // The subscriber legitimately held revision 3 before the rollback.
+    let authority = StoreOwnerRootAuthority::new(store.clone());
+    let RootCommandBatch::Events {
+        commands,
+        next_revision,
+        ..
+    } = authority
+        .poll_root_command_batch(WatchRootCommandsInput {
+            node_id: "node-a".into(),
+            session_id: "s".into(),
+            after_revision: 3,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a rolled-back cursor must resynchronise")
+    };
+    let mut ids = commands
+        .iter()
+        .map(|command| command.command.command_id.as_str())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec!["cmd-a", "cmd-c"],
+        "the authoritative set has A and C, not the dropped B"
+    );
+    assert_eq!(next_revision, StoreRevision(5));
+
+    // The persisted fork must also let the log replay the post-fork record:
+    // C starts above the dropped range instead of continuing from A.
+    drop(authority);
+    let store = match Arc::try_unwrap(store) {
+        Ok(store) => store,
+        Err(_) => panic!("the test holds the only store handle"),
+    };
+    stop_local_retention_store(store, log).await;
+    let log = Arc::new(local_log::LocalLog::open(dir.path(), options).unwrap());
+    let store = Store::open_log(log).await.unwrap();
+    assert_eq!(store.committed().await.unwrap().revision, StoreRevision(4));
 }
 #[tokio::test]
 async fn p3_retention_local_runtime_lowered_limits_persist_before_admission() {

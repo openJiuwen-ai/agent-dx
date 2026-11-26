@@ -5,7 +5,11 @@
 //! whether the directory was touched.
 
 use super::*;
-use crate::meta::store::journal::test_records;
+use crate::meta::store::{
+    crash_tests::{IoOp, inject_file_fault, inject_open_fault},
+    journal::test_records,
+};
+use std::io::{Read, Seek, SeekFrom};
 
 fn options(rollback: bool) -> LocalLogOptions {
     LocalLogOptions {
@@ -40,6 +44,31 @@ fn cut(dir: &Path, len: u64) {
         .unwrap();
 }
 
+/// Physical frame boundaries of the active WAL, used to place cuts and damage
+/// at exact frame edges.
+fn frame_bounds(dir: &Path) -> Vec<(u64, u64)> {
+    let path = wal_path(dir);
+    let length = fs::metadata(&path).unwrap().len();
+    let mut file = fs::File::open(path).unwrap();
+    let mut bounds = Vec::new();
+    let mut start = LOG_HEADER_BYTES;
+    let mut prefix = [0; 8];
+    while start + 8 <= length {
+        file.seek(SeekFrom::Start(start)).unwrap();
+        file.read_exact(&mut prefix).unwrap();
+        let Ok(size) = frame_length(&prefix, 1024) else {
+            break;
+        };
+        let size = size as u64;
+        if start + size > length {
+            break;
+        }
+        bounds.push((start, start + size));
+        start += size;
+    }
+    bounds
+}
+
 fn snapshot(dir: &Path) -> Vec<(String, u64)> {
     let mut entries = fs::read_dir(dir)
         .unwrap()
@@ -47,6 +76,23 @@ fn snapshot(dir: &Path) -> Vec<(String, u64)> {
             let entry = entry.unwrap();
             let len = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
             (entry.file_name().to_string_lossy().into_owned(), len)
+        })
+        .collect::<Vec<_>>();
+    entries.sort();
+    entries
+}
+
+/// Every file and its exact bytes, so a refusal can be shown to leave both the
+/// WAL and `CURRENT` untouched.
+fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).unwrap(),
+            )
         })
         .collect::<Vec<_>>();
     entries.sort();
@@ -138,6 +184,26 @@ fn refusal(dir: &Path, rollback: bool) -> (afs_error::ErrorCode, String) {
     match LocalLog::open(dir, options(rollback)) {
         Ok(_) => panic!("expected the log to refuse"),
         Err(error) => (error.code(), error.to_string()),
+    }
+}
+
+/// Opens the log, waiting briefly if the directory lock is still held. `flock`
+/// conflicts by inode, so a parallel test that has not yet dropped a handle on
+/// a since-deleted temp directory can transiently block a brand-new one whose
+/// inode was reused.
+fn open_waiting(dir: &Path, rollback: bool) -> LocalLog {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match LocalLog::open(dir, options(rollback)) {
+            Ok(log) => return log,
+            Err(error)
+                if error.code() == afs_error::IO_UNAVAILABLE
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("open failed: {error}"),
+        }
     }
 }
 
@@ -513,4 +579,247 @@ async fn a_rolled_back_log_reopens_cleanly() {
         "the rollback must advance past the generation it selected"
     );
     LocalLog::open(dir.path(), options(true)).expect("second open must succeed");
+}
+
+// ---------------------------------------------------------------------------
+// Review regressions (PR 325).
+// ---------------------------------------------------------------------------
+
+/// P1-1: a writer may have left complete frames and a matching tail slot in
+/// page cache but died before `sync_data`. A same-kernel reopen sees
+/// `changed=false`, so the durability barrier must be independent of the cut.
+#[tokio::test]
+async fn p1_1_active_wal_sync_failure_refuses_both_modes() {
+    for rollback in [false, true] {
+        let (dir, tip) = seeded(3).await;
+        let before = contents(dir.path());
+        inject_file_fault(&wal_path(dir.path()), IoOp::Sync, std::io::ErrorKind::Other);
+
+        let error = LocalLog::open(dir.path(), options(rollback))
+            .err()
+            .expect("an unsynced active WAL must never be served");
+        assert_eq!(error.code(), afs_error::IO_OTHER);
+        assert!(
+            error
+                .to_string()
+                .contains("injected active WAL sync failure"),
+            "{error}"
+        );
+        assert_eq!(
+            contents(dir.path()),
+            before,
+            "a refusal must not rewrite bytes"
+        );
+
+        // Removing the fault lets both modes recover the record.
+        let log = open_waiting(dir.path(), rollback);
+        assert_eq!(log.recover().await.unwrap().tip, tip);
+    }
+}
+
+/// P1-1 control: the barrier runs on every open but must change nothing when
+/// the WAL is already clean — same bytes, same slot generation.
+#[tokio::test]
+async fn p1_1_clean_wal_barrier_keeps_bytes_and_generation() {
+    let (dir, tip) = seeded(3).await;
+    let before = fs::read(wal_path(dir.path())).unwrap();
+    let (newest, _) = read_slots(dir.path());
+
+    let log = open_waiting(dir.path(), true);
+    assert_eq!(log.recover().await.unwrap().tip, tip);
+    assert_eq!(
+        fs::read(wal_path(dir.path())).unwrap(),
+        before,
+        "the barrier must not rewrite a clean WAL"
+    );
+    let (newest_after, _) = read_slots(dir.path());
+    assert_eq!(
+        newest_after.generation, newest.generation,
+        "a clean open must not advance the tail generation"
+    );
+}
+
+/// P2-3: a fresh WAL opened without permission must report the permission
+/// failure, not dress it up as damaged content.
+#[tokio::test]
+async fn p2_3_open_permission_error_keeps_its_code() {
+    let (dir, _tip) = seeded(2).await;
+    let before = contents(dir.path());
+    inject_open_fault(&wal_path(dir.path()), std::io::ErrorKind::PermissionDenied);
+    let (code, text) = refusal(dir.path(), true);
+    assert_eq!(code, afs_error::IO_PERMISSION_DENIED, "{text}");
+    assert!(text.contains("injected open failure"), "{text}");
+    assert_eq!(contents(dir.path()), before);
+}
+
+/// P2-3: an EIO while reading a complete header keeps the I/O code.
+#[tokio::test]
+async fn p2_3_header_read_eio_keeps_its_code() {
+    let (dir, _tip) = seeded(2).await;
+    let before = contents(dir.path());
+    inject_file_fault(&wal_path(dir.path()), IoOp::Read, std::io::ErrorKind::Other);
+    let (code, text) = refusal(dir.path(), true);
+    assert_eq!(code, afs_error::IO_OTHER, "{text}");
+    assert!(text.contains("injected header read failure"), "{text}");
+    assert_eq!(contents(dir.path()), before);
+}
+
+/// P2-3: a file that really stops below the fixed header is content damage.
+#[tokio::test]
+async fn p2_3_short_segment_header_is_corrupt() {
+    let (dir, _tip) = seeded(2).await;
+    cut(dir.path(), 100);
+    let before = contents(dir.path());
+    let (code, text) = refusal(dir.path(), true);
+    assert_eq!(code, afs_error::META_LOG_CORRUPT, "{text}");
+    assert!(text.contains("shorter than its"), "{text}");
+    assert_eq!(contents(dir.path()), before);
+}
+
+/// P2-4: a cut inside a declaration that extends past EOF removes zero
+/// undeclared bytes even though it physically removes bytes.
+#[tokio::test]
+async fn p2_4_declared_beyond_eof_cut_reports_zero_undeclared_bytes() {
+    let (dir, _tip) = seeded(2).await;
+    let bounds = frame_bounds(dir.path());
+    let original = file_len(dir.path());
+    assert_eq!(original, bounds[1].1, "the file ended on the last frame");
+    cut(dir.path(), original - 1);
+
+    let log = open_waiting(dir.path(), true);
+    let rollback = log.rollback().expect("this cut must be reported");
+    assert_eq!(
+        rollback.dropped_bytes,
+        original - 1 - bounds[0].1,
+        "the physical trim is everything after the first complete frame"
+    );
+    assert_eq!(
+        rollback.dropped_undeclared_bytes, 0,
+        "the whole cut lay inside the newest declaration"
+    );
+}
+
+/// P2-1: a length prefix that disagrees with the remainder is not enough to
+/// call a file tail. A fully verifiable later frame proves the break is
+/// mid-file, so even rollback mode must refuse and keep every byte.
+#[tokio::test]
+async fn p2_1_length_prefix_damage_before_complete_frames_is_refused() {
+    let (dir, _tip) = seeded(6).await;
+    let bounds = frame_bounds(dir.path());
+    assert!(bounds.len() >= 4, "{bounds:?}");
+    let cut_at = bounds[3].1;
+    cut(dir.path(), cut_at);
+
+    let third = bounds[2].0;
+    let forged = u32::try_from(cut_at - third + 1).unwrap();
+    assert!(forged as usize <= 1024);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(wal_path(dir.path()))
+        .unwrap();
+    file.seek(SeekFrom::Start(third)).unwrap();
+    file.write_all(&forged.to_be_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let before = contents(dir.path());
+    let (code, text) = refusal(dir.path(), true);
+    assert_eq!(code, afs_error::META_LOG_CORRUPT, "{text}");
+    assert!(text.contains("mid-file cut"), "{text}");
+    assert_eq!(
+        contents(dir.path()),
+        before,
+        "mid-file damage may not be cut"
+    );
+}
+
+/// P2-1 contrast: with no corrupt prefix, the same cuts are ordinary tails and
+/// recover to the last complete frame.
+#[tokio::test]
+async fn p2_1_pure_tail_cuts_recover_to_the_last_complete_frame() {
+    let (dir, _tip) = seeded(6).await;
+    let bounds = frame_bounds(dir.path());
+    cut(dir.path(), bounds[3].1);
+    let log = open_waiting(dir.path(), true);
+    assert_eq!(log.recover().await.unwrap().tip.sequence, 4);
+
+    let (dir, _tip) = seeded(6).await;
+    let bounds = frame_bounds(dir.path());
+    cut(dir.path(), bounds[3].0 + 10);
+    let log = open_waiting(dir.path(), true);
+    assert_eq!(log.recover().await.unwrap().tip.sequence, 3);
+}
+
+/// P2-2: after the tail slots are rewritten, a failure updating `CURRENT`
+/// leaves the original loss only in the pending marker. The retry must still
+/// report it once, and a later clean open must not report it again.
+#[tokio::test]
+async fn p2_2_failed_current_update_reports_the_same_loss_on_retry() {
+    let (dir, _tip) = seeded(6).await;
+    let bounds = frame_bounds(dir.path());
+    let cut_at = bounds[4].1;
+    cut(dir.path(), cut_at);
+
+    inject_open_fault(
+        &dir.path().join("CURRENT.tmp"),
+        std::io::ErrorKind::PermissionDenied,
+    );
+    LocalLog::open(dir.path(), options(true))
+        .err()
+        .expect("CURRENT.tmp update must fail");
+    assert!(
+        recovery_store::pending_path(dir.path()).exists(),
+        "the loss must be persisted before the declaration is overwritten"
+    );
+    assert_eq!(file_len(dir.path()), cut_at);
+
+    let log = open_waiting(dir.path(), true);
+    let rollback = log.rollback().expect("retry must report the original loss");
+    assert_eq!(rollback.declared_sequence, 6);
+    assert_eq!(rollback.recovered_sequence, 5);
+    assert_eq!(rollback.dropped_declared_records, 1);
+    assert!(!recovery_store::pending_path(dir.path()).exists());
+    drop(log);
+
+    let clean = open_waiting(dir.path(), true);
+    assert!(
+        clean.rollback().is_none(),
+        "a clean restart is not a new loss"
+    );
+}
+
+/// P2-2: the same pending marker covers a process death between rewriting the
+/// slot and updating `CURRENT` (simulated by staging the marker directly).
+#[tokio::test]
+async fn p2_2_pending_loss_survives_a_crash_before_current() {
+    let (dir, _tip) = seeded(6).await;
+    let bounds = frame_bounds(dir.path());
+    let cut_at = bounds[4].1;
+    let original = file_len(dir.path());
+    cut(dir.path(), cut_at);
+
+    let manifest = read_current(dir.path(), read_identity(dir.path()).unwrap())
+        .unwrap()
+        .expect("CURRENT");
+    let active = manifest.segments.last().unwrap();
+    let rollback = TailRollback {
+        segment: wal_name(active.base).unwrap(),
+        anchor: "tail_slot",
+        declared_end: original,
+        declared_sequence: 6,
+        actual_len: original,
+        rolled_back_to: cut_at,
+        dropped_bytes: original - cut_at,
+        dropped_undeclared_bytes: 0,
+        dropped_declared_records: 1,
+        recovered_sequence: 5,
+        preserved: true,
+    };
+    recovery_store::write_pending(dir.path(), &rollback).unwrap();
+
+    let log = open_waiting(dir.path(), true);
+    let reported = log.rollback().expect("crash loss must be reported");
+    assert_eq!(reported.declared_sequence, 6);
+    assert_eq!(reported.recovered_sequence, 5);
+    assert_eq!(reported.dropped_declared_records, 1);
 }

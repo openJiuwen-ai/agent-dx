@@ -29,10 +29,10 @@ use afs_error::{Error, Result};
 use super::{
     BackendPersistence, MetaFuture, StoreRevision,
     journal::{
-        AppendLimits, BATCH_RECORDS_MAX, CheckpointLimits, LogCursor, LogStatus, LogTip, MetaLog,
-        RecoveredCheckpoint, RecoveredLog, StoreIdentity, chain_term, corrupt_log, decode_frame,
-        encode_batch, fenced, frame_length, full, invalid_log, log_context, log_detail,
-        unavailable,
+        AppendLimits, BATCH_RECORDS_MAX, CheckpointLimits, HistoryFork, LogCursor, LogStatus,
+        LogTip, MetaLog, RecoveredCheckpoint, RecoveredLog, StoreIdentity, chain_term, corrupt_log,
+        decode_frame, encode_batch, fenced, frame_length, full, invalid_log, log_context,
+        log_detail, unavailable, verified_frame_head,
     },
     log::Record,
 };
@@ -41,11 +41,13 @@ use crate::format::{self, FormatKind};
 mod checkpoint;
 mod current;
 mod init;
+mod recovery_store;
 mod replay;
 mod segment;
 use checkpoint::*;
 use current::*;
 use init::*;
+use recovery_store::*;
 use replay::*;
 use segment::*;
 
@@ -273,6 +275,42 @@ impl LocalLog {
             initialize_marked(&dir, checkpoint_limits)?
         };
         let mut replay = replay(&dir, identity, limits, checkpoint_limits)?;
+        // A previous open may have mutated the WAL and then failed before its
+        // `CURRENT` rewrite. The pending record is the only surviving evidence
+        // of that loss, and it is valid only if the declared position is no
+        // longer reachable. If an A-form cut was never applied, the records are
+        // still there and the marker is discarded.
+        let pending = replay.pending.take();
+        let rollback = match (replay.rollback.take(), pending) {
+            (Some(current), _) => Some(current),
+            (None, Some(pending)) if replay.recovered.tip.sequence < pending.declared_sequence => {
+                Some(pending)
+            }
+            (None, _) => None,
+        };
+        if let Some(rollback) = &rollback
+            && rollback.dropped_declared_records > 0
+        {
+            let from = replay.revision;
+            let to = StoreRevision(from.0.saturating_add(rollback.dropped_declared_records));
+            let fork = HistoryFork {
+                from,
+                to,
+                after_sequence: rollback.recovered_sequence,
+                through_sequence: rollback.declared_sequence,
+            };
+            if absorb_fork(&mut replay.history_forks, fork) {
+                store_forks(&dir, &replay.history_forks)?;
+            }
+        }
+        // New decisions must not reuse a revision a watcher may have observed
+        // before the loss. This applies on every open, including a clean one
+        // where only the persisted folder is restored.
+        if let Some(to) = replay.history_forks.iter().map(|fork| fork.to).max() {
+            replay.revision = replay.revision.max(to);
+        }
+        replay.rollback = rollback;
+        replay.recovered.history_forks = replay.history_forks.clone();
         let mut manifest = replay.manifest;
         cleanup_unreferenced_images(
             &dir,
@@ -313,6 +351,9 @@ impl LocalLog {
         // wrong — only misleading about whether the process came up.
         let wal_bytes = wal_budget(&dir, limits, 0, 0, &manifest.retired_segments)?;
         report_tail_rollback(replay.rollback.as_ref());
+        // The fork and CURRENT are durable, so a clean restart must not report
+        // this loss again.
+        clear_pending(&dir)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 owner_pid: std::process::id(),
@@ -364,6 +405,18 @@ impl LocalLog {
     #[cfg(test)]
     pub(super) fn release_lock_for_takeover(&self) -> Result<()> {
         Ok(self.inner._lock.unlock()?)
+    }
+    /// Test-only: the active segment file a writer is appending to.
+    #[cfg(test)]
+    pub(super) fn active_wal_path(dir: &Path) -> Result<PathBuf> {
+        let identity = read_identity(dir)?;
+        let manifest =
+            read_current(dir, identity)?.ok_or_else(|| invalid_log("missing live CURRENT"))?;
+        let active = manifest
+            .segments
+            .last()
+            .ok_or_else(|| invalid_log("missing active segment"))?;
+        Ok(dir.join(wal_name(active.base)?))
     }
     /// Test-only: run `hook` once inside the next append, between the
     /// CURRENT term check and the first written byte.
@@ -1055,7 +1108,8 @@ fn report_tail_rollback(rollback: Option<&TailRollback>) {
         "declared_sequence" => rollback.declared_sequence,
         "actual_len" => rollback.actual_len,
         "rolled_back_to" => rollback.rolled_back_to,
-        "dropped_undeclared_bytes" => rollback.dropped_bytes,
+        "dropped_bytes" => rollback.dropped_bytes,
+        "dropped_undeclared_bytes" => rollback.dropped_undeclared_bytes,
         "dropped_declared_records" => rollback.dropped_declared_records,
         "recovered_sequence" => rollback.recovered_sequence,
         "preserved" => if rollback.preserved { "incomplete-tail" } else { "none" });

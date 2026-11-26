@@ -113,12 +113,29 @@ pub struct RecoveredCheckpoint {
     pub covered: LogTip,
     pub bytes: Vec<u8>,
 }
+/// A revision range the store must never silently renumber across.
+///
+/// A lossy tail rollback can remove decisions that a watcher already observed.
+/// `from` is the last revision that survived, `to` is an upper bound on the
+/// highest revision the dropped records could have produced, and the sequence
+/// pair pins the gap to the exact log position so replay cannot apply it
+/// anywhere else.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryFork {
+    pub from: super::StoreRevision,
+    pub to: super::StoreRevision,
+    pub after_sequence: u64,
+    pub through_sequence: u64,
+}
+
 pub struct RecoveredLog {
     pub checkpoint: Option<RecoveredCheckpoint>,
     pub tip: LogTip,
     /// The writer term this handle holds; every later append must carry it.
     pub term: u64,
     pub records: Vec<Record>,
+    /// Persisted lossy-rollback boundaries. Empty for a clean recovery.
+    pub history_forks: Vec<HistoryFork>,
 }
 impl RecoveredLog {
     /// The append position this recovery hands to its writer.
@@ -343,9 +360,17 @@ pub(super) fn corrupt_log(message: impl Into<String>) -> Error {
 /// every log error already carries `Meta operation log: `, so appending the
 /// detail to a fresh copy would nest the prefix twice.
 pub(super) fn log_context(error: Error, context: impl std::fmt::Display) -> Error {
+    // System I/O failures keep their structured code: a permission error or an
+    // injected EIO is not evidence that the bytes are damaged, and a caller
+    // must not be told to restore a backup because of it. Other inner codes
+    // (for example canonical business validation) still collapse to the
+    // configuration-level log error, as before.
     let code = error.code();
     let detail = log_detail(&error);
-    if code == afs_error::STORAGE_FORMAT_INCOMPATIBLE || code == afs_error::META_LOG_CORRUPT {
+    if code == afs_error::STORAGE_FORMAT_INCOMPATIBLE
+        || code == afs_error::META_LOG_CORRUPT
+        || code.raw() & 0xffff_0000 == 0x0403_0000
+    {
         Error::coded(code, format!("{LOG_ERROR_PREFIX}{context}: {detail}"))
     } else {
         invalid_log(format!("{context}: {detail}"))
@@ -525,6 +550,46 @@ pub(super) fn decode_frame(
         envelope.term,
     ))
 }
+/// Integrity-check one candidate frame and return the sequence fields that
+/// describe its own predecessor. Used when a corrupted length prefix hides the
+/// real frame boundary: the candidate is trusted only after CRC, record hash and
+/// envelope identity all agree, and the caller still chains it through
+/// `decode_frame` with the synthesized tip.
+pub(super) fn verified_frame_head(
+    identity: StoreIdentity,
+    frame: &[u8],
+    limit: usize,
+) -> Result<(u64, u64, [u8; 32])> {
+    if frame.len() != frame_length(frame, limit)? {
+        return Err(invalid_log("incomplete/trailing frame"));
+    }
+    let crc_bytes: [u8; 4] = frame[4..8]
+        .try_into()
+        .map_err(|_| invalid_log("CRC width"))?;
+    if u32::from_be_bytes(crc_bytes)
+        != crc32c::crc32c_append(crc32c::crc32c(&frame[..4]), &frame[8..])
+    {
+        return Err(corrupt_log("frame CRC mismatch"));
+    }
+    let body_end = frame.len() - 32;
+    let payload = &frame[8..body_end];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"afs.meta.record.v3");
+    hasher.update(payload);
+    if frame[body_end..] != *hasher.finalize().as_bytes() {
+        return Err(corrupt_log("record hash mismatch"));
+    }
+    let (head, _) = postcard::take_from_bytes::<EnvelopeHead>(payload)
+        .map_err(|error| invalid_log(format!("decode envelope head: {error}")))?;
+    let (version, found, sequence, base_sequence, _, previous_hash) = head;
+    if version != VERSION || found != identity {
+        return Err(invalid_log(
+            "record format/identity mismatch in candidate frame",
+        ));
+    }
+    Ok((sequence, base_sequence, previous_hash))
+}
+
 pub(super) fn encode_batch(
     identity: StoreIdentity,
     cursor: LogCursor,
@@ -756,6 +821,7 @@ impl MetaLog for MemoryLog {
                 tip,
                 term: state.term,
                 records,
+                history_forks: Vec::new(),
             })
         })
     }

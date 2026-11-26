@@ -568,6 +568,7 @@ async fn recover<S: KvService>(
             tip,
             term,
             records,
+            history_forks: Vec::new(),
         },
         pointer,
         bytes,

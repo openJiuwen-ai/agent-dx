@@ -104,9 +104,17 @@ impl Store {
             }
             None => State::default(),
         };
+        let history_forks = recovered.history_forks;
         for record in recovered.records {
+            committed.bridge_history_fork(record.revision_before(), &history_forks);
             committed = committed.replay_record(&record)?;
         }
+        if let Some(to) = history_forks.iter().map(|fork| fork.to).max() {
+            // No post-fork record may exist yet; still serve above the lost
+            // range so a resynchronised cursor can never land back inside it.
+            committed.revision = committed.revision.max(to);
+        }
+        committed.history_forks = history_forks;
         committed.ensure_history_index()?;
         let mut recovered_tip = recovered.tip.at(recovered.term);
         // A lowered history budget cannot expose an over-budget authority.
