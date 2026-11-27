@@ -241,6 +241,7 @@ fn require_verified_node(node: &StoredNode, inspection: &pb::NodeUpgradeInspecti
 
 fn evidence(i: &pb::NodeUpgradeInspection, node: Option<&UpgradeNode>, id: &str) -> Value {
     json!({"task_id":i.task_id,"epoch":i.epoch,"node_id":id,
+        "observed_pod_uid":i.observed_pod_uid,
         "node_session_id":i.node_session_id,"pod_uid":node.map(|n| &n.pod_uid),"revision":i.revision,
         "phase":if i.phase=="quiescing" {"Quiescing"} else {i.phase.as_str()},
         "controllers":i.controllers,"holds":i.holds,"backends":i.backends,
@@ -3705,6 +3706,29 @@ pub(super) fn registration_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evidence_reports_observed_pod_uid_independently_of_task_binding() {
+        let inspection = pb::NodeUpgradeInspection {
+            observed_pod_uid: "pod-current".into(),
+            ..Default::default()
+        };
+        let unbound = evidence(&inspection, None, "node");
+        assert_eq!(unbound["observed_pod_uid"], "pod-current");
+        assert!(unbound["pod_uid"].is_null());
+
+        let binding = UpgradeNode {
+            pod_uid: "pod-bound".into(),
+            ..Default::default()
+        };
+        let bound = evidence(&inspection, Some(&binding), "node");
+        assert_eq!(bound["observed_pod_uid"], "pod-current");
+        assert_eq!(bound["pod_uid"], "pod-bound");
+
+        let missing = evidence(&pb::NodeUpgradeInspection::default(), None, "node");
+        assert_eq!(missing.get("observed_pod_uid"), Some(&json!("")));
+        assert!(missing["pod_uid"].is_null());
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
