@@ -2,8 +2,8 @@
 
 StatefulSet templates belong to IaC. This tool never writes them. A dry-run
 document is editable until its first apply seals plan_hash; journals are atomic
-JSON snapshots. An uncertain DELETE deliberately requires operator recovery,
-not an automatic retry or a fresh resourceVersion.
+JSON snapshots. Uncertain DELETEs retain their original UID/RV preconditions;
+abort restores only original Pods without an outstanding DELETE.
 """
 import argparse
 import contextlib
@@ -308,7 +308,7 @@ def instances(plan, name):
             page += 1
 
 
-def action(plan, path, key, name, action_name, **extra):
+def action(plan, path, key, name, action_name, *, check=True, **extra):
     journal = plan["journal"]
     pending = journal["operations"].get(key)
     if pending is None:
@@ -324,7 +324,8 @@ def action(plan, path, key, name, action_name, **extra):
         save(path, plan)
     if pending["done"]:
         return pending["result"]
-    check_template(plan)
+    if check:
+        check_template(plan)
     route = (PREFIX + "/tasks" if action_name == "begin" else
              f"{PREFIX}/tasks/{quote(plan['task_id'], safe='')}/{action_name}")
     result = http(plan["coordinator"], "POST", route, pending["body"])
@@ -476,6 +477,57 @@ def quiesce(plan, path, key, name):
     return result["permit_id"]
 
 
+def current_pod(plan, name):
+    try:
+        return kget(plan, "pod", name)
+    except RolloutError as error:
+        if getattr(error, "status", None) == 404 or "NotFound" in str(error):
+            return None
+        raise
+
+
+def resolve_delete(plan, path, name):
+    journal = plan["journal"]
+    state = journal["nodes"][name]
+    intent = state["pending_delete"]
+    conflicted = False
+    while True:
+        pod = current_pod(plan, name)
+        if (pod is None or pod["metadata"]["uid"] != intent["pod_uid"]
+                or pod["metadata"].get("deletionTimestamp")):
+            break  # Keep the server intent: replacement binding requires it.
+        check_pod(plan, pod, name)
+        rv = pod["metadata"]["resourceVersion"]
+        if rv != intent["pod_resource_version"]:
+            view = inspect(plan, name, pod)
+            attempt = state.get("delete_attempt", 0)
+            action(plan, path, f"{name}:revoke:{attempt}", name, "revoke-delete",
+                   pod_uid=intent["pod_uid"], node_session_id=view["node_session_id"],
+                   expected_delete_resource_version=intent["pod_resource_version"],
+                   pod_resource_version=rv)
+            # Publish cache invalidation and the new attempt together, even after lost replies.
+            state.pop("pending_delete")
+            for suffix in (":old-quiesce", ":delete-intent"):
+                journal["operations"].pop(name + suffix, None)
+            state.update(phase="evacuating", delete_attempt=attempt + 1)
+            save(path, plan)
+            return
+        if conflicted:
+            raise RolloutError(f"{name}: DELETE conflict unresolved; retaining original intent")
+        check_template(plan)
+        try:
+            kdelete_pod(plan, name, intent["pod_uid"], intent["pod_resource_version"])
+            break
+        except RemoteError as error:
+            if error.status == 404:
+                break
+            if error.status != 409:
+                raise
+            conflicted = True  # Re-GET before classifying a precondition conflict.
+    state["phase"] = "replacement"
+    save(path, plan)
+
+
 def upgrade_node(plan, path, name):
     """Single-node adapter: replace one Pod and return actual version/readiness."""
     journal = plan["journal"]
@@ -506,16 +558,14 @@ def upgrade_node(plan, path, name):
         save(path, plan)
     if state["phase"] == "delete_pending":
         intent = state["pending_delete"]
-        if intent["attempted"]:
-            raise RolloutError(f"{name}: uncertain DELETE; preserve intent/isolation for operator recovery")
-        action(plan, path, name + ":delete-intent", name, "quiesce", delete_intent=True,
-               permit_id=intent["permit_id"], pod_resource_version=intent["pod_resource_version"])
-        check_template(plan)
-        intent["attempted"] = True
-        save(path, plan)
-        kdelete_pod(plan, name, intent["pod_uid"], intent["pod_resource_version"])
-        state["phase"] = "replacement"
-        save(path, plan)
+        if not intent["attempted"]:
+            action(plan, path, name + ":delete-intent", name, "quiesce", delete_intent=True,
+                   permit_id=intent["permit_id"], pod_resource_version=intent["pod_resource_version"])
+            intent["attempted"] = True
+            save(path, plan)
+        resolve_delete(plan, path, name)
+        if state["phase"] == "evacuating":
+            return upgrade_node(plan, path, name)
     if state["phase"] == "replacement":
         while True:
             check_template(plan)
@@ -591,10 +641,8 @@ def upgrade_node(plan, path, name):
 
 def execute(plan, path, proceed):
     journal = plan["journal"]
-    # Never reconcile control actions after an uncertain Kubernetes DELETE.
-    for name, state in journal["nodes"].items():
-        if state["phase"] == "delete_pending" and state.get("pending_delete", {}).get("attempted"):
-            raise RolloutError(f"{name}: unresolved DELETE; retaining local intent and node isolation")
+    if journal["phase"] in ("aborting", "aborted"):
+        raise RolloutError("apply-pod cannot resume an aborting/aborted plan")
     check_template(plan)
     if journal["phase"] == "completed":
         return
@@ -643,6 +691,96 @@ def execute(plan, path, proceed):
     save(path, plan)
 
 
+def abort(plan, path):
+    journal = plan["journal"]
+    if journal["phase"] in ("completed", "aborted"):
+        return 0
+    route = f"{PREFIX}/tasks/{quote(plan['task_id'], safe='')}"
+    if journal["phase"] == "planned":
+        task = None
+        if "begin" in journal["operations"]:
+            try:
+                task = http(plan["coordinator"], "GET", route)
+            except RemoteError as error:
+                if error.status != 404:
+                    raise
+        if task is None:
+            journal["phase"] = "aborted"
+            save(path, plan)
+            return 0
+        if task["task_id"] != plan["task_id"] or task["epoch"] != plan["epoch"]:
+            raise RolloutError("Coordinator task identity changed")
+    journal["phase"] = "aborting"
+    save(path, plan)
+    action(plan, path, "abort:freeze", None, "abort", check=False, stage="freeze")
+    task = http(plan["coordinator"], "GET", route)
+    settled = ("Completed", "Cancelled", "Deferred")
+    journal["abort_errors"] = {}
+    for operation, entry in task["operations"].items():
+        if entry["phase"] in settled:
+            continue
+        try:
+            pending = journal["operations"]["migrate:" + operation]
+            # Replay only the original migration, bypassing the forward template guard.
+            body = dict(pending["body"], rollback=True)
+            while True:
+                http(plan["coordinator"], "POST", route + "/migrate", body)
+                observed = http(plan["coordinator"], "GET", route)
+                if observed["operations"][operation]["phase"] in settled:
+                    break
+                wait(plan, path, body["node_id"], [body["environment_id"]])
+        except (RolloutError, OSError, RuntimeError, KeyError) as error:
+            journal["abort_errors"][operation] = str(error)
+        save(path, plan)
+    task = http(plan["coordinator"], "GET", route)
+    unsettled = {op: entry for op, entry in task["operations"].items() if entry["phase"] not in settled}
+    journal["abort_errors"] = {op: message for op, message in journal["abort_errors"].items()
+                               if op in unsettled}
+    for environment, operation in list(journal["in_flight"].items()):
+        # Freeze prevents new admissions, so a locally recorded but absent operation cannot start.
+        if operation not in unsettled:
+            del journal["in_flight"][environment]
+    for original in plan["nodes"]:
+        name = original["node_id"]
+        state = journal["nodes"][name]
+        state.pop("reason", None)
+        if state["phase"] == "verified":
+            state["outcome"] = "already_upgraded"
+            continue
+        try:
+            pod = current_pod(plan, name)
+            state["observed_pod"] = None if pod is None else pod["metadata"]
+            if (state["phase"] == "replacement"
+                    or state.get("pending_delete", {}).get("attempted")):
+                raise RolloutError("delete_pending_or_replacement: allow replacement or inspect manually")
+            if pod is None or pod["metadata"]["uid"] != original["pod_uid"]:
+                raise RolloutError("original Pod UID absent/changed")
+            check_pod(plan, pod, name)
+            view = inspect(plan, name, pod)
+            if task["nodes"][name].get("delete_resource_version"):
+                raise RolloutError("server delete intent exists; original remains isolated")
+            restore_key = name + ":restore-original"
+            previous = journal["operations"].get(restore_key)
+            if previous and previous["body"]["node_session_id"] != view["node_session_id"]:
+                raise RolloutError("restore-original session changed; original remains isolated")
+            action(plan, path, restore_key, name, "abort", check=False,
+                   stage="restore-original", pod_uid=original["pod_uid"],
+                   node_session_id=view["node_session_id"])
+            state["outcome"] = "restored_original"
+        except (RolloutError, OSError, RuntimeError, KeyError) as error:
+            state.update(outcome="blocked", reason=str(error))
+        save(path, plan)
+    blocked = any(state.get("outcome") == "blocked" for state in journal["nodes"].values())
+    if not blocked and not unsettled:
+        # IaC independently owns template rollback; this CLI only closes the rollout task.
+        action(plan, path, "abort:finalize", None, "abort", check=False,
+               stage="finalize", template_restored=True)
+        journal.update(phase="aborted", waiting=None)
+        emit(sys.stdout, "如需回退 StatefulSet 模板请通过 IaC 操作")
+    save(path, plan)
+    return int(journal["phase"] != "aborted")
+
+
 def default_plan_path(task_id):
     return Path(task_id + ".json")
 
@@ -661,6 +799,8 @@ def main(argv=None):
     apply.add_argument("--proceed", action="store_true")
     status = commands.add_parser("status", description=HELP, help="Read local journal without cluster access")
     status.add_argument("--plan", type=Path, required=True)
+    stop = commands.add_parser("abort-pod", help="Restore undeleted original Pods and close the task")
+    stop.add_argument("--plan", type=Path, required=True)
     args = parser.parse_args(argv)
     plan = path = None
     try:
@@ -678,7 +818,7 @@ def main(argv=None):
                 raise RolloutError("--batch-size must be positive")
             plan = create_plan(args)
             path = default_plan_path(plan["task_id"])
-        if args.dry_run:
+        if args.command == "apply-pod" and args.dry_run:
             if plan is None:
                 plan = json.loads(path.read_text(encoding="utf-8"))
             validate_plan(plan)
@@ -693,14 +833,20 @@ def main(argv=None):
             plan["plan_hash"] = plan_hash(plan)
             save(path, plan)
             emit(sys.stdout, f"Plan: {path}")
+            result = 0
             try:
-                execute(plan, path, args.proceed)
+                if args.command == "abort-pod":
+                    result = abort(plan, path)
+                else:
+                    execute(plan, path, args.proceed)
             except (Exception, KeyboardInterrupt) as error:
                 plan["journal"]["last_error"] = str(error) or "interrupted"
                 save(path, plan)
+                if args.command == "abort-pod":
+                    emit(sys.stdout, json.dumps(plan["journal"], indent=2, sort_keys=True))
                 raise
             emit(sys.stdout, json.dumps(plan["journal"], indent=2, sort_keys=True))
-        return 0
+        return result
     except KeyboardInterrupt:
         emit(sys.stderr, "Interrupted; frozen journal retained")
         return 130

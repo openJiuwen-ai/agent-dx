@@ -46,6 +46,17 @@ class Cluster:
         self.pages = []
         self.task = None
         self.plan_path = None
+        self.lost = set()
+        self.delete_effects = []
+        self.sessions = {}
+        self.permits = 0
+        self.rollback_polls = 0
+
+    def reply(self, action, result):
+        if action in self.lost:
+            self.lost.remove(action)
+            raise OSError("lost " + action + " reply")
+        return copy.deepcopy(result)
 
     @staticmethod
     def pod(name, new=False):
@@ -73,6 +84,8 @@ class Cluster:
         if args[:2] == ["get", "pods"]:
             return {"items": copy.deepcopy(list(self.pods.values()))}
         if args[:2] == ["get", "pod"]:
+            if args[2] not in self.pods:
+                raise rollout.RemoteError(404, "NotFound", "Pod absent")
             pod = copy.deepcopy(self.pods[args[2]])
             if pod["metadata"]["uid"].endswith("-new") and self.boot_polls > 0:
                 self.boot_polls -= 1
@@ -87,11 +100,42 @@ class Cluster:
         intent = json.loads(self.plan_path.read_text())["journal"]["nodes"][name]["pending_delete"]
         assert pod_uid == intent["pod_uid"]
         assert resource_version == intent["pod_resource_version"]
-        assert intent["permit_id"] == "permit-old"
+        entry = self.task["nodes"][name]
+        assert intent["permit_id"] == entry["permit_id"]
+        assert entry["delete_resource_version"] == resource_version
         assert intent["attempted"]
         if self.delete_error:
             raise RuntimeError(self.delete_error)
-        self.pods[name] = self.pod(name, new=True)
+        effect = self.delete_effects.pop(0) if self.delete_effects else "replace"
+        if effect in ("timeout", "5xx"):
+            if effect == "5xx":
+                raise rollout.RemoteError(503, "Unavailable", "DELETE unavailable")
+            raise OSError("lost DELETE reply")
+        metadata = self.pods[name]["metadata"]
+        if effect.startswith("conflict-"):
+            if effect == "conflict-absent":
+                del self.pods[name]
+            elif effect == "conflict-new":
+                self.pods[name] = self.pod(name, new=True)
+            elif effect == "conflict-terminating":
+                metadata["deletionTimestamp"] = "2026-11-27T00:00:00Z"
+            raise rollout.RemoteError(409, "Conflict", "DELETE raced with Pod change")
+        if effect == "404":
+            del self.pods[name]
+            raise rollout.RemoteError(404, "NotFound", "Pod absent during DELETE")
+        if effect == "conflict":
+            metadata["resourceVersion"] = str(int(metadata["resourceVersion"]) + 1)
+            raise rollout.RemoteError(409, "Conflict", "RV changed")
+        if effect == "absent":
+            del self.pods[name]
+        elif effect == "terminating":
+            metadata["deletionTimestamp"] = "2026-11-27T00:00:00Z"
+        else:
+            assert metadata["uid"] == pod_uid
+            assert metadata["resourceVersion"] == resource_version
+            self.pods[name] = self.pod(name, new=True)
+        if effect in ("absent", "terminating", "lost-replace"):
+            raise OSError("lost DELETE reply")
         if self.replacement_error == "old-image":
             self.pods[name]["status"]["containerStatuses"][0]["imageID"] = OLD
         if self.replacement_error == "missing-status":
@@ -123,7 +167,8 @@ class Cluster:
                 phase = "normal"
             view = {"protocol_version": 3, "unknown": False, "strict_empty": bound,
                     "observed_pod_uid": pod["metadata"]["uid"],
-                    "node_session_id": name + ("-session-new" if new else "-session-old"),
+                    "node_session_id": self.sessions.get(
+                        name, name + ("-session-new" if new else "-session-old")),
                     "phase": phase,
                     "task_id": self.task["task_id"] if self.task else "", "epoch": 1,
                     "guarded_resume": True}
@@ -143,27 +188,48 @@ class Cluster:
             return {"revision": 1, "epoch": 1, "count": len(rows),
                     "instanceInfos": copy.deepcopy(rows[start:start + 1000])}
         if method == "GET":
+            if self.task is None:
+                raise rollout.RemoteError(404, "NotFound", "task absent")
             return copy.deepcopy(self.task)
         assert body["operation_id"]
         if path.endswith("/tasks"):
-            self.task = {"task_id": body["task_id"], "epoch": body["epoch"],
-                         "nodes": {node["node_id"]: dict(node, phase="pending") for node in body["nodes"]},
-                         "operations": {}, "phase": "Active"}
-            return copy.deepcopy(self.task)
+            if self.task is None:
+                self.task = {"task_id": body["task_id"], "epoch": body["epoch"],
+                             "nodes": {node["node_id"]: dict(
+                                 node, phase="pending", delete_resource_version=None, permit_id=None,
+                                 original_session_id=node["node_session_id"])
+                                 for node in body["nodes"]},
+                             "operations": {}, "phase": "Active"}
+            return self.reply("begin", self.task)
         assert body["task_id"] == self.task["task_id"]
         action = path.split("/")[-1]
         name = body.get("node_id")
+        if self.task["phase"] == "Aborted" and action == "abort":
+            return copy.deepcopy(self.task)
+        if self.task["phase"] == "Aborting" and action not in ("abort", "revoke-delete"):
+            assert action == "migrate" and body.get("rollback") is True
         if action == "prepare-node":
             if self.drift:
                 self.sts["status"]["updateRevision"] = "external-drift"
             self.task["nodes"][name]["phase"] = "evacuating"
         elif action == "migrate":
             self.migrations.append(copy.deepcopy(body))
+            op_id = body["operation_id"]
+            if self.task["phase"] == "Aborting":
+                assert op_id in self.task["operations"], "abort cannot start a migration"
+                if self.rollback_polls:
+                    self.rollback_polls -= 1
+                    return {"outcome": "pending", "completed": False}
             if self.capacity:
                 raise rollout.RemoteError(429, "ResourceExhausted", "no target")
-            op_id = body["operation_id"]
             if op_id in self.completed_ops:
                 return copy.deepcopy(self.completed_ops[op_id])
+            operation = self.task["operations"].setdefault(op_id, {
+                "environment_id": body["environment_id"], "source_node_id": name,
+                "target_node_id": "peer", "phase": "Transferring"})
+            if "migrate-pending" in self.lost:
+                self.lost.remove("migrate-pending")
+                raise OSError("lost pending migrate reply")
             if not any(row["instanceID"] == body["environment_id"] for row in self.instances[name]):
                 raise rollout.RemoteError(409, "Aborted", "source ownership mismatch")
             if self.busy_timeout and body["environment_id"] == "running":
@@ -172,30 +238,90 @@ class Cluster:
                 raise rollout.RemoteError(504, "DeadlineExceeded", "source remained busy")
             if self.busy and body["environment_id"] == "running":
                 self.busy -= 1
+                operation["phase"] = "Deferred"
                 return {"outcome": "deferred", "completed": False}
             self.instances[name] = [row for row in self.instances[name]
                                     if row["instanceID"] != body["environment_id"]]
             receipt = {"outcome": "completed", "completed": True}
             self.completed_ops[op_id] = receipt
+            operation["phase"] = "Completed"
             if self.lost_migrate:
                 self.lost_migrate = False
                 raise OSError("lost migrate reply")
             return copy.deepcopy(receipt)
         elif action == "quiesce":
+            entry = self.task["nodes"][name]
             new = body["pod_uid"].endswith("-new")
+            if body.get("delete_intent"):
+                if "before-delete-intent" in self.lost:
+                    self.lost.remove("before-delete-intent")
+                    raise OSError("delete intent not delivered")
+                assert body["permit_id"] == entry["permit_id"]
+                stored = entry["delete_resource_version"]
+                assert stored is None or stored == body["pod_resource_version"]
+                entry["delete_resource_version"] = body["pod_resource_version"]
+                return self.reply("delete-intent", {
+                    "strict_empty": True, "unknown": False, "permit_id": entry["permit_id"]})
+            if entry["pod_uid"] == body["pod_uid"] and entry["delete_resource_version"] is not None:
+                raise rollout.RemoteError(409, "Conflict", "delete intent exists")
             if new:
+                if entry["pod_uid"] != body["pod_uid"]:
+                    assert entry["phase"] == "quiescing"
+                    assert entry["delete_resource_version"] and entry["permit_id"]
                 assert body["node_session_id"].endswith("-session-new")
                 self.task["nodes"][name]["pod_uid"] = body["pod_uid"]
                 self.task["nodes"][name]["node_session_id"] = body["node_session_id"]
+                entry["delete_resource_version"] = None
                 self.task["nodes"][name]["phase"] = "quiescing"
                 if self.lost_replacement_quiesce:
                     self.lost_replacement_quiesce = False
                     raise OSError("lost replacement quiesce reply")
-            permit = "permit-new" if new else "permit-old"
-            if body.get("delete_intent"):
-                intent = json.loads(self.plan_path.read_text())["journal"]["nodes"][name]["pending_delete"]
-                assert intent["pod_resource_version"] == body["pod_resource_version"]
+            if new:
+                permit = "permit-new"
+            else:
+                self.permits += 1
+                permit = "permit-old-" + str(self.permits)
+            entry.update(phase="quiescing", permit_id=permit)
             return {"strict_empty": True, "unknown": False, "permit_id": permit}
+        elif action == "revoke-delete":
+            entry = self.task["nodes"][name]
+            assert body["pod_uid"] == entry["pod_uid"]
+            assert body["node_session_id"] == self.sessions.get(name, entry["node_session_id"])
+            expected = body["expected_delete_resource_version"]
+            assert expected and body["pod_resource_version"] != expected
+            if entry["delete_resource_version"] is not None:
+                assert entry["delete_resource_version"] == expected
+                entry.update(delete_resource_version=None, permit_id=None)
+            return self.reply("revoke-delete", self.task)
+        elif action == "abort":
+            stage = body["stage"]
+            if stage == "freeze":
+                self.task["phase"] = "Aborting"
+                for operation in self.task["operations"].values():
+                    if operation["phase"] in ("Prepared", "Deferring"):
+                        operation["phase"] = ("Cancelled" if operation["phase"] == "Prepared"
+                                              else "Deferred")
+            elif stage == "restore-original":
+                entry = self.task["nodes"][name]
+                assert self.task["phase"] == "Aborting"
+                if (entry["delete_resource_version"] is not None
+                        or body["pod_uid"] != name + "-old"
+                        or body["node_session_id"] != entry["original_session_id"]
+                        or any(op["phase"] not in ("Completed", "Cancelled", "Deferred")
+                               and name in (op["source_node_id"], op["target_node_id"])
+                               for op in self.task["operations"].values())):
+                    raise rollout.RemoteError(409, "Conflict", "original restore blocked")
+                entry["phase"] = "RestoredOriginal"
+            elif stage == "finalize":
+                assert body["template_restored"] is True
+                assert all(op["phase"] in ("Completed", "Cancelled", "Deferred")
+                           for op in self.task["operations"].values())
+                assert all(node["phase"] in ("verified", "pending", "RestoredOriginal")
+                           for node in self.task["nodes"].values())
+                self.task["phase"] = "Aborted"
+            else:
+                raise AssertionError(stage)
+            return self.reply(stage, self.task)
         elif action == "verify-node":
             assert body["permit_id"] == "permit-new"
             self.task["nodes"][name]["phase"] = "verified"
@@ -250,6 +376,311 @@ class RolloutTests(unittest.TestCase):
 
     def journal(self):
         return json.loads(self.path.read_text())["journal"]
+
+    def fresh_cluster(self):
+        self.path.unlink(missing_ok=True)
+        self.cluster = Cluster()
+        self.cluster.plan_path = self.path
+        self.stack.enter_context(patch.object(rollout, "kubectl", self.cluster.kubectl))
+        self.stack.enter_context(patch.object(rollout, "kdelete_pod", self.cluster.delete_pod))
+        self.stack.enter_context(patch.object(rollout, "http", self.cluster.http))
+
+    def resume(self, command="apply-pod", *args):
+        return self.cli(command, "--plan", str(self.path), *args)
+
+    def assert_no_patch(self):
+        self.assertFalse(any(call[0] == "kubectl" and "patch" in call[1]
+                             for call in self.cluster.calls))
+
+    def abort_stages(self):
+        return [call[2]["stage"] for call in self.actions("abort")]
+
+    def test_delete_lost_reply_gone_replaced_or_terminating(self):
+        for effect in ("absent", "lost-replace", "terminating"):
+            with self.subTest(effect=effect):
+                self.fresh_cluster()
+                self.cluster.delete_effects = [effect]
+                self.assertEqual(self.create(), 1)
+                count = len([call for call in self.cluster.calls if call[0] == "delete_pod"])
+                if effect == "lost-replace":
+                    self.assertEqual(self.resume(), 0)
+                else:
+                    with patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
+                        self.assertEqual(self.resume(), 130)
+                    self.assertEqual(self.journal()["nodes"]["adx-node-2"]["phase"], "replacement")
+                    self.assertEqual(len([call for call in self.cluster.calls
+                                          if call[0] == "delete_pod"]), count)
+                    self.cluster.pods["adx-node-2"] = self.cluster.pod("adx-node-2", new=True)
+                    self.assertEqual(self.resume(), 0)
+                self.assertEqual(len([call for call in self.cluster.calls
+                                      if call[0] == "delete_pod" and call[1] == "adx-node-2"]), 1)
+                self.assertFalse(self.actions("revoke-delete"))
+                self.assert_no_patch()
+
+    def test_delete_same_rv_replays_identical_preconditions(self):
+        self.cluster.delete_effects = ["timeout"]
+        self.assertEqual(self.create(), 1)
+        intent = self.journal()["nodes"]["adx-node-2"]["pending_delete"]
+        quiesces = len(self.actions("quiesce"))
+        self.assertEqual(self.resume(), 0)
+        deletes = [call for call in self.cluster.calls
+                   if call[0] == "delete_pod" and call[1] == "adx-node-2"]
+        self.assertEqual(len(deletes), 2)
+        self.assertEqual(deletes[0], deletes[1])
+        self.assertEqual(deletes[1][2:], (intent["pod_uid"], intent["pod_resource_version"]))
+        self.assertEqual(len(self.actions("quiesce")) - quiesces, 4)  # replacement + next node
+        self.assertFalse(self.actions("revoke-delete"))
+        self.assert_no_patch()
+
+    def test_delete_rv_changes_revoke_replay_and_fresh_authorizations(self):
+        self.cluster.delete_effects = ["timeout"]
+        self.assertEqual(self.create(), 1)
+        self.cluster.pods["adx-node-2"]["metadata"]["resourceVersion"] = "8"
+        self.cluster.lost.add("revoke-delete")
+        self.assertEqual(self.resume(), 1)
+        self.assertIsNone(self.cluster.task["nodes"]["adx-node-2"]["delete_resource_version"])
+        self.assertIn("pending_delete", self.journal()["nodes"]["adx-node-2"])
+        self.cluster.delete_effects = ["conflict", "replace"]
+        self.assertEqual(self.resume(), 0)
+        revokes = [call[2] for call in self.actions("revoke-delete")]
+        self.assertEqual(len(revokes), 3)
+        self.assertEqual(revokes[0], revokes[1])
+        self.assertNotEqual(revokes[1]["operation_id"], revokes[2]["operation_id"])
+        self.assertEqual([body["expected_delete_resource_version"] for body in revokes], ["7", "7", "8"])
+        self.assertEqual([body["pod_resource_version"] for body in revokes], ["8", "8", "9"])
+        intents = [call[2] for call in self.actions("quiesce")
+                   if call[2].get("delete_intent") and call[2]["node_id"] == "adx-node-2"]
+        self.assertEqual([body["pod_resource_version"] for body in intents], ["7", "8", "9"])
+        self.assertEqual(len({body["permit_id"] for body in intents}), 3)
+        self.assertEqual(len({body["operation_id"] for body in intents}), 3)
+        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["delete_attempt"], 2)
+        self.assert_no_patch()
+
+    def test_delete_uncertainty_remains_durable_on_repeated_failures(self):
+        self.cluster.delete_effects = ["timeout", "5xx"]
+        self.assertEqual(self.create(), 1)
+        before = self.journal()["nodes"]["adx-node-2"]["pending_delete"]
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["pending_delete"], before)
+        self.assertFalse(self.actions("revoke-delete"))
+        self.assertEqual(self.resume(), 0)
+
+    def test_abort_planned_without_begin_is_local(self):
+        self.assertEqual(self.create("--dry-run"), 0)
+        self.path.write_text(self.output.getvalue())
+        count = len(self.cluster.calls)
+        self.assertEqual(self.resume("abort-pod"), 0)
+        self.assertEqual(self.journal()["phase"], "aborted")
+        self.assertEqual(len(self.cluster.calls), count)
+        self.assertEqual(self.resume(), 1)
+
+    def test_abort_planned_lost_begin_reconciles_task_existence(self):
+        for exists in (True, False):
+            with self.subTest(exists=exists):
+                self.fresh_cluster()
+                self.cluster.lost.add("begin")
+                self.assertEqual(self.create(), 1)
+                self.assertEqual(self.journal()["phase"], "planned")
+                if not exists:
+                    self.cluster.task = None
+                before = len(self.cluster.calls)
+                self.assertEqual(self.resume("abort-pod"), 0)
+                self.assertEqual(self.journal()["phase"], "aborted")
+                self.assertTrue(any(call[0] == "GET" and "/tasks/" in call[1]
+                                    for call in self.cluster.calls[before:]))
+                self.assertEqual(self.abort_stages().count("freeze"), int(exists))
+                self.assertEqual(self.abort_stages().count("finalize"), int(exists))
+
+    def test_abort_running_settles_original_migration_and_restores_other_nodes(self):
+        self.cluster.pods["adx-node-30"] = self.cluster.pod("adx-node-30")
+        self.cluster.instances["adx-node-30"] = []
+        self.assertEqual(self.create("--confirm"), 0)
+        self.cluster.instances["adx-node-10"] = [row("running", "running")]
+        self.cluster.lost.add("migrate-pending")
+        self.assertEqual(self.resume("apply-pod", "--proceed"), 1)
+        original = self.cluster.migrations[-1]
+        self.assertEqual(self.resume("abort-pod"), 0)
+        rollback = self.cluster.migrations[-1]
+        self.assertEqual(rollback["operation_id"], original["operation_id"])
+        self.assertTrue(rollback["rollback"])
+        self.assertEqual(self.journal()["in_flight"], {})
+        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["outcome"], "already_upgraded")
+        for name in ("adx-node-10", "adx-node-30"):
+            self.assertEqual(self.journal()["nodes"][name]["outcome"], "restored_original")
+        self.assertEqual(self.abort_stages(), ["freeze", "restore-original", "restore-original", "finalize"])
+        count = len(self.cluster.calls)
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(self.resume("abort-pod"), 0)
+        self.assertEqual(len(self.cluster.calls), count)
+        self.assertIn("IaC", self.output.getvalue())
+        self.assert_no_patch()
+
+    def test_abort_paused_and_lost_stage_replies_replay(self):
+        for lost_stage in (None, "freeze", "restore-original", "finalize"):
+            with self.subTest(lost_stage=lost_stage):
+                self.fresh_cluster()
+                self.assertEqual(self.create("--confirm"), 0)
+                if lost_stage:
+                    self.cluster.lost.add(lost_stage)
+                    self.assertEqual(self.resume("abort-pod"), 1)
+                    self.assertEqual(self.journal()["phase"], "aborting")
+                    count = len(self.cluster.calls)
+                    self.assertEqual(self.resume(), 1)
+                    self.assertEqual(len(self.cluster.calls), count)
+                self.assertEqual(self.resume("abort-pod"), 0)
+                self.assertEqual(self.journal()["phase"], "aborted")
+                if lost_stage:
+                    calls = [call[2] for call in self.actions("abort") if call[2]["stage"] == lost_stage]
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(calls[0], calls[1])
+
+    def test_abort_ignores_iac_template_rollback(self):
+        self.assertEqual(self.create("--confirm"), 0)
+        self.cluster.sts["status"]["updateRevision"] = "old"
+        self.cluster.sts["spec"]["template"]["spec"]["containers"][0]["image"] = OLD
+        before = len(self.cluster.calls)
+        self.assertEqual(self.resume("abort-pod"), 0)
+        self.assertFalse(any(call[0] == "kubectl" and call[1][:2] == ["get", "statefulset"]
+                             for call in self.cluster.calls[before:]))
+
+    def test_abort_blocks_uncertain_delete_and_replacement_but_restores_peers(self):
+        for replacement in (False, True):
+            with self.subTest(replacement=replacement):
+                self.fresh_cluster()
+                if replacement:
+                    self.cluster.replacement_error = "old-image"
+                else:
+                    self.cluster.delete_effects = ["timeout"]
+                self.assertEqual(self.create(), 1)
+                before = len(self.cluster.calls)
+                self.assertEqual(self.resume("abort-pod"), 1)
+                journal = self.journal()
+                self.assertEqual(journal["phase"], "aborting")
+                node = journal["nodes"]["adx-node-2"]
+                self.assertEqual(node["outcome"], "blocked")
+                self.assertIn("delete_pending_or_replacement", node["reason"])
+                self.assertIn("observed_pod", node)
+                self.assertEqual(journal["nodes"]["adx-node-10"]["outcome"], "restored_original")
+                self.assertFalse(self.actions("revoke-delete"))
+                self.assertNotIn("finalize", self.abort_stages())
+                self.assertFalse(any(call[0] == "delete_pod" for call in self.cluster.calls[before:]))
+                self.assertEqual(self.cluster.task["nodes"]["adx-node-2"]["phase"], "quiescing")
+                self.assert_no_patch()
+
+    def test_abort_session_conflict_is_blocked_and_peers_restore(self):
+        self.cluster.instances["adx-node-2"] = [row("running", "running")]
+        self.cluster.capacity = True
+        with patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.create(), 130)
+        self.cluster.capacity = False
+        self.cluster.sessions["adx-node-2"] = "restarted-session"
+        self.assertEqual(self.resume("abort-pod"), 1)
+        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["outcome"], "blocked")
+        self.assertEqual(self.journal()["nodes"]["adx-node-10"]["outcome"], "restored_original")
+        self.assertNotIn("finalize", self.abort_stages())
+
+    def test_abort_completed_is_local(self):
+        self.assertEqual(self.create(), 0)
+        count = len(self.cluster.calls)
+        self.assertEqual(self.resume("abort-pod"), 0)
+        self.assertEqual(self.journal()["phase"], "completed")
+        self.assertEqual(len(self.cluster.calls), count)
+
+    def test_delete_conflict_rechecks_absence_uid_termination_and_unchanged_rv(self):
+        for effect in ("conflict-absent", "conflict-new", "conflict-terminating", "conflict-stale", "404"):
+            with self.subTest(effect=effect):
+                self.fresh_cluster()
+                self.cluster.delete_effects = ["timeout"]
+                self.assertEqual(self.create(), 1)
+                self.cluster.delete_effects = [effect]
+                if effect in ("conflict-absent", "conflict-terminating", "404"):
+                    with patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
+                        self.assertEqual(self.resume(), 130)
+                    self.assertEqual(self.journal()["nodes"]["adx-node-2"]["phase"], "replacement")
+                else:
+                    self.assertEqual(self.resume(), int(effect == "conflict-stale"))
+                self.assertFalse(self.actions("revoke-delete"))
+                deletes = [call for call in self.cluster.calls
+                           if call[0] == "delete_pod" and call[1] == "adx-node-2"]
+                self.assertEqual(len(deletes), 2)
+                self.assertEqual(deletes[0], deletes[1])
+                self.assert_no_patch()
+
+    def test_abort_unattempted_delete_restores_only_without_server_intent(self):
+        for delivered in (False, True):
+            with self.subTest(delivered=delivered):
+                self.fresh_cluster()
+                self.cluster.lost.add("delete-intent" if delivered else "before-delete-intent")
+                self.assertEqual(self.create(), 1)
+                self.assertFalse(self.journal()["nodes"]["adx-node-2"]["pending_delete"]["attempted"])
+                self.assertEqual(self.resume("abort-pod"), int(delivered))
+                outcome = self.journal()["nodes"]["adx-node-2"]["outcome"]
+                self.assertEqual(outcome, "blocked" if delivered else "restored_original")
+                self.assertFalse(any(call[0] == "delete_pod" for call in self.cluster.calls))
+                self.assert_no_patch()
+
+    def test_abort_polls_original_migration_until_server_settles(self):
+        self.cluster.instances["adx-node-2"] = [row("running", "running")]
+        self.cluster.lost.add("migrate-pending")
+        self.assertEqual(self.create(), 1)
+        self.cluster.rollback_polls = 1
+        self.cluster.sts["status"]["updateRevision"] = "iac-rollback"
+        self.assertEqual(self.resume("abort-pod"), 0)
+        rollback = [body for body in self.cluster.migrations if body.get("rollback")]
+        self.assertEqual(len(rollback), 2)
+        self.assertEqual(rollback[0], rollback[1])
+
+    def test_abort_unsettled_migration_blocks_source_but_restores_peer_then_retries(self):
+        self.cluster.instances["adx-node-2"] = [row("running", "running")]
+        self.cluster.lost.add("migrate-pending")
+        self.assertEqual(self.create(), 1)
+        self.cluster.capacity = True
+        self.assertEqual(self.resume("abort-pod"), 1)
+        self.assertTrue(self.journal()["abort_errors"])
+        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["outcome"], "blocked")
+        self.assertEqual(self.journal()["nodes"]["adx-node-10"]["outcome"], "restored_original")
+        self.assertNotIn("finalize", self.abort_stages())
+        self.cluster.capacity = False
+        self.assertEqual(self.resume("abort-pod"), 0)
+        self.assertEqual(self.journal()["abort_errors"], {})
+
+    def test_abort_freeze_settles_prepared_and_deferring_without_migrate_replay(self):
+        self.cluster.instances["adx-node-2"] = [row("running", "running")]
+        self.cluster.lost.add("migrate-pending")
+        self.assertEqual(self.create(), 1)
+        operation = self.cluster.migrations[-1]["operation_id"]
+        self.cluster.task["operations"][operation]["phase"] = "Prepared"
+        self.cluster.task["operations"]["deferring"] = {
+            "phase": "Deferring", "source_node_id": "adx-node-2", "target_node_id": "peer"}
+        count = len(self.cluster.migrations)
+        self.assertEqual(self.resume("abort-pod"), 0)
+        self.assertEqual(len(self.cluster.migrations), count)
+        self.assertEqual(self.cluster.task["operations"][operation]["phase"], "Cancelled")
+        self.assertEqual(self.cluster.task["operations"]["deferring"]["phase"], "Deferred")
+        self.assertFalse(self.journal()["in_flight"])
+
+    def test_abort_removes_local_in_flight_not_admitted_before_freeze(self):
+        self.cluster.instances["adx-node-2"] = [row("running", "running")]
+        self.cluster.capacity = True
+        with patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
+            self.assertEqual(self.create(), 130)
+        self.assertTrue(self.journal()["in_flight"])
+        self.assertEqual(self.resume("abort-pod"), 0)
+        self.assertFalse(self.journal()["in_flight"])
+        self.assertFalse(any(body.get("rollback") for body in self.cluster.migrations))
+
+    def test_abort_rechecks_session_after_cached_restore(self):
+        self.cluster.instances["adx-node-2"] = [row("running", "running")]
+        self.cluster.lost.add("migrate-pending")
+        self.assertEqual(self.create(), 1)
+        self.cluster.capacity = True
+        self.assertEqual(self.resume("abort-pod"), 1)
+        self.assertEqual(self.journal()["nodes"]["adx-node-10"]["outcome"], "restored_original")
+        self.cluster.sessions["adx-node-10"] = "restarted-session"
+        self.cluster.capacity = False
+        self.assertEqual(self.resume("abort-pod"), 1)
+        self.assertEqual(self.journal()["nodes"]["adx-node-10"]["outcome"], "blocked")
+        self.assertNotIn("finalize", self.abort_stages())
 
     def test_default_plan_and_automatic_batches(self):
         self.cluster.instances["adx-node-2"] = [row("paused", "paused"), row("running", "running")]
