@@ -203,8 +203,12 @@ def check_pod(plan, pod, name):
         raise RolloutError(f"{name}: controller owner UID mismatch")
 
 
-def inspect(plan, name, pod):
+def inspect(plan, name, pod, *, previous_session=None):
     view = http(plan["coordinator"], "GET", f"{PREFIX}/nodes/{quote(name, safe='')}/inspect")
+    if previous_session is not None and view.get("node_session_id") == previous_session:
+        # The catalog can still refer to the known original session during registration.
+        # It grants no authority for this new Pod and must not be bound or verified.
+        return None
     if (view.get("protocol_version") != 3 or view.get("unknown") is not False
             or not view.get("node_session_id")
             or view.get("observed_pod_uid") != pod["metadata"]["uid"]):
@@ -452,10 +456,12 @@ def pod_booting(pod):
     waiting = runtime.get("state", {}).get("waiting")
     if waiting and waiting.get("reason") in ("ContainerCreating", "PodInitializing"):
         return True
-    return "running" in runtime.get("state", {}) and runtime.get("ready") is False
+    # Admission isolation intentionally keeps a running replacement unready.
+    # It must be inspected and verified before the admission-based probe passes.
+    return False
 
 
-def running_version(plan, name, pod):
+def running_version(plan, name, pod, *, require_ready=True):
     expected = digest(plan["target_image"])
     declared = container(pod["spec"]["containers"])["image"]
     statuses = pod.get("status", {}).get("containerStatuses", [])
@@ -463,7 +469,9 @@ def running_version(plan, name, pod):
     actual = runtime.get("imageID", "unknown")
     if (declared != plan["target_image"] or pod["metadata"].get("labels", {}).get(
             "controller-revision-hash") != plan["update_revision"]
-            or expected not in actual.lower() or runtime.get("ready") is not True
+            or pod.get("status", {}).get("phase") != "Running"
+            or expected not in actual.lower()
+            or (require_ready and runtime.get("ready") is not True)
             or "running" not in runtime.get("state", {})):
         raise RolloutError(f"{name}: target={plan['target_image']} actual={actual} not ready/mismatched")
     return actual
@@ -585,16 +593,16 @@ def upgrade_node(plan, path, name):
                 wait(plan, path, name, [])
                 continue
             try:
-                view = inspect(plan, name, pod)
+                view = inspect(plan, name, pod, previous_session=original["node_session_id"])
             except RemoteError as error:
                 if error.status in (409, 503):
                     wait(plan, path, name, [])
                     continue
                 raise
-            if view["node_session_id"] == original["node_session_id"]:
+            if view is None:
                 wait(plan, path, name, [])
                 continue
-            actual = running_version(plan, name, pod)
+            actual = running_version(plan, name, pod, require_ready=False)
             bound = state.get("binding")
             phase = str(view.get("phase", "")).lower()
             if bound is None:
@@ -630,13 +638,20 @@ def upgrade_node(plan, path, name):
             journal["waiting"] = None
             save(path, plan)
             break
-    pod = kget(plan, "pod", name)
-    check_pod(plan, pod, name)
-    view = inspect(plan, name, pod)
-    if (pod["metadata"]["uid"] != state["binding"]["pod_uid"]
-            or view["node_session_id"] != state["binding"]["node_session_id"]):
-        raise RolloutError(f"{name}: verified binding changed")
-    return running_version(plan, name, pod), True
+    while True:
+        check_template(plan)
+        pod = kget(plan, "pod", name)
+        check_pod(plan, pod, name)
+        view = inspect(plan, name, pod)
+        if (pod["metadata"]["uid"] != state["binding"]["pod_uid"]
+                or view["node_session_id"] != state["binding"]["node_session_id"]):
+            raise RolloutError(f"{name}: verified binding changed")
+        running_version(plan, name, pod, require_ready=False)
+        if container(pod["status"]["containerStatuses"]).get("ready") is True:
+            journal["waiting"] = None
+            save(path, plan)
+            return running_version(plan, name, pod), True
+        wait(plan, path, name, [])
 
 
 def execute(plan, path, proceed):

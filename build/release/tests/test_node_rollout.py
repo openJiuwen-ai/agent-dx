@@ -51,6 +51,9 @@ class Cluster:
         self.sessions = {}
         self.permits = 0
         self.rollback_polls = 0
+        self.isolated_not_ready = False
+        self.readiness_after_verify = {}
+        self.registration_polls = 0
 
     def reply(self, action, result):
         if action in self.lost:
@@ -92,6 +95,15 @@ class Cluster:
                 pod["status"] = {"phase": "Pending", "containerStatuses": [{
                     "name": "runtime", "ready": False,
                     "state": {"waiting": {"reason": "ContainerCreating"}}, "imageID": ""}]}
+            elif pod["metadata"]["uid"].endswith("-new") and self.isolated_not_ready:
+                entry = self.task["nodes"][args[2]]
+                if entry["phase"] != "verified":
+                    pod["status"]["containerStatuses"][0]["ready"] = False
+                else:
+                    remaining = self.readiness_after_verify.setdefault(args[2], 2)
+                    if remaining:
+                        self.readiness_after_verify[args[2]] -= 1
+                        pod["status"]["containerStatuses"][0]["ready"] = False
             return pod
         raise AssertionError((args, kwargs))
 
@@ -172,6 +184,10 @@ class Cluster:
                     "phase": phase,
                     "task_id": self.task["task_id"] if self.task else "", "epoch": 1,
                     "guarded_resume": True}
+            if new and self.registration_polls:
+                self.registration_polls -= 1
+                view.update(node_session_id=name + "-session-old", observed_pod_uid=name + "-old")
+                return view
             error = self.replacement_error if new else self.source_error
             if error == "missing-uid":
                 view.pop("observed_pod_uid")
@@ -369,6 +385,49 @@ class RolloutTests(unittest.TestCase):
     def create(self, *args):
         with patch.object(rollout, "default_plan_path", return_value=self.path):
             return self.cli("apply-pod", "--coordinator", "http://coordinator", *args)
+
+    def test_isolated_replacement_verifies_before_admission_readiness_then_waits_ready(self):
+        self.cluster.isolated_not_ready = True
+        actual_wait = rollout.wait
+        waits = []
+
+        def bounded_wait(plan, path, name, environments):
+            verified = any(call[0] == "POST" and call[1].endswith("/verify-node")
+                           and call[2].get("node_id") == name for call in self.cluster.calls)
+            self.assertTrue(verified, "isolated replacement must verify before waiting for admission readiness")
+            waits.append(name)
+            self.assertLessEqual(len(waits), 4, "readiness should converge after verification")
+            return actual_wait(plan, path, name, environments)
+
+        with patch.object(rollout, "wait", bounded_wait):
+            self.assertEqual(self.create(), 0)
+        self.assertEqual(self.journal()["phase"], "completed")
+        self.assertEqual(len(waits), 4)
+        self.assertTrue(all(value == 0 for value in self.cluster.readiness_after_verify.values()))
+
+    def test_unready_replacement_still_rejects_new_session_uid_mismatch(self):
+        self.cluster.isolated_not_ready = True
+        self.cluster.replacement_error = "wrong-uid"
+        with patch.object(rollout, "wait", side_effect=AssertionError("hard UID mismatch must not wait")):
+            self.assertEqual(self.create(), 1)
+        self.assertEqual(self.actions("verify-node"), [])
+
+    def test_replacement_waits_for_known_original_session_then_verifies_fresh_session(self):
+        self.cluster.isolated_not_ready = True
+        self.cluster.registration_polls = 2
+        actual_wait = rollout.wait
+        waits = []
+
+        def bounded_wait(plan, path, name, environments):
+            waits.append(name)
+            self.assertLessEqual(len(waits), 6)
+            return actual_wait(plan, path, name, environments)
+
+        with patch.object(rollout, "wait", bounded_wait):
+            self.assertEqual(self.create(), 0)
+        self.assertEqual(self.journal()["phase"], "completed")
+        self.assertIsNone(self.journal()["waiting"])
+        self.assertEqual(len(waits), 6)
 
     def actions(self, action):
         return [call for call in self.cluster.calls if call[0] == "POST"
