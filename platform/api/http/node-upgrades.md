@@ -217,6 +217,16 @@ Completion requires source retirement or fenced durable stop evidence and target
 adoption. Periodic comparison remains available if a wake is unavailable.
 Shared checkpoint garbage collection retains its existing reference protection
 and is separate from execution cleanup.
+
+The Pod executor distinguishes container startup from admission readiness. A
+running replacement can remain Kubernetes-unready while registration correctly
+isolates it for the active task. The executor waits for the known original
+session to leave the catalog, then requires the fresh observed Pod UID, session,
+protocol, task/epoch, target image digest and controller revision before binding.
+It obtains the replacement's strict-empty permit and calls `verify-node` to
+restore admission before waiting for Kubernetes Ready. It does not advance the
+batch until Ready and the same verified binding are observed. New-session
+identity or protocol mismatches still stop execution even while unready.
 A `Published Failed` restore or a lost reply does not complete migration. Query
 the persisted receipt, then retry the migrate action with the same operation ID;
 sources are not deleted while any accepted operation remains unresolved.
