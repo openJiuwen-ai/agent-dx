@@ -40,6 +40,11 @@ only for business requests that have not been forwarded. Already forwarded
 requests are never automatically replayed. Preparing a source conflicts before
 pausing scheduling if an earlier durable resume remains accepted; let that resume
 settle, then retry the same upgrade task.
+Only an explicit external `EnsureRunning` request may create ordinary wake demand.
+Background resume scans and internal retries advance existing intents only. If
+an intent has disappeared, they exit idle without recreating it or counting it
+as a completed Running execution; the per-Environment lock wait shares the
+background attempt's bounded timeout.
 
 These guarantees require the source adxlet/Relay and Ingress to include the idle
 barriers and connection-lifetime changes, as well as the Coordinator wait behavior.
@@ -65,6 +70,13 @@ separate failure cases; this protocol does not promise transparent stream migrat
 Begin takes `task_id`, positive executor `epoch`, `namespace`, `daemonset_uid`,
 `target_image` fixed by SHA-256 digest, and `nodes` containing `node_id`,
 `pod_uid`, `node_session_id`. A task ID cannot be reused for another release.
+`daemonset_uid` is an opaque workload controller UID; it can also carry a
+StatefulSet UID without changing the field name or task storage schema.
+Node inspection always reports `observed_pod_uid` independently of the task's
+nullable `pod_uid` binding. It is the current adxlet process's trimmed
+`ADX_POD_UID` (Downward API `metadata.uid`), or an empty string when absent.
+It is kept only in memory, never reused from durable upgrade control, and does
+not replace the executor's Kubernetes owner, UID or image validation.
 Task queries do not reconcile operations. After an ambiguous result, retry the
 same operation ID to reconcile durable ownership and local progress.
 An Environment with an unsettled migration rejects another operation ID.

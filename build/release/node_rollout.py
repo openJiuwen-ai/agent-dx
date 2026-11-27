@@ -1,0 +1,715 @@
+"""Single-executor StatefulSet rollout using Coordinator v3 and kubectl only.
+
+StatefulSet templates belong to IaC. This tool never writes them. A dry-run
+document is editable until its first apply seals plan_hash; journals are atomic
+JSON snapshots. An uncertain DELETE deliberately requires operator recovery,
+not an automatic retry or a fresh resourceVersion.
+"""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import Request, urlopen
+import uuid
+
+
+STATEFULSET = "adx-node"
+CONTAINER = "runtime"
+PREFIX = "/v1/node-upgrades"
+HELP = ("Creation parameters only create new plans; --plan/--proceed strictly use "
+        "the frozen plan and never reread current kubeconfig or creation parameters.")
+
+
+class RolloutError(Exception):
+    """Safety check or recoverable control-plane failure; no later batch runs."""
+
+
+class RemoteError(RolloutError):
+    def __init__(self, status, code, message):
+        super().__init__(f"HTTP {status} {code}: {message}")
+        self.status = status
+        self.code = code
+
+
+def http(origin, method, path, body=None):
+    request = Request(origin.rstrip("/") + path, method=method,
+                      data=None if body is None else json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=660) as response:
+            return json.load(response)
+    except HTTPError as error:
+        try:
+            payload = json.load(error).get("error", {})
+        except (ValueError, AttributeError):
+            payload = {}
+        raise RemoteError(error.code, payload.get("code", "Unknown"),
+                          payload.get("message", str(error))) from error
+
+
+def kubectl(args, *, context=None, namespace=None, input=None, text=False):
+    command = ["kubectl"]
+    if context:
+        command += ["--context", context]
+    if namespace:
+        command += ["--namespace", namespace]
+    result = subprocess.run(command + args, input=input, text=True,
+                            capture_output=True, check=False, timeout=120)
+    if result.returncode:
+        raise RolloutError(f"kubectl failed: {result.stderr.strip()}")
+    return result.stdout.strip() if text else json.loads(result.stdout)
+
+
+@contextlib.contextmanager
+def plan_lock(path):
+    # The OS releases this lock on interruption. Never unlink a locked inode.
+    with open(str(path) + ".lock", "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0, os.SEEK_END)
+            if lock.tell() == 0:
+                lock.write(b"0")
+                lock.flush()
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise RolloutError("another executor holds the plan lock") from error
+        else:
+            import fcntl
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise RolloutError("another executor holds the plan lock") from error
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def save(path, plan):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=path.name + ".", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(plan, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        if os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def plan_hash(plan):
+    frozen = {key: value for key, value in plan.items() if key not in ("journal", "plan_hash")}
+    return hashlib.sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def digest(image):
+    match = re.fullmatch(r".+(@sha256:[0-9a-fA-F]{64})", image)
+    if not match:
+        raise RolloutError("IaC must pin runtime image to @sha256:<64 hex digits>")
+    return match[1].lower()
+
+
+def container(items):
+    matches = [item for item in items if item.get("name") == CONTAINER]
+    if len(matches) != 1:
+        raise RolloutError("exactly one runtime container required")
+    return matches[0]
+
+
+def template(sts):
+    if sts["spec"]["updateStrategy"].get("type") != "OnDelete":
+        raise RolloutError("adx-node StatefulSet must use OnDelete before rollout")
+    image = container(sts["spec"]["template"]["spec"]["containers"])["image"]
+    digest(image)
+    revision = sts["status"].get("updateRevision")
+    if not revision or not sts["metadata"].get("uid"):
+        raise RolloutError("StatefulSet UID and status.updateRevision required")
+    return image, revision
+
+
+def kget(plan, resource, name=None):
+    args = ["get", resource] + ([name] if name else []) + ["-o", "json"]
+    return kubectl(args, context=plan["context"], namespace=plan["namespace"])
+
+
+def kdelete_pod(plan, name, pod_uid, resource_version):
+    # kubectl delete --raw drops stdin; proxy preserves kubeconfig auth and sends JSON preconditions.
+    command = ["kubectl"]
+    if plan["context"]:
+        command += ["--context", plan["context"]]
+    command += ["proxy", "--address=127.0.0.1", "--port=0"]
+    proxy = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        line = proxy.stdout.readline() if proxy.stdout else ""
+        match = re.search(r"127\.0\.0\.1:(\d+)", line)
+        if not match:
+            stderr = proxy.stderr.read().strip() if proxy.stderr else ""
+            raise RolloutError(f"kubectl proxy failed: {stderr or line.strip()}")
+        origin = f"http://127.0.0.1:{match[1]}"
+        url = f"/api/v1/namespaces/{quote(plan['namespace'], safe='')}/pods/{quote(name, safe='')}"
+        options = {"apiVersion": "v1", "kind": "DeleteOptions",
+                   "preconditions": {"uid": pod_uid, "resourceVersion": resource_version}}
+        return http(origin, "DELETE", url, options)
+    finally:
+        proxy.terminate()
+        try:
+            proxy.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proxy.kill()
+            proxy.wait(timeout=5)
+
+
+def check_template(plan):
+    sts = kget(plan, "statefulset", STATEFULSET)
+    image, revision = template(sts)
+    if (sts["metadata"]["uid"] != plan["statefulset_uid"]
+            or revision != plan["update_revision"] or image != plan["target_image"]):
+        raise RolloutError("StatefulSet identity/template drift; refusing frozen-plan Pod deletion")
+
+
+def check_pod(plan, pod, name):
+    metadata = pod["metadata"]
+    if (metadata.get("name") != name or not metadata.get("uid")
+            or not metadata.get("resourceVersion") or metadata.get("deletionTimestamp")):
+        raise RolloutError(f"{name}: missing identity or terminating Pod")
+    owners = [owner for owner in metadata.get("ownerReferences", []) if owner.get("controller")]
+    if len(owners) != 1 or any(owners[0].get(key) != value for key, value in {
+            "kind": "StatefulSet", "name": STATEFULSET, "uid": plan["statefulset_uid"]}.items()):
+        raise RolloutError(f"{name}: controller owner UID mismatch")
+
+
+def inspect(plan, name, pod):
+    view = http(plan["coordinator"], "GET", f"{PREFIX}/nodes/{quote(name, safe='')}/inspect")
+    if (view.get("protocol_version") != 3 or view.get("unknown") is not False
+            or not view.get("node_session_id")
+            or view.get("observed_pod_uid") != pod["metadata"]["uid"]):
+        raise RolloutError(f"{name}: unknown inspection, protocol or observed_pod_uid mismatch")
+    return view
+
+
+def capabilities(plan):
+    view = http(plan["coordinator"], "GET", PREFIX + "/capabilities")
+    if (view.get("version") != 2 or view.get("node_protocol_version") != 3
+            or view.get("migrate_deferral") is not True):
+        raise RolloutError("Coordinator capability v2 / node protocol v3 / migrate_deferral required")
+
+
+def create_plan(args):
+    if not args.coordinator:
+        raise RolloutError("--coordinator or ADX_COORDINATOR required for a new plan")
+    origin = urlsplit(args.coordinator)
+    if (origin.scheme not in ("http", "https") or not origin.netloc
+            or origin.query or origin.fragment or origin.path not in ("", "/")):
+        raise RolloutError("coordinator must be an HTTP(S) origin URL")
+    context = args.context or kubectl(["config", "current-context"], text=True)
+    namespace = args.namespace
+    if not namespace:
+        config = kubectl(["config", "view", "--minify", "-o", "json"], context=context)
+        namespace = config["contexts"][0]["context"].get("namespace", "default")
+    plan = {"context": context, "namespace": namespace, "coordinator": args.coordinator.rstrip("/"),
+            "statefulset": STATEFULSET, "container": CONTAINER}
+    sts = kget(plan, "statefulset", STATEFULSET)
+    image, revision = template(sts)
+    plan.update(statefulset_uid=sts["metadata"]["uid"], target_image=image, update_revision=revision)
+    pods = []
+    for pod in kget(plan, "pods")["items"]:
+        name = pod["metadata"]["name"]
+        owned = any(owner.get("uid") == plan["statefulset_uid"]
+                    for owner in pod["metadata"].get("ownerReferences", []))
+        if not owned and not name.startswith(STATEFULSET + "-"):
+            continue
+        if not re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", name):
+            raise RolloutError(f"noncanonical ordinal Pod name: {name}")
+        check_pod(plan, pod, name)
+        pods.append(pod)
+    if not pods:
+        raise RolloutError("no adx-node ordinal Pods discovered")
+    pods.sort(key=lambda pod: int(pod["metadata"]["name"].rsplit("-", 1)[1]))
+    capabilities(plan)
+    nodes = []
+    for pod in pods:
+        name = pod["metadata"]["name"]
+        view = inspect(plan, name, pod)
+        if view.get("guarded_resume") is not True:
+            raise RolloutError(f"{name}: guarded_resume required for bounded capacity deferral")
+        nodes.append({"node_id": name, "pod_uid": pod["metadata"]["uid"],
+                      "node_session_id": view["node_session_id"]})
+    names = [node["node_id"] for node in nodes]
+    batches = [names[:1]] + [names[index:index + args.batch_size]
+                            for index in range(1, len(names), args.batch_size)]
+    plan.update(task_id="rollout-" + uuid.uuid4().hex, epoch=1, nodes=nodes, batches=batches,
+                confirm_after_batches=[1] if args.confirm else [], plan_hash=None,
+                journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [],
+                         "nodes": {name: {"phase": "pending"} for name in names},
+                         "operations": {}, "in_flight": {}, "waiting": None})
+    return plan
+
+
+def validate_plan(plan):
+    if (plan["statefulset"] != STATEFULSET or plan["container"] != CONTAINER
+            or not isinstance(plan["epoch"], int) or plan["epoch"] <= 0):
+        raise RolloutError("invalid frozen rollout identity")
+    digest(plan["target_image"])
+    names = [node["node_id"] for node in plan["nodes"]]
+    flattened = [name for batch in plan["batches"] for name in batch]
+    if (not names or len(set(names)) != len(names) or sorted(flattened) != sorted(names)
+            or any(not batch for batch in plan["batches"])
+            or any(not re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", name) for name in names)
+            or any(not isinstance(index, int) or not 1 <= index <= len(plan["batches"])
+                   for index in plan["confirm_after_batches"])):
+        raise RolloutError("invalid batch partition or confirmation policy")
+    actual = plan_hash(plan)
+    if plan["plan_hash"] is not None and plan["plan_hash"] != actual:
+        raise RolloutError("frozen plan_hash mismatch")
+    if plan["plan_hash"] is None and plan["journal"]["phase"] != "planned":
+        raise RolloutError("an active journal cannot be resealed")
+    if len(plan["journal"]["in_flight"]) > 2:
+        raise RolloutError("in_flight exceeds two operations")
+
+
+def instances(plan, name):
+    while True:
+        rows, page, snapshot = [], 1, None
+        while True:
+            query = urlencode({"node_id": name, "page": page, "page_size": 1000})
+            result = http(plan["coordinator"], "GET", "/instance-manager/query-tenant-instances?" + query)
+            version = (result["epoch"], result["revision"])
+            if snapshot is not None and version != snapshot:
+                break
+            snapshot = version
+            rows.extend(result["instanceInfos"])
+            if page * 1000 >= result["count"]:
+                return rows
+            page += 1
+
+
+def action(plan, path, key, name, action_name, **extra):
+    journal = plan["journal"]
+    pending = journal["operations"].get(key)
+    if pending is None:
+        body = {"task_id": plan["task_id"], "epoch": plan["epoch"],
+                "operation_id": uuid.uuid4().hex}
+        if name is not None:
+            binding = journal["nodes"][name].get("binding") or next(
+                node for node in plan["nodes"] if node["node_id"] == name)
+            body.update(binding)
+        body.update(extra)
+        pending = {"body": body, "action": action_name, "done": False}
+        journal["operations"][key] = pending
+        save(path, plan)
+    if pending["done"]:
+        return pending["result"]
+    check_template(plan)
+    route = (PREFIX + "/tasks" if action_name == "begin" else
+             f"{PREFIX}/tasks/{quote(plan['task_id'], safe='')}/{action_name}")
+    result = http(plan["coordinator"], "POST", route, pending["body"])
+    pending.update(done=True, result=result)
+    save(path, plan)
+    return result
+
+
+def emit(stream, text):
+    stream.write(text + "\n")
+    stream.flush()
+
+
+def wait(plan, path, name, environments):
+    plan["journal"]["waiting"] = {"node_id": name, "environments": environments}
+    save(path, plan)
+    emit(sys.stdout, f"Waiting on node {name}, Environments: {', '.join(environments) or 'replacement'}")
+    time.sleep(2)
+
+
+def migrate(plan, path, name, item):
+    journal = plan["journal"]
+    environment = item["instanceID"]
+    operation = journal["in_flight"].get(environment)
+    if operation is None:
+        if len(journal["in_flight"]) >= 2:
+            raise RolloutError("two unsettled migrations; refusing new operation")
+        operation = uuid.uuid4().hex
+        key = "migrate:" + operation
+        binding = journal["nodes"][name].get("binding") or next(
+            node for node in plan["nodes"] if node["node_id"] == name)
+        body = {"task_id": plan["task_id"], "epoch": plan["epoch"],
+                "operation_id": operation, "environment_id": environment,
+                "defer_on_capacity": True,
+                "expected_source_generation": item["generation"],
+                "expected_source_revision": item["revision"]}
+        body.update(binding)
+        # Persist in_flight index and full operation body in one atomic snapshot.
+        journal["in_flight"][environment] = operation
+        journal["operations"][key] = {"body": body, "action": "migrate", "done": False}
+        save(path, plan)
+    else:
+        key = "migrate:" + operation
+    try:
+        result = action(plan, path, key, name, "migrate", environment_id=environment,
+                        operation_id=operation, defer_on_capacity=True,
+                        expected_source_generation=item["generation"],
+                        expected_source_revision=item["revision"])
+    except RemoteError as error:
+        if error.status in (429, 503, 504) or error.code in (
+                "ResourceExhausted", "Unavailable", "DeadlineExceeded"):
+            # Retain in_flight operation_id so busy idle-wait or capacity exhaustion replays safely.
+            wait(plan, path, name, [environment])
+            return False
+        raise
+    settled = ((result.get("outcome") == "deferred" and result.get("completed") is False)
+               or (result.get("outcome") == "completed" and result.get("completed") is True))
+    if not settled:
+        # A 200 with unknown progress is not a settled receipt. Replay the action.
+        journal["operations"][key]["done"] = False
+        save(path, plan)
+        raise RolloutError(f"{name}/{environment}: unresolved migration response")
+    del journal["in_flight"][environment]
+    save(path, plan)
+    if result["outcome"] == "deferred":
+        wait(plan, path, name, [environment])
+        return False
+    return True
+
+
+def evacuate(plan, path, name):
+    journal = plan["journal"]
+    while True:
+        check_template(plan)
+        rows = instances(plan, name)
+        by_id = {item["instanceID"]: item for item in rows}
+        # Replay unsettled non-running (or vanished) operations first; a busy Running
+        # operation keeps its slot while Paused Environments migrate in the second slot.
+        replayed = False
+        for environment, operation in list(journal["in_flight"].items()):
+            body = journal["operations"]["migrate:" + operation]["body"]
+            if body["node_id"] != name:
+                raise RolloutError("unsettled migration belongs to another node")
+            current = by_id.get(environment)
+            if current is not None and current["status"].lower() == "running":
+                continue
+            item = current or {"instanceID": environment,
+                               "generation": body["expected_source_generation"],
+                               "revision": body["expected_source_revision"]}
+            replayed = migrate(plan, path, name, item) or replayed
+        if replayed:
+            continue  # Re-scan from page 1 so migrated Environments are not re-dispatched.
+        if not rows and not journal["in_flight"]:
+            journal["waiting"] = None
+            save(path, plan)
+            return
+        paused = [item for item in rows if item["status"].lower() == "paused"]
+        moved = False
+        for item in paused:
+            if len(journal["in_flight"]) >= 2 and item["instanceID"] not in journal["in_flight"]:
+                break
+            moved = migrate(plan, path, name, item) or moved
+        if moved:
+            continue  # Rescan page 1 after migration, before touching Running work.
+        running_in_flight = [env for env in journal["in_flight"] if env in by_id]
+        if running_in_flight:
+            migrate(plan, path, name, by_id[running_in_flight[0]])
+            continue
+        running = next((item for item in rows if item["status"].lower() == "running"), None)
+        if running:
+            migrate(plan, path, name, running)
+        else:
+            wait(plan, path, name, [item["instanceID"] for item in rows])
+
+
+def pod_booting(pod):
+    phase = pod.get("status", {}).get("phase")
+    if phase == "Pending":
+        return True
+    statuses = pod.get("status", {}).get("containerStatuses")
+    if not statuses:
+        return False
+    runtime = container(statuses)
+    waiting = runtime.get("state", {}).get("waiting")
+    if waiting and waiting.get("reason") in ("ContainerCreating", "PodInitializing"):
+        return True
+    return "running" in runtime.get("state", {}) and runtime.get("ready") is False
+
+
+def running_version(plan, name, pod):
+    expected = digest(plan["target_image"])
+    declared = container(pod["spec"]["containers"])["image"]
+    statuses = pod.get("status", {}).get("containerStatuses", [])
+    runtime = container(statuses)
+    actual = runtime.get("imageID", "unknown")
+    if (declared != plan["target_image"] or pod["metadata"].get("labels", {}).get(
+            "controller-revision-hash") != plan["update_revision"]
+            or expected not in actual.lower() or runtime.get("ready") is not True
+            or "running" not in runtime.get("state", {})):
+        raise RolloutError(f"{name}: target={plan['target_image']} actual={actual} not ready/mismatched")
+    return actual
+
+
+def quiesce(plan, path, key, name):
+    result = action(plan, path, key, name, "quiesce")
+    if (result.get("strict_empty") is not True or result.get("unknown") is not False
+            or not result.get("permit_id")):
+        raise RolloutError(f"{name}: no strict empty permit")
+    return result["permit_id"]
+
+
+def upgrade_node(plan, path, name):
+    """Single-node adapter: replace one Pod and return actual version/readiness."""
+    journal = plan["journal"]
+    state = journal["nodes"][name]
+    original = next(node for node in plan["nodes"] if node["node_id"] == name)
+    if state["phase"] == "pending":
+        pod = kget(plan, "pod", name)
+        check_pod(plan, pod, name)
+        view = inspect(plan, name, pod)
+        if (pod["metadata"]["uid"] != original["pod_uid"]
+                or view["node_session_id"] != original["node_session_id"]):
+            raise RolloutError(f"{name}: frozen source identity changed")
+        # prepare-node, not drain-node: the last source may migrate to verified peers.
+        action(plan, path, name + ":prepare", name, "prepare-node")
+        state["phase"] = "evacuating"
+        save(path, plan)
+    if state["phase"] == "evacuating":
+        evacuate(plan, path, name)
+        permit = quiesce(plan, path, name + ":old-quiesce", name)
+        pod = kget(plan, "pod", name)
+        check_pod(plan, pod, name)
+        if pod["metadata"]["uid"] != original["pod_uid"]:
+            raise RolloutError(f"{name}: original Pod UID changed before delete intent")
+        state["pending_delete"] = {"pod_uid": original["pod_uid"],
+                                   "pod_resource_version": pod["metadata"]["resourceVersion"],
+                                   "permit_id": permit, "attempted": False}
+        state["phase"] = "delete_pending"
+        save(path, plan)
+    if state["phase"] == "delete_pending":
+        intent = state["pending_delete"]
+        if intent["attempted"]:
+            raise RolloutError(f"{name}: uncertain DELETE; preserve intent/isolation for operator recovery")
+        action(plan, path, name + ":delete-intent", name, "quiesce", delete_intent=True,
+               permit_id=intent["permit_id"], pod_resource_version=intent["pod_resource_version"])
+        check_template(plan)
+        intent["attempted"] = True
+        save(path, plan)
+        kdelete_pod(plan, name, intent["pod_uid"], intent["pod_resource_version"])
+        state["phase"] = "replacement"
+        save(path, plan)
+    if state["phase"] == "replacement":
+        while True:
+            check_template(plan)
+            try:
+                pod = kget(plan, "pod", name)
+            except RolloutError as error:
+                if "NotFound" not in str(error):
+                    raise
+                wait(plan, path, name, [])
+                continue
+            if (pod["metadata"]["uid"] == original["pod_uid"]
+                    or pod["metadata"].get("deletionTimestamp")):
+                wait(plan, path, name, [])
+                continue
+            check_pod(plan, pod, name)
+            if pod_booting(pod):
+                wait(plan, path, name, [])
+                continue
+            try:
+                view = inspect(plan, name, pod)
+            except RemoteError as error:
+                if error.status in (409, 503):
+                    wait(plan, path, name, [])
+                    continue
+                raise
+            if view["node_session_id"] == original["node_session_id"]:
+                wait(plan, path, name, [])
+                continue
+            actual = running_version(plan, name, pod)
+            bound = state.get("binding")
+            phase = str(view.get("phase", "")).lower()
+            if bound is None:
+                # Before replacement quiesce binds the new session, GET /inspect reports
+                # strict_empty=false by design; second quiesce enforces strict_empty=true.
+                if (phase != "isolated"
+                        or view.get("task_id") != plan["task_id"]
+                        or view.get("epoch") != plan["epoch"]):
+                    raise RolloutError(f"{name}: replacement is not isolated for this rollout task")
+                state["binding"] = {"node_id": name, "pod_uid": pod["metadata"]["uid"],
+                                    "node_session_id": view["node_session_id"]}
+                state["actual_version"] = actual
+                save(path, plan)
+            else:
+                if (pod["metadata"]["uid"] != bound["pod_uid"]
+                        or view["node_session_id"] != bound["node_session_id"]
+                        or view.get("task_id") != plan["task_id"]
+                        or view.get("epoch") != plan["epoch"]
+                        or phase not in ("isolated", "quiescing", "verified")):
+                    raise RolloutError(f"{name}: replacement identity or phase mismatch on resume")
+                state["actual_version"] = actual
+                save(path, plan)
+            # This second quiesce binds the replacement and issues its fresh permit; if
+            # verify-node already succeeded server-side before a lost reply, replay verify-node.
+            verify_key = name + ":verify"
+            if phase == "verified" and verify_key in journal["operations"]:
+                permit = journal["operations"][verify_key]["body"]["permit_id"]
+            else:
+                permit = quiesce(plan, path, name + ":replacement-quiesce", name)
+            action(plan, path, verify_key, name, "verify-node", permit_id=permit)
+            state["phase"] = "verified"
+            state.pop("pending_delete", None)
+            journal["waiting"] = None
+            save(path, plan)
+            break
+    pod = kget(plan, "pod", name)
+    check_pod(plan, pod, name)
+    view = inspect(plan, name, pod)
+    if (pod["metadata"]["uid"] != state["binding"]["pod_uid"]
+            or view["node_session_id"] != state["binding"]["node_session_id"]):
+        raise RolloutError(f"{name}: verified binding changed")
+    return running_version(plan, name, pod), True
+
+
+def execute(plan, path, proceed):
+    journal = plan["journal"]
+    # Never reconcile control actions after an uncertain Kubernetes DELETE.
+    for name, state in journal["nodes"].items():
+        if state["phase"] == "delete_pending" and state.get("pending_delete", {}).get("attempted"):
+            raise RolloutError(f"{name}: unresolved DELETE; retaining local intent and node isolation")
+    check_template(plan)
+    if journal["phase"] == "completed":
+        return
+    if journal["phase"] == "awaiting_confirmation":
+        if not proceed:
+            return
+        journal["confirmed_batches"].append(journal["current_batch"])
+        journal["phase"] = "running"
+        save(path, plan)
+    elif proceed:
+        raise RolloutError("--proceed requires a paused confirmation batch")
+    capabilities(plan)
+    if journal["phase"] == "planned":
+        # The management API calls this daemonset_uid even for a StatefulSet owner.
+        action(plan, path, "begin", None, "begin", namespace=plan["namespace"],
+               daemonset_uid=plan["statefulset_uid"], target_image=plan["target_image"], nodes=plan["nodes"])
+        journal["phase"] = "running"
+        save(path, plan)
+    else:
+        # GET is evidence only. Pending actions are always replayed with their original ID.
+        task = http(plan["coordinator"], "GET", f"{PREFIX}/tasks/{quote(plan['task_id'], safe='')}")
+        if task["task_id"] != plan["task_id"] or task["epoch"] != plan["epoch"]:
+            raise RolloutError("Coordinator task identity changed")
+    for index in range(journal["current_batch"], len(plan["batches"])):
+        batch = plan["batches"][index]
+        for name in batch:
+            journal["active_node"] = name
+            save(path, plan)
+            check_template(plan)
+            actual, ready = upgrade_node(plan, path, name)
+            if not ready or digest(plan["target_image"]) not in actual.lower():
+                raise RolloutError(f"{name}: target={plan['target_image']} actual={actual}")
+        # Recheck the entire batch before any next-batch instruction.
+        for name in batch:
+            upgrade_node(plan, path, name)
+        journal["current_batch"] = index + 1
+        if (index + 1 in plan["confirm_after_batches"]
+                and index + 1 not in journal["confirmed_batches"]):
+            journal["phase"] = "awaiting_confirmation"
+            save(path, plan)
+            return
+        save(path, plan)
+    action(plan, path, "complete", None, "complete")
+    journal["phase"] = "completed"
+    journal["waiting"] = None
+    save(path, plan)
+
+
+def default_plan_path(task_id):
+    return Path(task_id + ".json")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=HELP)
+    commands = parser.add_subparsers(dest="command", required=True)
+    apply = commands.add_parser("apply-pod", description=HELP, help="Create or resume a Pod rollout")
+    apply.add_argument("--coordinator", default=os.environ.get("ADX_COORDINATOR"))
+    apply.add_argument("--context")
+    apply.add_argument("--namespace")
+    apply.add_argument("--batch-size", type=int, default=1)
+    apply.add_argument("--confirm", action="store_true")
+    apply.add_argument("--plan", type=Path)
+    apply.add_argument("--dry-run", action="store_true")
+    apply.add_argument("--proceed", action="store_true")
+    status = commands.add_parser("status", description=HELP, help="Read local journal without cluster access")
+    status.add_argument("--plan", type=Path, required=True)
+    args = parser.parse_args(argv)
+    plan = path = None
+    try:
+        if args.command == "status":
+            plan = json.loads(args.plan.read_text(encoding="utf-8"))
+            validate_plan(plan)
+            emit(sys.stdout, json.dumps(plan["journal"], indent=2, sort_keys=True))
+            return 0
+        if args.plan:
+            path = args.plan
+        else:
+            if args.proceed:
+                raise RolloutError("--proceed requires --plan")
+            if args.batch_size <= 0:
+                raise RolloutError("--batch-size must be positive")
+            plan = create_plan(args)
+            path = default_plan_path(plan["task_id"])
+        if args.dry_run:
+            if plan is None:
+                plan = json.loads(path.read_text(encoding="utf-8"))
+            validate_plan(plan)
+            emit(sys.stdout, json.dumps(plan, indent=2, sort_keys=True))
+            return 0
+        with plan_lock(path):
+            if plan is None:
+                plan = json.loads(path.read_text(encoding="utf-8"))
+            elif path.exists():
+                raise RolloutError(f"plan already exists: {path}")
+            validate_plan(plan)
+            plan["plan_hash"] = plan_hash(plan)
+            save(path, plan)
+            emit(sys.stdout, f"Plan: {path}")
+            try:
+                execute(plan, path, args.proceed)
+            except (Exception, KeyboardInterrupt) as error:
+                plan["journal"]["last_error"] = str(error) or "interrupted"
+                save(path, plan)
+                raise
+            emit(sys.stdout, json.dumps(plan["journal"], indent=2, sort_keys=True))
+        return 0
+    except KeyboardInterrupt:
+        emit(sys.stderr, "Interrupted; frozen journal retained")
+        return 130
+    except (RolloutError, OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+        name = plan.get("journal", {}).get("active_node", "preflight") if plan else "preflight"
+        target = plan.get("target_image", "unknown") if plan else "unknown"
+        emit(sys.stderr, f"Stopped: node={name} target={target} actual=unknown: {error}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
