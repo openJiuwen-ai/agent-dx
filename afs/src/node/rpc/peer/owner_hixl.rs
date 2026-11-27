@@ -19,13 +19,16 @@ use super::hixl::{
     bind_engines, connect_lanes, engine_transport_parameters, lane_is_valid, least_used_lane,
     remaining,
 };
-use crate::config::DataMode;
+use crate::config::{
+    DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_SESSIONS_PER_HOME,
+    MAX_OWNERFS_HIXL_SLOTS_PER_POOL,
+};
 use crate::node::data_plane::hixl::{
     Completion, HixlMetrics, Operation, ReadWindow, SlotChecksum, TransferRuntime,
     checked_slot_length, observe_optional, read_batch,
 };
 use crate::node::rpc::OwnerRpcMetrics;
-use crate::node::rpc::hixl::{HIXL_PROTOCOL_VERSION, is_unsupported};
+use crate::node::rpc::hixl::is_unsupported;
 use afs_protocol::node_data::{
     HixlLane, HixlReleaseOutcome, OwnerCloseHixlRequest, OwnerHandle, OwnerHixlSlot,
     OwnerNegotiateHixlReply, OwnerNegotiateHixlRequest, OwnerPrepareBatchHixlReply,
@@ -55,8 +58,6 @@ const HOME_POOL_IDLE: Duration = Duration::from_secs(60);
 const PREPARE_ATTEMPTS: usize = 3;
 /// Leave room below Home's bounded replay table while rotating busy sessions.
 const MAX_SESSION_WRITE_TICKETS: usize = 1024;
-/// Mirrors the `[hixl].ownerfs_sessions_per_home` configuration bound.
-const MAX_OWNER_HIXL_SESSIONS_PER_HOME: usize = 4;
 const RELEASE_ATTEMPTS: usize = 3;
 /// A parked release that no prepare of its session carries within this long
 /// is sent on its own, so idle slots return to Home promptly.
@@ -169,10 +170,10 @@ impl OwnerHixlReader {
             || timeout.is_zero()
             || timeout > Duration::from_secs(300)
             || native.lane_count() == 0
-            || policy.max_group_bytes == 0
-            || policy.receive_slots == 0
+            || !(1..=MAX_OWNERFS_HIXL_READ_GROUP_BYTES).contains(&policy.max_group_bytes)
+            || !(1..=MAX_OWNERFS_HIXL_SLOTS_PER_POOL).contains(&policy.receive_slots)
             || !(1..=2).contains(&policy.max_inflight)
-            || !(1..=MAX_OWNER_HIXL_SESSIONS_PER_HOME).contains(&policy.sessions_per_home)
+            || !(1..=MAX_OWNERFS_HIXL_SESSIONS_PER_HOME).contains(&policy.sessions_per_home)
             || !(Duration::from_millis(1)..=MAX_SESSION_IDLE).contains(&policy.session_idle)
         {
             return Err(afs_error::Error::coded(
@@ -519,19 +520,19 @@ impl OwnerHixlReader {
         deadline: Instant,
     ) -> afs_error::Result<Option<HomeSession>> {
         let info = self.native.info();
-        let (transport, buffer_pool_count, buffer_pool_size_mib, hccs_domain_id) =
-            engine_transport_parameters(&info)?;
+        let parameters = engine_transport_parameters(&info)?;
         let lane_count = u32::try_from(self.native.lane_count())
             .map_err(|_| protocol_error("OwnerFs HIXL lane count overflow"))?;
         let mut request = afs_tracing::request_with_current_context(OwnerNegotiateHixlRequest {
             access: Some(access.clone()),
             client_engine_id: info.engine_id.clone(),
             client_engine_generation: info.generation,
-            protocol_version: HIXL_PROTOCOL_VERSION,
-            transport: transport as i32,
-            buffer_pool_count,
-            buffer_pool_size_mib,
-            hccs_domain_id,
+            protocol_version: parameters.protocol_version,
+            transport: parameters.transport as i32,
+            memory_kind: parameters.memory_kind as i32,
+            buffer_pool_count: parameters.buffer_pool_count,
+            buffer_pool_size_mib: parameters.buffer_pool_size_mib,
+            hccs_domain_id: parameters.hccs_domain_id,
             lane_count,
             slot_checksum_algorithms: SlotChecksum::OFFER
                 .iter()
@@ -603,15 +604,18 @@ impl OwnerHixlReader {
         access: &RootAccess,
     ) -> afs_error::Result<()> {
         let local = self.native.infos();
-        let (transport, count, size, domain) = engine_transport_parameters(&self.native.info())?;
+        let parameters = engine_transport_parameters(&self.native.info())?;
         if reply.session_id == 0
-            || reply.protocol_version != HIXL_PROTOCOL_VERSION
+            || !parameters.matches_wire(
+                reply.protocol_version,
+                reply.transport,
+                reply.memory_kind,
+                reply.buffer_pool_count,
+                reply.buffer_pool_size_mib,
+                reply.hccs_domain_id,
+            )
             || SlotChecksum::from_reply(reply.slot_checksum_algorithm).is_none()
             || reply.home_session_id != access.home_session_id
-            || reply.transport != transport as i32
-            || reply.buffer_pool_count != count
-            || reply.buffer_pool_size_mib != size
-            || reply.hccs_domain_id != domain
             || local.is_empty()
             || reply.lanes.len() != local.len()
         {
@@ -621,7 +625,10 @@ impl OwnerHixlReader {
         }
         let mut endpoints = HashSet::new();
         for (index, lane) in reply.lanes.iter().enumerate() {
-            if !lane_is_valid(lane, index, &mut endpoints) {
+            // Every pooled session must have at least one usable export window.
+            if !lane_is_valid(lane, index, &mut endpoints)
+                || u64::from(lane.export_slots) < self.policy.sessions_per_home as u64
+            {
                 return Err(protocol_error(
                     "OwnerFs HIXL lane identity or capacity is invalid",
                 ));

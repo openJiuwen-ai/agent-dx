@@ -27,17 +27,13 @@ use afs_transport::grpc::error_status::{coded_status, error_to_status};
 use afs_transport::hixl::{EngineInfo, HixlRuntimeGroup, MAX_BATCH_WINDOWS};
 use tonic::{Response, Status};
 
-use super::hixl::{
-    negotiated_lanes, next_session_id, runtime_status, validate_client_engine,
-    validate_transport_request,
-};
+use super::hixl::{negotiated_lanes, next_session_id, runtime_status, validate_client_engine};
 use super::{presented_access, remote_file_for_handle, time_ns};
 use crate::config::MAX_OWNERFS_HIXL_READ_GROUP_BYTES;
 use crate::node::data_plane::hixl::{
     ExportProvider, HixlMetrics, Operation, PendingExport, SlotChecksum, runtime_export_provider,
 };
 use crate::node::rpc::OwnerRpcMetrics;
-use crate::node::rpc::hixl::HIXL_PROTOCOL_VERSION;
 use crate::node::vfs::ownerfs::files::RemoteFile;
 use crate::node::vfs::ownerfs::root::{PresentedRootAccess, RootId};
 use crate::node::vfs::ownerfs::{
@@ -590,14 +586,19 @@ impl OwnerHixlService {
         authorized.map_err(error_to_status)?;
 
         let (parameters, lanes) = negotiated_lanes(self.provider.as_ref(), request.lane_count)?;
-        let (transport, buffer_pool_count, buffer_pool_size_mib, hccs_domain_id) = parameters;
-        validate_transport_request(
+        if !parameters.matches_wire(
+            request.protocol_version,
             request.transport,
+            request.memory_kind,
             request.buffer_pool_count,
             request.buffer_pool_size_mib,
             request.hccs_domain_id,
-            parameters,
-        )?;
+        ) {
+            return Err(coded_status(
+                afs_error::NODE_TRANSFER_INVALID,
+                "HIXL version, memory, transport, pool or domain does not match the local mode",
+            ));
+        }
         let checksum = SlotChecksum::negotiate(&request.slot_checksum_algorithms);
         #[cfg(test)]
         if let Ok(mut offer) = self.offered_checksums.lock() {
@@ -656,11 +657,12 @@ impl OwnerHixlService {
         Ok(OwnerNegotiateHixlReply {
             session_id,
             home_session_id: access.home_session_id,
-            protocol_version: HIXL_PROTOCOL_VERSION,
-            transport: transport as i32,
-            buffer_pool_count,
-            buffer_pool_size_mib,
-            hccs_domain_id,
+            protocol_version: parameters.protocol_version,
+            transport: parameters.transport as i32,
+            memory_kind: parameters.memory_kind as i32,
+            buffer_pool_count: parameters.buffer_pool_count,
+            buffer_pool_size_mib: parameters.buffer_pool_size_mib,
+            hccs_domain_id: parameters.hccs_domain_id,
             lanes,
             slot_checksum_algorithm: checksum.wire() as i32,
             buffered_write_supported: self.buffered_writes,
