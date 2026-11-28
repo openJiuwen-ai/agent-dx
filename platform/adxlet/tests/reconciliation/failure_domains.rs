@@ -437,6 +437,7 @@ async fn failed_journal_resume_replay_retains_the_live_execution_on_restart_and_
             .unwrap();
         let paused = handle
             .pause(PauseRequest {
+                disconnect_streams_after_seconds: None,
                 operation_id: "pause-before-outage".into(),
                 expected_revision: busy.revision,
                 retention: adx_core::lifecycle::RetentionPolicy::Forever,

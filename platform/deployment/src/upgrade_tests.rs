@@ -68,6 +68,13 @@ impl pb::node_admin_service_server::NodeAdminService for Admin {
         panic!("upgrade must never Drain");
     }
 
+    async fn sync_relay(
+        &self,
+        _: tonic::Request<pb::SyncRelayRequest>,
+    ) -> std::result::Result<tonic::Response<pb::SyncRelayResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("fixture sync_relay"))
+    }
+
     async fn inspect(
         &self,
         _: tonic::Request<pb::InspectRequest>,
@@ -299,17 +306,21 @@ impl Fixture {
     }
 
     async fn terminal(&self) -> Value {
+        let mut last = Value::Null;
         tokio::time::timeout(Duration::from_secs(7), async {
             loop {
                 let view = self.query().await;
                 if view["status"] != "in_progress" {
                     return view;
                 }
+                last = view;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .unwrap()
+        .unwrap_or_else(|error| {
+            panic!("upgrade did not reach a terminal state: {error}; last observation: {last}")
+        })
     }
 
     async fn stop(self) {
@@ -767,5 +778,51 @@ async fn healthy_rollback_restores_ordinary_supervision_of_pinned_original() {
             .count(),
         1
     );
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn adxlet_upgrade_excludes_relay_upgrade() {
+    let mut fixture = Fixture::new(2, false, true).await;
+    // This tests mutual exclusion, so leave startup margin under shared build load.
+    fixture.args.ready_timeout_secs = 5;
+    assert_eq!(fixture.apply().await["status"], "in_progress");
+    let response = crate::upgrade_relay::request(
+        &fixture.state(),
+        crate::upgrade_relay::Command::Apply(crate::upgrade_relay::Apply {
+            task_id: "relay".into(),
+            attempt: "1".into(),
+            binary: fixture.args.binary.clone(),
+            sha256: fixture.args.sha256.clone(),
+            drain_timeout_secs: 0,
+            ready_timeout_secs: 1,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["error"]["code"], "Conflict", "{response}");
+    let terminal = fixture.terminal().await;
+    assert_eq!(terminal["status"], "succeeded", "{terminal}");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn relay_upgrade_requires_supervised_standalone_relay() {
+    let fixture = Fixture::new(0, false, false).await;
+    let response = crate::upgrade_relay::request(
+        &fixture.state(),
+        crate::upgrade_relay::Command::Apply(crate::upgrade_relay::Apply {
+            task_id: "relay".into(),
+            attempt: "1".into(),
+            binary: fixture.args.binary.clone(),
+            sha256: fixture.args.sha256.clone(),
+            drain_timeout_secs: 0,
+            ready_timeout_secs: 1,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["error"]["code"], "ApplyRejected", "{response}");
+    assert_eq!(response["spawn_count"], 0);
     fixture.stop().await;
 }

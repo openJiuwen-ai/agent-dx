@@ -1923,6 +1923,7 @@ async fn abort_preserves_user_pause_after_migration_acceptance() {
         channel(&rig.source.report.node_address, Principal::ApiServer).await,
     );
     node.pause_environment(pb::PauseEnvironmentRequest {
+        disconnect_streams_after_seconds: None,
         assignment: Some(assignment),
         caller: caller(),
         operation_id: "user-pause".into(),

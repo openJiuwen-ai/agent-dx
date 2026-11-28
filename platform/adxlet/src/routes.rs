@@ -47,7 +47,11 @@ impl UdsRoutes {
         remote.is_ok_and(|remote| {
             remote.ready
                 && remote.controller_session_id == self.owner
-                && s.session.as_ref() == Some(&remote)
+                && s.session.as_ref().is_some_and(|known| {
+                    known.proxy_session_id == remote.proxy_session_id
+                        && known.sync_epoch == remote.sync_epoch
+                        && known.controller_session_id == remote.controller_session_id
+                })
         })
     }
     pub fn new(path: PathBuf, timeout: Duration) -> Result<Self> {
@@ -561,6 +565,19 @@ impl Routes for UdsRoutes {
         let mut client = self.connect().await?;
         self.ensure(&mut s, &mut client).await
     }
+    async fn sync_relay_now(&self) -> Result<(String, u64, bool)> {
+        self.ensure_synced().await?;
+        let s = self.local.lock().await;
+        let session = s
+            .session
+            .as_ref()
+            .ok_or_else(|| unavailable("relay session unavailable"))?;
+        Ok((
+            session.proxy_session_id.clone(),
+            session.sync_epoch,
+            session.ready,
+        ))
+    }
     async fn suspend(&self, r: &EnvironmentRecord) -> Result<()> {
         self.send(UpdateBindingRequest {
             environment_id: r.spec.id.clone(),
@@ -654,6 +671,21 @@ mod takeover_tests {
     }
 
     #[tokio::test]
+    async fn takeover_readiness_does_not_depend_on_cached_stream_count() {
+        let (_directory, routes, server) = relay().await;
+        routes
+            .local
+            .lock()
+            .await
+            .session
+            .as_mut()
+            .unwrap()
+            .active_streams = 1;
+        assert!(routes.relay_takeover_complete().await);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn online_recovery_keeps_running_active_and_commits_once_after_both_phases() {
         let (_directory, old, server) = relay().await;
         let next = UdsRoutes::new(old.path.clone(), old.timeout).unwrap();
@@ -729,6 +761,7 @@ mod takeover_tests {
                 sync_epoch: 1,
                 ready: true,
                 controller_session_id: "predecessor".into(),
+                active_streams: 0,
             };
             local.session = Some(baseline.clone());
             local.takeover = Some(baseline.clone());

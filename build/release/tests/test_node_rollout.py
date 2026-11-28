@@ -816,6 +816,24 @@ class RolloutTests(unittest.TestCase):
         with patch.object(rollout, "default_plan_path", return_value=self.path):
             return self.cli("apply-pod", "--coordinator", "http://coordinator", *args)
 
+    def test_disconnect_streams_option(self):
+        for value in (None, 0, 30):
+            with self.subTest(value=value):
+                self.fresh_cluster()
+                args = () if value is None else ("--disconnect-streams-after", str(value))
+                self.assertEqual(self.create(*args), 0)
+                plan = json.loads(self.path.read_text())
+                self.assertEqual(plan.get("disconnect_streams_after_seconds"), value)
+                body = plan["journal"]["operations"]["begin"]["body"]
+                if value is None:
+                    self.assertNotIn("disconnect_streams_after_seconds", body)
+                else:
+                    self.assertEqual(body["disconnect_streams_after_seconds"], value)
+                    self.assertEqual(self.resume("apply-pod", "--disconnect-streams-after", "31"), 1)
+
+        for value in (-1, 3601):
+            self.assertEqual(self.create("--disconnect-streams-after", str(value)), 1)
+
     def test_isolated_replacement_verifies_before_admission_readiness_then_waits_ready(self):
         self.cluster.isolated_not_ready = True
         actual_wait = rollout.wait

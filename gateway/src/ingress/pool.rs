@@ -7,14 +7,14 @@ use http::{Request, StatusCode, Uri};
 use rustls::{pki_types::ServerName, ClientConfig};
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 use tokio_rustls::TlsConnector;
 
 // The h2 defaults (64 KiB windows and 16 KiB frames) are sized for ordinary
@@ -36,6 +36,8 @@ pub struct H2PoolConfig {
     pub connections_per_node: usize,
     pub max_connections_per_node: usize,
     pub connect_timeout: Duration,
+    /// Complete pre-CONNECT retry deadline. Zero disables retrying.
+    pub relay_retry_budget: Duration,
     pub tls_config: Option<Arc<ClientConfig>>,
     pub tls_server_name: Option<String>,
     pub keepalive_interval: Duration,
@@ -49,6 +51,7 @@ impl Default for H2PoolConfig {
             connections_per_node: 2,
             max_connections_per_node: 4,
             connect_timeout: Duration::from_secs(3),
+            relay_retry_budget: Duration::from_secs(3),
             tls_config: None,
             tls_server_name: None,
             keepalive_interval: Duration::from_secs(30),
@@ -58,8 +61,41 @@ impl Default for H2PoolConfig {
     }
 }
 
+#[derive(Clone)]
+struct PooledSender {
+    id: u64,
+    sender: SendRequest<Bytes>,
+}
+
+/// Relay transport failure before CONNECT admission; never a paused Environment.
+#[derive(Debug, thiserror::Error)]
+#[error("Relay temporarily unavailable before CONNECT admission: {0}")]
+pub struct RelayUnavailable(#[source] io::Error);
+
+/// Returns whether the relay transport failed before CONNECT admission.
+pub fn is_relay_unavailable(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.is::<RelayUnavailable>())
+}
+
+fn relay_unavailable(error: io::Error) -> io::Error {
+    io::Error::other(RelayUnavailable(error))
+}
+
+enum ConnectAttemptError {
+    Retry(io::Error, Option<u64>),
+    Fatal(io::Error),
+}
+
+impl From<io::Error> for ConnectAttemptError {
+    fn from(error: io::Error) -> Self {
+        Self::Fatal(error)
+    }
+}
+
 struct NodePoolState {
-    senders: Vec<SendRequest<Bytes>>,
+    senders: Vec<PooledSender>,
     next: usize,
 }
 
@@ -101,6 +137,7 @@ pub struct H2ConnectionPool {
     config: H2PoolConfig,
     nodes: Arc<Mutex<HashMap<String, Arc<NodePool>>>>,
     physical_connections: Arc<AtomicUsize>,
+    next_sender_id: Arc<AtomicU64>,
 }
 
 impl H2ConnectionPool {
@@ -129,6 +166,7 @@ impl H2ConnectionPool {
             config,
             nodes,
             physical_connections: Arc::new(AtomicUsize::new(0)),
+            next_sender_id: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -160,75 +198,134 @@ impl H2ConnectionPool {
         passive: bool,
         tunnel_id: Option<&str>,
     ) -> io::Result<(h2::SendStream<Bytes>, h2::RecvStream, PoolStreamGuard)> {
-        let mut last_error = None;
-        for _ in 0..2 {
-            let (sender, pool) = self.sender_for(node).await?;
-            let mut sender = match sender.ready().await {
-                Ok(sender) => sender,
-                Err(error) => {
-                    last_error = Some(io_error(error));
-                    self.invalidate(node).await;
-                    continue;
+        let retry = async {
+            let backoffs = [20, 50, 100, 200, 300, 500];
+            let mut attempt = 0usize;
+            loop {
+                let (error, sender_id) = match self.connect_once(node, target, passive, tunnel_id).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(ConnectAttemptError::Fatal(error)) => return Err(error),
+                    Err(ConnectAttemptError::Retry(error, sender_id)) => (error, sender_id),
+                };
+                if let Some(sender_id) = sender_id {
+                    self.invalidate_sender(node, sender_id).await;
                 }
-            };
-            let authority = node
-                .parse::<http::uri::Authority>()
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-            let uri = Uri::builder()
-                .authority(authority)
-                .build()
-                .map_err(io_error)?;
-            let mut request = Request::builder()
-                .method(http::Method::CONNECT)
-                .uri(uri)
-                .header(H_INSTANCE_ID, &target.instance_id)
-                .header(H_WORKLOAD_ID, &target.workload_id)
-                .header(H_TARGET_IP, target.target_ip.to_string())
-                .header(H_TARGET_PORT, target.target_port.to_string())
-                .header(H_REQUEST_ID, &target.request_id);
-            if let Some(tunnel_id) = tunnel_id {
-                request = request.header(crate::common::protocol::H_TUNNEL_ID, tunnel_id);
-            }
-            if passive {
-                request = request.header(
-                    crate::common::protocol::H_ACTIVITY_CLASS,
-                    crate::common::protocol::ACTIVITY_CLASS_PASSIVE,
-                );
-            }
-            let mut request = request.body(()).map_err(io_error)?;
-            adx_observability::trace::inject_headers(request.headers_mut());
-            let (response, send) = match sender.send_request(request, false) {
-                Ok(streams) => streams,
-                Err(error) => {
-                    last_error = Some(io_error(error));
-                    self.invalidate(node).await;
-                    continue;
+                if self.config.relay_retry_budget.is_zero() {
+                    return Err(relay_unavailable(error));
                 }
-            };
-            let response = response.await.map_err(io_error)?;
-            let status = response.status();
-            if status != StatusCode::OK {
-                return Err(io::Error::new(
-                    status_to_error_kind(status),
-                    ConnectRejected(status),
-                ));
+                tokio::time::sleep(Duration::from_millis(
+                    backoffs[attempt.min(backoffs.len() - 1)],
+                ))
+                .await;
+                attempt = attempt.saturating_add(1);
             }
-            pool.active_streams.fetch_add(1, Ordering::Relaxed);
-            *pool.last_used.lock().unwrap() = tokio::time::Instant::now();
-            return Ok((
-                send,
-                response.into_body(),
-                PoolStreamGuard {
-                    active_streams: pool.active_streams.clone(),
-                    last_used: pool.last_used.clone(),
-                },
-            ));
+        };
+        if self.config.relay_retry_budget.is_zero() {
+            return retry.await;
         }
-        Err(last_error
-            .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "H2 pool unavailable")))
+        let deadline = Instant::now()
+            .checked_add(self.config.relay_retry_budget)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Relay retry budget exceeds clock range",
+                )
+            })?;
+        // One enclosing deadline covers every lock, handshake, readiness wait,
+        // response, invalidation and backoff; dropping it cancels pending setup.
+        timeout_at(deadline, retry).await.unwrap_or_else(|_| {
+            Err(relay_unavailable(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Relay CONNECT retry budget exhausted",
+            )))
+        })
     }
 
-    async fn sender_for(&self, node: &str) -> io::Result<(SendRequest<Bytes>, Arc<NodePool>)> {
+    async fn connect_once(
+        &self,
+        node: &str,
+        target: &ConnectTarget,
+        passive: bool,
+        tunnel_id: Option<&str>,
+    ) -> Result<(h2::SendStream<Bytes>, h2::RecvStream, PoolStreamGuard), ConnectAttemptError> {
+        let (entry, pool) = self.sender_for(node).await.map_err(|error| {
+            if transient_transport_error(&error) {
+                ConnectAttemptError::Retry(error, None)
+            } else {
+                ConnectAttemptError::Fatal(error)
+            }
+        })?;
+        let sender_id = entry.id;
+        let mut sender = match entry.sender.ready().await {
+            Ok(sender) => sender,
+            Err(error) => {
+                return Err(h2_attempt_error(error, sender_id));
+            }
+        };
+        let authority = node
+            .parse::<http::uri::Authority>()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        let uri = Uri::builder()
+            .authority(authority)
+            .build()
+            .map_err(io_error)?;
+        let mut request = Request::builder()
+            .method(http::Method::CONNECT)
+            .uri(uri)
+            .header(H_INSTANCE_ID, &target.instance_id)
+            .header(H_WORKLOAD_ID, &target.workload_id)
+            .header(H_TARGET_IP, target.target_ip.to_string())
+            .header(H_TARGET_PORT, target.target_port.to_string())
+            .header(H_REQUEST_ID, &target.request_id);
+        if let Some(tunnel_id) = tunnel_id {
+            request = request.header(crate::common::protocol::H_TUNNEL_ID, tunnel_id);
+        }
+        if passive {
+            request = request.header(
+                crate::common::protocol::H_ACTIVITY_CLASS,
+                crate::common::protocol::ACTIVITY_CLASS_PASSIVE,
+            );
+        }
+        let mut request = request.body(()).map_err(io_error)?;
+        adx_observability::trace::inject_headers(request.headers_mut());
+        let (response, send) = match sender.send_request(request, false) {
+            Ok(streams) => streams,
+            Err(error) => {
+                return Err(h2_attempt_error(error, sender_id));
+            }
+        };
+        let response = response
+            .await
+            .map_err(|error| h2_attempt_error(error, sender_id))?;
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            return Err(ConnectAttemptError::Retry(
+                io::Error::other("Relay rejected CONNECT: 503 Service Unavailable"),
+                Some(sender_id),
+            ));
+        }
+        if response.status() != StatusCode::OK {
+            return Err(io::Error::new(
+                status_to_error_kind(response.status()),
+                ConnectRejected(response.status()),
+            )
+            .into());
+        }
+        pool.active_streams.fetch_add(1, Ordering::Relaxed);
+        *pool
+            .last_used
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = tokio::time::Instant::now();
+        Ok((
+            send,
+            response.into_body(),
+            PoolStreamGuard {
+                active_streams: pool.active_streams.clone(),
+                last_used: pool.last_used.clone(),
+            },
+        ))
+    }
+
+    async fn sender_for(&self, node: &str) -> io::Result<(PooledSender, Arc<NodePool>)> {
         self.prune_idle_connections().await;
         let pool = {
             let mut nodes = self.nodes.lock().await;
@@ -281,15 +378,18 @@ impl H2ConnectionPool {
         prune_nodes(&self.nodes, self.config.physical_idle_timeout).await;
     }
 
-    async fn invalidate(&self, node: &str) {
+    async fn invalidate_sender(&self, node: &str, sender_id: u64) {
         let pool = self.nodes.lock().await.get(node).cloned();
         if let Some(pool) = pool {
-            let _creation = pool.connection_creation.lock().await;
-            pool.state.lock().await.senders.clear();
+            pool.state
+                .lock()
+                .await
+                .senders
+                .retain(|sender| sender.id != sender_id);
         }
     }
 
-    async fn open_physical(&self, node: &str) -> io::Result<SendRequest<Bytes>> {
+    async fn open_physical(&self, node: &str) -> io::Result<PooledSender> {
         timeout(self.config.connect_timeout, self.open_physical_inner(node))
             .await
             .map_err(|_| {
@@ -297,7 +397,7 @@ impl H2ConnectionPool {
             })?
     }
 
-    async fn open_physical_inner(&self, node: &str) -> io::Result<SendRequest<Bytes>> {
+    async fn open_physical_inner(&self, node: &str) -> io::Result<PooledSender> {
         let tcp = TcpStream::connect(node).await?;
         tcp.set_nodelay(true)?;
         if let Some(tls_config) = &self.config.tls_config {
@@ -315,15 +415,14 @@ impl H2ConnectionPool {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
             let io = TlsConnector::from(tls_config.clone())
                 .connect(server_name, tcp)
-                .await
-                .map_err(io_error)?;
+                .await?;
             self.handshake(io, node.to_owned()).await
         } else {
             self.handshake(tcp, node.to_owned()).await
         }
     }
 
-    async fn handshake<I>(&self, io: I, node: String) -> io::Result<SendRequest<Bytes>>
+    async fn handshake<I>(&self, io: I, node: String) -> io::Result<PooledSender>
     where
         I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -352,6 +451,10 @@ impl H2ConnectionPool {
                 result.map_err(io_error)?;
             }
         }
+        let id = self
+            .next_sender_id
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| io::Error::other("Relay sender ID exhausted"))?;
         self.physical_connections.fetch_add(1, Ordering::Relaxed);
         let physical_connections = self.physical_connections.clone();
         let keepalive_interval = self.config.keepalive_interval;
@@ -366,16 +469,16 @@ impl H2ConnectionPool {
             }
             physical_connections.fetch_sub(1, Ordering::Relaxed);
         }));
-        Ok(sender)
+        Ok(PooledSender { id, sender })
     }
 }
 
-fn ready_sender(state: &mut NodePoolState) -> Option<SendRequest<Bytes>> {
+fn ready_sender(state: &mut NodePoolState) -> Option<PooledSender> {
     let sender_count = state.senders.len();
     let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
     for offset in 0..sender_count {
         let index = (state.next + offset) % sender_count;
-        match state.senders[index].poll_ready(&mut context) {
+        match state.senders[index].sender.poll_ready(&mut context) {
             Poll::Ready(Ok(())) => {
                 state.next = index.wrapping_add(1);
                 return Some(state.senders[index].clone());
@@ -386,7 +489,7 @@ fn ready_sender(state: &mut NodePoolState) -> Option<SendRequest<Bytes>> {
     None
 }
 
-fn next_sender(state: &mut NodePoolState) -> SendRequest<Bytes> {
+fn next_sender(state: &mut NodePoolState) -> PooledSender {
     let index = state.next % state.senders.len();
     state.next = state.next.wrapping_add(1);
     state.senders[index].clone()
@@ -426,13 +529,36 @@ fn status_to_error_kind(status: StatusCode) -> io::ErrorKind {
         StatusCode::BAD_GATEWAY => io::ErrorKind::ConnectionRefused,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => io::ErrorKind::PermissionDenied,
         StatusCode::CONFLICT => io::ErrorKind::InvalidData,
-        StatusCode::SERVICE_UNAVAILABLE => io::ErrorKind::NotConnected,
         _ => io::ErrorKind::Other,
     }
 }
 
-fn io_error(error: impl std::fmt::Display) -> io::Error {
-    io::Error::other(error.to_string())
+fn io_error(error: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+    io::Error::other(error)
+}
+
+fn transient_transport_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::TimedOut
+    ) || error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<h2::Error>())
+        .is_some_and(|error| error.is_io() || error.is_go_away())
+}
+
+fn h2_attempt_error(error: h2::Error, sender_id: u64) -> ConnectAttemptError {
+    let error = io_error(error);
+    if transient_transport_error(&error) {
+        ConnectAttemptError::Retry(error, Some(sender_id))
+    } else {
+        ConnectAttemptError::Fatal(error)
+    }
 }
 
 #[cfg(test)]
@@ -444,6 +570,235 @@ mod tests {
 
     const TEST_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(100);
     const TEST_REQUEST_DEADLINE: Duration = Duration::from_secs(1);
+
+    fn target() -> ConnectTarget {
+        ConnectTarget {
+            instance_id: "environment".into(),
+            workload_id: "runtime".into(),
+            target_ip: "127.0.0.1".parse().unwrap(),
+            target_port: 8080,
+            request_id: "retry-test".into(),
+        }
+    }
+
+    async fn status_peer(
+        listener: TcpListener,
+        statuses: Vec<StatusCode>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let statuses = Arc::new(Mutex::new(std::collections::VecDeque::from(statuses)));
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (socket, _) = accepted.unwrap();
+                        let statuses = statuses.clone();
+                        connections.spawn(async move {
+                            let mut connection = h2::server::handshake(socket).await.unwrap();
+                            while let Some(request) = connection.accept().await {
+                                let (_, mut respond) = request.unwrap();
+                                let status = statuses.lock().await.pop_front().unwrap_or(StatusCode::OK);
+                                respond.send_response(http::Response::builder().status(status).body(()).unwrap(), true).unwrap();
+                            }
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn preconnect_retries_connection_refused_then_503_then_recovers_without_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let pool = H2ConnectionPool::new(H2PoolConfig {
+            connections_per_node: 1,
+            max_connections_per_node: 1,
+            ..Default::default()
+        });
+        let requests = (0..12)
+            .map(|_| {
+                let pool = pool.clone();
+                tokio::spawn(async move { pool.connect(&address.to_string(), &target()).await })
+            })
+            .collect::<Vec<_>>();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let listener = TcpListener::bind(address).await.unwrap();
+        let server = status_peer(listener, vec![StatusCode::SERVICE_UNAVAILABLE; 6]).await;
+        for request in requests {
+            assert!(timeout(Duration::from_secs(2), request)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok());
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_rejections_other_than_503_are_never_retried() {
+        for (status, kind) in [
+            (StatusCode::BAD_GATEWAY, io::ErrorKind::ConnectionRefused),
+            (StatusCode::UNAUTHORIZED, io::ErrorKind::PermissionDenied),
+            (StatusCode::FORBIDDEN, io::ErrorKind::PermissionDenied),
+            (StatusCode::CONFLICT, io::ErrorKind::InvalidData),
+            (StatusCode::TOO_MANY_REQUESTS, io::ErrorKind::WouldBlock),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let server = status_peer(listener, vec![status]).await;
+            let pool = H2ConnectionPool::new(H2PoolConfig {
+                connections_per_node: 1,
+                ..Default::default()
+            });
+            let error = timeout(
+                Duration::from_millis(500),
+                pool.connect(&address, &target()),
+            )
+            .await
+            .expect("permanent rejection entered retry backoff")
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), kind);
+            assert!(!is_relay_unavailable(&error));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_retry_budget_attempts_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = status_peer(listener, vec![StatusCode::SERVICE_UNAVAILABLE]).await;
+        let pool = H2ConnectionPool::new(H2PoolConfig {
+            connections_per_node: 1,
+            relay_retry_budget: Duration::ZERO,
+            ..Default::default()
+        });
+        let error = pool.connect(&address, &target()).await.err().unwrap();
+        assert!(is_relay_unavailable(&error));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_invalidation_preserves_new_sender_and_live_old_driver() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let server = status_peer(listener, vec![]).await;
+        let pool = H2ConnectionPool::new(H2PoolConfig {
+            connections_per_node: 1,
+            max_connections_per_node: 1,
+            ..Default::default()
+        });
+        let (old, node) = pool.sender_for(&address).await.unwrap();
+        pool.invalidate_sender(&address, old.id).await;
+        let (new, _) = pool.sender_for(&address).await.unwrap();
+        assert!(new.id > old.id);
+        pool.invalidate_sender(&address, old.id).await;
+        assert_eq!(node.state.lock().await.senders[0].id, new.id);
+        assert_eq!(pool.physical_connection_count(), 2);
+        // A retained old sender remains usable: invalidation never aborts its driver.
+        let mut sender = old.sender.ready().await.unwrap();
+        let (response, _) = sender
+            .send_request(
+                Request::builder().uri("http://node/test").body(()).unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_outage_exhausts_budget_with_typed_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let pool = H2ConnectionPool::new(H2PoolConfig {
+            relay_retry_budget: Duration::from_millis(120),
+            ..Default::default()
+        });
+        let started = tokio::time::Instant::now();
+        let error = pool.connect(&address, &target()).await.err().unwrap();
+        assert!(is_relay_unavailable(&error));
+        assert_ne!(error.kind(), io::ErrorKind::NotConnected);
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn complete_retry_deadline_bounds_stalled_handshake_and_pool_lock() {
+        for (hold_lock, tls) in [(false, false), (false, true), (true, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let pool = H2ConnectionPool::new(H2PoolConfig {
+                connect_timeout: Duration::from_secs(60),
+                relay_retry_budget: Duration::from_millis(100),
+                tls_config: tls.then(|| {
+                    Arc::new(
+                        ClientConfig::builder()
+                            .with_root_certificates(rustls::RootCertStore::empty())
+                            .with_no_client_auth(),
+                    )
+                }),
+                tls_server_name: tls.then(|| "localhost".into()),
+                ..Default::default()
+            });
+            let lock = if hold_lock {
+                Some(pool.nodes.lock().await)
+            } else {
+                None
+            };
+            let started = tokio::time::Instant::now();
+            let result = timeout(
+                Duration::from_millis(500),
+                pool.connect(&address, &target()),
+            )
+            .await
+            .expect("retry exceeded its complete deadline");
+            assert!(is_relay_unavailable(&result.err().unwrap()));
+            assert!(started.elapsed() < Duration::from_millis(400));
+            drop(lock);
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_retry_deadline_bounds_sender_ready_and_connect_response() {
+        for stall_ready in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut builder = h2::server::Builder::new();
+                if stall_ready {
+                    builder.max_concurrent_streams(0);
+                }
+                let mut connection = builder.handshake::<_, Bytes>(socket).await.unwrap();
+                let mut held = Vec::new();
+                while let Some(request) = connection.accept().await {
+                    held.push(request.unwrap()); // Deliberately never send a CONNECT response.
+                }
+            });
+            let pool = H2ConnectionPool::new(H2PoolConfig {
+                connections_per_node: 1,
+                max_connections_per_node: 1,
+                relay_retry_budget: Duration::from_millis(100),
+                ..Default::default()
+            });
+            let error = timeout(
+                Duration::from_millis(400),
+                pool.connect(&address, &target()),
+            )
+            .await
+            .expect("ready/response wait escaped CONNECT deadline")
+            .err()
+            .unwrap();
+            assert!(is_relay_unavailable(&error));
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     async fn stalled_tls_handshake_does_not_hold_sender_state_lock_and_times_out() {
@@ -578,7 +933,8 @@ mod tests {
         assert!(Arc::ptr_eq(&node_pool, &reused_pool));
         assert_eq!(node_pool.state.lock().await.senders.len(), 1);
         assert_eq!(pool.physical_connection_count(), 1);
-        let mut second = second.ready().await.unwrap();
+        let sender_id = second.id;
+        let mut second = second.sender.ready().await.unwrap();
         let (response, _) = second
             .send_request(
                 Request::builder()
@@ -598,7 +954,7 @@ mod tests {
         );
         drop(sender);
         drop(second);
-        pool.invalidate(&address).await;
+        pool.invalidate_sender(&address, sender_id).await;
         timeout(TEST_REQUEST_DEADLINE, server)
             .await
             .unwrap()

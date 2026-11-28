@@ -63,6 +63,7 @@ struct Backend {
     fail_start: Mutex<bool>,
     activity: Mutex<Option<(u64, u64)>>,
     proxy_activity: Mutex<(u64, u64, bool)>,
+    suspend_keeps_streams: Mutex<bool>,
     idle_race: Mutex<bool>,
     recovery_profile: Mutex<Option<BTreeMap<String, String>>>,
     fail_prepare: Mutex<bool>,
@@ -270,6 +271,7 @@ impl CheckpointCooperation for Backend {
         id: &str,
         revision: u64,
     ) -> Result<()> {
+        self.event("prepare-idle");
         if *self.activity.lock().unwrap() != Some((revision, 0)) {
             return Err(Error::Conflict);
         }
@@ -382,6 +384,15 @@ impl Readiness for Backend {
 }
 #[async_trait]
 impl Routes for Backend {
+    async fn suspend(&self, _: &EnvironmentRecord) -> Result<()> {
+        self.event("suspend");
+        let mut activity = self.proxy_activity.lock().unwrap();
+        activity.2 = true;
+        if !*self.suspend_keeps_streams.lock().unwrap() {
+            activity.1 = 0;
+        }
+        Ok(())
+    }
     async fn drain(&self, _: &EnvironmentRecord) -> Result<()> {
         self.proxy_activity.lock().unwrap().2 = true;
         loop {
@@ -563,6 +574,7 @@ fn fixture() -> (
 }
 fn pause(revision: u64) -> PauseRequest {
     PauseRequest {
+        disconnect_streams_after_seconds: None,
         operation_id: "pause-a".into(),
         expected_revision: revision,
         retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 600 },
@@ -1778,6 +1790,7 @@ async fn snapshot_publication_timeout_retry(runtime_class: &str, workload_pendin
     assert_eq!(
         handle
             .pause(PauseRequest {
+                disconnect_streams_after_seconds: None,
                 operation_id: "cannot-overtake-pending-snapshot".into(),
                 expected_revision: flushed.record.revision,
                 retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 60 },

@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 
 #[derive(Deserialize)]
 struct Begin {
+    #[serde(default)]
+    disconnect_streams_after_seconds: Option<u64>,
     task_id: String,
     epoch: u64,
     namespace: String,
@@ -1422,6 +1424,14 @@ impl CoordinatorRpc {
         Ok(())
     }
     async fn begin_upgrade(&self, request: Begin) -> Result<Value> {
+        if request
+            .disconnect_streams_after_seconds
+            .is_some_and(|seconds| seconds > 3600)
+        {
+            return Err(Error::Invalid(
+                "disconnect grace must be at most 3600 seconds".into(),
+            ));
+        }
         let session = self.upgrade_session().await;
         if let Some(old) = session
             .upgrade_task()
@@ -1436,6 +1446,7 @@ impl CoordinatorRpc {
                 || old.target_image != request.target_image
                 || old.scoped_registration != request.scoped_registration
                 || old.namespace != request.namespace
+                || old.disconnect_streams_after_seconds != request.disconnect_streams_after_seconds
             {
                 return Err(Error::Conflict);
             }
@@ -1479,6 +1490,7 @@ impl CoordinatorRpc {
             }
         }
         let task = UpgradeTask {
+            disconnect_streams_after_seconds: request.disconnect_streams_after_seconds,
             protocol_version: 3,
             task_id: request.task_id,
             epoch: request.epoch,
@@ -3061,6 +3073,7 @@ impl CoordinatorRpc {
                         .await?
                         .0
                         .pause_environment(pb::PauseEnvironmentRequest {
+                            disconnect_streams_after_seconds: task.disconnect_streams_after_seconds,
                             assignment: Some(stored.assignment.clone().try_into()?),
                             caller: Some(pb::CallerContext {
                                 tenant_id: stored.spec.tenant_id.clone(),

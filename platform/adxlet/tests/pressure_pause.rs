@@ -856,6 +856,7 @@ async fn a_resumed_environment_wakes_on_pressure_without_a_tick() {
         fixture(immediate(300), adx_core::lifecycle::IdleAction::Pause).await;
     handle
         .pause(PauseRequest {
+            disconnect_streams_after_seconds: None,
             operation_id: "pause-user".into(),
             expected_revision: created.record.revision,
             retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 600 },
@@ -1473,6 +1474,7 @@ async fn user_pause_keeps_its_own_intent() {
         fixture(immediate(0), adx_core::lifecycle::IdleAction::Pause).await;
     handle
         .pause(PauseRequest {
+            disconnect_streams_after_seconds: None,
             operation_id: "pause-user".into(),
             expected_revision: created.record.revision,
             retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 600 },

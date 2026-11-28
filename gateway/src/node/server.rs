@@ -14,7 +14,6 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::sync::Notify;
 use tokio::time::timeout;
 
 const H2_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
@@ -34,7 +33,8 @@ pub struct Relay {
     max_active_streams: usize,
     activity: Option<Arc<ActivityTracker>>,
     draining: Arc<std::sync::atomic::AtomicBool>,
-    drain_notify: Arc<Notify>,
+    drain_notify: watch::Sender<bool>,
+    drain_request: watch::Sender<Option<Duration>>,
     metrics: Arc<NodeMetrics>,
     transfer_monitor: crate::common::transfer::TransferMonitor,
 }
@@ -145,7 +145,8 @@ impl Relay {
             max_active_streams: 0,
             activity: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            drain_notify: Arc::new(Notify::new()),
+            drain_notify: watch::channel(false).0,
+            drain_request: watch::channel(None).0,
             metrics: Arc::new(NodeMetrics::default()),
             transfer_monitor: crate::common::transfer::TransferMonitor::default(),
         }
@@ -189,7 +190,23 @@ impl Relay {
 
     pub fn start_drain(&self) {
         self.draining.store(true, Ordering::Release);
-        self.drain_notify.notify_waiters();
+        self.drain_notify.send_replace(true);
+    }
+
+    pub(super) fn request_drain(&self, timeout: Duration) {
+        // First request wins, including concurrent/replayed control RPCs.
+        self.drain_request.send_if_modified(|requested| {
+            if requested.is_some() {
+                return false;
+            }
+            *requested = Some(timeout);
+            true
+        });
+        self.start_drain();
+    }
+
+    pub(super) fn drain_requests(&self) -> watch::Receiver<Option<Duration>> {
+        self.drain_request.subscribe()
     }
 
     pub fn with_max_active_streams(mut self, max: usize) -> Self {
@@ -348,14 +365,15 @@ impl Relay {
         // connection, including when this serving future itself is cancelled.
         let (_connection_lifetime, connection_closed) = watch::channel(());
         let gateway = Arc::new(self.clone());
-        let mut drain_started = self.draining.load(Ordering::Acquire);
+        let mut draining = self.drain_notify.subscribe();
+        let mut drain_started = *draining.borrow_and_update();
         if drain_started {
             connection.graceful_shutdown();
         }
         loop {
             tokio::select! {
                 result = &mut keepalive => return result,
-                _ = self.drain_notify.notified(), if !drain_started => {
+                _ = draining.changed(), if !drain_started => {
                     connection.graceful_shutdown();
                     drain_started = true;
                 }
@@ -403,7 +421,14 @@ impl Relay {
         if !self.ready() {
             adx_observability::trace::attribute("result", "fail".into());
             adx_observability::trace::record_error("relay", "relay is not ready");
-            send_error(&mut respond, StatusCode::SERVICE_UNAVAILABLE);
+            let mut response = Response::new(());
+            *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            if self.draining.load(Ordering::Acquire) {
+                response
+                    .headers_mut()
+                    .insert("x-adx-relay-draining", http::HeaderValue::from_static("1"));
+            }
+            let _ = respond.send_response(response, true);
             return;
         }
         if request.method() != http::Method::CONNECT {

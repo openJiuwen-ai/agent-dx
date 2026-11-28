@@ -342,7 +342,16 @@ impl Controller {
         request: PauseRequest,
         admission: Option<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)>,
     ) -> Result<OperationResult> {
-        if request.operation_id.starts_with("task:") {
+        let planned = request.operation_id.starts_with("task:");
+        if request
+            .disconnect_streams_after_seconds
+            .is_some_and(|seconds| !planned || seconds > 3600)
+        {
+            return Err(Error::Invalid(
+                "disconnect grace requires an upgrade task and at most 3600 seconds".into(),
+            ));
+        }
+        if planned {
             self.services.upgrade.management_grant(
                 &self.record.spec.id,
                 self.record.assignment.generation,
@@ -366,11 +375,51 @@ impl Controller {
             Some(admission) => admission,
             None => self.checkpoint_admission(request.timeout_seconds).await?,
         };
-        let planned = request.operation_id.starts_with("task:");
+        let mut suspended = false;
         let idle_revision = if planned {
-            match self.wait_upgrade_idle(deadline).await {
-                Ok(revision) => Some(revision),
+            let idle = async {
+                let grace = request.disconnect_streams_after_seconds;
+                let grace_deadline = grace.map_or(deadline, |seconds| {
+                    (tokio::time::Instant::now() + Duration::from_secs(seconds)).min(deadline)
+                });
+                if grace != Some(0) {
+                    match self.wait_upgrade_idle(grace_deadline).await {
+                        Ok(revision) => return Ok(Some(revision)),
+                        Err(error)
+                            if grace.is_some()
+                                && error
+                                    == Error::Unavailable(
+                                        "upgrade execution did not become idle before deadline"
+                                            .into(),
+                                    ) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                // Suspension preserves ownership while closing admission and
+                // cancelling CONNECT streams. A lost reply may still apply it.
+                suspended = true;
+                tokio::time::timeout_at(deadline, async {
+                    self.services.routes.suspend(&self.record).await?;
+                    loop {
+                        let (_, _, streams) = self.services.routes.activity(&self.record).await?;
+                        if streams == 0 {
+                            return Ok(None);
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    Error::Unavailable("upgrade streams did not disconnect before deadline".into())
+                })?
+            }
+            .await;
+            match idle {
+                Ok(revision) => revision,
                 Err(error) => {
+                    if suspended {
+                        self.services.routes.activate(&self.record).await?;
+                    }
                     self.services.reopen_route(&self.record).await?;
                     return Err(error);
                 }
@@ -387,6 +436,9 @@ impl Controller {
             Err(error) => Err(error),
         };
         if planned && self.record.state == EnvironmentState::Running {
+            if suspended {
+                self.services.routes.activate(&self.record).await?;
+            }
             self.services.reopen_route(&self.record).await?;
         }
         result

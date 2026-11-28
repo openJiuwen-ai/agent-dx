@@ -412,6 +412,12 @@ pub trait Routes: Send + Sync {
     async fn ensure_synced(&self) -> Result<()> {
         Ok(())
     }
+    /// Synchronize the Relay and return its process session, epoch and readiness.
+    /// Returns `Invalid` without a standalone Relay, or a synchronization error
+    /// when the local catalog is incomplete, authority conflicts or Relay is unavailable.
+    async fn sync_relay_now(&self) -> Result<(String, u64, bool)> {
+        Err(Error::Invalid("standalone relay required".into()))
+    }
 
     /// Preserve ownership/version while withholding a temporarily unavailable route.
     async fn suspend(&self, _record: &EnvironmentRecord) -> Result<()> {

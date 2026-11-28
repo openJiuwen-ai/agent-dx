@@ -33,6 +33,13 @@ impl pb::node_admin_service_server::NodeAdminService for NodeAdmin {
             "deletion publication unavailable",
         ))
     }
+    async fn sync_relay(
+        &self,
+        _: tonic::Request<pb::SyncRelayRequest>,
+    ) -> std::result::Result<tonic::Response<pb::SyncRelayResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("fixture sync_relay"))
+    }
+
     async fn inspect(
         &self,
         _: tonic::Request<pb::InspectRequest>,
