@@ -126,6 +126,9 @@ def plan_hash(plan):
     frozen = {key: value for key, value in plan.items() if key not in ("journal", "plan_hash")}
     if plan.get("kind") == "adxlet":
         frozen["node_identities"] = plan["journal"]["nodes"]
+    elif plan.get("kind") == "relay":
+        frozen["node_identities"] = {name: {k: v for k, v in entry.items() if k != "state"}
+                                     for name, entry in plan["journal"]["nodes"].items()}
     return hashlib.sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -278,9 +281,14 @@ def create_plan(args):
 
 
 def validate_plan(plan):
+    if plan.get("kind") == "relay":
+        validate_relay_plan(plan)
+        return
     if plan.get("kind") == "adxlet":
         validate_adxlet_plan(plan)
         return
+    if plan.get("kind") not in (None, "pod"):
+        raise RolloutError("invalid frozen plan kind")
     if (plan["statefulset"] != STATEFULSET or plan["container"] != CONTAINER
             or not isinstance(plan["epoch"], int) or plan["epoch"] <= 0):
         raise RolloutError("invalid frozen rollout identity")
@@ -1090,12 +1098,199 @@ def execute_adxlet(plan, path, proceed):
     save(path, plan)
 
 
+RELAY_JOURNAL_FIELDS = {"task_id", "attempt", "pod_uid", "supervisor_instance",
+                        "old_proxy_session_id", "target_sha256", "node_binary", "state"}
+
+
+def relayctl(plan, name, operation, *args):
+    command = ["kubectl", "--context", plan["context"], "--namespace", plan["namespace"],
+               "exec", name, "-c", plan["container"], "--", plan["adxctl_bin"],
+               "--config", plan["config_path"], "upgrade-relay", operation, *args]
+    timeout = (max(120, plan["drain_timeout_secs"] + 10 + 2 * plan["ready_timeout_secs"] + 30)
+               if operation == "apply" else 120)
+    try:
+        result = subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RolloutError(f"{name}: relay {operation} transport failure: {error}") from error
+    try:
+        view = json.loads(result.stdout)
+    except ValueError as error:
+        raise RolloutError(f"{name}: relay {operation} invalid response: {result.stderr.strip()}") from error
+    if not isinstance(view, dict) or "status" not in view or (result.returncode and operation != "apply"):
+        raise RolloutError(f"{name}: relay {operation} failed: {result.stderr.strip()}")
+    return view
+
+
+def relay_ready(view):
+    relay = view.get("relay") or {}
+    return (relay.get("running") is True and relay.get("ready") is True
+            and bool(relay.get("proxy_session_id")) and bool(view.get("pod_uid"))
+            and bool(view.get("supervisor_instance")))
+
+
+def check_relay_identity(plan, name, view):
+    entry = plan["journal"]["nodes"][name]
+    pod = kget(plan, "pod", name)
+    check_pod(plan, pod, name)
+    if (pod["metadata"]["uid"] != entry["pod_uid"] or view.get("pod_uid") != entry["pod_uid"]
+            or view.get("supervisor_instance") != entry["supervisor_instance"]):
+        raise RolloutError(f"{name}: Pod/supervisor replaced; cannot continue")
+
+
+def relay_available(view):
+    return (view.get("status") in ("idle", "succeeded", "rolled_back")
+            or (view.get("status") == "failed" and view.get("drain_started") is False)) and relay_ready(view)
+
+
+def create_relay_plan(args):
+    if not args.binary or not re.fullmatch(r"[0-9a-f]{64}", args.sha256 or ""):
+        raise RolloutError("--binary and lowercase 64-digit --sha256 required")
+    context = args.context or kubectl(["config", "current-context"], text=True)
+    namespace = args.namespace
+    if not namespace:
+        config = kubectl(["config", "view", "--minify", "-o", "json"], context=context)
+        namespace = config["contexts"][0]["context"].get("namespace", "default")
+    plan = {"kind": "relay", "context": context, "namespace": namespace, "statefulset": STATEFULSET,
+            "container": args.container, "adxctl_bin": args.adxctl_bin, "config_path": args.config_path,
+            "node_binary": args.binary, "target_sha256": args.sha256,
+            "drain_timeout_secs": 1 if args.drain_timeout_secs is None else args.drain_timeout_secs,
+            "ready_timeout_secs": 30 if args.ready_timeout_secs is None else args.ready_timeout_secs,
+            "task_id": "relay-" + uuid.uuid4().hex, "plan_hash": None}
+    plan["statefulset_uid"] = kget(plan, "statefulset", STATEFULSET)["metadata"]["uid"]
+    selected = set(args.nodes.split(",")) if args.nodes else None
+    names = []
+    for pod in kget(plan, "pods")["items"]:
+        name = pod["metadata"]["name"]
+        if selected is not None and name not in selected:
+            continue
+        if not name.startswith(STATEFULSET + "-"):
+            continue
+        check_pod(plan, pod, name)
+        if not re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", name):
+            raise RolloutError(f"noncanonical ordinal Pod name: {name}")
+        names.append(name)
+    names.sort(key=lambda name: int(name.rsplit("-", 1)[1]))
+    if not names or len(set(names)) != len(names) or (selected is not None and selected != set(names)):
+        raise RolloutError("--nodes must select existing adx-node Pods")
+    plan.update(nodes=names, batches=batch_layout(names, args.batch_size),
+                confirm_after_batches=[1] if args.confirm else [],
+                journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [], "nodes": {}})
+    for name in names:
+        view = relayctl(plan, name, "query")
+        if not relay_available(view):
+            raise RolloutError(f"{name}: busy or not ready for relay replacement")
+        plan["journal"]["nodes"][name] = {
+            "task_id": plan["task_id"] + "-" + name, "attempt": uuid.uuid4().hex,
+            "pod_uid": view["pod_uid"], "supervisor_instance": view["supervisor_instance"],
+            "old_proxy_session_id": view["relay"]["proxy_session_id"], "target_sha256": args.sha256,
+            "node_binary": args.binary, "state": "pending"}
+        check_relay_identity(plan, name, view)
+    return plan
+
+
+def validate_relay_plan(plan):
+    if plan["plan_hash"] is not None and plan["plan_hash"] != plan_hash(plan):
+        raise RolloutError("frozen plan_hash mismatch")
+    if plan["plan_hash"] is None and plan["journal"]["phase"] != "planned":
+        raise RolloutError("an active journal cannot be resealed")
+    names = plan["nodes"]
+    if (plan["statefulset"] != STATEFULSET or not plan["statefulset_uid"] or not names
+            or len(set(names)) != len(names) or any(not re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", n) for n in names)
+            or sorted(n for batch in plan["batches"] for n in batch) != sorted(names)
+            or any(not batch for batch in plan["batches"])
+            or any(type(i) is not int or not 1 <= i <= len(plan["batches"]) for i in plan["confirm_after_batches"])
+            or set(plan["journal"]["nodes"]) != set(names)):
+        raise RolloutError("invalid relay plan partition or identity")
+    if (not re.fullmatch(r"[0-9a-f]{64}", plan["target_sha256"])
+            or type(plan["drain_timeout_secs"]) is not int or not 0 <= plan["drain_timeout_secs"] <= 30
+            or type(plan["ready_timeout_secs"]) is not int or not 1 <= plan["ready_timeout_secs"] <= 86400):
+        raise RolloutError("invalid relay target or timeout")
+    for name in names:
+        entry = plan["journal"]["nodes"][name]
+        if (set(entry) != RELAY_JOURNAL_FIELDS or not all(isinstance(v, str) and v for v in entry.values())
+                or entry["target_sha256"] != plan["target_sha256"] or entry["node_binary"] != plan["node_binary"]):
+            raise RolloutError("invalid relay journal identity")
+
+
+def upgrade_relay_node(plan, name):
+    entry = plan["journal"]["nodes"][name]
+    view = relayctl(plan, name, "query", "--task-id", entry["task_id"])
+    check_relay_identity(plan, name, view)
+    if view.get("status") == "unknown":
+        live = relayctl(plan, name, "query")
+        check_relay_identity(plan, name, live)
+        if not relay_available(live):
+            raise RolloutError(f"{name}: busy or unhealthy relay")
+        if live["relay"].get("sha256") == entry["target_sha256"]:
+            entry["state"] = "succeeded"
+            return
+        view = relayctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
+                        "--binary", entry["node_binary"], "--sha256", entry["target_sha256"],
+                        "--drain-timeout-secs", str(plan["drain_timeout_secs"]),
+                        "--ready-timeout-secs", str(plan["ready_timeout_secs"]))
+    deadline = time.monotonic() + max(120, plan["drain_timeout_secs"] + 10 + 2 * plan["ready_timeout_secs"] + 60)
+    while True:
+        check_relay_identity(plan, name, view)
+        if view.get("task_id") != entry["task_id"] or view.get("attempt") != entry["attempt"]:
+            raise RolloutError(f"{name}: supervisor task/attempt mismatch")
+        status = view.get("status")
+        relay = view.get("relay") or {}
+        if status == "succeeded":
+            if (not relay_ready(view) or relay.get("sha256") != entry["target_sha256"]
+                    or view.get("target_sha256") != entry["target_sha256"]
+                    or relay.get("proxy_session_id") == entry["old_proxy_session_id"]):
+                raise RolloutError(f"{name}: unverified relay success")
+            entry["state"] = "succeeded"
+            return
+        if status == "rolled_back":
+            old = view.get("old_sha256")
+            healthy = (view.get("rollback_spawn_count") == 1 and view.get("candidate_reaped") is True
+                       and isinstance(old, str) and re.fullmatch(r"[0-9a-f]{64}", old)
+                       and old != entry["target_sha256"] and relay_ready(view) and relay.get("sha256") == old)
+            raise RolloutError(f"{name}: {'verified' if healthy else 'unverified'} rolled back to {old}; "
+                               f"target failed: {view.get('target_error')}")
+        if status != "in_progress":
+            raise RolloutError(f"{name}: relay upgrade {status}: {view.get('error')}")
+        if time.monotonic() >= deadline:
+            raise RolloutError(f"{name}: relay upgrade deadline exceeded")
+        time.sleep(1)
+        view = relayctl(plan, name, "query", "--task-id", entry["task_id"])
+
+
+def execute_relay(plan, path, proceed):
+    journal = plan["journal"]
+    if journal["phase"] == "completed":
+        return
+    if not resume_confirmation(plan, path, proceed):
+        return
+    journal["phase"] = "running"
+    save(path, plan)
+    for batch in plan["batches"][:journal["current_batch"]]:
+        for name in batch:
+            upgrade_relay_node(plan, name)
+            save(path, plan)
+    for index in range(journal["current_batch"], len(plan["batches"])):
+        for name in plan["batches"][index]:
+            journal["active_node"] = name
+            save(path, plan)
+            upgrade_relay_node(plan, name)
+            save(path, plan)
+        for name in plan["batches"][index]:
+            upgrade_relay_node(plan, name)
+            save(path, plan)
+        if finish_batch(plan, path, index):
+            return
+    journal["phase"] = "completed"
+    save(path, plan)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=HELP)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("apply-pod", "apply-adxlet"):
+    for command in ("apply-pod", "apply-adxlet", "apply-relay"):
         apply = commands.add_parser(command, description=HELP, help="Create or resume a node rollout")
-        apply.add_argument("--coordinator", default=os.environ.get("ADX_COORDINATOR"))
+        if command != "apply-relay":
+            apply.add_argument("--coordinator", default=os.environ.get("ADX_COORDINATOR"))
         apply.add_argument("--context")
         apply.add_argument("--namespace")
         apply.add_argument("--batch-size", type=int, default=1)
@@ -1105,13 +1300,16 @@ def main(argv=None):
         apply.add_argument("--proceed", action="store_true")
         if command == "apply-pod":
             apply.add_argument("--disconnect-streams-after", type=int)
-        if command == "apply-adxlet":
+        if command in ("apply-adxlet", "apply-relay"):
             apply.add_argument("--binary")
             apply.add_argument("--sha256")
             apply.add_argument("--nodes", help="Comma-separated ordinal Pod names")
             apply.add_argument("--config-path", default="/work/deployment.yaml")
             apply.add_argument("--container", default="runtime")
             apply.add_argument("--adxctl-bin", default="/opt/adx/bin/adxctl")
+        if command == "apply-relay":
+            apply.add_argument("--drain-timeout-secs", type=int)
+            apply.add_argument("--ready-timeout-secs", type=int)
     status = commands.add_parser("status", description=HELP, help="Read local journal without cluster access")
     status.add_argument("--plan", type=Path, required=True)
     stop = commands.add_parser("abort-pod", help="Restore undeleted original Pods and close the task")
@@ -1119,6 +1317,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     plan = path = None
     try:
+        if args.command == "apply-relay":
+            for field, low, high in (("drain_timeout_secs", 0, 30), ("ready_timeout_secs", 1, 86400)):
+                value = getattr(args, field)
+                if value is not None and not low <= value <= high:
+                    raise RolloutError(f"--{field.replace('_', '-')} must be between {low} and {high}")
         if (args.command == "apply-pod" and args.disconnect_streams_after is not None
                 and not 0 <= args.disconnect_streams_after <= 3600):
             raise RolloutError("--disconnect-streams-after must be between 0 and 3600")
@@ -1134,17 +1337,22 @@ def main(argv=None):
                 raise RolloutError("--proceed requires --plan")
             if args.batch_size <= 0:
                 raise RolloutError("--batch-size must be positive")
-            plan = create_adxlet_plan(args) if args.command == "apply-adxlet" else create_plan(args)
+            plan = (create_adxlet_plan(args) if args.command == "apply-adxlet" else
+                    create_relay_plan(args) if args.command == "apply-relay" else create_plan(args))
             path = default_plan_path(plan["task_id"])
-        if args.command in ("apply-pod", "apply-adxlet") and args.dry_run:
+        if args.command in ("apply-pod", "apply-adxlet", "apply-relay") and args.dry_run:
             if plan is None:
                 plan = json.loads(path.read_text(encoding="utf-8"))
             if (args.command == "apply-pod" and args.disconnect_streams_after is not None
                     and plan.get("disconnect_streams_after_seconds") != args.disconnect_streams_after):
                 raise RolloutError("--disconnect-streams-after differs from frozen plan")
             validate_plan(plan)
-            if (args.command == "apply-adxlet") != (plan.get("kind") == "adxlet"):
+            if {"apply-pod": "pod", "apply-adxlet": "adxlet", "apply-relay": "relay"}[args.command] != (plan.get("kind") or "pod"):
                 raise RolloutError("command does not match frozen plan kind")
+            if args.command == "apply-relay":
+                for field in ("drain_timeout_secs", "ready_timeout_secs"):
+                    if getattr(args, field) is not None and getattr(args, field) != plan[field]:
+                        raise RolloutError(f"--{field.replace('_', '-')} differs from frozen plan")
             emit(sys.stdout, json.dumps(plan, indent=2, sort_keys=True))
             return 0
         with plan_lock(path):
@@ -1156,8 +1364,13 @@ def main(argv=None):
                     and plan.get("disconnect_streams_after_seconds") != args.disconnect_streams_after):
                 raise RolloutError("--disconnect-streams-after differs from frozen plan")
             validate_plan(plan)
-            if (args.command == "apply-adxlet") != (plan.get("kind") == "adxlet"):
+            expected = {"apply-pod": "pod", "abort-pod": "pod", "apply-adxlet": "adxlet", "apply-relay": "relay"}[args.command]
+            if expected != (plan.get("kind") or "pod"):
                 raise RolloutError("command does not match frozen plan kind")
+            if args.command == "apply-relay":
+                for field in ("drain_timeout_secs", "ready_timeout_secs"):
+                    if getattr(args, field) is not None and getattr(args, field) != plan[field]:
+                        raise RolloutError(f"--{field.replace('_', '-')} differs from frozen plan")
             plan["plan_hash"] = plan_hash(plan)
             save(path, plan)
             emit(sys.stdout, f"Plan: {path}")
@@ -1167,6 +1380,8 @@ def main(argv=None):
                     result = abort(plan, path)
                 elif args.command == "apply-adxlet":
                     execute_adxlet(plan, path, args.proceed)
+                elif args.command == "apply-relay":
+                    execute_relay(plan, path, args.proceed)
                 else:
                     execute(plan, path, args.proceed)
             except (Exception, KeyboardInterrupt) as error:
