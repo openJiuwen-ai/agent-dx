@@ -73,14 +73,30 @@ impl pb::node_admin_service_server::NodeAdminService for Admin {
         _: tonic::Request<pb::InspectRequest>,
     ) -> std::result::Result<tonic::Response<pb::InspectResponse>, tonic::Status> {
         let candidate = self.root.join("candidate.ready").exists();
+        let rollback = self.root.join("rollback.ready").exists();
         Ok(tonic::Response::new(pb::InspectResponse {
             node_id: "adx-node-0".into(),
-            session_id: if candidate { "new" } else { "old" }.into(),
+            session_id: if rollback {
+                match self.mode {
+                    9 => "old",
+                    10 => "new",
+                    _ => "rollback",
+                }
+            } else if candidate {
+                "new"
+            } else {
+                "old"
+            }
+            .into(),
             observed_pod_uid: std::env::var("ADX_POD_UID").unwrap_or_default(),
             authority_initialized: true,
             authority_reconciling: false,
             lifecycle_ready: true,
-            recovery_complete: self.mode != 4,
+            recovery_complete: if rollback {
+                self.mode != 7
+            } else {
+                !matches!(self.mode, 4 | 8 | 10)
+            },
             relay_takeover_complete: true,
             proxy_mode: if self.mode == 3 {
                 "embedded"
@@ -98,6 +114,21 @@ impl pb::node_admin_service_server::NodeAdminService for Admin {
         request: tonic::Request<pb::BeginExitRequest>,
     ) -> std::result::Result<tonic::Response<pb::BeginExitResponse>, tonic::Status> {
         assert!(request.get_ref().preserve);
+        let ledger: Value = serde_json::from_slice(
+            &fs::read(self.root.join("state/upgrade-adxlet/task.json")).unwrap(),
+        )
+        .unwrap();
+        let attempt = ledger["current"][1].as_str().unwrap();
+        let view = &ledger["attempts"][attempt]["view"];
+        let original = self.root.join("bin/adxlet");
+        assert_eq!(digest(&original).unwrap(), view["old_sha256"]);
+        let pinned = Path::new(view["old_binary"].as_str().unwrap());
+        assert_ne!(pinned, original);
+        assert_eq!(digest(pinned).unwrap(), view["old_sha256"]);
+        assert_eq!(
+            fs::metadata(pinned).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         self.exits.fetch_add(1, Ordering::SeqCst);
         if self.mode == 1 {
             return Err(tonic::Status::unavailable("injected failure"));
@@ -152,7 +183,14 @@ impl Fixture {
         fs::create_dir(root.path().join("bin")).unwrap();
         fs::create_dir(root.path().join("state")).unwrap();
         let script = "#!/usr/bin/python3\nimport os,signal,time\nsignal.signal(signal.SIGUSR1,lambda *_:exit(0))\nopen(os.environ['TEST_ROOT']+'/old.ready','w').write(str(os.getpid()))\nwhile True:time.sleep(.02)\n";
-        executable(&root.path().join("bin/adxlet"), script);
+        let rollback_check = "import json\nr=os.environ['TEST_ROOT']\nif os.path.exists(r+'/old.ready'):\n a=json.load(open(r+'/state/upgrade-adxlet/task.json'))\n task,attempt=a['current']\n a=a['attempts'][attempt]\n assert a['rollback_spawned'] and a['view']['rollback_spawn_count']==1 and a['view']['candidate_reaped']\n try:os.kill(a['view']['candidate_pid'],0)\n except ProcessLookupError:pass\n else:exit(98)\n open(r+'/rollback.spawns','a').write('spawn\\n')\n open(r+'/rollback.ready','w').write(str(os.getpid()))\n if os.environ.get('ROLLBACK_CRASH')=='1':exit(23)\n";
+        let script = script.replacen("\nopen(", &format!("\n{rollback_check}open("), 1);
+        let script = match mode {
+            11 => script.replace("lambda *_:exit(0)", "lambda *_:exit(29)"),
+            12 => script.replace("lambda *_:exit(0)", "signal.SIG_IGN"),
+            _ => script,
+        };
+        executable(&root.path().join("bin/adxlet"), &script);
         executable(
             &root.path().join("bin/adx-relay"),
             "#!/bin/sh\nexec sleep 1000\n",
@@ -164,6 +202,24 @@ impl Fixture {
         };
         let ordering_check = "import json\nr=json.load(open(os.environ['TEST_ROOT']+'/state/upgrade-adxlet/task.json'))\ntask,attempt=r['current']\na=r['attempts'][attempt]\nassert a['spawned'] and a['view']['old_reaped']\ntry:os.kill(a['view']['old_pid'],0)\nexcept ProcessLookupError:pass\nelse:exit(99)\n";
         let candidate = candidate.replacen("\nopen(", &format!("\n{ordering_check}open("), 1);
+        let candidate = if mode == 8 {
+            candidate.replace(
+                "signal.signal(signal.SIGUSR1,lambda *_:exit(0))",
+                "signal.signal(signal.SIGUSR1,signal.SIG_IGN)",
+            )
+        } else {
+            candidate
+        };
+        let candidate = if mode == 4 {
+            let descendant = "pid=os.fork()\nif pid==0:\n signal.signal(signal.SIGUSR1,lambda *_:open(os.environ['TEST_ROOT']+'/descendant.signalled','w').write('bad'))\n open(os.environ['TEST_ROOT']+'/descendant.ready','w').write(str(os.getpid()))\n while True:time.sleep(.02)\n";
+            candidate.replacen(
+                "\nopen(os.environ['TEST_ROOT']+'/candidate.ready'",
+                &format!("\n{descendant}open(os.environ['TEST_ROOT']+'/candidate.ready'"),
+                1,
+            )
+        } else {
+            candidate
+        };
         let binary = root.path().join("candidate");
         executable(&binary, &candidate);
         let socket = root.path().join("state/node-admin.sock");
@@ -182,7 +238,7 @@ impl Fixture {
                 .serve_with_incoming(UnixListenerStream::new(listener)),
         );
         let mut services = vec![
-            json!({"id":"node","role":"adxlet", "env":{"TEST_ROOT":root.path()},
+            json!({"id":"node","role":"adxlet", "env":{"TEST_ROOT":root.path(), "ROLLBACK_CRASH":if mode == 6 {"1"} else {"0"}},
             "config":{"node_id":"adx-node-0","proxy_mode":"standalone","admin_socket":socket}}),
         ];
         if relay {
@@ -320,21 +376,50 @@ async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
 }
 
 #[tokio::test]
-async fn candidate_exit_retains_code_and_suppresses_restarts() {
+async fn candidate_exit_rolls_back_once_and_preserves_original() {
     let fixture = Fixture::new(0, true, true).await;
     fixture.apply().await;
     let view = fixture.terminal().await;
-    assert_eq!(view["status"], "failed", "{view}");
+    assert_eq!(view["status"], "rolled_back", "{view}");
     assert_eq!(view["candidate_alive"], false);
+    assert_eq!(view["candidate_reaped"], true);
+    assert_eq!(view["rollback_spawn_count"], 1);
+    assert_eq!(view["rollback_alive"], true);
+    assert_eq!(view["running_sha256"], view["old_sha256"]);
+    assert!(!view["target_error"].is_null());
     assert_eq!(view["candidate_exit_code"], 17);
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(fixture.apply().await["status"], "failed");
+    assert_eq!(fixture.apply().await["status"], "rolled_back");
     assert_eq!(
         fs::read_to_string(fixture.root.path().join("spawns"))
             .unwrap()
             .lines()
             .count(),
         1
+    );
+    assert_eq!(view["spawn_count"], 1);
+    assert_eq!(view["adxlet"]["session_id"], "rollback");
+    let old_binary = fixture.root.path().join("bin/adxlet");
+    assert_eq!(digest(&old_binary).unwrap(), view["old_sha256"]);
+    assert_eq!(
+        digest(Path::new(view["old_binary"].as_str().unwrap())).unwrap(),
+        view["old_sha256"]
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("rollback.spawns"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let current = request(&fixture.state(), Command::Query { task_id: None })
+        .await
+        .unwrap();
+    assert_eq!(current["status"], "rolled_back");
+    assert_eq!(current["running_binary"], current["old_binary"]);
+    assert_eq!(
+        Engine::new(&fixture.state()).unwrap().query(Some("task"))["status"],
+        "unknown"
     );
     fixture.stop().await;
 }
@@ -383,11 +468,26 @@ async fn embedded_or_missing_relay_rejects_before_exit_or_spawn() {
 }
 
 #[tokio::test]
-async fn incomplete_recovery_never_succeeds() {
+async fn incomplete_candidate_is_reaped_then_original_recovers() {
     let fixture = Fixture::new(4, false, true).await;
     fixture.apply().await;
-    assert_eq!(fixture.terminal().await["status"], "failed");
-    assert_eq!(fixture.query().await["candidate_alive"], true);
+    let view = fixture.terminal().await;
+    assert_eq!(view["status"], "rolled_back", "{view}");
+    assert_eq!(view["candidate_alive"], false);
+    assert_eq!(view["candidate_reaped"], true);
+    assert_eq!(view["candidate_session_id"], "new");
+    assert_eq!(view["rollback_alive"], true);
+    assert_eq!(view["running_sha256"], view["old_sha256"]);
+    assert_eq!(view["adxlet"]["session_id"], "rollback");
+    assert!(!fixture.root.path().join("descendant.signalled").exists());
+    let descendant: i32 = fs::read_to_string(fixture.root.path().join("descendant.ready"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    // SAFETY: the fixture descendant is alive and has not released its PID.
+    assert_eq!(unsafe { libc::kill(descendant, 0) }, 0);
+    // SAFETY: this live PID belongs to the retained fixture descendant.
+    assert_eq!(unsafe { libc::kill(descendant, libc::SIGKILL) }, 0);
     fixture.stop().await;
 }
 
@@ -442,6 +542,7 @@ async fn incomplete_preserve_barrier_fails_without_spawning_candidate() {
     assert_eq!(view["status"], "failed", "{view}");
     assert_eq!(view["old_reaped"], false);
     assert_eq!(view["spawn_count"], 0);
+    assert_eq!(view["rollback_spawn_count"], 0);
     assert!(!fixture.root.path().join("spawns").exists());
     fixture.stop().await;
 }
@@ -503,6 +604,7 @@ async fn interleaved_task_reuse_preserves_historical_attempt_budget() {
         Attempt {
             request: b_args,
             spawned: true,
+            rollback_spawned: false,
             view: first.clone(),
         },
     );
@@ -529,6 +631,7 @@ async fn interleaved_task_reuse_preserves_historical_attempt_budget() {
                 ..original_a.clone()
             },
             spawned: true,
+            rollback_spawned: false,
             view: first.clone(),
         },
     );
@@ -537,5 +640,132 @@ async fn interleaved_task_reuse_preserves_historical_attempt_budget() {
     assert_eq!(replayed["status"], "succeeded");
     assert_eq!(replayed["spawn_count"], 1);
     assert_eq!(replayed["attempt"], "att-a");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn unreaped_candidate_forbids_rollback_and_remains_suppressed() {
+    let fixture = Fixture::new(8, false, true).await;
+    fixture.apply().await;
+    let view = fixture.terminal().await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert_eq!(view["candidate_alive"], true);
+    assert_eq!(view["candidate_reaped"], false);
+    assert_eq!(view["rollback_spawn_count"], 0);
+    assert!(!view["target_error"].is_null());
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(fixture.apply().await["rollback_spawn_count"], 0);
+    assert!(!fixture.root.path().join("rollback.spawns").exists());
+    let pid = i32::try_from(view["candidate_pid"].as_u64().unwrap()).unwrap();
+    // SAFETY: the un-reaped live fixture child still owns this PID.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(fixture.query().await["rollback_spawn_count"], 0);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn rollback_crash_or_incomplete_readiness_never_spawns_a_third_process() {
+    for mode in [6, 7, 9, 10] {
+        let fixture = Fixture::new(mode, mode != 10, true).await;
+        fixture.apply().await;
+        let view = fixture.terminal().await;
+        assert_eq!(view["status"], "failed", "mode={mode}: {view}");
+        assert_eq!(view["candidate_reaped"], true);
+        assert_eq!(view["spawn_count"], 1);
+        assert_eq!(view["rollback_spawn_count"], 1);
+        assert!(!view["target_error"].is_null());
+        assert!(view["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("recovery failure"));
+        if mode == 6 {
+            assert_eq!(view["rollback_exit_code"], 23);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(fixture.apply().await["status"], "failed");
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("rollback.spawns"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join("spawns"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn old_reap_failure_or_timeout_never_authorizes_any_replacement() {
+    for mode in [11, 12] {
+        let fixture = Fixture::new(mode, false, true).await;
+        fixture.apply().await;
+        let view = fixture.terminal().await;
+        assert_eq!(view["status"], "failed", "{view}");
+        assert_eq!(view["spawn_count"], 0);
+        assert_eq!(view["rollback_spawn_count"], 0);
+        assert!(view["target_error"].is_null());
+        assert!(!fixture.root.path().join("spawns").exists());
+        if mode == 12 {
+            let pid = i32::try_from(view["old_pid"].as_u64().unwrap()).unwrap();
+            // SAFETY: the live, un-reaped fixture child still owns its PID.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        fixture.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn healthy_rollback_restores_ordinary_supervision_of_pinned_original() {
+    let fixture = Fixture::new(0, true, true).await;
+    fixture.apply().await;
+    let view = fixture.terminal().await;
+    assert_eq!(view["status"], "rolled_back", "{view}");
+    let pid = i32::try_from(view["rollback_pid"].as_u64().unwrap()).unwrap();
+    // SAFETY: the live rollback fixture process still owns this PID.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let restarted = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status = supervisor::request(
+                &fixture.state(),
+                supervisor::Request::Status,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            let node = status["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == "node")
+                .unwrap();
+            if node["restarts"].as_u64().unwrap() > 0 && node["pid"].as_u64().is_some() {
+                break node["pid"].as_u64().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(u64::try_from(pid).unwrap(), restarted);
+    let current = fixture.query().await;
+    assert_eq!(current["status"], "rolled_back");
+    assert_eq!(current["running_sha256"], current["old_sha256"]);
+    assert_eq!(current["running_binary"], current["old_binary"]);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("spawns"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     fixture.stop().await;
 }

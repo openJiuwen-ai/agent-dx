@@ -961,7 +961,11 @@ def upgrade_adxlet_node(plan, name):
         check_maintenance(entry, name, record)
         live = adxctl(plan, name, "query")
         check_adxlet_identity(plan, name, live)
-        if (live.get("status") != "idle" or not adxlet_ready(live)
+        prior_healthy = (live.get("status") == "idle"
+                         or (live.get("status") == "rolled_back"
+                             and live.get("rollback_alive") is True
+                             and live.get("task_id") != entry["task_id"]))
+        if (not prior_healthy or not adxlet_ready(live)
                 or live["adxlet"]["session_id"] != record.get("old_session_id")):
             raise RolloutError(f"{name}: unknown supervisor task; cannot continue")
         view = adxctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
@@ -986,7 +990,8 @@ def upgrade_adxlet_node(plan, name):
         # This is the sole initial apply. Replays thereafter require task-query evidence.
         view = adxctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
                       "--binary", entry["node_binary"], "--sha256", entry["target_sha256"])
-    deadline = time.monotonic() + 180
+    # Cover default BeginExit (30) + old reap (30) + candidate ready (60) + candidate reap (30) + rollback ready (60) + margin.
+    deadline = time.monotonic() + 300
     while True:
         check_maintenance(entry, name, record)
         view = adxctl(plan, name, "query", "--task-id", entry["task_id"])
@@ -996,7 +1001,18 @@ def upgrade_adxlet_node(plan, name):
         if view.get("status") == "failed":
             raise RolloutError(f"{name}: candidate failed: {view.get('error')}")
         node = view.get("adxlet") or {}
-        complete = (view.get("status") == "succeeded" and view.get("candidate_alive") is True
+        rolled_back = view.get("status") == "rolled_back"
+        if rolled_back:
+            old_sha = view.get("old_sha256")
+            if not (view.get("rollback_alive") is True and view.get("rollback_spawn_count") == 1
+                    and isinstance(old_sha, str) and re.fullmatch(r"[0-9a-f]{64}", old_sha)
+                    and view.get("running_sha256") == old_sha and old_sha != entry["target_sha256"]
+                    and view.get("target_sha256") == entry["target_sha256"]
+                    and adxlet_ready(view) and node["session_id"] != record["old_session_id"]
+                    and node["session_id"] != view.get("old_session_id")
+                    and node["session_id"] != view.get("candidate_session_id")):
+                raise RolloutError(f"{name}: unhealthy or unverified rollback; maintenance retained")
+        complete = rolled_back or (view.get("status") == "succeeded" and view.get("candidate_alive") is True
                     and view.get("running_sha256") == entry["target_sha256"]
                     and view.get("target_sha256") == entry["target_sha256"]
                     and adxlet_ready(view) and node["session_id"] != record["old_session_id"]
@@ -1011,6 +1027,9 @@ def upgrade_adxlet_node(plan, name):
                                      and record.get("current_reconciling") is False)
                 if (coordinator_ready and isinstance(paused, bool)
                         and record.get("accepting_allocations") is (not paused)):
+                    if rolled_back:
+                        raise RolloutError(f"{name}: rolled back to {view['old_sha256']}; "
+                                           f"target failed: {view.get('target_error')}; maintenance released")
                     return
             elif record.get("state") == "active":
                 coordinator_ready = (record.get("current_session_id") == node["session_id"]
@@ -1023,6 +1042,12 @@ def upgrade_adxlet_node(plan, name):
                     if (receipt.get("state") != "released" or receipt.get("released") is not True
                             or receipt.get("released_session_id") != node["session_id"]):
                         raise RolloutError(f"{name}: invalid release receipt")
+                    if rolled_back and (not isinstance(record.get("admin_scheduling_paused"), bool)
+                                        or receipt.get("admin_scheduling_paused") is not
+                                        record["admin_scheduling_paused"]
+                                        or receipt.get("accepting_allocations") is not
+                                        (not record["admin_scheduling_paused"])):
+                        raise RolloutError(f"{name}: rollback release did not preserve administrator pause")
             else:
                 raise RolloutError(f"{name}: invalid maintenance state")
         if time.monotonic() >= deadline:
