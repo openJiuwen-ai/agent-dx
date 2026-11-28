@@ -243,6 +243,8 @@ fn pin_artifact(root: &Path, binary: &Path, sha: &str) -> Result<PathBuf> {
 struct Attempt {
     request: Apply,
     spawned: bool,
+    #[serde(default)]
+    rollback_spawned: bool,
     view: Value,
 }
 
@@ -261,23 +263,41 @@ enum ExitOutcome {
     Incomplete(String),
 }
 
+struct Validated {
+    artifact: PathBuf,
+    old_binary: PathBuf,
+    old_sha256: String,
+    inspected: pb::InspectResponse,
+}
+
+struct Probe {
+    inspected: pb::InspectResponse,
+    running_sha: Option<String>,
+}
+
 enum Stage {
     Commit {
         job: JoinHandle<Result<()>>,
         next: Option<Box<Stage>>,
     },
-    Validating(JoinHandle<Result<(PathBuf, pb::InspectResponse)>>),
+    Validating(JoinHandle<Result<Validated>>),
     BeginExitStart,
     BeginExit(JoinHandle<ExitOutcome>),
     Reaping(Instant),
+    CandidateReaping(Instant),
     Spawn {
         artifact: PathBuf,
         timeout: u64,
+        rollback: bool,
     },
-    Succeeded(PathBuf),
+    Succeeded {
+        artifact: PathBuf,
+        rollback: bool,
+    },
     Ready {
+        rollback: bool,
         deadline: Instant,
-        probe: Option<JoinHandle<Result<(pb::InspectResponse, String)>>>,
+        probe: Option<JoinHandle<Result<Probe>>>,
     },
 }
 
@@ -373,6 +393,9 @@ impl Engine {
             "deployment_mode":"embedded","relay_running":false,
             "old_pid":null,"old_session_id":null,"old_reaped":false,"spawn_count":0,
             "candidate_pid":null,"candidate_alive":false,"candidate_exit_code":null,
+            "old_sha256":null,"old_binary":null,"candidate_reaped":false,"candidate_session_id":null,
+            "rollback_spawn_count":0,"rollback_pid":null,"rollback_alive":false,
+            "rollback_exit_code":null,"target_error":null,
             "target_sha256":null,"running_sha256":null,"running_binary":null,"adxlet":null,"error":null})
     }
 
@@ -444,6 +467,8 @@ impl Engine {
         view["attempt"] = json!(args.attempt);
         view["old_pid"] = json!(node.child.as_ref().map(Child::id));
         view["target_sha256"] = json!(args.sha256);
+        let old_binary = node.config.binary.clone();
+        let old_pid = node.child.as_ref().ok_or("old process missing")?.id();
         let root = self.root.clone();
         let request = args.clone();
         let pod_uid = self.pod_uid.clone();
@@ -467,6 +492,7 @@ impl Engine {
             Attempt {
                 request: args,
                 spawned: false,
+                rollback_spawned: false,
                 view: view.clone(),
             },
         );
@@ -480,11 +506,18 @@ impl Engine {
             {
                 return Err("adxlet is isolated, embedded, or has a different Pod identity".into());
             }
-            let artifact = tokio::task::spawn_blocking(move || {
-                pin_artifact(&root, &request.binary, &request.sha256)
+            tokio::task::spawn_blocking(move || {
+                let artifact = pin_artifact(&root, &request.binary, &request.sha256)?;
+                let old_sha256 = running_digest(&old_binary, old_pid)?;
+                let old_binary = pin_artifact(&root, &old_binary, &old_sha256)?;
+                Ok(Validated {
+                    artifact,
+                    old_binary,
+                    old_sha256,
+                    inspected,
+                })
             })
-            .await??;
-            Ok((artifact, inspected))
+            .await?
         }))))?);
         Ok(view)
     }
@@ -574,8 +607,12 @@ impl Engine {
                     .flatten()
                 {
                     let entry = self.current_mut()?;
-                    if entry.spawned {
+                    if entry.rollback_spawned {
+                        entry.view["rollback_alive"] = json!(false);
+                        entry.view["rollback_exit_code"] = json!(exit.code());
+                    } else if !entry.view["candidate_pid"].is_null() {
                         entry.view["candidate_alive"] = json!(false);
+                        entry.view["candidate_reaped"] = json!(true);
                         entry.view["candidate_exit_code"] = json!(exit.code());
                     } else {
                         entry.view["old_reaped"] = json!(true);
@@ -588,30 +625,78 @@ impl Engine {
         }
         if let Err(error) = self.advance(children, logs, policy).await {
             self.stage = None;
-            let entry = self.current_mut()?;
-            entry.view["status"] = json!("failed");
-            if let Some(child) = children
-                .iter_mut()
-                .find(|node| node.config.role == Role::Adxlet)
-                .and_then(|node| node.child.as_mut())
-            {
-                let exited = child.try_wait()?;
-                entry.view["candidate_alive"] =
-                    json!(entry.view["candidate_pid"] == child.id() && exited.is_none());
-                if entry.spawned {
-                    if let Some(exit) = exited {
-                        entry.view["candidate_exit_code"] = json!(exit.code());
-                    }
-                }
-            } else {
-                entry.view["candidate_alive"] = json!(false);
+            if let Some(index) = self.node_index {
+                children[index].restart_suppressed = true;
             }
-            entry.view["error"] = json!({"code":"UpgradeFailed", "message":error.to_string()});
-            if !self.persistence_failed {
-                self.stage = Some(self.commit(None)?);
+            let failure = json!({"code":"UpgradeFailed", "message":error.to_string()});
+            let persistence_failed = self.persistence_failed;
+            let entry = self.current_mut()?;
+            // Only an actually spawned candidate can authorize automatic rollback.
+            let candidate_failed = !entry.view["candidate_pid"].is_null()
+                && !entry.rollback_spawned
+                && entry.view["target_error"].is_null();
+            if candidate_failed {
+                entry.view["target_error"] = failure.clone();
+            }
+            entry.view["status"] = json!("failed");
+            entry.view["error"] = if candidate_failed || entry.view["target_error"].is_null() {
+                failure
+            } else {
+                json!({"code":"UpgradeFailed", "message":format!(
+                    "target failure: {}; recovery failure: {}",
+                    entry.view["target_error"]["message"], error)})
+            };
+            if !persistence_failed {
+                if candidate_failed {
+                    let index = self.node_index.ok_or("adxlet index missing")?;
+                    if self.current_mut()?.view["candidate_reaped"] == true {
+                        self.stage = Some(self.rollback()?);
+                    } else {
+                        let node = &mut children[index];
+                        node.signal_target = SignalTarget::Process;
+                        match node.signal(libc::SIGUSR1) {
+                            Ok(()) => {
+                                let entry = self.current_mut()?;
+                                entry.view["status"] = json!("in_progress");
+                                let deadline = Instant::now()
+                                    + Duration::from_secs(entry.request.exit_timeout_secs);
+                                self.stage =
+                                    Some(self.commit(Some(Stage::CandidateReaping(deadline)))?);
+                            }
+                            Err(signal_error) => {
+                                self.current_mut()?.view["error"] = json!({"code":"UpgradeFailed",
+                                    "message":format!("target failure: {error}; candidate Preserve signal failed: {signal_error}")});
+                                self.stage = Some(self.commit(None)?);
+                            }
+                        }
+                    }
+                } else {
+                    self.stage = Some(self.commit(None)?);
+                }
             }
         }
         Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<Stage> {
+        let entry = self.current_mut()?;
+        if entry.view["candidate_reaped"] != true || entry.rollback_spawned {
+            return Err("rollback requires a reaped candidate and unconsumed budget".into());
+        }
+        let artifact = PathBuf::from(
+            entry.view["old_binary"]
+                .as_str()
+                .ok_or("old artifact missing")?,
+        );
+        entry.rollback_spawned = true;
+        entry.view["rollback_spawn_count"] = json!(1);
+        entry.view["status"] = json!("in_progress");
+        let timeout = entry.request.ready_timeout_secs;
+        self.commit(Some(Stage::Spawn {
+            artifact,
+            timeout,
+            rollback: true,
+        }))
     }
 
     async fn advance(
@@ -651,8 +736,15 @@ impl Engine {
                 next.map(|stage| *stage)
             }
             Stage::Validating(job) if job.is_finished() => {
-                let (artifact, inspected) = job.await??;
+                let Validated {
+                    artifact,
+                    old_binary,
+                    old_sha256,
+                    inspected,
+                } = job.await??;
                 let entry = self.current_mut()?;
+                entry.view["old_binary"] = json!(old_binary);
+                entry.view["old_sha256"] = json!(old_sha256);
                 entry.view["old_session_id"] = json!(inspected.session_id);
                 entry.view["adxlet"] = inspect_json(inspected);
                 entry.view["running_binary"] = json!(artifact);
@@ -746,45 +838,19 @@ impl Engine {
                             .ok_or("artifact missing")?,
                     );
                     let timeout = entry.request.ready_timeout_secs;
-                    Some(self.commit(Some(Stage::Spawn { artifact, timeout }))?)
+                    Some(self.commit(Some(Stage::Spawn {
+                        artifact,
+                        timeout,
+                        rollback: false,
+                    }))?)
                 } else if Instant::now() >= deadline {
                     return Err("old adxlet did not exit; candidate was not spawned".into());
                 } else {
                     Some(Stage::Reaping(deadline))
                 }
             }
-            Stage::Spawn { artifact, timeout } => {
-                let previous = node.config.binary.clone();
-                node.config.binary = artifact;
-                let started = node.start(logs, policy);
-                node.config.binary = previous;
-                started?;
-                let entry = self.current_mut()?;
-                entry.view["candidate_pid"] = json!(node.child.as_ref().map(Child::id));
-                entry.view["candidate_alive"] = json!(true);
-                Some(self.commit(Some(Stage::Ready {
-                    deadline: Instant::now() + Duration::from_secs(timeout),
-                    probe: None,
-                }))?)
-            }
-            Stage::Succeeded(artifact) => {
-                if node
-                    .child
-                    .as_mut()
-                    .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
-                {
-                    return Err("candidate exited before success commit completed".into());
-                }
-                self.current_mut()?.view["status"] = json!("succeeded");
-                node.config.binary = artifact;
-                node.restart_suppressed = false;
-                None
-            }
-            Stage::Ready {
-                deadline,
-                mut probe,
-            } => {
-                if let Some(status) = node
+            Stage::CandidateReaping(deadline) => {
+                if let Some(exit) = node
                     .child
                     .as_mut()
                     .map(|child| child.try_wait())
@@ -793,40 +859,139 @@ impl Engine {
                 {
                     let entry = self.current_mut()?;
                     entry.view["candidate_alive"] = json!(false);
-                    entry.view["candidate_exit_code"] = json!(status.code());
+                    entry.view["candidate_reaped"] = json!(true);
+                    entry.view["candidate_exit_code"] = json!(exit.code());
                     node.child = None;
                     self.finish_logs(index, node);
-                    return Err("candidate exited before readiness".into());
+                    Some(self.rollback()?)
+                } else if Instant::now() >= deadline {
+                    return Err("candidate Preserve exit deadline exceeded; reap unconfirmed; rollback forbidden".into());
+                } else {
+                    Some(Stage::CandidateReaping(deadline))
                 }
-                if probe.as_ref().is_some_and(JoinHandle::is_finished) {
-                    if let Some(Ok(Ok((inspected, running_sha)))) = match probe.take() {
-                        Some(job) => Some(job.await),
+            }
+            Stage::Spawn {
+                artifact,
+                timeout,
+                rollback,
+            } => {
+                let previous = node.config.binary.clone();
+                node.config.binary = artifact.clone();
+                let started = node.start(logs, policy);
+                node.config.binary = previous;
+                started?;
+                // Preserve descendants on subsequent failure/teardown as well.
+                node.signal_target = SignalTarget::Process;
+                let entry = self.current_mut()?;
+                let prefix = if rollback { "rollback" } else { "candidate" };
+                entry.view[format!("{prefix}_pid")] = json!(node.child.as_ref().map(Child::id));
+                entry.view[format!("{prefix}_alive")] = json!(true);
+                entry.view["running_binary"] = json!(artifact);
+                Some(self.commit(Some(Stage::Ready {
+                    rollback,
+                    deadline: Instant::now() + Duration::from_secs(timeout),
+                    probe: None,
+                }))?)
+            }
+            Stage::Succeeded { artifact, rollback } => {
+                if node
+                    .child
+                    .as_mut()
+                    .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+                {
+                    return Err("replacement exited before success commit completed".into());
+                }
+                self.current_mut()?.view["status"] =
+                    json!(if rollback { "rolled_back" } else { "succeeded" });
+                node.config.binary = artifact;
+                node.restart_suppressed = false;
+                None
+            }
+            Stage::Ready {
+                rollback,
+                deadline,
+                mut probe,
+            } => {
+                let observed = if probe.as_ref().is_some_and(JoinHandle::is_finished) {
+                    match probe.take() {
+                        Some(job) => job.await.ok().and_then(std::result::Result::ok),
                         None => None,
-                    } {
-                        let old = self.current_mut()?.view["old_session_id"].clone();
-                        let expected_node_id =
-                            self.current_mut()?.view["adxlet"]["node_id"].clone();
-                        if ready(&inspected, &old, &self.pod_uid)
-                            && expected_node_id == inspected.node_id
-                            && self.current_mut()?.request.sha256 == running_sha
-                        {
-                            let entry = self.current_mut()?;
-                            let artifact = PathBuf::from(
-                                entry.view["running_binary"]
-                                    .as_str()
-                                    .ok_or("artifact missing")?,
-                            );
-                            entry.view["status"] = json!("succeeded");
-                            entry.view["running_sha256"] = json!(running_sha);
-                            entry.view["adxlet"] = inspect_json(inspected);
-                            self.stage = Some(self.commit(Some(Stage::Succeeded(artifact)))?);
-                            self.current_mut()?.view["status"] = json!("in_progress");
-                            return Ok(());
+                    }
+                } else {
+                    None
+                };
+                if let Some(Probe { inspected, .. }) = &observed {
+                    if !rollback && !inspected.session_id.is_empty() {
+                        self.current_mut()?.view["candidate_session_id"] =
+                            json!(inspected.session_id);
+                    }
+                }
+                if let Some(status) = node
+                    .child
+                    .as_mut()
+                    .map(|child| child.try_wait())
+                    .transpose()?
+                    .flatten()
+                {
+                    let entry = self.current_mut()?;
+                    let prefix = if rollback { "rollback" } else { "candidate" };
+                    entry.view[format!("{prefix}_alive")] = json!(false);
+                    entry.view[format!("{prefix}_exit_code")] = json!(status.code());
+                    if !rollback {
+                        entry.view["candidate_reaped"] = json!(true);
+                    }
+                    node.child = None;
+                    self.finish_logs(index, node);
+                    return Err(if rollback {
+                        "rollback exited before readiness"
+                    } else {
+                        "candidate exited before readiness"
+                    }
+                    .into());
+                }
+                if let Some(Probe {
+                    inspected,
+                    running_sha,
+                }) = observed
+                {
+                    let old = self.current_mut()?.view["old_session_id"].clone();
+                    let expected_node_id = self.current_mut()?.view["adxlet"]["node_id"].clone();
+                    if ready(&inspected, &old, &self.pod_uid)
+                        && expected_node_id == inspected.node_id
+                        && if rollback {
+                            self.current_mut()?.view["old_sha256"].as_str()
+                                == running_sha.as_deref()
+                                && running_sha.is_some()
+                                && self.current_mut()?.view["candidate_session_id"].as_str()
+                                    != Some(&inspected.session_id)
+                        } else {
+                            Some(self.current_mut()?.request.sha256.as_str())
+                                == running_sha.as_deref()
                         }
+                    {
+                        let entry = self.current_mut()?;
+                        let artifact = PathBuf::from(
+                            entry.view["running_binary"]
+                                .as_str()
+                                .ok_or("artifact missing")?,
+                        );
+                        entry.view["status"] =
+                            json!(if rollback { "rolled_back" } else { "succeeded" });
+                        entry.view["running_sha256"] = json!(running_sha);
+                        entry.view["adxlet"] = inspect_json(inspected);
+                        self.stage =
+                            Some(self.commit(Some(Stage::Succeeded { artifact, rollback }))?);
+                        self.current_mut()?.view["status"] = json!("in_progress");
+                        return Ok(());
                     }
                 }
                 if Instant::now() >= deadline {
-                    return Err("candidate readiness deadline exceeded".into());
+                    return Err(if rollback {
+                        "rollback readiness deadline exceeded"
+                    } else {
+                        "candidate readiness deadline exceeded"
+                    }
+                    .into());
                 }
                 if probe.is_none() {
                     let socket = node
@@ -844,11 +1009,20 @@ impl Engine {
                         let inspected = inspect(socket).await?;
                         let sha =
                             tokio::task::spawn_blocking(move || running_digest(&artifact, pid))
-                                .await??;
-                        Ok((inspected, sha))
+                                .await?
+                                .ok();
+                        // Keep Inspect identity even when the running inode cannot be hashed.
+                        Ok(Probe {
+                            inspected,
+                            running_sha: sha,
+                        })
                     }));
                 }
-                Some(Stage::Ready { deadline, probe })
+                Some(Stage::Ready {
+                    rollback,
+                    deadline,
+                    probe,
+                })
             }
             pending => Some(pending),
         };
@@ -868,8 +1042,15 @@ pub(super) async fn observe(
         view["candidate_alive"] = json!(
             pid.is_some() && (view["task_id"].is_null() || recorded_pid == pid.map(u64::from))
         );
+        view["rollback_alive"] =
+            json!(pid.is_some() && view["rollback_pid"].as_u64() == pid.map(u64::from));
         // A candidate uses the private artifact even before ordinary supervision changes config.
-        let binary = if view["spawn_count"] == 1
+        let binary = if view["rollback_alive"] == true {
+            view["old_binary"]
+                .as_str()
+                .map(PathBuf::from)
+                .unwrap_or(binary)
+        } else if view["spawn_count"] == 1
             && pid
                 == view["candidate_pid"]
                     .as_u64()

@@ -557,6 +557,9 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                             if response["candidate_pid"].as_u64() == service.child.as_ref().map(|child| u64::from(child.id())) {
                                 if let Some(exit) = exit { response["candidate_exit_code"] = json!(exit.code()); }
                             }
+                            if response["rollback_pid"].as_u64() == service.child.as_ref().map(|child| u64::from(child.id())) {
+                                if let Some(exit) = exit { response["rollback_exit_code"] = json!(exit.code()); }
+                            }
                             node = Some((service.config.binary.clone(), service.config.admin_socket.clone(), pid));
                         }
                     }

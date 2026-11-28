@@ -364,6 +364,7 @@ class AdxletCluster(Cluster):
         self.applies = []
         self.admin_paused = False
         self.candidate_failed = False
+        self.rolled_back = False
         self.unknown = False
         self.already_target = False
         self.overrides = {}
@@ -411,6 +412,12 @@ class AdxletCluster(Cluster):
                         candidate_exit_code=17 if self.candidate_failed else None,
                         running_sha256="a" * 64, target_sha256="a" * 64)
             view["adxlet"]["session_id"] = "new-" + name
+            if self.rolled_back:
+                view.update(status="rolled_back", candidate_alive=False, candidate_reaped=True,
+                            candidate_session_id="new-" + name, old_sha256="b" * 64,
+                            rollback_alive=True, rollback_spawn_count=1, running_sha256="b" * 64,
+                            target_error={"code": "UpgradeFailed", "message": "candidate crashed"})
+                view["adxlet"]["session_id"] = "rollback-" + name
             view.update(self.overrides)
             view["adxlet"].update(self.node_overrides)
         return self.reply("apply", view)
@@ -482,6 +489,165 @@ class AdxletRolloutTests(unittest.TestCase):
 
     def resume(self, *args):
         return rollout.main(["apply-adxlet", "--plan", str(self.path), *args])
+
+    def releases(self):
+        return [call for call in self.cluster.calls if call[:2] ==
+                ("POST", "/v1/node-process-maintenance/release")]
+
+    def test_rollback_releases_healthy_original_but_stops_batch_and_preserves_pause(self):
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                self.cluster.__init__()
+                self.path.unlink(missing_ok=True)
+                self.cluster.rolled_back = True
+                self.cluster.admin_paused = paused
+                self.assertEqual(self.create("--batch-size", "2"), 1)
+                self.assertEqual(len(self.releases()), 1)
+                self.assertEqual(self.releases()[0][2]["expected_session_id"], "rollback-adx-node-2")
+                self.assertEqual(len(self.cluster.applies), 1)
+                receipt = next(iter(self.cluster.maintenance.values()))
+                self.assertEqual(receipt["state"], "released")
+                self.assertIs(receipt["admin_scheduling_paused"], paused)
+                self.assertIs(receipt["accepting_allocations"], not paused)
+                self.assertIn("candidate crashed", self.output.getvalue())
+                self.assertIn("b" * 64, self.output.getvalue())
+                self.assertIn("adx-node-2", self.output.getvalue())
+                self.assertEqual(self.resume(), 1)
+                self.assertEqual(len(self.releases()), 1)
+                self.assertEqual(len(self.cluster.applies), 1)
+                plan = json.loads(self.path.read_text())
+                self.assertEqual(plan["journal"]["current_batch"], 0)
+                self.assertEqual(set(plan["journal"]["nodes"]["adx-node-2"]),
+                                 rollout.ADXLET_JOURNAL_FIELDS)
+
+    def test_rollback_release_lost_reply_resumes_receipt_without_prepare_or_apply(self):
+        self.cluster.rolled_back = True
+        self.cluster.admin_paused = True
+        self.cluster.lost.add("release")
+        self.assertEqual(self.create(), 1)
+        before = len(self.cluster.calls)
+        self.assertEqual(self.resume(), 1)
+        self.assertFalse(any(call[0] == "POST" for call in self.cluster.calls[before:]))
+        self.assertEqual(len(self.cluster.applies), 1)
+        self.assertEqual(len(self.releases()), 1)
+        self.assertIn("rolled back", self.output.getvalue())
+
+    def test_invalid_rollback_evidence_never_releases(self):
+        cases = [("rollback_alive", False), ("rollback_spawn_count", 0),
+                 ("rollback_spawn_count", 2), ("running_sha256", "c" * 64),
+                 ("old_sha256", "a" * 64), ("old_sha256", None),
+                 ("candidate_session_id", "rollback-adx-node-2")]
+        cases += [("node:" + key, False) for key in
+                  ("authority_initialized", "lifecycle_ready", "recovery_complete", "relay_takeover_complete")]
+        cases += [("node:" + key, True) for key in
+                  ("authority_reconciling", "exiting", "bootstrap_isolated")]
+        cases += [("node:session_id", "old-adx-node-2"), ("node:last_recovery_error", "failed")]
+        for key, value in cases:
+            with self.subTest(key=key):
+                self.cluster.__init__()
+                self.path.unlink(missing_ok=True)
+                self.cluster.rolled_back = True
+                if key.startswith("node:"):
+                    self.cluster.node_overrides[key[5:]] = value
+                else:
+                    self.cluster.overrides[key] = value
+                self.assertEqual(self.create(), 1)
+                self.assertEqual(self.releases(), [])
+                self.assertTrue(all(item["state"] == "active"
+                                    for item in self.cluster.maintenance.values()))
+                self.assertEqual(len(self.cluster.applies), 1)
+
+    def test_rollback_waits_for_coordinator_readiness_without_release(self):
+        for key, value in (("current_session_routable", False), ("current_reconciling", True),
+                           ("current_session_id", "other-session")):
+            with self.subTest(key=key):
+                self.cluster.__init__()
+                self.path.unlink(missing_ok=True)
+                self.cluster.rolled_back = True
+                original_http = self.cluster.http
+
+                def unready(origin, method, path, body=None):
+                    result = original_http(origin, method, path, body)
+                    if path.startswith(rollout.MAINTENANCE):
+                        result[key] = value
+                    return result
+
+                with patch.object(rollout, "http", side_effect=unready), \
+                        patch.object(rollout.time, "monotonic", side_effect=range(0, 2000, 100)):
+                    self.assertEqual(self.create(), 1)
+                self.assertEqual(self.releases(), [])
+                self.assertEqual(len(self.cluster.applies), 1)
+                self.assertEqual(next(iter(self.cluster.maintenance.values()))["state"], "active")
+
+    def test_rollback_rejects_corrupt_release_receipt_and_changed_pause(self):
+        for key, value in (("released_session_id", "other-session"), ("released", False),
+                           ("admin_scheduling_paused", True), ("accepting_allocations", False)):
+            with self.subTest(key=key):
+                self.cluster.__init__()
+                self.path.unlink(missing_ok=True)
+                self.cluster.rolled_back = True
+                original_http = self.cluster.http
+
+                def corrupt(origin, method, path, body=None):
+                    result = original_http(origin, method, path, body)
+                    if method == "POST" and path.endswith("/release"):
+                        result[key] = value
+                    return result
+
+                with patch.object(rollout, "http", side_effect=corrupt):
+                    self.assertEqual(self.create(), 1)
+                self.assertEqual(len(self.cluster.applies), 1)
+                self.assertEqual(len(self.releases()), 1)
+                self.assertIn("receipt" if key in ("released", "released_session_id") else "pause",
+                              self.output.getvalue())
+
+    def test_prepare_lost_reply_after_previous_rollback_resumes_and_budget_covers_rollback(self):
+        # 1) After a prior healthy rollback (un-scoped query reports status=rolled_back),
+        # a new rollout whose prepare loses reply before apply must resume cleanly.
+        for view in self.cluster.views.values():
+            view["status"] = "rolled_back"
+            view["task_id"] = "prior-rolled-back-task"
+            view["rollback_alive"] = True
+        self.cluster.lost.add("prepare")
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.cluster.applies, [])
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(len(self.cluster.applies), 2)
+        # 2) A slow rollback completing at 220s (>180s, <300s full-stage budget) must still release cleanly.
+        self.cluster.__init__()
+        self.path.unlink(missing_ok=True)
+        self.cluster.rolled_back = True
+        original_kubectl = self.cluster.kubectl
+        polls = {"count": 0}
+
+        def slow_rollback(args, **kwargs):
+            result = original_kubectl(args, **kwargs)
+            if (args and args[0] == "exec" and "query" in args and "--task-id" in args
+                    and result.get("status") == "rolled_back"):
+                polls["count"] += 1
+                if polls["count"] == 1:
+                    pending = copy.deepcopy(result)
+                    pending["status"] = "in_progress"
+                    return pending
+            return result
+
+        # t=0 deadline setup -> t=220 after first in_progress poll -> second poll sees rolled_back & releases.
+        with patch.object(rollout, "kubectl", side_effect=slow_rollback), \
+                patch.object(rollout.time, "monotonic", side_effect=[0, 220, 221, 222, 223]):
+            self.assertEqual(self.create(), 1)
+        self.assertEqual(len(self.releases()), 1)
+        self.assertEqual(next(iter(self.cluster.maintenance.values()))["state"], "released")
+
+    def test_double_failure_never_releases(self):
+        self.cluster.candidate_failed = True
+        self.cluster.overrides.update(rollback_spawn_count=1, rollback_alive=False,
+                                      target_error={"message": "candidate crashed"},
+                                      error={"message": "candidate crashed; rollback crashed"})
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(self.releases(), [])
+        self.assertEqual(len(self.cluster.applies), 1)
+        self.assertEqual(next(iter(self.cluster.maintenance.values()))["state"], "active")
 
     def test_batches_confirmation_and_small_journal(self):
         self.assertEqual(self.create("--confirm", "--batch-size", "2"), 0)
