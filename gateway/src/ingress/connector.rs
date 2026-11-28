@@ -116,6 +116,17 @@ pub struct H2ConnectStream {
     observation: Arc<crate::common::transfer::H2Observation>,
 }
 
+impl super::http_pool::BackendHttpTransport for H2ConnectStream {
+    fn transport_health(&self) -> Option<super::pool::H2TransportHealth> {
+        Some(
+            self.io
+                .as_ref()
+                .map(|io| io._pool_stream.transport_health.clone())
+                .unwrap_or_default(),
+        )
+    }
+}
+
 struct H2StreamIo {
     recv: RecvStream,
     send: SendStream<Bytes>,
