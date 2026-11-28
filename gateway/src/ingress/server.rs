@@ -7,6 +7,7 @@ use super::e2b_route::{
 use super::extension::PreserveApplicationData;
 use super::http_pool::{
     BackendHttpPool, BackendHttpPoolConfig, BackendHttpPoolError, BackendHttpPoolKey,
+    BackendHttpTransport,
 };
 use super::path::{parse_direct_path, parse_port_host_route, ParsedDirectPath};
 use super::pool::ConnectRejected;
@@ -3647,6 +3648,12 @@ pub struct IngressStream {
     _guard: SessionGuard,
 }
 
+impl BackendHttpTransport for IngressStream {
+    fn transport_health(&self) -> Option<super::pool::H2TransportHealth> {
+        self.stream.transport_health()
+    }
+}
+
 impl IngressStream {
     pub fn cancellation(&self) -> watch::Receiver<bool> {
         self.cancelled.clone()
@@ -4652,6 +4659,9 @@ mod route_recovery_tests;
 
 #[cfg(all(test, feature = "mock-e2e"))]
 mod goaway_drain_tests;
+
+#[cfg(all(test, feature = "mock-e2e"))]
+mod relay_drain_tests;
 
 pub fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {
     Response::builder()

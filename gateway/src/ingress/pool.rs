@@ -8,7 +8,7 @@ use rustls::{pki_types::ServerName, ClientConfig};
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -64,7 +64,32 @@ impl Default for H2PoolConfig {
 #[derive(Clone)]
 struct PooledSender {
     id: u64,
-    sender: SendRequest<Bytes>,
+    sender: Arc<SendRequest<Bytes>>,
+}
+
+impl PooledSender {
+    fn into_sender(self) -> SendRequest<Bytes> {
+        self.sender.as_ref().clone()
+    }
+}
+
+/// A non-owning probe of the physical H2 transport admitting new streams.
+#[derive(Clone, Default)]
+pub struct H2TransportHealth {
+    sender: Weak<SendRequest<Bytes>>,
+}
+
+impl H2TransportHealth {
+    pub fn is_healthy(&self) -> bool {
+        self.sender.upgrade().is_some_and(|sender| {
+            // In h2 0.4.15 a clone has no pending stream. poll_ready reads the
+            // connection error (including GOAWAY/EOF), without allocating a
+            // stream, reserving capacity or registering a readiness waker.
+            let mut sender = (*sender).clone();
+            let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
+            !matches!(sender.poll_ready(&mut context), Poll::Ready(Err(_)))
+        })
+    }
 }
 
 /// Relay transport failure before CONNECT admission; never a paused Environment.
@@ -123,6 +148,7 @@ impl Default for NodePool {
 pub struct PoolStreamGuard {
     active_streams: Arc<AtomicUsize>,
     last_used: Arc<StdMutex<tokio::time::Instant>>,
+    pub(crate) transport_health: H2TransportHealth,
 }
 
 impl Drop for PoolStreamGuard {
@@ -256,7 +282,10 @@ impl H2ConnectionPool {
             }
         })?;
         let sender_id = entry.id;
-        let mut sender = match entry.sender.ready().await {
+        let transport_health = H2TransportHealth {
+            sender: Arc::downgrade(&entry.sender),
+        };
+        let mut sender = match entry.into_sender().ready().await {
             Ok(sender) => sender,
             Err(error) => {
                 return Err(h2_attempt_error(error, sender_id));
@@ -321,6 +350,7 @@ impl H2ConnectionPool {
             PoolStreamGuard {
                 active_streams: pool.active_streams.clone(),
                 last_used: pool.last_used.clone(),
+                transport_health,
             },
         ))
     }
@@ -469,7 +499,10 @@ impl H2ConnectionPool {
             }
             physical_connections.fetch_sub(1, Ordering::Relaxed);
         }));
-        Ok(PooledSender { id, sender })
+        Ok(PooledSender {
+            id,
+            sender: Arc::new(sender),
+        })
     }
 }
 
@@ -478,7 +511,12 @@ fn ready_sender(state: &mut NodePoolState) -> Option<PooledSender> {
     let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
     for offset in 0..sender_count {
         let index = (state.next + offset) % sender_count;
-        match state.senders[index].sender.poll_ready(&mut context) {
+        match state.senders[index]
+            .sender
+            .as_ref()
+            .clone()
+            .poll_ready(&mut context)
+        {
             Poll::Ready(Ok(())) => {
                 state.next = index.wrapping_add(1);
                 return Some(state.senders[index].clone());
@@ -700,7 +738,7 @@ mod tests {
         assert_eq!(node.state.lock().await.senders[0].id, new.id);
         assert_eq!(pool.physical_connection_count(), 2);
         // A retained old sender remains usable: invalidation never aborts its driver.
-        let mut sender = old.sender.ready().await.unwrap();
+        let mut sender = old.into_sender().ready().await.unwrap();
         let (response, _) = sender
             .send_request(
                 Request::builder().uri("http://node/test").body(()).unwrap(),
@@ -905,6 +943,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transport_health_checks_do_not_reserve_capacity_or_pin_the_sender() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn({
+            let requests = requests.clone();
+            async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut connection = h2::server::Builder::new()
+                    .max_concurrent_streams(1)
+                    .handshake::<_, Bytes>(socket)
+                    .await
+                    .unwrap();
+                let mut held = Vec::new();
+                while let Some(request) = connection.accept().await {
+                    let (request, mut respond) = request.unwrap();
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    let hold = request.uri().path() == "/hold";
+                    let send = respond
+                        .send_response(http::Response::new(()), !hold)
+                        .unwrap();
+                    if hold {
+                        held.push((request.into_body(), send));
+                    }
+                }
+            }
+        });
+        let pool = H2ConnectionPool::new(H2PoolConfig {
+            connections_per_node: 1,
+            max_connections_per_node: 1,
+            ..Default::default()
+        });
+        let (entry, _) = pool.sender_for(&address).await.unwrap();
+        let health = H2TransportHealth {
+            sender: Arc::downgrade(&entry.sender),
+        };
+        let mut sender = entry.sender.as_ref().clone();
+        for index in 0..16 {
+            let (response, mut send) = sender
+                .ready()
+                .await
+                .unwrap()
+                .send_request(
+                    Request::builder()
+                        .uri(if index == 0 {
+                            "http://relay/hold"
+                        } else {
+                            "http://relay/ok"
+                        })
+                        .body(())
+                        .unwrap(),
+                    true,
+                )
+                .unwrap();
+            let response = timeout(Duration::from_secs(1), response)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            // The first response still occupies the sole stream slot. Capacity
+            // exhaustion must not classify a live transport as draining.
+            for _ in 0..1024 {
+                assert!(health.is_healthy());
+            }
+            if index == 0 {
+                send.send_reset(h2::Reason::CANCEL);
+            }
+            sender = entry.sender.as_ref().clone();
+        }
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            16,
+            "probes must not create streams"
+        );
+        let id = entry.id;
+        drop(sender);
+        drop(entry);
+        pool.invalidate_sender(&address, id).await;
+        assert!(
+            !health.is_healthy(),
+            "a weak probe must not retain an invalidated sender"
+        );
+        timeout(Duration::from_secs(1), server)
+            .await
+            .expect("health probe pinned the socket")
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn responsive_h2_peer_is_pooled_and_reused() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -934,7 +1061,7 @@ mod tests {
         assert_eq!(node_pool.state.lock().await.senders.len(), 1);
         assert_eq!(pool.physical_connection_count(), 1);
         let sender_id = second.id;
-        let mut second = second.sender.ready().await.unwrap();
+        let mut second = second.into_sender().ready().await.unwrap();
         let (response, _) = second
             .send_request(
                 Request::builder()
