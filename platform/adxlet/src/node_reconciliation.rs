@@ -35,8 +35,8 @@ pub async fn pause_lifecycle_reporting(manager: &Adxlet) {
 
 /// Preserve the node session unless the exit signal selected drain/departure.
 /// After drain, unregister the exact session with a bounded RPC; Coordinator
-/// transport failures are returned. Preserve sends no RPC and relies on restart
-/// within the existing heartbeat deadline for session takeover.
+/// transport failures are returned. Preserve sends no departure RPC; callers
+/// arrange replacement authority separately.
 pub async fn finish_shutdown(
     mode: crate::proxy::ShutdownMode,
     coordinator: &mut Coordinator,
@@ -58,6 +58,7 @@ pub async fn finish_shutdown(
 }
 
 async fn report(
+    manager: &Adxlet,
     reporting: &NodeReporter,
     generation: u64,
     registration: &mut pb::RegisterNodeRequest,
@@ -70,6 +71,13 @@ async fn report(
         }
         Err(error) => {
             *handshake_required |= error.code() == tonic::Code::FailedPrecondition;
+            if !manager.recovery_complete.load(Ordering::Acquire) {
+                *manager
+                    .last_recovery_error
+                    .lock()
+                    .map_err(|_| Status::unavailable("recovery observation unavailable"))? =
+                    error.to_string();
+            }
             Err(error)
         }
     }
@@ -109,14 +117,25 @@ pub async fn reconcile_node(
     let state = reporting.state();
     let generation = state.generation;
     let mut registration = state.registration;
+    if manager.is_stopping() {
+        return report(
+            manager,
+            reporting,
+            generation,
+            &mut registration,
+            &mut false,
+        )
+        .await;
+    }
     let was_live = *manager.lifecycle_ready.read().await;
     // Admission can close after a failed cleanup/report. That does not make
     // already recovered controllers need startup recovery again.
     let periodic = manager.authority_initialized.load(Ordering::Acquire)
+        && manager.recovery_complete.load(Ordering::Acquire)
         && registration.heartbeat_sequence > 0
         && !registration.reconciling;
-    // Startup withdraws routability until recovery completes. A validated live
-    // session can compare a snapshot while accepting new allocations.
+    // Report reconciliation separately from allocation admission. Coordinator
+    // authority owns publication of existing routes during maintenance.
     let handshake = !periodic || registration.reconciling;
     registration.reconciling = handshake;
     if timeout.is_zero() || report_interval.is_zero() {
@@ -134,6 +153,7 @@ pub async fn reconcile_node(
     }
     let cycle = async {
         report(
+            manager,
             reporting,
             generation,
             &mut registration,
@@ -205,6 +225,7 @@ pub async fn reconcile_node(
         // Coordinator may dispatch while processing this report, before replying.
         // Authority is already validated, so accept those confirmed assignments.
         report(
+            manager,
             reporting,
             generation,
             &mut registration,
@@ -223,6 +244,7 @@ pub async fn reconcile_node(
         registration.reconciling = false;
         if catalog_retry {
             let _ = report(
+                manager,
                 reporting,
                 generation,
                 &mut registration,
@@ -248,6 +270,7 @@ pub async fn reconcile_node(
             // otherwise Coordinator only sees the earlier closed report.
             registration.reconciling = false;
             if let Err(error) = report(
+                manager,
                 reporting,
                 generation,
                 &mut registration,

@@ -339,6 +339,7 @@ impl Session {
             upgrade_pause.is_some() || (retired.scheduling_paused && !host_replaced);
         node.available &= !scheduling_paused;
         let record = StoredNode {
+            process_maintenance: None,
             retirement: None,
             last_incident_id: None,
             node,

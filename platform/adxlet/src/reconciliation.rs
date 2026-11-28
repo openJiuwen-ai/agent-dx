@@ -171,8 +171,33 @@ impl Adxlet {
         journal: Option<&crate::journal::JournalSink>,
     ) -> Result<()> {
         let _recovery = self.recovery.lock().await;
+        self.recovery_complete
+            .store(false, std::sync::atomic::Ordering::Release);
+        let result = self
+            .reconcile_authority_inner(records, snapshots, retained_artifacts, journal)
+            .await;
+        *self
+            .last_recovery_error
+            .lock()
+            .map_err(|_| Error::Unavailable("recovery observation unavailable".into()))? = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        self.recovery_complete
+            .store(result.is_ok(), std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    async fn reconcile_authority_inner(
+        &self,
+        records: Vec<EnvironmentRecord>,
+        snapshots: Vec<Snapshot>,
+        retained_artifacts: Option<Vec<adx_core::CheckpointArtifact>>,
+        journal: Option<&crate::journal::JournalSink>,
+    ) -> Result<()> {
         let mut ready = self.lifecycle_ready.write().await;
-        if self.is_draining() {
+        if self.is_draining() || self.is_stopping() {
             return Err(Error::Unavailable("node is draining".into()));
         }
         *ready = false;
@@ -266,6 +291,21 @@ impl Adxlet {
             .lock()
             .expect("shared state lock poisoned")
             .clone();
+        let handoff = self
+            .services
+            .timer_handoff
+            .lock()
+            .map_err(|_| Error::Unavailable("timer handoff unavailable".into()))?
+            .clone();
+        if let Some(handoff) = handoff {
+            for entry in handoff.entries {
+                if let Some((_, _, handle)) = controllers.get(&entry.environment_id) {
+                    handle
+                        .restore_timer(entry, handoff.saved_at_unix_ms)
+                        .await?;
+                }
+            }
+        }
         let facts: Vec<_> = catalog
             .values()
             .cloned()
@@ -392,7 +432,7 @@ impl Adxlet {
         // Phase-one trust is complete independently of result publication.
         // The complete route directory retains unavailable owned identities;
         // each Controller opens its own route and lifecycle after phase two.
-        *self.lifecycle_ready.write().await = true;
+        *self.lifecycle_ready.write().await = !self.services.routes.takeover_buffering().await;
 
         // Phase two uses the same serial authority operation as live comparison.
         // An individual publication/readiness failure cannot cancel its peers.
@@ -471,6 +511,11 @@ impl Adxlet {
         }
         self.authority_reconciling
             .store(allocation_fenced, std::sync::atomic::Ordering::Release);
+        self.services.routes.complete_reconcile().await?;
+        *self.lifecycle_ready.write().await = !self.is_stopping();
+        if failure.is_none() {
+            self.consume_timer_handoff()?;
+        }
         failure.map_or(Ok(()), Err)
     }
 }
@@ -496,6 +541,9 @@ impl Adxlet {
         record: EnvironmentRecord,
         run_timeout_seconds: Option<u64>,
     ) -> Result<crate::OperationResult> {
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
         if self
             .authority_reconciling
             .load(std::sync::atomic::Ordering::Acquire)
@@ -505,7 +553,7 @@ impl Adxlet {
             ));
         }
         let gate = self.lifecycle_ready.read().await;
-        if !*gate || self.is_draining() {
+        if !*gate || self.is_draining() || self.is_stopping() {
             return Err(Error::Unavailable("node is reconciling or draining".into()));
         }
         record.spec.validate()?;

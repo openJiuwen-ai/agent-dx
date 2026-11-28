@@ -46,6 +46,11 @@ pub enum Command {
     Run,
     /// Query the running deployment supervisor.
     Status,
+    /// Replace the local standalone adxlet through its running supervisor.
+    UpgradeAdxlet {
+        #[command(subcommand)]
+        command: crate::upgrade_adxlet::Command,
+    },
     /// Stop supervised services using the running supervisor's shutdown mode.
     Stop {
         /// Override the shutdown mode for this stop request only.
@@ -101,6 +106,12 @@ impl Cli {
             }
             Command::Status => {
                 print_supervisor_response(&config_path, Request::Status).await?;
+            }
+            Command::UpgradeAdxlet { command } => {
+                let deployment = load_deployment(&config_path)?;
+                let response =
+                    crate::upgrade_adxlet::request(&deployment.state_dir, command).await?;
+                println!("{response}");
             }
             Command::Stop { mode } => {
                 print_supervisor_response(&config_path, Request::Stop { mode }).await?;

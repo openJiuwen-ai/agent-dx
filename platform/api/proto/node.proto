@@ -7,6 +7,7 @@ service RelayService {
   rpc GetBindingState(GetBindingStateRequest) returns (BindingState);
   rpc BeginBindings(BindingState) returns (BindingState);
   rpc ReplaceBindings(BindingSnapshot) returns (BindingState);
+  rpc TakeoverBindings(TakeoverBindingsRequest) returns (BindingState);
   rpc UpdateBinding(UpdateBindingRequest) returns (UpdateBindingResponse);
   rpc GetEnvironmentActivity(GetEnvironmentActivityRequest) returns (EnvironmentActivityState);
   rpc WatchActivity(GetBindingStateRequest) returns (stream ProxyActivitySnapshot);
@@ -33,6 +34,13 @@ message Retired {}
 message GetBindingStateRequest {}
 message BindingState { string proxy_session_id = 1; uint64 sync_epoch = 2; bool ready = 3; string controller_session_id = 4; }
 message BindingSnapshot { string proxy_session_id = 1; uint64 sync_epoch = 2; repeated UpdateBindingRequest bindings = 3; }
+message TakeoverBindingsRequest {
+  string proxy_session_id = 1;
+  uint64 expected_sync_epoch = 2;
+  string expected_controller_session_id = 3;
+  string new_controller_session_id = 4;
+  repeated UpdateBindingRequest bindings = 5;
+}
 message UpdateBindingRequest {
   string proxy_session_id = 6;
   uint64 sync_epoch = 7;
@@ -79,9 +87,43 @@ message EnvironmentActivity {
 message ActivityAcknowledgement { uint64 accepted_sequence = 1; }
 
 // Supervisor-only local endpoint, served on a protected UDS, never on Node TCP.
-service NodeAdminService { rpc Drain(DrainRequest) returns (DrainResponse); }
+service NodeAdminService {
+  rpc Drain(DrainRequest) returns (DrainResponse);
+  rpc Inspect(InspectRequest) returns (InspectResponse);
+  rpc BeginExit(BeginExitRequest) returns (BeginExitResponse);
+}
 message DrainRequest {}
 message DrainResponse { uint64 deleted_environments = 1; }
+message InspectRequest {}
+message InspectResponse {
+  string node_id = 1;
+  string session_id = 2;
+  string observed_pod_uid = 3;
+  bool authority_initialized = 4;
+  bool authority_reconciling = 5;
+  bool lifecycle_ready = 6;
+  bool recovery_complete = 7;
+  bool relay_takeover_complete = 8;
+  bool accepting_allocations = 9;
+  bool exiting = 10;
+  string proxy_mode = 11;
+  string upgrade_phase = 12;
+  bool bootstrap_isolated = 13;
+  uint64 active_environments = 14;
+  string last_recovery_error = 15;
+}
+message BeginExitRequest {
+  bool preserve = 1;
+  uint64 timeout_seconds = 2;
+}
+message BeginExitResponse {
+  string node_id = 1;
+  string session_id = 2;
+  bool accepted = 3;
+  bool in_flight_drained = 4;
+  bool run_timers_handed_off = 5;
+  uint64 preserved_environments = 6;
+}
 
 // Complete activity view, including zero counts and revisions for bursts between updates.
 message ProxyActivitySnapshot { string proxy_session_id = 1; repeated ProxyActivity environments = 2; bool reset = 3; }

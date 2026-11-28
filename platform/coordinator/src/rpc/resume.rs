@@ -660,7 +660,7 @@ impl CoordinatorRpc {
                         "local restore point is unavailable on another node",
                     ));
                 }
-                let resume_allowed = if node.scheduling_paused {
+                let resume_allowed = if node.scheduling_paused || node.process_maintenance.is_some() {
                     let evidence = ReconciliationEvidence::capture(&state, id).map_err(status)?;
                     let session = state.session.clone();
                     drop(state);

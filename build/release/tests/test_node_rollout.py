@@ -356,6 +356,270 @@ def row(name, status):
     return {"instanceID": name, "status": status, "generation": 3, "revision": 4}
 
 
+class AdxletCluster(Cluster):
+    def __init__(self):
+        super().__init__()
+        self.maintenance = {}
+        self.views = {}
+        self.applies = []
+        self.admin_paused = False
+        self.candidate_failed = False
+        self.unknown = False
+        self.already_target = False
+        self.overrides = {}
+        self.node_overrides = {}
+
+    def kubectl(self, args, **kwargs):
+        if args[0] != "exec":
+            return super().kubectl(args, **kwargs)
+        self.calls.append(("kubectl", list(args)))
+        name = args[1]
+        self.assert_command(args)
+        operation = args.index("upgrade-adxlet") + 1
+        if name not in self.views:
+            self.views[name] = {
+                "status": "idle", "task_id": None, "attempt": None,
+                "supervisor_instance": "supervisor-" + name,
+                "pod_uid": self.pods[name]["metadata"]["uid"],
+                "deployment_mode": "standalone", "relay_running": True,
+                "old_reaped": False, "old_session_id": None, "spawn_count": 0,
+                "candidate_alive": True, "candidate_exit_code": None,
+                "running_sha256": "a" * 64 if self.already_target else "b" * 64,
+                "adxlet": {"node_id": name, "session_id": "old-" + name,
+                           "observed_pod_uid": self.pods[name]["metadata"]["uid"],
+                           "authority_initialized": True, "authority_reconciling": False,
+                           "lifecycle_ready": True, "recovery_complete": True,
+                           "relay_takeover_complete": True, "exiting": False,
+                           "proxy_mode": "standalone", "upgrade_phase": "unmanaged",
+                           "bootstrap_isolated": False, "last_recovery_error": ""}}
+        view = self.views[name]
+        if args[operation] == "query":
+            result = copy.deepcopy(view)
+            if "--task-id" in args:
+                requested = args[args.index("--task-id") + 1]
+                if self.unknown or requested != view["task_id"]:
+                    result["status"] = "unknown"
+            return result
+        assert args[operation] == "apply"
+        identity = (args[args.index("--task-id") + 1], args[args.index("--attempt") + 1])
+        self.applies.append(identity)
+        if view["status"] == "idle":
+            view.update(status="failed" if self.candidate_failed else "succeeded",
+                        task_id=identity[0], attempt=identity[1], spawn_count=1,
+                        old_reaped=True, old_session_id=view["adxlet"]["session_id"],
+                        candidate_alive=not self.candidate_failed,
+                        candidate_exit_code=17 if self.candidate_failed else None,
+                        running_sha256="a" * 64, target_sha256="a" * 64)
+            view["adxlet"]["session_id"] = "new-" + name
+            view.update(self.overrides)
+            view["adxlet"].update(self.node_overrides)
+        return self.reply("apply", view)
+
+    @staticmethod
+    def assert_command(args):
+        assert args[2:9] == ["-c", "runtime", "--", "/opt/adx/bin/adxctl",
+                             "--config", "/work/deployment.yaml", "upgrade-adxlet"]
+
+    def http(self, origin, method, path, body=None):
+        if not path.startswith("/v1/node-process-maintenance"):
+            return super().http(origin, method, path, body)
+        self.calls.append((method, path, copy.deepcopy(body)))
+        if method == "GET":
+            owner = path.rsplit("/", 1)[1]
+            if owner not in self.maintenance:
+                raise rollout.RemoteError(404, "NotFound", "unknown owner")
+            record = self.maintenance[owner]
+            view = self.views[record["node_id"]]
+            record["current_session_id"] = view["adxlet"]["session_id"]
+            return copy.deepcopy(self.maintenance[owner])
+        owner = body["owner"]
+        name = body["node_id"]
+        if path.endswith("/prepare"):
+            assert owner not in self.maintenance
+            self.maintenance[owner] = {
+                "owner": owner, "node_id": name, "pod_uid": body["pod_uid"],
+                "state": "active", "old_session_id": body["expected_session_id"],
+                "current_session_id": body["expected_session_id"],
+                "current_session_routable": True, "current_reconciling": False,
+                "admin_scheduling_paused": self.admin_paused,
+                "accepting_allocations": False, "released": False,
+                "released_session_id": None}
+            return self.reply("prepare", self.maintenance[owner])
+        assert path.endswith("/release")
+        view = self.views[name]
+        assert body["expected_session_id"] == view["adxlet"]["session_id"]
+        receipt = self.maintenance[owner]
+        receipt.update(state="released", released=True,
+                       current_session_id=body["expected_session_id"],
+                       released_session_id=body["expected_session_id"],
+                       accepting_allocations=not self.admin_paused)
+        return self.reply("release", receipt)
+
+
+class AdxletRolloutTests(unittest.TestCase):
+    def setUp(self):
+        global rollout
+        spec = importlib.util.spec_from_file_location("node_rollout", SCRIPT)
+        rollout = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rollout)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "process.json"
+        self.cluster = AdxletCluster()
+        self.output = io.StringIO()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(rollout, "kubectl", self.cluster.kubectl))
+        stack.enter_context(patch.object(rollout, "http", self.cluster.http))
+        stack.enter_context(patch.object(rollout.time, "sleep"))
+        stack.enter_context(contextlib.redirect_stdout(self.output))
+        stack.enter_context(contextlib.redirect_stderr(self.output))
+
+    def create(self, *args):
+        with patch.object(rollout, "default_plan_path", return_value=self.path):
+            return rollout.main(["apply-adxlet", "--coordinator", "http://coordinator",
+                                 "--binary", "/work/adxlet", "--sha256", "a" * 64, *args])
+
+    def resume(self, *args):
+        return rollout.main(["apply-adxlet", "--plan", str(self.path), *args])
+
+    def test_batches_confirmation_and_small_journal(self):
+        self.assertEqual(self.create("--confirm", "--batch-size", "2"), 0)
+        plan = json.loads(self.path.read_text())
+        self.assertEqual(plan["journal"]["phase"], "awaiting_confirmation")
+        self.assertEqual(len(self.cluster.applies), 1)
+        self.assertEqual(self.resume("--proceed"), 0)
+        plan = json.loads(self.path.read_text())
+        self.assertEqual(plan["journal"]["phase"], "completed")
+        self.assertEqual(len(self.cluster.applies), 2)
+        for entry in plan["journal"]["nodes"].values():
+            self.assertEqual(set(entry), {"owner", "task_id", "attempt", "pod_uid",
+                                          "supervisor_instance", "target_sha256", "node_binary", "state"})
+
+    def test_apply_lost_reply_resumes_same_attempt(self):
+        self.cluster.lost.add("apply")
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(len(self.cluster.applies), 2)
+        self.assertTrue(all(view["spawn_count"] == 1 for view in self.cluster.views.values()))
+
+    def test_release_lost_reply_uses_receipt_without_new_prepare(self):
+        self.cluster.lost.add("release")
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.resume(), 0)
+        prepares = [call for call in self.cluster.calls if call[:2] ==
+                    ("POST", "/v1/node-process-maintenance/prepare")]
+        self.assertEqual(len(prepares), 2)
+
+    def test_missing_maintenance_cannot_turn_own_upgrade_into_target_skip(self):
+        self.cluster.lost.add("apply")
+        self.assertEqual(self.create(), 1)
+        self.cluster.maintenance.clear()
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(len(self.cluster.applies), 1)
+
+    def test_failed_candidate_keeps_maintenance_and_stops_batch(self):
+        self.cluster.candidate_failed = True
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(len(self.cluster.applies), 1)
+        self.assertTrue(all(item["state"] == "active" for item in self.cluster.maintenance.values()))
+
+    def test_admin_pause_is_preserved(self):
+        self.cluster.admin_paused = True
+        self.assertEqual(self.create(), 0)
+        self.assertTrue(all(item["admin_scheduling_paused"] and not item["accepting_allocations"]
+                            for item in self.cluster.maintenance.values()))
+
+    def test_prepare_lost_reply_before_apply_resumes_same_attempt(self):
+        self.cluster.lost.add("prepare")
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.cluster.applies, [])
+        self.assertEqual(len(self.cluster.maintenance), 1)
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(len(self.cluster.applies), 2)
+        self.assertTrue(all(item["state"] == "released" for item in self.cluster.maintenance.values()))
+
+    def test_unknown_or_replaced_pod_stops(self):
+        self.cluster.lost.add("apply")
+        self.assertEqual(self.create(), 1)
+        self.cluster.unknown = True
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(len(self.cluster.applies), 1)
+        self.cluster.unknown = False
+        name = next(iter(self.cluster.views))
+        self.cluster.pods[name]["metadata"]["uid"] = "recreated"
+        self.assertEqual(self.resume(), 1)
+
+    def test_already_target_skips_apply_and_maintenance(self):
+        self.cluster.already_target = True
+        self.assertEqual(self.create(), 0)
+        self.assertEqual(self.cluster.applies, [])
+        self.assertEqual(self.cluster.maintenance, {})
+
+    def test_dry_run_and_plan_freeze(self):
+        self.assertEqual(self.create("--dry-run"), 0)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.create("--confirm"), 0)
+        plan = json.loads(self.path.read_text())
+        plan["target_sha256"] = "c" * 64
+        self.path.write_text(json.dumps(plan))
+        self.assertEqual(self.resume("--proceed"), 1)
+
+    def test_each_readiness_fact_is_required_before_release(self):
+        cases = [(key, False) for key in ("authority_initialized", "lifecycle_ready",
+                                         "recovery_complete", "relay_takeover_complete")]
+        cases += [(key, True) for key in ("authority_reconciling", "exiting", "bootstrap_isolated")]
+        cases += [("last_recovery_error", "recovery failed"), ("session_id", "old-adx-node-2")]
+        for key, value in cases:
+            with self.subTest(key=key):
+                self.cluster.__init__()
+                self.path.unlink(missing_ok=True)
+                self.cluster.node_overrides[key] = value
+                with patch.object(rollout.time, "monotonic", side_effect=range(0, 2000, 100)):
+                    self.assertEqual(self.create(), 1)
+                releases = [call for call in self.cluster.calls
+                            if call[:2] == ("POST", "/v1/node-process-maintenance/release")]
+                self.assertEqual(releases, [])
+
+    def test_failed_live_process_evidence_never_releases(self):
+        cases = [("candidate_alive", False), ("running_sha256", "c" * 64),
+                 ("relay_running", False), ("supervisor_instance", "recreated")]
+        for key, value in cases:
+            with self.subTest(key=key):
+                self.cluster.__init__()
+                self.path.unlink(missing_ok=True)
+                self.cluster.overrides[key] = value
+                with patch.object(rollout.time, "monotonic", side_effect=range(0, 2000, 100)):
+                    self.assertEqual(self.create(), 1)
+                self.assertTrue(all(item["state"] == "active"
+                                    for item in self.cluster.maintenance.values()))
+
+    def test_frozen_attempt_cannot_be_edited(self):
+        self.assertEqual(self.create("--confirm"), 0)
+        plan = json.loads(self.path.read_text())
+        plan["journal"]["nodes"][plan["nodes"][0]]["attempt"] = "another-attempt"
+        self.path.write_text(json.dumps(plan))
+        self.assertEqual(self.resume("--proceed"), 1)
+
+    def test_proceed_rechecks_completed_batch_before_expansion(self):
+        self.assertEqual(self.create("--confirm"), 0)
+        self.cluster.unknown = True
+        self.assertEqual(self.resume("--proceed"), 1)
+        self.assertEqual(len(self.cluster.applies), 1)
+
+    def test_nodes_filter_and_explicit_command_paths(self):
+        with patch.object(self.cluster, "assert_command") as command:
+            self.assertEqual(self.create("--nodes", "adx-node-10", "--config-path", "/custom/config",
+                                         "--container", "custom", "--adxctl-bin", "/custom/adxctl"), 0)
+        self.assertTrue(command.called)
+        self.assertEqual(len(self.cluster.applies), 1)
+        calls = [call[1] for call in self.cluster.calls if call[0] == "kubectl" and call[1][0] == "exec"]
+        self.assertTrue(all(args[1] == "adx-node-10" for args in calls))
+        self.assertTrue(all(args[2:8] == ["-c", "custom", "--", "/custom/adxctl",
+                                         "--config", "/custom/config"] for args in calls))
+
+
 class RolloutTests(unittest.TestCase):
     def setUp(self):
         self.assertTrue(SCRIPT.exists(), "node_rollout implementation is missing")

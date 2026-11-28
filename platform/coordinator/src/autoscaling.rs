@@ -258,7 +258,12 @@ pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::i
             let service = hyper::service::service_fn(move |request: Request<Incoming>| {
                 let coordinator = coordinator.clone();
                 async move {
-                    let result = if request.uri().path().starts_with("/v1/node-upgrades/") {
+                    let result = if request.uri().path().starts_with("/v1/node-upgrades/")
+                        || request
+                            .uri()
+                            .path()
+                            .starts_with("/v1/node-process-maintenance/")
+                    {
                         let (parts, body) = request.into_parts();
                         match Limited::new(body, 65_536).collect().await {
                             Ok(body) => match serde_json::from_slice::<Value>(&body.to_bytes())
@@ -270,6 +275,20 @@ pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::i
                                     }
                                 }) {
                                 Ok(value) => match tokio::spawn(async move {
+                                    if parts
+                                        .uri
+                                        .path()
+                                        .starts_with("/v1/node-process-maintenance/")
+                                    {
+                                        return coordinator
+                                            .process_maintenance_http(
+                                                &parts.method,
+                                                parts.uri.path(),
+                                                value,
+                                            )
+                                            .await
+                                            .map_err(adx_protocol::status);
+                                    }
                                     coordinator
                                         .upgrade_http(&parts.method, parts.uri.path(), value)
                                         .await

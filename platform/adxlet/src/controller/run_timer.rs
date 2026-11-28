@@ -1,8 +1,36 @@
-//! The current node process owns each execution's monotonic run timer.
+//! Monotonic run timers with local Preserve handoff across node process replacement.
 use super::*;
 use adx_core::environment_control::{EnvironmentControlRecord, RunExpiryAction};
 use std::time::Duration;
 use tokio::time::Instant as Deadline;
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TimerHandoff {
+    pub(crate) version: u32,
+    pub(crate) saved_at_unix_ms: u64,
+    pub(crate) entries: Vec<TimerEntry>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TimerEntry {
+    pub(crate) environment_id: String,
+    pub(crate) generation: u64,
+    pub(crate) runtime_id: String,
+    pub(crate) timer_sequence: u64,
+    pub(crate) remaining_ms: u64,
+    pub(crate) expires_at_unix_ms: u64,
+    pub(crate) started_at_unix_ms: u64,
+    pub(crate) next_run_timeout_seconds: Option<u64>,
+}
+
+impl TimerEntry {
+    pub(crate) fn remaining_at(&self, saved_at: u64, now: u64) -> u64 {
+        self.remaining_ms
+            .saturating_sub(now.saturating_sub(saved_at))
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct RunTimer {
@@ -33,6 +61,67 @@ impl RunTimer {
 }
 
 impl Controller {
+    pub(super) fn handoff_timer(&self) -> Result<TimerEntry> {
+        let now = adx_core::observation::now_millis()?;
+        let control = if self.record.spec.run_policy.is_some() {
+            Some(self.run_control()?)
+        } else {
+            None
+        };
+        let remaining_ms = self.run_timer.as_ref().map_or(Ok(0), |timer| {
+            u64::try_from(
+                timer
+                    .deadline
+                    .saturating_duration_since(Deadline::now())
+                    .as_millis(),
+            )
+            .map_err(|_| Error::Invalid("run timeout out of range".into()))
+        })?;
+        Ok(TimerEntry {
+            environment_id: self.record.spec.id.clone(),
+            generation: self.record.assignment.generation,
+            runtime_id: self.record.runtime.id.clone(),
+            timer_sequence: self.timer_sequence,
+            remaining_ms,
+            expires_at_unix_ms: now.checked_add(remaining_ms).ok_or(Error::Conflict)?,
+            started_at_unix_ms: control.map_or(0, |control| control.started_at_unix_ms),
+            next_run_timeout_seconds: self.next_run_timeout,
+        })
+    }
+
+    pub(super) fn restore_handoff_timer(
+        &mut self,
+        entry: &TimerEntry,
+        saved_at: u64,
+    ) -> Result<()> {
+        if entry.environment_id != self.record.spec.id {
+            return Ok(());
+        }
+        if self.record.state == EnvironmentState::Paused {
+            self.next_run_timeout = entry.next_run_timeout_seconds;
+        } else if self.record.state == EnvironmentState::Running
+            && self.record.assignment.generation == entry.generation
+            && self.record.runtime.id == entry.runtime_id
+            && self.record.spec.run_policy.is_some()
+            && self.run_timer.is_none()
+            && self.timer_sequence == 0
+        {
+            let remaining = entry.remaining_at(saved_at, adx_core::observation::now_millis()?);
+            let deadline = Deadline::now()
+                .checked_add(Duration::from_millis(remaining))
+                .ok_or_else(|| Error::Invalid("handoff run timeout out of range".into()))?;
+            self.timer_sequence = entry.timer_sequence;
+            self.run_timer = Some(RunTimer {
+                runtime_id: entry.runtime_id.clone(),
+                generation: entry.generation,
+                sequence: entry.timer_sequence,
+                deadline,
+                retry_at: None,
+                started_at_unix_ms: entry.started_at_unix_ms,
+            });
+        }
+        Ok(())
+    }
     pub(super) fn reconcile_run_timer(&mut self) {
         if self.retired {
             self.run_timer = None;
@@ -79,7 +168,13 @@ impl Controller {
     }
 
     pub(super) fn run_deadline(&self) -> Option<Deadline> {
-        if self.retired || self.authority_fenced {
+        if self.retired
+            || self.authority_fenced
+            || self
+                .services
+                .stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
             return None;
         }
         self.run_timer
@@ -302,5 +397,75 @@ mod tests {
         assert!(!timer.matches("runtime-b", 7, 3));
         assert!(!timer.matches("runtime-a", 8, 3));
         assert!(!timer.matches("runtime-a", 7, 2));
+    }
+
+    fn entry() -> TimerEntry {
+        TimerEntry {
+            environment_id: "env".into(),
+            generation: 3,
+            runtime_id: "env-3".into(),
+            timer_sequence: 9,
+            remaining_ms: 500,
+            expires_at_unix_ms: 1500,
+            started_at_unix_ms: 700,
+            next_run_timeout_seconds: Some(17),
+        }
+    }
+
+    #[test]
+    fn handoff_accounts_for_near_expiry_expiry_during_gap_and_clock_rollback() {
+        assert_eq!(entry().remaining_at(1000, 1499), 1);
+        assert_eq!(entry().remaining_at(1000, 1500), 0);
+        assert_eq!(entry().remaining_at(1000, 999), 500);
+        let mut json = serde_json::to_value(TimerHandoff {
+            version: 1,
+            saved_at_unix_ms: 1000,
+            entries: vec![entry()],
+        })
+        .unwrap();
+        json["entries"][0]["unknown"] = true.into();
+        assert!(serde_json::from_value::<TimerHandoff>(json).is_err());
+    }
+
+    #[tokio::test]
+    async fn restored_running_timer_keeps_identity_sequence_and_expired_deadline() {
+        let hooks = Arc::new(crate::admin::tests::Hooks::default());
+        let node = crate::admin::tests::manager(hooks.clone(), hooks);
+        let record = crate::admin::tests::record();
+        let handle = super::super::spawn_comparison(record, node.services.clone());
+        let now = adx_core::observation::now_millis().unwrap();
+        handle
+            .restore_timer(entry(), now.saturating_sub(5000))
+            .await
+            .unwrap();
+        let restored = handle.preserve_timer().await.unwrap();
+        assert_eq!(restored.remaining_ms, 0);
+        assert_eq!(restored.timer_sequence, 9);
+        assert_eq!(restored.started_at_unix_ms, 700);
+    }
+
+    #[tokio::test]
+    async fn paused_timeout_restores_by_environment_while_wrong_running_identity_is_ignored() {
+        let hooks = Arc::new(crate::admin::tests::Hooks::default());
+        let node = crate::admin::tests::manager(hooks.clone(), hooks);
+        let mut paused = crate::admin::tests::record();
+        paused.state = EnvironmentState::Paused;
+        let handle = super::super::spawn_comparison(paused, node.services.clone());
+        let mut saved = entry();
+        saved.generation += 1;
+        saved.runtime_id = "other".into();
+        handle.restore_timer(saved.clone(), 1000).await.unwrap();
+        assert_eq!(
+            handle
+                .preserve_timer()
+                .await
+                .unwrap()
+                .next_run_timeout_seconds,
+            Some(17)
+        );
+        let running =
+            super::super::spawn_comparison(crate::admin::tests::record(), node.services.clone());
+        running.restore_timer(saved, 1000).await.unwrap();
+        assert_eq!(running.preserve_timer().await.unwrap().timer_sequence, 0);
     }
 }

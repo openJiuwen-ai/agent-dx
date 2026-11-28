@@ -24,6 +24,9 @@ use tokio::{
 };
 use tower::service_fn;
 
+#[path = "upgrade_adxlet.rs"]
+pub mod upgrade_adxlet;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Status,
@@ -105,6 +108,7 @@ struct ManagedService {
     capture: Option<crate::logging::Capture>,
     finished_log: Option<crate::logging::Status>,
     signal_target: SignalTarget,
+    restart_suppressed: bool,
 }
 impl ManagedService {
     fn is_afs(&self) -> bool {
@@ -495,6 +499,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
             capture: None,
             finished_log: None,
             signal_target: SignalTarget::ProcessGroup,
+            restart_suppressed: false,
         };
         if let Err(error) = service.start(&logs, &deployment.logging) {
             service.failed = true;
@@ -505,23 +510,62 @@ pub async fn run(deployment: Deployment) -> Result<()> {
         children.push(service);
     }
     let mut tick = tokio::time::interval(Duration::from_millis(50));
+    let mut upgrade = upgrade_adxlet::Engine::new(&deployment.state_dir)?;
+    let (requests, mut incoming) = tokio::sync::mpsc::channel(32);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
-                let mut reader = BufReader::new(stream.take(128));
-                let mut request_line = String::new();
-                let read_result = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    reader.read_line(&mut request_line),
-                )
-                .await;
-                match read_result {
-                    Ok(Ok(0)) | Err(_) => continue,
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => return Err(error.into()),
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream.take(65536));
+                    let mut line = String::new();
+                    if matches!(tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await, Ok(Ok(size)) if size > 0 && size < 65536) {
+                        let _ = requests.send((line, reader.into_inner().into_inner())).await;
+                    }
+                });
+            }
+            Some((request_line, mut stream)) = incoming.recv() => {
+                if request_line.starts_with('{') {
+                    // Child operations stay in this loop; slow inspection and hashing do not.
+                    let mut response = match serde_json::from_str::<upgrade_adxlet::Request>(&request_line) {
+                        Ok(upgrade_adxlet::Request::Apply(args)) => match upgrade.apply(args.clone(), &mut children) {
+                            Ok(view) => view,
+                            Err(error) => {
+                                let mut view = upgrade.failure("ApplyRejected", error.to_string());
+                                view["task_id"] = json!(args.task_id);
+                                view["attempt"] = json!(args.attempt);
+                                view["target_sha256"] = json!(args.sha256);
+                                view
+                            }
+                        },
+                        Ok(upgrade_adxlet::Request::Query { task_id }) => upgrade.query(task_id.as_deref()),
+                        Err(error) => {
+                            upgrade.failure("InvalidRequest", error.to_string())
+                        }
+                    };
+                    let mut relay = false;
+                    let mut node = None;
+                    response["deployment_mode"] = json!(if children.iter().any(|service| service.config.role == Role::Relay) { "standalone" } else { "embedded" });
+                    for service in &mut children {
+                        let exit = service.child.as_mut().map(|child| child.try_wait()).transpose()?.flatten();
+                        let pid = if exit.is_none() { service.child.as_ref().map(Child::id) } else { None };
+                        if service.config.role == Role::Relay { relay = pid.is_some(); }
+                        if service.config.role == Role::Adxlet {
+                            if response["candidate_pid"].as_u64() == service.child.as_ref().map(|child| u64::from(child.id())) {
+                                if let Some(exit) = exit { response["candidate_exit_code"] = json!(exit.code()); }
+                            }
+                            node = Some((service.config.binary.clone(), service.config.admin_socket.clone(), pid));
+                        }
+                    }
+                    tokio::spawn(async move {
+                        let response = upgrade_adxlet::observe(response, node, relay).await;
+                        let _ = stream.write_all(format!("{response}\n").as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    });
+                    continue;
                 }
 
                 let request = Request::parse(request_line.trim());
@@ -559,7 +603,6 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 let should_exit = matches!(request, Some(Request::Stop { .. }))
                     && response.get("ok") == Some(&Value::Bool(true));
 
-                let mut stream = reader.into_inner().into_inner();
                 let _ = stream.write_all(&serde_json::to_vec(&response)?).await;
                 let _ = stream.shutdown().await;
                 if should_exit {
@@ -591,7 +634,9 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 }
             }
             _ = tick.tick() => {
+                upgrade.tick(&mut children, &logs, &deployment.logging).await?;
                 for service in &mut children {
+                    if service.restart_suppressed { continue; }
                     if let Some(child) = &mut service.child {
                         if let Some(status) = child.try_wait()? {
                             let failed_afs_exit = service.is_afs() && !status.success();

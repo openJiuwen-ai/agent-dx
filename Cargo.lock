@@ -135,11 +135,13 @@ dependencies = [
  "serde",
  "serde-saphyr",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-stream",
  "tonic 0.12.3",
  "tower 0.5.3",
+ "uuid",
 ]
 
 [[package]]
