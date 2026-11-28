@@ -239,6 +239,8 @@ def create_plan(args):
         namespace = config["contexts"][0]["context"].get("namespace", "default")
     plan = {"context": context, "namespace": namespace, "coordinator": args.coordinator.rstrip("/"),
             "statefulset": STATEFULSET, "container": CONTAINER}
+    if args.disconnect_streams_after is not None:
+        plan["disconnect_streams_after_seconds"] = args.disconnect_streams_after
     sts = kget(plan, "statefulset", STATEFULSET)
     image, revision = template(sts)
     plan.update(statefulset_uid=sts["metadata"]["uid"], target_image=image, update_revision=revision)
@@ -282,6 +284,10 @@ def validate_plan(plan):
     if (plan["statefulset"] != STATEFULSET or plan["container"] != CONTAINER
             or not isinstance(plan["epoch"], int) or plan["epoch"] <= 0):
         raise RolloutError("invalid frozen rollout identity")
+    disconnect_after = plan.get("disconnect_streams_after_seconds")
+    if disconnect_after is not None and (type(disconnect_after) is not int
+                                         or not 0 <= disconnect_after <= 3600):
+        raise RolloutError("disconnect_streams_after_seconds must be between 0 and 3600")
     digest(plan["target_image"])
     names = [node["node_id"] for node in plan["nodes"]]
     flattened = [name for batch in plan["batches"] for name in batch]
@@ -698,8 +704,11 @@ def execute(plan, path, proceed):
     capabilities(plan)
     if journal["phase"] == "planned":
         # The management API calls this daemonset_uid even for a StatefulSet owner.
-        action(plan, path, "begin", None, "begin", namespace=plan["namespace"],
-               daemonset_uid=plan["statefulset_uid"], target_image=plan["target_image"], nodes=plan["nodes"])
+        begin = {"namespace": plan["namespace"], "daemonset_uid": plan["statefulset_uid"],
+                 "target_image": plan["target_image"], "nodes": plan["nodes"]}
+        if plan.get("disconnect_streams_after_seconds") is not None:
+            begin["disconnect_streams_after_seconds"] = plan["disconnect_streams_after_seconds"]
+        action(plan, path, "begin", None, "begin", **begin)
         journal["phase"] = "running"
         save(path, plan)
     else:
@@ -1094,6 +1103,8 @@ def main(argv=None):
         apply.add_argument("--plan", type=Path)
         apply.add_argument("--dry-run", action="store_true")
         apply.add_argument("--proceed", action="store_true")
+        if command == "apply-pod":
+            apply.add_argument("--disconnect-streams-after", type=int)
         if command == "apply-adxlet":
             apply.add_argument("--binary")
             apply.add_argument("--sha256")
@@ -1108,6 +1119,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     plan = path = None
     try:
+        if (args.command == "apply-pod" and args.disconnect_streams_after is not None
+                and not 0 <= args.disconnect_streams_after <= 3600):
+            raise RolloutError("--disconnect-streams-after must be between 0 and 3600")
         if args.command == "status":
             plan = json.loads(args.plan.read_text(encoding="utf-8"))
             validate_plan(plan)
@@ -1125,6 +1139,9 @@ def main(argv=None):
         if args.command in ("apply-pod", "apply-adxlet") and args.dry_run:
             if plan is None:
                 plan = json.loads(path.read_text(encoding="utf-8"))
+            if (args.command == "apply-pod" and args.disconnect_streams_after is not None
+                    and plan.get("disconnect_streams_after_seconds") != args.disconnect_streams_after):
+                raise RolloutError("--disconnect-streams-after differs from frozen plan")
             validate_plan(plan)
             if (args.command == "apply-adxlet") != (plan.get("kind") == "adxlet"):
                 raise RolloutError("command does not match frozen plan kind")
@@ -1135,6 +1152,9 @@ def main(argv=None):
                 plan = json.loads(path.read_text(encoding="utf-8"))
             elif path.exists():
                 raise RolloutError(f"plan already exists: {path}")
+            if (args.command == "apply-pod" and args.disconnect_streams_after is not None
+                    and plan.get("disconnect_streams_after_seconds") != args.disconnect_streams_after):
+                raise RolloutError("--disconnect-streams-after differs from frozen plan")
             validate_plan(plan)
             if (args.command == "apply-adxlet") != (plan.get("kind") == "adxlet"):
                 raise RolloutError("command does not match frozen plan kind")

@@ -26,6 +26,8 @@ use tower::service_fn;
 
 #[path = "upgrade_adxlet.rs"]
 pub mod upgrade_adxlet;
+#[path = "upgrade_relay.rs"]
+pub mod upgrade_relay;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
@@ -511,6 +513,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
     }
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut upgrade = upgrade_adxlet::Engine::new(&deployment.state_dir)?;
+    let mut relay_upgrade = upgrade_relay::Engine::new(&deployment.state_dir)?;
     let (requests, mut incoming) = tokio::sync::mpsc::channel(32);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -529,8 +532,40 @@ pub async fn run(deployment: Deployment) -> Result<()> {
             }
             Some((request_line, mut stream)) = incoming.recv() => {
                 if request_line.starts_with('{') {
+                    if serde_json::from_str::<Value>(&request_line).ok().and_then(|v| v["op"].as_str().map(str::to_owned)).is_some_and(|op| op.starts_with("upgrade_relay_")) {
+                        let response = match serde_json::from_str::<upgrade_relay::Request>(&request_line) {
+                            Ok(upgrade_relay::Request::Apply(args)) if upgrade.busy() => {
+                                let mut view = upgrade_relay::Engine::failure("Conflict", "adxlet upgrade requires completion or operator recovery".into());
+                                view["task_id"] = json!(args.task_id); view["attempt"] = json!(args.attempt); view
+                            }
+                            Ok(upgrade_relay::Request::Apply(args)) => match relay_upgrade.apply(args.clone(), &mut children) {
+                                Ok(view) => view,
+                                Err(error) => {
+                                    let mut view = upgrade_relay::Engine::failure("ApplyRejected", error.to_string());
+                                    view["task_id"] = json!(args.task_id); view["attempt"] = json!(args.attempt); view
+                                }
+                            },
+                            Ok(upgrade_relay::Request::Query { task_id }) => relay_upgrade.query(task_id.as_deref()),
+                            Err(error) => upgrade_relay::Engine::failure("InvalidRequest", error.to_string()),
+                        };
+                        let mut relay = None;
+                        for service in &mut children {
+                            if service.config.role == Role::Relay {
+                                let pid = if service.child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None))) { service.child.as_ref().map(Child::id) } else { None };
+                                let socket = service.config.env.get("ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR").map(|directory| PathBuf::from(directory).join("route.sock"));
+                                if let Some(socket) = socket { relay = Some((service.config.binary.clone(), socket, pid)); }
+                            }
+                        }
+                        tokio::spawn(async move {
+                            let response = upgrade_relay::observe(response, relay).await;
+                            let _ = stream.write_all(format!("{response}\n").as_bytes()).await;
+                            let _ = stream.shutdown().await;
+                        });
+                        continue;
+                    }
                     // Child operations stay in this loop; slow inspection and hashing do not.
                     let mut response = match serde_json::from_str::<upgrade_adxlet::Request>(&request_line) {
+                        Ok(upgrade_adxlet::Request::Apply(_)) if relay_upgrade.busy() => upgrade.failure("Conflict", "Relay upgrade requires completion or operator recovery".into()),
                         Ok(upgrade_adxlet::Request::Apply(args)) => match upgrade.apply(args.clone(), &mut children) {
                             Ok(view) => view,
                             Err(error) => {
@@ -638,6 +673,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
             }
             _ = tick.tick() => {
                 upgrade.tick(&mut children, &logs, &deployment.logging).await?;
+                relay_upgrade.tick(&mut children, &logs, &deployment.logging).await?;
                 for service in &mut children {
                     if service.restart_suppressed { continue; }
                     if let Some(child) = &mut service.child {

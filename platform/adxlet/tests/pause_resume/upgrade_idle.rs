@@ -82,7 +82,10 @@ async fn upgrade_pause_busy_deadline_preserves_source_and_admission() {
         } else {
             *backend.activity.lock().unwrap() = Some((2, 1));
         }
-        assert!(handle.pause(request).await.is_err());
+        assert_eq!(
+            handle.pause(request).await.unwrap_err(),
+            Error::Unavailable("upgrade execution did not become idle before deadline".into())
+        );
         assert_eq!(
             handle.sync().await.unwrap().record.state,
             EnvironmentState::Running
@@ -96,6 +99,249 @@ async fn upgrade_pause_busy_deadline_preserves_source_and_admission() {
             .unwrap()
             .iter()
             .any(|event| event == "retire" || event == "checkpoint"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_pause_disconnects_only_after_explicit_grace_and_uses_normal_prepare() {
+    for grace in [0, 1] {
+        let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+        request.disconnect_streams_after_seconds = Some(grace);
+        backend.proxy_activity.lock().unwrap().1 = 1;
+        *backend.activity.lock().unwrap() = Some((2, 1));
+        let start = tokio::time::Instant::now();
+        let mut pausing = Box::pin(handle.pause(request));
+        if grace > 0 {
+            assert_pending(&mut pausing).await;
+            tokio::time::advance(Duration::from_millis(500)).await;
+            assert_pending(&mut pausing).await;
+            assert!(!backend
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event == "suspend"));
+            assert!(!backend.proxy_activity.lock().unwrap().2);
+        }
+        let result = pausing.await.unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(grace));
+        assert_eq!(result.record.state, EnvironmentState::Paused);
+        let events = backend.events.lock().unwrap();
+        assert!(events.iter().any(|event| event == "suspend"));
+        assert!(events.iter().any(|event| event == "checkpoint"));
+        assert!(!events.iter().any(|event| event == "prepare-idle"));
+        assert_eq!(backend.proxy_activity.lock().unwrap().1, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_pause_waits_for_stream_cancellation_before_preparing() {
+    let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+    request.disconnect_streams_after_seconds = Some(0);
+    *backend.suspend_keeps_streams.lock().unwrap() = true;
+    backend.proxy_activity.lock().unwrap().1 = 1;
+    let mut pausing = Box::pin(handle.pause(request));
+    assert_pending(&mut pausing).await;
+    for _ in 0..100 {
+        if backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "suspend")
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "suspend"));
+    assert!(backend.proxy_activity.lock().unwrap().2);
+    assert!(backend.prepare_ids.lock().unwrap().is_empty());
+    assert_pending(&mut pausing).await;
+    backend.proxy_activity.lock().unwrap().1 = 0;
+    assert_eq!(
+        pausing.await.unwrap().record.state,
+        EnvironmentState::Paused
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn coordinator_pause_rpc_forwards_explicit_disconnect_policy() {
+    use adx_protocol::{auth::Peers, control as pb};
+    use pb::node_service_server::NodeService;
+    let (_temp, backend, node, handle, request) = planned_fixture().await;
+    let record = handle.sync().await.unwrap().record;
+    backend.proxy_activity.lock().unwrap().1 = 1;
+    let rpc = adxlet::rpc::NodeRpc::new(Arc::new(node), Peers::network(), "session".into());
+    let mut request = tonic::Request::new(pb::PauseEnvironmentRequest {
+        operation_id: request.operation_id,
+        expected_revision: record.revision,
+        assignment: Some(record.assignment.try_into().unwrap()),
+        caller: Some(pb::CallerContext {
+            tenant_id: "tenant".into(),
+            administrator: true,
+        }),
+        node_session_id: "session".into(),
+        timeout_seconds: 60,
+        retention: Some(adx_core::lifecycle::RetentionPolicy::Forever.into()),
+        disconnect_streams_after_seconds: Some(0),
+    });
+    request
+        .metadata_mut()
+        .insert("adx-component", "coordinator".parse().unwrap());
+    let result = rpc.pause_environment(request).await.unwrap().into_inner();
+    assert_eq!(
+        result.record.unwrap().state,
+        pb::EnvironmentState::Paused as i32
+    );
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "suspend"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_pause_naturally_idle_during_grace_never_suspends() {
+    let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+    request.disconnect_streams_after_seconds = Some(5);
+    backend.proxy_activity.lock().unwrap().1 = 1;
+    let mut pausing = Box::pin(handle.pause(request));
+    assert_pending(&mut pausing).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    backend.proxy_activity.lock().unwrap().1 = 0;
+    assert_eq!(
+        pausing.await.unwrap().record.state,
+        EnvironmentState::Paused
+    );
+    let events = backend.events.lock().unwrap();
+    assert!(!events.iter().any(|event| event == "suspend"));
+    assert!(events.iter().any(|event| event == "prepare-idle"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_pause_failed_checkpoint_reactivates_suspended_route() {
+    let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+    request.disconnect_streams_after_seconds = Some(0);
+    backend.proxy_activity.lock().unwrap().1 = 1;
+    *backend.fail_prepare.lock().unwrap() = true;
+    assert_eq!(
+        handle.pause(request).await.unwrap_err(),
+        Error::Unavailable("prepare reply lost".into())
+    );
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    let events = backend.events.lock().unwrap();
+    let suspend = events.iter().position(|event| event == "suspend").unwrap();
+    assert!(events[suspend + 1..]
+        .iter()
+        .any(|event| event == "activate"));
+    assert!(!backend.proxy_activity.lock().unwrap().2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_pause_disconnect_timeout_reactivates_without_capture() {
+    let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+    request.disconnect_streams_after_seconds = Some(0);
+    request.timeout_seconds = 1;
+    *backend.suspend_keeps_streams.lock().unwrap() = true;
+    backend.proxy_activity.lock().unwrap().1 = 1;
+    assert_eq!(
+        handle.pause(request).await.unwrap_err(),
+        Error::Unavailable("upgrade streams did not disconnect before deadline".into())
+    );
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    let events = backend.events.lock().unwrap();
+    let suspend = events.iter().position(|event| event == "suspend").unwrap();
+    assert!(events[suspend + 1..]
+        .iter()
+        .any(|event| event == "activate"));
+    assert!(!events
+        .iter()
+        .any(|event| event == "prepare" || event == "checkpoint"));
+    assert!(!backend.proxy_activity.lock().unwrap().2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn upgrade_pause_activity_error_during_grace_reopens_without_disconnect() {
+    let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+    request.disconnect_streams_after_seconds = Some(5);
+    *backend.activity.lock().unwrap() = None;
+    assert_eq!(
+        handle.pause(request).await.unwrap_err(),
+        Error::Unavailable("activity unknown".into())
+    );
+    assert!(!backend.proxy_activity.lock().unwrap().2);
+    let events = backend.events.lock().unwrap();
+    assert!(!events
+        .iter()
+        .any(|event| event == "suspend" || event == "checkpoint"));
+}
+
+#[tokio::test]
+async fn direct_pause_rejects_invalid_disconnect_policy_without_panicking() {
+    for (operation_id, grace) in [("pause", 0), ("task:task:migration", u64::MAX)] {
+        let (_temp, backend, _node, handle, mut request) = planned_fixture().await;
+        request.operation_id = operation_id.into();
+        request.disconnect_streams_after_seconds = Some(grace);
+        assert!(matches!(
+            handle.pause(request).await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(!backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event == "suspend"));
+    }
+}
+
+#[tokio::test]
+async fn disconnect_pause_rpc_requires_coordinator_task_and_bounded_grace() {
+    use adx_protocol::{auth::Peers, control as pb};
+    use pb::node_service_server::NodeService;
+    for (principal, operation, grace, code) in [
+        ("apiserver", "pause", 0, tonic::Code::PermissionDenied),
+        (
+            "apiserver",
+            "task:task:migration",
+            0,
+            tonic::Code::PermissionDenied,
+        ),
+        ("coordinator", "pause", 0, tonic::Code::InvalidArgument),
+        (
+            "coordinator",
+            "task:task:migration",
+            3601,
+            tonic::Code::InvalidArgument,
+        ),
+    ] {
+        let (_temp, _backend, node, _handle, _) = planned_fixture().await;
+        let rpc = adxlet::rpc::NodeRpc::new(Arc::new(node), Peers::network(), "session".into());
+        let mut request = tonic::Request::new(pb::PauseEnvironmentRequest {
+            operation_id: operation.into(),
+            disconnect_streams_after_seconds: Some(grace),
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("adx-component", principal.parse().unwrap());
+        assert_eq!(
+            rpc.pause_environment(request).await.unwrap_err().code(),
+            code
+        );
     }
 }
 

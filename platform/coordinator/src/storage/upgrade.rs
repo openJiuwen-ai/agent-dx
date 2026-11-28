@@ -51,6 +51,9 @@ impl UpgradeOperation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(try_from = "UpgradeTaskWire")]
 pub struct UpgradeTask {
+    /// Immutable optional stream-disconnection grace, at most 3600 seconds.
+    #[serde(default)]
+    pub disconnect_streams_after_seconds: Option<u64>,
     pub protocol_version: u32,
     pub task_id: String,
     pub epoch: u64,
@@ -68,6 +71,7 @@ pub struct UpgradeTask {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct UpgradeTaskWire {
+    disconnect_streams_after_seconds: Option<u64>,
     protocol_version: u32,
     task_id: String,
     epoch: u64,
@@ -107,6 +111,7 @@ impl TryFrom<UpgradeTaskWire> for UpgradeTask {
             }
         }
         Ok(Self {
+            disconnect_streams_after_seconds: value.disconnect_streams_after_seconds,
             protocol_version: value.protocol_version,
             task_id: value.task_id,
             epoch: value.epoch,
@@ -222,6 +227,14 @@ impl UpgradeTask {
                     }))
     }
     pub fn validate(&self) -> Result<()> {
+        if self
+            .disconnect_streams_after_seconds
+            .is_some_and(|seconds| seconds > 3600)
+        {
+            return Err(Error::Invalid(
+                "disconnect grace must be at most 3600 seconds".into(),
+            ));
+        }
         if self.task_id.trim().is_empty()
             || self.task_id.len() > 128
             || self.epoch == 0

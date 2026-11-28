@@ -17,16 +17,22 @@ pub async fn serve_health(
     listener: TcpListener,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let mut connections = tokio::task::JoinSet::new();
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
         tokio::select! {
+            biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
-                    return Ok(());
+                    break;
                 }
             }
+            _ = connections.join_next(), if !connections.is_empty() => {}
             (stream, peer) = accept_with_backoff(&listener, "node-health") => {
                 let gateway = gateway.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let service = service_fn(move |request| health_response(gateway.clone(), request));
                     if let Err(error) = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
@@ -38,6 +44,9 @@ pub async fn serve_health(
             }
         }
     }
+    drop(listener);
+    connections.shutdown().await;
+    Ok(())
 }
 
 async fn health_response(

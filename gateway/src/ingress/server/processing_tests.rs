@@ -47,6 +47,7 @@ async fn request(ingress: Arc<Ingress>, headers: &str) -> String {
     send_request(ingress, &format!("POST /direct/environment/invoke HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 2\r\nX-ADX-Request-ID: stable-request\r\n{headers}\r\n{{}}")).await
 }
 
+#[cfg(feature = "mock-e2e")]
 async fn download_request(ingress: Arc<Ingress>, query: &str, headers: &str) -> String {
     send_request(ingress, &format!("GET /direct/environment/download?path=/fixture.bin{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nRange: bytes=5-\r\nX-ADX-Request-ID: stable-request\r\n{headers}\r\n")).await
 }
@@ -238,6 +239,18 @@ async fn running_backend_with_connect_timeout(
             assert_eq!(&body, b"{}");
         }
         executions.fetch_add(1, Ordering::SeqCst);
+        if mode == 9 {
+            // Lose the response after consuming the POST body. Leave the listener
+            // alive long enough to detect an unsafe second business attempt.
+            drop(stream);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(300), backend.accept())
+                    .await
+                    .is_err(),
+                "Ingress replayed a POST after its body was consumed"
+            );
+            return;
+        }
         if mode == 1 {
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
@@ -414,6 +427,20 @@ async fn processing_timeout_after_forwarding_is_never_reported_as_resuming() {
     assert!(response.contains("\"retry\":\"never\""), "{response}");
     assert!(!response.contains("ENV_RESUMING"), "{response}");
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    for task in tasks {
+        task.abort();
+    }
+}
+
+#[cfg(feature = "mock-e2e")]
+#[tokio::test]
+async fn lost_post_response_after_connect_admission_is_never_replayed() {
+    let (ingress, mut tasks, count) = running_backend(9).await;
+    let response = request(ingress, "").await;
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let backend = tasks.remove(0);
+    backend.await.unwrap();
     for task in tasks {
         task.abort();
     }

@@ -326,6 +326,31 @@ impl Adxlet {
 pub struct NodeAdmin(pub Arc<Adxlet>);
 #[tonic::async_trait]
 impl pb::node_admin_service_server::NodeAdminService for NodeAdmin {
+    async fn sync_relay(
+        &self,
+        _: tonic::Request<pb::SyncRelayRequest>,
+    ) -> std::result::Result<tonic::Response<pb::SyncRelayResponse>, tonic::Status> {
+        if self.0.admin_state.proxy_mode != crate::proxy::ProxyMode::Standalone {
+            return Err(tonic::Status::failed_precondition(
+                "SyncRelay requires standalone proxy mode",
+            ));
+        }
+        if self.0.is_stopping() {
+            return Err(tonic::Status::unavailable("node is exiting"));
+        }
+        let (proxy_session_id, sync_epoch, ready) = self
+            .0
+            .services
+            .routes
+            .sync_relay_now()
+            .await
+            .map_err(adx_protocol::status)?;
+        Ok(tonic::Response::new(pb::SyncRelayResponse {
+            proxy_session_id,
+            sync_epoch,
+            ready,
+        }))
+    }
     async fn inspect(
         &self,
         _: tonic::Request<pb::InspectRequest>,

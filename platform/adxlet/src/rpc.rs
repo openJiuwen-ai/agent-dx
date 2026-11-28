@@ -749,6 +749,16 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
+                if let Some(seconds) = r.disconnect_streams_after_seconds {
+                    if principal != Principal::Coordinator {
+                        return Err(Status::permission_denied("Coordinator identity required"));
+                    }
+                    if !r.operation_id.starts_with("task:") || seconds > 3600 {
+                        return Err(Status::invalid_argument(
+                            "disconnect grace requires an upgrade task and at most 3600 seconds",
+                        ));
+                    }
+                }
                 if principal == Principal::Coordinator {
                     if !r.operation_id.starts_with("task:") {
                         return Err(Status::permission_denied(
@@ -776,6 +786,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 response(
                     handle
                         .pause(crate::checkpoint::PauseRequest {
+                            disconnect_streams_after_seconds: r.disconnect_streams_after_seconds,
                             operation_id: r.operation_id,
                             expected_revision: r.expected_revision,
                             retention: r

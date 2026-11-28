@@ -51,6 +51,11 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::upgrade_adxlet::Command,
     },
+    /// Replace the local standalone Relay through its running supervisor.
+    UpgradeRelay {
+        #[command(subcommand)]
+        command: crate::upgrade_relay::Command,
+    },
     /// Stop supervised services using the running supervisor's shutdown mode.
     Stop {
         /// Override the shutdown mode for this stop request only.
@@ -111,6 +116,18 @@ impl Cli {
                 let response =
                     crate::upgrade_adxlet::request(&deployment.state_dir, command).await?;
                 println!("{response}");
+            }
+            Command::UpgradeRelay { command } => {
+                let deployment = load_deployment(&config_path)?;
+                let target = match &command {
+                    crate::upgrade_relay::Command::Apply(args) => {
+                        Some((args.task_id.clone(), args.attempt.clone()))
+                    }
+                    _ => None,
+                };
+                let response =
+                    crate::upgrade_relay::request(&deployment.state_dir, command).await?;
+                complete_relay_upgrade(&deployment.state_dir, response, target).await?;
             }
             Command::Stop { mode } => {
                 print_supervisor_response(&config_path, Request::Stop { mode }).await?;
@@ -202,4 +219,40 @@ fn load_deployment(path: &Path) -> Result<Deployment> {
         .into());
     }
     Deployment::load(path)
+}
+
+// Apply follows its supervisor-owned Relay attempt to a terminal result; query is observational.
+async fn complete_relay_upgrade(
+    root: &Path,
+    mut response: serde_json::Value,
+    target: Option<(String, String)>,
+) -> Result<()> {
+    if let Some((task_id, attempt)) = &target {
+        while response["status"] == "in_progress"
+            && response["attempt"].as_str() == Some(attempt.as_str())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            response = crate::upgrade_relay::request(
+                root,
+                crate::upgrade_relay::Command::Query {
+                    task_id: Some(task_id.clone()),
+                },
+            )
+            .await?;
+        }
+        println!("{response}");
+        if response["attempt"].as_str() != Some(attempt.as_str()) {
+            return Err(format!(
+                "upgrade attempt {attempt} superseded by {:?}",
+                response["attempt"].as_str()
+            )
+            .into());
+        }
+        if response["status"] != "succeeded" {
+            return Err(format!("upgrade finished with status {}", response["status"]).into());
+        }
+        return Ok(());
+    }
+    println!("{response}");
+    Ok(())
 }

@@ -97,7 +97,7 @@ pub(super) async fn inspect(path: PathBuf) -> Result<pb::InspectResponse> {
     .await?
 }
 
-async fn client(
+pub(super) async fn client(
     path: PathBuf,
 ) -> Result<pb::node_admin_service_client::NodeAdminServiceClient<tonic::transport::Channel>> {
     let channel = tonic::transport::Endpoint::from_static("http://node-admin")
@@ -167,7 +167,7 @@ fn digest_file(mut file: File) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-fn running_digest(binary: &Path, pid: u32) -> Result<String> {
+pub(super) fn running_digest(binary: &Path, pid: u32) -> Result<String> {
     let mut magic = [0; 4];
     File::open(binary)?.read_exact(&mut magic)?;
     if magic == *b"\x7fELF" {
@@ -180,7 +180,7 @@ fn running_digest(binary: &Path, pid: u32) -> Result<String> {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+pub(super) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = path.parent().ok_or("file must have a parent directory")?;
     fs::create_dir_all(parent)?;
     let temp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
@@ -213,16 +213,23 @@ fn pin_artifact(root: &Path, binary: &Path, sha: &str) -> Result<PathBuf> {
     {
         return Err("sha256 must be 64 lowercase hexadecimal digits".into());
     }
-    if digest(binary)? != sha {
+    pin_executable(root, "upgrade-adxlet", "adxlet", &fs::read(binary)?, sha)
+}
+
+/// Pin verified executable bytes in the upgrade's private content-addressed store.
+pub(super) fn pin_executable(
+    root: &Path,
+    directory: &str,
+    name: &str,
+    bytes: &[u8],
+    sha: &str,
+) -> Result<PathBuf> {
+    if format!("{:x}", Sha256::digest(bytes)) != sha {
         return Err("source SHA-256 mismatch".into());
     }
-    let target = root
-        .join("upgrade-adxlet/artifacts")
-        .join(sha)
-        .join("adxlet");
+    let target = root.join(directory).join("artifacts").join(sha).join(name);
     if !target.try_exists()? {
-        let bytes = fs::read(binary)?;
-        atomic_write(&target, &bytes, 0o755)?;
+        atomic_write(&target, bytes, 0o755)?;
     }
     let pinned = OpenOptions::new()
         .read(true)
@@ -403,6 +410,14 @@ impl Engine {
         let mut view = self.empty_view("failed");
         view["error"] = json!({"code":code, "message":message});
         view
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.stage.is_some()
+            || (self.continuous()
+                && self
+                    .current()
+                    .is_some_and(|entry| entry.view["status"] == "failed"))
     }
 
     pub(super) fn apply(&mut self, args: Apply, children: &mut [ManagedService]) -> Result<Value> {

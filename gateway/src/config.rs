@@ -50,6 +50,7 @@ pub struct IngressConfig {
     pub node_tls_client_key: String,
     pub connections_per_node: usize,
     pub max_connections_per_node: usize,
+    pub relay_retry_budget: Duration,
     pub backend_http_max_connections_per_endpoint: usize,
     pub backend_http_max_idle_connections: usize,
     pub backend_http_max_idle_connections_per_endpoint: usize,
@@ -373,6 +374,10 @@ impl IngressConfig {
             "ADX_DATA_PLANE_INGRESS_BACKEND_HTTP_MAX_CONNECTIONS_PER_ENDPOINT",
             "64",
         )?;
+        let relay_retry_budget = Duration::from_millis(parse_env(
+            "ADX_DATA_PLANE_INGRESS_RELAY_RETRY_BUDGET_MS",
+            "3000",
+        )?);
         let backend_http_max_idle_connections = parse_env(
             "ADX_DATA_PLANE_INGRESS_BACKEND_HTTP_MAX_IDLE_CONNECTIONS",
             "1024",
@@ -499,6 +504,7 @@ impl IngressConfig {
             node_tls_client_key,
             connections_per_node,
             max_connections_per_node,
+            relay_retry_budget,
             backend_http_max_connections_per_endpoint,
             backend_http_max_idle_connections,
             backend_http_max_idle_connections_per_endpoint,
@@ -606,6 +612,7 @@ impl IngressConfig {
         Ok(crate::ingress::H2PoolConfig {
             connections_per_node: self.connections_per_node,
             max_connections_per_node: self.max_connections_per_node,
+            relay_retry_budget: self.relay_retry_budget,
             tls_config,
             tls_server_name: (self.node_security_mode == IngressNodeSecurityMode::Mtls)
                 .then(|| self.node_tls_server_name.clone()),

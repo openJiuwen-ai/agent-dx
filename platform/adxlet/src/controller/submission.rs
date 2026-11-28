@@ -320,6 +320,7 @@ mod tests {
 
     fn pause_envelope(operation_id: &str) -> Envelope {
         envelope(Command::Pause(PauseRequest {
+            disconnect_streams_after_seconds: None,
             operation_id: operation_id.into(),
             expected_revision: 1,
             retention: adx_core::lifecycle::RetentionPolicy::default(),

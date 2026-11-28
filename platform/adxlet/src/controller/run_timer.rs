@@ -302,6 +302,7 @@ impl Controller {
                         )
                     });
                 self.pause(PauseRequest {
+                    disconnect_streams_after_seconds: None,
                     operation_id,
                     expected_revision,
                     retention: policy.retention,
