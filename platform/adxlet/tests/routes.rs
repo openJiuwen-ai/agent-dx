@@ -262,6 +262,13 @@ impl RelayService for Handler {
     {
         self.0.replace_bindings(r).await
     }
+    async fn takeover_bindings(
+        &self,
+        r: Request<data_plane_gateway::node::route_control::proto::TakeoverBindingsRequest>,
+    ) -> Result<Response<data_plane_gateway::node::route_control::proto::BindingState>, Status>
+    {
+        self.0.takeover_bindings(r).await
+    }
 
     async fn update_binding(
         &self,
@@ -377,6 +384,13 @@ impl RelayService for ConcurrentUpdates {
         self.service.replace_bindings(request).await
     }
 
+    async fn takeover_bindings(
+        &self,
+        request: Request<pb::TakeoverBindingsRequest>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.takeover_bindings(request).await
+    }
+
     async fn update_binding(
         &self,
         request: Request<UpdateBindingRequest>,
@@ -463,6 +477,13 @@ impl RelayService for Delayed {
     {
         self.service.replace_bindings(r).await
     }
+    async fn takeover_bindings(
+        &self,
+        r: Request<data_plane_gateway::node::route_control::proto::TakeoverBindingsRequest>,
+    ) -> Result<Response<data_plane_gateway::node::route_control::proto::BindingState>, Status>
+    {
+        self.service.takeover_bindings(r).await
+    }
 
     async fn update_binding(
         &self,
@@ -535,18 +556,23 @@ async fn startup_snapshot_gates_traffic_and_proxy_restart_replays_local_catalog(
     assert!(!proxy.ready());
     let (mut server, _previous) = start(Handler(handler.clone())).await;
     assert!(proxy.ready());
+    let before = handler.inspect().await;
     let adapter = UdsRoutes::new(
         server.directory.path().join("route.sock"),
         Duration::from_secs(2),
     )
     .unwrap();
+    // Online takeover of an already-ready Relay keeps traffic open instead of clearing bindings.
     adapter.begin_reconcile().await.unwrap();
-    assert!(!proxy.ready());
+    assert!(proxy.ready());
     adapter.activate(&record()).await.unwrap();
-    assert!(!proxy.ready());
+    assert!(proxy.ready());
     adapter.finish_reconcile().await.unwrap();
+    adapter.complete_reconcile().await.unwrap();
     assert!(proxy.ready());
     let old = handler.inspect().await;
+    assert_eq!(old.sync_epoch, before.sync_epoch + 1);
+    assert_ne!(old.controller_session_id, before.controller_session_id);
     let mut delayed = active(42, 100);
     delayed.proxy_session_id = old.proxy_session_id;
     delayed.sync_epoch = old.sync_epoch;

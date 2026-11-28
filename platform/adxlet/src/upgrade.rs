@@ -358,7 +358,7 @@ impl UpgradeGate {
         Ok(())
     }
 
-    async fn wait(&self) -> Result<()> {
+    pub(crate) async fn wait(&self) -> Result<()> {
         loop {
             let notified = self.activity.idle.notified();
             tokio::pin!(notified);
@@ -378,6 +378,17 @@ impl UpgradeGate {
 
     pub(crate) fn session(&self) -> &str {
         &self.session
+    }
+    pub(crate) fn admin_observation(&self) -> Result<(String, String, bool)> {
+        let state = self.lock()?;
+        Ok((
+            self.observed_pod_uid.clone(),
+            state
+                .control
+                .as_ref()
+                .map_or_else(|| "unmanaged".into(), |control| control.phase.clone()),
+            state.bootstrap_isolated,
+        ))
     }
 }
 
@@ -441,6 +452,13 @@ impl crate::Adxlet {
         &self,
         control: adx_protocol::control::NodeUpgradeControl,
     ) -> Result<()> {
+        if self.is_stopping() {
+            return Ok(());
+        }
+        let _action = self.preserve_actions.read().await;
+        if self.is_stopping() {
+            return Ok(());
+        }
         if control.phase != "isolated" || !control.grants.is_empty() {
             return Err(Error::Invalid(
                 "registration may only close upgrade admission".into(),
@@ -464,7 +482,13 @@ impl crate::Adxlet {
         &self,
         control: NodeControl,
     ) -> Result<adx_protocol::control::NodeUpgradeInspection> {
-        self.services.upgrade.apply(control).await?;
+        {
+            let _action = self.preserve_actions.read().await;
+            if self.is_stopping() {
+                return Err(Error::Unavailable("node is exiting".into()));
+            }
+            self.services.upgrade.apply(control).await?;
+        }
         self.inspect_upgrade().await
     }
 
@@ -477,6 +501,10 @@ impl crate::Adxlet {
         &self,
         environment: Option<&str>,
     ) -> Result<adx_protocol::control::NodeUpgradeInspection> {
+        let _action = self.preserve_actions.read().await;
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
         let _transition = self.services.upgrade.transitions.lock().await;
         let control = self.services.upgrade.control()?;
         let admission_closed = control

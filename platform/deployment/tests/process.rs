@@ -248,6 +248,18 @@ impl pb::node_admin_service_server::NodeAdminService for NodeAdmin {
             deleted_environments: 1,
         }))
     }
+    async fn inspect(
+        &self,
+        _: tonic::Request<pb::InspectRequest>,
+    ) -> Result<tonic::Response<pb::InspectResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("fixture inspect"))
+    }
+    async fn begin_exit(
+        &self,
+        _: tonic::Request<pb::BeginExitRequest>,
+    ) -> Result<tonic::Response<pb::BeginExitResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("fixture begin_exit"))
+    }
 }
 
 #[tokio::test]

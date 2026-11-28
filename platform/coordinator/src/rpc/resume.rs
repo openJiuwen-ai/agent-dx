@@ -406,7 +406,7 @@ impl CoordinatorRpc {
                         "local restore point is unavailable on another node",
                     ));
                 }
-                let resume_allowed = !node.scheduling_paused
+                let resume_allowed = !node.scheduling_paused && node.process_maintenance.is_none()
                     || state
                         .session
                         .upgrade_task()

@@ -124,6 +124,8 @@ def save(path, plan):
 
 def plan_hash(plan):
     frozen = {key: value for key, value in plan.items() if key not in ("journal", "plan_hash")}
+    if plan.get("kind") == "adxlet":
+        frozen["node_identities"] = plan["journal"]["nodes"]
     return hashlib.sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -264,8 +266,7 @@ def create_plan(args):
         nodes.append({"node_id": name, "pod_uid": pod["metadata"]["uid"],
                       "node_session_id": view["node_session_id"]})
     names = [node["node_id"] for node in nodes]
-    batches = [names[:1]] + [names[index:index + args.batch_size]
-                            for index in range(1, len(names), args.batch_size)]
+    batches = batch_layout(names, args.batch_size)
     plan.update(task_id="rollout-" + uuid.uuid4().hex, epoch=1, nodes=nodes, batches=batches,
                 confirm_after_batches=[1] if args.confirm else [], plan_hash=None,
                 journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [],
@@ -275,6 +276,9 @@ def create_plan(args):
 
 
 def validate_plan(plan):
+    if plan.get("kind") == "adxlet":
+        validate_adxlet_plan(plan)
+        return
     if (plan["statefulset"] != STATEFULSET or plan["container"] != CONTAINER
             or not isinstance(plan["epoch"], int) or plan["epoch"] <= 0):
         raise RolloutError("invalid frozen rollout identity")
@@ -654,6 +658,34 @@ def upgrade_node(plan, path, name):
         wait(plan, path, name, [])
 
 
+def resume_confirmation(plan, path, proceed):
+    journal = plan["journal"]
+    if journal["phase"] == "awaiting_confirmation":
+        if not proceed:
+            return False
+        journal["confirmed_batches"].append(journal["current_batch"])
+        journal["phase"] = "running"
+        save(path, plan)
+    elif proceed:
+        raise RolloutError("--proceed requires a paused confirmation batch")
+    return True
+
+
+def finish_batch(plan, path, index):
+    journal = plan["journal"]
+    journal["current_batch"] = index + 1
+    pause = (index + 1 in plan["confirm_after_batches"]
+             and index + 1 not in journal["confirmed_batches"])
+    if pause:
+        journal["phase"] = "awaiting_confirmation"
+    save(path, plan)
+    return pause
+
+
+def batch_layout(names, size):
+    return [names[:1]] + [names[index:index + size] for index in range(1, len(names), size)]
+
+
 def execute(plan, path, proceed):
     journal = plan["journal"]
     if journal["phase"] in ("aborting", "aborted"):
@@ -661,14 +693,8 @@ def execute(plan, path, proceed):
     check_template(plan)
     if journal["phase"] == "completed":
         return
-    if journal["phase"] == "awaiting_confirmation":
-        if not proceed:
-            return
-        journal["confirmed_batches"].append(journal["current_batch"])
-        journal["phase"] = "running"
-        save(path, plan)
-    elif proceed:
-        raise RolloutError("--proceed requires a paused confirmation batch")
+    if not resume_confirmation(plan, path, proceed):
+        return
     capabilities(plan)
     if journal["phase"] == "planned":
         # The management API calls this daemonset_uid even for a StatefulSet owner.
@@ -693,13 +719,8 @@ def execute(plan, path, proceed):
         # Recheck the entire batch before any next-batch instruction.
         for name in batch:
             upgrade_node(plan, path, name)
-        journal["current_batch"] = index + 1
-        if (index + 1 in plan["confirm_after_batches"]
-                and index + 1 not in journal["confirmed_batches"]):
-            journal["phase"] = "awaiting_confirmation"
-            save(path, plan)
+        if finish_batch(plan, path, index):
             return
-        save(path, plan)
     action(plan, path, "complete", None, "complete")
     journal["phase"] = "completed"
     journal["waiting"] = None
@@ -800,18 +821,261 @@ def default_plan_path(task_id):
     return Path(task_id + ".json")
 
 
+MAINTENANCE = "/v1/node-process-maintenance"
+ADXLET_JOURNAL_FIELDS = {"owner", "task_id", "attempt", "pod_uid", "supervisor_instance",
+                         "target_sha256", "node_binary", "state"}
+
+
+def adxctl(plan, name, operation, *args):
+    return kubectl(["exec", name, "-c", plan["container"], "--", plan["adxctl_bin"],
+                    "--config", plan["config_path"], "upgrade-adxlet", operation, *args],
+                   context=plan["context"], namespace=plan["namespace"])
+
+
+def adxlet_ready(view):
+    node = view.get("adxlet") or {}
+    enabled = ("authority_initialized", "lifecycle_ready", "recovery_complete", "relay_takeover_complete")
+    disabled = ("authority_reconciling", "exiting", "bootstrap_isolated")
+    return (all(node.get(key) is True for key in enabled)
+            and all(node.get(key) is False for key in disabled)
+            and node.get("last_recovery_error") == ""
+            and node.get("proxy_mode") == "standalone"
+            and node.get("upgrade_phase") in ("", "unmanaged", "released")
+            and bool(node.get("session_id")))
+
+
+def check_adxlet_identity(plan, name, view, allow_unknown=False):
+    entry = plan["journal"]["nodes"][name]
+    pod = kget(plan, "pod", name)
+    check_pod(plan, pod, name)
+    if (pod["metadata"]["uid"] != entry["pod_uid"]
+            or view.get("pod_uid") != entry["pod_uid"]
+            or view.get("supervisor_instance") != entry["supervisor_instance"]):
+        raise RolloutError(f"{name}: Pod/supervisor replaced; cannot continue")
+    if view.get("status") == "unknown" and not allow_unknown:
+        raise RolloutError(f"{name}: unknown supervisor task; cannot continue")
+    if view.get("deployment_mode") != "standalone" or view.get("relay_running") is not True:
+        raise RolloutError(f"{name}: standalone running Relay required")
+    node = view.get("adxlet")
+    if node and (node.get("observed_pod_uid") != entry["pod_uid"] or node.get("node_id") != name):
+        raise RolloutError(f"{name}: adxlet identity mismatch")
+
+
+def create_adxlet_plan(args):
+    if not args.coordinator or not args.binary or not re.fullmatch(r"[0-9a-f]{64}", args.sha256 or ""):
+        raise RolloutError("--coordinator, --binary and lowercase 64-digit --sha256 required")
+    origin = urlsplit(args.coordinator)
+    if (origin.scheme not in ("http", "https") or not origin.netloc
+            or origin.query or origin.fragment or origin.path not in ("", "/")):
+        raise RolloutError("coordinator must be an HTTP(S) origin URL")
+    context = args.context or kubectl(["config", "current-context"], text=True)
+    namespace = args.namespace
+    if not namespace:
+        config = kubectl(["config", "view", "--minify", "-o", "json"], context=context)
+        namespace = config["contexts"][0]["context"].get("namespace", "default")
+    plan = {"kind": "adxlet", "context": context, "namespace": namespace,
+            "coordinator": args.coordinator.rstrip("/"), "statefulset": STATEFULSET,
+            "container": args.container, "adxctl_bin": args.adxctl_bin, "config_path": args.config_path,
+            "node_binary": args.binary, "target_sha256": args.sha256,
+            "task_id": "adxlet-" + uuid.uuid4().hex, "plan_hash": None}
+    plan["statefulset_uid"] = kget(plan, "statefulset", STATEFULSET)["metadata"]["uid"]
+    selected = set(args.nodes.split(",")) if args.nodes else None
+    pods = []
+    for pod in kget(plan, "pods")["items"]:
+        name = pod["metadata"]["name"]
+        if selected is not None and name not in selected:
+            continue
+        if not name.startswith(STATEFULSET + "-"):
+            continue
+        check_pod(plan, pod, name)
+        if not re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", name):
+            raise RolloutError(f"noncanonical ordinal Pod name: {name}")
+        pods.append(pod)
+    names = sorted((pod["metadata"]["name"] for pod in pods), key=lambda name: int(name.rsplit("-", 1)[1]))
+    if not names or (selected is not None and selected != set(names)):
+        raise RolloutError("--nodes must select existing adx-node Pods")
+    entries = {}
+    for name in names:
+        view = adxctl(plan, name, "query")
+        entries[name] = {"owner": plan["task_id"] + "-" + name,
+                         "task_id": plan["task_id"] + "-" + name, "attempt": uuid.uuid4().hex,
+                         "pod_uid": view["pod_uid"], "supervisor_instance": view["supervisor_instance"],
+                         "target_sha256": args.sha256, "node_binary": args.binary, "state": view["status"]}
+    plan.update(nodes=names, batches=batch_layout(names, args.batch_size),
+                confirm_after_batches=[1] if args.confirm else [],
+                journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [], "nodes": entries})
+    for name in names:
+        view = adxctl(plan, name, "query")
+        check_adxlet_identity(plan, name, view)
+        if view["status"] == "in_progress" or not adxlet_ready(view):
+            raise RolloutError(f"{name}: busy or not ready for process replacement")
+    return plan
+
+
+def validate_adxlet_plan(plan):
+    if plan["plan_hash"] is not None and plan["plan_hash"] != plan_hash(plan):
+        raise RolloutError("frozen plan_hash mismatch")
+    if plan["plan_hash"] is None and plan["journal"]["phase"] != "planned":
+        raise RolloutError("an active journal cannot be resealed")
+    names = plan["nodes"]
+    flattened = [name for batch in plan["batches"] for name in batch]
+    if not names or len(set(names)) != len(names) or sorted(flattened) != sorted(names):
+        raise RolloutError("invalid batch partition")
+    if any(not batch for batch in plan["batches"]) or any(
+            not isinstance(index, int) or not 1 <= index <= len(plan["batches"])
+            for index in plan["confirm_after_batches"]):
+        raise RolloutError("invalid confirmation policy")
+    if not re.fullmatch(r"[0-9a-f]{64}", plan["target_sha256"]):
+        raise RolloutError("invalid target SHA-256")
+    for name in names:
+        entry = plan["journal"]["nodes"][name]
+        if set(entry) != ADXLET_JOURNAL_FIELDS or not all(isinstance(value, str) and value
+                                                       for value in entry.values()):
+            raise RolloutError("invalid process journal identity")
+        if entry["target_sha256"] != plan["target_sha256"] or entry["node_binary"] != plan["node_binary"]:
+            raise RolloutError("process journal target drift")
+
+
+def maintenance(plan, entry):
+    try:
+        return http(plan["coordinator"], "GET", MAINTENANCE + "/" + quote(entry["owner"], safe=""))
+    except RemoteError as error:
+        if error.status != 404:
+            raise
+        return None
+
+
+def check_maintenance(entry, name, record):
+    if any(record.get(key) != value for key, value in {
+            "owner": entry["owner"], "node_id": name, "pod_uid": entry["pod_uid"]}.items()):
+        raise RolloutError(f"{name}: maintenance identity changed")
+
+
+def upgrade_adxlet_node(plan, name):
+    entry = plan["journal"]["nodes"][name]
+    record = maintenance(plan, entry)
+    view = adxctl(plan, name, "query", *(["--task-id", entry["task_id"]] if record else []))
+    allow_unreceived = bool(record and record.get("state") == "active" and view.get("status") == "unknown")
+    check_adxlet_identity(plan, name, view, allow_unknown=allow_unreceived)
+    if allow_unreceived:
+        check_maintenance(entry, name, record)
+        live = adxctl(plan, name, "query")
+        check_adxlet_identity(plan, name, live)
+        if (live.get("status") != "idle" or not adxlet_ready(live)
+                or live["adxlet"]["session_id"] != record.get("old_session_id")):
+            raise RolloutError(f"{name}: unknown supervisor task; cannot continue")
+        view = adxctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
+                      "--binary", entry["node_binary"], "--sha256", entry["target_sha256"])
+    elif record is None:
+        owned = adxctl(plan, name, "query", "--task-id", entry["task_id"])
+        if (owned.get("supervisor_instance") != entry["supervisor_instance"]
+                or owned.get("pod_uid") != entry["pod_uid"]):
+            raise RolloutError(f"{name}: supervisor replaced during maintenance lookup")
+        if owned.get("status") != "unknown":
+            raise RolloutError(f"{name}: supervisor knows this task but its maintenance receipt is missing")
+        if view.get("running_sha256") == entry["target_sha256"] and adxlet_ready(view):
+            if view.get("candidate_alive") is not True:
+                raise RolloutError(f"{name}: target process is not alive")
+            return
+        if view.get("status") == "in_progress" or not adxlet_ready(view):
+            raise RolloutError(f"{name}: cannot prepare unhealthy or busy process")
+        record = http(plan["coordinator"], "POST", MAINTENANCE + "/prepare", {
+            "owner": entry["owner"], "node_id": name, "pod_uid": entry["pod_uid"],
+            "expected_session_id": view["adxlet"]["session_id"]})
+        check_maintenance(entry, name, record)
+        # This is the sole initial apply. Replays thereafter require task-query evidence.
+        view = adxctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
+                      "--binary", entry["node_binary"], "--sha256", entry["target_sha256"])
+    deadline = time.monotonic() + 180
+    while True:
+        check_maintenance(entry, name, record)
+        view = adxctl(plan, name, "query", "--task-id", entry["task_id"])
+        check_adxlet_identity(plan, name, view)
+        if view.get("task_id") != entry["task_id"] or view.get("attempt") != entry["attempt"]:
+            raise RolloutError(f"{name}: supervisor task/attempt mismatch")
+        if view.get("status") == "failed":
+            raise RolloutError(f"{name}: candidate failed: {view.get('error')}")
+        node = view.get("adxlet") or {}
+        complete = (view.get("status") == "succeeded" and view.get("candidate_alive") is True
+                    and view.get("running_sha256") == entry["target_sha256"]
+                    and view.get("target_sha256") == entry["target_sha256"]
+                    and adxlet_ready(view) and node["session_id"] != record["old_session_id"]
+                    and node["session_id"] != view.get("old_session_id"))
+        if complete:
+            if record.get("state") == "released":
+                if record.get("released") is not True or record.get("released_session_id") != node["session_id"]:
+                    raise RolloutError(f"{name}: release receipt/session mismatch")
+                paused = record.get("admin_scheduling_paused")
+                coordinator_ready = (record.get("current_session_id") == node["session_id"]
+                                     and record.get("current_session_routable") is True
+                                     and record.get("current_reconciling") is False)
+                if (coordinator_ready and isinstance(paused, bool)
+                        and record.get("accepting_allocations") is (not paused)):
+                    return
+            elif record.get("state") == "active":
+                coordinator_ready = (record.get("current_session_id") == node["session_id"]
+                                     and record.get("current_session_routable") is True
+                                     and record.get("current_reconciling") is False)
+                if coordinator_ready:
+                    receipt = http(plan["coordinator"], "POST", MAINTENANCE + "/release", {
+                        "owner": entry["owner"], "node_id": name, "expected_session_id": node["session_id"]})
+                    check_maintenance(entry, name, receipt)
+                    if (receipt.get("state") != "released" or receipt.get("released") is not True
+                            or receipt.get("released_session_id") != node["session_id"]):
+                        raise RolloutError(f"{name}: invalid release receipt")
+            else:
+                raise RolloutError(f"{name}: invalid maintenance state")
+        if time.monotonic() >= deadline:
+            raise RolloutError(f"{name}: replacement/release readiness deadline exceeded")
+        time.sleep(1)
+        record = maintenance(plan, entry)
+        if record is None:
+            raise RolloutError(f"{name}: maintenance receipt disappeared")
+
+
+def execute_adxlet(plan, path, proceed):
+    journal = plan["journal"]
+    if journal["phase"] == "completed":
+        return
+    if not resume_confirmation(plan, path, proceed):
+        return
+    journal["phase"] = "running"
+    save(path, plan)
+    for batch in plan["batches"][:journal["current_batch"]]:
+        for name in batch:
+            upgrade_adxlet_node(plan, name)
+    for index in range(journal["current_batch"], len(plan["batches"])):
+        batch = plan["batches"][index]
+        for name in batch:
+            upgrade_adxlet_node(plan, name)
+        for name in batch:
+            upgrade_adxlet_node(plan, name)
+        if finish_batch(plan, path, index):
+            return
+    journal["phase"] = "completed"
+    save(path, plan)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=HELP)
     commands = parser.add_subparsers(dest="command", required=True)
-    apply = commands.add_parser("apply-pod", description=HELP, help="Create or resume a Pod rollout")
-    apply.add_argument("--coordinator", default=os.environ.get("ADX_COORDINATOR"))
-    apply.add_argument("--context")
-    apply.add_argument("--namespace")
-    apply.add_argument("--batch-size", type=int, default=1)
-    apply.add_argument("--confirm", action="store_true")
-    apply.add_argument("--plan", type=Path)
-    apply.add_argument("--dry-run", action="store_true")
-    apply.add_argument("--proceed", action="store_true")
+    for command in ("apply-pod", "apply-adxlet"):
+        apply = commands.add_parser(command, description=HELP, help="Create or resume a node rollout")
+        apply.add_argument("--coordinator", default=os.environ.get("ADX_COORDINATOR"))
+        apply.add_argument("--context")
+        apply.add_argument("--namespace")
+        apply.add_argument("--batch-size", type=int, default=1)
+        apply.add_argument("--confirm", action="store_true")
+        apply.add_argument("--plan", type=Path)
+        apply.add_argument("--dry-run", action="store_true")
+        apply.add_argument("--proceed", action="store_true")
+        if command == "apply-adxlet":
+            apply.add_argument("--binary")
+            apply.add_argument("--sha256")
+            apply.add_argument("--nodes", help="Comma-separated ordinal Pod names")
+            apply.add_argument("--config-path", default="/work/deployment.yaml")
+            apply.add_argument("--container", default="runtime")
+            apply.add_argument("--adxctl-bin", default="/opt/adx/bin/adxctl")
     status = commands.add_parser("status", description=HELP, help="Read local journal without cluster access")
     status.add_argument("--plan", type=Path, required=True)
     stop = commands.add_parser("abort-pod", help="Restore undeleted original Pods and close the task")
@@ -831,12 +1095,14 @@ def main(argv=None):
                 raise RolloutError("--proceed requires --plan")
             if args.batch_size <= 0:
                 raise RolloutError("--batch-size must be positive")
-            plan = create_plan(args)
+            plan = create_adxlet_plan(args) if args.command == "apply-adxlet" else create_plan(args)
             path = default_plan_path(plan["task_id"])
-        if args.command == "apply-pod" and args.dry_run:
+        if args.command in ("apply-pod", "apply-adxlet") and args.dry_run:
             if plan is None:
                 plan = json.loads(path.read_text(encoding="utf-8"))
             validate_plan(plan)
+            if (args.command == "apply-adxlet") != (plan.get("kind") == "adxlet"):
+                raise RolloutError("command does not match frozen plan kind")
             emit(sys.stdout, json.dumps(plan, indent=2, sort_keys=True))
             return 0
         with plan_lock(path):
@@ -845,6 +1111,8 @@ def main(argv=None):
             elif path.exists():
                 raise RolloutError(f"plan already exists: {path}")
             validate_plan(plan)
+            if (args.command == "apply-adxlet") != (plan.get("kind") == "adxlet"):
+                raise RolloutError("command does not match frozen plan kind")
             plan["plan_hash"] = plan_hash(plan)
             save(path, plan)
             emit(sys.stdout, f"Plan: {path}")
@@ -852,6 +1120,8 @@ def main(argv=None):
             try:
                 if args.command == "abort-pod":
                     result = abort(plan, path)
+                elif args.command == "apply-adxlet":
+                    execute_adxlet(plan, path, args.proceed)
                 else:
                     execute(plan, path, args.proceed)
             except (Exception, KeyboardInterrupt) as error:

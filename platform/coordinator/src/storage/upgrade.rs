@@ -322,6 +322,21 @@ impl Session {
                 _ => return Err(Error::Conflict),
             }
             let mut checks = vec![(HEADER.into(), raw.clone())];
+            if expected_revision.is_none() {
+                let values = self.store.raw().await?;
+                if values.get(HEADER) != raw.as_ref() {
+                    continue;
+                }
+                for (field, value) in &values {
+                    if field.starts_with("node:") {
+                        let node: StoredNode = decode(value)?;
+                        if node.process_maintenance.is_some() {
+                            return Err(Error::Conflict);
+                        }
+                        checks.push((field.clone(), Some(value.clone())));
+                    }
+                }
+            }
             let old_active = previous.as_ref().filter(|old| old.active());
             if let Some(old) = old_active {
                 for (id, operation) in &task.operations {

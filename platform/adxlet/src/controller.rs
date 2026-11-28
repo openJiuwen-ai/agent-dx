@@ -13,7 +13,7 @@ mod lifecycle;
 pub(super) use authority::{AuthorityCheck, AuthorityResult};
 mod monitor;
 mod observation;
-mod run_timer;
+pub(crate) mod run_timer;
 mod snapshots;
 mod submission;
 use submission::{RestoreKey, Submissions};
@@ -62,6 +62,8 @@ pub(super) fn protects_execution(record: &EnvironmentRecord, runtime_id: &str) -
 }
 
 enum Command {
+    PreserveTimer(oneshot::Sender<Result<run_timer::TimerEntry>>),
+    RestoreTimer(run_timer::TimerEntry, u64, oneshot::Sender<Result<()>>),
     RunControl(oneshot::Sender<Result<adx_core::environment_control::EnvironmentControlRecord>>),
     RunTimeout(
         u64,
@@ -164,6 +166,25 @@ pub struct EnvironmentHandle {
 }
 
 impl EnvironmentHandle {
+    pub(crate) async fn restore_timer(
+        &self,
+        entry: run_timer::TimerEntry,
+        saved_at: u64,
+    ) -> Result<()> {
+        let (tx, rx) = oneshot::channel();
+        let (unused, _) = oneshot::channel();
+        self.enqueue(Command::RestoreTimer(entry, saved_at, tx), unused)
+            .await?;
+        rx.await
+            .map_err(|_| Error::Unavailable("environment controller stopped".into()))?
+    }
+    pub(crate) async fn preserve_timer(&self) -> Result<run_timer::TimerEntry> {
+        let (tx, rx) = oneshot::channel();
+        let (unused, _) = oneshot::channel();
+        self.enqueue(Command::PreserveTimer(tx), unused).await?;
+        rx.await
+            .map_err(|_| Error::Unavailable("environment controller stopped".into()))?
+    }
     pub(crate) fn record_usage(
         &self,
         metrics: &crate::metrics::Metrics,
@@ -541,13 +562,22 @@ fn spawn_controller(
             controller.publish_view();
             observers.refresh(&mut controller);
             controller.reconcile_run_timer();
+            let stopping = controller
+                .services
+                .stopping
+                .load(std::sync::atomic::Ordering::Acquire);
             let run_deadline = controller.run_deadline();
-            let deadline = controller.lifecycle_deadline();
+            let deadline = if stopping {
+                None
+            } else {
+                controller.lifecycle_deadline()
+            };
             let record = controller.record.clone();
             let routes = controller.services.routes.clone();
             let proxy_stamp = controller.proxy_stamp();
             let running = record.state == EnvironmentState::Running
                 && !controller.authority_fenced
+                && !stopping
                 && !controller.retired;
             enum Wake {
                 Command(Option<Envelope>),
@@ -597,6 +627,7 @@ fn spawn_controller(
                         // Subscribe wide, act narrow: every environment wakes on
                         // a High round; the board verdict decides inside the
                         // handler, so future scope changes touch one place.
+                        if stopping { return std::future::pending().await; }
                         let Some(signal) = observers.pressure_signal.as_mut() else {
                             return std::future::pending().await;
                         };
@@ -617,6 +648,14 @@ fn spawn_controller(
                 command = delete_rx.recv(), if deletes_open => Wake::Delete(command),
                 wake = ordinary => wake,
             };
+            if controller
+                .services
+                .stopping
+                .load(std::sync::atomic::Ordering::Acquire)
+                && !matches!(wake, Wake::Command(_) | Wake::Delete(_))
+            {
+                continue;
+            }
             let envelope = match wake {
                 Wake::Command(None) => {
                     commands_open = false;
@@ -749,6 +788,16 @@ fn spawn_controller(
 impl Controller {
     async fn dispatch(&mut self, command: Command, reply: Reply) {
         let command = match command {
+            Command::RestoreTimer(entry, saved_at, ack) => {
+                let _ = ack.send(self.restore_handoff_timer(&entry, saved_at));
+                return;
+            }
+            Command::PreserveTimer(ack) => {
+                self.authority_fenced = true;
+                self.recovery_pending = true;
+                let _ = ack.send(self.handoff_timer());
+                return;
+            }
             Command::Fence(ack) => {
                 self.authority_fenced = true;
                 self.recovery_pending = true;
@@ -987,6 +1036,8 @@ impl Controller {
         }
         let result = match command {
             Command::RunControl(_)
+            | Command::PreserveTimer(_)
+            | Command::RestoreTimer(_, _, _)
             | Command::RunTimeout(_, _, _)
             | Command::Snapshot(_, _)
             | Command::PrepareRecovery(_, _)

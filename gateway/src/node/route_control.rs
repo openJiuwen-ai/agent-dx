@@ -34,6 +34,7 @@ struct Bindings {
     ready: bool,
     versions: HashMap<String, UpdateBindingRequest>,
     snapshot: Option<proto::BindingSnapshot>,
+    takeover: Option<proto::TakeoverBindingsRequest>,
     admissions: HashMap<String, (proto::EnvironmentAdmissionRequest, bool)>,
 }
 impl BindingService {
@@ -73,6 +74,7 @@ impl BindingService {
         s.owner = expected.controller_session_id;
         s.ready = false;
         s.snapshot = None;
+        s.takeover = None;
         s.admissions.clear();
         self.proxy.clear_bindings();
         self.proxy.notify_activity_change();
@@ -183,6 +185,108 @@ impl BindingService {
         let response = ack(&request);
         s.versions.insert(request.environment_id.clone(), request);
         Ok(response)
+    }
+
+    /// Atomically transfer a live directory without rebuilding unchanged routes.
+    /// Invalid targets/duplicates fail with InvalidArgument; stale authority or
+    /// versions fail with FailedPrecondition before any data-plane change.
+    pub async fn takeover(
+        &self,
+        mut request: proto::TakeoverBindingsRequest,
+    ) -> Result<proto::BindingState, Status> {
+        let mut s = self.state.lock().await;
+        if request.new_controller_session_id.trim().is_empty() {
+            return Err(Status::invalid_argument("new controller session required"));
+        }
+        let epoch = request
+            .expected_sync_epoch
+            .checked_add(1)
+            .ok_or_else(|| Status::resource_exhausted("sync epoch exhausted"))?;
+        for binding in &mut request.bindings {
+            validate(binding)?;
+            if (!binding.proxy_session_id.is_empty() && binding.proxy_session_id != self.session)
+                || (binding.sync_epoch != 0 && binding.sync_epoch != epoch)
+            {
+                return Err(Status::invalid_argument("binding session mismatch"));
+            }
+            binding.proxy_session_id = self.session.clone();
+            binding.sync_epoch = epoch;
+        }
+        request
+            .bindings
+            .sort_by(|a, b| a.environment_id.cmp(&b.environment_id));
+        if request
+            .bindings
+            .windows(2)
+            .any(|rows| rows[0].environment_id == rows[1].environment_id)
+        {
+            return Err(Status::invalid_argument("duplicate environment binding"));
+        }
+        if s.ready
+            && s.owner == request.new_controller_session_id
+            && s.takeover.as_ref() == Some(&request)
+        {
+            return Ok(self.state_message(&s));
+        }
+        if !s.ready
+            || s.epoch == 0
+            || request.proxy_session_id != self.session
+            || request.expected_sync_epoch != s.epoch
+            || request.expected_controller_session_id != s.owner
+        {
+            return Err(Status::failed_precondition(
+                "live binding authority changed",
+            ));
+        }
+        let mut next = HashMap::new();
+        for binding in &request.bindings {
+            check_version(s.versions.get(&binding.environment_id), binding)?;
+            next.insert(binding.environment_id.clone(), binding.clone());
+        }
+        for (id, old) in &s.versions {
+            next.entry(id.clone())
+                .or_insert_with(|| UpdateBindingRequest {
+                    environment_id: id.clone(),
+                    ownership_generation: old.ownership_generation,
+                    binding_revision: u64::MAX,
+                    binding: Some(Binding::Retired(proto::Retired {})),
+                    proxy_session_id: self.session.clone(),
+                    sync_epoch: epoch,
+                });
+        }
+        // All validation precedes physical effects under the same directory lock.
+        for (id, binding) in &next {
+            let old = s.versions.get(id);
+            if old.is_some_and(|old| {
+                old.ownership_generation == binding.ownership_generation
+                    && old.binding == binding.binding
+            }) {
+                continue;
+            }
+            if let Some(Binding::Active(target)) = old.and_then(|old| old.binding.as_ref()) {
+                self.proxy
+                    .retire_route(id.clone(), target.runtime_id.clone())
+                    .await;
+            }
+            if let Some(Binding::Active(target)) = &binding.binding {
+                let ip = target
+                    .ip
+                    .parse()
+                    .map_err(|_| Status::invalid_argument("invalid runtime IP"))?;
+                self.proxy
+                    .activate_route(id.clone(), target.runtime_id.clone(), ip)
+                    .await;
+            }
+        }
+        s.epoch = epoch;
+        s.owner = request.new_controller_session_id.clone();
+        s.versions = next;
+        s.snapshot = None;
+        s.takeover = Some(request);
+        s.admissions.clear();
+        self.proxy.set_bindings_ready(true);
+        self.proxy.notify_activity_change();
+        Ok(self.state_message(&s))
     }
 }
 #[allow(clippy::result_large_err)]
@@ -440,6 +544,13 @@ impl RelayService for BindingService {
     ) -> Result<Response<UpdateBindingResponse>, Status> {
         Ok(Response::new(self.apply(request.into_inner()).await?))
     }
+
+    async fn takeover_bindings(
+        &self,
+        request: Request<proto::TakeoverBindingsRequest>,
+    ) -> Result<Response<proto::BindingState>, Status> {
+        Ok(Response::new(self.takeover(request.into_inner()).await?))
+    }
 }
 
 pub async fn bind_route_control(uds_path: &str) -> std::io::Result<UnixListener> {
@@ -483,6 +594,194 @@ pub async fn serve_route_control_until(
         .map_err(std::io::Error::other)
 }
 
+#[cfg(test)]
+mod takeover_tests {
+    use super::*;
+    use crate::{common::protocol::GatewayPolicy, node::ActivityTracker};
+
+    async fn initialized() -> (BindingService, UpdateBindingRequest, proto::BindingState) {
+        let proxy = Relay::new(GatewayPolicy::new(vec![]))
+            .with_route_enforcement()
+            .with_activity_tracker(Arc::new(ActivityTracker::new("activity")));
+        let service = BindingService::new(Arc::new(proxy));
+        let mut expected = service.inspect().await;
+        expected.controller_session_id = "old".into();
+        let state = service.begin(expected).await.unwrap();
+        let binding = UpdateBindingRequest {
+            environment_id: "env".into(),
+            ownership_generation: 3,
+            binding_revision: 4,
+            proxy_session_id: state.proxy_session_id.clone(),
+            sync_epoch: state.sync_epoch,
+            binding: Some(Binding::Active(proto::RuntimeTarget {
+                runtime_id: "runtime".into(),
+                ip: "10.0.0.2".into(),
+            })),
+        };
+        service
+            .replace(proto::BindingSnapshot {
+                proxy_session_id: state.proxy_session_id.clone(),
+                sync_epoch: state.sync_epoch,
+                bindings: vec![binding.clone()],
+            })
+            .await
+            .unwrap();
+        (service, binding, state)
+    }
+    fn request(
+        state: &proto::BindingState,
+        bindings: Vec<UpdateBindingRequest>,
+    ) -> proto::TakeoverBindingsRequest {
+        proto::TakeoverBindingsRequest {
+            proxy_session_id: state.proxy_session_id.clone(),
+            expected_sync_epoch: state.sync_epoch,
+            expected_controller_session_id: state.controller_session_id.clone(),
+            new_controller_session_id: "new".into(),
+            bindings: bindings
+                .into_iter()
+                .map(|mut b| {
+                    b.proxy_session_id.clear();
+                    b.sync_epoch = 0;
+                    b
+                })
+                .collect(),
+        }
+    }
+    #[tokio::test]
+    async fn takeover_normalizes_replay_and_fences_all_old_mutations() {
+        let (service, binding, state) = initialized().await;
+        let request = request(&state, vec![binding.clone()]);
+        let next = service.takeover(request.clone()).await.unwrap();
+        assert!(next.ready);
+        assert_eq!(next.sync_epoch, state.sync_epoch + 1);
+        assert_eq!(service.takeover(request.clone()).await.unwrap(), next);
+        let mut normalized = request.clone();
+        normalized.bindings[0].proxy_session_id = next.proxy_session_id.clone();
+        normalized.bindings[0].sync_epoch = next.sync_epoch;
+        assert_eq!(service.takeover(normalized).await.unwrap(), next);
+        let mut conflict = request;
+        conflict.bindings[0].binding_revision += 1;
+        assert_eq!(
+            service.takeover(conflict).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            service.apply(binding).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            service.begin(state.clone()).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            service
+                .set_environment_admission(Request::new(proto::EnvironmentAdmissionRequest {
+                    environment_id: "env".into(),
+                    runtime_id: "runtime".into(),
+                    proxy_session_id: state.proxy_session_id,
+                    sync_epoch: state.sync_epoch,
+                    admission_revision: 1,
+                    close: true,
+                    drain: true,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+    #[tokio::test]
+    async fn takeover_validates_entire_snapshot_before_mutation_and_keeps_tombstones() {
+        let (service, binding, state) = initialized().await;
+        let valid = request(&state, vec![binding.clone()]);
+        for index in 0..9 {
+            let mut invalid = valid.clone();
+            match index {
+                0 => invalid.proxy_session_id = "other".into(),
+                1 => invalid.expected_sync_epoch += 1,
+                2 => invalid.expected_controller_session_id = "other".into(),
+                3 => invalid.new_controller_session_id = " ".into(),
+                4 => invalid.bindings.push(invalid.bindings[0].clone()),
+                5 => invalid.bindings[0].proxy_session_id = "other".into(),
+                6 => invalid.bindings[0].sync_epoch = state.sync_epoch,
+                7 => invalid.bindings[0].binding_revision -= 1,
+                _ => invalid.bindings[0].binding = None,
+            }
+            assert!(service.takeover(invalid).await.is_err());
+            assert_eq!(
+                service.inspect().await,
+                proto::BindingState {
+                    ready: true,
+                    ..state.clone()
+                }
+            );
+        }
+        service.takeover(request(&state, vec![])).await.unwrap();
+        let s = service.state.lock().await;
+        let tombstone = &s.versions["env"];
+        assert_eq!(tombstone.ownership_generation, binding.ownership_generation);
+        assert_eq!(tombstone.binding_revision, u64::MAX);
+        assert!(matches!(tombstone.binding, Some(Binding::Retired(_))));
+    }
+    #[tokio::test]
+    async fn takeover_preserves_quiescing_and_clears_admission_revision_cache() {
+        let (service, binding, state) = initialized().await;
+        let admission = proto::EnvironmentAdmissionRequest {
+            environment_id: "env".into(),
+            runtime_id: "runtime".into(),
+            proxy_session_id: state.proxy_session_id.clone(),
+            sync_epoch: state.sync_epoch,
+            admission_revision: 99,
+            close: true,
+            drain: true,
+            ..Default::default()
+        };
+        assert!(
+            service
+                .set_environment_admission(Request::new(admission.clone()))
+                .await
+                .unwrap()
+                .into_inner()
+                .closed
+        );
+        let next = service
+            .takeover(request(&state, vec![binding]))
+            .await
+            .unwrap();
+        assert!(service.state.lock().await.admissions.is_empty());
+        let revision = service.proxy.instance_activity("env").unwrap().0;
+        assert!(service
+            .proxy
+            .set_environment_admission("env", "runtime", revision, true)
+            .unwrap());
+        let mut reopen = admission;
+        reopen.sync_epoch = next.sync_epoch;
+        reopen.admission_revision = 1;
+        reopen.close = false;
+        reopen.drain = false;
+        assert!(
+            !service
+                .set_environment_admission(Request::new(reopen.clone()))
+                .await
+                .unwrap()
+                .into_inner()
+                .closed
+        );
+        reopen.admission_revision = 2;
+        reopen.close = true;
+        reopen.drain = true;
+        assert!(
+            service
+                .set_environment_admission(Request::new(reopen))
+                .await
+                .unwrap()
+                .into_inner()
+                .closed
+        );
+    }
+}
+
 #[cfg(all(test, feature = "mock-e2e"))]
 mod tests {
     use super::*;
@@ -502,6 +801,7 @@ mod tests {
     const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
     struct Download {
+        relay_address: String,
         stream: H2ConnectStream,
         resume: Option<oneshot::Sender<()>>,
         _cancel: watch::Sender<bool>,
@@ -510,6 +810,48 @@ mod tests {
     }
 
     impl Download {
+        async fn new_request(&self) -> Option<Vec<u8>> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let backend = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new();
+                socket.read_to_end(&mut data).await.unwrap();
+                socket.write_all(&data).await.unwrap();
+            });
+            let connector = DataPlaneL4Connector::new(H2PoolConfig::default());
+            let connected = timeout(
+                TEST_TIMEOUT,
+                connector.connect_stream(
+                    &self.relay_address,
+                    &ConnectTarget {
+                        instance_id: "download-environment".into(),
+                        workload_id: "download-runtime".into(),
+                        target_ip: address.ip(),
+                        target_port: address.port(),
+                        request_id: "new-request".into(),
+                    },
+                    self._cancel.subscribe(),
+                ),
+            )
+            .await
+            .unwrap();
+            let result = match connected {
+                Ok(mut stream) => {
+                    stream.write_all(b"new request").await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    let mut response = Vec::new();
+                    timeout(TEST_TIMEOUT, stream.read_to_end(&mut response))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    Some(response)
+                }
+                Err(_) => None,
+            };
+            backend.abort();
+            result
+        }
         async fn finish(&mut self) -> io::Result<Vec<u8>> {
             self.resume.take().unwrap().send(()).unwrap();
             let mut tail = Vec::new();
@@ -532,7 +874,8 @@ mod tests {
             Relay::new(GatewayPolicy::for_local_mock(vec!["127.0.0.0/8"
                 .parse()
                 .unwrap()]))
-            .with_route_enforcement(),
+            .with_route_enforcement()
+            .with_activity_tracker(Arc::new(crate::node::ActivityTracker::new("activity"))),
         );
         let service = BindingService::new(proxy.clone());
         let state = service.begin(service.inspect().await).await.unwrap();
@@ -581,8 +924,16 @@ mod tests {
         let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_address = relay_listener.local_addr().unwrap().to_string();
         let relay = tokio::spawn(async move {
-            let (socket, _) = relay_listener.accept().await.unwrap();
-            let _ = proxy.serve_h2(socket).await;
+            let mut sessions = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = relay_listener.accept() => {
+                        let (socket, _) = accepted.unwrap(); let proxy = proxy.clone();
+                        sessions.spawn(async move { let _ = proxy.serve_h2(socket).await; });
+                    }
+                    _ = sessions.join_next(), if !sessions.is_empty() => {}
+                }
+            }
         });
         let connector = DataPlaneL4Connector::new(H2PoolConfig {
             connections_per_node: 1,
@@ -626,6 +977,7 @@ mod tests {
             service,
             binding,
             Download {
+                relay_address,
                 stream,
                 resume: Some(resume),
                 _cancel: cancel,
@@ -715,5 +1067,117 @@ mod tests {
             target.ip = "127.0.0.2".into();
         })
         .await;
+    }
+
+    fn takeover(
+        state: &proto::BindingState,
+        binding: UpdateBindingRequest,
+    ) -> proto::TakeoverBindingsRequest {
+        let mut binding = binding;
+        binding.proxy_session_id.clear();
+        binding.sync_epoch = 0;
+        proto::TakeoverBindingsRequest {
+            proxy_session_id: state.proxy_session_id.clone(),
+            expected_sync_epoch: state.sync_epoch,
+            expected_controller_session_id: state.controller_session_id.clone(),
+            new_controller_session_id: "replacement-controller".into(),
+            bindings: vec![binding],
+        }
+    }
+
+    #[tokio::test]
+    async fn takeover_preserves_download_replays_and_fences_old_epoch() {
+        let (service, old, mut download) = downloading().await;
+        assert_eq!(download.new_request().await.unwrap(), b"new request");
+        let state = service.inspect().await;
+        let request = takeover(&state, old.clone());
+        let accepted = service.takeover(request.clone()).await.unwrap();
+        assert!(accepted.ready);
+        assert_eq!(accepted.sync_epoch, state.sync_epoch + 1);
+        assert_eq!(service.takeover(request.clone()).await.unwrap(), accepted);
+        let mut normalized = request.clone();
+        normalized.bindings[0].proxy_session_id = state.proxy_session_id.clone();
+        normalized.bindings[0].sync_epoch = accepted.sync_epoch;
+        assert_eq!(service.takeover(normalized).await.unwrap(), accepted);
+        assert_eq!(download.new_request().await.unwrap(), b"new request");
+        let mut conflict = request;
+        conflict.bindings[0].binding_revision += 1;
+        assert_eq!(
+            service.takeover(conflict).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            service.apply(old.clone()).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            service.begin(state.clone()).await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            service
+                .set_environment_admission(Request::new(proto::EnvironmentAdmissionRequest {
+                    environment_id: old.environment_id.clone(),
+                    runtime_id: "download-runtime".into(),
+                    proxy_session_id: state.proxy_session_id,
+                    sync_epoch: state.sync_epoch,
+                    admission_revision: 1,
+                    close: true,
+                    drain: true,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            download.finish().await.unwrap(),
+            vec![b'b'; DOWNLOAD_BYTES - PREFIX_BYTES]
+        );
+    }
+
+    #[tokio::test]
+    async fn takeover_of_quiescing_route_preserves_stream_and_requires_explicit_new_epoch_reopen() {
+        let (service, binding, mut download) = downloading().await;
+        let state = service.inspect().await;
+        service
+            .set_environment_admission(Request::new(proto::EnvironmentAdmissionRequest {
+                environment_id: binding.environment_id.clone(),
+                runtime_id: "download-runtime".into(),
+                proxy_session_id: state.proxy_session_id.clone(),
+                sync_epoch: state.sync_epoch,
+                admission_revision: 99,
+                close: true,
+                drain: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let accepted = service
+            .takeover(takeover(&state, binding.clone()))
+            .await
+            .unwrap();
+        assert!(
+            download.new_request().await.is_none(),
+            "takeover reopened a physically closed route"
+        );
+        service
+            .set_environment_admission(Request::new(proto::EnvironmentAdmissionRequest {
+                environment_id: binding.environment_id,
+                runtime_id: "download-runtime".into(),
+                proxy_session_id: state.proxy_session_id,
+                sync_epoch: accepted.sync_epoch,
+                admission_revision: 1,
+                close: false,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert_eq!(download.new_request().await.unwrap(), b"new request");
+        assert_eq!(
+            download.finish().await.unwrap(),
+            vec![b'b'; DOWNLOAD_BYTES - PREFIX_BYTES]
+        );
     }
 }
