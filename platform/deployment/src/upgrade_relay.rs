@@ -196,6 +196,7 @@ enum Stage {
 pub(super) struct Engine {
     root: PathBuf,
     instance: String,
+    pod_uid: String,
     ledger: Ledger,
     current: Option<usize>,
     stage: Option<Stage>,
@@ -216,6 +217,7 @@ impl Engine {
         Ok(Self {
             root: root.to_owned(),
             instance: uuid::Uuid::new_v4().to_string(),
+            pod_uid: std::env::var("ADX_POD_UID").unwrap_or_default(),
             ledger,
             current,
             stage: None,
@@ -241,15 +243,16 @@ impl Engine {
             .ok_or("attempt missing")?
             .request)
     }
-    fn empty(status: &str) -> Value {
+    fn empty(&self, status: &str) -> Value {
         json!({"status":status,"task_id":null,"attempt":null,"spawn_count":0,"rollback_spawn_count":0,
+            "supervisor_instance":self.instance,"pod_uid":self.pod_uid,
             "old_pid":null,"old_proxy_session_id":null,"old_reaped":false,"old_binary":null,"old_sha256":null,
             "candidate_pid":null,"candidate_reaped":false,"candidate_exit_code":null,"rollback_pid":null,
             "rollback_exit_code":null,"target_sha256":null,"running_binary":null,"drain_started":false,
             "target_error":null,"error":null})
     }
-    pub(super) fn failure(code: &str, message: String) -> Value {
-        let mut v = Self::empty("failed");
+    pub(super) fn failure(&self, code: &str, message: String) -> Value {
+        let mut v = self.empty("failed");
         v["error"] = json!({"code":code,"message":message});
         v
     }
@@ -286,12 +289,12 @@ impl Engine {
         match entry {
             Some(a) if a.instance == self.instance => a.view.clone(),
             Some(a) => {
-                let mut v = Self::empty("unknown");
+                let mut v = self.empty("unknown");
                 v["task_id"] = json!(a.request.task_id);
                 v["attempt"] = json!(a.request.attempt);
                 v
             }
-            None => Self::empty(if task.is_some() { "unknown" } else { "idle" }),
+            None => self.empty(if task.is_some() { "unknown" } else { "idle" }),
         }
     }
     pub(super) fn apply(&mut self, args: Apply, children: &mut [ManagedService]) -> Result<Value> {
@@ -302,7 +305,7 @@ impl Engine {
             .find(|a| a.request.task_id == args.task_id && a.request.attempt == args.attempt)
         {
             if entry.request != args {
-                return Ok(Self::failure(
+                return Ok(self.failure(
                     "Conflict",
                     "attempt parameters differ from original apply".into(),
                 ));
@@ -314,7 +317,7 @@ impl Engine {
             });
         }
         if self.busy() {
-            return Ok(Self::failure(
+            return Ok(self.failure(
                 "Conflict",
                 "current Relay upgrade requires completion or operator recovery".into(),
             ));
@@ -352,7 +355,7 @@ impl Engine {
             .as_ref()
             .ok_or("old Relay missing")?
             .id();
-        let mut view = Self::empty("in_progress");
+        let mut view = self.empty("in_progress");
         view["task_id"] = json!(args.task_id);
         view["attempt"] = json!(args.attempt);
         view["target_sha256"] = json!(args.sha256);

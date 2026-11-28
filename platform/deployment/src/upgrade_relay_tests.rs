@@ -48,6 +48,31 @@ use std::{
 };
 use tokio_stream::wrappers::UnixListenerStream;
 
+fn assert_identity(view: &Value, instance: Option<&str>, pod_uid: &str) {
+    let actual = view["supervisor_instance"]
+        .as_str()
+        .expect("supervisor_instance must be a string");
+    assert!(!actual.is_empty(), "{view}");
+    if let Some(instance) = instance {
+        assert_eq!(actual, instance, "{view}");
+    }
+    assert_eq!(view["pod_uid"], json!(pod_uid), "{view}");
+}
+
+#[test]
+fn relay_empty_views_match_adxlet_identity_contract() {
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::Engine::new(root.path()).unwrap();
+    let adxlet = crate::upgrade_adxlet::Engine::new(root.path()).unwrap();
+    let pod_uid = std::env::var("ADX_POD_UID").unwrap_or_default();
+    assert_eq!(adxlet.query(None)["pod_uid"], json!(pod_uid));
+    for (task, status) in [(None, "idle"), (Some("missing"), "unknown")] {
+        let view = relay.query(task);
+        assert_eq!(view["status"], status);
+        assert_identity(&view, Some(&relay.instance), &pod_uid);
+    }
+}
+
 struct Admin {
     root: PathBuf,
     mode: u8,
@@ -213,6 +238,7 @@ struct Fixture {
     supervisor: tokio::task::JoinHandle<crate::Result<()>>,
     servers: Vec<tokio::task::JoinHandle<Result<(), tonic::transport::Error>>>,
     drains: Arc<Mutex<Vec<(u64, bool)>>>,
+    instance: String,
 }
 impl Fixture {
     async fn new(mode: u8) -> Self {
@@ -299,6 +325,19 @@ while True:time.sleep(.01)
         })
         .await
         .unwrap();
+        let idle = upgrade_relay::request(
+            &root.path().join("state"),
+            upgrade_relay::Command::Query { task_id: None },
+        )
+        .await
+        .unwrap();
+        assert_eq!(idle["status"], "idle");
+        assert_identity(
+            &idle,
+            None,
+            &std::env::var("ADX_POD_UID").unwrap_or_default(),
+        );
+        let instance = idle["supervisor_instance"].as_str().unwrap().to_owned();
         Self {
             args: Apply {
                 task_id: "task".into(),
@@ -312,26 +351,38 @@ while True:time.sleep(.01)
             supervisor,
             servers,
             drains,
+            instance,
         }
     }
     fn state(&self) -> PathBuf {
         self.root.path().join("state")
     }
     async fn apply(&self) -> Value {
-        upgrade_relay::request(
+        let view = upgrade_relay::request(
             &self.state(),
             upgrade_relay::Command::Apply(self.args.clone()),
         )
         .await
-        .unwrap()
+        .unwrap();
+        self.assert_identity(&view);
+        view
     }
     async fn query(&self) -> Value {
-        upgrade_relay::request(
+        let view = upgrade_relay::request(
             &self.state(),
             upgrade_relay::Command::Query { task_id: None },
         )
         .await
-        .unwrap()
+        .unwrap();
+        self.assert_identity(&view);
+        view
+    }
+    fn assert_identity(&self, view: &Value) {
+        assert_identity(
+            view,
+            Some(&self.instance),
+            &std::env::var("ADX_POD_UID").unwrap_or_default(),
+        );
     }
     async fn terminal(&self) -> Value {
         tokio::time::timeout(Duration::from_secs(16), async {
@@ -489,18 +540,21 @@ async fn relay_conflicts_and_interleaved_task_history_preserve_budgets() {
     f.args.ready_timeout_secs = 5;
     let first = f.args.clone();
     f.apply().await;
+    assert_eq!(f.query().await["status"], "in_progress");
     let mut conflict = first.clone();
     conflict.ready_timeout_secs = 2;
     let v = upgrade_relay::request(&f.state(), upgrade_relay::Command::Apply(conflict))
         .await
         .unwrap();
     assert_eq!(v["error"]["code"], "Conflict");
+    f.assert_identity(&v);
     let mut other = first.clone();
     other.task_id = "other".into();
     let v = upgrade_relay::request(&f.state(), upgrade_relay::Command::Apply(other.clone()))
         .await
         .unwrap();
     assert_eq!(v["error"]["code"], "Conflict");
+    f.assert_identity(&v);
     let node = crate::upgrade_adxlet::Apply {
         task_id: "node".into(),
         attempt: "1".into(),
@@ -533,6 +587,43 @@ async fn relay_conflicts_and_interleaved_task_history_preserve_budgets() {
     f.args = first;
     assert_eq!(f.apply().await["status"], "succeeded");
     assert_eq!(f.spawns("candidate"), 2);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn relay_rejected_and_invalid_requests_preserve_identity() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut f = Fixture::new(0).await;
+    f.args.task_id.clear();
+    let rejected = f.apply().await;
+    assert_eq!(rejected["status"], "failed");
+    assert_eq!(rejected["error"]["code"], "ApplyRejected");
+
+    let mut socket = tokio::net::UnixStream::connect(f.state().join("supervisor.sock"))
+        .await
+        .unwrap();
+    socket
+        .write_all(b"{\"op\":\"upgrade_relay_query\",\"unexpected\":true}\n")
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    socket.read_to_end(&mut bytes).await.unwrap();
+    let invalid: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(invalid["status"], "failed");
+    assert_eq!(invalid["error"]["code"], "InvalidRequest");
+    f.assert_identity(&invalid);
+
+    let unknown = upgrade_relay::request(
+        &f.state(),
+        upgrade_relay::Command::Query {
+            task_id: Some("missing".into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown["status"], "unknown");
+    f.assert_identity(&unknown);
     f.stop().await;
 }
 
@@ -576,9 +667,17 @@ async fn relay_history_survives_supervisor_recreation_without_new_spawn_authorit
     f.apply().await;
     let terminal = f.terminal().await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
-    let engine = super::Engine::new(&f.state()).unwrap();
-    assert_eq!(engine.query(Some("task"))["status"], "unknown");
-    assert_eq!(engine.query(None)["status"], "unknown");
+    let mut engine = super::Engine::new(&f.state()).unwrap();
+    assert_ne!(engine.instance, f.instance);
+    let pod_uid = std::env::var("ADX_POD_UID").unwrap_or_default();
+    for view in [
+        engine.query(Some("task")),
+        engine.query(None),
+        engine.apply(f.args.clone(), &mut []).unwrap(),
+    ] {
+        assert_eq!(view["status"], "unknown");
+        assert_identity(&view, Some(&engine.instance), &pod_uid);
+    }
     assert_eq!(f.spawns("candidate"), 1);
     f.stop().await;
 }

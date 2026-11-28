@@ -535,18 +535,18 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                     if serde_json::from_str::<Value>(&request_line).ok().and_then(|v| v["op"].as_str().map(str::to_owned)).is_some_and(|op| op.starts_with("upgrade_relay_")) {
                         let response = match serde_json::from_str::<upgrade_relay::Request>(&request_line) {
                             Ok(upgrade_relay::Request::Apply(args)) if upgrade.busy() => {
-                                let mut view = upgrade_relay::Engine::failure("Conflict", "adxlet upgrade requires completion or operator recovery".into());
+                                let mut view = relay_upgrade.failure("Conflict", "adxlet upgrade requires completion or operator recovery".into());
                                 view["task_id"] = json!(args.task_id); view["attempt"] = json!(args.attempt); view
                             }
                             Ok(upgrade_relay::Request::Apply(args)) => match relay_upgrade.apply(args.clone(), &mut children) {
                                 Ok(view) => view,
                                 Err(error) => {
-                                    let mut view = upgrade_relay::Engine::failure("ApplyRejected", error.to_string());
+                                    let mut view = relay_upgrade.failure("ApplyRejected", error.to_string());
                                     view["task_id"] = json!(args.task_id); view["attempt"] = json!(args.attempt); view
                                 }
                             },
                             Ok(upgrade_relay::Request::Query { task_id }) => relay_upgrade.query(task_id.as_deref()),
-                            Err(error) => upgrade_relay::Engine::failure("InvalidRequest", error.to_string()),
+                            Err(error) => relay_upgrade.failure("InvalidRequest", error.to_string()),
                         };
                         let mut relay = None;
                         for service in &mut children {

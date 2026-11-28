@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -784,6 +785,124 @@ class AdxletRolloutTests(unittest.TestCase):
         self.assertTrue(all(args[1] == "adx-node-10" for args in calls))
         self.assertTrue(all(args[2:8] == ["-c", "custom", "--", "/custom/adxctl",
                                          "--config", "/custom/config"] for args in calls))
+
+
+class RelayRolloutTests(unittest.TestCase):
+    def setUp(self):
+        global rollout
+        spec = importlib.util.spec_from_file_location("node_rollout", SCRIPT)
+        rollout = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rollout)
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[3])
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / "relay.json"
+        self.cluster = Cluster()
+        self.views = {}
+        self.applies = []
+        self.mode = "success"
+        self.output = io.StringIO()
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(rollout, "kubectl", self.cluster.kubectl))
+        self.real_relayctl = rollout.relayctl
+        stack.enter_context(patch.object(rollout, "relayctl", self.relayctl))
+        stack.enter_context(patch.object(rollout, "http", side_effect=AssertionError("Coordinator accessed")))
+        stack.enter_context(patch.object(rollout.time, "sleep"))
+        stack.enter_context(contextlib.redirect_stdout(self.output))
+        stack.enter_context(contextlib.redirect_stderr(self.output))
+
+    def relayctl(self, plan, name, operation, *args):
+        view = self.views.setdefault(name, {"status": "idle", "pod_uid": name + "-old",
+            "supervisor_instance": "supervisor-" + name, "task_id": None, "attempt": None,
+            "relay": {"running": True, "ready": True, "sha256": "b" * 64,
+                      "proxy_session_id": "old-" + name}})
+        if operation == "query":
+            result = copy.deepcopy(view)
+            if args and args[1] != view["task_id"]:
+                result["status"] = "unknown"
+            elif result["status"] == "in_progress":
+                view["status"] = "succeeded"
+            return result
+        self.applies.append((name, args))
+        view.update(task_id=args[1], attempt=args[3], target_sha256=args[7])
+        if self.mode == "rollback":
+            view.update(status="rolled_back", rollback_spawn_count=1, candidate_reaped=True,
+                        old_sha256="b" * 64, target_error={"message": "candidate crashed"})
+        elif self.mode == "failed":
+            view.update(status="failed", error="failed")
+        else:
+            view.update(status="in_progress" if self.mode == "lost" else "succeeded")
+            view["relay"].update(sha256=args[7], proxy_session_id="new-" + name)
+            if self.mode == "lost":
+                self.mode = "success"
+                raise OSError("lost reply")
+        return copy.deepcopy(view)
+
+    def create(self, *args):
+        with patch.object(rollout, "default_plan_path", return_value=self.path):
+            return rollout.main(["apply-relay", "--binary", "/work/relay", "--sha256", "a" * 64, *args])
+
+    def resume(self, *args):
+        return rollout.main(["apply-relay", "--plan", str(self.path), *args])
+
+    def test_batches_status_dry_run_and_confirmation(self):
+        self.assertEqual(self.create("--dry-run"), 0)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self.create("--confirm", "--batch-size", "2"), 0)
+        self.assertEqual(len(self.applies), 1)
+        self.assertEqual(rollout.main(["status", "--plan", str(self.path)]), 0)
+        self.assertEqual(self.resume("--proceed"), 0)
+        self.assertEqual(len(self.applies), 2)
+        self.assertEqual(json.loads(self.path.read_text())["journal"]["phase"], "completed")
+
+    def test_timeouts_and_drift(self):
+        for option, value in (("--drain-timeout-secs", "-1"), ("--drain-timeout-secs", "31"),
+                              ("--ready-timeout-secs", "0"), ("--ready-timeout-secs", "86401")):
+            self.assertEqual(self.create(option, value), 1)
+        self.assertEqual(self.create("--confirm", "--drain-timeout-secs", "0",
+                                     "--ready-timeout-secs", "86400"), 0)
+        self.assertIn("0", self.applies[0][1])
+        self.assertEqual(self.resume("--drain-timeout-secs", "1"), 1)
+        self.assertEqual(self.resume("--ready-timeout-secs", "30"), 1)
+        self.assertEqual(self.resume("--proceed"), 0)
+
+    def test_lost_reply_and_rollback(self):
+        self.mode = "lost"
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(len(self.applies), 2)
+        self.path.unlink()
+        self.views.clear()
+        self.applies.clear()
+        self.mode = "rollback"
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(len(self.applies), 1)
+        self.assertIn("candidate crashed", self.output.getvalue())
+
+    def test_failed_identity_and_kind(self):
+        self.mode = "failed"
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(len(self.applies), 1)
+        for command in ("apply-pod", "apply-adxlet", "abort-pod"):
+            self.assertEqual(rollout.main([command, "--plan", str(self.path)]), 1)
+        self.views["adx-node-2"]["supervisor_instance"] = "different"
+        self.assertEqual(self.resume(), 1)
+
+    def test_apply_nonzero_json_and_transport_failure(self):
+        plan = {"context": "ctx", "namespace": "ns", "container": "runtime",
+                "adxctl_bin": "/opt/adx/bin/adxctl", "config_path": "/work/deployment.yaml",
+                "drain_timeout_secs": 0, "ready_timeout_secs": 86400}
+        response = {"status": "rolled_back", "target_error": "candidate crashed"}
+        with patch.object(rollout.subprocess, "run", return_value=SimpleNamespace(
+                returncode=1, stdout=json.dumps(response), stderr="failed")) as run:
+            self.assertEqual(self.real_relayctl(plan, "adx-node-2", "apply"), response)
+            self.assertEqual(run.call_args.kwargs["timeout"], 172840)
+        with patch.object(rollout.subprocess, "run", return_value=SimpleNamespace(
+                returncode=1, stdout="disconnected", stderr="transport")):
+            with self.assertRaises(rollout.RolloutError):
+                self.real_relayctl(plan, "adx-node-2", "apply")
 
 
 class RolloutTests(unittest.TestCase):
