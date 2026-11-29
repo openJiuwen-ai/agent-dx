@@ -199,6 +199,29 @@ pub(super) async fn assemble(
             })
             .await??,
         );
+        // Workspace 磁盘硬配额（fail-closed）：启用时上限从卷容量实时推导
+        // （容量 − 5% 保留）；statvfs 失败即启动失败，不允许在未知上限的
+        // 卷上开放配额。
+        if cfg.ownerfs_quota_enforced {
+            let capacity = vfs::ownerfs::quota::volume_total_bytes(&cfg.ownerfs_data_dir)?;
+            let settings = vfs::ownerfs::root::QuotaSettings {
+                enforced: true,
+                default_limit_bytes: cfg.ownerfs_quota_default_limit_bytes,
+                max_limit_bytes: capacity.saturating_sub(capacity / 20),
+            };
+            // B4：默认额度超过卷容量派生的上限时启动即失败，不再等到运行
+            // 期逐条把缺省 create/adopt 全部 400。
+            settings.validate()?;
+            roots.set_quota_settings(settings);
+            // 5.3 重启配额 reconcile：settings 注入后、挂载前对每个已恢复
+            // workspace 校验/修复内核账面；修复失败的 workspace degraded
+            // （不进入可写路径），不阻塞其余 workspace 启动。
+            let reconcile_roots = roots.clone();
+            crate::node::bridge::spawn_blocking(move || {
+                reconcile_roots.reconcile_quota_on_startup()
+            })
+            .await??;
+        }
         if cfg.ownerfs_adopt_on_startup {
             let adopt_roots = roots.clone();
             match crate::node::bridge::spawn_blocking(move || {

@@ -1,0 +1,1133 @@
+//! OwnerFS workspace 磁盘硬配额内核封装（ext4 project quota）。
+//!
+//! 所有内核交互直接走 `ioctl(2)` / `quotactl(2)`（libc），不 shell 外部
+//! 命令。运行语义以穿刺实测报告为准
+//! （docs/development/ownerfs-workspace-disk-quota-spike-report.md）：
+//!
+//! * 配额是硬限制：超过 limit 的写入先发生短写（write 返回部分字节），
+//!   再写入返回 `EDQUOT`。持有 `CAP_SYS_RESOURCE` 的进程（root 默认
+//!   持有）被内核 `ignore_hardlimit` 直接放行超限写入（穿刺 T0-1）。
+//! * 目录必须携带 `FS_XFLAG_PROJINHERIT`，子文件/子目录才继承 projid。
+//! * 卷必须以 `prjquota` 挂载且 mkfs 启用 project 特性，否则
+//!   ioctl/quotactl 返回 `ENOTSUP` / `ESRCH` / `ENOTTY` —— 统一映射为
+//!   `IO_QUOTA_NOT_SUPPORTED`，其余 errno 映射为
+//!   `IO_QUOTA_UPDATE_FAILED`。
+//! * quotactl(2) 的 special 参数必须是块设备路径（真机实证：传挂载点
+//!   等普通路径返回 `ENOTBLK`），因此统一先从 /proc/self/mountinfo
+//!   解析挂载源设备。
+//! * `if_dqblk` 限额字段以 1 KiB 块计（uapi `QIF_DQBLKSIZE`），须取整
+//!   转换；`Q_SETQUOTA` 只应用 `dqb_valid`（`QIF_BLIMITS`）标记的字段。
+//!
+//! projid 分配：`projid = PROJECT_ID_BASE + root_epoch - 1`。root_epoch
+//! 由 Meta 全局单调发放并持久化，因此每个 workspace 代际天然获得
+//! `[100000, 2^31)` 内唯一且单调的 projid；Meta 是 workspace →
+//! {projid, limit} 的 source of truth。projid 复用与回收属于里程碑 2 的
+//! 删除/对账流程，本模块只提供 `zero_limit` / `strip_project` 原语。
+
+use afs_error::{Error, Result};
+use std::ffi::CString;
+use std::fs::File;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+
+/// 项目 ID 起始值（含）。低于该区间的 projid 留给文件系统内部使用。
+pub(crate) const PROJECT_ID_BASE: u32 = 100_000;
+/// 项目 ID 上界（不含）：`2^31`。
+const PROJECT_ID_CEILING: u64 = 1 << 31;
+
+/// 单个 project quota 记录的账面状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaState {
+    pub limit_bytes: u64,
+    pub used_bytes: u64,
+}
+
+/// `list_records` 返回的一条账目。
+// 消费方是里程碑 2 的删除回收/对账（leak detection）；先随 M1 落地内核
+// 封装本体，gated 内核测试覆盖其行为。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QuotaRecord {
+    pub projid: u32,
+    pub state: QuotaState,
+}
+
+/// `struct fsxattr`（uapi/linux/fs.h），布局不得改动。
+#[repr(C)]
+struct Fsxattr {
+    xflags: u32,
+    extsize: u32,
+    nextents: u32,
+    projid: u32,
+    cowextsize: u32,
+    pad: [u8; 8],
+}
+
+impl Fsxattr {
+    fn zeroed() -> Self {
+        Self {
+            xflags: 0,
+            extsize: 0,
+            nextents: 0,
+            projid: 0,
+            cowextsize: 0,
+            pad: [0; 8],
+        }
+    }
+}
+
+/// `struct if_dqblk`（uapi/linux/quota.h）。字段对齐由内核自然对齐为 72
+/// 字节，与 `#[repr(C)]` 布局一致。
+#[repr(C)]
+struct IfDqblk {
+    bhardlimit: u64,
+    bsoftlimit: u64,
+    curspace: u64,
+    ihardlimit: u64,
+    isoftlimit: u64,
+    curinodes: u64,
+    btime: u64,
+    itime: u64,
+    valid: u32,
+    pad: u32,
+}
+
+impl IfDqblk {
+    fn zeroed() -> Self {
+        Self {
+            bhardlimit: 0,
+            bsoftlimit: 0,
+            curspace: 0,
+            ihardlimit: 0,
+            isoftlimit: 0,
+            curinodes: 0,
+            btime: 0,
+            itime: 0,
+            valid: 0,
+            pad: 0,
+        }
+    }
+}
+
+/// `struct if_nextdqblk`（uapi/linux/quota.h）：8 个 u64 账面字段 +
+/// `dqb_valid` + `dqb_id`，uapi sizeof = 72（无尾部填充）。仅
+/// `list_records`（Q_GETNEXTQUOTA）使用。
+#[repr(C)]
+#[allow(dead_code)]
+struct IfNextDqblk {
+    bhardlimit: u64,
+    bsoftlimit: u64,
+    curspace: u64,
+    ihardlimit: u64,
+    isoftlimit: u64,
+    curinodes: u64,
+    btime: u64,
+    itime: u64,
+    valid: u32,
+    id: u32,
+}
+
+impl IfNextDqblk {
+    fn zeroed() -> Self {
+        Self {
+            bhardlimit: 0,
+            bsoftlimit: 0,
+            curspace: 0,
+            ihardlimit: 0,
+            isoftlimit: 0,
+            curinodes: 0,
+            btime: 0,
+            itime: 0,
+            valid: 0,
+            id: 0,
+        }
+    }
+
+    fn state(&self) -> QuotaRecord {
+        QuotaRecord {
+            projid: self.id,
+            state: QuotaState {
+                limit_bytes: self.bhardlimit,
+                used_bytes: self.curspace,
+            },
+        }
+    }
+}
+
+/// `_IOR('X', 31, struct fsxattr)`，`struct fsxattr` 为 28 字节。
+const FS_IOC_FSGETXATTR: libc::c_ulong = 0x801C_581F;
+/// `_IOW('X', 32, struct fsxattr)`。
+const FS_IOC_FSSETXATTR: libc::c_ulong = 0x401C_5820;
+/// `FS_XFLAG_PROJINHERIT`。
+const FS_XFLAG_PROJINHERIT: u32 = 0x0000_0200;
+
+/// uapi `QIF_DQBLKSIZE`：`if_dqblk` 限额字段的单位是 1 KiB 块（内核
+/// `qbtos`/`stoqb` 按 10 位换算），`dqb_curspace` 本身是字节。
+const QIF_DQBLKSIZE: u64 = 1024;
+/// uapi `QIF_BLIMITS`：`dqb_valid` 中标记 bhard/bsoftlimit 生效的位。
+/// `Q_SETQUOTA` 只应用该掩码标记的字段（真机实证：valid=0 时 rc=0 但
+/// 限额不生效）。
+const QIF_BLIMITS: u32 = 1;
+
+/// 限额字节 → 内核 1 KiB 块账面，向上取整（防 0：限额 <1024 字节时
+/// 取整为 0 块会被内核当作"无限"）。
+fn limit_to_blocks(limit_bytes: u64) -> u64 {
+    (limit_bytes >> 10) + u64::from(limit_bytes & (QIF_DQBLKSIZE - 1) != 0)
+}
+
+/// 块账面 → 有效限额字节。取整后的有效限额可比请求多出不足 1 KiB。
+fn blocks_to_limit_bytes(blocks: u64) -> Result<u64> {
+    blocks.checked_mul(QIF_DQBLKSIZE).ok_or_else(|| {
+        Error::coded(
+            afs_error::IO_QUOTA_UPDATE_FAILED,
+            "kernel quota block count overflows the byte range",
+        )
+    })
+}
+
+/// PRJQUOTA 命名空间编号（uapi linux/quota.h）。
+const PRJQUOTA: libc::c_int = 2;
+/// Q_GETNEXTQUOTA 命令基值；libc 未导出，此处按 uapi 定义补齐。
+#[allow(dead_code)]
+const Q_GETNEXTQUOTA: libc::c_int = 0x800009;
+/// `QCMD(cmd, type) = (cmd << 8) | type`（uapi linux/quota.h）。
+const fn qcmd(cmd: libc::c_int, quota_type: libc::c_int) -> libc::c_int {
+    (cmd << 8) | (quota_type & 0xFF)
+}
+
+/// 由 Meta 发放的 root epoch 派生该 workspace 代际的 projid。
+///
+/// epoch 从 1 开始全局单调递增，因此 projid 落在
+/// `[PROJECT_ID_BASE, 2^31)` 内且永不复用。epoch 为 0 或派生值超出
+/// 上界属于 Meta 数据错误，必须失败关闭。
+pub(crate) fn projid_from_epoch(epoch: u64) -> Result<u32> {
+    if epoch == 0 {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_UPDATE_FAILED,
+            "workspace root epoch 0 cannot derive a project id",
+        ));
+    }
+    // checked：epoch 来自持久化数据，超界属于 Meta 数据损坏而非 panic。
+    let projid = (PROJECT_ID_BASE as u64 - 1)
+        .checked_add(epoch)
+        .ok_or_else(|| {
+            Error::coded(
+                afs_error::IO_QUOTA_UPDATE_FAILED,
+                "workspace root epoch exhausts the project id range",
+            )
+        })?;
+    if projid >= PROJECT_ID_CEILING {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_UPDATE_FAILED,
+            "workspace root epoch exhausts the project id range",
+        ));
+    }
+    Ok(projid as u32)
+}
+
+fn quota_error(operation: &str, errno: i32) -> Error {
+    let message = format!(
+        "{operation} failed: {}",
+        io::Error::from_raw_os_error(errno)
+    );
+    if matches!(errno, libc::ENOTSUP | libc::ENOTTY | libc::ESRCH) {
+        // 卷缺少 project quota 特性或未以 prjquota 挂载。
+        Error::coded(afs_error::IO_QUOTA_NOT_SUPPORTED, message)
+    } else if errno == libc::EDQUOT {
+        Error::coded(afs_error::IO_QUOTA_EXCEEDED, message)
+    } else {
+        Error::coded(afs_error::IO_QUOTA_UPDATE_FAILED, message)
+    }
+}
+
+fn ioctl_errno(operation: &str) -> Error {
+    let errno = io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO);
+    quota_error(operation, errno)
+}
+
+fn open_dir_handle(path: &Path, operation: &str) -> Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| Error::coded(afs_error::IO_OTHER, format!("{operation} failed: {error}")))
+}
+
+fn fsgetxattr(dir: &Path) -> Result<Fsxattr> {
+    let handle = open_dir_handle(dir, "FS_IOC_FSGETXATTR")?;
+    let mut fsx = Fsxattr::zeroed();
+    // SAFETY: `fsx` 是本函数栈上的 `Fsxattr`（repr(C)、28 字节），按
+    // ioctl 约定传入可变指针；`handle` 打开时带 O_CLOEXEC 不跨 exec 泄漏。
+    let rc = unsafe {
+        libc::ioctl(
+            handle.as_raw_fd(),
+            FS_IOC_FSGETXATTR,
+            &mut fsx as *mut Fsxattr as *mut libc::c_void,
+        )
+    };
+    if rc != 0 {
+        return Err(ioctl_errno("FS_IOC_FSGETXATTR"));
+    }
+    Ok(fsx)
+}
+
+fn fssetxattr(dir: &Path, fsx: &mut Fsxattr) -> Result<()> {
+    let handle = open_dir_handle(dir, "FS_IOC_FSSETXATTR")?;
+    // SAFETY: `fsx` 由调用方提供且已按内核 ABI 布局填充；ioctl 期间借用
+    // 不逃逸，`handle` 带 O_CLOEXEC。
+    let rc = unsafe {
+        libc::ioctl(
+            handle.as_raw_fd(),
+            FS_IOC_FSSETXATTR,
+            fsx as *mut Fsxattr as *mut libc::c_void,
+        )
+    };
+    if rc != 0 {
+        return Err(ioctl_errno("FS_IOC_FSSETXATTR"));
+    }
+    Ok(())
+}
+
+fn quotactl_path(path: &Path) -> Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        Error::coded(
+            afs_error::IO_INVALID,
+            "quota path contains an interior NUL byte",
+        )
+    })
+}
+
+/// 还原 mountinfo 字段的八进制转义：`\040` 空格、`\011` 制表、`\012`
+/// 换行、`\134` 反斜杠。
+fn decode_mountinfo_escape(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut decoded = String::with_capacity(field.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && bytes.len() - index >= 4 {
+            match &bytes[index..index + 4] {
+                b"\\040" => {
+                    decoded.push(' ');
+                    index += 4;
+                    continue;
+                }
+                b"\\011" => {
+                    decoded.push('\t');
+                    index += 4;
+                    continue;
+                }
+                b"\\012" => {
+                    decoded.push('\n');
+                    index += 4;
+                    continue;
+                }
+                b"\\134" => {
+                    decoded.push('\\');
+                    index += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // 非转义序列按字符原样复制，避免截断多字节字符。`index` 只按
+        // 整字符长度或 ASCII 转义序列推进，必然落在字符边界上；用
+        // `get` 防御性取字符，边界异常时按替换字符收尾而不是 panic。
+        let ch = field
+            .get(index..)
+            .and_then(|rest| rest.chars().next())
+            .unwrap_or('\u{FFFD}');
+        decoded.push(ch);
+        index += ch.len_utf8();
+    }
+    decoded
+}
+
+/// 在 mountinfo 内容中找出覆盖 `path` 的最深挂载，返回其源设备路径。
+///
+/// mountinfo 行格式：`id parent maj:min root mountpoint opts [可选字段]
+/// - fstype source super_opts`，`-` 之后固定三段。tmpfs/proc 等伪文件
+/// 系统的 source 不是 `/dev` 块设备，project quota 失败关闭为
+/// `IO_QUOTA_NOT_SUPPORTED`。
+fn block_device_from_mountinfo(mountinfo: &str, path: &Path) -> Result<PathBuf> {
+    let mut best: Option<(usize, PathBuf)> = None;
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        // sep 为 `-` 分隔符位置；sep >= 5 保证 mountpoint 字段存在。
+        let Some(sep) = fields.iter().position(|field| *field == "-") else {
+            continue;
+        };
+        if sep < 5 || fields.len() < sep + 3 {
+            continue;
+        }
+        let mount_point = PathBuf::from(decode_mountinfo_escape(fields[4]));
+        if !path.starts_with(&mount_point) {
+            continue;
+        }
+        let depth = mount_point.components().count();
+        let deeper = best
+            .as_ref()
+            .is_none_or(|(best_depth, _)| depth > *best_depth);
+        if deeper {
+            let source = PathBuf::from(decode_mountinfo_escape(fields[sep + 2]));
+            best = Some((depth, source));
+        }
+    }
+    let (_, source) = best.ok_or_else(|| {
+        Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!("no mount covers {path:?}; cannot resolve a quota block device"),
+        )
+    })?;
+    if !source.starts_with("/dev/") {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!(
+                "filesystem backing {path:?} is not on a block device \
+                 ({source:?}); project quota requires an ext4 volume",
+            ),
+        ));
+    }
+    Ok(source)
+}
+
+/// `path` 所在文件系统的块设备路径（/proc/self/mountinfo 的挂载源）。
+fn block_device_of(path: &Path) -> Result<PathBuf> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
+        Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!("cannot read /proc/self/mountinfo: {error}"),
+        )
+    })?;
+    block_device_from_mountinfo(&mountinfo, path)
+}
+
+/// 对 `path` 所在文件系统执行 quotactl(2)。special 参数必须是该文件
+/// 系统的块设备路径（真机实证：传挂载点等普通路径返回 ENOTBLK），因此
+/// 先从 /proc/self/mountinfo 解析覆盖 `path` 的最深挂载的源设备。
+fn quotactl(cmd: libc::c_int, path: &Path, id: libc::c_int, data: *mut libc::c_char) -> Result<()> {
+    let special = quotactl_path(&block_device_of(path)?)?;
+    // SAFETY: `special` 是不含 NUL 的 CString 指针；`data` 指向调用方
+    // 按 `if_dqblk`/`if_nextdqblk` ABI 提供的可写缓冲，调用期间保持有效。
+    let rc = unsafe { libc::quotactl(cmd, special.as_ptr(), id, data) };
+    if rc != 0 {
+        return Err(ioctl_errno("quotactl"));
+    }
+    Ok(())
+}
+
+/// 给目录打上 `projid` 并设置 `FS_XFLAG_PROJINHERIT`，使新建子项继承
+/// 该 projid。幂等：已是目标状态时直接成功。
+pub(crate) fn apply_project(dir: &Path, projid: u32) -> Result<()> {
+    let mut fsx = fsgetxattr(dir)?;
+    if fsx.projid == projid && (fsx.xflags & FS_XFLAG_PROJINHERIT) != 0 {
+        return Ok(());
+    }
+    fsx.projid = projid;
+    fsx.xflags |= FS_XFLAG_PROJINHERIT;
+    fssetxattr(dir, &mut fsx)
+}
+
+/// 给普通文件设置 `projid`（不带 `PROJINHERIT`：该标志仅对目录合法，
+/// 内核对非目录置位返回 `EOPNOTSUPP`，真机实证）。幂等。
+pub(crate) fn apply_project_id(file: &Path, projid: u32) -> Result<()> {
+    let mut fsx = fsgetxattr(file)?;
+    if fsx.projid == projid {
+        return Ok(());
+    }
+    fsx.projid = projid;
+    fssetxattr(file, &mut fsx)
+}
+
+/// 递归把 `root` 及其全部存量条目（目录、普通文件；跳过符号链接——
+/// projid 属于 inode 本身，链接指向的目标各自打标）迁移到 `projid`。
+///
+/// 存量纳管（5.2）路径：先根目录（此后新建条目自动继承），再深度优先
+/// 递归打标存量条目。目录打 projid + `PROJINHERIT`；普通文件只设
+/// projid（继承位对文件非法）。文件系统自身在打标时经 `dquot_transfer`
+/// 把用量迁入新 projid 账户（穿刺实证，无需 du 预扫）。返回打标条目数
+/// （含根）。
+pub(crate) fn apply_project_tree(root: &Path, projid: u32) -> Result<u64> {
+    apply_project(root, projid)?;
+    let mut applied = 1u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|error| {
+            Error::coded(
+                afs_error::IO_QUOTA_UPDATE_FAILED,
+                format!("adopt scan of {dir:?} failed: {error}"),
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                Error::coded(
+                    afs_error::IO_QUOTA_UPDATE_FAILED,
+                    format!("adopt scan of {dir:?} failed: {error}"),
+                )
+            })?;
+            let file_type = entry.file_type().map_err(|error| {
+                Error::coded(
+                    afs_error::IO_QUOTA_UPDATE_FAILED,
+                    format!("adopt scan of {dir:?} failed: {error}"),
+                )
+            })?;
+            // 符号链接不持有自己的数据块，跳过；指向的目标（若在树内）
+            // 会作为真实条目被单独打标。
+            if file_type.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if file_type.is_dir() {
+                stack.push(path.clone());
+                apply_project(&path, projid)?;
+            } else {
+                apply_project_id(&path, projid)?;
+            }
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+/// 撤销 `apply_project` 的效果（projid 归零、清除 PROJINHERIT）。幂等。
+pub(crate) fn strip_project(dir: &Path) -> Result<()> {
+    let mut fsx = fsgetxattr(dir)?;
+    if fsx.projid == 0 && (fsx.xflags & FS_XFLAG_PROJINHERIT) == 0 {
+        return Ok(());
+    }
+    fsx.projid = 0;
+    fsx.xflags &= !FS_XFLAG_PROJINHERIT;
+    fssetxattr(dir, &mut fsx)
+}
+
+/// 为 `projid` 设置硬块配额 `limit_bytes`（向上取整到 1 KiB 块账面）。
+/// 软限制与硬限制一致，纯硬语义、无宽限期。`volume_path` 为目标卷上
+/// 任一路径。
+pub(crate) fn set_limit(volume_path: &Path, projid: u32, limit_bytes: u64) -> Result<()> {
+    let mut dqblk = IfDqblk::zeroed();
+    dqblk.bhardlimit = limit_to_blocks(limit_bytes);
+    dqblk.bsoftlimit = dqblk.bhardlimit;
+    // valid=0 会被内核静默忽略（真机实证）；QIF_BLIMITS 覆盖 hard+soft。
+    dqblk.valid = QIF_BLIMITS;
+    quotactl(
+        qcmd(libc::Q_SETQUOTA, PRJQUOTA),
+        volume_path,
+        projid as libc::c_int,
+        &mut dqblk as *mut IfDqblk as *mut libc::c_char,
+    )
+}
+
+/// 读取 `projid` 的当前账面（有效硬限制与已用字节）。硬限制为 0 表示
+/// 该 projid 尚无配额记录。有效限额是 1 KiB 取整后的内核账面，可能比
+/// 设置请求多出不足 1 KiB；`used_bytes`（`dqb_curspace`）本身是字节。
+pub(crate) fn read_state(volume_path: &Path, projid: u32) -> Result<QuotaState> {
+    let mut dqblk = IfDqblk::zeroed();
+    quotactl(
+        qcmd(libc::Q_GETQUOTA, PRJQUOTA),
+        volume_path,
+        projid as libc::c_int,
+        &mut dqblk as *mut IfDqblk as *mut libc::c_char,
+    )?;
+    Ok(QuotaState {
+        limit_bytes: blocks_to_limit_bytes(dqblk.bhardlimit)?,
+        used_bytes: dqblk.curspace,
+    })
+}
+
+/// 清零 `projid` 的块配额记录（hard/soft 归零；inode/时间不动）。用量
+/// 归零后内核会在释放 dquot 时删除该记录。
+pub(crate) fn zero_limit(volume_path: &Path, projid: u32) -> Result<()> {
+    let mut dqblk = IfDqblk::zeroed();
+    dqblk.valid = QIF_BLIMITS;
+    quotactl(
+        qcmd(libc::Q_SETQUOTA, PRJQUOTA),
+        volume_path,
+        projid as libc::c_int,
+        &mut dqblk as *mut IfDqblk as *mut libc::c_char,
+    )
+}
+
+/// 删除回收（5.4）的摘账原语：目录确持有 `projid` 时清空该 projid 的
+/// 配额账目并剥离目录归属；目录未打标（projid 0 且无 PROJINHERIT，
+/// 含配额未启用期间创建的 workspace）或已不存在则直接成功，不凭空创建
+/// 配额记录。返回 `true` 表示确实执行了摘账——调用方在删除失败回滚时
+/// 需要重放门禁补偿刚摘除的配额（见 `release_workspace_quota`）。
+///
+/// strip 只作用于根目录、不递归：子目录残留的 projid/PROJINHERIT 随整个
+/// 业务目录一并移入 trash、由 trash 清理最终消亡；projid 永不复用（元
+/// 数据裁决），不会被子树继续记账成泄漏。穿刺实证：mv 进 trash 不清账，
+/// 此步必须在移入 trash 之前完成。
+pub(crate) fn release_quota(dir: &Path, projid: u32) -> Result<bool> {
+    // 目录已不在（前次删除走到目录移除后才失败的重试路径）：账目已随
+    // 目录删除收敛，无需摘账。
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let fsx = fsgetxattr(dir)?;
+    if fsx.projid == 0 && (fsx.xflags & FS_XFLAG_PROJINHERIT) == 0 {
+        return Ok(false);
+    }
+    if fsx.projid != 0 && fsx.projid != projid {
+        // 目录实际持有的 projid 与 Meta 记录的代际不一致：目录归属与账
+        // 目对不上号，盲目清账可能错误释放别的代际的账户，失败关闭交由
+        // 运维排查（M10）。
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_UPDATE_FAILED,
+            format!(
+                "release quota mismatch: directory holds projid {} but the \
+                 workspace generation owns projid {projid}",
+                fsx.projid
+            ),
+        ));
+    }
+    // 先剥归属、后清限额（N2）：失败点不得产生"限额已清而归属仍在"
+    // 的半状态。strip 失败 ⇒ 账目原样保留，调用方按"未摘账"回滚即可；
+    // strip 成功后的 zero 失败只残留一条无归属的 limit 记录，不影响
+    // 生效中的配额（目录已无 projid，不再记账），残留由偏差 14 的
+    // 泄漏检测收口。
+    strip_project(dir)?;
+    if let Err(error) = zero_limit(dir, projid) {
+        afs_logging::warn!("ownerfs.quota.release.zero_limit_failed";
+            "dir" => ?dir, "projid" => projid, "error" => error.to_string());
+    }
+    Ok(true)
+}
+
+/// 门禁自证：目录确实持有 `projid` + `PROJINHERIT`，且内核账面与
+/// 期望 limit 一致。任一不符即 `IO_QUOTA_UPDATE_FAILED`（fail-closed）。
+pub(crate) fn verify(dir: &Path, projid: u32, limit_bytes: u64) -> Result<()> {
+    let fsx = fsgetxattr(dir)?;
+    if fsx.projid != projid || (fsx.xflags & FS_XFLAG_PROJINHERIT) == 0 {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_UPDATE_FAILED,
+            format!(
+                "project id verification failed: directory holds projid {} \
+                 with PROJINHERIT {} instead of projid {projid}",
+                fsx.projid,
+                (fsx.xflags & FS_XFLAG_PROJINHERIT) != 0,
+            ),
+        ));
+    }
+    let state = read_state(dir, projid)?;
+    // 账面限额是 1 KiB 取整后的有效值；与请求按同一规则取整后比较。
+    let expected = blocks_to_limit_bytes(limit_to_blocks(limit_bytes))?;
+    if state.limit_bytes != expected {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_UPDATE_FAILED,
+            format!(
+                "quota verification failed: kernel hard limit is {} bytes, \
+                 expected {expected}",
+                state.limit_bytes
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// 枚举卷上全部 project quota 记录（`Q_GETNEXTQUOTA`），含 projid 0
+/// （未打标文件的默认账户）。`Q_GETNEXTQUOTA` 返回 **id ≥ 查询值**的
+/// 下一条记录（uapi/man 2 语义），因此迭代用 `dqb_id + 1` 推进；
+/// `ESRCH`（PRJQUOTA 未激活）与 `ENOENT`（qtree 无更大 id）都表示
+/// 枚举结束（真机实证）。
+// 消费方是里程碑 2 的对账/泄漏检测（5.4）；M1 仅落地内核封装本体，
+// gated 内核测试覆盖其行为，故定向 allow。
+#[allow(dead_code)]
+pub(crate) fn list_records(volume_path: &Path) -> Result<Vec<QuotaRecord>> {
+    let special = quotactl_path(&block_device_of(volume_path)?)?;
+    let mut records = Vec::new();
+    // 下一个待查询的 projid；结果 id 不前进（内核数据异常）时防御性
+    // 终止，避免死循环。
+    let mut next: u32 = 0;
+    loop {
+        let mut dqblk = IfNextDqblk::zeroed();
+        // SAFETY: `dqblk` 是栈上 `IfNextDqblk`（repr(C)），`special` 为
+        // 无 NUL 的 CString；qcmd 编码与 uapi 一致。
+        let rc = unsafe {
+            libc::quotactl(
+                qcmd(Q_GETNEXTQUOTA, PRJQUOTA),
+                special.as_ptr(),
+                next as libc::c_int,
+                &mut dqblk as *mut IfNextDqblk as *mut libc::c_char,
+            )
+        };
+        if rc != 0 {
+            let errno = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if matches!(errno, libc::ESRCH | libc::ENOENT) {
+                break;
+            }
+            return Err(quota_error("quotactl Q_GETNEXTQUOTA", errno));
+        }
+        let record = dqblk.state();
+        if record.projid < next {
+            break;
+        }
+        records.push(record);
+        // ≥ 语义：必须 +1 推进；projid 到达上界（< 2^31，超出 c_int 后
+        // 无法传递给下一轮查询）时枚举终止。
+        next = match record.projid.checked_add(1) {
+            Some(id) if (id as u64) < PROJECT_ID_CEILING => id,
+            _ => break,
+        };
+    }
+    Ok(records)
+}
+
+/// 卷总容量（`statvfs(2)` 的 `f_blocks * f_bsize`），作为
+/// `quota_max_limit` 的派生来源。
+pub(crate) fn volume_total_bytes(volume_path: &Path) -> Result<u64> {
+    let path = quotactl_path(volume_path)?;
+    // SAFETY: `vfs` 是栈上 `statvfs`（repr(C)）输出缓冲；`path` 无 NUL。
+    let mut vfs = unsafe { std::mem::zeroed::<libc::statvfs>() };
+    // SAFETY: 同上，内核仅写入 `vfs` 指向的缓冲。
+    let rc = unsafe { libc::statvfs(path.as_ptr(), &mut vfs) };
+    if rc != 0 {
+        return Err(ioctl_errno("statvfs"));
+    }
+    vfs.f_blocks.checked_mul(vfs.f_bsize as u64).ok_or_else(|| {
+        Error::coded(
+            afs_error::IO_QUOTA_UPDATE_FAILED,
+            "volume capacity overflows when deriving quota_max_limit",
+        )
+    })
+}
+
+/// 仅测试：探测 `volume` 所在卷是否实际支持 project quota（apply + set
+/// 都成功才算支持）。fail-closed 断言类测试用它显式声明"本卷无
+/// prjquota"前提；宿主真有 prjquota 时跳过而不是反向断言失败（M17）。
+#[cfg(test)]
+pub(crate) fn project_quota_supported(volume: &Path) -> bool {
+    // 探测专用高位 projid，避开生产与 gated 用例的派生区间。
+    const PROBE_PROJID: u32 = 400_000_000;
+    let probe = volume.join("afs-quota-support-probe");
+    let supported = (|| -> std::io::Result<()> {
+        std::fs::create_dir(&probe)?;
+        apply_project(&probe, PROBE_PROJID)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        set_limit(volume, PROBE_PROJID, 4096)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(())
+    })()
+    .is_ok();
+    let _ = zero_limit(volume, PROBE_PROJID);
+    let _ = strip_project(&probe);
+    let _ = std::fs::remove_dir(&probe);
+    supported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// `CAP_SYS_RESOURCE`（capability 24）：内核 `ignore_hardlimit` 对
+    /// 持有它的进程放行超限写入（穿刺 T0-1）。
+    const CAP_SYS_RESOURCE_BIT: u32 = 24;
+    /// `_LINUX_CAPABILITY_VERSION_3`。
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+    /// uapi `__user_cap_header_struct`。
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+
+    /// uapi `__user_cap_data_struct`（V3 一次传两份，覆盖 64 位）。
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+
+    /// gated 用例的工作区守卫（m7）：断言失败 panic 时也保证
+    /// zero_limit + strip + 目录删除，不在共享 prjquota 卷上残留账目。
+    struct GatedWorkspace {
+        volume: PathBuf,
+        ws: PathBuf,
+        projid: u32,
+    }
+
+    impl GatedWorkspace {
+        /// `slot` 区分同进程内的不同用例；projid 从 200k 起步，避开
+        /// adopt 纳管用例从 epoch 派生的 100000（m7 碰撞）。
+        fn new(tag: &str, slot: u32) -> Self {
+            let volume = PathBuf::from(std::env::var("AFS_QUOTA_TEST_DIR").unwrap());
+            let projid = 200_000 + (std::process::id() as u32 % 10_000) * 10 + slot;
+            let ws = volume.join(format!("afs-quota-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&ws).unwrap();
+            Self { volume, ws, projid }
+        }
+        fn ws(&self) -> &Path {
+            &self.ws
+        }
+        fn volume(&self) -> &Path {
+            &self.volume
+        }
+        fn cleanup(&self) {
+            let _ = zero_limit(&self.volume, self.projid);
+            let _ = strip_project(&self.ws);
+            let _ = std::fs::remove_dir_all(&self.ws);
+        }
+    }
+
+    impl Drop for GatedWorkspace {
+        fn drop(&mut self) {
+            self.cleanup();
+        }
+    }
+
+    /// 撤销当前线程的 `CAP_SYS_RESOURCE`（写入阶段让硬限真实生效）。
+    /// capset 的子集规则使撤销无法在同一进程内恢复，因此只用于该
+    /// gated 测试的写入阶段及之后同线程内不需要该 capability 的步骤。
+    fn drop_cap_sys_resource() {
+        let header = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }; 2];
+        // SAFETY: capget(2) 把当前 capability 集写入栈上 repr(C) 缓冲，
+        // 布局与 uapi __user_cap_header_struct/__user_cap_data_struct 一致。
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_capget,
+                &header as *const CapHeader,
+                data.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "capget failed");
+        let mask = !(1u32 << CAP_SYS_RESOURCE_BIT);
+        for entry in &mut data {
+            entry.effective &= mask;
+            entry.permitted &= mask;
+        }
+        // SAFETY: 只清除位 24，保持 capset 的子集约束；pid=0 只作用于
+        // 当前线程。
+        let rc =
+            unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
+        assert_eq!(rc, 0, "capset failed");
+    }
+
+    /// 真机内核语义（UC1/UC2/UC15，64 MiB 测试额度）：设置 limit → 读回
+    /// 一致；写穿额度得到 EDQUOT；used 反映真实占用；zero/strip 后配额
+    /// 不再计入。需要 `AFS_QUOTA_TEST_DIR` 指向一个已挂载 `prjquota` 的
+    /// ext4 目录：`cargo test -- --ignored`。
+    #[test]
+    #[ignore = "requires AFS_QUOTA_TEST_DIR on an ext4 volume mounted with prjquota"]
+    fn kernel_project_quota_enforces_the_hard_limit() {
+        let Ok(_) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        // 独立子目录 + 槽位化 projid；panic 亦由守卫兜底清理（m7）。
+        let guard = GatedWorkspace::new("kernel", 0);
+        let volume = guard.volume().to_path_buf();
+        let ws = guard.ws().to_path_buf();
+        let projid = guard.projid;
+        // UC1：创建即生效 —— apply + set + verify + 读回一致。
+        apply_project(&ws, projid).unwrap();
+        let limit: u64 = 64 * 1024 * 1024;
+        set_limit(&volume, projid, limit).unwrap();
+        verify(&ws, projid, limit).unwrap();
+        let state = read_state(&volume, projid).unwrap();
+        assert_eq!(state.limit_bytes, limit);
+        // 打 projid 时目录自身的首个块会转账到该 projid（ext4
+        // dquot_transfer）；新目录不应有更多占用。
+        assert!(
+            state.used_bytes <= 8 * 1024,
+            "fresh directory must only carry its own bookkeeping: {state:?}"
+        );
+        // UC2/穿刺 T0-1：硬限制在 write 路径同步报告，短写后重试得
+        // EDQUOT。内核 `ignore_hardlimit` 对持有 CAP_SYS_RESOURCE 的
+        // 进程（root 默认持有）放行超限写入，因此写入阶段先撤销该
+        // capability（uid=0 随即同样受限）。capset 的子集规则使撤销无
+        // 法在同一进程内恢复，但只影响当前线程，且后续步骤（读账、
+        // 清零、剥 projid）只需 CAP_SYS_ADMIN，不受影响。
+        drop_cap_sys_resource();
+        use std::io::Write;
+        let block = vec![0u8; 1024 * 1024];
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(ws.join("data"))
+            .unwrap();
+        let mut saw_edquot = false;
+        while !saw_edquot {
+            match file.write(&block) {
+                Ok(0) => panic!("hard quota must reject further writes"),
+                Ok(written) if written < block.len() => {
+                    // 短写后重试必须得到 EDQUOT。
+                    if let Err(error) = file.write(&block[written..]) {
+                        assert_eq!(
+                            error.raw_os_error(),
+                            Some(libc::EDQUOT),
+                            "retry after short write: {error}"
+                        );
+                        saw_edquot = true;
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EDQUOT), "{error}");
+                    saw_edquot = true;
+                }
+            }
+        }
+        drop(file);
+        assert!(saw_edquot);
+        let length = std::fs::metadata(ws.join("data")).unwrap().len();
+        assert!(
+            length <= limit,
+            "file must not exceed the hard limit: {length}"
+        );
+        // UC15：查询账面 —— used 反映真实占用（被拒字节不计入）。
+        let state = read_state(&volume, projid).unwrap();
+        assert_eq!(state.limit_bytes, limit);
+        assert!(
+            state.used_bytes >= limit * 3 / 4,
+            "used must track real usage: {state:?}"
+        );
+        assert!(state.used_bytes <= limit);
+        // 清理：zero + strip 后配额不再计入（同删除回收的内核原语）；
+        // Drop 守卫对未覆盖的残余幂等兜底。
+        guard.cleanup();
+    }
+
+    /// 真机内核语义：`Q_GETNEXTQUOTA` 枚举卷上 project 配额记录（列表
+    /// 驱动 future 的对账/泄漏检测，M1 仅落地内核封装）。同样需要
+    /// `AFS_QUOTA_TEST_DIR`。
+    #[test]
+    #[ignore = "requires AFS_QUOTA_TEST_DIR on an ext4 volume mounted with prjquota"]
+    fn kernel_list_records_enumerates_the_created_project() {
+        let Ok(_) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let guard = GatedWorkspace::new("list", 1);
+        let volume = guard.volume().to_path_buf();
+        let ws = guard.ws().to_path_buf();
+        let projid = guard.projid;
+        apply_project(&ws, projid).unwrap();
+        set_limit(&volume, projid, 64 * 1024 * 1024).unwrap();
+        let records = list_records(&volume).unwrap();
+        assert!(
+            records.iter().any(|record| record.projid == projid),
+            "created project must be enumerable: {records:?}"
+        );
+        guard.cleanup();
+    }
+
+    /// 真机内核语义（UC4，64 MiB → 128 MiB → 32 MiB）：调高后立即恢复
+    /// 写入；调低于用量后存量完整可读、新写被拒（EDQUOT）。同样需要
+    /// `AFS_QUOTA_TEST_DIR`。
+    #[test]
+    #[ignore = "requires AFS_QUOTA_TEST_DIR on an ext4 volume mounted with prjquota"]
+    fn kernel_adjusting_the_limit_restores_writes_and_keeps_existing_data() {
+        let Ok(_) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let guard = GatedWorkspace::new("adjust", 2);
+        let volume = guard.volume().to_path_buf();
+        let ws = guard.ws().to_path_buf();
+        let projid = guard.projid;
+        apply_project(&ws, projid).unwrap();
+        let low: u64 = 64 * 1024 * 1024;
+        set_limit(&volume, projid, low).unwrap();
+        verify(&ws, projid, low).unwrap();
+        // 写穿低额度触顶（真实受限：撤销 CAP_SYS_RESOURCE）。
+        drop_cap_sys_resource();
+        use std::io::Write;
+        let block = vec![0xA5u8; 1024 * 1024];
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(ws.join("data"))
+            .unwrap();
+        loop {
+            match file.write(&block) {
+                Ok(written) if written < block.len() => {
+                    if let Err(error) = file.write(&block[written..]) {
+                        assert_eq!(
+                            error.raw_os_error(),
+                            Some(libc::EDQUOT),
+                            "retry after short write: {error}"
+                        );
+                        break;
+                    }
+                }
+                Ok(_) => continue,
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::EDQUOT), "{error}");
+                    break;
+                }
+            }
+        }
+        drop(file);
+        let used_at_cap = read_state(&volume, projid).unwrap().used_bytes;
+        assert!(used_at_cap >= low * 3 / 4 && used_at_cap <= low);
+        // 调高 2 倍：同一文件句柄语义由文件重开覆盖（重新 open append）。
+        let high: u64 = 128 * 1024 * 1024;
+        set_limit(&volume, projid, high).unwrap();
+        verify(&ws, projid, high).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(ws.join("data"))
+            .unwrap();
+        file.write_all(&block).unwrap();
+        file.write_all(&block).unwrap();
+        drop(file);
+        let state = read_state(&volume, projid).unwrap();
+        assert_eq!(state.limit_bytes, high);
+        assert!(
+            state.used_bytes > used_at_cap,
+            "writes must resume: {state:?}"
+        );
+        // 调低于用量（32 MiB < used）：存量完整、新写被拒。
+        let floor: u64 = 32 * 1024 * 1024;
+        set_limit(&volume, projid, floor).unwrap();
+        verify(&ws, projid, floor).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(ws.join("data"))
+            .unwrap();
+        let error = file
+            .write(&block)
+            .expect_err("writes below the used floor must be rejected");
+        assert_eq!(error.raw_os_error(), Some(libc::EDQUOT), "{error}");
+        drop(file);
+        // 存量完整：重读整文件，校验长度与首尾内容。短写使长度天然
+        // 非块对齐，只断言长度区间，不做对齐断言。
+        let data = std::fs::read(ws.join("data")).unwrap();
+        assert!(
+            data.len() > floor as usize,
+            "existing data must survive: len={}",
+            data.len()
+        );
+        assert_eq!(&data[..4], &[0xA5u8; 4]);
+        assert_eq!(&data[data.len() - 4..], &[0xA5u8; 4]);
+        guard.cleanup();
+    }
+
+    #[test]
+    fn block_device_resolution_prefers_the_deepest_mount() {
+        let mountinfo = "\
+36 35 0:23 / / rw - ext4 /dev/vda1 rw\n\
+40 36 8:1 /quota /root/quota-mnt rw - ext4 /dev/loop1 rw\n\
+41 36 0:24 / /proc rw - proc proc rw\n";
+        // 深挂载下的子路径取最深挂载的源设备。
+        let device =
+            block_device_from_mountinfo(mountinfo, Path::new("/root/quota-mnt/ws")).unwrap();
+        assert_eq!(device, PathBuf::from("/dev/loop1"));
+        // 未被深挂载覆盖的路径落回根文件系统的设备。
+        let device = block_device_from_mountinfo(mountinfo, Path::new("/root/other")).unwrap();
+        assert_eq!(device, PathBuf::from("/dev/vda1"));
+        // 相对路径不被任何挂载覆盖。
+        assert!(block_device_from_mountinfo(mountinfo, Path::new("relative/path")).is_err());
+    }
+
+    #[test]
+    fn block_device_resolution_rejects_pseudo_filesystems() {
+        // tmpfs/proc 的挂载源不是 /dev 块设备，project quota 失败关闭。
+        let mountinfo = "\
+50 36 0:25 / /dev/shm rw - tmpfs tmpfs rw\n\
+41 36 0:24 / /proc rw - proc proc rw\n";
+        for path in ["/dev/shm/ws", "/proc/self"] {
+            let error = block_device_from_mountinfo(mountinfo, Path::new(path)).unwrap_err();
+            assert_eq!(
+                error.code(),
+                afs_error::IO_QUOTA_NOT_SUPPORTED,
+                "{path}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_device_resolution_decodes_mountinfo_escapes() {
+        // 挂载点名含空格（\040）：转义还原后才能覆盖该路径。
+        let mountinfo = "60 36 8:2 /quota /root/own\\040erfs rw - ext4 /dev/loop2 rw\n";
+        let device =
+            block_device_from_mountinfo(mountinfo, Path::new("/root/own erfs/ws")).unwrap();
+        assert_eq!(device, PathBuf::from("/dev/loop2"));
+    }
+
+    #[test]
+    fn block_device_of_resolves_a_local_block_device() {
+        // 支持块设备的根（WSL/真机 ext4）必须解析出 /dev 块设备；容器
+        // overlayfs/tmpfs 等非块设备根按 fail-closed 语义拒绝。断言两种
+        // 合法结局，不假定宿主布局（m8）。
+        let dir = std::env::current_dir().unwrap();
+        match block_device_of(&dir) {
+            Ok(device) => assert!(
+                device.starts_with("/dev/"),
+                "resolved device must live under /dev: {device:?}"
+            ),
+            Err(error) => assert_eq!(
+                error.code(),
+                afs_error::IO_QUOTA_NOT_SUPPORTED,
+                "non-block roots must fail closed: {error}"
+            ),
+        }
+    }
+
+    #[test]
+    fn limit_conversion_rounds_up_to_one_kib() {
+        // 1 KiB 的整数倍精确往返；非整数倍向上取整（有效限额可能比请求
+        // 多出不足 1 KiB）；< 1 KiB 的请求取整为 1 块（0 块 = 内核视为
+        // 无限额）。
+        assert_eq!(limit_to_blocks(0), 0);
+        assert_eq!(limit_to_blocks(1024), 1);
+        assert_eq!(limit_to_blocks(64 * 1024 * 1024), 65_536);
+        assert_eq!(limit_to_blocks(1025), 2);
+        assert_eq!(limit_to_blocks(1), 1);
+        assert_eq!(
+            blocks_to_limit_bytes(limit_to_blocks(64 * 1024 * 1024)).unwrap(),
+            64 * 1024 * 1024
+        );
+        assert_eq!(blocks_to_limit_bytes(limit_to_blocks(1025)).unwrap(), 2048);
+    }
+
+    #[test]
+    fn projid_follows_the_epoch() {
+        assert_eq!(projid_from_epoch(1).unwrap(), 100_000);
+        assert_eq!(projid_from_epoch(2).unwrap(), 100_001);
+        // 最大合法 epoch：projid = 2^31 − 1 = BASE − 1 + epoch。
+        let max_epoch = 2_147_483_647u64 - (PROJECT_ID_BASE as u64 - 1);
+        assert_eq!(projid_from_epoch(max_epoch).unwrap(), 2_147_483_647);
+    }
+
+    #[test]
+    fn projid_rejects_invalid_epochs() {
+        assert!(projid_from_epoch(0).is_err());
+        let max_epoch = 2_147_483_647u64 - (PROJECT_ID_BASE as u64 - 1);
+        assert!(projid_from_epoch(max_epoch + 1).is_err());
+        assert!(projid_from_epoch(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn qcmd_encodes_type_into_the_low_byte() {
+        assert_eq!(qcmd(libc::Q_GETQUOTA, PRJQUOTA) as u32, 0x8000_0702);
+        assert_eq!(qcmd(libc::Q_SETQUOTA, PRJQUOTA) as u32, 0x8000_0802);
+        assert_eq!(qcmd(Q_GETNEXTQUOTA, PRJQUOTA) as u32, 0x8000_0902);
+    }
+
+    #[test]
+    fn quota_error_classifies_not_supported() {
+        for errno in [libc::ENOTSUP, libc::ENOTTY, libc::ESRCH] {
+            let error = quota_error("test", errno);
+            assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
+        }
+        let error = quota_error("test", libc::EDQUOT);
+        assert_eq!(error.code(), afs_error::IO_QUOTA_EXCEEDED);
+        let error = quota_error("test", libc::EIO);
+        assert_eq!(error.code(), afs_error::IO_QUOTA_UPDATE_FAILED);
+    }
+}

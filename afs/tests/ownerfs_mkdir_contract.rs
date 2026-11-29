@@ -435,6 +435,7 @@ impl Fixture {
     fn prepare_request(&self, reservation: &RootReservation) -> PrepareOwnerRootRequest {
         let (uid, gid) = process_identity();
         PrepareOwnerRootRequest {
+            quota_limit_bytes: 0,
             reservation: Some(reservation.clone()),
             name: root_name(&reservation.root_id),
             mode: 0o750,
@@ -563,6 +564,7 @@ async fn persistent_mtls_prepare_replay_preserves_identity_and_permissions() {
     fixture.prepare(&home, "node-a", &reservation).await;
     let duplicate = OwnerControlClient::new(fixture.certs.channel(&home.endpoint, "node-a").await)
         .prepare_owner_root(PrepareOwnerRootRequest {
+            quota_limit_bytes: 0,
             reservation: Some(reservation.clone()),
             name: root_name(&reservation.root_id),
             mode: 0o777,
@@ -737,6 +739,7 @@ async fn persistent_mtls_activate_and_abort_cannot_both_commit() {
     let mut activate = fixture.owner_client("node-b").await;
     let mut abort = fixture.owner_client("node-b").await;
     let activate_request = ActivateRootRequest {
+        quota_limit_bytes: 0,
         request_id: "activate".into(),
         reservation: Some(reservation.clone()),
         local_prepare_id: "persisted-prepare-evidence".into(),

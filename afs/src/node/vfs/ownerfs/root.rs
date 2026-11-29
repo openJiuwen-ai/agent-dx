@@ -56,6 +56,9 @@ pub struct RootLocation {
     pub epoch: u64,
     pub home_node_id: String,
     pub home_session_id: String,
+    /// 该 workspace 代际的磁盘硬配额（字节）。`None` 表示未启用配额；
+    /// projid 由 `epoch` 派生（`quota::projid_from_epoch`）。
+    pub quota_limit_bytes: Option<u64>,
 }
 
 /// Meta 的创建预留：只允许 Node 准备目录，不允许对外访问该根。
@@ -79,6 +82,9 @@ pub struct RootCreateParams {
     pub gid: u32,
     /// Directory permissions after applying the caller's umask (0o7777 bits).
     pub mode: u32,
+    /// 请求的磁盘硬配额（字节）。`None` 表示由 Home 的默认配额决定
+    /// （quota_enforced 时取 default limit）。
+    pub quota_limit_bytes: Option<u64>,
 }
 
 /// One consistent Meta observation of an active root or a pending creation.
@@ -151,6 +157,9 @@ pub struct PreparedRoot {
     local_prepare_id: String,
     parent_fsync_generation: u64,
     adopted: bool,
+    /// 该代际生效的磁盘硬配额（字节）；`None` 表示配额未启用。
+    /// Create 时由门禁解析（请求值或 Home 默认），随激活写入 Meta。
+    quota_limit_bytes: Option<u64>,
 }
 
 impl PreparedRoot {
@@ -166,6 +175,7 @@ impl PreparedRoot {
         local_prepare_id: String,
         parent_fsync_generation: u64,
         adopted: bool,
+        quota_limit_bytes: Option<u64>,
     ) -> Self {
         Self {
             reservation,
@@ -173,6 +183,7 @@ impl PreparedRoot {
             local_prepare_id,
             parent_fsync_generation,
             adopted,
+            quota_limit_bytes,
         }
     }
 
@@ -190,6 +201,10 @@ impl PreparedRoot {
 
     pub fn parent_fsync_generation(&self) -> u64 {
         self.parent_fsync_generation
+    }
+
+    pub fn quota_limit_bytes(&self) -> Option<u64> {
+        self.quota_limit_bytes
     }
 }
 
@@ -377,6 +392,15 @@ pub trait RootMeta: Send + Sync {
             "RootMeta outlet snapshot lookup is not wired",
         ))
     }
+    /// 5.5 动态调额的 Meta 持久化：Home 已在内核生效并读回校验后更新
+    /// RootRecord 的权威 limit。默认 UNIMPLEMENTED，gRPC client 覆写。
+    fn update_root_quota(&self, id: &RootId, epoch: u64, limit: u64) -> Result<()> {
+        let _ = (id, epoch, limit);
+        Err(Error::coded(
+            afs_error::META_STORE_UNIMPLEMENTED,
+            "RootMeta quota update is not wired",
+        ))
+    }
 }
 
 /// Global snapshot of Active roots as seen by one outlet mirror.
@@ -424,6 +448,9 @@ pub struct OutletRoot {
     /// not advertised one; the import layer must skip that home rather than
     /// guess.
     pub home_nfs_addr: String,
+    /// 该 root 代际的磁盘硬配额上限（字节）；`None` 表示未启用配额。
+    /// 仅随快照透传给 workspace API 的用量查询，镜像层不消费它。
+    pub quota_limit_bytes: Option<u64>,
 }
 
 /// 缓存中的一个本机根；只在 Meta 已激活且身份校验通过后发布。
@@ -638,6 +665,41 @@ impl Drop for RootUse {
     }
 }
 
+/// OwnerFs 磁盘硬配额门禁设置（ext4 project quota）。
+///
+/// `enforced` 为 true 时，workspace 创建必须在激活前通过
+/// apply_project → set_limit → verify 门禁（fail-closed）；
+/// `max_limit_bytes` 来自 statvfs 的卷容量派生。
+/// 默认值关闭门禁，服务于未配置的测试与节点。
+#[derive(Clone, Debug, Default)]
+pub struct QuotaSettings {
+    pub enforced: bool,
+    pub default_limit_bytes: u64,
+    pub max_limit_bytes: u64,
+}
+
+impl QuotaSettings {
+    /// 注入前的启动自洽校验（B4）：`default_limit_bytes` 超过卷容量推导
+    /// 的 `max_limit_bytes` 时，所有缺省 create 与存量 adopt 都会被 400
+    /// 拒绝——与其运行期逐条失败，不如启动即失败关闭（配置错误）。
+    pub fn validate(&self) -> Result<()> {
+        if self.enforced && self.default_limit_bytes > self.max_limit_bytes {
+            return Err(Error::coded(
+                afs_error::CONFIG_INVALID,
+                format!(
+                    "ownerfs_quota_default_limit_bytes ({}) exceeds the volume \
+                     capacity limit ({})",
+                    self.default_limit_bytes, self.max_limit_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 磁盘硬配额账面（内核 project quota 语义），见 `ownerfs::quota`。
+pub(crate) use super::quota::QuotaState;
+
 /// OwnerFs 内部的根管理器。缓存只含已激活或正在删除的根；预留中的根不得进入。
 /// 本机目录存在本身不构成授权。Meta 不可达且无有效授权时须拒绝访问。
 pub struct RootManager {
@@ -646,6 +708,9 @@ pub struct RootManager {
     meta: Arc<dyn RootMeta>,
     disk: Arc<LocalFs>,
     catalog: Box<dyn LockedLocalRootCatalog>,
+    /// 磁盘硬配额门禁设置；启动时一次性注入，默认关闭（测试/未配置）。
+    /// `enforced` 时创建流程必须通过 `quota` 门禁才能激活。
+    quota: RwLock<QuotaSettings>,
     control_valid: AtomicBool,
     roots: RwLock<HashMap<RootId, Arc<LocalRoot>>>,
     quarantined_legacy_roots: RwLock<HashSet<(RootId, u64)>>,
@@ -1023,6 +1088,13 @@ impl RootManager {
                             "live directory of a deleted generation has no catalog evidence; kept",
                         ));
                     };
+                    // 摘账（5.4）在隔离 rename 之前：mv 不清账，且摘账失败
+                    // 保持该代次可重试（tombstone 仍 pending）。rename 失败
+                    // 无需配额补偿：该代次已在 Meta 注销、无任何准入路径，
+                    // 无配额可写的"fail-open"危害不存在；重试时摘账幂等
+                    // 跳过（目录已剥标），rename 继续收敛。
+                    let _released =
+                        self.release_workspace_quota(&record.data_dir, tombstone.epoch)?;
                     self.rename_to_trash(record)?;
                     self.sync_trash()?;
                     afs_logging::info!("root.reconcile.tombstone_isolated";
@@ -1181,6 +1253,7 @@ impl RootManager {
             meta,
             disk,
             catalog,
+            quota: RwLock::new(QuotaSettings::default()),
             control_valid: AtomicBool::new(true),
             roots: RwLock::new(HashMap::new()),
             quarantined_legacy_roots: RwLock::new(HashSet::new()),
@@ -1191,6 +1264,16 @@ impl RootManager {
         };
         manager.reconcile_on_startup()?;
         Ok(manager)
+    }
+
+    /// 注入磁盘硬配额门禁设置。Assembly 在 `open` 之后、任何流量之前调用
+    /// 一次；默认 `QuotaSettings::default()` 为关闭状态，保持既有测试与
+    /// 未配置节点的行为不变。
+    pub fn set_quota_settings(&self, settings: QuotaSettings) {
+        *self
+            .quota
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = settings;
     }
 
     /// Compatibility constructor used by existing tests and temporary Node wiring.
@@ -1523,6 +1606,13 @@ impl RootManager {
         let data_dir = root_data_dir(&name, reservation.epoch)?;
         let local_prepare_id = format!("{}:{}", reservation.prepare_token, self.session_id);
         let adopted = matches!(mode, PrepareMode::Adopt);
+        // 生效的磁盘硬配额：Create 时由请求值（缺省则 Home 默认）解析，
+        // Adopt（存量纳管，5.2）回落 Home 默认额度——目录已有数据可能超
+        // 过该额度，照常设满额，查询侧自然呈现 over_quota。
+        let quota_limit = match &mode {
+            PrepareMode::Create(params) => self.resolve_quota_limit(params.quota_limit_bytes)?,
+            PrepareMode::Adopt => self.resolve_quota_limit(None)?,
+        };
         // A deleted generation's data may still be on this path, and its kept
         // catalog record would let the code below reuse it in place.
         if self.tombstone_pending(&reservation.id)? {
@@ -1596,6 +1686,11 @@ impl RootManager {
                     "local catalog points to a missing workspace directory",
                 ));
             }
+            // 重复准备同一预留（重试 / 保留目录）：幂等重放配额门禁，维持
+            // “本地记录存在 ⇒ 配额已生效” 的不变式。目录与记录是此前一次
+            // Create 准备的持久产物，失败时按既有策略保留现场，由启动
+            // 扫描收口。
+            self.enforce_quota_gate(&data_dir, reservation.epoch, quota_limit)?;
         } else {
             match mode {
                 PrepareMode::Create(params) => {
@@ -1603,8 +1698,9 @@ impl RootManager {
                     // handle. The requested final mode may be 000, and LocalFs opens
                     // directories with O_RDONLY.
                     let temporary_mode = params.mode | 0o700;
+                    let mut created_now = false;
                     match self.disk.mkdir(&data_dir, temporary_mode) {
-                        Ok(()) => {}
+                        Ok(()) => created_now = true,
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                             let existing = self.disk.metadata(&data_dir)?;
                             if !existing.is_dir() {
@@ -1662,10 +1758,58 @@ impl RootManager {
                     self.disk.chmod(&data_dir, params.mode)?;
                     directory.sync_all()?;
                     self.disk.sync_root()?;
+                    // 磁盘硬配额门禁（fail-closed）：打 projid → 设硬限制 →
+                    // 自证。任一步失败，回滚本次创建并让上层 abort Meta 预留，
+                    // workspace 绝不进入可写路径。目录尚未写入 catalog，无需
+                    // 目录记录回滚。
+                    if let Err(error) =
+                        self.enforce_quota_gate(&data_dir, reservation.epoch, quota_limit)
+                    {
+                        self.rollback_quota_failure(
+                            &data_dir,
+                            reservation.epoch,
+                            created_now,
+                            &error,
+                        );
+                        return Err(error);
+                    }
                 }
                 PrepareMode::Adopt => {
                     if !self.disk.metadata(&data_dir)?.is_dir() {
                         return Err(invalid_grant("adopted workspace directory is missing"));
+                    }
+                    // 存量纳管（5.2）：根目录先打 projid（此后新建条目自动
+                    // 继承），再递归迁移存量条目——文件系统经 dquot_transfer
+                    // 自动把用量迁入新 projid 账户（穿刺实证，无需 du 预扫），
+                    // 最后设满额并自证。纳管在启动扫描（mount 前、目录不可
+                    // 写期间）执行；任一步失败则本次 adoption 失败关闭，上层
+                    // abort Meta 预留，下次启动重试幂等收敛。
+                    if let Some(limit) = quota_limit {
+                        let path = self.disk.root_path().join(data_dir.as_path());
+                        let projid = super::quota::projid_from_epoch(reservation.epoch)?;
+                        // 大目录树的迁移是同步全量扫描，可能长时间无诊断；
+                        // 记录耗时并在超过 10 秒时告警（M4 可运维性）。
+                        let started = std::time::Instant::now();
+                        let entries = super::quota::apply_project_tree(&path, projid)?;
+                        super::quota::set_limit(&path, projid, limit)?;
+                        super::quota::verify(&path, projid, limit)?;
+                        let elapsed = started.elapsed();
+                        if elapsed > std::time::Duration::from_secs(10) {
+                            afs_logging::warn!(
+                                "ownerfs.quota.adopt_slow";
+                                "data_dir" => ?data_dir,
+                                "epoch" => reservation.epoch,
+                                "adopted_entries" => entries,
+                                "elapsed_ms" => elapsed.as_millis() as u64
+                            );
+                        }
+                        afs_logging::info!(
+                            "ownerfs.quota.adopted";
+                            "data_dir" => ?data_dir,
+                            "epoch" => reservation.epoch,
+                            "adopted_entries" => entries,
+                            "elapsed_ms" => elapsed.as_millis() as u64
+                        );
                     }
                     self.disk.open_dir(&data_dir)?.sync_all()?;
                     self.disk.sync_root()?;
@@ -1687,7 +1831,376 @@ impl RootManager {
             local_prepare_id,
             1,
             adopted,
+            quota_limit,
         ))
+    }
+
+    /// 解析本次创建生效的硬配额上限。配额未启用时返回 `None`；启用时
+    /// 请求值优先（0 视为未提供），缺省回落到 Home 默认，并校验
+    /// `0 < limit <= quota_max_limit`。
+    fn resolve_quota_limit(&self, requested: Option<u64>) -> Result<Option<u64>> {
+        let quota = self
+            .quota
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if !quota.enforced {
+            return Ok(None);
+        }
+        let limit = requested
+            .filter(|limit| *limit > 0)
+            .unwrap_or(quota.default_limit_bytes);
+        if limit == 0 {
+            return Err(Error::coded(
+                afs_error::IO_QUOTA_UPDATE_FAILED,
+                "quota is enforced but the workspace limit is missing",
+            ));
+        }
+        if limit > quota.max_limit_bytes {
+            // 参数越界走参数错误（API 400），与门禁/内核失败（500）区分。
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                format!(
+                    "workspace quota limit {limit} bytes exceeds the volume capacity {} bytes",
+                    quota.max_limit_bytes
+                ),
+            ));
+        }
+        Ok(Some(limit))
+    }
+
+    /// 磁盘硬配额门禁：目录打 projid + `PROJINHERIT`，为该 projid 设置
+    /// 硬限制，然后自证目录归属与内核账面。`limit` 为 `None` 时门禁
+    /// 关闭（未启用配额）。
+    fn enforce_quota_gate(
+        &self,
+        data_dir: &StoragePath,
+        epoch: u64,
+        limit: Option<u64>,
+    ) -> Result<()> {
+        let Some(limit) = limit else {
+            return Ok(());
+        };
+        let path = self.disk.root_path().join(data_dir.as_path());
+        let projid = super::quota::projid_from_epoch(epoch)?;
+        super::quota::apply_project(&path, projid)?;
+        super::quota::set_limit(&path, projid, limit)?;
+        super::quota::verify(&path, projid, limit)
+    }
+
+    /// 门禁失败后的尽力回滚。`IO_QUOTA_UPDATE_FAILED` 表示内核侧可能已
+    /// 留下半状态，需要清空该 projid 的配额账目并撤销目录的 project 归
+    /// 属；`IO_QUOTA_NOT_SUPPORTED` 则从未生效，仅清理目录本身。回滚失
+    /// 败只记录告警，不掩盖原始门禁错误。
+    fn rollback_quota_failure(
+        &self,
+        data_dir: &StoragePath,
+        epoch: u64,
+        created_now: bool,
+        error: &Error,
+    ) {
+        let path = self.disk.root_path().join(data_dir.as_path());
+        if error.code() == afs_error::IO_QUOTA_UPDATE_FAILED
+            && let Ok(projid) = super::quota::projid_from_epoch(epoch)
+        {
+            if let Err(zero) = super::quota::zero_limit(&path, projid) {
+                afs_logging::warn!("ownerfs.quota.rollback.zero_limit_failed";
+                    "data_dir" => ?data_dir,
+                    "error" => zero.to_string());
+            }
+            if let Err(strip) = super::quota::strip_project(&path) {
+                afs_logging::warn!("ownerfs.quota.rollback.strip_failed";
+                    "data_dir" => ?data_dir,
+                    "error" => strip.to_string());
+            }
+        }
+        if created_now {
+            // 回滚也走 LocalFs 原语并 fsync 根目录：绕过它的裸 std::fs 调用
+            // 会留下未持久化的目录条目（m5）。
+            if let Err(remove) = self.disk.remove_dir(data_dir) {
+                afs_logging::warn!("ownerfs.quota.rollback.remove_dir_failed";
+                    "data_dir" => ?data_dir,
+                    "error" => remove.to_string());
+            } else if let Err(sync) = self.disk.sync_root() {
+                afs_logging::warn!("ownerfs.quota.rollback.sync_root_failed";
+                    "data_dir" => ?data_dir,
+                    "error" => sync.to_string());
+            }
+        }
+    }
+
+    /// 5.3 重启配额 reconcile：在 quota settings 注入之后、挂载之前由
+    /// assembly 调用（构造期 `reconcile_on_startup` 早于 settings 注入，
+    /// 配额校验必须在这里补跑）。对每个已恢复的 live workspace 对照 Meta
+    /// 权威 limit 读回校验（`reconcile_root_quota`），不一致时重放完整
+    /// 门禁修复；修复失败（含卷未启用 project quota 等环境问题）且配额
+    /// 启用时该 workspace 不进入可写路径：从授权缓存移除（degraded），
+    /// 热路径读写均拒绝，其余 workspace 照常。
+    pub fn reconcile_quota_on_startup(&self) -> Result<()> {
+        let entries: Vec<(RootId, u64, StoragePath)> = self
+            .roots
+            .read()
+            .map_err(|_| invalid_grant("root cache lock poisoned"))?
+            .values()
+            .map(|root| (root.id.clone(), root.epoch, root.data_dir.clone()))
+            .collect();
+        // degraded 聚合诊断（M12）：整个卷缺 prjquota 等环境问题会让每个
+        // workspace 逐条降级，这里汇总一条 error，避免只在逐条日志里可见。
+        let mut degraded = 0usize;
+        let total = entries.len();
+        for (id, epoch, data_dir) in entries {
+            // Meta lookup 失败（瞬时 RPC 故障等）与门禁重放失败同等处理：
+            // 只降级该 workspace，不中止其余 workspace 的启动（M3）。
+            let location = match self.meta.lookup_root(&id) {
+                Ok(location) => location,
+                Err(error) => {
+                    self.roots
+                        .write()
+                        .map_err(|_| invalid_grant("root cache lock poisoned"))?
+                        .remove(&id);
+                    degraded += 1;
+                    afs_logging::error!(
+                        "root.reconcile.quota_degraded";
+                        "root_id" => ?id,
+                        "epoch" => epoch,
+                        "error" => error.to_string()
+                    );
+                    continue;
+                }
+            };
+            if let Err(error) = self.reconcile_root_quota(&id, epoch, &data_dir, location.as_ref())
+            {
+                // degraded：从缓存移除，读写均拒绝；catalog 记录保留，
+                // 修复环境后重启即恢复。
+                self.roots
+                    .write()
+                    .map_err(|_| invalid_grant("root cache lock poisoned"))?
+                    .remove(&id);
+                degraded += 1;
+                afs_logging::error!(
+                    "root.reconcile.quota_degraded";
+                    "root_id" => ?id,
+                    "epoch" => epoch,
+                    "error" => error.to_string()
+                );
+            }
+        }
+        if degraded > 0 {
+            afs_logging::error!(
+                "root.reconcile.quota_degraded_summary";
+                "degraded" => degraded,
+                "total" => total
+            );
+        }
+        Ok(())
+    }
+
+    /// 5.3 单 workspace 的配额校验：对照 Meta 权威 limit 读回（verify）；
+    /// 不一致（账面漂移或环境未就绪）时重放完整门禁（apply + set +
+    /// verify）重设并记日志。卷级检查：limit 不得超过当前卷容量的
+    /// `quota_max_limit`。Meta 无 limit 记录（未启用配额期间创建的
+    /// workspace）或配额未启用时跳过；Meta epoch 已越过缓存代次（并发
+    /// 删除/重建中）时跳过，由删除/创建流程自行收口。
+    fn reconcile_root_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+        data_dir: &StoragePath,
+        location: Option<&RootLocation>,
+    ) -> Result<()> {
+        let Some(location) = location else {
+            return Ok(());
+        };
+        if location.epoch != epoch {
+            return Ok(());
+        }
+        let Some(limit) = location.quota_limit_bytes else {
+            return Ok(());
+        };
+        let quota = self
+            .quota
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if !quota.enforced {
+            return Ok(());
+        }
+        if limit > quota.max_limit_bytes {
+            return Err(Error::coded(
+                afs_error::IO_QUOTA_UPDATE_FAILED,
+                format!(
+                    "workspace quota limit {limit} bytes exceeds the volume capacity {} bytes",
+                    quota.max_limit_bytes
+                ),
+            ));
+        }
+        let path = self.disk.root_path().join(data_dir.as_path());
+        let projid = super::quota::projid_from_epoch(epoch)?;
+        match super::quota::verify(&path, projid, limit) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                // verify 失败无法区分"账面漂移"与"环境未就绪"：统一重放
+                // 完整门禁（幂等），成功即修复，失败由调用方标记 degraded。
+                self.enforce_quota_gate(data_dir, epoch, Some(limit))?;
+                afs_logging::warn!(
+                    "root.reconcile.quota_repaired";
+                    "root_id" => ?id,
+                    "epoch" => epoch,
+                    "verify_error" => error.to_string()
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// 删除回收（5.4）：移入 trash / 删除目录之前摘除该代次的配额账目
+    /// 并剥离目录的 project 归属（穿刺实证：mv 进 trash 不清账，账目残留
+    /// 会持续占用 projid 记录并触发泄漏告警）。未打标的目录（含配额未
+    /// 启用期间创建的 workspace）幂等跳过，不凭空创建配额记录。返回
+    /// `true` 表示确实执行了摘账；失败回滚的补偿由调用方按 Meta 权威
+    /// 记录幂等执行（N1），不依赖该标志。
+    fn release_workspace_quota(&self, data_dir: &StoragePath, epoch: u64) -> Result<bool> {
+        let path = self.disk.root_path().join(data_dir.as_path());
+        let projid = super::quota::projid_from_epoch(epoch)?;
+        super::quota::release_quota(&path, projid)
+    }
+
+    /// 删除失败路径上的配额补偿（B1/N1）：删除（remove_dir /
+    /// rename_to_trash）失败、workspace 恢复可用前，按 Meta 权威 limit
+    /// 幂等重放门禁——同时覆盖本次已摘账与前次失败重试时已摘账的半状态，
+    /// 回滚后的 workspace 必须仍然受限。补偿失败由调用方封闭准入，
+    /// 不得静默放行一个无配额可写的 workspace。
+    fn restore_workspace_quota(&self, record: &LocalRootRecord) -> Result<()> {
+        let Some(location) = self.meta.lookup_root(&record.id)? else {
+            return Err(Error::coded(
+                afs_error::IO_QUOTA_UPDATE_FAILED,
+                format!(
+                    "cannot restore quota after a failed delete: workspace {} \
+                     is missing its Meta record",
+                    record.id.0
+                ),
+            ));
+        };
+        if location.epoch != record.epoch {
+            return Err(Error::coded(
+                afs_error::IO_QUOTA_UPDATE_FAILED,
+                format!(
+                    "cannot restore quota after a failed delete: workspace {} \
+                     changed epoch ({}) while deleting epoch {}",
+                    record.id.0, location.epoch, record.epoch
+                ),
+            ));
+        }
+        // Meta 无 limit ⇒ 配额未启用（该 workspace 创建于配额关闭期间），
+        // 无可补偿；这也是调用方无条件幂等补偿的依据（N1）：补偿只在
+        // Meta 权威记录持有 limit 时进行。
+        let Some(limit) = location.quota_limit_bytes else {
+            return Ok(());
+        };
+        self.enforce_quota_gate(&record.data_dir, record.epoch, Some(limit))
+    }
+
+    /// 查询 workspace 的配额账面（Home 侧执行）。`None` 表示该
+    /// workspace 未启用配额；limit 以 Meta 记录为准，used 来自内核账目。
+    pub fn workspace_quota(
+        &self,
+        location: &RootLocation,
+    ) -> Result<Option<super::quota::QuotaState>> {
+        let Some(limit) = location.quota_limit_bytes else {
+            return Ok(None);
+        };
+        let projid = super::quota::projid_from_epoch(location.epoch)?;
+        let state = super::quota::read_state(self.disk.root_path(), projid)?;
+        Ok(Some(super::quota::QuotaState {
+            limit_bytes: limit,
+            used_bytes: state.used_bytes,
+        }))
+    }
+
+    /// 5.5 动态调额（Home 侧执行）：校验（0 < limit ≤ quota_max_limit）→
+    /// 内核 `set_limit` + `verify` → Meta 持久化 → 返回新账面。失败则 Meta
+    /// 不变（内核可能已生效新额度，由重启 reconcile 按 Meta 权威值收敛）。
+    /// 与创建/删除共用 workspace 锁，避免与删除/重建竞态。`None` 表示该
+    /// workspace 未启用配额。
+    pub fn update_workspace_quota(
+        &self,
+        location: &RootLocation,
+        limit: u64,
+    ) -> Result<Option<super::quota::QuotaState>> {
+        if location.quota_limit_bytes.is_none() {
+            // 未纳管的 workspace 不能凭 PUT 启用配额：门禁（打标）只在
+            // 创建/纳管路径发生，此处缺目录归属校验，必须拒绝。
+            return Err(Error::coded(
+                afs_error::NODE_VFS_NOT_FOUND,
+                "workspace has no disk quota to update",
+            ));
+        }
+        let quota = self
+            .quota
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if !quota.enforced {
+            return Err(Error::coded(
+                afs_error::IO_QUOTA_NOT_SUPPORTED,
+                "quota is not enforced on this Home",
+            ));
+        }
+        if limit == 0 {
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                "workspace quota limit must be positive",
+            ));
+        }
+        if limit > quota.max_limit_bytes {
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                format!(
+                    "workspace quota limit {limit} bytes exceeds the volume capacity {} bytes",
+                    quota.max_limit_bytes
+                ),
+            ));
+        }
+        let lock = self.workspace_lock(&location.id)?;
+        let _guard = lock
+            .lock()
+            .map_err(|_| invalid_grant("workspace lock poisoned"))?;
+        let root = self
+            .roots
+            .read()
+            .map_err(|_| invalid_grant("root cache lock poisoned"))?
+            .get(&location.id)
+            .cloned()
+            .ok_or_else(|| {
+                Error::coded(
+                    afs_error::NODE_OWNER_STALE_HANDLE,
+                    "workspace is offline on Home",
+                )
+            })?;
+        if root.epoch != location.epoch {
+            return Err(Error::coded(
+                afs_error::NODE_OWNER_STALE_HANDLE,
+                "workspace epoch changed",
+            ));
+        }
+        let path = self.disk.root_path().join(root.data_dir.as_path());
+        let projid = super::quota::projid_from_epoch(location.epoch)?;
+        super::quota::set_limit(&path, projid, limit)?;
+        super::quota::verify(&path, projid, limit)?;
+        self.meta
+            .update_root_quota(&location.id, location.epoch, limit)?;
+        let used_bytes = super::quota::read_state(&path, projid)?.used_bytes;
+        afs_logging::info!(
+            "ownerfs.quota.updated";
+            "root_id" => ?location.id,
+            "epoch" => location.epoch,
+            "limit_bytes" => limit,
+            "used_bytes" => used_bytes
+        );
+        Ok(Some(super::quota::QuotaState {
+            limit_bytes: limit,
+            used_bytes,
+        }))
     }
 
     /// B-side slow path: locate a root without granting file access.
@@ -2342,10 +2855,33 @@ impl RootManager {
 
         // 3. 决策点：内核原子判空后删除。只有 remove_dir 本身失败才回滚；它成功后的
         //    fsync 失败只影响持久性，目录已经不在了。
+        // 空目录删除同样先摘账（5.4）：目录自身块计在该 projid 账面上，
+        // remove_dir 前清账可让 qtree 记录随 dquot 释放消失。
+        // 摘账失败与 remove_dir 失败同等回滚（B2）：不留"Deleting 卡死"
+        // 的 workspace。remove_dir 失败时先补偿、后恢复准入（N1）：补偿
+        // 按 Meta 权威 limit 幂等重放门禁（无 limit ⇒ 无可补偿），同时
+        // 覆盖前次失败重试时已摘账的半状态；补偿失败置 Invalid 封闭准入，
+        // 由删除重试或重启 reconcile（偏差 15）收敛，不放行无配额可写
+        // 的 workspace。
+        if let Err(error) = self.release_workspace_quota(&record.data_dir, record.epoch) {
+            self.rollback_delete(&root)?;
+            return Err(error);
+        }
         match self.disk.remove_dir(&record.data_dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
+                if let Err(restore_error) = self.restore_workspace_quota(&record) {
+                    self.fence_root_after_failed_restore(&root);
+                    return Err(Error::coded(
+                        afs_error::IO_QUOTA_UPDATE_FAILED,
+                        format!(
+                            "quota restore after a failed delete of workspace {} \
+                             failed: {restore_error}",
+                            record.id.0
+                        ),
+                    ));
+                }
                 self.rollback_delete(&root)?;
                 return Err(Error::from(error));
             }
@@ -2417,6 +2953,17 @@ impl RootManager {
         })
     }
 
+    /// 补偿失败后的准入封闭（N1）：相位置 `Invalid`，既不再准入、也不可
+    /// 经 rollback_delete 复活；workspace 保持封闭，直至删除重试完成、
+    /// 或启动 reconcile（偏差 15）按 Meta 重新校验收敛。封闭失败只记日志：
+    /// 调用方已在上抛删除错误，准入控制仍以相位记录为准。
+    fn fence_root_after_failed_restore(&self, root: &LocalRoot) {
+        if let Err(error) = self.update_phase(root, |_| GrantPhase::Invalid) {
+            afs_logging::warn!("root.delete_root.fence_failed";
+                "root_id" => ?root.id, "error" => error.to_string());
+        }
+    }
+
     fn update_phase(
         &self,
         root: &LocalRoot,
@@ -2475,7 +3022,31 @@ impl RootManager {
                         "Meta root does not match the local Home epoch",
                     ));
                 }
-                self.rename_to_trash(&record)?;
+                // 摘账（5.4）在隔离 rename 之前完成；失败则 workspace 保持
+                // Live 可用，整个删除可重试。rename 失败同样保持 Live，但补偿
+                // 先于准入恢复（N1）：补偿按 Meta 权威 limit 幂等重放门禁（无
+                // limit ⇒ 无可补偿），同时覆盖前次失败重试时已摘账的半状态；
+                // 补偿失败置 Invalid 封闭准入，由删除重试或重启 reconcile
+                // （偏差 15）收敛，不放行无配额可写的 workspace。
+                self.release_workspace_quota(&record.data_dir, record.epoch)?;
+                if let Err(error) = self.rename_to_trash(&record) {
+                    if let Err(restore_error) = self.restore_workspace_quota(&record) {
+                        if let Ok(roots) = self.roots.read()
+                            && let Some(root) = roots.get(id).cloned()
+                        {
+                            self.fence_root_after_failed_restore(&root);
+                        }
+                        return Err(Error::coded(
+                            afs_error::IO_QUOTA_UPDATE_FAILED,
+                            format!(
+                                "quota restore after a failed delete of workspace {} \
+                                 failed: {restore_error}",
+                                record.id.0
+                            ),
+                        ));
+                    }
+                    return Err(error);
+                }
                 afs_logging::info!("root.delete_root.isolated"; "root_id" => ?id, "epoch" => record.epoch);
             }
             Placement::Isolated => {}
@@ -3328,6 +3899,7 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::node::storage::FileStore;
+    use crate::node::vfs::ownerfs::quota;
     use std::os::unix::fs::MetadataExt;
 
     /// The outlet mirror republishes `/public/<name>` by decoding the id, so
@@ -3447,6 +4019,7 @@ mod tests {
         disk.sync_root().unwrap();
         let id = RootId("job-42".into());
         let prepared = PreparedRoot {
+            quota_limit_bytes: None,
             reservation: RootReservation {
                 id: id.clone(),
                 epoch: 1,
@@ -3514,6 +4087,7 @@ mod tests {
         disk.sync_root().unwrap();
         let id = RootId("job-42".into());
         let prepared = PreparedRoot {
+            quota_limit_bytes: None,
             reservation: RootReservation {
                 id: id.clone(),
                 epoch: 1,
@@ -3807,6 +4381,7 @@ mod tests {
         disk.sync_root().unwrap();
         let id = RootId("job-42".into());
         let prepared = PreparedRoot {
+            quota_limit_bytes: None,
             reservation: RootReservation {
                 id: id.clone(),
                 epoch: 1,
@@ -4020,6 +4595,7 @@ mod tests {
         disk.sync_root().unwrap();
         let id = RootId("job-42".into());
         let prepared = PreparedRoot {
+            quota_limit_bytes: None,
             reservation: RootReservation {
                 id: id.clone(),
                 epoch: 1,
@@ -4118,6 +4694,10 @@ mod tests {
         tombstones: Vec<RootTombstoneState>,
         fail_clear: bool,
         fail_mark: bool,
+        /// Meta 权威 limit：activate 时落入 RootLocation。
+        active_limit: Option<u64>,
+        /// 注入 `lookup_root` 失败（M3：reconcile 隔离回归）。
+        fail_lookup: Option<RootId>,
     }
 
     #[derive(Default)]
@@ -4170,7 +4750,11 @@ mod tests {
             let reservation = prepared.reservation();
             assert_eq!(state.pending.as_ref(), Some(reservation));
             state.pending = None;
+            // 镜像真实 Meta：activate 事务把 prepared 的配额限制持久化进
+            // active location（owner_roots.rs activate_root txn）。
+            state.active_limit = prepared.quota_limit_bytes();
             state.active = Some(RootLocation {
+                quota_limit_bytes: state.active_limit,
                 id: reservation.id.clone(),
                 epoch: reservation.epoch,
                 home_node_id: reservation.home_node_id.clone(),
@@ -4191,6 +4775,19 @@ mod tests {
                 return Err(invalid_grant("stale abort"));
             }
             state.pending = None;
+            Ok(())
+        }
+
+        fn update_root_quota(&self, id: &RootId, epoch: u64, limit: u64) -> Result<()> {
+            let mut state = self.0.lock().unwrap();
+            let Some(active) = state.active.as_ref() else {
+                return Err(invalid_grant("quota update without an active root"));
+            };
+            if active.id != *id || active.epoch != epoch {
+                return Err(invalid_grant("quota update on a stale root"));
+            }
+            state.active_limit = Some(limit);
+            state.active.as_mut().unwrap().quota_limit_bytes = Some(limit);
             Ok(())
         }
 
@@ -4248,13 +4845,11 @@ mod tests {
         }
 
         fn lookup_root(&self, id: &RootId) -> Result<Option<RootLocation>> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .active
-                .clone()
-                .filter(|root| &root.id == id))
+            let state = self.0.lock().unwrap();
+            if state.fail_lookup.as_ref() == Some(id) {
+                return Err(unavailable_grant("injected lookup failure"));
+            }
+            Ok(state.active.clone().filter(|root| &root.id == id))
         }
 
         fn lookup_root_state(&self, id: &RootId) -> Result<RootLookupState> {
@@ -4718,6 +5313,7 @@ mod tests {
                 "node-a",
                 &reservation,
                 &RootCreateParams {
+                    quota_limit_bytes: None,
                     name: b"job".to_vec(),
                     uid: owner.uid(),
                     gid: owner.gid(),
@@ -4929,6 +5525,7 @@ mod tests {
         .unwrap();
         // Meta 在启动后才发现这个 root（例如对端刚刚登记）；扫描仍必须让路。
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 9,
             home_node_id: "node-a".into(),
@@ -4988,6 +5585,7 @@ mod tests {
         let manager =
             RootManager::open("node-a".into(), "old-session".into(), meta.clone(), disk).unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 4,
             home_node_id: "node-b".into(),
@@ -5200,6 +5798,449 @@ mod tests {
         }
     }
 
+    /// 5.2 存量纳管 fail-closed：卷不支持 project quota 时 adoption 失败
+    /// 关闭——不产生"无配额的纳管 workspace"，业务目录原地保留（环境就绪
+    /// 后重启重试，apply_project 幂等收敛），Meta 预留被 abort。
+    #[test]
+    fn adopt_fails_closed_when_project_quota_is_unsupported() {
+        let temp = tempfile::tempdir().unwrap();
+        // M17：显式声明"本卷无 prjquota"前提。若宿主卷真支持配额
+        // （如开启 prjquota 的 CI），"失败关闭"断言不成立，跳过——
+        // 成功语义由 gated 用例 adopt_adopts_pre_existing_roots_on_a_quota_volume
+        // 覆盖，不再反向断言失败。
+        if quota::project_quota_supported(temp.path()) {
+            eprintln!("skipping: the test volume supports project quota");
+            return;
+        }
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        std::fs::create_dir(temp.path().join("alice")).unwrap();
+        std::fs::write(temp.path().join("alice/marker.txt"), b"old").unwrap();
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+        });
+        let summary = manager.adopt_pre_existing_roots();
+        assert_eq!(summary.adopted, 0);
+        assert_eq!(summary.failed, 1);
+        let id = root_id_from_name(OsStr::new("alice")).unwrap();
+        assert!(meta.lookup_root(&id).unwrap().is_none());
+        assert!(meta.0.lock().unwrap().pending.is_none());
+        // 存量数据原地完整保留，纳管重试幂等。
+        assert_eq!(
+            std::fs::read(temp.path().join("alice/marker.txt")).unwrap(),
+            b"old"
+        );
+    }
+
+    /// gated 用例的配额清理守卫（m7）：断言失败 panic 也保证 zero+strip，
+    /// 不在共享 prjquota 卷上残留账目。
+    struct GatedQuotaCleanup {
+        volume: std::path::PathBuf,
+        dir: std::path::PathBuf,
+        projid: u32,
+    }
+
+    impl Drop for GatedQuotaCleanup {
+        fn drop(&mut self) {
+            let _ = quota::zero_limit(&self.volume, self.projid);
+            let _ = quota::strip_project(&self.dir);
+        }
+    }
+
+    /// 5.2/UC12 存量纳管成功分支（gated 真机 prjquota 卷）：既有数据
+    /// 目录被递归打标 + 设默认额度 + verify；纳管后 `used` 计入既有数据
+    /// 的真实占用，存量内容完整。需要 `AFS_QUOTA_TEST_DIR`。
+    #[test]
+    fn adopt_adopts_pre_existing_roots_on_a_quota_volume() {
+        let Ok(dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let base = tempfile::tempdir_in(dir).unwrap();
+        let temp = base.path();
+        let disk = Arc::new(LocalFs::open(temp).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        std::fs::create_dir(temp.join("alice")).unwrap();
+        std::fs::create_dir(temp.join("alice/sub")).unwrap();
+        std::fs::write(temp.join("alice/marker.txt"), b"old").unwrap();
+        // 既有数据：512 KiB 真实占用（纳管后账面必须计入）。
+        std::fs::write(temp.join("alice/sub/blob"), vec![0u8; 512 * 1024]).unwrap();
+        // panic 兜底清理（m7）：纳管预留 epoch 为 1。
+        let _quota_cleanup = GatedQuotaCleanup {
+            volume: temp.to_path_buf(),
+            dir: temp.join("alice"),
+            projid: quota::projid_from_epoch(1).unwrap(),
+        };
+
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+        });
+        let summary = manager.adopt_pre_existing_roots();
+        assert_eq!(summary.adopted, 1, "quota volume must adopt: {summary:?}");
+        assert_eq!(summary.failed, 0, "quota volume must adopt: {summary:?}");
+
+        let id = root_id_from_name(OsStr::new("alice")).unwrap();
+        let location = meta
+            .lookup_root(&id)
+            .unwrap()
+            .expect("adopted root is active");
+        assert_eq!(location.quota_limit_bytes, Some(1 << 20));
+        // UC12：纳管后用量 = 既有数据真实占用（含目录块），存量完整。
+        let state = manager.workspace_quota(&location).unwrap().unwrap();
+        assert_eq!(state.limit_bytes, 1 << 20);
+        assert!(
+            state.used_bytes >= 512 * 1024,
+            "adopted usage must count existing data: {state:?}"
+        );
+        assert!(
+            state.used_bytes < 1 << 20,
+            "adopted usage must stay below the default limit: {state:?}"
+        );
+        assert_eq!(
+            std::fs::read(temp.join("alice/marker.txt")).unwrap(),
+            b"old"
+        );
+        // 清理：剥归属 + 清账（gated 共享卷不留残留）。
+        let projid = crate::node::vfs::ownerfs::quota::projid_from_epoch(location.epoch).unwrap();
+        crate::node::vfs::ownerfs::quota::zero_limit(temp, projid).unwrap();
+        crate::node::vfs::ownerfs::quota::strip_project(&temp.join("alice")).unwrap();
+    }
+
+    /// 5.4 删除回收：配额启用前创建的 workspace（目录未打标）在配额启用
+    /// 后删除不受影响——未打标目录幂等跳过摘账，隔离照常完成。
+    #[test]
+    fn delete_of_unlabeled_workspace_skips_quota_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        let (id, path) = prepared_job(&manager, temp.path());
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+        });
+        manager
+            .delete_root_with(&id, Some(1), true, || Ok(()), || Ok(()))
+            .unwrap();
+        assert!(!path.exists());
+        let trash = temp
+            .path()
+            .join(TRASH_DIR)
+            .join(trash_name(&id, 1).unwrap().as_path());
+        assert_eq!(std::fs::read(trash.join("payload")).unwrap(), b"a");
+        assert_eq!(meta.tombstones().len(), 1);
+    }
+
+    /// 5.3 重启配额 reconcile：Meta 持有权威 limit 而卷不支持 project
+    /// quota（verify 失败且门禁重放也失败）时该 workspace degraded——从
+    /// 授权缓存移除（读写均拒绝）；Meta active 保留，环境修复后重启
+    /// 即恢复。
+    #[test]
+    fn startup_quota_reconcile_degrades_workspace_when_kernel_gate_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+
+        // workspace "job"：Meta 权威 limit 1 MiB。
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        std::fs::create_dir(temp.path().join("job")).unwrap();
+        LocalFsRootCatalog::new(disk.clone())
+            .lock_and_open()
+            .unwrap()
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: OsString::from_vec(b"job".to_vec()),
+                epoch: 1,
+                data_dir: root_data_dir(OsStr::new("job"), 1).unwrap(),
+                local_prepare_id: "prepare-1:old-session".into(),
+                adopted: false,
+            })
+            .unwrap();
+        {
+            let mut state = meta.0.lock().unwrap();
+            state.active = Some(RootLocation {
+                id: id.clone(),
+                epoch: 1,
+                home_node_id: "node-a".into(),
+                home_session_id: "old-session".into(),
+                quota_limit_bytes: Some(1 << 20),
+            });
+            state.active_prepare_id = Some("prepare-1:old-session".into());
+        }
+
+        let manager =
+            RootManager::open("node-a".into(), "old-session".into(), meta.clone(), disk).unwrap();
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+        });
+        manager.reconcile_quota_on_startup().unwrap();
+
+        assert!(manager.cached_local_roots().unwrap().is_empty());
+        assert!(
+            meta.lookup_root(&id).unwrap().is_some(),
+            "degraded workspace keeps its Meta record"
+        );
+        assert!(manager.enter_root(&id, RootRight::Read).is_err());
+    }
+
+    /// M3：reconcile 期间 Meta `lookup_root` 失败（瞬时 RPC 故障等）只降级
+    /// 该 workspace，不得用 `?` 中止其余 workspace 的启动。回归：修复前
+    /// 单个 lookup 失败会让整个启动失败。
+    #[test]
+    fn startup_quota_reconcile_degrades_workspace_when_meta_lookup_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        std::fs::create_dir(temp.path().join("job")).unwrap();
+        LocalFsRootCatalog::new(disk.clone())
+            .lock_and_open()
+            .unwrap()
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: OsString::from_vec(b"job".to_vec()),
+                epoch: 1,
+                data_dir: root_data_dir(OsStr::new("job"), 1).unwrap(),
+                local_prepare_id: "prepare-1:old-session".into(),
+                adopted: false,
+            })
+            .unwrap();
+        {
+            let mut state = meta.0.lock().unwrap();
+            state.active = Some(RootLocation {
+                id: id.clone(),
+                epoch: 1,
+                home_node_id: "node-a".into(),
+                home_session_id: "old-session".into(),
+                quota_limit_bytes: Some(1 << 20),
+            });
+            state.active_prepare_id = Some("prepare-1:old-session".into());
+        }
+
+        let manager =
+            RootManager::open("node-a".into(), "old-session".into(), meta.clone(), disk).unwrap();
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+        // 打开注入开关：reconcile 期间的 lookup 一律失败。
+        meta.0.lock().unwrap().fail_lookup = Some(id.clone());
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+        });
+        // 回归断言：lookup 失败不再把错误抛出启动流程。
+        manager.reconcile_quota_on_startup().unwrap();
+
+        assert!(manager.cached_local_roots().unwrap().is_empty());
+        assert!(
+            meta.0.lock().unwrap().active.is_some(),
+            "degraded workspace keeps its Meta record"
+        );
+        assert!(manager.enter_root(&id, RootRight::Read).is_err());
+    }
+
+    /// B4：注入前自洽校验——默认额度超过卷容量推导上限时启动即失败
+    /// （否则缺省 create 与存量 adopt 全部运行期 400）；未启用配额时
+    /// 不校验数值。
+    #[test]
+    fn quota_settings_validate_rejects_default_above_max() {
+        QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+        }
+        .validate()
+        .unwrap();
+        let err = QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 3 << 20,
+            max_limit_bytes: 2 << 20,
+        }
+        .validate()
+        .unwrap_err();
+        assert_eq!(err.code(), afs_error::CONFIG_INVALID);
+        QuotaSettings {
+            enforced: false,
+            default_limit_bytes: 3 << 20,
+            max_limit_bytes: 2 << 20,
+        }
+        .validate()
+        .unwrap();
+    }
+
+    /// 5.5 动态调额 fail-closed：边界校验先行（0 / 超上限 / 未纳管均拒绝
+    /// 且不触碰内核与 Meta）；无 prjquota 的环境（普通 tempdir）下内核
+    /// `set_limit`/`verify` 失败，Meta 权威 limit 不变（内核失败先于持
+    /// 久化）。设置 `AFS_QUOTA_TEST_DIR`（指向 prjquota 卷）时同一测试
+    /// 走成功分支：先打标模拟已纳管，断言 set+verify+Meta 落账与幂等再调。
+    #[test]
+    fn update_workspace_quota_fails_closed_when_kernel_quota_is_unsupported() {
+        // gated（真机 prjquota 卷）时 disk 根落在卷内；否则普通 tempdir。
+        let base = match std::env::var("AFS_QUOTA_TEST_DIR") {
+            Ok(dir) => tempfile::tempdir_in(dir).unwrap(),
+            Err(_) => tempfile::tempdir().unwrap(),
+        };
+        let temp = base.path();
+        let disk = Arc::new(LocalFs::open(temp).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+
+        // workspace "job"：Meta 权威 limit 1 MiB（已纳管）。
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        std::fs::create_dir(temp.join("job")).unwrap();
+        LocalFsRootCatalog::new(disk.clone())
+            .lock_and_open()
+            .unwrap()
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: OsString::from_vec(b"job".to_vec()),
+                epoch: 1,
+                data_dir: root_data_dir(OsStr::new("job"), 1).unwrap(),
+                local_prepare_id: "prepare-1:old-session".into(),
+                adopted: false,
+            })
+            .unwrap();
+        {
+            let mut state = meta.0.lock().unwrap();
+            state.active = Some(RootLocation {
+                id: id.clone(),
+                epoch: 1,
+                home_node_id: "node-a".into(),
+                home_session_id: "old-session".into(),
+                quota_limit_bytes: Some(1 << 20),
+            });
+            state.active_prepare_id = Some("prepare-1:old-session".into());
+        }
+
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+        });
+        let location = meta.lookup_root(&id).unwrap().unwrap();
+
+        // 0 限额：参数校验先行，不触碰内核与 Meta。
+        assert_eq!(
+            manager
+                .update_workspace_quota(&location, 0)
+                .unwrap_err()
+                .code(),
+            afs_error::CLIENT_ARGUMENT_INVALID
+        );
+        // 超过卷上限（含 statvfs 推导的 max；等于上限是合法值）。
+        assert_eq!(
+            manager
+                .update_workspace_quota(&location, (2 << 20) + 1)
+                .unwrap_err()
+                .code(),
+            afs_error::CLIENT_ARGUMENT_INVALID
+        );
+        // 未纳管（无配额）的 workspace 不能凭 update 补启用。
+        let mut unmanaged = location.clone();
+        unmanaged.quota_limit_bytes = None;
+        assert_eq!(
+            manager
+                .update_workspace_quota(&unmanaged, 1 << 20)
+                .unwrap_err()
+                .code(),
+            afs_error::NODE_VFS_NOT_FOUND
+        );
+        // 边界校验通过后走内核。gated（真机 prjquota 卷）时先打标模拟
+        // 已纳管，断言 set+verify+Meta 落账的完整成功链与幂等再调；普通
+        // tempdir 下（无 prjquota 或目录未打标）任一步失败，Meta 权威
+        // limit 必须保持 1 MiB 不变（失败先于持久化）。
+        let gated = std::env::var("AFS_QUOTA_TEST_DIR").is_ok();
+        let projid = crate::node::vfs::ownerfs::quota::projid_from_epoch(1).unwrap();
+        if gated {
+            crate::node::vfs::ownerfs::quota::apply_project(&temp.join("job"), projid).unwrap();
+        }
+        let result = manager.update_workspace_quota(&location, 1536 * 1024);
+        if gated {
+            // 5.5 成功路径：内核生效 + 读回校验 + Meta 落账 + 新账面返回。
+            let state = result.expect("gated quota update must succeed").unwrap();
+            assert_eq!(state.limit_bytes, 1536 * 1024);
+            assert!(
+                state.used_bytes <= 8 * 1024,
+                "fresh dir bookkeeping only: {state:?}"
+            );
+            assert_eq!(
+                meta.lookup_root(&id).unwrap().unwrap().quota_limit_bytes,
+                Some(1536 * 1024)
+            );
+            // 幂等再调（调回 1 MiB）：账面与 Meta 同步收敛。
+            let state = manager
+                .update_workspace_quota(&location, 1 << 20)
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.limit_bytes, 1 << 20);
+            assert_eq!(
+                meta.lookup_root(&id).unwrap().unwrap().quota_limit_bytes,
+                Some(1 << 20)
+            );
+            // 清理共享卷上的账目与归属（不留 projid 100000 残留）。
+            crate::node::vfs::ownerfs::quota::zero_limit(temp, projid).unwrap();
+            crate::node::vfs::ownerfs::quota::strip_project(&temp.join("job")).unwrap();
+        } else {
+            match result {
+                Err(error) => {
+                    assert!(
+                        matches!(
+                            error.code(),
+                            afs_error::IO_QUOTA_NOT_SUPPORTED | afs_error::IO_QUOTA_UPDATE_FAILED
+                        ),
+                        "unexpected quota update failure code {}",
+                        error.code()
+                    );
+                    assert_eq!(
+                        meta.lookup_root(&id).unwrap().unwrap().quota_limit_bytes,
+                        Some(1 << 20),
+                        "Meta limit must stay unchanged when the kernel rejects the update"
+                    );
+                }
+                Ok(_) => {
+                    // 打标成功但 verify 语义外的意外成功（不应发生）。
+                    assert_eq!(
+                        meta.lookup_root(&id).unwrap().unwrap().quota_limit_bytes,
+                        Some(1536 * 1024)
+                    );
+                }
+            }
+        }
+    }
+
     fn prepared_job(manager: &RootManager, root: &std::path::Path) -> (RootId, std::path::PathBuf) {
         let owner = std::fs::metadata(root).unwrap();
         let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
@@ -5208,6 +6249,7 @@ mod tests {
                 "node-a",
                 &reservation,
                 &RootCreateParams {
+                    quota_limit_bytes: None,
                     name: b"job".to_vec(),
                     uid: owner.uid(),
                     gid: owner.gid(),
@@ -5421,6 +6463,7 @@ mod tests {
         .unwrap();
         let owner = std::fs::metadata(temp.path()).unwrap();
         let params = RootCreateParams {
+            quota_limit_bytes: None,
             name: b"job".to_vec(),
             uid: owner.uid(),
             gid: owner.gid(),
@@ -5464,6 +6507,7 @@ mod tests {
         .unwrap();
         let owner = std::fs::metadata(temp.path()).unwrap();
         let params = RootCreateParams {
+            quota_limit_bytes: None,
             name: b"job".to_vec(),
             uid: owner.uid(),
             gid: owner.gid(),
@@ -5635,6 +6679,7 @@ mod tests {
                 "node-a",
                 &reservation,
                 &RootCreateParams {
+                    quota_limit_bytes: None,
                     name: b"job".to_vec(),
                     uid: owner.uid(),
                     gid: owner.gid(),
@@ -5698,6 +6743,7 @@ mod tests {
                 "node-a",
                 &reservation,
                 &RootCreateParams {
+                    quota_limit_bytes: None,
                     name: b"alice".to_vec(),
                     uid: owner.uid(),
                     gid: owner.gid(),
@@ -5762,6 +6808,7 @@ mod tests {
                 "node-a",
                 &reservation,
                 &RootCreateParams {
+                    quota_limit_bytes: None,
                     name: b"alice".to_vec(),
                     uid: owner.uid(),
                     gid: owner.gid(),
@@ -5821,6 +6868,7 @@ mod tests {
                 "node-a",
                 &reservation,
                 &RootCreateParams {
+                    quota_limit_bytes: None,
                     name: b"job".to_vec(),
                     uid: owner.uid(),
                     gid: owner.gid(),
@@ -5845,6 +6893,7 @@ mod tests {
         let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
         let meta = Arc::new(RecoveryMeta::default());
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: root_id_from_name(OsStr::new("job")).unwrap(),
             epoch: 1,
             home_node_id: "node-a".into(),
@@ -5888,6 +6937,7 @@ mod tests {
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 1,
             home_node_id: "node-a".into(),
@@ -5994,6 +7044,7 @@ mod tests {
             disk.mkdir(&data_dir, 0o700).unwrap();
             disk.sync_root().unwrap();
             meta.0.lock().unwrap().active = Some(RootLocation {
+                quota_limit_bytes: None,
                 id: id.clone(),
                 epoch: 1,
                 home_node_id: "node-a".into(),
@@ -6043,6 +7094,7 @@ mod tests {
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 1,
             home_node_id: "node-a".into(),
@@ -6112,6 +7164,230 @@ mod tests {
         assert!(locked.scan_roots().unwrap().is_empty());
     }
 
+    /// B2 回归：摘账失败与 remove_dir 失败同等回滚——不留"卡在 Deleting、
+    /// enter_root 被拒"的死 workspace。用 unix domain socket 顶替业务目录，
+    /// open(2) 对 socket 返回 ENXIO，摘账第一步 fsxattr 读取必然失败。
+    /// 修复前摘账错误直接上抛，相位停在 Deleting。
+    #[test]
+    fn delete_root_rolls_back_when_quota_release_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let name = OsStr::new("job");
+        let id = root_id_from_name(name).unwrap();
+        let data_dir = root_data_dir(name, 1).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: Some(1 << 20),
+            id: id.clone(),
+            epoch: 1,
+            home_node_id: "node-a".into(),
+            home_session_id: "session-a".into(),
+        });
+        meta.0.lock().unwrap().active_prepare_id = Some("prepare-1:session-a".into());
+        let catalog = LocalFsRootCatalog::new(disk.clone());
+        let locked = catalog.lock_and_open().unwrap();
+        locked
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: name.into(),
+                epoch: 1,
+                data_dir: data_dir.clone(),
+                local_prepare_id: "prepare-1:session-a".into(),
+                adopted: false,
+            })
+            .unwrap();
+        drop(locked);
+
+        let manager = RootManager::open(
+            "node-a".into(),
+            "session-a".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+
+        // 顶替业务目录：摘账必然失败，且失败点是 IO_OTHER 而非配额语义。
+        std::fs::remove_dir(temp.path().join(data_dir.as_path())).unwrap();
+        let socket =
+            std::os::unix::net::UnixListener::bind(temp.path().join(data_dir.as_path())).unwrap();
+
+        let err = manager.delete_root(&id, None).unwrap_err();
+        assert_eq!(err.code(), afs_error::IO_OTHER);
+        // 回滚生效：Meta 未下线、缓存保留、授权恢复可用。
+        assert!(meta.0.lock().unwrap().active.is_some());
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+        assert!(manager.enter_root(&id, RootRight::Lookup).is_ok());
+
+        drop(manager);
+        let locked = LocalFsRootCatalog::new(disk.clone())
+            .lock_and_open()
+            .unwrap();
+        assert_eq!(locked.scan_roots().unwrap().len(), 1);
+        drop(locked);
+
+        // 排除阻塞后重试，删除完成。重建业务目录：启动 reconcile 会把物理
+        // 目录缺失的 root 当 zombie 清掉，这里保持目录在位以走真实删除路径
+        // （无 projid → 不摘账，remove_dir 成功）。
+        drop(socket);
+        std::fs::remove_file(temp.path().join(data_dir.as_path())).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        let manager = RootManager::open(
+            "node-a".into(),
+            "session-a".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        manager.delete_root(&id, None).unwrap();
+        assert!(manager.cached_local_roots().unwrap().is_empty());
+        assert!(meta.0.lock().unwrap().active.is_none());
+    }
+
+    /// N1 回归：remove_dir 失败且配额补偿失败（tempdir 无 prjquota，门禁
+    /// 不可执行）时，准入必须先被封闭——修复前先 rollback_delete 再补偿，
+    /// 补偿一失败就已经放行了无配额可写的 workspace。封闭后（相位置
+    /// Invalid）enter_root 被拒；排除失败条件后重试删除仍收敛。
+    #[test]
+    fn delete_root_fences_admission_when_quota_restore_fails() {
+        if quota::project_quota_supported(&std::env::temp_dir()) {
+            // prjquota 宿主上门禁可执行、补偿会成功，该场景由 gated 的
+            // delete_root_restores_quota_when_remove_dir_fails 覆盖。
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let name = OsStr::new("job");
+        let id = root_id_from_name(name).unwrap();
+        let data_dir = root_data_dir(name, 1).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: Some(1 << 20),
+            id: id.clone(),
+            epoch: 1,
+            home_node_id: "node-a".into(),
+            home_session_id: "session-a".into(),
+        });
+        meta.0.lock().unwrap().active_prepare_id = Some("prepare-1:session-a".into());
+        let catalog = LocalFsRootCatalog::new(disk.clone());
+        let locked = catalog.lock_and_open().unwrap();
+        locked
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: name.into(),
+                epoch: 1,
+                data_dir: data_dir.clone(),
+                local_prepare_id: "prepare-1:session-a".into(),
+                adopted: false,
+            })
+            .unwrap();
+        drop(locked);
+
+        let manager = RootManager::open(
+            "node-a".into(),
+            "session-a".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+        std::fs::write(temp.path().join(data_dir.as_path()).join("payload"), b"x").unwrap();
+
+        // remove_dir ENOTEMPTY → 补偿在 tempdir 上必然失败 → 上抛
+        // IO_QUOTA_UPDATE_FAILED，且准入被封闭（不恢复 Active）。
+        let err = manager.delete_root(&id, None).unwrap_err();
+        assert_eq!(err.code(), afs_error::IO_QUOTA_UPDATE_FAILED);
+        assert!(manager.enter_root(&id, RootRight::Lookup).is_err());
+        assert!(meta.0.lock().unwrap().active.is_some());
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+
+        // 封闭不影响删除收敛：排除非空条件后重试删除照常完成。
+        std::fs::remove_file(temp.path().join(data_dir.as_path()).join("payload")).unwrap();
+        manager.delete_root(&id, None).unwrap();
+        assert!(manager.cached_local_roots().unwrap().is_empty());
+        assert!(meta.0.lock().unwrap().active.is_none());
+        assert!(!temp.path().join(data_dir.as_path()).exists());
+    }
+
+    /// B1 回归（gated prjquota 卷）：已摘账后 remove_dir 失败（非空目录
+    /// ENOTEMPTY）回滚时，必须重放门禁恢复刚摘除的配额——回滚后的
+    /// workspace 仍然受限。需要 `AFS_QUOTA_TEST_DIR`（真机 prjquota 卷）。
+    #[test]
+    fn delete_root_restores_quota_when_remove_dir_fails_on_quota_volume() {
+        let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            // 普通 tempdir 无法真实打标，交给 gated 环境验证。
+            return;
+        };
+        let base = tempfile::tempdir_in(quota_dir).unwrap();
+        let temp = base.path();
+        let disk = Arc::new(LocalFs::open(temp).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let name = OsStr::new("job");
+        // epoch 2：projid 100001，与 adopt 纳管用例（epoch 1 → 100000）
+        // 在共享 gated 卷上互不干扰（m7）。
+        let id = root_id_from_name(name).unwrap();
+        let data_dir = root_data_dir(name, 2).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: Some(1 << 20),
+            id: id.clone(),
+            epoch: 2,
+            home_node_id: "node-a".into(),
+            home_session_id: "session-a".into(),
+        });
+        meta.0.lock().unwrap().active_prepare_id = Some("prepare-2:session-a".into());
+        let catalog = LocalFsRootCatalog::new(disk.clone());
+        let locked = catalog.lock_and_open().unwrap();
+        locked
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: name.into(),
+                epoch: 2,
+                data_dir: data_dir.clone(),
+                local_prepare_id: "prepare-2:session-a".into(),
+                adopted: false,
+            })
+            .unwrap();
+        drop(locked);
+
+        let manager = RootManager::open(
+            "node-a".into(),
+            "session-a".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+
+        // 手工打标 + 设额（模拟已纳管），确认门禁在账。
+        let workspace_path = temp.join(data_dir.as_path());
+        let projid = quota::projid_from_epoch(2).unwrap();
+        quota::apply_project(&workspace_path, projid).unwrap();
+        quota::set_limit(temp, projid, 1 << 20).unwrap();
+        quota::verify(&workspace_path, projid, 1 << 20).unwrap();
+
+        // 非空目录：remove_dir 必然 ENOTEMPTY，回滚必须补偿配额。
+        std::fs::write(workspace_path.join("payload"), b"x").unwrap();
+        let err = manager.delete_root(&id, None).unwrap_err();
+        assert_eq!(err.code(), afs_error::IO_DIRECTORY_NOT_EMPTY);
+
+        // 补偿生效：内核账面 limit 恢复，workspace 可用且仍然受限。
+        let state = quota::read_state(temp, projid).unwrap();
+        assert_eq!(state.limit_bytes, 1 << 20);
+        assert!(manager.enter_root(&id, RootRight::Lookup).is_ok());
+
+        // 清理打标与配额，交还干净的卷。
+        quota::zero_limit(temp, projid).unwrap();
+        quota::strip_project(&workspace_path).unwrap();
+        std::fs::remove_file(workspace_path.join("payload")).unwrap();
+    }
+
     /// 删除期间收到 Meta 撤销：回滚不能把已撤销的授权恢复成可用。
     #[test]
     fn delete_rollback_keeps_grant_revoked_during_delete_invalid() {
@@ -6124,6 +7400,7 @@ mod tests {
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 1,
             home_node_id: "node-a".into(),
@@ -6213,6 +7490,7 @@ mod tests {
         {
             let mut state = meta.0.lock().unwrap();
             state.active = Some(RootLocation {
+                quota_limit_bytes: None,
                 id: id.clone(),
                 epoch: 1,
                 home_node_id: "node-a".into(),
@@ -6243,6 +7521,7 @@ mod tests {
             requester_session_id: "session-b".into(),
         };
         let params = RootCreateParams {
+            quota_limit_bytes: None,
             name: b"workspace".to_vec(),
             uid: std::fs::metadata(temp.path()).unwrap().uid(),
             gid: std::fs::metadata(temp.path()).unwrap().gid(),
@@ -6277,6 +7556,7 @@ mod tests {
         {
             let mut state = meta.0.lock().unwrap();
             state.active = Some(RootLocation {
+                quota_limit_bytes: None,
                 id: healthy.clone(),
                 epoch: 1,
                 home_node_id: "node-a".into(),
@@ -6315,6 +7595,7 @@ mod tests {
             {
                 let mut state = meta.0.lock().unwrap();
                 state.active = Some(RootLocation {
+                    quota_limit_bytes: None,
                     id: id.clone(),
                     epoch: 1,
                     home_node_id: "node-a".into(),
@@ -6352,6 +7633,7 @@ mod tests {
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 1,
             home_node_id: "node-a".into(),
@@ -6427,6 +7709,7 @@ mod tests {
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 1,
             home_node_id: "node-a".into(),
@@ -6481,6 +7764,7 @@ mod tests {
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 1,
             home_node_id: "node-a".into(),
@@ -6509,6 +7793,7 @@ mod tests {
         )
         .unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 2,
             home_node_id: "node-a".into(),
@@ -6547,6 +7832,7 @@ mod tests {
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 1,
             home_node_id: "node-a".into(),
@@ -6625,6 +7911,7 @@ mod tests {
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: id.clone(),
             epoch: 1,
             home_node_id: "node-a".into(),

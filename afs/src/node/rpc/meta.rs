@@ -24,7 +24,7 @@ use afs_protocol::meta::{
     AbortRootRequest, AcquireRootRequest, ActivateRootRequest, DeactivateRootRequest,
     ListActiveOutletRootsRequest, ListOwnerRootsRequest, LookupNodeRequest, LookupRootRequest,
     PollRootCommandBatchRequest, RecoverRootRequest, ReserveConflictPolicy, ReserveRootRequest,
-    ValidateRootAccessRequest, owner_roots_client::OwnerRootsClient,
+    UpdateRootQuotaRequest, ValidateRootAccessRequest, owner_roots_client::OwnerRootsClient,
 };
 use afs_protocol::meta::{
     MetaBackendPersistence, PingRequest, RegisterNodeReply, RegisterNodeRequest,
@@ -401,6 +401,7 @@ impl RootMeta for GrpcRootMeta {
                 epoch: value.root_epoch,
                 home_node_id: value.home_node_id,
                 home_session_id: value.home_session_id,
+                quota_limit_bytes: (value.quota_limit_bytes > 0).then_some(value.quota_limit_bytes),
             })
         } else {
             None
@@ -420,6 +421,8 @@ impl RootMeta for GrpcRootMeta {
                 local_prepare_id: prepared.local_prepare_id().to_owned(),
                 parent_fsync_generation: prepared.parent_fsync_generation(),
                 parent_fsync_complete: true,
+                // 门禁已生效的硬配额随激活写入 Meta；0 表示未启用。
+                quota_limit_bytes: prepared.quota_limit_bytes().unwrap_or(0),
             }))?
             .into_inner();
         grant_from_wire(required(reply.access, "ActivateRoot.access")?)
@@ -460,6 +463,19 @@ impl RootMeta for GrpcRootMeta {
             home_session_id: session_id.to_owned(),
             reason: "root directory deleted".into(),
             retain_tombstone,
+        }))?;
+        Ok(())
+    }
+
+    fn update_root_quota(&self, id: &RootId, epoch: u64, limit: u64) -> Result<()> {
+        let mut client = self.client();
+        self.run(client.update_root_quota(UpdateRootQuotaRequest {
+            request_id: self.request_id(),
+            root_id: id.0.clone(),
+            root_epoch: epoch,
+            home_node_id: self.node_id.clone(),
+            home_session_id: self.session_id.clone(),
+            quota_limit_bytes: limit,
         }))?;
         Ok(())
     }
@@ -513,6 +529,7 @@ impl RootMeta for GrpcRootMeta {
             epoch: value.root_epoch,
             home_node_id: value.home_node_id,
             home_session_id: value.home_session_id,
+            quota_limit_bytes: (value.quota_limit_bytes > 0).then_some(value.quota_limit_bytes),
         }))
     }
 
@@ -535,6 +552,8 @@ impl RootMeta for GrpcRootMeta {
                     root_epoch: value.root_epoch,
                     home_node_id: value.home_node_id,
                     home_nfs_addr: value.home_nfs_addr,
+                    quota_limit_bytes: (value.quota_limit_bytes > 0)
+                        .then_some(value.quota_limit_bytes),
                 })
                 .collect(),
             digest: reply.digest,
@@ -567,6 +586,8 @@ impl RootMeta for GrpcRootMeta {
                     epoch: value.root_epoch,
                     home_node_id: value.home_node_id,
                     home_session_id: value.home_session_id,
+                    quota_limit_bytes: (value.quota_limit_bytes > 0)
+                        .then_some(value.quota_limit_bytes),
                 }
             })
             .collect();

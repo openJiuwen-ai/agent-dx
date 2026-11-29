@@ -85,6 +85,7 @@ impl RootMeta for NativeHomeMeta {
         self.active.lock().unwrap().insert(
             reservation.id.clone(),
             RootLocation {
+                quota_limit_bytes: None,
                 id: reservation.id.clone(),
                 epoch: reservation.epoch,
                 home_node_id: self.node_id.clone(),
@@ -1407,6 +1408,7 @@ impl RemoteCreateFixture {
             meta,
             service,
             request: afs_protocol::node_control::PrepareOwnerRootRequest {
+                quota_limit_bytes: 0,
                 reservation: Some(wire),
                 name: b"agent-a".to_vec(),
                 mode: 0o750,

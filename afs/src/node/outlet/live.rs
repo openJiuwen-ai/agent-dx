@@ -1754,6 +1754,7 @@ mod tests {
             root_epoch: 1,
             home_node_id: home.to_owned(),
             home_nfs_addr: addr.to_owned(),
+            quota_limit_bytes: None,
         }
     }
 
@@ -2160,6 +2161,7 @@ mod tests {
             // 远程挂载又需要地址（没有地址会走 no_nfs_addr 分支直接跳过）。
             // 这些用例测的是发布语义，给个假地址让 FakeMounter 正常返回即可。
             home_nfs_addr: format!("{home}.test"),
+            quota_limit_bytes: None,
         }
     }
 

@@ -135,4 +135,10 @@ catalog! {
     IO_NO_LOCKS = 0x04030018 => ResourceExhausted;
     IO_QUOTA_EXCEEDED = 0x04030019 => ResourceExhausted;
     IO_BAD_ADDRESS = 0x0403001a => InvalidArgument;
+    // The volume lacks project-quota support (no prjquota mount or feature):
+    // the workspace must fail closed, never proceed onto a writable path.
+    IO_QUOTA_NOT_SUPPORTED = 0x0403001b => FailedPrecondition;
+    // A project-quota update (apply/set/verify/zero) failed on a volume that
+    // should support it; the kernel-side outcome is unknown.
+    IO_QUOTA_UPDATE_FAILED = 0x0403001c => Internal;
 }

@@ -343,6 +343,7 @@ fields_heap!(super::RootRecord {
     home_node_id,
     home_session_id,
     local_prepare_id,
+    quota_limit_bytes,
     created_at_revision,
     updated_at_revision,
     nfs_addr
@@ -1521,6 +1522,7 @@ mod tests {
             home_node_id: "node".into(),
             home_session_id: "session".into(),
             local_prepare_id: payload,
+            quota_limit_bytes: None,
             created_at_revision: StoreRevision(1),
             updated_at_revision: StoreRevision(1),
             nfs_addr: String::new(),

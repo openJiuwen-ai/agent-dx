@@ -136,6 +136,65 @@ impl OwnerControl for OwnerControlService {
         ))
     }
 
+    async fn workspace_quota(
+        &self,
+        request: Request<afs_protocol::node_control::WorkspaceQuotaRequest>,
+    ) -> Result<Response<afs_protocol::node_control::WorkspaceQuotaReply>, Status> {
+        let owner = self.owner_locks.clone().ok_or_else(|| {
+            coded_status(afs_error::NODE_VFS_UNIMPLEMENTED, "OwnerFs is disabled")
+        })?;
+        let authenticator = self.owner_authenticator.as_ref().ok_or_else(|| {
+            Status::permission_denied("workspace quota requires authenticated peer")
+        })?;
+        authenticate_peer(authenticator.as_ref(), &request)?;
+        let request = request.into_inner();
+        let id = crate::node::vfs::ownerfs::root::RootId(request.root_id);
+        let quota =
+            crate::node::bridge::spawn_blocking(move || owner.workspace_quota(&id, request.epoch))
+                .await
+                .map_err(|error| coded_status(afs_error::IO_OTHER, error.to_string()))?
+                .map_err(error_to_status)?;
+        let (limit_bytes, used_bytes) = quota
+            .map(|state| (state.limit_bytes, state.used_bytes))
+            .unwrap_or((0, 0));
+        Ok(Response::new(
+            afs_protocol::node_control::WorkspaceQuotaReply {
+                limit_bytes,
+                used_bytes,
+            },
+        ))
+    }
+
+    async fn workspace_quota_update(
+        &self,
+        request: Request<afs_protocol::node_control::WorkspaceQuotaUpdateRequest>,
+    ) -> Result<Response<afs_protocol::node_control::WorkspaceQuotaUpdateReply>, Status> {
+        let owner = self.owner_locks.clone().ok_or_else(|| {
+            coded_status(afs_error::NODE_VFS_UNIMPLEMENTED, "OwnerFs is disabled")
+        })?;
+        let authenticator = self.owner_authenticator.as_ref().ok_or_else(|| {
+            Status::permission_denied("workspace quota update requires authenticated peer")
+        })?;
+        authenticate_peer(authenticator.as_ref(), &request)?;
+        let request = request.into_inner();
+        let id = crate::node::vfs::ownerfs::root::RootId(request.root_id);
+        let quota = crate::node::bridge::spawn_blocking(move || {
+            owner.update_workspace_quota(&id, request.epoch, request.limit_bytes)
+        })
+        .await
+        .map_err(|error| coded_status(afs_error::IO_OTHER, error.to_string()))?
+        .map_err(error_to_status)?;
+        let (limit_bytes, used_bytes) = quota
+            .map(|state| (state.limit_bytes, state.used_bytes))
+            .unwrap_or((0, 0));
+        Ok(Response::new(
+            afs_protocol::node_control::WorkspaceQuotaUpdateReply {
+                limit_bytes,
+                used_bytes,
+            },
+        ))
+    }
+
     async fn workspace_outlet_layouts(
         &self,
         request: Request<afs_protocol::node_control::WorkspaceOutletLayoutsRequest>,
@@ -207,6 +266,8 @@ impl OwnerControl for OwnerControlService {
             uid,
             gid,
             mode: request.mode,
+            // 0 表示未显式请求：启用配额的 Home 回落到默认 limit。
+            quota_limit_bytes: (request.quota_limit_bytes > 0).then_some(request.quota_limit_bytes),
         };
         crate::node::bridge::spawn_blocking(move || {
             owner.prepare_owner_root(&peer, &caller, &reservation, &params)

@@ -155,6 +155,12 @@ pub struct RootRecord {
     pub local_prepare_id: String,
     pub created_at_revision: StoreRevision,
     pub updated_at_revision: StoreRevision,
+    /// 该 workspace 代际的磁盘硬配额上限（字节）。`None` 表示未启用配
+    /// 额；projid 由 `root_epoch` 派生（`PROJECT_ID_BASE + root_epoch - 1`），
+    /// 因此本记录即 Meta 持久化的 workspace → {projid, limit} 映射的
+    /// source of truth。`serde(default)` 容忍不含该字段的旧数据。
+    #[serde(default)]
+    pub quota_limit_bytes: Option<u64>,
     /// Address the home node advertises for its NFS export.
     ///
     /// Carried alongside the record for the outlet snapshot only: it belongs to

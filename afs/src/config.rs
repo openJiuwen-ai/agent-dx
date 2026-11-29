@@ -427,6 +427,16 @@ pub struct Cli {
     /// pre-existing data, point it at the parent of those directories.
     #[arg(long)]
     pub ownerfs_data_dir: Option<PathBuf>,
+    /// OwnerFs workspace disk hard quota (ext4 project quota) fail-closed
+    /// switch. Default true: quota setup or verification failure keeps the
+    /// workspace out of the writable path.
+    #[arg(long)]
+    pub ownerfs_quota_enforced: Option<bool>,
+    /// Default workspace disk hard quota in bytes when a create request omits
+    /// `quota_limit_bytes`. Default 20 GiB; the volume must have project
+    /// quota enabled for enforcement to work.
+    #[arg(long)]
+    pub ownerfs_quota_default_limit_bytes: Option<u64>,
     #[arg(long)]
     pub uds_path: Option<PathBuf>,
     #[arg(long)]
@@ -689,6 +699,8 @@ struct FileConfig {
     dfs_rdma_require_server_generation: Option<bool>,
     data_dir: Option<PathBuf>,
     ownerfs_data_dir: Option<PathBuf>,
+    ownerfs_quota_enforced: Option<bool>,
+    ownerfs_quota_default_limit_bytes: Option<u64>,
     uds_path: Option<PathBuf>,
     ownerfs_mount: Option<PathBuf>,
     experimental_ownerfs_workspace_bind: Option<bool>,
@@ -853,6 +865,10 @@ pub struct Config {
     pub dfs_rdma_require_server_generation: bool,
     pub data_dir: PathBuf,
     pub ownerfs_data_dir: PathBuf,
+    /// OwnerFs workspace disk hard quota fail-closed switch (default true).
+    pub ownerfs_quota_enforced: bool,
+    /// Default workspace disk hard quota bytes (default 20 GiB).
+    pub ownerfs_quota_default_limit_bytes: u64,
     pub uds_path: PathBuf,
     pub ownerfs_mount: Option<PathBuf>,
     pub experimental_ownerfs_workspace_bind: bool,
@@ -1008,6 +1024,14 @@ impl Config {
             .ownerfs_data_dir
             .or(file.ownerfs_data_dir)
             .unwrap_or_else(|| data_dir.join("ownerfs"));
+        let ownerfs_quota_enforced = cli
+            .ownerfs_quota_enforced
+            .or(file.ownerfs_quota_enforced)
+            .unwrap_or(true);
+        let ownerfs_quota_default_limit_bytes = cli
+            .ownerfs_quota_default_limit_bytes
+            .or(file.ownerfs_quota_default_limit_bytes)
+            .unwrap_or(20 * 1024 * 1024 * 1024);
         Self {
             hixl: file.hixl.unwrap_or_default(),
             grpc_listen,
@@ -1066,6 +1090,8 @@ impl Config {
             trusted_node_certs: file.trusted_node_certs.unwrap_or_default(),
             data_dir,
             ownerfs_data_dir,
+            ownerfs_quota_enforced,
+            ownerfs_quota_default_limit_bytes,
             uds_path: cli
                 .uds_path
                 .or(file.uds_path)

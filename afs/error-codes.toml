@@ -826,6 +826,22 @@ subsystem = "Io"
 description = "系统调用访问无效的用户地址"
 
 [[error]]
+name = "IO_QUOTA_NOT_SUPPORTED"
+value = "0x0403001b"
+kind = "FailedPrecondition"
+component = "Runtime"
+subsystem = "Io"
+description = "卷未启用 project quota（缺少 prjquota 挂载或内核特性），workspace 必须失败关闭"
+
+[[error]]
+name = "IO_QUOTA_UPDATE_FAILED"
+value = "0x0403001c"
+kind = "Internal"
+component = "Runtime"
+subsystem = "Io"
+description = "project quota 设置或校验失败，内核侧结果未知"
+
+[[error]]
 name = "NODE_VFS_RANGE"
 value = "0x02080006"
 kind = "OutOfRange"

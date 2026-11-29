@@ -51,6 +51,7 @@ async fn activate(
 ) -> RootAccessGrant {
     authority
         .activate_root(ActivateRootInput {
+            quota_limit_bytes: None,
             request_id: format!("activate-{}", r.create_intent_id),
             local_prepare_id: "prepared".into(),
             reservation: WireRootReservation {
@@ -248,6 +249,7 @@ async fn requester_abort_and_home_activation_cannot_both_win() {
     assert!(
         authority
             .activate_root(ActivateRootInput {
+                quota_limit_bytes: None,
                 request_id: "late-activate".into(),
                 local_prepare_id: "prepared".into(),
                 reservation: WireRootReservation {
@@ -671,6 +673,7 @@ async fn restarted_home_aborts_old_reservation_without_reviving_its_session() {
     assert!(
         authority
             .activate_root(ActivateRootInput {
+                quota_limit_bytes: None,
                 request_id: "late-activate-after-abort".into(),
                 local_prepare_id: "prepared".into(),
                 reservation: WireRootReservation {
@@ -897,4 +900,164 @@ async fn tombstone_clear_requires_the_current_home_session() {
         })
         .await
         .unwrap();
+}
+
+/// 5.5 动态调额的 Meta 持久化：Home 先内核生效后落账；重放同一请求幂等。
+#[tokio::test]
+async fn update_root_quota_persists_the_new_limit_and_replays_idempotently() {
+    let (store, _, authority) = fixture().await;
+    let reservation = reserve(&authority, "quota").await;
+    let home = activate(&authority, &reservation).await;
+    let input = UpdateRootQuotaInput {
+        request_id: "quota-update-1".into(),
+        root_id: home.root_id.clone(),
+        root_epoch: home.root_epoch,
+        home_node_id: home.home_node_id.clone(),
+        home_session_id: home.home_session_id.clone(),
+        quota_limit_bytes: 64 * 1024 * 1024,
+    };
+    authority.update_root_quota(input.clone()).await.unwrap();
+    // 同一 request_id 重放：RequestAbsent 命中已记录结果，幂等成功。
+    authority.update_root_quota(input).await.unwrap();
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: home.root_id.clone(),
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing after quota update");
+    };
+    assert_eq!(root.quota_limit_bytes, Some(64 * 1024 * 1024));
+}
+
+/// M1 重放校验：同一 request_id 携带不同 limit 重放时必须拒绝——重放
+/// 命中已记录结果，条件不再拦截，只能靠 outcome 比对发现参数不符。
+#[tokio::test]
+async fn update_root_quota_replay_rejects_a_mismatched_limit() {
+    let (store, _, authority) = fixture().await;
+    let reservation = reserve(&authority, "quota-replay").await;
+    let home = activate(&authority, &reservation).await;
+    let input = UpdateRootQuotaInput {
+        request_id: "quota-replay-1".into(),
+        root_id: home.root_id.clone(),
+        root_epoch: home.root_epoch,
+        home_node_id: home.home_node_id.clone(),
+        home_session_id: home.home_session_id.clone(),
+        quota_limit_bytes: 64 * 1024 * 1024,
+    };
+    authority.update_root_quota(input.clone()).await.unwrap();
+    let mut replay = input;
+    replay.quota_limit_bytes = 32 * 1024 * 1024;
+    assert!(authority.update_root_quota(replay).await.is_err());
+    // 账面保持首次提交的 64 MiB，重放不得静默改写。
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: home.root_id.clone(),
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing after replay rejection");
+    };
+    assert_eq!(root.quota_limit_bytes, Some(64 * 1024 * 1024));
+}
+
+/// M2：recover 是 read-modify-write，不得用陈旧快照覆盖并发提交的
+/// quota_limit_bytes——会话恢复后已提交的额度必须仍然在账。
+#[tokio::test]
+async fn recover_root_preserves_a_committed_quota_limit() {
+    let (store, _, authority) = fixture().await;
+    let reservation = reserve(&authority, "quota-recover").await;
+    let old = activate(&authority, &reservation).await;
+    authority
+        .update_root_quota(UpdateRootQuotaInput {
+            request_id: "quota-before-recover".into(),
+            root_id: old.root_id.clone(),
+            root_epoch: old.root_epoch,
+            home_node_id: old.home_node_id.clone(),
+            home_session_id: old.home_session_id.clone(),
+            quota_limit_bytes: 128 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+    store
+        .register_node_session(
+            RequestKey::new("home", "register-recover"),
+            NodeSessionLease {
+                node_id: "home".into(),
+                session_id: "s-recovered".into(),
+                grpc_addr: "g".into(),
+                data_addr: "d".into(),
+                rest_addr: "r".into(),
+                nfs_addr: String::new(),
+                ownerfs_enabled: true,
+                storage_devices: vec![],
+                lease_ttl: Duration::from_secs(300),
+            },
+        )
+        .await
+        .unwrap();
+    authority
+        .recover_root(RecoverRootInput {
+            request_id: "recover-quota".into(),
+            root_id: old.root_id.clone(),
+            expected_root_epoch: old.root_epoch,
+            home_node_id: "home".into(),
+            home_session_id: "s-recovered".into(),
+            local_prepare_id: "prepared".into(),
+        })
+        .await
+        .unwrap();
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: old.root_id,
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing after recovery");
+    };
+    assert_eq!(root.quota_limit_bytes, Some(128 * 1024 * 1024));
+}
+
+/// 5.5：epoch/会话/存在性不匹配与 0 限额均被拒绝，RootRecord 保持原值。
+#[tokio::test]
+async fn update_root_quota_rejects_stale_or_invalid_callers() {
+    let (store, _, authority) = fixture().await;
+    let reservation = reserve(&authority, "quota-guard").await;
+    let home = activate(&authority, &reservation).await;
+    let mut input = UpdateRootQuotaInput {
+        request_id: "quota-update-guard".into(),
+        root_id: home.root_id.clone(),
+        root_epoch: home.root_epoch,
+        home_node_id: home.home_node_id.clone(),
+        home_session_id: home.home_session_id.clone(),
+        quota_limit_bytes: 32 * 1024 * 1024,
+    };
+    input.quota_limit_bytes = 0;
+    assert!(authority.update_root_quota(input.clone()).await.is_err());
+    input.quota_limit_bytes = 32 * 1024 * 1024;
+    input.root_epoch += 1;
+    assert!(authority.update_root_quota(input.clone()).await.is_err());
+    input.root_epoch = home.root_epoch;
+    input.home_session_id = "other".into();
+    assert!(authority.update_root_quota(input.clone()).await.is_err());
+    input.home_session_id = home.home_session_id.clone();
+    input.root_id = "missing".into();
+    assert!(authority.update_root_quota(input).await.is_err());
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: home.root_id,
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing");
+    };
+    assert_eq!(root.quota_limit_bytes, None);
 }

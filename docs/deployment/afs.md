@@ -303,6 +303,8 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `dfs_rdma_require_server_generation` | 产品差异 | Node | `false` | DFS RDMA 强围栏。开启后拒绝旧客户端请求和旧服务端返回的空代际会话。滚动升级期间允许兼容会话时，留意服务端重启后的旧会话 ID 复用风险及 `afs_dfs_rdma_unbound_sessions`、`afs_dfs_rdma_unbound_server_replies_total` |
 | `data_dir` | 产品差异 | 两者 | `/tmp/afs-<id>/data` | 数据目录，必须是绝对路径；默认值只适合临时运行 |
 | `ownerfs_data_dir` | 产品差异 | Node | `<data_dir>/ownerfs` | OwnerFs 存储根：workspace 数据目录、catalog 与 trash 都在这一层。必须是绝对路径；纳管既有数据时指向这些目录的父目录；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
+| `ownerfs_quota_enforced` | 产品差异 | Node | `true` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。开启时创建必须通过 apply/set/verify 门禁：卷不支持 project 配额或设置失败一律 503/500，workspace 绝不进入可写路径；关闭只影响新的 create/纳管（不再设置配额），已打标 workspace 的内核硬限额仍然生效，删除路径仍会摘账（zero_limit + strip_project） |
+| `ownerfs_quota_default_limit_bytes` | 产品差异 | Node | `21474836480` | create 请求未带 `quota_limit_bytes` 时回落到的默认硬配额（字节，默认 20 GiB）；启用配额时必须为正。请求上限还受卷容量约束：节点启动时按卷容量推导一次（statvfs，5% 保留），运行期卷扩缩容不刷新；越界返回 400 |
 | `uds_path` | 产品差异 | Node | `/tmp/afs-<id>/local.sock` | Local SDK 的 Unix socket 路径 |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
@@ -427,7 +429,7 @@ OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 
 AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集群停机替换。纯 OwnerFs 部署、纯 DFS 部署和同时开两者的混合 Node 都一样：所有 Node 都经同一个 Meta 注册、受同一个注册协议版本约束，所以同一 Meta 下的全部 Node 与 Meta 必须全停后配套换成同一版本：
 
-- **集群线协议**：Node 注册带 `protocol_version`（当前 12，`afs_protocol::CLUSTER_PROTOCOL_VERSION`），Meta 严格比较，不符（含旧 Node 缺省的 0）返回 `META_NODE_PROTOCOL_VERSION`，Node 直接启动失败；Node 之间的通道不握手，依赖经 Meta 准入的同版本部署。
+- **集群线协议**：Node 注册带 `protocol_version`（当前 13，`afs_protocol::CLUSTER_PROTOCOL_VERSION`），Meta 严格比较，不符（含旧 Node 缺省的 0）返回 `META_NODE_PROTOCOL_VERSION`，Node 直接启动失败；Node 之间的通道不握手，依赖经 Meta 准入的同版本部署。
 - **持久格式**：Meta 数据目录（`CURRENT`、WAL 信封、记录决策、状态 image 等）、Redis／etcd key 布局、Node catalog、外部对象 key 前缀，版本不符一律 `STORAGE_FORMAT_INCOMPATIBLE`，不迁移、不自动删除（[规则](../architecture/afs.md#持久格式与协议版本规则)）。
 
 步骤：
@@ -439,6 +441,12 @@ AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集�
 5. 用**同一版本**的二进制先启动 Meta，再启动全部 Node。
 
 回滚只能用旧二进制配旧的完整数据目录与旧桶，不得让旧二进制打开新目录。
+
+#### 协议 12→13（OwnerFs workspace 磁盘配额）
+
+协议 13 同时改线协议和 Meta 持久格式：Node 间新增 `OwnerControl.WorkspaceQuota`（workspace 配额查询）与 `OwnerControl.WorkspaceQuotaUpdate`（动态调额转发），Meta 新增 `OwnerRoots.UpdateRootQuota`（调额落账）；`RootRecord` 增加 `quota_limit_bytes`，状态 image 升到 6、记录决策升到 5。旧 WAL／checkpoint 以 `STORAGE_FORMAT_INCOMPATIBLE` 拒绝，第 3 步必须新建 Meta 数据目录（Redis／etcd 用新前缀；系统未上线，不做迁移）。Node 的 OwnerFs 存储根与 catalog 格式不变。纯 OwnerFs 部署也要换版：它的 Node 同样带注册协议版本，协议 12 的 Node 会被协议 13 的 Meta 拒绝（`META_NODE_PROTOCOL_VERSION`），反之亦然。
+
+12→13 与 11→12 是两次独立的升级：11→12 只改线协议、沿用数据目录；12→13 改了 Meta 持久格式，要新建 Meta 数据目录。从 11 升到 13 时，先按下一节升到 12，确认协议 12 集群正常后，再按本节升到 13；不要把两次的第 3 步合并。
 
 #### 协议 11→12（DFS 版本持有者）
 
@@ -993,7 +1001,7 @@ Meta 注册回复提供实际已持久化租约的相对剩余期限 `lease_rema
 需配套升级 Meta 与 Node。旧 Meta 未返回相对期限时，新 Node 明确拒绝注册授权，
 不回退到跨机墙钟或任意30秒授权。Meta persistence readiness 的判定保持独立。
 
-注册请求携带集群线协议代际 `protocol_version`（当前为 12，`afs_protocol::CLUSTER_PROTOCOL_VERSION`，涵盖 Node↔Meta 注册与 Node↔Node service
+注册请求携带集群线协议代际 `protocol_version`（当前为 13，`afs_protocol::CLUSTER_PROTOCOL_VERSION`，涵盖 Node↔Meta 注册与 Node↔Node service
 布局）。Meta 在登记会话前校验，
 不符或缺省（0，旧 Node）返回 `META_NODE_PROTOCOL_VERSION`（`0x03050001`，FailedPrecondition），
 不写入任何状态；该错误不属于首次注册的可重试类别，Node 直接启动失败。DFS 与 OwnerFs Node

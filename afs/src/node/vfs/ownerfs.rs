@@ -51,6 +51,8 @@ pub(crate) const OPEN_PREFETCH_LIMIT: u64 = 4096;
 pub(crate) mod fuse_policy;
 mod mount_manager;
 mod native_home;
+/// ext4 project-quota 内核封装；`pub(crate)` 供 Node 装配注入配额设置。
+pub(crate) mod quota;
 pub mod remote;
 pub mod root;
 
@@ -162,6 +164,29 @@ impl OwnerFs {
         epoch: u64,
     ) -> Result<(FileAttributes, bool)> {
         self.require_local()?.workspace_attributes(id, epoch)
+    }
+
+    /// Disk hard-quota accounting of a workspace on this Home. `None` means
+    /// the workspace has no quota; the limit is authoritative in Meta, the
+    /// used bytes come from the kernel project-quota accounting.
+    pub(crate) fn workspace_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.require_local()?.workspace_quota(id, epoch)
+    }
+
+    /// 5.5 动态调额（Home 侧执行）：内核先生效并读回校验，再持久化 Meta；
+    /// `None` 表示该 workspace 未启用配额（未纳管）。
+    pub(crate) fn update_workspace_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+        limit: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.require_local()?
+            .update_workspace_quota(id, epoch, limit)
     }
 
     pub(crate) fn maintain_workspace_deletions(&self) -> Result<()> {
@@ -600,6 +625,28 @@ impl OwnerFsPeerExecutor {
         epoch: u64,
     ) -> Result<(FileAttributes, bool)> {
         self.local.workspace_attributes(id, epoch)
+    }
+
+    /// Workspace disk hard-quota accounting for an authenticated API node:
+    /// reads the kernel accounting on this Home. `None` means the workspace
+    /// has no quota; errors surface quota support/availability failures.
+    pub(crate) fn workspace_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.local.workspace_quota(id, epoch)
+    }
+
+    /// 5.5 动态调额（为认证 API 节点执行）：Home 内核先生效并读回校验，
+    /// 再持久化 Meta；`None` 表示该 workspace 未启用配额。
+    pub(crate) fn update_workspace_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+        limit: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.local.update_workspace_quota(id, epoch, limit)
     }
 
     pub(crate) fn workspace_outlet_layouts(
@@ -1828,6 +1875,47 @@ impl LocalOwnerFs {
             Some(_) => Err(stale("workspace epoch changed")),
             None => Err(stale("workspace is offline on Home")),
         }
+    }
+
+    /// 查询 workspace 的磁盘硬配额账面（本 Home 执行）。limit 以 Meta 记录
+    /// 为准，used 来自内核 project quota 账目；`None` 表示未启用配额。
+    fn workspace_quota(&self, id: &RootId, epoch: u64) -> Result<Option<root::QuotaState>> {
+        if id.0.is_empty() || epoch == 0 {
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                "workspace epoch must be positive",
+            ));
+        }
+        let Some(location) = self.roots.lookup_root_location(id)? else {
+            return Err(stale("workspace is offline on Home"));
+        };
+        if location.epoch != epoch {
+            return Err(stale("workspace epoch changed"));
+        }
+        self.roots.workspace_quota(&location)
+    }
+
+    /// 5.5 动态调额（本 Home 执行）：先查 Meta 权威位置，再走
+    /// [`RootManager::update_workspace_quota`] 的门禁顺序。
+    fn update_workspace_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+        limit: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        if id.0.is_empty() || epoch == 0 {
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                "workspace epoch must be positive",
+            ));
+        }
+        let Some(location) = self.roots.lookup_root_location(id)? else {
+            return Err(stale("workspace is offline on Home"));
+        };
+        if location.epoch != epoch {
+            return Err(stale("workspace epoch changed"));
+        }
+        self.roots.update_workspace_quota(&location, limit)
     }
 
     fn delete_workspace(&self, location: &root::RootLocation) -> Result<()> {
@@ -5341,6 +5429,9 @@ impl LocalOwnerFs {
                 uid: ctx.uid,
                 gid: ctx.gid,
                 mode,
+                // FUSE 根目录 mkdir 不带显式配额请求：启用配额时由 Home
+                // 门禁回落到默认 limit。
+                quota_limit_bytes: None,
             };
             let reservation = self.roots.reserve_workspace(name)?;
             if reservation.home_node_id == self.roots.node_id() {
@@ -8862,6 +8953,7 @@ mod tests {
             self.active.lock().unwrap().insert(
                 reservation.id.clone(),
                 root::RootLocation {
+                    quota_limit_bytes: None,
                     id: reservation.id.clone(),
                     epoch: reservation.epoch,
                     home_node_id: self.node_id.clone(),
@@ -8982,6 +9074,7 @@ mod tests {
             self.active.lock().unwrap().insert(
                 record.id.clone(),
                 root::RootLocation {
+                    quota_limit_bytes: None,
                     id: record.id.clone(),
                     epoch: record.epoch,
                     home_node_id: self.node_id.clone(),
@@ -9049,6 +9142,7 @@ mod tests {
                 return Ok(None);
             }
             Ok(Some(root::RootLocation {
+                quota_limit_bytes: None,
                 id: id.clone(),
                 epoch: self.epoch.load(Ordering::SeqCst),
                 home_node_id: "node-a".to_owned(),
@@ -15741,6 +15835,7 @@ mod tests {
             active.insert(
                 id.clone(),
                 root::RootLocation {
+                    quota_limit_bytes: None,
                     id: id.clone(),
                     epoch,
                     home_node_id: "node-a".into(),
@@ -15843,6 +15938,7 @@ mod tests {
         meta.active.lock().unwrap().insert(
             id.clone(),
             root::RootLocation {
+                quota_limit_bytes: None,
                 id,
                 epoch,
                 home_node_id: "node-a".into(),
