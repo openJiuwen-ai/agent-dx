@@ -1653,3 +1653,15 @@ fn service_env_redis_tls_material_rejects_plaintext_url() {
         .to_string();
     assert!(error.contains("not rediss"), "{error}");
 }
+
+#[test]
+fn profile_resolution_preserves_optional_artifacts_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    std::fs::write(&path, "schema_version: 1\nprofile: node\nartifacts_file: /etc/adx/artifacts.yaml\nservice_overrides:\n  adxlet:\n    config:\n      node_id: test-node\n").unwrap();
+    let deployment = adx_deployment::config::Deployment::load(&path).unwrap();
+    assert_eq!(
+        deployment.artifacts_file.as_deref(),
+        Some(std::path::Path::new("/etc/adx/artifacts.yaml"))
+    );
+}

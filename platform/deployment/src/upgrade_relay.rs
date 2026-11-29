@@ -1,17 +1,18 @@
 //! Single-generation Relay replacement. Only the supervisor may spawn or reap children.
 use super::{
-    upgrade_adxlet::{atomic_write, client, inspect, pin_executable, running_digest},
+    upgrade_adxlet::{atomic_write, client, inspect, running_digest},
     ManagedService,
 };
-use crate::{config::Role, Result};
+use crate::{
+    artifacts::{normalize_sha256, ArtifactSource, Store},
+    config::Role,
+    Result,
+};
 use adx_protocol::relay as pb;
-use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File},
-    io::Read,
-    os::unix::fs::PermissionsExt,
+    fs,
     path::{Path, PathBuf},
     process::Child,
     time::{Duration, Instant},
@@ -30,8 +31,14 @@ pub struct Apply {
     pub task_id: String,
     #[arg(long)]
     pub attempt: String,
-    #[arg(long)]
-    pub binary: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "binary_url",
+        conflicts_with = "binary_url"
+    )]
+    pub binary: Option<PathBuf>,
+    #[arg(long, required_unless_present = "binary", conflicts_with = "binary")]
+    pub binary_url: Option<String>,
     #[arg(long)]
     pub sha256: String,
     #[arg(long, default_value_t = 1)]
@@ -86,15 +93,21 @@ pub async fn request(root: &Path, command: Command) -> Result<Value> {
 async fn relay_client(
     path: PathBuf,
 ) -> Result<pb::relay_service_client::RelayServiceClient<tonic::transport::Channel>> {
+    relay_client_for_pid(path, None).await
+}
+async fn relay_client_for_pid(
+    path: PathBuf,
+    pid: Option<u32>,
+) -> Result<pb::relay_service_client::RelayServiceClient<tonic::transport::Channel>> {
     let channel = tonic::transport::Endpoint::from_static("http://relay")
         .connect_with_connector(service_fn(move |_| {
             let path = path.clone();
-            async move { UnixStream::connect(path).await.map(TokioIo::new) }
+            async move { super::upgrade_adxlet::verified_stream(path, pid).await }
         }))
         .await?;
     Ok(pb::relay_service_client::RelayServiceClient::new(channel))
 }
-async fn binding(path: PathBuf) -> Result<pb::BindingState> {
+pub(super) async fn binding(path: PathBuf) -> Result<pb::BindingState> {
     tokio::time::timeout(Duration::from_millis(750), async {
         Ok(relay_client(path)
             .await?
@@ -103,6 +116,13 @@ async fn binding(path: PathBuf) -> Result<pb::BindingState> {
             .into_inner())
     })
     .await?
+}
+pub(super) async fn binding_for_pid(path: PathBuf, pid: u32) -> Result<pb::BindingState> {
+    Ok(relay_client_for_pid(path, Some(pid))
+        .await?
+        .get_binding_state(pb::GetBindingStateRequest {})
+        .await?
+        .into_inner())
 }
 fn route(service: &ManagedService) -> Result<PathBuf> {
     Ok(PathBuf::from(
@@ -119,37 +139,6 @@ fn alive(service: &mut ManagedService) -> bool {
         .child
         .as_mut()
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-}
-fn pin(root: &Path, binary: &Path, sha: &str) -> Result<PathBuf> {
-    let metadata = fs::symlink_metadata(binary)?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-        return Err("binary must be a regular executable file".into());
-    }
-    if sha.len() != 64
-        || !sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("sha256 must be 64 lowercase hexadecimal digits".into());
-    }
-    pin_executable(root, "upgrade-relay", "adx-relay", &fs::read(binary)?, sha)
-}
-fn pin_old(root: &Path, binary: &Path, pid: u32) -> Result<(PathBuf, String)> {
-    let mut magic = [0; 4];
-    File::open(binary)?.read_exact(&mut magic)?;
-    // ELF must be copied from its running inode, even if the installation path was replaced.
-    let source = if magic == *b"\x7fELF" {
-        PathBuf::from(format!("/proc/{pid}/exe"))
-    } else {
-        binary.to_owned()
-    };
-    let bytes = fs::read(source)?;
-    use sha2::{Digest, Sha256};
-    let sha = format!("{:x}", Sha256::digest(&bytes));
-    Ok((
-        pin_executable(root, "upgrade-relay", "adx-relay", &bytes, &sha)?,
-        sha,
-    ))
 }
 #[derive(Deserialize, Serialize)]
 struct Attempt {
@@ -195,6 +184,7 @@ enum Stage {
 }
 pub(super) struct Engine {
     root: PathBuf,
+    store: Store,
     instance: String,
     pod_uid: String,
     ledger: Ledger,
@@ -206,7 +196,7 @@ pub(super) struct Engine {
     log_jobs: Vec<(usize, JoinHandle<crate::logging::Status>)>,
 }
 impl Engine {
-    pub(super) fn new(root: &Path) -> Result<Self> {
+    pub(super) fn new(root: &Path, instance: &str, store: Store) -> Result<Self> {
         let path = root.join("upgrade-relay/state.json");
         let ledger: Ledger = if path.try_exists()? {
             serde_json::from_slice(&fs::read(path)?)?
@@ -216,7 +206,8 @@ impl Engine {
         let current = ledger.attempts.len().checked_sub(1);
         Ok(Self {
             root: root.to_owned(),
-            instance: uuid::Uuid::new_v4().to_string(),
+            store,
+            instance: instance.to_owned(),
             pod_uid: std::env::var("ADX_POD_UID").unwrap_or_default(),
             ledger,
             current,
@@ -256,6 +247,10 @@ impl Engine {
         v["error"] = json!({"code":code,"message":message});
         v
     }
+    pub(super) fn gc_busy(&self) -> bool {
+        self.stage.is_some() || !self.log_jobs.is_empty()
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.persistence_failed
             || self.stage.is_some()
@@ -271,8 +266,12 @@ impl Engine {
     fn commit(&self, next: Option<Stage>) -> Result<Stage> {
         let path = self.root.join("upgrade-relay/state.json");
         let bytes = serde_json::to_vec(&self.ledger)?;
+        let writer = self.store.writer();
         Ok(Stage::Commit {
-            job: tokio::task::spawn_blocking(move || atomic_write(&path, &bytes, 0o600)),
+            job: tokio::task::spawn_blocking(move || {
+                let _writer = writer;
+                atomic_write(&path, &bytes, 0o600)
+            }),
             next: next.map(Box::new),
         })
     }
@@ -297,7 +296,13 @@ impl Engine {
             None => self.empty(if task.is_some() { "unknown" } else { "idle" }),
         }
     }
-    pub(super) fn apply(&mut self, args: Apply, children: &mut [ManagedService]) -> Result<Value> {
+    pub(super) fn apply(
+        &mut self,
+        mut args: Apply,
+        children: &mut [ManagedService],
+    ) -> Result<Value> {
+        args.sha256 = normalize_sha256(&args.sha256)?;
+        let source = ArtifactSource::select(&args.binary, &args.binary_url)?;
         if let Some(entry) = self
             .ledger
             .attempts
@@ -368,7 +373,8 @@ impl Engine {
         });
         self.relay_index = Some(index);
         self.admin = Some(admin.clone());
-        let root = self.root.clone();
+        let store = self.store.clone();
+        let writer = store.writer();
         self.stage = Some(self.commit(Some(Stage::Validate(tokio::spawn(async move {
             let node = inspect(admin).await?;
             if node.proxy_mode != "standalone"
@@ -390,8 +396,10 @@ impl Engine {
                 .map(|s| s.proxy_session_id)
                 .filter(|s| !s.is_empty());
             tokio::task::spawn_blocking(move || {
-                let artifact = pin(&root, &args.binary, &args.sha256)?;
-                let (old_binary, old_sha256) = pin_old(&root, &old_binary, old_pid)?;
+                let _writer = writer;
+                let artifact = store.fetch(Role::Relay, &source, &args.sha256)?;
+                let (old_binary, old_sha256) =
+                    store.pin_running(Role::Relay, &old_binary, old_pid)?;
                 Ok(Validated {
                     artifact,
                     old_binary,

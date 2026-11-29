@@ -1,5 +1,26 @@
 use clap::Parser;
 
+#[tokio::test]
+async fn http_relay_upgrade_uses_the_shared_artifact_store() {
+    let mut fixture = Fixture::new(0).await;
+    let canary = crate::artifacts::tests::gc_canary(&fixture.state());
+    let bytes = fs::read(fixture.args.binary.as_ref().unwrap()).unwrap();
+    let (url, server) =
+        crate::artifacts::tests::server(crate::artifacts::tests::response("200 OK", &bytes));
+    fixture.args.binary = None;
+    fixture.args.binary_url = Some(url);
+    fixture.args.sha256 = fixture.args.sha256.to_uppercase();
+    fixture.apply().await;
+    let view = fixture.terminal().await;
+    server.join().unwrap();
+    assert_eq!(view["status"], "succeeded", "{view}");
+    assert_eq!(view["boot_fallback_active"], false);
+    assert!(Path::new(view["running_binary"].as_str().unwrap())
+        .starts_with(fixture.state().join("artifacts")));
+    crate::artifacts::tests::assert_collected(canary).await;
+    fixture.stop().await;
+}
+
 #[test]
 fn relay_cli_contract() {
     use crate::cli::{Cli, Command};
@@ -62,8 +83,18 @@ fn assert_identity(view: &Value, instance: Option<&str>, pod_uid: &str) {
 #[test]
 fn relay_empty_views_match_adxlet_identity_contract() {
     let root = tempfile::tempdir().unwrap();
-    let relay = super::Engine::new(root.path()).unwrap();
-    let adxlet = crate::upgrade_adxlet::Engine::new(root.path()).unwrap();
+    let relay = super::Engine::new(
+        root.path(),
+        "test-instance",
+        crate::artifacts::Store::new(root.path()),
+    )
+    .unwrap();
+    let adxlet = crate::upgrade_adxlet::Engine::new(
+        root.path(),
+        "test-instance",
+        crate::artifacts::Store::new(root.path()),
+    )
+    .unwrap();
     let pod_uid = std::env::var("ADX_POD_UID").unwrap_or_default();
     assert_eq!(adxlet.query(None)["pod_uid"], json!(pod_uid));
     for (task, status) in [(None, "idle"), (Some("missing"), "unknown")] {
@@ -343,7 +374,8 @@ while True:time.sleep(.01)
                 task_id: "task".into(),
                 attempt: "1".into(),
                 sha256: sha(&binary),
-                binary,
+                binary: Some(binary),
+                binary_url: None,
                 drain_timeout_secs: 0,
                 ready_timeout_secs: 1,
             },
@@ -442,7 +474,7 @@ async fn relay_single_replacement_and_drain_parameters() {
         assert_eq!(f.spawns("candidate"), 1);
         let pinned = f
             .state()
-            .join("upgrade-relay/artifacts")
+            .join("artifacts")
             .join(&f.args.sha256)
             .join("adx-relay");
         assert_eq!(
@@ -559,6 +591,7 @@ async fn relay_conflicts_and_interleaved_task_history_preserve_budgets() {
         task_id: "node".into(),
         attempt: "1".into(),
         binary: first.binary.clone(),
+        binary_url: None,
         sha256: first.sha256.clone(),
         exit_timeout_secs: 1,
         ready_timeout_secs: 1,
@@ -574,12 +607,12 @@ async fn relay_conflicts_and_interleaved_task_history_preserve_budgets() {
     let second = f.root.path().join("second");
     executable(
         &second,
-        &fs::read_to_string(&first.binary)
+        &fs::read_to_string(first.binary.as_ref().unwrap())
             .unwrap()
             .replace("'candidate '+str", "'second '+str"),
     );
-    other.binary = second;
-    other.sha256 = sha(&other.binary);
+    other.binary = Some(second);
+    other.sha256 = sha(other.binary.as_ref().unwrap());
     f.args = other;
     f.apply().await;
     let terminal = f.terminal().await;
@@ -629,7 +662,16 @@ async fn relay_rejected_and_invalid_requests_preserve_identity() {
 
 #[test]
 fn relay_artifacts_reject_invalid_inputs_and_pin_running_elf_inode() {
-    use super::{pin, pin_old};
+    fn pin(root: &Path, binary: &Path, sha: &str) -> crate::Result<PathBuf> {
+        crate::artifacts::Store::new(root).fetch(
+            crate::config::Role::Relay,
+            &crate::artifacts::ArtifactSource::Local(binary.to_owned()),
+            sha,
+        )
+    }
+    fn pin_old(root: &Path, binary: &Path, pid: u32) -> crate::Result<(PathBuf, String)> {
+        crate::artifacts::Store::new(root).pin_running(crate::config::Role::Relay, binary, pid)
+    }
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("relay");
     executable(&source, "#!/bin/sh\nexit 0\n");
@@ -637,8 +679,9 @@ fn relay_artifacts_reject_invalid_inputs_and_pin_running_elf_inode() {
     assert!(pin(root.path(), &source, &"0".repeat(64)).is_err());
     assert!(pin(root.path(), &source, "../bad").is_err());
     fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(pin(root.path(), &source, &digest).is_err());
-    assert!(pin(root.path(), &root.path().join("missing"), &digest).is_err());
+    assert!(pin(root.path(), &source, &digest).is_ok());
+    assert!(pin(root.path(), &root.path().join("missing"), &digest).is_ok());
+    assert!(pin(root.path(), &root.path().join("missing"), &"1".repeat(64)).is_err());
     fs::remove_file(&source).unwrap();
     std::os::unix::fs::symlink("/bin/sleep", &source).unwrap();
     assert!(pin(root.path(), &source, &sha(Path::new("/bin/sleep"))).is_err());
@@ -667,7 +710,12 @@ async fn relay_history_survives_supervisor_recreation_without_new_spawn_authorit
     f.apply().await;
     let terminal = f.terminal().await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
-    let mut engine = super::Engine::new(&f.state()).unwrap();
+    let mut engine = super::Engine::new(
+        &f.state(),
+        "test-instance",
+        crate::artifacts::Store::new(&f.state()),
+    )
+    .unwrap();
     assert_ne!(engine.instance, f.instance);
     let pod_uid = std::env::var("ADX_POD_UID").unwrap_or_default();
     for view in [

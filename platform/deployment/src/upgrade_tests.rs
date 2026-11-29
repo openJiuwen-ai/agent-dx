@@ -1,5 +1,34 @@
 use super::*;
+use crate::artifacts::{digest_file, ArtifactSource, Store};
+fn digest(path: &Path) -> Result<String> {
+    digest_file(File::open(path)?)
+}
+fn pin_artifact(root: &Path, binary: &Path, sha: &str) -> Result<PathBuf> {
+    Store::new(root).fetch(Role::Adxlet, &ArtifactSource::Local(binary.to_owned()), sha)
+}
 use clap::Parser;
+
+#[tokio::test]
+async fn http_adxlet_upgrade_stages_into_shared_cache_and_keeps_status_responsive() {
+    let mut fixture = Fixture::new(0, false, true).await;
+    let canary = crate::artifacts::tests::gc_canary(&fixture.state());
+    let bytes = fs::read(fixture.args.binary.as_ref().unwrap()).unwrap();
+    let (url, server) =
+        crate::artifacts::tests::server(crate::artifacts::tests::response("200 OK", &bytes));
+    fixture.args.binary = None;
+    fixture.args.binary_url = Some(url);
+    fixture.args.sha256 = fixture.args.sha256.to_uppercase();
+    assert_eq!(fixture.apply().await["status"], "in_progress");
+    let view = fixture.terminal().await;
+    server.join().unwrap();
+    assert_eq!(view["status"], "succeeded", "{view}");
+    assert_eq!(view["boot_fallback_active"], false);
+    assert!(Path::new(view["running_binary"].as_str().unwrap())
+        .starts_with(fixture.state().join("artifacts")));
+    assert_eq!(view["target_sha256"], fixture.args.sha256.to_lowercase());
+    crate::artifacts::tests::assert_collected(canary).await;
+    fixture.stop().await;
+}
 
 #[test]
 fn upgrade_cli_has_only_apply_and_query() {
@@ -26,6 +55,43 @@ fn upgrade_cli_has_only_apply_and_query() {
     ])
     .is_ok());
     assert!(crate::cli::Cli::try_parse_from(["adxctl", "upgrade-adxlet", "start"]).is_err());
+}
+
+#[tokio::test]
+async fn corrupted_unreferenced_rollback_copy_is_repaired_from_the_live_image() {
+    let fixture = Fixture::new(0, false, true).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let view = supervisor::request(
+                &fixture.state(),
+                supervisor::Request::Status,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            if ["adxlet", "relay"]
+                .iter()
+                .all(|role| view["artifacts"]["components"][role]["actual_sha256"].is_string())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let original = fixture.root.path().join("bin/adxlet");
+    let sha = digest(&original).unwrap();
+    let directory = fixture.state().join("artifacts").join(&sha);
+    fs::create_dir_all(&directory).unwrap();
+    let cached = directory.join("adxlet");
+    executable(&cached, "corrupt");
+    fixture.apply().await;
+    let view = fixture.terminal().await;
+    assert_eq!(view["status"], "succeeded", "{view}");
+    assert_eq!(digest(&cached).unwrap(), sha);
+    assert_eq!(digest(&original).unwrap(), sha);
+    fixture.stop().await;
 }
 
 #[test]
@@ -270,7 +336,8 @@ impl Fixture {
             task_id: "task".into(),
             attempt: "attempt".into(),
             sha256: digest(&binary).unwrap(),
-            binary,
+            binary: Some(binary),
+            binary_url: None,
             exit_timeout_secs: 1,
             ready_timeout_secs: 1,
         };
@@ -381,7 +448,12 @@ async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
         fs::read(fixture.root.path().join("bin/adxlet")).unwrap(),
         original
     );
-    let restarted = Engine::new(&fixture.state()).unwrap();
+    let restarted = Engine::new(
+        &fixture.state(),
+        "test-instance",
+        crate::artifacts::Store::new(&fixture.state()),
+    )
+    .unwrap();
     assert_eq!(restarted.query(Some("task"))["status"], "unknown");
     fixture.stop().await;
 }
@@ -389,6 +461,7 @@ async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
 #[tokio::test]
 async fn candidate_exit_rolls_back_once_and_preserves_original() {
     let fixture = Fixture::new(0, true, true).await;
+    let canary = crate::artifacts::tests::gc_canary(&fixture.state());
     fixture.apply().await;
     let view = fixture.terminal().await;
     assert_eq!(view["status"], "rolled_back", "{view}");
@@ -429,9 +502,16 @@ async fn candidate_exit_rolls_back_once_and_preserves_original() {
     assert_eq!(current["status"], "rolled_back");
     assert_eq!(current["running_binary"], current["old_binary"]);
     assert_eq!(
-        Engine::new(&fixture.state()).unwrap().query(Some("task"))["status"],
+        Engine::new(
+            &fixture.state(),
+            "test-instance",
+            crate::artifacts::Store::new(&fixture.state())
+        )
+        .unwrap()
+        .query(Some("task"))["status"],
         "unknown"
     );
+    crate::artifacts::tests::assert_collected(canary).await;
     fixture.stop().await;
 }
 
@@ -516,12 +596,18 @@ async fn supervisor_recreation_reports_unknown_over_the_socket() {
     .await
     .unwrap();
     (&mut fixture.supervisor).await.unwrap().unwrap();
-    fs::remove_dir_all(
-        fixture
-            .state()
-            .join(format!("config-{}", std::process::id())),
-    )
-    .unwrap();
+    // UUID render directories can coexist across supervisor runs.
+    let old_directories = fs::read_dir(fixture.state())
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            path.file_name()?
+                .to_str()?
+                .starts_with("config-")
+                .then_some(path)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(old_directories.len(), 1);
     fs::remove_file(fixture.root.path().join("candidate.ready")).unwrap();
     fs::remove_file(fixture.root.path().join("old.ready")).unwrap();
     fixture.supervisor = tokio::spawn(supervisor::run(
@@ -588,7 +674,12 @@ async fn interleaved_task_reuse_preserves_historical_attempt_budget() {
 
     // Interleave B/b (switches current away from task-a into history), then re-enter task-a with att-c,
     // then replay original A/a and verify A/a returns the historical spawn_count=1 view without re-spawning.
-    let mut engine = Engine::new(&fixture.state()).unwrap();
+    let mut engine = Engine::new(
+        &fixture.state(),
+        "test-instance",
+        crate::artifacts::Store::new(&fixture.state()),
+    )
+    .unwrap();
     engine.instance = first["supervisor_instance"].as_str().unwrap().to_string();
     engine.pod_uid = first["pod_uid"].as_str().unwrap().to_string();
     let mut services = Vec::new();
@@ -793,6 +884,7 @@ async fn adxlet_upgrade_excludes_relay_upgrade() {
             task_id: "relay".into(),
             attempt: "1".into(),
             binary: fixture.args.binary.clone(),
+            binary_url: None,
             sha256: fixture.args.sha256.clone(),
             drain_timeout_secs: 0,
             ready_timeout_secs: 1,
@@ -815,6 +907,7 @@ async fn relay_upgrade_requires_supervised_standalone_relay() {
             task_id: "relay".into(),
             attempt: "1".into(),
             binary: fixture.args.binary.clone(),
+            binary_url: None,
             sha256: fixture.args.sha256.clone(),
             drain_timeout_secs: 0,
             ready_timeout_secs: 1,

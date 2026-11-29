@@ -191,9 +191,11 @@ fn redis_url_uses_tls(url: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rediss:"))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Deployment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts_file: Option<PathBuf>,
     #[serde(default)]
     pub runtime_profile: Option<adx_core::runtime_profile::RuntimeProfile>,
     #[serde(default)]
@@ -290,6 +292,8 @@ impl Profile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProfileDeployment {
+    #[serde(default)]
+    artifacts_file: Option<PathBuf>,
     schema_version: u32,
     profile: Profile,
     #[serde(default)]
@@ -1060,6 +1064,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
         .map_err(|error| format!("invalid built-in deployment profile: {error}"))?;
     deployment.schema_version = input.schema_version;
     deployment.with_afs = input.with_afs;
+    deployment.artifacts_file = input.artifacts_file;
     if let Some(value) = input.package_dir {
         deployment.package_dir = value;
     }
@@ -1241,7 +1246,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
     Ok(deployment)
 }
 
-fn merge_value(target: &mut Value, patch: Value) {
+pub(crate) fn merge_value(target: &mut Value, patch: Value) {
     match (target, patch) {
         (Value::Object(target), Value::Object(patch)) => {
             for (key, value) in patch {
