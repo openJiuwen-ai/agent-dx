@@ -102,6 +102,160 @@ async fn upgrade_pause_busy_deadline_preserves_source_and_admission() {
     }
 }
 
+#[tokio::test]
+async fn upgrade_pause_revocation_stops_waiting_even_after_caller_disconnects() {
+    for (forced, disconnect_caller) in [(false, false), (false, true), (true, false)] {
+        let (_temp, backend, node, handle, mut request) = planned_fixture().await;
+        request.timeout_seconds = 300;
+        if forced {
+            request.disconnect_streams_after_seconds = Some(0);
+            *backend.suspend_keeps_streams.lock().unwrap() = true;
+        }
+        backend.proxy_activity.lock().unwrap().1 = 1;
+        let pausing_handle = handle.clone();
+        let pausing = tokio::spawn(async move { pausing_handle.pause(request).await });
+        backend.proxy_activity_observed.notified().await;
+        assert!(!pausing.is_finished());
+        if disconnect_caller {
+            pausing.abort();
+        }
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            node.apply_upgrade_control(NodeControl {
+                task_id: "task".into(),
+                epoch: 1,
+                revision: 2,
+                node_session_id: "session".into(),
+                phase: "evacuating".into(),
+                grants: vec![ExecutionGrant {
+                    environment_id: "environment".into(),
+                    assignment_generation: 1,
+                    actions: vec!["route".into(), "resume".into()],
+                }],
+            }),
+        )
+        .await
+        .expect("revocation must settle accepted pause within 500ms")
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        if disconnect_caller {
+            assert!(pausing.await.unwrap_err().is_cancelled());
+        } else {
+            assert_eq!(pausing.await.unwrap().unwrap_err(), Error::Conflict);
+        }
+        assert_eq!(
+            handle.sync().await.unwrap().record.state,
+            EnvironmentState::Running
+        );
+        assert_eq!(backend.running.lock().unwrap().len(), 1);
+        assert_eq!(backend.proxy_activity.lock().unwrap().1, 1);
+        assert!(!backend.proxy_activity.lock().unwrap().2);
+        assert!(backend.prepare_ids.lock().unwrap().is_empty());
+        assert!(!backend.events.lock().unwrap().iter().any(|event| {
+            event == "checkpoint" || event == "retire" || (!forced && event == "suspend")
+        }));
+        // The abandoned command cannot capture later when the PTY finally closes.
+        backend.proxy_activity.lock().unwrap().1 = 0;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            handle.sync().await.unwrap().record.state,
+            EnvironmentState::Running
+        );
+        assert!(backend.prepare_ids.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn upgrade_pause_checks_revocation_after_idle_barrier_before_checkpoint() {
+    let (_temp, backend, node, handle, request) = planned_fixture().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *backend.quiesce_gate.lock().unwrap() = Some(gate.clone());
+    let pausing_handle = handle.clone();
+    let pausing = tokio::spawn(async move { pausing_handle.pause(request).await });
+    backend.quiesce_entered.notified().await;
+    // Draining applies without waiting for accepted leases, exposing the last
+    // authorization check between the idle observation and checkpoint entry.
+    node.apply_upgrade_control(NodeControl {
+        task_id: "task".into(),
+        epoch: 1,
+        revision: 2,
+        node_session_id: "session".into(),
+        phase: "draining".into(),
+        grants: vec![ExecutionGrant {
+            environment_id: "environment".into(),
+            assignment_generation: 1,
+            actions: vec!["route".into(), "resume".into()],
+        }],
+    })
+    .await
+    .unwrap();
+    gate.notify_one();
+    assert_eq!(pausing.await.unwrap().unwrap_err(), Error::Conflict);
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Running
+    );
+    assert!(!backend.proxy_activity.lock().unwrap().2);
+    assert!(backend.prepare_ids.lock().unwrap().is_empty());
+    assert_eq!(backend.running.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn upgrade_pause_caller_disconnect_alone_preserves_gentle_migration() {
+    let (_temp, backend, _node, handle, request) = planned_fixture().await;
+    backend.proxy_activity.lock().unwrap().1 = 1;
+    let pausing_handle = handle.clone();
+    let pausing = tokio::spawn(async move { pausing_handle.pause(request).await });
+    backend.proxy_activity_observed.notified().await;
+    pausing.abort();
+    assert!(pausing.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(backend.prepare_ids.lock().unwrap().is_empty());
+    assert_eq!(backend.proxy_activity.lock().unwrap().1, 1);
+    assert!(!backend.proxy_activity.lock().unwrap().2);
+    backend.proxy_activity.lock().unwrap().1 = 0;
+    assert_eq!(
+        handle.sync().await.unwrap().record.state,
+        EnvironmentState::Paused
+    );
+}
+
+#[tokio::test]
+async fn upgrade_pause_revocation_waits_for_already_started_checkpoint() {
+    let (_temp, backend, node, handle, request) = planned_fixture().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *backend.checkpoint_gate.lock().unwrap() = Some(gate.clone());
+    let pausing = tokio::spawn(async move { handle.pause(request).await });
+    backend.checkpoint_entered.notified().await;
+    let revoking = tokio::spawn(async move {
+        node.apply_upgrade_control(NodeControl {
+            task_id: "task".into(),
+            epoch: 1,
+            revision: 2,
+            node_session_id: "session".into(),
+            phase: "evacuating".into(),
+            grants: vec![ExecutionGrant {
+                environment_id: "environment".into(),
+                assignment_generation: 1,
+                actions: vec!["route".into(), "resume".into()],
+            }],
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !revoking.is_finished(),
+        "control must await accepted checkpoint settlement"
+    );
+    gate.notify_one();
+    assert_eq!(
+        pausing.await.unwrap().unwrap().record.state,
+        EnvironmentState::Paused
+    );
+    revoking.await.unwrap().unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn upgrade_pause_disconnects_only_after_explicit_grace_and_uses_normal_prepare() {
     for grace in [0, 1] {

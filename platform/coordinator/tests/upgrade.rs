@@ -32,20 +32,50 @@ impl Drop for Servers {
 #[derive(Clone, Default)]
 struct SourceNode {
     pauses: Arc<Mutex<Vec<pb::PauseEnvironmentRequest>>>,
+    control: Arc<Mutex<Option<pb::NodeUpgradeControl>>>,
+    record: Arc<Mutex<Option<EnvironmentRecord>>>,
+    pause_race: Arc<Mutex<Option<bool>>>,
+    pause_entered: Arc<tokio::sync::Notify>,
+    pause_release: Arc<tokio::sync::Notify>,
+    restores: Arc<Mutex<usize>>,
+}
+impl SourceNode {
+    fn inspection(&self, environment: bool) -> pb::NodeUpgradeInspection {
+        let control = self.control.lock().unwrap().clone().unwrap_or_default();
+        let record = self.record.lock().unwrap().clone();
+        pb::NodeUpgradeInspection {
+            protocol_version: 3,
+            node_session_id: "boot".into(),
+            runtime_rootfs_path: "/runtime/root.erofs".into(),
+            runtime_rootfs_sha256: "a".repeat(64),
+            task_id: control.task_id,
+            epoch: control.epoch,
+            revision: control.revision,
+            phase: control.phase,
+            grants: control.grants,
+            backends: u64::from(record.as_ref().is_some_and(|r| r.resources_held)),
+            environment: if environment {
+                record.map(|record| pb::EnvironmentResult {
+                    record: Some(record.try_into().unwrap()),
+                    durability: pb::Durability::Published as i32,
+                    ..Default::default()
+                })
+            } else {
+                None
+            },
+            ..Default::default()
+        }
+    }
 }
 #[tonic::async_trait]
 impl pb::node_service_server::NodeService for SourceNode {
     async fn inspect_node_upgrade(
         &self,
-        _: Request<pb::NodeUpgradeInspectRequest>,
+        request: Request<pb::NodeUpgradeInspectRequest>,
     ) -> Result<Response<pb::NodeUpgradeInspection>, Status> {
-        Ok(Response::new(pb::NodeUpgradeInspection {
-            protocol_version: 3,
-            node_session_id: "boot".into(),
-            runtime_rootfs_path: "/runtime/root.erofs".into(),
-            runtime_rootfs_sha256: "a".repeat(64),
-            ..Default::default()
-        }))
+        Ok(Response::new(
+            self.inspection(!request.get_ref().environment_id.is_empty()),
+        ))
     }
     async fn pause_environment(
         &self,
@@ -56,6 +86,44 @@ impl pb::node_service_server::NodeService for SourceNode {
             Principal::Coordinator
         );
         self.pauses.lock().unwrap().push(request.into_inner());
+        let race = *self.pause_race.lock().unwrap();
+        if let Some(paused_before_abort) = race {
+            if paused_before_abort {
+                let mut record = self.record.lock().unwrap();
+                let record = record.as_mut().unwrap();
+                let operation = self.pauses.lock().unwrap().last().unwrap().clone();
+                record.state = EnvironmentState::Paused;
+                record.resources_held = false;
+                record.runtime.ip = None;
+                record.revision += 1;
+                let artifact = adx_core::CheckpointArtifact {
+                    storage: "shared".into(),
+                    scope: "test".into(),
+                    location: "checkpoint".into(),
+                    size_bytes: 1,
+                };
+                record.execution_artifacts.push(artifact.clone());
+                record.checkpoint = Some(adx_core::RestorePoint {
+                    id: operation.operation_id.clone(),
+                    artifact,
+                    origin: None,
+                    recovery_profile: Default::default(),
+                    expires_at_unix_seconds: None,
+                    source_runtime_id: record.runtime.id.clone(),
+                });
+                record.last_operation = Some(adx_core::CompletedOperation {
+                    id: operation.operation_id,
+                    kind: adx_core::LifecycleKind::Pause,
+                    expected_revision: operation.expected_revision,
+                });
+            }
+            self.pause_entered.notify_one();
+            self.pause_release.notified().await;
+            if paused_before_abort {
+                return Ok(Response::new(self.inspection(true).environment.unwrap()));
+            }
+            return Err(Status::failed_precondition("pause grant revoked"));
+        }
         // Stop at the source RPC boundary; this test proves forwarding, not runtime migration.
         Err(Status::unavailable("source pause captured"))
     }
@@ -79,9 +147,63 @@ impl pb::node_service_server::NodeService for SourceNode {
     }
     async fn apply_node_upgrade_control(
         &self,
-        _: Request<pb::NodeUpgradeControl>,
+        request: Request<pb::NodeUpgradeControl>,
     ) -> Result<Response<pb::NodeUpgradeInspection>, Status> {
-        Err(Status::unimplemented("unused upgrade fixture RPC"))
+        let control = request.into_inner();
+        let previous = self.control.lock().unwrap().replace(control.clone());
+        if let Some(previous) = previous {
+            assert!(control.revision > previous.revision);
+        }
+        if control.phase == "evacuating"
+            && !control
+                .grants
+                .iter()
+                .any(|g| g.actions.iter().any(|a| a == "pause"))
+        {
+            self.pause_release.notify_one();
+        }
+        Ok(Response::new(self.inspection(false)))
+    }
+    async fn ensure_environment_running(
+        &self,
+        request: Request<pb::EnsureEnvironmentRunningRequest>,
+    ) -> Result<Response<pb::EnvironmentResult>, Status> {
+        let request = request.into_inner();
+        let mut record = self.record.lock().unwrap();
+        let record = record.as_mut().unwrap();
+        assert_eq!(record.state, EnvironmentState::Paused);
+        assert!(self
+            .control
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .grants
+            .iter()
+            .any(|g| {
+                g.environment_id == record.spec.id && g.actions.iter().any(|a| a == "resume")
+            }));
+        record.state = EnvironmentState::Running;
+        record.resources_held = true;
+        record.runtime.ip = Some("10.0.0.2".parse().unwrap());
+        let expected_revision = record.revision;
+        record.revision += 1;
+        record.runtime.id = adx_core::runtime_id_for_revision(
+            &record.spec.id,
+            record.assignment.generation,
+            record.revision,
+        );
+        record.last_operation = Some(adx_core::CompletedOperation {
+            id: request.operation_id,
+            kind: adx_core::LifecycleKind::Resume,
+            expected_revision,
+        });
+        *self.restores.lock().unwrap() += 1;
+        Ok(Response::new(pb::EnvironmentResult {
+            record: Some(record.clone().try_into().unwrap()),
+            durability: pb::Durability::Published as i32,
+            ..Default::default()
+        }))
     }
     async fn wake_node_reconciliation(
         &self,
@@ -122,12 +244,6 @@ impl pb::node_service_server::NodeService for SourceNode {
     async fn resume_environment(
         &self,
         _: Request<pb::ResumeEnvironmentRequest>,
-    ) -> Result<Response<pb::EnvironmentResult>, Status> {
-        Err(Status::unimplemented("unused upgrade fixture RPC"))
-    }
-    async fn ensure_environment_running(
-        &self,
-        _: Request<pb::EnsureEnvironmentRunningRequest>,
     ) -> Result<Response<pb::EnvironmentResult>, Status> {
         Err(Status::unimplemented("unused upgrade fixture RPC"))
     }
@@ -220,17 +336,20 @@ async fn fixture(session: Session) -> (SocketAddr, Servers, SourceNode) {
     .await
     .unwrap();
     let source = SourceNode::default();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_address = listener.local_addr().unwrap();
-    let handler = source.clone();
-    let mut servers = Servers(vec![tokio::spawn(async move {
-        tonic::transport::Server::builder()
-            .add_service(pb::node_service_server::NodeServiceServer::new(handler))
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .unwrap();
-    })]);
-    for id in ["source", "target"] {
+    let mut servers = Servers(vec![]);
+    for (id, handler) in [
+        ("source", source.clone()),
+        ("target", SourceNode::default()),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_address = listener.local_addr().unwrap();
+        servers.0.push(tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(pb::node_service_server::NodeServiceServer::new(handler))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        }));
         register(&rpc, id, node_address).await;
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -245,7 +364,10 @@ async fn fixture(session: Session) -> (SocketAddr, Servers, SourceNode) {
 async fn http(address: SocketAddr, method: &str, path: &str, body: Value) -> (u16, Value) {
     let body = body.to_string();
     let mut socket = TcpStream::connect(address).await.unwrap();
-    let request = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
     socket.write_all(request.as_bytes()).await.unwrap();
     let mut response = String::new();
     tokio::time::timeout(Duration::from_secs(5), socket.read_to_string(&mut response))
@@ -371,60 +493,11 @@ async fn migrate_forwards_persisted_disconnect_policy_to_source_pause_rpc() {
         let redis = common::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
         let (address, _servers, source) = fixture(session.clone()).await;
-        let spec = EnvironmentSpec {
-            id: "environment".into(),
-            tenant_id: "tenant".into(),
-            image: String::new(),
-            runtime_class: "runsc".into(),
-            resources: Resources {
-                cpu_millis: 100,
-                memory_bytes: 128,
-                disk_bytes: 0,
-            },
-            priority: 0,
-            envd: None,
-            run_policy: None,
-            compatibility: None,
-            runtime_profile: Some(serde_json::from_value(json!({
-                "rootfs": {"runtime_class":"runsc","type":"local","path":"/runtime/root.erofs"},
-                "bootstrap": {"type":"erofs","root":"/runtime/root.erofs","target":"/opt/adx","entrypoint":["/opt/adx/bin/execd"]}
-            })).unwrap()),
-            snapshot_id: None,
-            lifecycle: Default::default(),
-            env: Default::default(),
-            scheduling: Default::default(),
-            execution: Default::default(),
-        };
-        let assignment = Assignment {
-            environment_id: spec.id.clone(),
-            node_id: "source".into(),
-            shard_id: 0,
-            generation: 1,
-            devices: vec![],
-        };
+        let record = running_record();
         session
-            .reserve(spec.clone(), assignment.clone())
+            .reserve(record.spec.clone(), record.assignment.clone())
             .await
             .unwrap();
-        let record = EnvironmentRecord {
-            spec,
-            assignment,
-            state: EnvironmentState::Running,
-            revision: 2,
-            runtime: adx_core::Runtime {
-                id: "environment-1".into(),
-                ip: Some("10.0.0.2".parse().unwrap()),
-            },
-            resources_held: true,
-            checkpoint: None,
-            last_operation: None,
-            observation: None,
-            failure: None,
-            execution_artifacts: vec![],
-            snapshot_source: None,
-            restart_attempts: 0,
-            restart_pending: false,
-        };
         session.commit(record).await.unwrap();
         let (status, task) = http(address, "POST", "/v1/node-upgrades/tasks", begin(grace)).await;
         assert_eq!(status, 200, "{task}");
@@ -459,5 +532,197 @@ async fn migrate_forwards_persisted_disconnect_policy_to_source_pause_rpc() {
         assert_eq!(pauses[0].disconnect_streams_after_seconds, grace);
         assert_eq!(pauses[0].operation_id, "task:task:migration");
         assert_eq!(pauses[0].assignment.as_ref().unwrap().node_id, "source");
+    }
+}
+
+fn running_record() -> EnvironmentRecord {
+    let spec = EnvironmentSpec {
+        id: "environment".into(),
+        tenant_id: "tenant".into(),
+        image: String::new(),
+        runtime_class: "runsc".into(),
+        resources: Resources {
+            cpu_millis: 100,
+            memory_bytes: 128,
+            disk_bytes: 0,
+        },
+        priority: 0,
+        envd: None,
+        run_policy: None,
+        compatibility: None,
+        runtime_profile: Some(serde_json::from_value(json!({
+            "rootfs": {"runtime_class":"runsc","type":"local","path":"/runtime/root.erofs"},
+            "bootstrap": {"type":"erofs","root":"/runtime/root.erofs","target":"/opt/adx","entrypoint":["/opt/adx/bin/execd"]}
+        })).unwrap()),
+        snapshot_id: None,
+        lifecycle: Default::default(),
+        env: Default::default(),
+        scheduling: Default::default(),
+        execution: Default::default(),
+    };
+    let assignment = Assignment {
+        environment_id: spec.id.clone(),
+        node_id: "source".into(),
+        shard_id: 0,
+        generation: 1,
+        devices: vec![],
+    };
+    EnvironmentRecord {
+        spec,
+        assignment,
+        state: EnvironmentState::Running,
+        revision: 2,
+        runtime: adx_core::Runtime {
+            id: "environment-1".into(),
+            ip: Some("10.0.0.2".parse().unwrap()),
+        },
+        resources_held: true,
+        checkpoint: None,
+        last_operation: None,
+        observation: None,
+        failure: None,
+        execution_artifacts: vec![],
+        snapshot_source: None,
+        restart_attempts: 0,
+        restart_pending: false,
+    }
+}
+
+#[tokio::test]
+async fn abort_freeze_revokes_inflight_gentle_pause_and_restores_racing_checkpoint() {
+    for (paused_before_abort, disconnect_client) in [(false, false), (true, false), (false, true)] {
+        let redis = common::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let (address, _servers, source) = fixture(session.clone()).await;
+        let running = running_record();
+        session
+            .reserve(running.spec.clone(), running.assignment.clone())
+            .await
+            .unwrap();
+        session.commit(running.clone()).await.unwrap();
+        *source.record.lock().unwrap() = Some(running);
+        *source.pause_race.lock().unwrap() = Some(paused_before_abort);
+        let (status, task) = http(address, "POST", "/v1/node-upgrades/tasks", begin(None)).await;
+        assert_eq!(status, 200, "{task}");
+        let (status, task) = http(address, "POST", "/v1/node-upgrades/tasks/task/prepare-node", json!({
+            "task_id":"task","epoch":1,"operation_id":"prepare","node_id":"source","pod_uid":"pod","node_session_id":"boot"
+        })).await;
+        assert_eq!(status, 200, "{task}");
+        let mut task = session.upgrade_task().await.unwrap().unwrap();
+        task.operations.insert(
+            "migration".into(),
+            adx_coordinator::storage::UpgradeOperation {
+                environment_id: "environment".into(),
+                source_node_id: "source".into(),
+                target_node_id: "target".into(),
+                automatic_target: false,
+                source_generation: 1,
+                source_revision: 2,
+                source_stopped_revision: None,
+                source_session_id: "boot".into(),
+                target_session_id: "boot".into(),
+                was_running: true,
+                phase: "Prepared".into(),
+            },
+        );
+        let revision = task.revision;
+        session.save_upgrade(task, Some(revision)).await.unwrap();
+        let migrate_body = json!({"task_id":"task","epoch":1,"operation_id":"migration",
+            "node_id":"source","pod_uid":"pod","node_session_id":"boot",
+            "environment_id":"environment","target_node_id":"target"});
+        let body = migrate_body.clone();
+        let migrating = tokio::spawn(async move {
+            http(
+                address,
+                "POST",
+                "/v1/node-upgrades/tasks/task/migrate",
+                body,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), source.pause_entered.notified())
+            .await
+            .unwrap();
+        assert!(!migrating.is_finished());
+        let duplicate = tokio::time::timeout(
+            Duration::from_secs(1),
+            http(
+                address,
+                "POST",
+                "/v1/node-upgrades/tasks/task/migrate",
+                migrate_body,
+            ),
+        )
+        .await
+        .expect("concurrent migration retry must not wait for gentle pause");
+        assert_eq!(duplicate.0, 503, "{duplicate:?}");
+        assert_eq!(source.pauses.lock().unwrap().len(), 1);
+        if disconnect_client {
+            migrating.abort();
+        }
+        let started = tokio::time::Instant::now();
+        let (status, frozen) = tokio::time::timeout(
+            Duration::from_secs(1),
+            http(
+                address,
+                "POST",
+                "/v1/node-upgrades/tasks/task/abort",
+                json!({"task_id":"task","epoch":1,"operation_id":"freeze","stage":"freeze"}),
+            ),
+        )
+        .await
+        .expect("freeze must revoke pause without waiting for its 300s timeout");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            status, 200,
+            "paused_before_abort={paused_before_abort}: {frozen}"
+        );
+        assert_eq!(frozen["phase"], "Aborting");
+        assert_eq!(frozen["operations"]["migration"]["phase"], "Cancelled");
+        if disconnect_client {
+            assert!(migrating.await.unwrap_err().is_cancelled());
+        } else {
+            let migration = migrating.await.unwrap();
+            assert_eq!(migration.0, 409, "{migration:?}");
+        }
+        let control = source.control.lock().unwrap().clone().unwrap();
+        assert!(control
+            .grants
+            .iter()
+            .all(|g| !g.actions.iter().any(|a| a == "pause")));
+        assert_eq!(
+            frozen["nodes"]["source"]["control_revision"],
+            control.revision
+        );
+        let stored = session.get("environment").await.unwrap();
+        assert_eq!(stored.assignment.node_id, "source");
+        assert_eq!(stored.assignment.generation, 1);
+        assert_eq!(stored.result.unwrap().state, EnvironmentState::Running);
+        assert_eq!(
+            *source.restores.lock().unwrap(),
+            usize::from(paused_before_abort)
+        );
+        for (operation, body) in [
+            (
+                "restore",
+                json!({"stage":"restore-original","node_id":"source","pod_uid":"pod","node_session_id":"boot"}),
+            ),
+            (
+                "finalize",
+                json!({"stage":"finalize","template_restored":true}),
+            ),
+        ] {
+            let mut body = body;
+            body["task_id"] = json!("task");
+            body["epoch"] = json!(1);
+            body["operation_id"] = json!(operation);
+            let (status, response) =
+                http(address, "POST", "/v1/node-upgrades/tasks/task/abort", body).await;
+            assert_eq!(status, 200, "{response}");
+        }
+        assert_eq!(
+            session.upgrade_task().await.unwrap().unwrap().phase,
+            "Aborted"
+        );
     }
 }

@@ -63,6 +63,9 @@ struct Backend {
     fail_start: Mutex<bool>,
     activity: Mutex<Option<(u64, u64)>>,
     proxy_activity: Mutex<(u64, u64, bool)>,
+    proxy_activity_observed: tokio::sync::Notify,
+    quiesce_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    quiesce_entered: tokio::sync::Notify,
     suspend_keeps_streams: Mutex<bool>,
     idle_race: Mutex<bool>,
     recovery_profile: Mutex<Option<BTreeMap<String, String>>>,
@@ -404,20 +407,28 @@ impl Routes for Backend {
     }
 
     async fn activity(&self, _: &EnvironmentRecord) -> Result<(String, u64, u64)> {
+        self.proxy_activity_observed.notify_one();
         let activity = self.proxy_activity.lock().unwrap();
         Ok(("proxy".into(), activity.0 + 1, activity.1))
     }
 
     async fn quiesce(&self, _: &EnvironmentRecord, session: &str, revision: u64) -> Result<bool> {
-        let mut activity = self.proxy_activity.lock().unwrap();
-        if session != "proxy" || revision != activity.0 + 1 || activity.1 != 0 {
-            return Ok(false);
+        {
+            let mut activity = self.proxy_activity.lock().unwrap();
+            if session != "proxy" || revision != activity.0 + 1 || activity.1 != 0 {
+                return Ok(false);
+            }
+            activity.2 = true;
+            if std::mem::take(&mut *self.idle_race.lock().unwrap()) {
+                let mut runtime = self.activity.lock().unwrap();
+                let revision = runtime.unwrap().0;
+                *runtime = Some((revision + 1, 0));
+            }
         }
-        activity.2 = true;
-        if std::mem::take(&mut *self.idle_race.lock().unwrap()) {
-            let mut runtime = self.activity.lock().unwrap();
-            let revision = runtime.unwrap().0;
-            *runtime = Some((revision + 1, 0));
+        let gate = self.quiesce_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.quiesce_entered.notify_one();
+            gate.notified().await;
         }
         Ok(true)
     }

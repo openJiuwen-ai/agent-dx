@@ -628,6 +628,7 @@ struct Inner {
     business_fenced: Arc<std::sync::atomic::AtomicBool>,
     volume_domains: std::sync::RwLock<BTreeMap<String, adx_core::volumes::StorageDomain>>,
     upgrade_lock: Mutex<()>,
+    upgrade_pauses: upgrade::PauseFlights,
     recovery_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     recovery_build_pause: StdMutex<Option<Arc<authoritative_recovery_tests::BuildPause>>>,
@@ -991,6 +992,7 @@ impl CoordinatorRpc {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
             upgrade_lock: Mutex::new(()),
+            upgrade_pauses: Default::default(),
             recovery_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             recovery_build_pause: Default::default(),
