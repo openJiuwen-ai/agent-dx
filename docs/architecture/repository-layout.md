@@ -76,7 +76,10 @@ agent-dx/
 │   │   ├── proto/runtime_control.proto # Execd 主动控制连接
 │   │   └── http/runtime-control.md
 │   ├── runtime/execd/            # HTTP 数据操作与双向控制流
-│   ├── deployment/                # 统一 adxctl / supervisor；管理控制面和数据面进程
+│   ├── deployment/                # adxctl / supervisor；制品存储/GC 与整组启动选择
+│   │   ├── src/artifacts.rs        # 共享制品获取、校验、原子发布与 GC
+│   │   ├── src/artifact_boot.rs    # target / ready 整组启动、身份就绪与回退
+│   │   └── tests/                 # 本地 HTTP 制品获取与受管进程启动验证
 │   └── sdk/environment/python/        # adx-environment / adx_environment
 ├── gateway/
 │   ├── apiserver/                # Rust HTTP、认证缓存和 Environment RPC
@@ -107,6 +110,8 @@ agent-dx/
 ```
 
 此树只展示主要已存在路径。语言构建输出与测试证据放在 `out/` 或显式外部缓存，`build/` 保存源码脚本。运行时数据库、日志与 checkpoint 使用部署配置的数据目录。
+
+`platform/deployment` 的制品清单、启动状态、热替换与 GC 契约见 [Deployment artifacts](../../platform/deployment/README.md)。
 
 ## 控制面内部模块
 

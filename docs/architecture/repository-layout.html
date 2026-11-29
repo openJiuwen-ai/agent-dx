@@ -58,7 +58,10 @@
 │   │   ├── proto/runtime_control.proto # Execd 主动控制连接
 │   │   └── http/runtime-control.md
 │   ├── runtime/execd/            # HTTP 数据操作与双向控制流
-│   ├── deployment/                # 统一 adxctl / supervisor；管理控制面和数据面进程
+│   ├── deployment/                # adxctl / supervisor；制品存储/GC 与整组启动选择
+│   │   ├── src/artifacts.rs        # 共享制品获取、校验、原子发布与 GC
+│   │   ├── src/artifact_boot.rs    # target / ready 整组启动、身份就绪与回退
+│   │   └── tests/                 # 本地 HTTP 制品获取与受管进程启动验证
 │   └── sdk/environment/python/        # adx-environment / adx_environment
 ├── gateway/
 │   ├── apiserver/                # Rust HTTP、认证缓存和 Environment RPC
@@ -87,6 +90,7 @@
 ├── .buildkite/                    # 独立 build / images / K8s E2E 步骤
 └── docs/                          # 架构、部署、契约、验收和迁移记录</code></pre>
 <p>此树只展示主要已存在路径。语言构建输出与测试证据放在 <code>out/</code> 或显式外部缓存，<code>build/</code> 保存源码脚本。运行时数据库、日志与 checkpoint 使用部署配置的数据目录。</p>
+<p><code>platform/deployment</code> 的制品清单、启动状态、热替换与 GC 契约见 <a href="../../platform/deployment/README.md">Deployment artifacts</a>。</p>
 <h2 id="section-4">控制面内部模块</h2>
 <div class="table"><table><tr><th>组件</th><th>现有主要模块</th><th>职责</th></tr><tr><td>Coordinator</td><td><code>lib.rs</code>、<code>shard.rs</code>、<code>queue.rs</code>、<code>journal.rs</code></td><td>Global 轮转、Shard 内存队列、预留、增量调度视图；租户间轮转，租户内优先级/FIFO</td></tr><tr><td>Coordinator</td><td><code>storage.rs</code>、<code>storage/</code>、<code>rpc.rs</code>、<code>rpc/</code></td><td>Redis 条件提交、原子归属、目录、节点失效、快照克隆、共享恢复协调；不执行节点普通生命周期</td></tr><tr><td>Coordinator</td><td><code>auth.rs</code>、<code>routes.rs</code>、<code>metrics.rs</code></td><td>API Key 摘要、路由发布、集群指标</td></tr><tr><td>adxlet</td><td><code>controller.rs</code>、<code>controller/{lifecycle,monitor,snapshots}.rs</code></td><td>每 Environment 串行任务、暂停/恢复/删除、空闲回收、owner 运行 timer 与重启</td></tr><tr><td>adxlet</td><td><code>runtime_router.rs</code>、<code>sandboxd.rs</code>、<code>jiuwenbox/</code></td><td>按 runtime class 创建、按执行归属分发；Jiuwenbox 从权威目录重建内存关联，复用独立 EROFS 和原生 ACL；后端源码不变</td></tr><tr><td>adxlet</td><td><code>runtime_control.rs</code>、<code>readiness.rs</code></td><td>Execd 双向控制流／HTTP 协作与就绪</td></tr><tr><td>adxlet / checkpoint-storage</td><td><code>platform/adxlet/src/checkpoint.rs</code>、<code>platform/crates/checkpoint-storage/</code></td><td>CheckpointAccess 捕获/恢复与本地缓存；Coordinator ArtifactReclaimer 负责共享制品物理回收，registry/GC 回收已登记共享制品，Deleted outbox 仅保留本地/未登记待办</td></tr><tr><td>adxlet</td><td><code>node_reconciliation.rs</code>、<code>reconciliation.rs</code>、<code>journal.rs</code></td><td>全后端共用启动和周期性权威对账、孤儿/晚到资源清理、准入及心跳协调；既有可选 SQLite 结果降级日志</td></tr><tr><td>adxlet</td><td><code>resources.rs</code>、<code>routes.rs</code>、<code>activity.rs</code>、<code>proxy.rs</code></td><td>容量源/准入、绑定同步、活动采集、代理进程组合</td></tr><tr><td>Rust API Server</td><td><code>contract.rs</code>、<code>http.rs</code>、<code>clients.rs</code>、<code>operations.rs</code></td><td>HTTP 兼容字段到 Environment RPC；认证、版本化 Environment 目录订阅、入口节点轮转、直达节点、快照目录</td></tr></table></div>
 <p><code>core</code> 不依赖 Redis/SQLite/tonic/sandboxd 客户端；<code>protocol</code> 不承载调度、状态机、证书文件读取或 TLS 构建。稳定错误语义、可观测、服务进程支持和传输机制位于根级 <code>crates/</code>。adxlet 可依赖 Gateway 的 node 库，Gateway 不依赖 Coordinator/adxlet 业务实现。Shard 当前与 Coordinator 同进程。</p>

@@ -25,6 +25,8 @@ import uuid
 STATEFULSET = "adx-node"
 CONTAINER = "runtime"
 PREFIX = "/v1/node-upgrades"
+FETCH_BUDGET = 120
+REPLACEMENT_STARTUP_BUDGET = 900
 HELP = ("Creation parameters only create new plans; --plan/--proceed strictly use "
         "the frozen plan and never reread current kubeconfig or creation parameters.")
 
@@ -40,12 +42,12 @@ class RemoteError(RolloutError):
         self.code = code
 
 
-def http(origin, method, path, body=None):
+def http(origin, method, path, body=None, *, timeout=660):
     request = Request(origin.rstrip("/") + path, method=method,
                       data=None if body is None else json.dumps(body).encode(),
                       headers={"Content-Type": "application/json"})
     try:
-        with urlopen(request, timeout=660) as response:
+        with urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except HTTPError as error:
         try:
@@ -56,14 +58,14 @@ def http(origin, method, path, body=None):
                           payload.get("message", str(error))) from error
 
 
-def kubectl(args, *, context=None, namespace=None, input=None, text=False):
+def kubectl(args, *, context=None, namespace=None, input=None, text=False, timeout=120):
     command = ["kubectl"]
     if context:
         command += ["--context", context]
     if namespace:
         command += ["--namespace", namespace]
     result = subprocess.run(command + args, input=input, text=True,
-                            capture_output=True, check=False, timeout=120)
+                            capture_output=True, check=False, timeout=timeout)
     if result.returncode:
         raise RolloutError(f"kubectl failed: {result.stderr.strip()}")
     return result.stdout.strip() if text else json.loads(result.stdout)
@@ -132,11 +134,70 @@ def plan_hash(plan):
     return hashlib.sha256(json.dumps(frozen, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def normalize_sha256(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise RolloutError("SHA-256 must contain exactly 64 hexadecimal digits")
+    return value.lower()
+
+
+def sha256_matches(actual, expected):
+    try:
+        return normalize_sha256(actual) == normalize_sha256(expected)
+    except RolloutError:
+        return False
+
+
 def digest(image):
-    match = re.fullmatch(r".+(@sha256:[0-9a-fA-F]{64})", image)
+    match = re.fullmatch(r".+@sha256:(.+)", image)
     if not match:
         raise RolloutError("IaC must pin runtime image to @sha256:<64 hex digits>")
-    return match[1].lower()
+    return "@sha256:" + normalize_sha256(match[1])
+
+
+def validate_binary_url(value):
+    try:
+        url = urlsplit(value) if isinstance(value, str) else None
+        if (url is None or url.scheme not in ("http", "https") or not url.hostname
+                or url.username is not None or url.password is not None
+                or any(character.isspace() for character in value)):
+            raise ValueError("invalid artifact URL")
+        # Accessing port also validates malformed ports without including the URL in errors.
+        _ = url.port
+    except ValueError as error:
+        raise RolloutError("binary URL must be HTTP(S) with a hostname and no username/password") from error
+    return value
+
+
+def binary_source(args):
+    local, url = args.binary, args.binary_url
+    if bool(local) == bool(url):
+        raise RolloutError("exactly one of --binary or --binary-url required for a new plan")
+    reference = validate_binary_url(url) if url else local
+    return {"binary_source": "url" if url else "local", "binary_ref": reference,
+            "node_binary": reference, "binary_url" if url else "binary": reference}
+
+
+def binary_arguments(plan):
+    source = plan.get("binary_source", "local")
+    reference = plan.get("binary_ref", plan.get("node_binary"))
+    if source not in ("local", "url") or not isinstance(reference, str) or not reference:
+        raise RolloutError("invalid frozen binary source")
+    if source == "url":
+        validate_binary_url(reference)
+    key = "binary_url" if source == "url" else "binary"
+    if (plan.get("node_binary") != reference or plan.get(key, reference) != reference
+            or ("binary" if source == "url" else "binary_url") in plan):
+        raise RolloutError("frozen binary source drift")
+    return ["--binary-url" if source == "url" else "--binary", reference]
+
+
+def fetch_budget(plan):
+    return FETCH_BUDGET if plan.get("binary_source") == "url" else 0
+
+
+def check_boot_fallback(name, view):
+    if view.get("boot_fallback_active") is True:
+        raise RolloutError(f"{name}: active cold-start fallback; clean target rollout required")
 
 
 def container(items):
@@ -160,6 +221,89 @@ def template(sts):
 def kget(plan, resource, name=None):
     args = ["get", resource] + ([name] if name else []) + ["-o", "json"]
     return kubectl(args, context=plan["context"], namespace=plan["namespace"])
+
+
+def artifacts_configmap(sts):
+    spec = sts["spec"]["template"]["spec"]
+    mounts = {mount["name"] for item in spec.get("containers", [])
+              for mount in item.get("volumeMounts", [])
+              if mount.get("mountPath", "").rstrip("/") == "/etc/adx-iac"}
+    volumes = [volume for volume in spec.get("volumes", []) if "configMap" in volume]
+    preferred = [volume for volume in volumes if volume.get("name") in mounts
+                 or volume.get("name", "").startswith("adx-iac")
+                 or volume["configMap"].get("name", "").startswith("adx-iac")]
+    names = {volume["configMap"].get("name") for volume in preferred}
+    if not names:
+        return None
+    if len(names) != 1 or not all(isinstance(name, str) and name for name in names):
+        raise RolloutError("ambiguous or missing artifacts ConfigMap identity")
+    return names.pop()
+
+
+def read_artifacts(plan, sts):
+    name = artifacts_configmap(sts)
+    if name is None:
+        return None, None
+    configmap = kget(plan, "configmap", name)
+    if configmap.get("metadata", {}).get("name", name) != name:
+        raise RolloutError("artifacts ConfigMap identity mismatch")
+    data = configmap.get("data") or {}
+    if "artifacts.yaml" not in data:
+        return name, None
+    raw = data["artifacts.yaml"]
+    if not isinstance(raw, str):
+        raise RolloutError("artifacts.yaml must be readable UTF-8 text")
+    return name, raw
+
+
+def artifact_targets(raw):
+    try:
+        import yaml
+    except ImportError:
+        try:
+            document = json.loads(raw)
+        except ValueError as error:
+            raise RolloutError("artifacts.yaml requires valid JSON or PyYAML for YAML parsing") from error
+    else:
+        try:
+            document = yaml.safe_load(raw)
+        except yaml.YAMLError as error:
+            raise RolloutError("malformed artifacts.yaml") from error
+    if not isinstance(document, dict) or not isinstance(document.get("components", {}), dict):
+        raise RolloutError("artifacts.yaml root and components must be mappings")
+    targets = {}
+    for role in ("adxlet", "relay"):
+        components = document.get("components", {})
+        if role not in components:
+            continue
+        entry = components[role]
+        if not isinstance(entry, dict):
+            raise RolloutError(f"artifacts.yaml components.{role} must declare url and sha256")
+        validate_binary_url(entry.get("url"))
+        targets[role] = normalize_sha256(entry.get("sha256"))
+    return targets
+
+
+def freeze_artifacts(plan, sts):
+    name, raw = read_artifacts(plan, sts)
+    plan["artifacts_mode"] = "image-only" if raw is None else "external"
+    if raw is not None:
+        plan.update(artifacts_configmap=name, artifacts_sha256=hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                    artifact_targets=artifact_targets(raw))
+
+
+def check_artifacts(plan, sts):
+    if (plan.get("artifacts_mode") == "external"
+            and artifacts_configmap(sts) != plan["artifacts_configmap"]):
+        raise RolloutError("artifacts ConfigMap identity drift; refusing frozen-plan Pod deletion")
+    name, raw = read_artifacts(plan, sts)
+    if plan.get("artifacts_mode", "image-only") == "external":
+        if (name != plan["artifacts_configmap"] or raw is None
+                or not sha256_matches(hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+                                      plan["artifacts_sha256"])):
+            raise RolloutError("artifacts ConfigMap/manifest drift; refusing frozen-plan Pod deletion")
+    elif raw is not None:
+        raise RolloutError("artifacts.yaml appeared in image-only rollout; refusing Pod deletion")
 
 
 def kdelete_pod(plan, name, pod_uid, resource_version):
@@ -195,6 +339,7 @@ def check_template(plan):
     if (sts["metadata"]["uid"] != plan["statefulset_uid"]
             or revision != plan["update_revision"] or image != plan["target_image"]):
         raise RolloutError("StatefulSet identity/template drift; refusing frozen-plan Pod deletion")
+    check_artifacts(plan, sts)
 
 
 def check_pod(plan, pod, name):
@@ -208,8 +353,9 @@ def check_pod(plan, pod, name):
         raise RolloutError(f"{name}: controller owner UID mismatch")
 
 
-def inspect(plan, name, pod, *, previous_session=None):
-    view = http(plan["coordinator"], "GET", f"{PREFIX}/nodes/{quote(name, safe='')}/inspect")
+def inspect(plan, name, pod, *, previous_session=None, timeout=None):
+    view = http(plan["coordinator"], "GET", f"{PREFIX}/nodes/{quote(name, safe='')}/inspect",
+                **({"timeout": timeout} if timeout is not None else {}))
     if previous_session is not None and view.get("node_session_id") == previous_session:
         # The catalog can still refer to the known original session during registration.
         # It grants no authority for this new Pod and must not be bound or verified.
@@ -247,6 +393,7 @@ def create_plan(args):
     sts = kget(plan, "statefulset", STATEFULSET)
     image, revision = template(sts)
     plan.update(statefulset_uid=sts["metadata"]["uid"], target_image=image, update_revision=revision)
+    freeze_artifacts(plan, sts)
     pods = []
     for pod in kget(plan, "pods")["items"]:
         name = pod["metadata"]["name"]
@@ -297,6 +444,18 @@ def validate_plan(plan):
                                          or not 0 <= disconnect_after <= 3600):
         raise RolloutError("disconnect_streams_after_seconds must be between 0 and 3600")
     digest(plan["target_image"])
+    mode = plan.get("artifacts_mode", "image-only")
+    if mode not in ("image-only", "external"):
+        raise RolloutError("invalid frozen artifacts mode")
+    if mode == "external":
+        if not isinstance(plan.get("artifacts_configmap"), str) or not plan["artifacts_configmap"]:
+            raise RolloutError("external artifacts ConfigMap name required")
+        normalize_sha256(plan.get("artifacts_sha256"))
+        targets = plan.get("artifact_targets")
+        if not isinstance(targets, dict) or any(role not in ("adxlet", "relay") for role in targets):
+            raise RolloutError("invalid frozen artifact targets")
+        for value in targets.values():
+            normalize_sha256(value)
     names = [node["node_id"] for node in plan["nodes"]]
     flattened = [name for batch in plan["batches"] for name in batch]
     if (not names or len(set(names)) != len(names) or sorted(flattened) != sorted(names)
@@ -312,6 +471,9 @@ def validate_plan(plan):
         raise RolloutError("an active journal cannot be resealed")
     if len(plan["journal"]["in_flight"]) > 2:
         raise RolloutError("in_flight exceeds two operations")
+    if mode == "external":
+        plan["artifacts_sha256"] = normalize_sha256(plan["artifacts_sha256"])
+        plan["artifact_targets"] = {role: normalize_sha256(value) for role, value in targets.items()}
 
 
 def instances(plan, name):
@@ -554,10 +716,89 @@ def resolve_delete(plan, path, name):
     save(path, plan)
 
 
+def check_replacement_deadline(plan, state, name, *, identity_pending=False):
+    """Bound external startup and pending identities; completed healthy rechecks use 5s."""
+    if plan.get("artifacts_mode") != "external":
+        return None
+    if "replacement_ready_at" in state and not identity_pending:
+        return 5
+    started = state.get("replacement_started_at")
+    remaining = REPLACEMENT_STARTUP_BUDGET if started is None else (
+        REPLACEMENT_STARTUP_BUDGET - (time.time() - started))
+    if remaining <= 0:
+        raise RolloutError(f"{name}: new-Pod startup exceeded {REPLACEMENT_STARTUP_BUDGET}s budget")
+    return min(5, remaining)
+
+
+def replacement_artifacts_ready(plan, path, name, pod, status):
+    artifacts = status.get("artifacts") if isinstance(status, dict) else None
+    if (not isinstance(status, dict) or status.get("pod_uid") != pod["metadata"]["uid"]
+            or not isinstance(artifacts, dict)
+            or not {"state", "fallback_active", "external_declared", "components"} <= artifacts.keys()
+            or artifacts["state"] not in ("starting", "ready", "failed")
+            or type(artifacts["fallback_active"]) is not bool
+            or not isinstance(artifacts["components"], dict)):
+        raise RolloutError(f"{name}: invalid adxctl status artifacts contract or Pod UID mismatch")
+    state = plan["journal"]["nodes"][name]
+    instance = status.get("supervisor_instance")
+    if not isinstance(instance, str) or not instance.strip():
+        raise RolloutError(f"{name}: adxctl status requires non-empty supervisor_instance")
+    bound_instance = state.get("binding", {}).get("supervisor_instance")
+    observed_instance = state.get("replacement_supervisor_instance")
+    if any(previous is not None and previous != instance for previous in (bound_instance, observed_instance)):
+        raise RolloutError(f"{name}: replacement supervisor_instance changed")
+    state["replacement_supervisor_instance"] = instance
+    # Keep target diagnostics even when fallback recovered enough to register with Coordinator.
+    state["target_error"] = artifacts.get("target_error")
+    state["artifacts"] = {key: artifacts[key] for key in
+                          ("state", "fallback_active", "external_declared")}
+    state["artifacts"]["components"] = {
+        role: {"actual_sha256": item.get("actual_sha256") if isinstance(item, dict) else None}
+        for role, item in artifacts["components"].items() if role in ("adxlet", "relay")}
+    save(path, plan)
+    if artifacts["external_declared"] is not True:
+        raise RolloutError(f"{name}: external artifacts were not declared; refusing image-only downgrade")
+    if artifacts["state"] == "failed" or artifacts["fallback_active"]:
+        raise RolloutError(f"{name}: external artifacts failed or active cold-start fallback; "
+                           f"target_error={artifacts.get('target_error')}")
+    if artifacts["state"] == "starting":
+        check_replacement_deadline(plan, state, name, identity_pending=True)
+        return False
+    pending = False
+    for role, expected in plan["artifact_targets"].items():
+        component = artifacts["components"].get(role)
+        if not isinstance(component, dict) or "actual_sha256" not in component:
+            raise RolloutError(f"{name}: artifacts {role} actual SHA-256 missing or target mismatch")
+        actual = component["actual_sha256"]
+        if actual is None:
+            pending = True
+            continue
+        if not sha256_matches(actual, expected):
+            raise RolloutError(f"{name}: artifacts {role} actual SHA-256 missing or target mismatch")
+    check_replacement_deadline(plan, state, name, identity_pending=pending)
+    return not pending
+
+
+def observe_replacement_artifacts(plan, path, name, pod):
+    state = plan["journal"]["nodes"][name]
+    timeout = check_replacement_deadline(plan, state, name)
+    try:
+        status = kubectl(["exec", name, "-c", CONTAINER, "--", "/opt/adx/bin/adxctl",
+                          "--config", "/work/deployment.yaml", "status"],
+                         context=plan["context"], namespace=plan["namespace"], timeout=timeout)
+    except (RolloutError, OSError, subprocess.TimeoutExpired):
+        state["artifacts_status_error"] = "adxctl status unavailable"
+        check_replacement_deadline(plan, state, name)
+        return False
+    state.pop("artifacts_status_error", None)
+    return replacement_artifacts_ready(plan, path, name, pod, status)
+
+
 def upgrade_node(plan, path, name):
     """Single-node adapter: replace one Pod and return actual version/readiness."""
     journal = plan["journal"]
     state = journal["nodes"][name]
+    external = plan.get("artifacts_mode") == "external"
     original = next(node for node in plan["nodes"] if node["node_id"] == name)
     if state["phase"] == "pending":
         pod = kget(plan, "pod", name)
@@ -594,6 +835,7 @@ def upgrade_node(plan, path, name):
             return upgrade_node(plan, path, name)
     if state["phase"] == "replacement":
         while True:
+            check_replacement_deadline(plan, state, name)
             check_template(plan)
             try:
                 pod = kget(plan, "pod", name)
@@ -602,25 +844,41 @@ def upgrade_node(plan, path, name):
                     raise
                 wait(plan, path, name, [])
                 continue
-            if (pod["metadata"]["uid"] == original["pod_uid"]
-                    or pod["metadata"].get("deletionTimestamp")):
+            if pod["metadata"]["uid"] == original["pod_uid"]:
+                wait(plan, path, name, [])
+                continue
+            if external:
+                if "replacement_started_at" not in state:
+                    state.update(replacement_started_at=time.time(), replacement_pod_uid=pod["metadata"]["uid"])
+                    save(path, plan)
+                if state["replacement_pod_uid"] != pod["metadata"]["uid"]:
+                    raise RolloutError(f"{name}: replacement Pod UID changed during startup")
+                check_replacement_deadline(plan, state, name)
+            if pod["metadata"].get("deletionTimestamp"):
                 wait(plan, path, name, [])
                 continue
             check_pod(plan, pod, name)
             if pod_booting(pod):
                 wait(plan, path, name, [])
                 continue
+            actual = running_version(plan, name, pod, require_ready=False)
+            if external and not observe_replacement_artifacts(plan, path, name, pod):
+                wait(plan, path, name, [])
+                continue
             try:
-                view = inspect(plan, name, pod, previous_session=original["node_session_id"])
+                view = inspect(plan, name, pod, previous_session=original["node_session_id"],
+                               timeout=check_replacement_deadline(plan, state, name))
             except RemoteError as error:
                 if error.status in (409, 503):
                     wait(plan, path, name, [])
                     continue
                 raise
+            except OSError:
+                wait(plan, path, name, [])
+                continue
             if view is None:
                 wait(plan, path, name, [])
                 continue
-            actual = running_version(plan, name, pod, require_ready=False)
             bound = state.get("binding")
             phase = str(view.get("phase", "")).lower()
             if bound is None:
@@ -632,6 +890,8 @@ def upgrade_node(plan, path, name):
                     raise RolloutError(f"{name}: replacement is not isolated for this rollout task")
                 state["binding"] = {"node_id": name, "pod_uid": pod["metadata"]["uid"],
                                     "node_session_id": view["node_session_id"]}
+                if external:
+                    state["binding"]["supervisor_instance"] = state["replacement_supervisor_instance"]
                 state["actual_version"] = actual
                 save(path, plan)
             else:
@@ -657,15 +917,34 @@ def upgrade_node(plan, path, name):
             save(path, plan)
             break
     while True:
+        check_replacement_deadline(plan, state, name)
         check_template(plan)
         pod = kget(plan, "pod", name)
         check_pod(plan, pod, name)
-        view = inspect(plan, name, pod)
-        if (pod["metadata"]["uid"] != state["binding"]["pod_uid"]
-                or view["node_session_id"] != state["binding"]["node_session_id"]):
+        if pod["metadata"]["uid"] != state["binding"]["pod_uid"]:
+            raise RolloutError(f"{name}: verified binding changed")
+        if external and not observe_replacement_artifacts(plan, path, name, pod):
+            wait(plan, path, name, [])
+            continue
+        try:
+            view = inspect(plan, name, pod, timeout=check_replacement_deadline(plan, state, name))
+        except RemoteError as error:
+            if not external or error.status not in (409, 503):
+                raise
+            wait(plan, path, name, [])
+            continue
+        except OSError:
+            if not external:
+                raise
+            wait(plan, path, name, [])
+            continue
+        if view["node_session_id"] != state["binding"]["node_session_id"]:
             raise RolloutError(f"{name}: verified binding changed")
         running_version(plan, name, pod, require_ready=False)
         if container(pod["status"]["containerStatuses"]).get("ready") is True:
+            check_replacement_deadline(plan, state, name)
+            if external and "replacement_ready_at" not in state:
+                state["replacement_ready_at"] = time.time()
             journal["waiting"] = None
             save(path, plan)
             return running_version(plan, name, pod), True
@@ -844,9 +1123,13 @@ ADXLET_JOURNAL_FIELDS = {"owner", "task_id", "attempt", "pod_uid", "supervisor_i
 
 
 def adxctl(plan, name, operation, *args):
-    return kubectl(["exec", name, "-c", plan["container"], "--", plan["adxctl_bin"],
-                    "--config", plan["config_path"], "upgrade-adxlet", operation, *args],
-                   context=plan["context"], namespace=plan["namespace"])
+    try:
+        return kubectl(["exec", name, "-c", plan["container"], "--", plan["adxctl_bin"],
+                        "--config", plan["config_path"], "upgrade-adxlet", operation, *args],
+                       context=plan["context"], namespace=plan["namespace"],
+                       timeout=120 + (fetch_budget(plan) if operation == "apply" else 0))
+    except subprocess.TimeoutExpired:
+        raise RolloutError(f"adxctl command timed out on {name}") from None
 
 
 def adxlet_ready(view):
@@ -862,6 +1145,7 @@ def adxlet_ready(view):
 
 
 def check_adxlet_identity(plan, name, view, allow_unknown=False):
+    check_boot_fallback(name, view)
     entry = plan["journal"]["nodes"][name]
     pod = kget(plan, "pod", name)
     check_pod(plan, pod, name)
@@ -879,8 +1163,10 @@ def check_adxlet_identity(plan, name, view, allow_unknown=False):
 
 
 def create_adxlet_plan(args):
-    if not args.coordinator or not args.binary or not re.fullmatch(r"[0-9a-f]{64}", args.sha256 or ""):
-        raise RolloutError("--coordinator, --binary and lowercase 64-digit --sha256 required")
+    source = binary_source(args)
+    args.sha256 = normalize_sha256(args.sha256)
+    if not args.coordinator:
+        raise RolloutError("--coordinator required")
     origin = urlsplit(args.coordinator)
     if (origin.scheme not in ("http", "https") or not origin.netloc
             or origin.query or origin.fragment or origin.path not in ("", "/")):
@@ -893,7 +1179,7 @@ def create_adxlet_plan(args):
     plan = {"kind": "adxlet", "context": context, "namespace": namespace,
             "coordinator": args.coordinator.rstrip("/"), "statefulset": STATEFULSET,
             "container": args.container, "adxctl_bin": args.adxctl_bin, "config_path": args.config_path,
-            "node_binary": args.binary, "target_sha256": args.sha256,
+            **source, "target_sha256": args.sha256,
             "task_id": "adxlet-" + uuid.uuid4().hex, "plan_hash": None}
     plan["statefulset_uid"] = kget(plan, "statefulset", STATEFULSET)["metadata"]["uid"]
     selected = set(args.nodes.split(",")) if args.nodes else None
@@ -914,10 +1200,11 @@ def create_adxlet_plan(args):
     entries = {}
     for name in names:
         view = adxctl(plan, name, "query")
+        check_boot_fallback(name, view)
         entries[name] = {"owner": plan["task_id"] + "-" + name,
                          "task_id": plan["task_id"] + "-" + name, "attempt": uuid.uuid4().hex,
                          "pod_uid": view["pod_uid"], "supervisor_instance": view["supervisor_instance"],
-                         "target_sha256": args.sha256, "node_binary": args.binary, "state": view["status"]}
+                         "target_sha256": args.sha256, "node_binary": plan["node_binary"], "state": view["status"]}
     plan.update(nodes=names, batches=batch_layout(names, args.batch_size),
                 confirm_after_batches=[1] if args.confirm else [],
                 journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [], "nodes": entries})
@@ -942,13 +1229,14 @@ def validate_adxlet_plan(plan):
             not isinstance(index, int) or not 1 <= index <= len(plan["batches"])
             for index in plan["confirm_after_batches"]):
         raise RolloutError("invalid confirmation policy")
-    if not re.fullmatch(r"[0-9a-f]{64}", plan["target_sha256"]):
-        raise RolloutError("invalid target SHA-256")
+    binary_arguments(plan)
+    plan["target_sha256"] = normalize_sha256(plan["target_sha256"])
     for name in names:
         entry = plan["journal"]["nodes"][name]
         if set(entry) != ADXLET_JOURNAL_FIELDS or not all(isinstance(value, str) and value
                                                        for value in entry.values()):
             raise RolloutError("invalid process journal identity")
+        entry["target_sha256"] = normalize_sha256(entry["target_sha256"])
         if entry["target_sha256"] != plan["target_sha256"] or entry["node_binary"] != plan["node_binary"]:
             raise RolloutError("process journal target drift")
 
@@ -986,15 +1274,16 @@ def upgrade_adxlet_node(plan, name):
                 or live["adxlet"]["session_id"] != record.get("old_session_id")):
             raise RolloutError(f"{name}: unknown supervisor task; cannot continue")
         view = adxctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
-                      "--binary", entry["node_binary"], "--sha256", entry["target_sha256"])
+                      *binary_arguments(plan), "--sha256", normalize_sha256(entry["target_sha256"]))
     elif record is None:
         owned = adxctl(plan, name, "query", "--task-id", entry["task_id"])
+        check_boot_fallback(name, owned)
         if (owned.get("supervisor_instance") != entry["supervisor_instance"]
                 or owned.get("pod_uid") != entry["pod_uid"]):
             raise RolloutError(f"{name}: supervisor replaced during maintenance lookup")
         if owned.get("status") != "unknown":
             raise RolloutError(f"{name}: supervisor knows this task but its maintenance receipt is missing")
-        if view.get("running_sha256") == entry["target_sha256"] and adxlet_ready(view):
+        if sha256_matches(view.get("running_sha256"), entry["target_sha256"]) and adxlet_ready(view):
             if view.get("candidate_alive") is not True:
                 raise RolloutError(f"{name}: target process is not alive")
             return
@@ -1006,9 +1295,9 @@ def upgrade_adxlet_node(plan, name):
         check_maintenance(entry, name, record)
         # This is the sole initial apply. Replays thereafter require task-query evidence.
         view = adxctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
-                      "--binary", entry["node_binary"], "--sha256", entry["target_sha256"])
+                      *binary_arguments(plan), "--sha256", normalize_sha256(entry["target_sha256"]))
     # Cover default BeginExit (30) + old reap (30) + candidate ready (60) + candidate reap (30) + rollback ready (60) + margin.
-    deadline = time.monotonic() + 300
+    deadline = time.monotonic() + 300 + fetch_budget(plan)
     while True:
         check_maintenance(entry, name, record)
         view = adxctl(plan, name, "query", "--task-id", entry["task_id"])
@@ -1022,16 +1311,16 @@ def upgrade_adxlet_node(plan, name):
         if rolled_back:
             old_sha = view.get("old_sha256")
             if not (view.get("rollback_alive") is True and view.get("rollback_spawn_count") == 1
-                    and isinstance(old_sha, str) and re.fullmatch(r"[0-9a-f]{64}", old_sha)
-                    and view.get("running_sha256") == old_sha and old_sha != entry["target_sha256"]
-                    and view.get("target_sha256") == entry["target_sha256"]
+                    and sha256_matches(view.get("running_sha256"), old_sha)
+                    and not sha256_matches(old_sha, entry["target_sha256"])
+                    and sha256_matches(view.get("target_sha256"), entry["target_sha256"])
                     and adxlet_ready(view) and node["session_id"] != record["old_session_id"]
                     and node["session_id"] != view.get("old_session_id")
                     and node["session_id"] != view.get("candidate_session_id")):
                 raise RolloutError(f"{name}: unhealthy or unverified rollback; maintenance retained")
         complete = rolled_back or (view.get("status") == "succeeded" and view.get("candidate_alive") is True
-                    and view.get("running_sha256") == entry["target_sha256"]
-                    and view.get("target_sha256") == entry["target_sha256"]
+                    and sha256_matches(view.get("running_sha256"), entry["target_sha256"])
+                    and sha256_matches(view.get("target_sha256"), entry["target_sha256"])
                     and adxlet_ready(view) and node["session_id"] != record["old_session_id"]
                     and node["session_id"] != view.get("old_session_id"))
         if complete:
@@ -1106,11 +1395,13 @@ def relayctl(plan, name, operation, *args):
     command = ["kubectl", "--context", plan["context"], "--namespace", plan["namespace"],
                "exec", name, "-c", plan["container"], "--", plan["adxctl_bin"],
                "--config", plan["config_path"], "upgrade-relay", operation, *args]
-    timeout = (max(120, plan["drain_timeout_secs"] + 10 + 2 * plan["ready_timeout_secs"] + 30)
+    timeout = (relay_budget(plan, apply=True)
                if operation == "apply" else 120)
     try:
         result = subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired:
+        raise RolloutError(f"adxctl upgrade-relay timed out on {name}") from None
+    except OSError as error:
         raise RolloutError(f"{name}: relay {operation} transport failure: {error}") from error
     try:
         view = json.loads(result.stdout)
@@ -1121,6 +1412,11 @@ def relayctl(plan, name, operation, *args):
     return view
 
 
+def relay_budget(plan, *, apply=False):
+    margin = 30 if apply and not fetch_budget(plan) else 60
+    return max(120, plan["drain_timeout_secs"] + 10 + 2 * plan["ready_timeout_secs"] + margin) + fetch_budget(plan)
+
+
 def relay_ready(view):
     relay = view.get("relay") or {}
     return (relay.get("running") is True and relay.get("ready") is True
@@ -1129,6 +1425,7 @@ def relay_ready(view):
 
 
 def check_relay_identity(plan, name, view):
+    check_boot_fallback(name, view)
     entry = plan["journal"]["nodes"][name]
     pod = kget(plan, "pod", name)
     check_pod(plan, pod, name)
@@ -1143,8 +1440,8 @@ def relay_available(view):
 
 
 def create_relay_plan(args):
-    if not args.binary or not re.fullmatch(r"[0-9a-f]{64}", args.sha256 or ""):
-        raise RolloutError("--binary and lowercase 64-digit --sha256 required")
+    source = binary_source(args)
+    args.sha256 = normalize_sha256(args.sha256)
     context = args.context or kubectl(["config", "current-context"], text=True)
     namespace = args.namespace
     if not namespace:
@@ -1152,7 +1449,7 @@ def create_relay_plan(args):
         namespace = config["contexts"][0]["context"].get("namespace", "default")
     plan = {"kind": "relay", "context": context, "namespace": namespace, "statefulset": STATEFULSET,
             "container": args.container, "adxctl_bin": args.adxctl_bin, "config_path": args.config_path,
-            "node_binary": args.binary, "target_sha256": args.sha256,
+            **source, "target_sha256": args.sha256,
             "drain_timeout_secs": 1 if args.drain_timeout_secs is None else args.drain_timeout_secs,
             "ready_timeout_secs": 30 if args.ready_timeout_secs is None else args.ready_timeout_secs,
             "task_id": "relay-" + uuid.uuid4().hex, "plan_hash": None}
@@ -1177,13 +1474,14 @@ def create_relay_plan(args):
                 journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [], "nodes": {}})
     for name in names:
         view = relayctl(plan, name, "query")
+        check_boot_fallback(name, view)
         if not relay_available(view):
             raise RolloutError(f"{name}: busy or not ready for relay replacement")
         plan["journal"]["nodes"][name] = {
             "task_id": plan["task_id"] + "-" + name, "attempt": uuid.uuid4().hex,
             "pod_uid": view["pod_uid"], "supervisor_instance": view["supervisor_instance"],
             "old_proxy_session_id": view["relay"]["proxy_session_id"], "target_sha256": args.sha256,
-            "node_binary": args.binary, "state": "pending"}
+            "node_binary": plan["node_binary"], "state": "pending"}
         check_relay_identity(plan, name, view)
     return plan
 
@@ -1201,12 +1499,14 @@ def validate_relay_plan(plan):
             or any(type(i) is not int or not 1 <= i <= len(plan["batches"]) for i in plan["confirm_after_batches"])
             or set(plan["journal"]["nodes"]) != set(names)):
         raise RolloutError("invalid relay plan partition or identity")
-    if (not re.fullmatch(r"[0-9a-f]{64}", plan["target_sha256"])
-            or type(plan["drain_timeout_secs"]) is not int or not 0 <= plan["drain_timeout_secs"] <= 30
+    binary_arguments(plan)
+    plan["target_sha256"] = normalize_sha256(plan["target_sha256"])
+    if (type(plan["drain_timeout_secs"]) is not int or not 0 <= plan["drain_timeout_secs"] <= 30
             or type(plan["ready_timeout_secs"]) is not int or not 1 <= plan["ready_timeout_secs"] <= 86400):
         raise RolloutError("invalid relay target or timeout")
     for name in names:
         entry = plan["journal"]["nodes"][name]
+        entry["target_sha256"] = normalize_sha256(entry["target_sha256"])
         if (set(entry) != RELAY_JOURNAL_FIELDS or not all(isinstance(v, str) and v for v in entry.values())
                 or entry["target_sha256"] != plan["target_sha256"] or entry["node_binary"] != plan["node_binary"]):
             raise RolloutError("invalid relay journal identity")
@@ -1221,14 +1521,14 @@ def upgrade_relay_node(plan, name):
         check_relay_identity(plan, name, live)
         if not relay_available(live):
             raise RolloutError(f"{name}: busy or unhealthy relay")
-        if live["relay"].get("sha256") == entry["target_sha256"]:
+        if sha256_matches(live["relay"].get("sha256"), entry["target_sha256"]):
             entry["state"] = "succeeded"
             return
         view = relayctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
-                        "--binary", entry["node_binary"], "--sha256", entry["target_sha256"],
+                        *binary_arguments(plan), "--sha256", normalize_sha256(entry["target_sha256"]),
                         "--drain-timeout-secs", str(plan["drain_timeout_secs"]),
                         "--ready-timeout-secs", str(plan["ready_timeout_secs"]))
-    deadline = time.monotonic() + max(120, plan["drain_timeout_secs"] + 10 + 2 * plan["ready_timeout_secs"] + 60)
+    deadline = time.monotonic() + relay_budget(plan)
     while True:
         check_relay_identity(plan, name, view)
         if view.get("task_id") != entry["task_id"] or view.get("attempt") != entry["attempt"]:
@@ -1236,8 +1536,8 @@ def upgrade_relay_node(plan, name):
         status = view.get("status")
         relay = view.get("relay") or {}
         if status == "succeeded":
-            if (not relay_ready(view) or relay.get("sha256") != entry["target_sha256"]
-                    or view.get("target_sha256") != entry["target_sha256"]
+            if (not relay_ready(view) or not sha256_matches(relay.get("sha256"), entry["target_sha256"])
+                    or not sha256_matches(view.get("target_sha256"), entry["target_sha256"])
                     or relay.get("proxy_session_id") == entry["old_proxy_session_id"]):
                 raise RolloutError(f"{name}: unverified relay success")
             entry["state"] = "succeeded"
@@ -1245,8 +1545,8 @@ def upgrade_relay_node(plan, name):
         if status == "rolled_back":
             old = view.get("old_sha256")
             healthy = (view.get("rollback_spawn_count") == 1 and view.get("candidate_reaped") is True
-                       and isinstance(old, str) and re.fullmatch(r"[0-9a-f]{64}", old)
-                       and old != entry["target_sha256"] and relay_ready(view) and relay.get("sha256") == old)
+                       and not sha256_matches(old, entry["target_sha256"])
+                       and relay_ready(view) and sha256_matches(relay.get("sha256"), old))
             raise RolloutError(f"{name}: {'verified' if healthy else 'unverified'} rolled back to {old}; "
                                f"target failed: {view.get('target_error')}")
         if status != "in_progress":
@@ -1301,7 +1601,9 @@ def main(argv=None):
         if command == "apply-pod":
             apply.add_argument("--disconnect-streams-after", type=int)
         if command in ("apply-adxlet", "apply-relay"):
-            apply.add_argument("--binary")
+            source = apply.add_mutually_exclusive_group()
+            source.add_argument("--binary")
+            source.add_argument("--binary-url")
             apply.add_argument("--sha256")
             apply.add_argument("--nodes", help="Comma-separated ordinal Pod names")
             apply.add_argument("--config-path", default="/work/deployment.yaml")

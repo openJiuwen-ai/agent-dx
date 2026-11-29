@@ -1,15 +1,19 @@
 //! Local process replacement. Only the supervisor owns and reaps either Child.
 use super::{ManagedService, SignalTarget};
-use crate::{config::Role, Result};
+pub(super) use crate::artifacts::running_digest;
+use crate::{
+    artifacts::{normalize_sha256, ArtifactSource, Store},
+    config::Role,
+    Result,
+};
 use adx_protocol::relay as pb;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Child,
@@ -29,8 +33,14 @@ pub struct Apply {
     pub task_id: String,
     #[arg(long)]
     pub attempt: String,
-    #[arg(long)]
-    pub binary: PathBuf,
+    #[arg(
+        long,
+        required_unless_present = "binary_url",
+        conflicts_with = "binary_url"
+    )]
+    pub binary: Option<PathBuf>,
+    #[arg(long, required_unless_present = "binary", conflicts_with = "binary")]
+    pub binary_url: Option<String>,
     #[arg(long)]
     pub sha256: String,
     #[arg(long, default_value_t = 30)]
@@ -100,10 +110,37 @@ pub(super) async fn inspect(path: PathBuf) -> Result<pb::InspectResponse> {
 pub(super) async fn client(
     path: PathBuf,
 ) -> Result<pb::node_admin_service_client::NodeAdminServiceClient<tonic::transport::Channel>> {
+    client_for_pid(path, None).await
+}
+
+pub(super) async fn verified_stream(
+    path: PathBuf,
+    pid: Option<u32>,
+) -> std::io::Result<TokioIo<UnixStream>> {
+    let stream = UnixStream::connect(path).await?;
+    if let Some(pid) = pid {
+        if stream
+            .peer_cred()?
+            .pid()
+            .and_then(|p| u32::try_from(p).ok())
+            != Some(pid)
+        {
+            return Err(std::io::Error::other(
+                "readiness socket belongs to a different child",
+            ));
+        }
+    }
+    Ok(TokioIo::new(stream))
+}
+
+pub(super) async fn client_for_pid(
+    path: PathBuf,
+    pid: Option<u32>,
+) -> Result<pb::node_admin_service_client::NodeAdminServiceClient<tonic::transport::Channel>> {
     let channel = tonic::transport::Endpoint::from_static("http://node-admin")
         .connect_with_connector(service_fn(move |_| {
             let path = path.clone();
-            async move { UnixStream::connect(path).await.map(TokioIo::new) }
+            async move { verified_stream(path, pid).await }
         }))
         .await?;
     Ok(pb::node_admin_service_client::NodeAdminServiceClient::new(
@@ -146,40 +183,6 @@ fn ready(node: &pb::InspectResponse, old_session: &Value, pod_uid: &str) -> bool
         && node.last_recovery_error.is_empty()
 }
 
-fn digest(path: &Path) -> Result<String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    digest_file(file)
-}
-
-fn digest_file(mut file: File) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buffer = [0; 65536];
-    loop {
-        let size = file.read(&mut buffer)?;
-        if size == 0 {
-            break;
-        }
-        hasher.update(&buffer[..size]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-pub(super) fn running_digest(binary: &Path, pid: u32) -> Result<String> {
-    let mut magic = [0; 4];
-    File::open(binary)?.read_exact(&mut magic)?;
-    if magic == *b"\x7fELF" {
-        // The Child remains owned by the supervisor. Hash the running inode,
-        // including when its on-disk pathname has subsequently been replaced.
-        digest_file(File::open(format!("/proc/{pid}/exe"))?)
-    } else {
-        // Script fixtures execute an interpreter; their artifact is the script.
-        digest(binary)
-    }
-}
-
 pub(super) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = path.parent().ok_or("file must have a parent directory")?;
     fs::create_dir_all(parent)?;
@@ -199,51 +202,6 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     })();
     let _ = fs::remove_file(temp);
     result
-}
-
-fn pin_artifact(root: &Path, binary: &Path, sha: &str) -> Result<PathBuf> {
-    let metadata = fs::symlink_metadata(binary)?;
-    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-        return Err("binary must be a regular executable file".into());
-    }
-    if sha.len() != 64
-        || !sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err("sha256 must be 64 lowercase hexadecimal digits".into());
-    }
-    pin_executable(root, "upgrade-adxlet", "adxlet", &fs::read(binary)?, sha)
-}
-
-/// Pin verified executable bytes in the upgrade's private content-addressed store.
-pub(super) fn pin_executable(
-    root: &Path,
-    directory: &str,
-    name: &str,
-    bytes: &[u8],
-    sha: &str,
-) -> Result<PathBuf> {
-    if format!("{:x}", Sha256::digest(bytes)) != sha {
-        return Err("source SHA-256 mismatch".into());
-    }
-    let target = root.join(directory).join("artifacts").join(sha).join(name);
-    if !target.try_exists()? {
-        atomic_write(&target, bytes, 0o755)?;
-    }
-    let pinned = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&target)?;
-    if !pinned.metadata()?.is_file() {
-        return Err("pinned artifact must be a regular file".into());
-    }
-    pinned.set_permissions(fs::Permissions::from_mode(0o755))?;
-    pinned.sync_all()?;
-    if digest(&target)? != sha {
-        return Err("pinned artifact SHA-256 mismatch".into());
-    }
-    Ok(target)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -310,6 +268,7 @@ enum Stage {
 
 pub(super) struct Engine {
     root: PathBuf,
+    store: Store,
     instance: String,
     pod_uid: String,
     ledger: Ledger,
@@ -320,7 +279,7 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    pub(super) fn new(root: &Path) -> Result<Self> {
+    pub(super) fn new(root: &Path, instance: &str, store: Store) -> Result<Self> {
         let path = root.join("upgrade-adxlet/task.json");
         let ledger = if path.try_exists()? {
             serde_json::from_slice(&fs::read(path)?)?
@@ -329,7 +288,8 @@ impl Engine {
         };
         Ok(Self {
             root: root.to_owned(),
-            instance: uuid::Uuid::new_v4().to_string(),
+            store,
+            instance: instance.to_owned(),
             pod_uid: std::env::var("ADX_POD_UID").unwrap_or_default(),
             ledger,
             stage: None,
@@ -355,8 +315,12 @@ impl Engine {
     fn commit(&self, next: Option<Stage>) -> Result<Stage> {
         let path = self.root.join("upgrade-adxlet/task.json");
         let bytes = serde_json::to_vec(&self.ledger)?;
+        let writer = self.store.writer();
         Ok(Stage::Commit {
-            job: tokio::task::spawn_blocking(move || atomic_write(&path, &bytes, 0o600)),
+            job: tokio::task::spawn_blocking(move || {
+                let _writer = writer;
+                atomic_write(&path, &bytes, 0o600)
+            }),
             next: next.map(Box::new),
         })
     }
@@ -412,6 +376,10 @@ impl Engine {
         view
     }
 
+    pub(super) fn gc_busy(&self) -> bool {
+        self.stage.is_some() || !self.log_jobs.is_empty()
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.stage.is_some()
             || (self.continuous()
@@ -420,7 +388,13 @@ impl Engine {
                     .is_some_and(|entry| entry.view["status"] == "failed"))
     }
 
-    pub(super) fn apply(&mut self, args: Apply, children: &mut [ManagedService]) -> Result<Value> {
+    pub(super) fn apply(
+        &mut self,
+        mut args: Apply,
+        children: &mut [ManagedService],
+    ) -> Result<Value> {
+        args.sha256 = normalize_sha256(&args.sha256)?;
+        let source = ArtifactSource::select(&args.binary, &args.binary_url)?;
         if let Some(entry) = self
             .task_attempts(&args.task_id)
             .and_then(|task| task.get(&args.attempt))
@@ -484,7 +458,8 @@ impl Engine {
         view["target_sha256"] = json!(args.sha256);
         let old_binary = node.config.binary.clone();
         let old_pid = node.child.as_ref().ok_or("old process missing")?.id();
-        let root = self.root.clone();
+        let store = self.store.clone();
+        let writer = store.writer();
         let request = args.clone();
         let pod_uid = self.pod_uid.clone();
         self.ledger.supervisor_instance = self.instance.clone();
@@ -522,9 +497,10 @@ impl Engine {
                 return Err("adxlet is isolated, embedded, or has a different Pod identity".into());
             }
             tokio::task::spawn_blocking(move || {
-                let artifact = pin_artifact(&root, &request.binary, &request.sha256)?;
-                let old_sha256 = running_digest(&old_binary, old_pid)?;
-                let old_binary = pin_artifact(&root, &old_binary, &old_sha256)?;
+                let _writer = writer;
+                let artifact = store.fetch(Role::Adxlet, &source, &request.sha256)?;
+                let (old_binary, old_sha256) =
+                    store.pin_running(Role::Adxlet, &old_binary, old_pid)?;
                 Ok(Validated {
                     artifact,
                     old_binary,
@@ -890,10 +866,8 @@ impl Engine {
                 timeout,
                 rollback,
             } => {
-                let previous = node.config.binary.clone();
                 node.config.binary = artifact.clone();
                 let started = node.start(logs, policy);
-                node.config.binary = previous;
                 started?;
                 // Preserve descendants on subsequent failure/teardown as well.
                 node.signal_target = SignalTarget::Process;
