@@ -700,6 +700,17 @@ impl QuotaSettings {
 /// 磁盘硬配额账面（内核 project quota 语义），见 `ownerfs::quota`。
 pub(crate) use super::quota::QuotaState;
 
+/// 启动配额 reconcile 对单个 workspace 的校验结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum QuotaReconcile {
+    /// 账面与 Meta 权威值一致。
+    Consistent,
+    /// 账面漂移，已按 Meta 权威值重放门禁修复。
+    Repaired,
+    /// 无需校验（无 limit 记录、配额未启用、代次或 Home 归属已变）。
+    Skipped,
+}
+
 /// OwnerFs 内部的根管理器。缓存只含已激活或正在删除的根；预留中的根不得进入。
 /// 本机目录存在本身不构成授权。Meta 不可达且无有效授权时须拒绝访问。
 pub struct RootManager {
@@ -1933,9 +1944,13 @@ impl RootManager {
     /// assembly 调用（构造期 `reconcile_on_startup` 早于 settings 注入，
     /// 配额校验必须在这里补跑）。对每个已恢复的 live workspace 对照 Meta
     /// 权威 limit 读回校验（`reconcile_root_quota`），不一致时重放完整
-    /// 门禁修复；修复失败（含卷未启用 project quota 等环境问题）且配额
-    /// 启用时该 workspace 不进入可写路径：从授权缓存移除（degraded），
-    /// 热路径读写均拒绝，其余 workspace 照常。
+    /// 门禁修复。
+    ///
+    /// 只有**确定的内核故障**才把 workspace 移出授权缓存（degraded，读写均
+    /// 拒绝）。Meta 暂时查不到不构成配额故障——该 root 的归属已由
+    /// `reconcile_on_startup` 按 Meta 权威快照准入，这里保持现状，留给下一次
+    /// 启动或缓存重建时的门禁重放。把瞬时不可达当成 degraded 会让一次 Meta
+    /// 抖动静默下线本节点的一批 workspace，而环境本身完全正常。
     pub fn reconcile_quota_on_startup(&self) -> Result<()> {
         let entries: Vec<(RootId, u64, StoragePath)> = self
             .roots
@@ -1944,16 +1959,34 @@ impl RootManager {
             .values()
             .map(|root| (root.id.clone(), root.epoch, root.data_dir.clone()))
             .collect();
+        let total = entries.len();
+        let mut verified = 0usize;
+        let mut repaired = 0usize;
+        let mut unverified = 0usize;
         // degraded 聚合诊断（M12）：整个卷缺 prjquota 等环境问题会让每个
         // workspace 逐条降级，这里汇总一条 error，避免只在逐条日志里可见。
         let mut degraded = 0usize;
-        let total = entries.len();
         for (id, epoch, data_dir) in entries {
-            // Meta lookup 失败（瞬时 RPC 故障等）与门禁重放失败同等处理：
-            // 只降级该 workspace，不中止其余 workspace 的启动（M3）。
             let location = match self.meta.lookup_root(&id) {
                 Ok(location) => location,
                 Err(error) => {
+                    unverified += 1;
+                    afs_logging::warn!(
+                        "root.reconcile.quota_unverified";
+                        "root_id" => ?id,
+                        "epoch" => epoch,
+                        "error" => error.to_string()
+                    );
+                    continue;
+                }
+            };
+            match self.reconcile_root_quota(&id, epoch, &data_dir, location.as_ref()) {
+                Ok(QuotaReconcile::Consistent) => verified += 1,
+                Ok(QuotaReconcile::Repaired) => repaired += 1,
+                Ok(QuotaReconcile::Skipped) => {}
+                Err(error) => {
+                    // degraded：从缓存移除，读写均拒绝；catalog 记录保留，
+                    // 修复环境后重启或重建缓存即恢复。
                     self.roots
                         .write()
                         .map_err(|_| invalid_grant("root cache lock poisoned"))?
@@ -1965,25 +1998,20 @@ impl RootManager {
                         "epoch" => epoch,
                         "error" => error.to_string()
                     );
-                    continue;
                 }
-            };
-            if let Err(error) = self.reconcile_root_quota(&id, epoch, &data_dir, location.as_ref())
-            {
-                // degraded：从缓存移除，读写均拒绝；catalog 记录保留，
-                // 修复环境后重启即恢复。
-                self.roots
-                    .write()
-                    .map_err(|_| invalid_grant("root cache lock poisoned"))?
-                    .remove(&id);
-                degraded += 1;
-                afs_logging::error!(
-                    "root.reconcile.quota_degraded";
-                    "root_id" => ?id,
-                    "epoch" => epoch,
-                    "error" => error.to_string()
-                );
             }
+        }
+        // 正常启动没有任何逐条日志，缺了汇总就无法区分"校验跑过且全绿"与
+        // "校验根本没跑"，也就无从确认 fail-closed 门禁真的生效。
+        if total > 0 {
+            afs_logging::info!(
+                "root.reconcile.quota_summary";
+                "total" => total,
+                "verified" => verified,
+                "repaired" => repaired,
+                "unverified" => unverified,
+                "degraded" => degraded
+            );
         }
         if degraded > 0 {
             afs_logging::error!(
@@ -1997,25 +2025,31 @@ impl RootManager {
 
     /// 5.3 单 workspace 的配额校验：对照 Meta 权威 limit 读回（verify）；
     /// 不一致（账面漂移或环境未就绪）时重放完整门禁（apply + set +
-    /// verify）重设并记日志。卷级检查：limit 不得超过当前卷容量的
-    /// `quota_max_limit`。Meta 无 limit 记录（未启用配额期间创建的
-    /// workspace）或配额未启用时跳过；Meta epoch 已越过缓存代次（并发
-    /// 删除/重建中）时跳过，由删除/创建流程自行收口。
+    /// verify）重设并记日志。Meta 无 limit 记录（未启用配额期间创建的
+    /// workspace）、配额未启用、Meta 代次或 Home 归属已越过缓存条目（并发
+    /// 删除/重建/迁移中）时跳过，由删除/创建流程自行收口。
+    ///
+    /// 额度超过当前卷容量的上限不是"故障"：容量变小（换盘、缩容）时若按
+    /// 故障处理，这些 workspace 会被移出授权缓存，而调额接口又要求它在缓存
+    /// 里，等于删掉了唯一的自救入口。这里按上限生效并记录偏差，写入时由内核
+    /// 硬限继续兜底。
     fn reconcile_root_quota(
         &self,
         id: &RootId,
         epoch: u64,
         data_dir: &StoragePath,
         location: Option<&RootLocation>,
-    ) -> Result<()> {
+    ) -> Result<QuotaReconcile> {
         let Some(location) = location else {
-            return Ok(());
+            return Ok(QuotaReconcile::Skipped);
         };
-        if location.epoch != epoch {
-            return Ok(());
+        // 缓存条目只对"本机是这个代次的 Home"有意义；归属已迁走的代次不该
+        // 在这里被校验或修复，日志也不该把它报成配额故障。
+        if location.epoch != epoch || location.home_node_id != self.local_node_id {
+            return Ok(QuotaReconcile::Skipped);
         }
         let Some(limit) = location.quota_limit_bytes else {
-            return Ok(());
+            return Ok(QuotaReconcile::Skipped);
         };
         let quota = self
             .quota
@@ -2023,21 +2057,24 @@ impl RootManager {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         if !quota.enforced {
-            return Ok(());
+            return Ok(QuotaReconcile::Skipped);
         }
-        if limit > quota.max_limit_bytes {
-            return Err(Error::coded(
-                afs_error::IO_QUOTA_UPDATE_FAILED,
-                format!(
-                    "workspace quota limit {limit} bytes exceeds the volume capacity {} bytes",
-                    quota.max_limit_bytes
-                ),
-            ));
-        }
+        let limit = if limit > quota.max_limit_bytes {
+            afs_logging::warn!(
+                "root.reconcile.quota_limit_exceeds_volume";
+                "root_id" => ?id,
+                "epoch" => epoch,
+                "limit_bytes" => limit,
+                "max_limit_bytes" => quota.max_limit_bytes
+            );
+            quota.max_limit_bytes
+        } else {
+            limit
+        };
         let path = self.disk.root_path().join(data_dir.as_path());
         let projid = super::quota::projid_from_epoch(epoch)?;
         match super::quota::verify(&path, projid, limit) {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(QuotaReconcile::Consistent),
             Err(error) => {
                 // verify 失败无法区分"账面漂移"与"环境未就绪"：统一重放
                 // 完整门禁（幂等），成功即修复，失败由调用方标记 degraded。
@@ -2046,9 +2083,10 @@ impl RootManager {
                     "root.reconcile.quota_repaired";
                     "root_id" => ?id,
                     "epoch" => epoch,
+                    "limit_bytes" => limit,
                     "verify_error" => error.to_string()
                 );
-                Ok(())
+                Ok(QuotaReconcile::Repaired)
             }
         }
     }
@@ -2187,8 +2225,23 @@ impl RootManager {
         let projid = super::quota::projid_from_epoch(location.epoch)?;
         super::quota::set_limit(&path, projid, limit)?;
         super::quota::verify(&path, projid, limit)?;
-        self.meta
-            .update_root_quota(&location.id, location.epoch, limit)?;
+        // kernel-first 的半状态：Meta 失败时内核已按新额度放行/拒绝，而所有
+        // 查询接口的 `limit_bytes` 取自 Meta。两者不一致的窗口只能靠重启
+        // reconcile 按 Meta 权威值收敛（偏差 15），期间必须显式告警，否则
+        // 只能看到"GET 显示旧额度、写入却按新额度被拒"的矛盾现象。
+        if let Err(error) = self
+            .meta
+            .update_root_quota(&location.id, location.epoch, limit)
+        {
+            afs_logging::warn!(
+                "ownerfs.quota.update_meta_failed_kernel_applied";
+                "root_id" => ?location.id,
+                "epoch" => location.epoch,
+                "limit_bytes" => limit,
+                "error" => error.to_string()
+            );
+            return Err(error);
+        }
         let used_bytes = super::quota::read_state(&path, projid)?.used_bytes;
         afs_logging::info!(
             "ownerfs.quota.updated";
@@ -2352,7 +2405,45 @@ impl RootManager {
             }
         }
         let grant = self.meta.recover_root(&record, &self.session_id)?;
+        // 入缓存前自证配额（与删除回滚的 `restore_workspace_quota` 同一
+        // 契约）：缓存条目一旦存在，热路径就按"配额已生效"放行。启动
+        // reconcile 判定的 degraded 因此不是永久状态——环境下修好后这次
+        // 重建会重新过门禁并恢复；环境下仍坏着时重建同样失败，不会被一次
+        // 管理面查询顺手放行成无配额可写。
+        self.replay_quota_gate_on_recovery(&record)?;
         self.cache_local_root(&record, grant)
+    }
+
+    /// 授权缓存重建前的配额门禁重放。limit 以 Meta 为准；未启用配额、
+    /// 无 limit 记录或代次已变时跳过（与启动 reconcile 同一判定）。账面
+    /// 已一致时只读校验，不碰内核状态。
+    fn replay_quota_gate_on_recovery(&self, record: &LocalRootRecord) -> Result<()> {
+        let Some(location) = self.meta.lookup_root(&record.id)? else {
+            return Ok(());
+        };
+        if location.epoch != record.epoch {
+            return Ok(());
+        }
+        let Some(limit) = location.quota_limit_bytes else {
+            return Ok(());
+        };
+        let quota = self
+            .quota
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if !quota.enforced {
+            return Ok(());
+        }
+        // 额度超过当前卷容量不是故障：按上限生效（写入仍受内核硬限兜底），
+        // 与启动 reconcile 保持同一处置。
+        let limit = limit.min(quota.max_limit_bytes);
+        let path = self.disk.root_path().join(record.data_dir.as_path());
+        let projid = super::quota::projid_from_epoch(record.epoch)?;
+        if super::quota::verify(&path, projid, limit).is_ok() {
+            return Ok(());
+        }
+        self.enforce_quota_gate(&record.data_dir, record.epoch, Some(limit))
     }
 
     /// 根内热路径：按已解析 RootId 查缓存并短锁准入，不访问 Meta。
@@ -2832,19 +2923,32 @@ impl RootManager {
             return self.isolate_and_deactivate(id, before, after);
         }
         // 1. 并发 rmdir 的线性化点：另一个删除完成缓存移除后，这里查不到 root。
+        //
+        // 缓存未命中不等于"没有这个 workspace"：配额 degraded 的根同样不在
+        // 缓存里（启动 reconcile 移出），但它的 catalog 记录仍在，必须仍然可
+        // 删——否则管理面递归 DELETE 能删、FUSE rmdir 不能删，两条删除路径对
+        // 同一个状态给出相反结论。degraded 根从未准入，没有在途 `RootUse`，
+        // 相位机无对象可保护，直接走无相位的删除序列。
+        //
+        // 并发 rmdir 的败者与此不同：胜者已经把 catalog 记录一起清掉，所以
+        // "缓存未命中 且 无 catalog 记录"才是真正的不存在，保持 NOT_FOUND。
         let root = self
             .roots
             .read()
             .map_err(|_| invalid_grant("root cache lock poisoned"))?
             .get(id)
-            .cloned()
-            .ok_or_else(|| {
-                Error::coded(afs_error::NODE_VFS_NOT_FOUND, "root not found for deletion")
-            })?;
-        let record = self
-            .catalog
-            .lookup_root(id)?
-            .ok_or_else(|| invalid_grant("root catalog record not found"))?;
+            .cloned();
+        let record = self.catalog.lookup_root(id)?;
+        let Some(root) = root else {
+            let Some(record) = record else {
+                return Err(Error::coded(
+                    afs_error::NODE_VFS_NOT_FOUND,
+                    "root not found for deletion",
+                ));
+            };
+            return self.delete_uncached_root(&record, before, after);
+        };
+        let record = record.ok_or_else(|| invalid_grant("root catalog record not found"))?;
 
         // 2. 封闭新准入并保留原授权；before 失败时恢复到调用前的状态。
         self.begin_delete(&root)?;
@@ -2912,6 +3016,70 @@ impl RootManager {
             .remove(id);
         afs_logging::info!("root.delete_root.cache_removed"; "root_id" => ?id);
 
+        after()
+    }
+
+    /// 非递归删除一个不在授权缓存里的根（典型：配额 degraded 的 workspace，
+    /// 或另一个删除已完成缓存移除后的重试）。
+    ///
+    /// 与缓存内路径的区别只有相位机：没有 `LocalRoot` 就没有 `Deleting`
+    /// 可以切换，也没有在途 `RootUse` 需要排空。摘账、`remove_dir`、失败
+    /// 补偿、Meta 下线与 catalog 清理逐条复用同一语义。补偿失败时没有相位
+    /// 可以置 `Invalid`，等价效果是**不把它放回缓存**：workspace 保持封闭
+    /// （热路径 `enter_root` 取不到缓存即拒绝），由删除重试或重启 reconcile
+    /// 收敛，绝不放行一个无配额可写的根。
+    fn delete_uncached_root(
+        &self,
+        record: &LocalRootRecord,
+        before: impl FnOnce() -> Result<()>,
+        after: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        afs_logging::info!(
+            "root.delete_root.uncached"; "root_id" => ?record.id, "epoch" => record.epoch
+        );
+        before()?;
+        // 摘账失败即从未摘账：workspace 状态不变，直接可重试。
+        self.release_workspace_quota(&record.data_dir, record.epoch)?;
+        match self.disk.remove_dir(&record.data_dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                if let Err(restore_error) = self.restore_workspace_quota(record) {
+                    afs_logging::warn!(
+                        "root.delete_root.uncached_restore_failed";
+                        "root_id" => ?record.id,
+                        "error" => restore_error.to_string()
+                    );
+                    return Err(Error::coded(
+                        afs_error::IO_QUOTA_UPDATE_FAILED,
+                        format!(
+                            "quota restore after a failed delete of workspace {} \
+                             failed: {restore_error}",
+                            record.id.0
+                        ),
+                    ));
+                }
+                return Err(Error::from(error));
+            }
+        }
+        afs_logging::info!("root.delete_root.dir_removed"; "root_id" => ?record.id, "data_dir" => ?record.data_dir);
+        self.disk.sync_root().map_err(Error::from)?;
+        self.deactivate_removed_root(record)?;
+        afs_logging::info!("root.delete_root.meta_deactivated"; "root_id" => ?record.id, "epoch" => record.epoch);
+        match self.catalog.remove_prepared_root(record) {
+            Ok(()) => {
+                afs_logging::info!("root.delete_root.catalog_removed"; "root_id" => ?record.id);
+            }
+            Err(error) => afs_logging::warn!(
+                "root.delete_root.catalog_cleanup_failed";
+                "root_id" => ?record.id, "epoch" => record.epoch, "error" => error.to_string()
+            ),
+        }
+        self.roots
+            .write()
+            .map_err(|_| invalid_grant("root cache lock poisoned"))?
+            .remove(&record.id);
+        afs_logging::info!("root.delete_root.cache_removed"; "root_id" => ?record.id);
         after()
     }
 
@@ -6008,13 +6176,59 @@ mod tests {
             "degraded workspace keeps its Meta record"
         );
         assert!(manager.enter_root(&id, RootRight::Read).is_err());
+        // degraded 不是一次性的封闭：任何重建缓存的路径（管理面查询就会
+        // 走 `workspace_attributes` → `recover_local_root`）都必须先过门禁。
+        // 环境仍坏着时重建同样失败，不能把 workspace 顺手放行成无配额可写。
+        assert!(
+            manager.recover_local_root(&id, 1).is_err(),
+            "cache recovery must not bypass the quota gate"
+        );
+        assert!(manager.cached_local_roots().unwrap().is_empty());
+        assert!(manager.enter_root(&id, RootRight::Read).is_err());
+        // 两条删除路径对 degraded 必须给出一致结论：递归 DELETE（走
+        // `isolate_and_deactivate`）与 FUSE rmdir（走非递归 `delete_root`）
+        // 都能删掉一个不在缓存里的根，不能只让前者成功。
+        manager.delete_root(&id, Some(1)).unwrap();
+        assert!(
+            !temp.path().join("job").exists(),
+            "degraded root is deletable"
+        );
+        assert!(manager.catalog.lookup_root(&id).unwrap().is_none());
+        assert!(meta.lookup_root(&id).unwrap().is_none());
     }
 
-    /// M3：reconcile 期间 Meta `lookup_root` 失败（瞬时 RPC 故障等）只降级
-    /// 该 workspace，不得用 `?` 中止其余 workspace 的启动。回归：修复前
-    /// 单个 lookup 失败会让整个启动失败。
+    /// 缓存重建的门禁重放不得把"配额未启用"的节点也一起封住：未启用配额
+    /// （或该 workspace 无 limit 记录）时重建照常成功，行为与改动前一致。
     #[test]
-    fn startup_quota_reconcile_degrades_workspace_when_meta_lookup_fails() {
+    fn recover_local_root_skips_the_gate_when_quota_is_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        let (id, path) = prepared_job(&manager, temp.path());
+        assert!(path.is_dir());
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+        // 模拟缓存丢失后重建（删除、激活回复丢失等场景共用这条路径）。
+        manager.roots.write().unwrap().clear();
+        assert!(manager.enter_root(&id, RootRight::Read).is_err());
+
+        manager.recover_local_root(&id, 1).unwrap();
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+        assert!(manager.enter_root(&id, RootRight::Read).is_ok());
+    }
+
+    /// Meta `lookup_root` 暂时失败（瞬时 RPC 故障）不代表配额损坏：这条
+    /// root 的归属已由 `reconcile_on_startup` 按 Meta 权威快照准入，启动期
+    /// 的配额校验失败在"查不到"这一侧必须保持现状。否则一次 Meta 抖动就会
+    /// 把本节点上的一批 workspace 移出热路径，而环境本身完全正常。
+    #[test]
+    fn startup_quota_reconcile_keeps_workspace_when_meta_lookup_fails() {
         let temp = tempfile::tempdir().unwrap();
         let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
         let meta = Arc::new(RecoveryMeta::default());
@@ -6055,15 +6269,18 @@ mod tests {
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
         });
-        // 回归断言：lookup 失败不再把错误抛出启动流程。
+        // 契约：查不到 Meta 不等于配额损坏，root 保持准入。
         manager.reconcile_quota_on_startup().unwrap();
 
-        assert!(manager.cached_local_roots().unwrap().is_empty());
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
         assert!(
             meta.0.lock().unwrap().active.is_some(),
-            "degraded workspace keeps its Meta record"
+            "a transient Meta failure must not consume the Meta record"
         );
-        assert!(manager.enter_root(&id, RootRight::Read).is_err());
+        assert!(
+            manager.enter_root(&id, RootRight::Read).is_ok(),
+            "a transient Meta failure must not take the workspace offline"
+        );
     }
 
     /// B4：注入前自洽校验——默认额度超过卷容量推导上限时启动即失败

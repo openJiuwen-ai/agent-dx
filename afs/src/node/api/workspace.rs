@@ -543,10 +543,14 @@ impl WorkspaceApi {
             return Err(ApiError::home("workspace quota budget exhausted"));
         }
         if location.home_node_id == self.node.config.id {
+            // 本地直连：`location` 已是 Meta 权威快照，交给 Home 侧现成的
+            // 门禁入口，不再让它重复 `lookup_root`（两次快照之间若发生删除
+            // 重建，第二份会把一次普通查询变成 epoch 错误）。
             let owner = self.owner.clone();
-            let (id, epoch) = (location.id.clone(), location.epoch);
-            let work =
-                bridge::spawn_blocking_on(&self.runtime, move || owner.workspace_quota(&id, epoch));
+            let location = location.clone();
+            let work = bridge::spawn_blocking_on(&self.runtime, move || {
+                owner.workspace_quota_at(&location)
+            });
             return bridge::block_on(&self.runtime, async {
                 tokio::time::timeout_at(deadline.into(), work)
                     .await
@@ -663,22 +667,28 @@ impl WorkspaceApi {
                 "workspace uid/gid/mode differ from request",
             ));
         }
-        let _timer = self.outlet_wait.start_timer();
-        self.wait_outlet(&request.owner, &location, &info, &attributes, deadline)?;
-        // 创建门禁已 fail-closed（写路径受内核配额保护）；此处仅组装状态
-        // 块。读账失败（Home 瞬时故障等）不再把刚承诺的状态块降级为
-        // null：回填 Meta 权威 limit、used 以 0 占位（M5），不回滚已成功
-        // 的创建。
+        // 配额状态块在等待 outlet 之前读取：`wait_outlet` 可能吃掉整个请求
+        // 预算，之后再读账就会一律失败并回填 used=0。复用同一预留的幂等
+        // create 可能已经有数据，此时把 usage_ratio 报成 0 会让调用方误读成
+        // 空 workspace。
+        //
+        // 读账失败不回滚已成功的创建（门禁已 fail-closed，写路径受内核保护），
+        // 但也不静默填 0：带 degraded 标记回填 Meta 权威 limit，调用方据此
+        // 知道 used/ratio 不可信。
         let quota = match self.quota_state(&location, &info, deadline) {
             Ok(Some(state)) => Some(quota_json(state)),
             Ok(None) => None,
             Err(_) => location.quota_limit_bytes.map(|limit_bytes| {
-                quota_json(QuotaState {
+                let mut block = quota_json(QuotaState {
                     limit_bytes,
                     used_bytes: 0,
-                })
+                });
+                block["degraded"] = json!(true);
+                block
             }),
         };
+        let _timer = self.outlet_wait.start_timer();
+        self.wait_outlet(&request.owner, &location, &info, &attributes, deadline)?;
         let mut value = self.record(&request.owner, &location, &info, Some(&attributes), quota);
         value["created"] = json!(created);
         Ok((
@@ -813,10 +823,11 @@ impl WorkspaceApi {
             return Err(ApiError::home("workspace quota budget exhausted"));
         }
         if location.home_node_id == self.node.config.id {
+            // 理由同 `quota_state` 的本地分支：复用调用方手上的 Meta 权威位置。
             let owner = self.owner.clone();
-            let (id, epoch) = (location.id.clone(), location.epoch);
+            let location = location.clone();
             let work = bridge::spawn_blocking_on(&self.runtime, move || {
-                owner.update_workspace_quota(&id, epoch, limit)
+                owner.update_workspace_quota_at(&location, limit)
             });
             return bridge::block_on(&self.runtime, async {
                 tokio::time::timeout_at(deadline.into(), work)
@@ -1243,17 +1254,25 @@ fn validate_owner(owner: &str) -> Result<(), ApiError> {
 
 /// 7.1 配额状态块：`usage_ratio` 保留两位小数；`near_limit` 阈值 0.9
 /// （按未取整比值判定，取整只影响展示，否则阈值实际是 0.895）；`over_quota`
-/// 在正常硬限制下不会出现，仅在降额至用量下或纳管超限时为真。limit 为 0
-/// 不可能出现在 `QuotaState` 中（门禁保证 > 0）。
+/// 在正常硬限制下不会出现，仅在降额至用量下或纳管超限时为真。
+///
+/// `limit_bytes == 0` 是调用方的 bug（门禁保证 > 0），不静默算成"超限"：
+/// 那样的响应块会自相矛盾（`usage_ratio` 由 `max(1)` 得出，`over_quota` 恒
+/// 真），排查时比报错更难定位。这里如实报 0 并把比值置 0，`over_quota`
+/// 保持 false——与"没有配额"的语义一致。
 fn quota_json(state: QuotaState) -> Value {
-    let raw_ratio = state.used_bytes as f64 / state.limit_bytes.max(1) as f64;
-    let ratio = (raw_ratio * 100.0).round() / 100.0;
+    let (ratio, near_limit) = if state.limit_bytes == 0 {
+        (0.0, false)
+    } else {
+        let raw_ratio = state.used_bytes as f64 / state.limit_bytes as f64;
+        ((raw_ratio * 100.0).round() / 100.0, raw_ratio >= 0.9)
+    };
     json!({
         "limit_bytes": state.limit_bytes,
         "used_bytes": state.used_bytes,
         "usage_ratio": ratio,
-        "over_quota": state.used_bytes >= state.limit_bytes,
-        "near_limit": raw_ratio >= 0.9,
+        "over_quota": state.limit_bytes > 0 && state.used_bytes >= state.limit_bytes,
+        "near_limit": near_limit,
     })
 }
 

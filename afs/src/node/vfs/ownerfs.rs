@@ -166,27 +166,31 @@ impl OwnerFs {
         self.require_local()?.workspace_attributes(id, epoch)
     }
 
-    /// Disk hard-quota accounting of a workspace on this Home. `None` means
-    /// the workspace has no quota; the limit is authoritative in Meta, the
-    /// used bytes come from the kernel project-quota accounting.
-    pub(crate) fn workspace_quota(
+    /// Disk hard-quota accounting of a workspace on this Home, for callers that
+    /// already hold Meta's authoritative location (the local workspace API).
+    /// `None` means the workspace has no quota; the limit is authoritative in
+    /// Meta, the used bytes come from the kernel project-quota accounting.
+    ///
+    /// 调用方已拿到 Meta 快照，因此这里不再重复 `lookup_root`：两次查询之间
+    /// 若发生删除重建，第二份快照会指向另一代次并把一次普通查询变成错误。
+    /// 远端 API 节点只有 root id 与 epoch，走 `OwnerFsPeerExecutor` 的同名
+    /// 方法（必须自己取一次 Meta）。
+    pub(crate) fn workspace_quota_at(
         &self,
-        id: &RootId,
-        epoch: u64,
+        location: &root::RootLocation,
     ) -> Result<Option<root::QuotaState>> {
-        self.require_local()?.workspace_quota(id, epoch)
+        self.require_local()?.workspace_quota_at(location)
     }
 
-    /// 5.5 动态调额（Home 侧执行）：内核先生效并读回校验，再持久化 Meta；
-    /// `None` 表示该 workspace 未启用配额（未纳管）。
-    pub(crate) fn update_workspace_quota(
+    /// 5.5 动态调额（Home 侧执行，调用方已持有 Meta 权威位置）：内核先生效
+    /// 并读回校验，再持久化 Meta；`None` 表示该 workspace 未启用配额。
+    pub(crate) fn update_workspace_quota_at(
         &self,
-        id: &RootId,
-        epoch: u64,
+        location: &root::RootLocation,
         limit: u64,
     ) -> Result<Option<root::QuotaState>> {
         self.require_local()?
-            .update_workspace_quota(id, epoch, limit)
+            .update_workspace_quota_at(location, limit)
     }
 
     pub(crate) fn maintain_workspace_deletions(&self) -> Result<()> {
@@ -1916,6 +1920,41 @@ impl LocalOwnerFs {
             return Err(stale("workspace epoch changed"));
         }
         self.roots.update_workspace_quota(&location, limit)
+    }
+
+    /// 账面查询（调用方已持有 Meta 权威位置）：只校验本机是否仍是该代次的
+    /// Home，不再重复问 Meta。
+    fn workspace_quota_at(
+        &self,
+        location: &root::RootLocation,
+    ) -> Result<Option<root::QuotaState>> {
+        self.require_local_epoch(location)?;
+        self.roots.workspace_quota(location)
+    }
+
+    /// 调额（调用方已持有 Meta 权威位置）：理由同 [`Self::workspace_quota_at`]。
+    fn update_workspace_quota_at(
+        &self,
+        location: &root::RootLocation,
+        limit: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.require_local_epoch(location)?;
+        self.roots.update_workspace_quota(location, limit)
+    }
+
+    /// 调用方带来的 Meta 位置必须属于本机。`RootManager` 会在 workspace 锁内
+    /// 再次核对缓存代次，这里只拒绝明显的外来/空身份。
+    fn require_local_epoch(&self, location: &root::RootLocation) -> Result<()> {
+        if location.id.0.is_empty() || location.epoch == 0 {
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                "workspace epoch must be positive",
+            ));
+        }
+        if location.home_node_id != self.roots.node_id() {
+            return Err(stale("workspace belongs to another Home"));
+        }
+        Ok(())
     }
 
     fn delete_workspace(&self, location: &root::RootLocation) -> Result<()> {

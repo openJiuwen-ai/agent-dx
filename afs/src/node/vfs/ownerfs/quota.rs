@@ -25,6 +25,7 @@
 //! 删除/对账流程，本模块只提供 `zero_limit` / `strip_project` 原语。
 
 use afs_error::{Error, Result};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
@@ -32,6 +33,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// 项目 ID 起始值（含）。低于该区间的 projid 留给文件系统内部使用。
 pub(crate) const PROJECT_ID_BASE: u32 = 100_000;
@@ -347,14 +349,17 @@ fn decode_mountinfo_escape(field: &str) -> String {
     decoded
 }
 
-/// 在 mountinfo 内容中找出覆盖 `path` 的最深挂载，返回其源设备路径。
+/// 在 mountinfo 内容中找出覆盖 `path` 的最深挂载，返回其挂载点与源设备路径。
 ///
 /// mountinfo 行格式：`id parent maj:min root mountpoint opts [可选字段]
 /// - fstype source super_opts`，`-` 之后固定三段。tmpfs/proc 等伪文件
 /// 系统的 source 不是 `/dev` 块设备，project quota 失败关闭为
 /// `IO_QUOTA_NOT_SUPPORTED`。
-fn block_device_from_mountinfo(mountinfo: &str, path: &Path) -> Result<PathBuf> {
-    let mut best: Option<(usize, PathBuf)> = None;
+///
+/// 返回挂载点是为了让调用方把解析结果按卷缓存：同一个卷上的不同路径解析
+/// 到同一挂载点，因此共享一条缓存记录。
+fn block_device_from_mountinfo(mountinfo: &str, path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let mut best: Option<(usize, PathBuf, PathBuf)> = None;
     for line in mountinfo.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
         // sep 为 `-` 分隔符位置；sep >= 5 保证 mountpoint 字段存在。
@@ -371,13 +376,13 @@ fn block_device_from_mountinfo(mountinfo: &str, path: &Path) -> Result<PathBuf> 
         let depth = mount_point.components().count();
         let deeper = best
             .as_ref()
-            .is_none_or(|(best_depth, _)| depth > *best_depth);
+            .is_none_or(|(best_depth, _, _)| depth > *best_depth);
         if deeper {
             let source = PathBuf::from(decode_mountinfo_escape(fields[sep + 2]));
-            best = Some((depth, source));
+            best = Some((depth, mount_point, source));
         }
     }
-    let (_, source) = best.ok_or_else(|| {
+    let (_, mount_point, source) = best.ok_or_else(|| {
         Error::coded(
             afs_error::IO_QUOTA_NOT_SUPPORTED,
             format!("no mount covers {path:?}; cannot resolve a quota block device"),
@@ -392,18 +397,34 @@ fn block_device_from_mountinfo(mountinfo: &str, path: &Path) -> Result<PathBuf> 
             ),
         ));
     }
-    Ok(source)
+    Ok((mount_point, source))
 }
 
 /// `path` 所在文件系统的块设备路径（/proc/self/mountinfo 的挂载源）。
+///
+/// 结果按"最深挂载点"缓存：`list` 与启动 reconcile 会对同一卷上的每个
+/// workspace 各查一次，而挂载布局在进程生命周期内不变化（卷改挂需要重启
+/// afs-node，配额门禁本身也在启动期建立）。缓存键是解析出的挂载点而不是
+/// 传入路径，落在同一卷不同子目录的查询共享一条记录。
 fn block_device_of(path: &Path) -> Result<PathBuf> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(cache) = cache.lock()
+        && let Some(device) = cache.get(path)
+    {
+        return Ok(device.clone());
+    }
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
         Error::coded(
             afs_error::IO_QUOTA_NOT_SUPPORTED,
             format!("cannot read /proc/self/mountinfo: {error}"),
         )
     })?;
-    block_device_from_mountinfo(&mountinfo, path)
+    let (mount_point, device) = block_device_from_mountinfo(&mountinfo, path)?;
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(mount_point, device.clone());
+    }
+    Ok(device)
 }
 
 /// 对 `path` 所在文件系统执行 quotactl(2)。special 参数必须是该文件
@@ -597,6 +618,25 @@ pub(crate) fn release_quota(dir: &Path, projid: u32) -> Result<bool> {
     Ok(true)
 }
 
+/// 读回 `projid` 的块限额（hard 与 soft），供 `verify` 比对。
+///
+/// `read_state` 只回 `bhardlimit`：`set_limit` 写的是 soft == hard 的纯硬语义，
+/// 但外部（运维手工 `setquota`、旧记录）可能留下 soft < hard 的宽限期配置。
+/// 只比 hard 会让这种漂移静默通过——用户在宽限期内可以超出硬限继续写。
+fn read_limits(volume_path: &Path, projid: u32) -> Result<(u64, u64)> {
+    let mut dqblk = IfDqblk::zeroed();
+    quotactl(
+        qcmd(libc::Q_GETQUOTA, PRJQUOTA),
+        volume_path,
+        projid as libc::c_int,
+        &mut dqblk as *mut IfDqblk as *mut libc::c_char,
+    )?;
+    Ok((
+        blocks_to_limit_bytes(dqblk.bhardlimit)?,
+        blocks_to_limit_bytes(dqblk.bsoftlimit)?,
+    ))
+}
+
 /// 门禁自证：目录确实持有 `projid` + `PROJINHERIT`，且内核账面与
 /// 期望 limit 一致。任一不符即 `IO_QUOTA_UPDATE_FAILED`（fail-closed）。
 pub(crate) fn verify(dir: &Path, projid: u32, limit_bytes: u64) -> Result<()> {
@@ -612,16 +652,24 @@ pub(crate) fn verify(dir: &Path, projid: u32, limit_bytes: u64) -> Result<()> {
             ),
         ));
     }
-    let state = read_state(dir, projid)?;
     // 账面限额是 1 KiB 取整后的有效值；与请求按同一规则取整后比较。
     let expected = blocks_to_limit_bytes(limit_to_blocks(limit_bytes))?;
-    if state.limit_bytes != expected {
+    let (hard, soft) = read_limits(dir, projid)?;
+    if hard != expected {
         return Err(Error::coded(
             afs_error::IO_QUOTA_UPDATE_FAILED,
             format!(
-                "quota verification failed: kernel hard limit is {} bytes, \
+                "quota verification failed: kernel hard limit is {hard} bytes, \
                  expected {expected}",
-                state.limit_bytes
+            ),
+        ));
+    }
+    if soft != expected {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_UPDATE_FAILED,
+            format!(
+                "quota verification failed: kernel soft limit is {soft} bytes, \
+                 expected {expected} (soft and hard must both be the hard limit)",
             ),
         ));
     }
@@ -926,6 +974,50 @@ mod tests {
         guard.cleanup();
     }
 
+    /// 真机内核语义：`verify` 同时比对 soft 与 hard。`set_limit` 写的是
+    /// soft == hard 的纯硬语义，但外部（运维手工 `setquota`、旧记录）可能
+    /// 留下 soft < hard 的宽限期配置——用户在宽限期内可以超出硬限继续写，
+    /// 只比 hard 会让这种漂移静默通过。需要 `AFS_QUOTA_TEST_DIR`。
+    #[test]
+    #[ignore = "requires AFS_QUOTA_TEST_DIR on an ext4 volume mounted with prjquota"]
+    fn kernel_verify_rejects_a_soft_limit_below_the_hard_limit() {
+        let Ok(_) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let guard = GatedWorkspace::new("soft", 3);
+        let volume = guard.volume().to_path_buf();
+        let ws = guard.ws().to_path_buf();
+        let projid = guard.projid;
+        apply_project(&ws, projid).unwrap();
+        let limit: u64 = 64 * 1024 * 1024;
+        set_limit(&volume, projid, limit).unwrap();
+        verify(&ws, projid, limit).unwrap();
+
+        // 只把 soft 调低，hard 保持：宽限期配置必须被 verify 发现。
+        let mut dqblk = IfDqblk::zeroed();
+        dqblk.bhardlimit = limit_to_blocks(limit);
+        dqblk.bsoftlimit = limit_to_blocks(limit / 2);
+        dqblk.valid = QIF_BLIMITS;
+        quotactl(
+            qcmd(libc::Q_SETQUOTA, PRJQUOTA),
+            &volume,
+            projid as libc::c_int,
+            &mut dqblk as *mut IfDqblk as *mut libc::c_char,
+        )
+        .unwrap();
+        let error = verify(&ws, projid, limit).unwrap_err();
+        assert_eq!(error.code(), afs_error::IO_QUOTA_UPDATE_FAILED, "{error}");
+        assert!(
+            error.to_string().contains("soft limit"),
+            "the failure must name the soft limit: {error}"
+        );
+
+        // 门禁重放把 soft 恢复成 hard 后重新自证通过。
+        set_limit(&volume, projid, limit).unwrap();
+        verify(&ws, projid, limit).unwrap();
+        guard.cleanup();
+    }
+
     /// 真机内核语义（UC4，64 MiB → 128 MiB → 32 MiB）：调高后立即恢复
     /// 写入；调低于用量后存量完整可读、新写被拒（EDQUOT）。同样需要
     /// `AFS_QUOTA_TEST_DIR`。
@@ -1023,12 +1115,15 @@ mod tests {
 36 35 0:23 / / rw - ext4 /dev/vda1 rw\n\
 40 36 8:1 /quota /root/quota-mnt rw - ext4 /dev/loop1 rw\n\
 41 36 0:24 / /proc rw - proc proc rw\n";
-        // 深挂载下的子路径取最深挂载的源设备。
-        let device =
+        // 深挂载下的子路径取最深挂载的源设备，并回传挂载点供按卷缓存。
+        let (mount_point, device) =
             block_device_from_mountinfo(mountinfo, Path::new("/root/quota-mnt/ws")).unwrap();
+        assert_eq!(mount_point, PathBuf::from("/root/quota-mnt"));
         assert_eq!(device, PathBuf::from("/dev/loop1"));
         // 未被深挂载覆盖的路径落回根文件系统的设备。
-        let device = block_device_from_mountinfo(mountinfo, Path::new("/root/other")).unwrap();
+        let (mount_point, device) =
+            block_device_from_mountinfo(mountinfo, Path::new("/root/other")).unwrap();
+        assert_eq!(mount_point, PathBuf::from("/"));
         assert_eq!(device, PathBuf::from("/dev/vda1"));
         // 相对路径不被任何挂载覆盖。
         assert!(block_device_from_mountinfo(mountinfo, Path::new("relative/path")).is_err());
@@ -1054,8 +1149,9 @@ mod tests {
     fn block_device_resolution_decodes_mountinfo_escapes() {
         // 挂载点名含空格（\040）：转义还原后才能覆盖该路径。
         let mountinfo = "60 36 8:2 /quota /root/own\\040erfs rw - ext4 /dev/loop2 rw\n";
-        let device =
+        let (mount_point, device) =
             block_device_from_mountinfo(mountinfo, Path::new("/root/own erfs/ws")).unwrap();
+        assert_eq!(mount_point, PathBuf::from("/root/own erfs"));
         assert_eq!(device, PathBuf::from("/dev/loop2"));
     }
 

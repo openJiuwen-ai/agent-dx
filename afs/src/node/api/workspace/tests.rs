@@ -898,6 +898,24 @@ fn quota_json_reports_section_7_1_numbers() {
         used_bytes: 1000,
     });
     assert_eq!(block["over_quota"], json!(true));
+    // limit=0 是调用方 bug（门禁保证 > 0）：不静默算成"超限"，否则响应块
+    // 自相矛盾（over_quota 恒真、ratio 由 max(1) 得出）。如实报 0 并保持
+    // over_quota=false，与"没有配额"语义一致。
+    let block = quota_json(QuotaState {
+        limit_bytes: 0,
+        used_bytes: 0,
+    });
+    assert_eq!(block["limit_bytes"], json!(0));
+    assert_eq!(block["usage_ratio"], json!(0.0));
+    assert_eq!(block["over_quota"], json!(false));
+    assert_eq!(block["near_limit"], json!(false));
+    let block = quota_json(QuotaState {
+        limit_bytes: 0,
+        used_bytes: 4096,
+    });
+    assert_eq!(block["usage_ratio"], json!(0.0));
+    assert_eq!(block["over_quota"], json!(false));
+    assert_eq!(block["near_limit"], json!(false));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
