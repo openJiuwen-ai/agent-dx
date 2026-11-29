@@ -383,7 +383,10 @@ impl Controller {
                     (tokio::time::Instant::now() + Duration::from_secs(seconds)).min(deadline)
                 });
                 if grace != Some(0) {
-                    match self.wait_upgrade_idle(grace_deadline).await {
+                    match self
+                        .wait_upgrade_idle(grace_deadline, &request.operation_id)
+                        .await
+                    {
                         Ok(revision) => return Ok(Some(revision)),
                         Err(error)
                             if grace.is_some()
@@ -395,12 +398,24 @@ impl Controller {
                         Err(error) => return Err(error),
                     }
                 }
+                self.services.upgrade.management_grant(
+                    &self.record.spec.id,
+                    self.record.assignment.generation,
+                    "pause",
+                    &request.operation_id,
+                )?;
                 // Suspension preserves ownership while closing admission and
                 // cancelling CONNECT streams. A lost reply may still apply it.
                 suspended = true;
                 tokio::time::timeout_at(deadline, async {
                     self.services.routes.suspend(&self.record).await?;
                     loop {
+                        self.services.upgrade.management_grant(
+                            &self.record.spec.id,
+                            self.record.assignment.generation,
+                            "pause",
+                            &request.operation_id,
+                        )?;
                         let (_, _, streams) = self.services.routes.activity(&self.record).await?;
                         if streams == 0 {
                             return Ok(None);
@@ -427,8 +442,22 @@ impl Controller {
         } else {
             None
         };
-        let result =
-            Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await;
+        let authorized = if planned {
+            self.services.upgrade.management_grant(
+                &self.record.spec.id,
+                self.record.assignment.generation,
+                "pause",
+                &request.operation_id,
+            )
+        } else {
+            Ok(())
+        };
+        let result = match authorized {
+            Ok(()) => {
+                Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await
+            }
+            Err(error) => Err(error),
+        };
         drop(permit);
         let result = match result {
             Ok(Some(result)) => Ok(result),
@@ -464,9 +493,19 @@ impl Controller {
         Ok((deadline, permit))
     }
 
-    async fn wait_upgrade_idle(&mut self, deadline: tokio::time::Instant) -> Result<u64> {
+    async fn wait_upgrade_idle(
+        &mut self,
+        deadline: tokio::time::Instant,
+        operation_id: &str,
+    ) -> Result<u64> {
         tokio::time::timeout_at(deadline, async {
             loop {
+                self.services.upgrade.management_grant(
+                    &self.record.spec.id,
+                    self.record.assignment.generation,
+                    "pause",
+                    operation_id,
+                )?;
                 let (runtime_revision, requests) =
                     self.services.readiness.activity(&self.record).await?;
                 let (session, revision, streams) =
