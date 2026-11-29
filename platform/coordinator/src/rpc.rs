@@ -60,6 +60,23 @@ const DEFAULT_UNCONFIRMED_PROBE_FAILURES: u32 = 3;
 /// ownership, measured from process start.
 const DEFAULT_UNCONFIRMED_RETENTION: Duration = Duration::from_secs(600);
 
+struct NodeRecoveryLimits {
+    heartbeat_timeout: Duration,
+    unconfirmed_probe_failures: u32,
+    unconfirmed_retention: Duration,
+}
+
+#[allow(clippy::result_large_err)] // Preserve tonic Status at the RPC admission boundary.
+pub(crate) fn check_write_admission(draining: bool) -> std::result::Result<(), Status> {
+    if draining {
+        Err(not_accepted(
+            "Coordinator handover in progress; operation not accepted",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 struct LiveNode {
     expired: bool,
     session: String,
@@ -651,6 +668,10 @@ impl CoordinatorRpc {
     /// declare a recovered node that never re-registered lost;
     /// `unconfirmed_retention` is the hard cap on retaining its ownership,
     /// measured from process start. Both bound the relay-01 retention state.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preserve the public constructor signature"
+    )]
     pub async fn with_node_recovery_limits(
         session: Session,
         placement: Placement,
@@ -667,9 +688,11 @@ impl CoordinatorRpc {
             peers,
             node_tls.into(),
             timeout,
-            heartbeat_timeout,
-            unconfirmed_probe_failures,
-            unconfirmed_retention,
+            NodeRecoveryLimits {
+                heartbeat_timeout,
+                unconfirmed_probe_failures,
+                unconfirmed_retention,
+            },
         ))
         .await
     }
@@ -680,10 +703,13 @@ impl CoordinatorRpc {
         peers: Peers,
         node_tls: RpcClient,
         timeout: Duration,
-        heartbeat_timeout: Duration,
-        unconfirmed_probe_failures: u32,
-        unconfirmed_retention: Duration,
+        recovery: NodeRecoveryLimits,
     ) -> Result<Self> {
+        let NodeRecoveryLimits {
+            heartbeat_timeout,
+            unconfirmed_probe_failures,
+            unconfirmed_retention,
+        } = recovery;
         if timeout.is_zero() || heartbeat_timeout.is_zero() {
             return Err(Error::Invalid("RPC timeout must be positive".into()));
         }
@@ -868,13 +894,7 @@ impl CoordinatorRpc {
     }
     #[allow(clippy::result_large_err)] // Preserve tonic Status at the RPC admission boundary.
     fn admission(&self) -> std::result::Result<(), Status> {
-        if *self.0.draining.borrow() {
-            Err(not_accepted(
-                "Coordinator handover in progress; operation not accepted",
-            ))
-        } else {
-            Ok(())
-        }
+        check_write_admission(*self.0.draining.borrow())
     }
 
     pub fn with_reclaimers(self, reclaimers: adx_checkpoint_storage::reclaim::Reclaimers) -> Self {
