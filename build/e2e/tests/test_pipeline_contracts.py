@@ -130,6 +130,22 @@ class PipelineContracts(unittest.TestCase):
         self.assertEqual(set(actual), expected)
         self.assertEqual(len(actual), len(expected))
 
+    def test_platform_tests_receive_redis_from_first_cargo_invocation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text('#!/bin/sh\nprintf "redis=%s\\n" "$ADX_TEST_REDIS_SERVER"\n')
+            cargo.chmod(0o755)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "ADX_REDIS_SERVER": "/ci/redis-server"}
+            cases = [({}, "/ci/redis-server"), ({"ADX_TEST_REDIS_SERVER": "/test/redis"}, "/test/redis")]
+            for overrides, expected in cases:
+                result = subprocess.run(
+                    [_executable("bash", environment=env), str(ROOT / ".buildkite/component-tests.sh"), "platform"],
+                    env={**env, **overrides}, capture_output=True, text=True, check=True,
+                )
+                calls = [line for line in result.stdout.splitlines() if line.startswith("redis=")]
+                self.assertTrue(calls)
+                self.assertEqual(set(calls), {"redis=" + expected})
+
     def test_process_heavy_component_tests_run_serially(self):
         with tempfile.TemporaryDirectory() as tmp:
             cargo = Path(tmp) / "cargo"
