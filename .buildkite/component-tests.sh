@@ -6,6 +6,7 @@ component=${1:?component}
 # regressions are listed explicitly below.
 case "$component" in
   platform)
+    export ADX_TEST_REDIS_SERVER="${ADX_TEST_REDIS_SERVER:-${ADX_REDIS_SERVER:-redis-server}}"
     packages=(adx-deployment adx-coordinator adxlet adx-core adx-checkpoint-storage adx-scheduling adx-protocol adx-discovery
               adx-error adx-observability adx-process adx-transport)
     export RUST_TEST_THREADS=1
@@ -30,7 +31,6 @@ cargo test --locked -j "${JOBS:-4}" "${args[@]}"
 
 # These tests need the pinned Redis binary in the CI image and opt in explicitly.
 if [[ $component == platform ]]; then
-  export ADX_TEST_REDIS_SERVER="${ADX_TEST_REDIS_SERVER:-${ADX_REDIS_SERVER:-redis-server}}"
   echo '--- :fast_forward: Temporarily deferred Redis timing regressions (Issue71)'
   printf 'SKIP %s\n' \
     counter_compaction::configured_operation_budget_outlives_driver_default_and_remains_bounded \
