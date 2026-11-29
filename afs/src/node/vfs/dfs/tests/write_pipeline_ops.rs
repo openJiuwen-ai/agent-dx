@@ -2040,7 +2040,6 @@ fn a_file_at_its_dirty_limit_does_not_commit_another_file() {
     // With two open writers, the 32 MiB Node limit gives each 16 MiB.
     let (_temp, meta, fs, _runtime, _store) = native_pipeline_fixture(true, 8 * chunk, 8);
     *meta.files.lock().unwrap() = Some(HashMap::new());
-    let fs = fs.with_write_timeout(Duration::from_secs(1));
     let (oldest, oldest_inode) = r91_open_dirty(&fs, "r91-owner-limit-oldest");
     let (writer, writer_inode) = r91_open_dirty(&fs, "r91-owner-limit-writer");
     // Leave four separate builders partially filled, with no upload ready.
@@ -2070,7 +2069,9 @@ fn a_file_at_its_dirty_limit_does_not_commit_another_file() {
 
     // The next builder fits on the Node, but exceeds this file's limit.
     // Without a periodic pass, the original admission loop times out.
-    let result = fs.write(&context(), writer, 4 * COMMIT_CHUNK_BYTES, &body);
+    let result = crate::node::call_deadline::within_timeout(Duration::from_secs(1), || {
+        fs.write(&context(), writer, 4 * COMMIT_CHUNK_BYTES, &body)
+    });
     assert!(
         meta.commits.lock().unwrap().is_empty(),
         "a per-file limit must not trigger an early commit"

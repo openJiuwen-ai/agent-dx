@@ -295,7 +295,8 @@ async fn reload_does_not_execute_from_stale_cache_when_refresh_fails() {
         tonic::Code::Unavailable
     );
     let state = fixture.state.lock().unwrap();
-    assert_eq!(state.lookups, 1);
+    // Read-only owner resolution can retry Unavailable within its deadline.
+    assert!(state.lookups > 0, "reload must consult the Coordinator");
     assert_eq!(state.reloads, 0);
 }
 

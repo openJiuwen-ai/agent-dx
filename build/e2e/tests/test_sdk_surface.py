@@ -48,14 +48,19 @@ class PublicSdkSurfaceTests(unittest.TestCase):
                 exports = ast.literal_eval(node.value)
                 break
         self.assertIsNotNone(exports, '__all__ assignment is missing')
-        self.assertEqual(len(exports), 53)
-        self.assertTrue(
-            {
-                'Environment', 'CommandHandle', 'PtySession', 'PausePolicy', 'EnvironmentFailure', 'resources'
-            }.issubset(exports)
-        )
-        self.assertTrue({'ReadinessProbe', 'HealthcheckProbe', 'LocalRootfs'}.issubset(exports))
-        self.assertIn('resources', exports)
+        self.assertCountEqual(exports, [
+            'CheckpointStorage', 'CommandConflict', 'CommandExpired', 'CommandHandle', 'CommandInfo',
+            'CommandNotFound', 'CommandResult', 'CommandStatus', 'CommandSubmissionError',
+            'CommandUnavailable', 'CommandWaitTimeout', 'ConnectionConfig', 'CreateOptions', 'DNSPolicy',
+            'DNSRule', 'DataPlaneSecurityPolicy', 'DirectoryVolumeSource', 'EntryInfo', 'Environment',
+            'EnvironmentError', 'EnvironmentFailure', 'EnvironmentInfo', 'EnvironmentNotFound',
+            'HealthcheckProbe', 'IdleAction', 'LocalRootfs', 'Mount', 'NetworkPolicy', 'NetworkRule',
+            'NodeInfo', 'PausePolicy', 'PauseResult', 'PermissionDenied', 'PortForwarding', 'PortRange',
+            'ProcessUser', 'Pty', 'PtyError', 'PtySession', 'ReadinessProbe', 'ResourceExhausted',
+            'RestartPolicy', 'ResumeResult', 'RetentionPolicy', 'S3Config', 'SDK_CAPABILITIES', 'Shell',
+            'Shells', 'SnapshotInfo', 'TrafficPolicy', 'UnsupportedFeature', 'VolumeInfo', 'VolumeSpec',
+            'resources',
+        ])
         self.assertEqual(surface.SURFACE['<module>'], {'resources': 'standalone'})
 
     def test_documented_operation_counts_do_not_drift(self):

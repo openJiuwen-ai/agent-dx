@@ -3,15 +3,25 @@ use adx_coordinator::storage::{BusinessCounters, RedisStore};
 
 // These are state/convergence tests, with synchronous AOF enabled. Allow fsync
 // on a shared CI filesystem without turning its latency into a storage failure.
+const COUNTER_IO_BUDGET: Duration = Duration::from_secs(5);
+
 async fn counter_store(rig: &common::Redis) -> RedisStore {
-    RedisStore::connect(&rig.url, "test", std::time::Duration::from_secs(5))
+    RedisStore::connect(&rig.url, "test", COUNTER_IO_BUDGET)
+        .await
+        .unwrap()
+}
+
+async fn counter_connection(rig: &common::Redis) -> redis::aio::MultiplexedConnection {
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let config = redis::AsyncConnectionConfig::new().set_response_timeout(Some(COUNTER_IO_BUDGET));
+    client
+        .get_multiplexed_async_connection_with_config(&config)
         .await
         .unwrap()
 }
 
 async fn business_fields(rig: &common::Redis) -> Vec<String> {
-    let client = redis::Client::open(rig.url.as_str()).unwrap();
-    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let mut connection = counter_connection(rig).await;
     redis::cmd("HKEYS")
         .arg("adx:{test}:control:v1:business")
         .query_async(&mut connection)
@@ -136,8 +146,9 @@ async fn startup_compacts_orphaned_history_without_losing_live_or_node_facts() {
     let session = store.begin(1).await.unwrap();
     register(&session, "node").await;
     create(&session, "live", 1).await;
-    let client = redis::Client::open(rig.url.as_str()).unwrap();
-    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let mut connection = counter_connection(&rig).await;
+    let mut seed = redis::cmd("HSET");
+    seed.arg("adx:{test}:control:v1:business");
     for index in 0..192 {
         let (field, value) = if index % 2 == 0 {
             (
@@ -156,14 +167,12 @@ async fn startup_compacts_orphaned_history_without_losing_live_or_node_facts() {
                 },
             )
         };
-        redis::cmd("HSET")
-            .arg("adx:{test}:control:v1:business")
-            .arg(field)
-            .arg(serde_json::to_string(&value).unwrap())
-            .query_async::<()>(&mut connection)
-            .await
-            .unwrap();
+        seed.arg(field).arg(serde_json::to_string(&value).unwrap());
     }
+    assert_eq!(
+        seed.query_async::<usize>(&mut connection).await.unwrap(),
+        192
+    );
     let expected = session.business_counters().await.unwrap();
     let restarted = store.begin(1).await.unwrap();
     assert_eq!(restarted.business_counters().await.unwrap(), expected);
@@ -246,11 +255,7 @@ async fn retirement_keeps_u64_precision_and_overflow_leaves_lifecycle_unchanged(
     session.commit(deletion(first)).await.unwrap();
     let fields = business_fields(&rig).await;
     assert_eq!(fields.len(), 1);
-    let mut connection = redis::Client::open(rig.url.as_str())
-        .unwrap()
-        .get_multiplexed_async_connection()
-        .await
-        .unwrap();
+    let mut connection = counter_connection(&rig).await;
     let seeded = BusinessCounters {
         creations: [u64::MAX - 1, 0, 0],
         ..Default::default()
@@ -300,8 +305,7 @@ async fn corrupt_history_does_not_block_startup_or_discard_repairable_facts() {
         Some(|header| header["observability"]["started_at_unix_millis"] = 0.into()),
     )
     .await;
-    let client = redis::Client::open(rig.url.as_str()).unwrap();
-    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    let mut connection = counter_connection(&rig).await;
     let historical = BusinessCounters {
         creations: [2, 0, 0],
         ..Default::default()

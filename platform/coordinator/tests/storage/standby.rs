@@ -56,7 +56,7 @@ async fn standby_marks_its_snapshot_stale_and_recovers() {
 
 #[tokio::test]
 async fn standby_promotes_only_when_the_lease_is_free() {
-    let redis = Redis::new().await;
+    let redis = Redis::for_online_lease().await;
     let store = redis.store().await;
     let lease = CoordinatorLease::new(&redis.url, "test", Duration::from_millis(300)).unwrap();
 

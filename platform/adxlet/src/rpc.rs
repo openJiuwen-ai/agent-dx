@@ -31,6 +31,10 @@ pub struct NodeRpc {
 impl NodeRpc {
     /// Reject commands from a Coordinator primary this node has already seen
     /// superseded by a higher epoch (late command from a deposed primary).
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the gRPC status to the node RPC caller"
+    )]
     fn fence_coordinator_epoch(&self, epoch: u64) -> std::result::Result<(), Status> {
         match self.manager.fence_coordinator_epoch(epoch) {
             EpochFence::Accepted(_) => Ok(()),
