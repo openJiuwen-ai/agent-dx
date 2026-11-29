@@ -25,7 +25,6 @@
 //! 删除/对账流程，本模块只提供 `zero_limit` / `strip_project` 原语。
 
 use afs_error::{Error, Result};
-use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
@@ -349,17 +348,13 @@ fn decode_mountinfo_escape(field: &str) -> String {
     decoded
 }
 
-/// 在 mountinfo 内容中找出覆盖 `path` 的最深挂载，返回其挂载点与源设备路径。
+/// 解析 mountinfo 中的挂载点与源设备，供 [`MountTable`] 缓存。
 ///
 /// mountinfo 行格式：`id parent maj:min root mountpoint opts [可选字段]
-/// - fstype source super_opts`，`-` 之后固定三段。tmpfs/proc 等伪文件
-/// 系统的 source 不是 `/dev` 块设备，project quota 失败关闭为
-/// `IO_QUOTA_NOT_SUPPORTED`。
-///
-/// 返回挂载点是为了让调用方把解析结果按卷缓存：同一个卷上的不同路径解析
-/// 到同一挂载点，因此共享一条缓存记录。
-fn block_device_from_mountinfo(mountinfo: &str, path: &Path) -> Result<(PathBuf, PathBuf)> {
-    let mut best: Option<(usize, PathBuf, PathBuf)> = None;
+/// - fstype source super_opts`，`-` 之后固定三段。行格式不完整的条目直接
+/// 跳过；覆盖性与 `/dev` 校验由调用方按需做。
+fn parse_mountinfo(mountinfo: &str) -> Vec<(PathBuf, PathBuf)> {
+    let mut entries = Vec::new();
     for line in mountinfo.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
         // sep 为 `-` 分隔符位置；sep >= 5 保证 mountpoint 字段存在。
@@ -369,60 +364,108 @@ fn block_device_from_mountinfo(mountinfo: &str, path: &Path) -> Result<(PathBuf,
         if sep < 5 || fields.len() < sep + 3 {
             continue;
         }
-        let mount_point = PathBuf::from(decode_mountinfo_escape(fields[4]));
-        if !path.starts_with(&mount_point) {
-            continue;
-        }
-        let depth = mount_point.components().count();
-        let deeper = best
-            .as_ref()
-            .is_none_or(|(best_depth, _, _)| depth > *best_depth);
-        if deeper {
-            let source = PathBuf::from(decode_mountinfo_escape(fields[sep + 2]));
-            best = Some((depth, mount_point, source));
-        }
-    }
-    let (_, mount_point, source) = best.ok_or_else(|| {
-        Error::coded(
-            afs_error::IO_QUOTA_NOT_SUPPORTED,
-            format!("no mount covers {path:?}; cannot resolve a quota block device"),
-        )
-    })?;
-    if !source.starts_with("/dev/") {
-        return Err(Error::coded(
-            afs_error::IO_QUOTA_NOT_SUPPORTED,
-            format!(
-                "filesystem backing {path:?} is not on a block device \
-                 ({source:?}); project quota requires an ext4 volume",
-            ),
+        entries.push((
+            PathBuf::from(decode_mountinfo_escape(fields[4])),
+            PathBuf::from(decode_mountinfo_escape(fields[sep + 2])),
         ));
     }
-    Ok((mount_point, source))
+    entries
 }
 
-/// `path` 所在文件系统的块设备路径（/proc/self/mountinfo 的挂载源）。
+/// 已解析的挂载表：`(挂载点, 源设备)`，按挂载点深度无关地全部保留。
 ///
-/// 结果按"最深挂载点"缓存：`list` 与启动 reconcile 会对同一卷上的每个
-/// workspace 各查一次，而挂载布局在进程生命周期内不变化（卷改挂需要重启
-/// afs-node，配额门禁本身也在启动期建立）。缓存键是解析出的挂载点而不是
-/// 传入路径，落在同一卷不同子目录的查询共享一条记录。
-fn block_device_of(path: &Path) -> Result<PathBuf> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(cache) = cache.lock()
-        && let Some(device) = cache.get(path)
-    {
-        return Ok(device.clone());
+/// 挂载布局在进程生命周期内不变化（卷改挂需要重启 afs-node），因此解析一次
+/// 即可复用；`list` 与启动 reconcile 会按 workspace 逐个查块设备，逐个重读
+/// 并逐行解析 `/proc/self/mountinfo` 是纯浪费。
+struct MountTable {
+    entries: Vec<(PathBuf, PathBuf)>,
+}
+
+impl MountTable {
+    /// 覆盖 `path` 的最深挂载点及其源设备。`None` 表示没有任何挂载覆盖该路径。
+    fn covering(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        let mut best: Option<(usize, (PathBuf, PathBuf))> = None;
+        for (mount_point, device) in &self.entries {
+            if !path.starts_with(mount_point) {
+                continue;
+            }
+            let depth = mount_point.components().count();
+            if best
+                .as_ref()
+                .is_none_or(|(best_depth, _)| depth > *best_depth)
+            {
+                best = Some((depth, (mount_point.clone(), device.clone())));
+            }
+        }
+        best.map(|(_, entry)| entry)
     }
+}
+
+fn read_mount_table() -> Result<MountTable> {
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| {
         Error::coded(
             afs_error::IO_QUOTA_NOT_SUPPORTED,
             format!("cannot read /proc/self/mountinfo: {error}"),
         )
     })?;
-    let (mount_point, device) = block_device_from_mountinfo(&mountinfo, path)?;
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(mount_point, device.clone());
+    Ok(MountTable {
+        entries: parse_mountinfo(&mountinfo),
+    })
+}
+
+/// `path` 所在文件系统的块设备路径（/proc/self/mountinfo 的挂载源）。
+///
+/// 挂载表解析一次后缓存；查询未命中（进程启动后有新挂载）时重载一次再试，
+/// 仍不命中才失败关闭。缓存使得同一卷上的 N 个 workspace 只解析一次。
+fn block_device_of(path: &Path) -> Result<PathBuf> {
+    static TABLE: OnceLock<Mutex<MountTable>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        Mutex::new(MountTable {
+            entries: Vec::new(),
+        })
+    });
+    let lookup = |table: &MountTable| table.covering(path);
+    if let Ok(mut table) = table.lock() {
+        // 空表表示尚未加载；此时先加载再查，命中后直接返回。
+        if !table.entries.is_empty()
+            && let Some((_, device)) = lookup(&table)
+        {
+            return Ok(device);
+        }
+        *table = read_mount_table()?;
+        if let Some((mount_point, device)) = lookup(&table) {
+            if !mount_point.is_absolute() || !device.starts_with("/dev/") {
+                return Err(Error::coded(
+                    afs_error::IO_QUOTA_NOT_SUPPORTED,
+                    format!(
+                        "filesystem backing {path:?} is not on a block device \
+                         ({device:?}); project quota requires an ext4 volume",
+                    ),
+                ));
+            }
+            return Ok(device);
+        }
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!("no mount covers {path:?}; cannot resolve a quota block device"),
+        ));
+    }
+    // 锁中毒（其他线程 panic 过）时不缓存，直接走一次解析，保证功能可用。
+    let table = read_mount_table()?;
+    let (_, device) = table.covering(path).ok_or_else(|| {
+        Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!("no mount covers {path:?}; cannot resolve a quota block device"),
+        )
+    })?;
+    if !device.starts_with("/dev/") {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!(
+                "filesystem backing {path:?} is not on a block device \
+                 ({device:?}); project quota requires an ext4 volume",
+            ),
+        ));
     }
     Ok(device)
 }
@@ -726,8 +769,13 @@ pub(crate) fn list_records(volume_path: &Path) -> Result<Vec<QuotaRecord>> {
     Ok(records)
 }
 
-/// 卷总容量（`statvfs(2)` 的 `f_blocks * f_bsize`），作为
+/// 卷总容量（`statvfs(2)` 的 `f_blocks * f_frsize`），作为
 /// `quota_max_limit` 的派生来源。
+///
+/// `f_blocks` 的单位是片段大小 `f_frsize`，不是"最优传输块大小" `f_bsize`。
+/// 两者在默认 ext4 上相同，但 `mkfs.ext4 -b 4096 -f 1024` 这类格式化会让
+/// `f_bsize` 大于 `f_frsize`，用后者乘会把容量高估数倍，`max_limit` 随之
+/// 虚高、配额失去保护意义。
 pub(crate) fn volume_total_bytes(volume_path: &Path) -> Result<u64> {
     let path = quotactl_path(volume_path)?;
     // SAFETY: `vfs` 是栈上 `statvfs`（repr(C)）输出缓冲；`path` 无 NUL。
@@ -737,12 +785,14 @@ pub(crate) fn volume_total_bytes(volume_path: &Path) -> Result<u64> {
     if rc != 0 {
         return Err(ioctl_errno("statvfs"));
     }
-    vfs.f_blocks.checked_mul(vfs.f_bsize as u64).ok_or_else(|| {
-        Error::coded(
-            afs_error::IO_QUOTA_UPDATE_FAILED,
-            "volume capacity overflows when deriving quota_max_limit",
-        )
-    })
+    vfs.f_blocks
+        .checked_mul(vfs.f_frsize as u64)
+        .ok_or_else(|| {
+            Error::coded(
+                afs_error::IO_QUOTA_UPDATE_FAILED,
+                "volume capacity overflows when deriving quota_max_limit",
+            )
+        })
 }
 
 /// 仅测试：探测 `volume` 所在卷是否实际支持 project quota（apply + set
@@ -1110,23 +1160,43 @@ mod tests {
     }
 
     #[test]
-    fn block_device_resolution_prefers_the_deepest_mount() {
+    fn mount_table_prefers_the_deepest_mount() {
         let mountinfo = "\
 36 35 0:23 / / rw - ext4 /dev/vda1 rw\n\
 40 36 8:1 /quota /root/quota-mnt rw - ext4 /dev/loop1 rw\n\
 41 36 0:24 / /proc rw - proc proc rw\n";
-        // 深挂载下的子路径取最深挂载的源设备，并回传挂载点供按卷缓存。
-        let (mount_point, device) =
-            block_device_from_mountinfo(mountinfo, Path::new("/root/quota-mnt/ws")).unwrap();
+        let table = MountTable {
+            entries: parse_mountinfo(mountinfo),
+        };
+        // 深挂载下的子路径取最深挂载的源设备。
+        let (mount_point, device) = table.covering(Path::new("/root/quota-mnt/ws")).unwrap();
         assert_eq!(mount_point, PathBuf::from("/root/quota-mnt"));
         assert_eq!(device, PathBuf::from("/dev/loop1"));
         // 未被深挂载覆盖的路径落回根文件系统的设备。
-        let (mount_point, device) =
-            block_device_from_mountinfo(mountinfo, Path::new("/root/other")).unwrap();
+        let (mount_point, device) = table.covering(Path::new("/root/other")).unwrap();
         assert_eq!(mount_point, PathBuf::from("/"));
         assert_eq!(device, PathBuf::from("/dev/vda1"));
         // 相对路径不被任何挂载覆盖。
-        assert!(block_device_from_mountinfo(mountinfo, Path::new("relative/path")).is_err());
+        assert!(table.covering(Path::new("relative/path")).is_none());
+    }
+
+    /// 缓存必须对同一卷上的不同路径命中同一条记录。
+    ///
+    /// `block_device_of` 的调用方传的是每个 workspace 的目录（不是挂载点），
+    /// 若缓存键用传入路径就会永远 miss，每次重读 mountinfo。
+    #[test]
+    fn mount_table_shares_one_entry_per_volume() {
+        let mountinfo = "\
+36 35 0:23 / / rw - ext4 /dev/vda1 rw\n\
+40 36 8:1 /quota /root/quota-mnt rw - ext4 /dev/loop1 rw\n";
+        let table = MountTable {
+            entries: parse_mountinfo(mountinfo),
+        };
+        // 同卷的两个不同 workspace 目录解析到同一挂载点与同一设备。
+        let first = table.covering(Path::new("/root/quota-mnt/alpha")).unwrap();
+        let second = table.covering(Path::new("/root/quota-mnt/beta")).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first.0, PathBuf::from("/root/quota-mnt"));
     }
 
     #[test]
@@ -1135,12 +1205,14 @@ mod tests {
         let mountinfo = "\
 50 36 0:25 / /dev/shm rw - tmpfs tmpfs rw\n\
 41 36 0:24 / /proc rw - proc proc rw\n";
+        let table = MountTable {
+            entries: parse_mountinfo(mountinfo),
+        };
         for path in ["/dev/shm/ws", "/proc/self"] {
-            let error = block_device_from_mountinfo(mountinfo, Path::new(path)).unwrap_err();
-            assert_eq!(
-                error.code(),
-                afs_error::IO_QUOTA_NOT_SUPPORTED,
-                "{path}: {error}"
+            let (_, device) = table.covering(Path::new(path)).unwrap();
+            assert!(
+                !device.starts_with("/dev/"),
+                "{path} must not resolve to a block device: {device:?}"
             );
         }
     }
@@ -1149,8 +1221,10 @@ mod tests {
     fn block_device_resolution_decodes_mountinfo_escapes() {
         // 挂载点名含空格（\040）：转义还原后才能覆盖该路径。
         let mountinfo = "60 36 8:2 /quota /root/own\\040erfs rw - ext4 /dev/loop2 rw\n";
-        let (mount_point, device) =
-            block_device_from_mountinfo(mountinfo, Path::new("/root/own erfs/ws")).unwrap();
+        let table = MountTable {
+            entries: parse_mountinfo(mountinfo),
+        };
+        let (mount_point, device) = table.covering(Path::new("/root/own erfs/ws")).unwrap();
         assert_eq!(mount_point, PathBuf::from("/root/own erfs"));
         assert_eq!(device, PathBuf::from("/dev/loop2"));
     }
