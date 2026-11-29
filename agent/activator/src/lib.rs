@@ -49,6 +49,12 @@ impl OperationScope {
     }
 }
 
+impl Default for OperationScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for OperationScope {
     fn drop(&mut self) {
         IN_FLIGHT_OPERATIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);

@@ -275,10 +275,11 @@ impl ActivatorClient {
             let status = response.status();
             // A structured not-accepted rejection is guaranteed not applied:
             // the same request may be retried against the next member.
-            if status.as_u16() == 503 && response.headers().get("adx-not-accepted").is_some() {
-                if offset + 1 < endpoints.len().min(2) {
-                    continue;
-                }
+            if status.as_u16() == 503
+                && response.headers().get("adx-not-accepted").is_some()
+                && offset + 1 < endpoints.len().min(2)
+            {
+                continue;
             }
             let mut bytes = Vec::new();
             while let Some(chunk) = response
