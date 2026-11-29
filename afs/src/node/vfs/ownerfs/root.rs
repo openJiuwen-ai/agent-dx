@@ -1104,8 +1104,7 @@ impl RootManager {
                     // 无需配额补偿：该代次已在 Meta 注销、无任何准入路径，
                     // 无配额可写的"fail-open"危害不存在；重试时摘账幂等
                     // 跳过（目录已剥标），rename 继续收敛。
-                    let _released =
-                        self.release_workspace_quota(&record.data_dir, tombstone.epoch)?;
+                    self.release_workspace_quota(&record.data_dir, tombstone.epoch)?;
                     self.rename_to_trash(record)?;
                     self.sync_trash()?;
                     afs_logging::info!("root.reconcile.tombstone_isolated";
@@ -2094,10 +2093,10 @@ impl RootManager {
     /// 删除回收（5.4）：移入 trash / 删除目录之前摘除该代次的配额账目
     /// 并剥离目录的 project 归属（穿刺实证：mv 进 trash 不清账，账目残留
     /// 会持续占用 projid 记录并触发泄漏告警）。未打标的目录（含配额未
-    /// 启用期间创建的 workspace）幂等跳过，不凭空创建配额记录。返回
-    /// `true` 表示确实执行了摘账；失败回滚的补偿由调用方按 Meta 权威
-    /// 记录幂等执行（N1），不依赖该标志。
-    fn release_workspace_quota(&self, data_dir: &StoragePath, epoch: u64) -> Result<bool> {
+    /// 启用期间创建的 workspace）幂等跳过，不凭空创建配额记录。删除失败
+    /// 回滚时调用方一律按 Meta 权威记录重放门禁补偿（N1），不区分本次
+    /// 是否真的摘过账。
+    fn release_workspace_quota(&self, data_dir: &StoragePath, epoch: u64) -> Result<()> {
         let path = self.disk.root_path().join(data_dir.as_path());
         let projid = super::quota::projid_from_epoch(epoch)?;
         super::quota::release_quota(&path, projid)

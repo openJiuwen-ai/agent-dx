@@ -575,22 +575,22 @@ pub(crate) fn zero_limit(volume_path: &Path, projid: u32) -> Result<()> {
 /// 删除回收（5.4）的摘账原语：目录确持有 `projid` 时清空该 projid 的
 /// 配额账目并剥离目录归属；目录未打标（projid 0 且无 PROJINHERIT，
 /// 含配额未启用期间创建的 workspace）或已不存在则直接成功，不凭空创建
-/// 配额记录。返回 `true` 表示确实执行了摘账——调用方在删除失败回滚时
-/// 需要重放门禁补偿刚摘除的配额（见 `release_workspace_quota`）。
+/// 配额记录。调用方在删除失败回滚时一律重放门禁补偿（见
+/// `restore_workspace_quota`），不区分本次是否真的摘过账。
 ///
 /// strip 只作用于根目录、不递归：子目录残留的 projid/PROJINHERIT 随整个
 /// 业务目录一并移入 trash、由 trash 清理最终消亡；projid 永不复用（元
 /// 数据裁决），不会被子树继续记账成泄漏。穿刺实证：mv 进 trash 不清账，
 /// 此步必须在移入 trash 之前完成。
-pub(crate) fn release_quota(dir: &Path, projid: u32) -> Result<bool> {
+pub(crate) fn release_quota(dir: &Path, projid: u32) -> Result<()> {
     // 目录已不在（前次删除走到目录移除后才失败的重试路径）：账目已随
     // 目录删除收敛，无需摘账。
     if !dir.exists() {
-        return Ok(false);
+        return Ok(());
     }
     let fsx = fsgetxattr(dir)?;
     if fsx.projid == 0 && (fsx.xflags & FS_XFLAG_PROJINHERIT) == 0 {
-        return Ok(false);
+        return Ok(());
     }
     if fsx.projid != 0 && fsx.projid != projid {
         // 目录实际持有的 projid 与 Meta 记录的代际不一致：目录归属与账
@@ -615,7 +615,7 @@ pub(crate) fn release_quota(dir: &Path, projid: u32) -> Result<bool> {
         afs_logging::warn!("ownerfs.quota.release.zero_limit_failed";
             "dir" => ?dir, "projid" => projid, "error" => error.to_string());
     }
-    Ok(true)
+    Ok(())
 }
 
 /// 读回 `projid` 的块限额（hard 与 soft），供 `verify` 比对。

@@ -918,6 +918,26 @@ fn quota_json_reports_section_7_1_numbers() {
     assert_eq!(block["near_limit"], json!(false));
 }
 
+/// 读账失败时的降级块：limit 用 Meta 权威值，used 留 0，并带 `degraded: true`。
+/// 没有这个标记，`usage_ratio: 0` 与"确实空"无法区分。
+#[test]
+fn degraded_quota_json_marks_the_block_and_keeps_the_authoritative_limit() {
+    let block = degraded_quota_json(64 * 1024 * 1024);
+    assert_eq!(block["limit_bytes"], json!(64 * 1024 * 1024));
+    assert_eq!(block["used_bytes"], json!(0));
+    assert_eq!(block["usage_ratio"], json!(0.0));
+    assert_eq!(block["over_quota"], json!(false));
+    assert_eq!(block["degraded"], json!(true));
+    // 正常块不带这个字段，调用方按字段是否存在判断可信度。
+    assert!(
+        quota_json(QuotaState {
+            limit_bytes: 1024,
+            used_bytes: 0
+        })["degraded"]
+            .is_null()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleted_workspace_keeps_a_tombstone_until_its_trash_is_collected() {
     let fixture = Fixture::new().await;

@@ -678,14 +678,7 @@ impl WorkspaceApi {
         let quota = match self.quota_state(&location, &info, deadline) {
             Ok(Some(state)) => Some(quota_json(state)),
             Ok(None) => None,
-            Err(_) => location.quota_limit_bytes.map(|limit_bytes| {
-                let mut block = quota_json(QuotaState {
-                    limit_bytes,
-                    used_bytes: 0,
-                });
-                block["degraded"] = json!(true);
-                block
-            }),
+            Err(_) => location.quota_limit_bytes.map(degraded_quota_json),
         };
         let _timer = self.outlet_wait.start_timer();
         self.wait_outlet(&request.owner, &location, &info, &attributes, deadline)?;
@@ -1274,6 +1267,19 @@ fn quota_json(state: QuotaState) -> Value {
         "over_quota": state.limit_bytes > 0 && state.used_bytes >= state.limit_bytes,
         "near_limit": near_limit,
     })
+}
+
+/// 读账失败时的降级块：limit 用 Meta 权威值，`used_bytes` 留 0 并显式标
+/// `degraded: true`。不静默填 0 是因为复用同一预留的幂等 create 可能已有
+/// 数据，把 `usage_ratio` 报成 0 会让调用方误读成空 workspace；有了标记，
+/// 调用方才能判断这块数字不可信。
+fn degraded_quota_json(limit_bytes: u64) -> Value {
+    let mut block = quota_json(QuotaState {
+        limit_bytes,
+        used_bytes: 0,
+    });
+    block["degraded"] = json!(true);
+    block
 }
 
 #[derive(Deserialize)]
