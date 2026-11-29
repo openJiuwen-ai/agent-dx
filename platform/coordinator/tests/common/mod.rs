@@ -9,9 +9,13 @@ pub struct Redis {
     child: Option<Child>,
     pub url: String,
     binary: PathBuf,
+    appendfsync: &'static str,
 }
 impl Redis {
     pub async fn new() -> Self {
+        Self::with_appendfsync("always").await
+    }
+    pub(super) async fn with_appendfsync(appendfsync: &'static str) -> Self {
         let binary = std::env::var_os("ADX_TEST_REDIS_SERVER")
             .expect("set ADX_TEST_REDIS_SERVER to an actual redis-server executable")
             .into();
@@ -26,6 +30,7 @@ impl Redis {
             child: None,
             url,
             binary,
+            appendfsync,
         };
         redis.start().await;
         redis
@@ -44,7 +49,7 @@ impl Redis {
                     "--appendonly",
                     "yes",
                     "--appendfsync",
-                    "always",
+                    self.appendfsync,
                     "--daemonize",
                     "no",
                 ])

@@ -41,6 +41,14 @@ use adx_core::{
 };
 use std::time::Duration;
 
+impl common::Redis {
+    /// Online lease tests keep Redis running and compare deadlines to Redis TIME.
+    /// Keep AOF enabled without charging each reply for a shared disk fsync.
+    async fn for_online_lease() -> Self {
+        Self::with_appendfsync("everysec").await
+    }
+}
+
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         envd: None,

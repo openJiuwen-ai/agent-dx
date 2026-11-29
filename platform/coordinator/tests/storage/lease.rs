@@ -11,7 +11,7 @@ fn lease(redis: &Redis) -> CoordinatorLease {
 
 #[tokio::test]
 async fn two_instances_compete_and_only_the_holder_renews() {
-    let redis = Redis::new().await;
+    let redis = Redis::for_online_lease().await;
     let a = lease(&redis);
     let b = lease(&redis);
 
@@ -72,7 +72,7 @@ async fn two_instances_compete_and_only_the_holder_renews() {
 
 #[tokio::test]
 async fn an_expired_lease_can_be_reacquired_but_not_resurrected_by_its_holder() {
-    let redis = Redis::new().await;
+    let redis = Redis::for_online_lease().await;
     let a = lease(&redis);
     let b = lease(&redis);
 
@@ -118,7 +118,7 @@ async fn an_expired_lease_can_be_reacquired_but_not_resurrected_by_its_holder() 
 
 #[tokio::test]
 async fn the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup() {
-    let redis = Redis::new().await;
+    let redis = Redis::for_online_lease().await;
     let a = lease(&redis);
     let b = lease(&redis);
 
@@ -175,7 +175,7 @@ async fn holder_and_lease_bounds_are_validated() {
 
 #[tokio::test]
 async fn supervision_renews_until_stopped_and_keeps_the_lease_alive() {
-    let redis = Redis::new().await;
+    let redis = Redis::for_online_lease().await;
     let a = lease(&redis);
 
     // A 150ms lease expires without renewal; supervised renewal keeps it
@@ -215,7 +215,7 @@ async fn supervision_renews_until_stopped_and_keeps_the_lease_alive() {
 
 #[tokio::test]
 async fn supervision_reports_a_definitive_loss_immediately() {
-    let redis = Redis::new().await;
+    let redis = Redis::for_online_lease().await;
     let a = lease(&redis);
 
     assert!(a
@@ -293,7 +293,7 @@ async fn supervision_retries_unavailability_within_the_lease_budget_then_stops()
 
 #[tokio::test]
 async fn successful_acquire_and_renew_stamp_the_metrics_gauges() {
-    let redis = Redis::new().await;
+    let redis = Redis::for_online_lease().await;
     let lease = lease(&redis);
     let (before_ms, _) = lease.stamps();
     assert_eq!(before_ms, 0, "a fresh lease has never renewed");
