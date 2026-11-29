@@ -83,6 +83,11 @@ the available operation/instance identities. Clients must follow those fields
 instead of inferring retry safety from HTTP status or message text. See the
 [management-plane error contract](../../../platform/api/http/error-contract.md).
 
+Create requests may include `env.ADX_TOKEN`; its value is passed to the workload.
+The request identity and tenant are still determined by API-key authentication.
+Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
+`INVALID_ARGUMENT` (`reserved environment key`).
+
 ## Routes
 
 | Operation | Method and path | Request body | Decoded successful `data` |

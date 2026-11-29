@@ -89,3 +89,56 @@ fn runtime_waits_for_seed_then_refreshes_environment() {
     );
     drop(seed);
 }
+
+#[test]
+fn workload_receives_adx_token_without_runtime_control_variables() {
+    for inherit_image in [false, true] {
+        let temp = tempfile::tempdir().expect("create workload directory");
+        let marker = temp.path().join("token-check");
+        let log_path = temp.path().join("execd.log");
+        let log = std::fs::File::create(&log_path).expect("create Execd log");
+        let args = vec![
+            "/bin/sh".to_owned(),
+            "-c".to_owned(),
+            "test \"$ADX_TOKEN\" = application-token && test -z \"${ADX_RUNTIME_CONTROL_TOKEN+x}\" && test -z \"${ADX_TOKEN_EXTRA+x}\" && printf passed > \"$1\"".to_owned(),
+            "token-check".to_owned(),
+            marker.to_string_lossy().into_owned(),
+        ];
+        let mut command = Command::new(env!("CARGO_BIN_EXE_adx-execd"));
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("EXECD_HTTP_ONLY", "1")
+            .env("EXECD_HTTP_PORT", "0")
+            .env("ADX_TOKEN", "application-token")
+            .env("ADX_RUNTIME_CONTROL_TOKEN", "control-token")
+            .env("ADX_TOKEN_EXTRA", "reserved")
+            .stdout(Stdio::from(log.try_clone().expect("clone log")))
+            .stderr(Stdio::from(log));
+        if inherit_image {
+            let config = temp.path().join("process.json");
+            std::fs::write(
+                &config,
+                serde_json::json!({"version":1,"args":args,"cwd":"/","user":""}).to_string(),
+            )
+            .expect("write image process");
+            command.env("ADX_IMAGE_PROCESS_CONFIG", config);
+        } else {
+            command.env(
+                "ADX_WORKLOAD_PROCESS",
+                serde_json::json!({"commands":[args]}).to_string(),
+            );
+        }
+        let _child = ChildGuard(command.spawn().expect("start Execd workload"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !marker.exists() {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).ok().as_deref(),
+            Some("passed"),
+            "workload token check failed (inherit_image={inherit_image}): {}",
+            std::fs::read_to_string(&log_path).unwrap_or_default()
+        );
+    }
+}

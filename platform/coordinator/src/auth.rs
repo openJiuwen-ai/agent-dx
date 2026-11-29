@@ -141,6 +141,7 @@ impl AuthRpc {
     }
     /// Handover admission gate for credential writes; same contract as
     /// `CoordinatorRpc::admission`.
+    #[allow(clippy::result_large_err)] // Preserve tonic Status at the RPC admission boundary.
     fn admission(&self) -> std::result::Result<(), Status> {
         if *self.draining.borrow() {
             Err(not_accepted(

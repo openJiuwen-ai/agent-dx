@@ -651,6 +651,7 @@ impl CoordinatorRpc {
     /// declare a recovered node that never re-registered lost;
     /// `unconfirmed_retention` is the hard cap on retaining its ownership,
     /// measured from process start. Both bound the relay-01 retention state.
+    #[allow(clippy::too_many_arguments)] // Keep explicit runtime dependencies and recovery limits at construction.
     pub async fn with_node_recovery_limits(
         session: Session,
         placement: Placement,
@@ -674,6 +675,7 @@ impl CoordinatorRpc {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)] // Shared constructor receives the same runtime and recovery settings.
     async fn with_heartbeat_timeout_inner(
         session: Session,
         placement: Placement,

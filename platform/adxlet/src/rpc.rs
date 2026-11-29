@@ -31,6 +31,7 @@ pub struct NodeRpc {
 impl NodeRpc {
     /// Reject commands from a Coordinator primary this node has already seen
     /// superseded by a higher epoch (late command from a deposed primary).
+    #[allow(clippy::result_large_err)] // Preserve tonic Status at the RPC fencing boundary.
     fn fence_coordinator_epoch(&self, epoch: u64) -> std::result::Result<(), Status> {
         match self.manager.fence_coordinator_epoch(epoch) {
             EpochFence::Accepted(_) => Ok(()),

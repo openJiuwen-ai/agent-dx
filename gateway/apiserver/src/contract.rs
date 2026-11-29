@@ -749,10 +749,11 @@ pub fn create_spec_with_environment(
         return Err(invalid("limits cannot be negative"));
     }
     let policy = affinities(r.affinities, r.labels)?;
-    if r.env
-        .keys()
-        .any(|k| k.starts_with("ADX_") || k == "EXECD_HTTP_TOKEN" || k.starts_with("EXECD_TUNNEL_"))
-    {
+    if r.env.keys().any(|k| {
+        (k.starts_with("ADX_") && k != "ADX_TOKEN")
+            || k == "EXECD_HTTP_TOKEN"
+            || k.starts_with("EXECD_TUNNEL_")
+    }) {
         return Err(invalid("reserved environment key"));
     }
     let restart = r

@@ -13,6 +13,9 @@ info:
     Lifecycle responses use an envelope whose `data` member is base64-encoded
     JSON. Resource discovery returns its typed JSON document directly. Create
     can return Server-Sent Events when requested by the client.
+    Environment creation accepts env.ADX_TOKEN for the workload. API-key
+    authentication determines the request identity and tenant. Other reserved
+    environment keys are rejected.
 servers:
   - url: https://{address}
     variables:
