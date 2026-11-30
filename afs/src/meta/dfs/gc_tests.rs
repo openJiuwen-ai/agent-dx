@@ -3113,6 +3113,105 @@ async fn rw_contract_acquire_losing_its_registered_head_restarts_before_grant() 
     .expect("acquire transaction deadline");
 }
 
+fn rw_local_lease(node: &str, session: &str, expires_at_unix_ms: u64) -> WriteLease {
+    WriteLease {
+        inode_id: InodeId::new("i"),
+        owner_node_id: node.into(),
+        owner_session_id: session.into(),
+        lease_epoch: 17,
+        expires_at_unix_ms,
+    }
+}
+
+#[tokio::test]
+async fn rw_contract_renewal_refreshes_only_the_near_expiry_local_owner() {
+    // A successful test finishes before even the shortest seeded lease expires.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        for (node, session, remaining_ms, extend) in [
+            ("peer", "peer-session", 4_500, false),
+            ("n", "different-session", 4_500, false),
+            ("n", "s", 60_000, false),
+            ("n", "s", 4_500, true),
+        ] {
+            let now = now_unix_ms();
+            let previous = rw_local_lease(node, session, now + remaining_ms);
+            let mut entities = rw_versioned("v1");
+            entities.extend([rw_name("i"), MetaEntity::DfsWriteLease(previous.clone())]);
+            let (store, _) = seeded_store(entities).await;
+            let service = DfsService::new(store.clone());
+            report_no_readers(&service).await;
+            let (opened, lease) = rw_named_open(&service, "refresh").await.unwrap().unwrap();
+            assert!(opened.registered);
+            assert_eq!(lease.lease_epoch, previous.lease_epoch);
+            assert_eq!(lease.owner_node_id, node);
+            assert_eq!(lease.owner_session_id, session);
+            if extend {
+                assert!(
+                    lease.expires_at_unix_ms >= now + 30_000,
+                    "combined open must return a fresh local lease without another OpenWrite"
+                );
+            } else {
+                assert_eq!(
+                    lease, previous,
+                    "leave foreign or sufficiently fresh leases alone"
+                );
+            }
+            let stored = store
+                .read(MetaRead::DfsWriteLease(InodeId::new("i")))
+                .await
+                .unwrap()
+                .entity;
+            assert_eq!(stored, Some(MetaEntity::DfsWriteLease(lease.clone())));
+            let (_, replay) = rw_named_open(&service, "refresh").await.unwrap().unwrap();
+            assert_eq!(replay, lease, "retry must not extend a second time");
+            rw_assert_protected(&service, "v1").await;
+        }
+    })
+    .await
+    .expect("same-owner renewal deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_renewal_losing_head_and_owner_cannot_extend_an_obsolete_lease() {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let previous = rw_local_lease("n", "s", now_unix_ms() + 4_500);
+        let mut entities = rw_versioned("v1");
+        entities.extend([rw_name("i"), MetaEntity::DfsWriteLease(previous)]);
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let replacement = rw_local_lease("peer", "peer-session", now_unix_ms() + 60_000);
+        service.set_rw_acquire_hook(Some(Arc::new({
+            let replacement = replacement.clone();
+            let store = store.clone();
+            move || {
+                let store = store.clone();
+                let lease = replacement.clone();
+                Box::pin(async move {
+                    let mut moved = rw_versioned("v2");
+                    moved.push(MetaEntity::DfsWriteLease(lease));
+                    put_entities(&store, "replace-before-renewal", moved).await;
+                })
+            }
+        })));
+        let (opened, lease) = rw_named_open(&service, "renew-race")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lease, replacement,
+            "losing renewal must return the new owner"
+        );
+        assert_eq!(
+            opened.inode.unwrap().head_version,
+            Some(FileVersionId::new("v2"))
+        );
+        rw_assert_protected(&service, "v2").await;
+    })
+    .await
+    .expect("replacement during conditional renewal deadline");
+}
+
 #[tokio::test]
 async fn rw_contract_replayed_resolve_cannot_remove_the_delivered_pin() {
     tokio::time::timeout(RW_LIMIT, async {
