@@ -84,6 +84,8 @@ struct Config {
     placement: String,
     rpc_timeout_seconds: u64,
     tls: TlsFiles,
+    #[serde(default)]
+    unauthenticated_tenant: Option<String>,
     bootstrap_credentials: Vec<Bootstrap>,
 }
 fn default_node_retention() -> u64 {
@@ -176,6 +178,13 @@ where
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _logging_guard = adx_observability::logging::init("adx-coordinator", false)?;
     let mut config: Config = read_config()?;
+    if config
+        .unauthenticated_tenant
+        .as_ref()
+        .is_some_and(|tenant| tenant.trim().is_empty())
+    {
+        return Err("unauthenticated_tenant must be nonempty".into());
+    }
     resolve_advertised_address(&mut config.advertised_address, config.listen.port())?;
     if config.node_retention_seconds == 0
         || config.heartbeat_timeout_seconds == 0
@@ -389,7 +398,9 @@ async fn run_primary(
             tenants.push(entry);
         }
     }
-    session.reconcile_administrators(&administrators).await?;
+    if config.unauthenticated_tenant.is_none() {
+        session.reconcile_administrators(&administrators).await?;
+    }
     for (key, credential) in tenants {
         session.bootstrap_credential(&key, &credential).await?;
     }

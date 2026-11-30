@@ -91,6 +91,12 @@ pub struct Config {
     pub persist_local_claim: bool,
     #[serde(default)]
     pub loopback_http: bool,
+    /// Explicit HTTP listener; user authentication is configured independently.
+    #[serde(default)]
+    pub allow_http_credentials: bool,
+    /// Trusted single-tenant deployment: all requests use this tenant with administrator access.
+    #[serde(default)]
+    pub unauthenticated_tenant: Option<String>,
     #[serde(default)]
     pub coordinator_address: String,
     pub discovery: Option<Discovery>,
@@ -125,6 +131,13 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self
+            .unauthenticated_tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant.trim().is_empty())
+        {
+            return Err("unauthenticated_tenant must be nonempty".into());
+        }
         if let Some(e2b) = &self.e2b {
             if let Err(error) = e2b.validate(self.runtime_profile.as_ref()) {
                 return Err(error.message.into());

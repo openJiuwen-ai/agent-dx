@@ -1,5 +1,8 @@
 """Command-line entry point for remote ADX administration."""
 
+# CLI tables, JSON output and errors intentionally use stdout/stderr.
+# ruff: noqa: T201
+
 import argparse
 import json
 import os
@@ -28,7 +31,7 @@ def build_parser(environ: Mapping[str, str] | None = None) -> argparse.ArgumentP
         "--endpoint",
         default=values.get("ADX_ENDPOINT"),
         required="ADX_ENDPOINT" not in values,
-        help="public ADX HTTPS origin (env: ADX_ENDPOINT)",
+        help="public ADX origin (env: ADX_ENDPOINT)",
     )
     parser.add_argument(
         "--ca",
@@ -40,7 +43,6 @@ def build_parser(environ: Mapping[str, str] | None = None) -> argparse.ArgumentP
         "--token-file",
         type=Path,
         default=values.get("ADX_ADMIN_TOKEN_FILE"),
-        required="ADX_ADMIN_TOKEN_FILE" not in values,
         help="administrator API Key file (env: ADX_ADMIN_TOKEN_FILE)",
     )
     parser.add_argument(
@@ -59,6 +61,11 @@ def build_parser(environ: Mapping[str, str] | None = None) -> argparse.ArgumentP
         default=float(values.get("ADX_ADMIN_TIMEOUT_SECONDS", "30")),
     )
     parser.add_argument("--allow-loopback-http", action="store_true")
+    parser.add_argument(
+        "--allow-http-credentials",
+        action="store_true",
+        help="allow administrator credentials over HTTP on a deployment-controlled network",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
     key = commands.add_parser("key", help="manage tenant API Keys")
     key_commands = key.add_subparsers(dest="key_command", required=True)
@@ -86,14 +93,16 @@ def run(
     environ: Mapping[str, str] | None = None,
     stdout: TextIO = sys.stdout,
 ) -> int:
-    options = build_parser(environ).parse_args(arguments)
-    token = read_token(Path(options.token_file))
+    parser = build_parser(environ)
+    options = parser.parse_args(arguments)
+    token = read_token(Path(options.token_file)) if options.token_file else ""
     client_options = ClientOptions(
         endpoint=options.endpoint,
         token=token,
         timeout_seconds=options.timeout_seconds,
         ca_file=options.ca_file,
         allow_loopback_http=options.allow_loopback_http,
+        allow_http_credentials=options.allow_http_credentials,
         verify_tls=options.verify_tls,
     )
     with AdminClient(client_options) as client:

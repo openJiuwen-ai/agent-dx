@@ -11,7 +11,7 @@ from these environment variables::
 
     ADX_SERVER_ADDRESS   host:port of the primary service entry (required)
     ADX_GATEWAY_ADDRESS  optional gateway for tunnel/port-forward traffic
-    ADX_TOKEN            JWT used by both entries (required)
+    ADX_TOKEN            optional API Key used by both entries; authentication is enforced by the server
 
 Response format:
 - Frontend control requests use the existing raw ``X-Auth`` contract.
@@ -291,7 +291,8 @@ class EnvironmentClient:
         self._require_capability("tunnel-http-timeout-v1", "tunnel HTTP timeouts")
 
     def _require_capability(self, name: str, description: str) -> None:
-        response = self._http.get(f"{self._base}/capabilities", headers={"X-Auth": self._token}, timeout=10)
+        headers = {"X-Auth": self._token} if self._token else {}
+        response = self._http.get(f"{self._base}/capabilities", headers=headers, timeout=10)
         if response.status_code in (404, 405, 501):
             raise EnvironmentError(
                 f"server does not support {description}", code="UNSUPPORTED", retry="never", outcome="not_started"

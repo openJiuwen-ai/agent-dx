@@ -13,9 +13,7 @@ def read_token(path: Path) -> str:
         raise InvalidInput(
             f"administrator Key file {path} must have mode 0600 or stricter"
         )
-    token = path.read_text(encoding="utf-8").strip()
-    _validate_secret(token, "administrator API Key")
-    return token
+    return path.read_text(encoding="utf-8").strip()
 
 
 def write_secret(path: Path, secret: str) -> None:

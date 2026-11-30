@@ -255,6 +255,10 @@ struct ProfileDeployment {
     #[serde(default)]
     internal_security: Option<adx_protocol::auth::SecurityMode>,
     #[serde(default)]
+    ingress_http_listen: Option<std::net::SocketAddr>,
+    #[serde(default)]
+    unauthenticated_tenant: Option<String>,
+    #[serde(default)]
     package_dir: Option<PathBuf>,
     #[serde(default)]
     state_dir: Option<PathBuf>,
@@ -934,7 +938,12 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             if service.role == Role::ApiServer {
                 config.insert("internal_security".into(), serde_json::json!("network"));
                 // Certificate/key can still serve a separately configured public API listener.
-                if config.get("loopback_http").and_then(Value::as_bool) == Some(true) {
+                if config.get("loopback_http").and_then(Value::as_bool) == Some(true)
+                    || config
+                        .get("allow_http_credentials")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                {
                     for key in ["ca", "certificate", "private_key", "server_name"] {
                         config.remove(key);
                     }
@@ -955,6 +964,46 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
                         && !key.starts_with("ADX_DATA_PLANE_RELAY_TLS_")
                         && key != "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA"
                 });
+            }
+        }
+    }
+    if let Some(listen) = input.ingress_http_listen {
+        let ingress = deployment
+            .services
+            .iter_mut()
+            .find(|service| service.role == Role::Ingress)
+            .ok_or("ingress_http_listen requires an Ingress role")?;
+        ingress.env.insert(
+            "ADX_DATA_PLANE_INGRESS_LISTENERS".into(),
+            serde_json::json!([
+                {"listen":listen,"tls":false,"allow_http_credentials":true}
+            ])
+            .to_string(),
+        );
+        for key in [
+            "ADX_DATA_PLANE_INGRESS_TLS_CERT",
+            "ADX_DATA_PLANE_INGRESS_TLS_KEY",
+            "ADX_DATA_PLANE_INGRESS_TLS_BIND",
+        ] {
+            ingress.env.remove(key);
+        }
+    }
+    if let Some(tenant) = input.unauthenticated_tenant {
+        if tenant.trim().is_empty() {
+            return Err("unauthenticated_tenant must be nonempty".into());
+        }
+        for service in &mut deployment.services {
+            let Some(config) = service.config.as_object_mut() else {
+                continue;
+            };
+            if matches!(
+                service.role,
+                Role::ApiServer | Role::Ingress | Role::Coordinator
+            ) {
+                config.insert("unauthenticated_tenant".into(), serde_json::json!(tenant));
+            }
+            if service.role == Role::Coordinator {
+                config.insert("bootstrap_credentials".into(), serde_json::json!([]));
             }
         }
     }

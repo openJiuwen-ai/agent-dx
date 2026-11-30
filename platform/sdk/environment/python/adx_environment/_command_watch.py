@@ -203,7 +203,7 @@ class _CommandWaitManager:
                 token = self._connection.resolved_token()
                 async with ws_client.connect(
                     uri,
-                    additional_headers={"Authorization": f"Bearer {token}", "X-Auth": token},
+                    additional_headers={"Authorization": f"Bearer {token}", "X-Auth": token} if token else {},
                     ssl=ssl_context,
                     ping_interval=20,
                     ping_timeout=10,

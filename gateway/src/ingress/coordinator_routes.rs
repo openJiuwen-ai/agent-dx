@@ -410,6 +410,9 @@ mod route_consumer_tests {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlConfig {
+    /// Fixed public request tenant for a trusted deployment without API Key authentication.
+    #[serde(default)]
+    pub unauthenticated_tenant: Option<String>,
     pub redis_url: String,
     pub namespace: String,
     pub tls: TlsFiles,

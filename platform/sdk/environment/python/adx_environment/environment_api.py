@@ -1006,7 +1006,7 @@ class Environment:
         binding in optional mode, pass the returned mapping to the HTTP client.
         """
         token = self._client.token
-        return {"Authorization": f"Bearer {token}", "X-Auth": token}
+        return {"Authorization": f"Bearer {token}", "X-Auth": token} if token else {}
 
     # ── reverse tunnel ──────────────────────────────────────────────────
 
