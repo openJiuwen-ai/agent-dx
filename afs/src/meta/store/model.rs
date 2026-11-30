@@ -158,7 +158,14 @@ pub struct RootRecord {
     /// 该 workspace 代际的磁盘硬配额上限（字节）。`None` 表示未启用配
     /// 额；projid 由 `root_epoch` 派生（`PROJECT_ID_BASE + root_epoch - 1`），
     /// 因此本记录即 Meta 持久化的 workspace → {projid, limit} 映射的
-    /// source of truth。`serde(default)` 容忍不含该字段的旧数据。
+    /// source of truth。
+    ///
+    /// 加这个字段改变了 `RootRecord` 的 postcard 编码，因此
+    /// `META_STATE_IMAGE` 5→6、`META_RECORD_DECISION` 4→5。`serde(default)`
+    /// **不提供**对旧数据的兼容：postcard 是紧凑二进制格式，不带字段名，
+    /// 字段追加在中间时旧字节会被解析成错位的后续字段，缺字节时直接报
+    /// "Hit the end of buffer"。版本号才是唯一的防护——`log.rs` 在反序列化
+    /// 之前比对 schema，旧数据一律以 `STORAGE_FORMAT_INCOMPATIBLE` 拒绝。
     #[serde(default)]
     pub quota_limit_bytes: Option<u64>,
     /// Address the home node advertises for its NFS export.
