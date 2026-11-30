@@ -653,7 +653,7 @@ impl DistributedFs {
                 .retirement_cursor
                 .fetch_add(1, Ordering::Relaxed);
             let observed = crate::node::call_deadline::within(deadline, || {
-                self.meta.get_inode(&inode_id).and_then(|inode| {
+                self.get_head(&inode_id).and_then(|inode| {
                     let inode = self.validate_inode(inode)?;
                     if inode.inode_id != inode_id {
                         return Err(unavailable(
@@ -1154,29 +1154,35 @@ impl DistributedFs {
         let state = state
             .lock()
             .map_err(|_| unavailable("DFS inode write state is poisoned"))?;
+        Self::attributes_with_write_state(attributes(observed, 0, 0), &state)
+    }
+
+    pub(super) fn attributes_with_write_state(
+        mut attr: FileAttributes,
+        state: &InodeWriteState,
+    ) -> Result<FileAttributes> {
         let frozen = state
             .in_flight
             .as_ref()
             .and_then(InFlightCommit::dirty_extents);
-        let blocks = allocated_blocks(
+        attr.size = state.logical_length;
+        attr.blocks = allocated_blocks(
             &state.base_layout,
-            state.logical_length,
+            attr.size,
             frozen.as_ref(),
             &state.dirty_extents,
         )?;
-        let mut view = observed.clone();
         if state.metadata_dirty {
-            view.attributes.atime_unix_ms = state.inode.attributes.atime_unix_ms;
-            view.attributes.mtime_unix_ms = state.inode.attributes.mtime_unix_ms;
-            view.attributes.ctime_unix_ms = view
-                .attributes
-                .ctime_unix_ms
-                .max(state.inode.attributes.ctime_unix_ms);
+            attr.atime = unix_ms(state.inode.attributes.atime_unix_ms);
+            attr.mtime = unix_ms(state.inode.attributes.mtime_unix_ms);
+            attr.ctime = attr
+                .ctime
+                .max(unix_ms(state.inode.attributes.ctime_unix_ms));
         }
         if state.kill_suidgid_dirty {
-            view.attributes.mode = state.inode.attributes.mode;
+            attr.mode = state.inode.attributes.mode;
         }
-        Ok(attributes(&view, state.logical_length, blocks))
+        Ok(attr)
     }
 
     pub(super) fn clear_kernel_write_privileges(mode: u32) -> u32 {

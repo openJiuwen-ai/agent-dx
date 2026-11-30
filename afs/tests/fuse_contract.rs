@@ -1184,6 +1184,14 @@ fn dfs_pinned_handle_fstat_matches_the_bytes_it_reads() {
         bytes.len() as u64,
         "fstat and pinned reads disagree"
     );
+
+    // A newer, shorter head must not truncate this open view, even after a path stat.
+    backend.publish("fstat-short-head", vec![b's'; 8]);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), old.len() as u64);
+    assert_eq!(file.metadata().unwrap().len(), old.len() as u64);
+    let mut last = [0];
+    file.read_exact_at(&mut last, old.len() as u64 - 1).unwrap();
+    assert_eq!(last, [b'o']);
 }
 
 #[test]

@@ -15,6 +15,8 @@ use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 pub const DEFAULT_DFS_KERNEL_CACHE_TTL_MS: u64 = 1_000;
 /// Largest accepted `dfs_kernel_cache_ttl_ms`.
 pub const MAX_DFS_KERNEL_CACHE_TTL_MS: u64 = 60_000;
+/// Node-side freshness window for handle-less DFS attributes.
+pub const DEFAULT_DFS_ATTR_COALESCE_MS: u64 = 100;
 
 mod common;
 mod cross;
@@ -555,6 +557,9 @@ pub struct Cli {
     /// 1000; 0 disables kernel caching of names and attributes).
     #[arg(long)]
     pub dfs_kernel_cache_ttl_ms: Option<u64>,
+    /// Reuse observed head attributes for handle-less getattr (0..=1000 ms; 0 disables).
+    #[arg(long)]
+    pub dfs_attr_coalesce_ms: Option<u64>,
     /// Filesystem-wide immutable DFS replica target count. Applied by Meta at initialization.
     #[arg(long)]
     pub dfs_desired_copies: Option<u16>,
@@ -733,6 +738,7 @@ struct FileConfig {
     dfs_scrub_start_delay_seconds: Option<u64>,
     dfs_scrub_round_interval_seconds: Option<u64>,
     dfs_kernel_cache_ttl_ms: Option<u64>,
+    dfs_attr_coalesce_ms: Option<u64>,
     dfs_external_backend: Option<DfsExternalBackendConfig>,
     dfs_peer_cache: Option<DfsPeerCacheConfig>,
     dfs_write_buffer_idle_bytes: Option<u64>,
@@ -894,6 +900,7 @@ pub struct Config {
     pub dfs_scrub_start_delay_seconds: u64,
     pub dfs_scrub_round_interval_seconds: u64,
     pub dfs_kernel_cache_ttl_ms: u64,
+    pub dfs_attr_coalesce_ms: u64,
     pub dfs_external_backend: Option<DfsExternalBackendConfig>,
     pub dfs_peer_cache: Option<DfsPeerCacheConfig>,
     /// Reusable idle write-body capacity only, not a live-body quota.
@@ -1124,6 +1131,7 @@ impl Config {
             dfs_scrub_start_delay_seconds: tuning.dfs_scrub_start_delay_seconds,
             dfs_scrub_round_interval_seconds: tuning.dfs_scrub_round_interval_seconds,
             dfs_kernel_cache_ttl_ms: tuning.dfs_kernel_cache_ttl_ms,
+            dfs_attr_coalesce_ms: tuning.dfs_attr_coalesce_ms,
             dfs_external_backend: file
                 .dfs_external_backend
                 .map(DfsExternalBackendConfig::with_defaults),

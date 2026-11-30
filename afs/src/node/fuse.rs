@@ -1419,6 +1419,7 @@ impl Filesystem for AfsFuse {
                         // on its way into the kernel with an older, longer
                         // size; invalidating the attributes advances the
                         // kernel's attr_version so that reply is discarded.
+                        backend.page_cache_version_changed(inode);
                         mount_policy.page_cache_version_changed(ino);
                     }
                     afs_logging::info!("dfs.fuse_cache_open"; "ino" => ino, "fh" => fh, "versioned_read" => versioned_read, "cached" => !reply_flags.contains(DIRECT_IO), "keep_cache" => keep);

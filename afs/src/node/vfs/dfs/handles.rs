@@ -507,6 +507,9 @@ impl DistributedFs {
             .map_err(|_| unavailable("DFS handle state is poisoned"))?
             .write_session
             .clone();
+        let _invalidate = session
+            .as_ref()
+            .map(|_| self.attr_cache.mutation(Some(&removed.inode_id)));
         let undelivered = match session {
             Some(session) if session.remote.is_some() => {
                 self.close_remote_write_session(&removed.inode_id, &session)?;
@@ -795,7 +798,7 @@ impl DistributedFs {
         inode_id: &InodeId,
         version: &FileVersionId,
     ) -> Result<Option<InodeRecord>> {
-        let inode = self.validate_inode(self.meta.get_inode(inode_id)?)?;
+        let inode = self.validate_inode(self.get_head(inode_id)?)?;
         Ok((inode.head_version.as_ref() == Some(version)).then_some(inode))
     }
 

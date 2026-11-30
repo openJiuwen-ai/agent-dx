@@ -951,3 +951,30 @@ fn fresh_readonly_open_preserves_inflight_commit_after_external_commit() {
     fs.release(&context(), reader).unwrap();
     fs.release(&context(), created.handle).unwrap();
 }
+
+#[test]
+fn lookup_of_new_head_refreshes_a_retained_clean_writer_on_getattr() {
+    let (_temp, meta, fs) = test_fs();
+    let root = fs.root_inode();
+    let name = OsStr::new("changed-after-close");
+    let created = fs
+        .create(&context(), root, name, 0o640, libc::O_RDWR)
+        .unwrap();
+    fs.write(&context(), created.handle, 0, b"original")
+        .unwrap();
+    fs.fsync(&context(), created.handle, SyncMode::Full)
+        .unwrap();
+    fs.release(&context(), created.handle).unwrap();
+    let id = meta.inode.lock().unwrap().inode_id.clone();
+    let retained = fs.write_state(&id).unwrap().unwrap();
+    assert_eq!(retained.lock().unwrap().logical_length, 8);
+    let version = meta.publish_external_version(3);
+    fs.lookup(&context(), root, name).unwrap();
+    assert_eq!(
+        fs.getattr(&context(), created.entry.inode, None)
+            .unwrap()
+            .size,
+        3
+    );
+    assert_eq!(retained.lock().unwrap().inode.head_version, Some(version));
+}

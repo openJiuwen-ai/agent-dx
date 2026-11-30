@@ -1122,9 +1122,11 @@ flush、fsync及release仍为排他屏障，后续READ不能越过。OwnerFs、S
 官方fuser默认协商buffered异步READ；本次没有额外启用ASYNC_DIO，不能将并发单测
 外推为O_DIRECT单流或整体E2E提速。
 
+Node 对无句柄 getattr 最多复用 65,536 个 inode 的近期 head 属性。窗口由 `dfs_attr_coalesce_ms` 指定，默认 100 毫秒，0 表示关闭。Lookup、GetInode 和 OpenFileRead 的观察以请求开始时间为窗口起点。本地写、关闭写句柄、名字变更和页缓存版本切换使相关观察失效。属性表保存 POSIX 属性和版本号，挂载内的写入仍按当前脏数据计算大小。带句柄的 getattr 继续使用原来的版本与授权路径。已有原生只读句柄的 inode 需要检查 Meta 拒绝，内核缓存属性的目录也继续查询 Meta。
+
 DFS普通I/O沿用cached write-through，不启用writeback。内核目录项TTL（所有类型）与目录属性TTL由
 `dfs_kernel_cache_ttl_ms`决定（默认1000毫秒，0为不缓存），负查找不缓存；**普通文件、符号链接与特殊文件的
-属性不缓存**：不带文件句柄的stat只能按head版本回答，而每个打开的句柄读它打开时固定的版本，内核却按inode
+内核属性 TTL 为 0**：不带文件句柄的stat只能按head版本回答，而每个打开的句柄读它打开时固定的版本，内核却按inode
 共享一个`i_size`——缓存head长度会让固定版本句柄的READ短读、页缓存补零；属性不缓存时读路径会带句柄刷新
 长度（与不缓存时相同）。同一inode同一时间只有一个固定版本进入页缓存（`ActiveCachedViews`，版本不同的
 后来者走direct_io）；该版本有句柄打开期间，LOOKUP、GETATTR（带或不带句柄）、LINK与不改长度的SETATTR回复里的

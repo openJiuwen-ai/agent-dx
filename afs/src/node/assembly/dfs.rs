@@ -430,6 +430,7 @@ impl DfsAssembly {
         .with_gc_references(gc_references)
         .with_read_sharing(share)
         .with_remote_owner_factory(remote_factory)
+        .with_attr_coalesce_window(Duration::from_millis(cfg.dfs_attr_coalesce_ms))
         .with_version_cache_capacity(cfg.dfs_version_cache_entries)
         .with_version_cache_bytes(cfg.dfs_version_cache_bytes)
         .with_write_buffer_pool(dfs_write_buffers.clone())

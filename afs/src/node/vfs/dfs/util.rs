@@ -121,7 +121,7 @@ pub(super) fn file_attributes_from_owner_attr(
 
 pub(super) use crate::clock::now_unix_ms;
 
-fn unix_ms(value: u64) -> SystemTime {
+pub(super) fn unix_ms(value: u64) -> SystemTime {
     UNIX_EPOCH + std::time::Duration::from_millis(value)
 }
 

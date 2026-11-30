@@ -117,6 +117,9 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Discard a backend attribute observation when FUSE switches its cached version.
+    fn page_cache_version_changed(&self, _inode: types::BackendInode) {}
+
     /// Local capability query after a successful fresh open. `None` requires
     /// discarding pages; implementations must not perform RPCs from this hook.
     fn page_cache_identity(&self, _handle: types::FileHandle) -> Option<PageCacheIdentity> {

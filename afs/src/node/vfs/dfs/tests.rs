@@ -1932,3 +1932,190 @@ mod view_references;
 mod write_pipeline_ops;
 mod write_semantics;
 mod write_state;
+
+#[test]
+fn t1_lookup_then_getattr_reuses_the_same_attributes() {
+    let (_temp, meta, fs) = test_fs();
+    let entry = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let before = meta.get_inode_call_count();
+    let attr = fs.getattr(&context(), entry.inode, None).unwrap();
+    assert_eq!(attr, entry.attributes);
+    assert_eq!(
+        meta.get_inode_call_count() - before,
+        0,
+        "unexpected GetInode after Lookup"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn t2_t4_remote_head_change_visible_when_lookup_window_expires() {
+    let (_temp, meta, fs) = test_fs();
+    let entry = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let before = meta.get_inode_call_count();
+    meta.publish_external_version(8192);
+    tokio::time::advance(Duration::from_millis(99)).await;
+    assert_eq!(
+        fs.getattr(&context(), entry.inode, None).unwrap(),
+        entry.attributes
+    );
+    assert_eq!(meta.get_inode_call_count(), before);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(
+        fs.getattr(&context(), entry.inode, None).unwrap().size,
+        8192
+    );
+    assert_eq!(meta.get_inode_call_count(), before + 1);
+}
+
+#[test]
+fn t3_local_mutations_force_the_next_getattr_to_refresh() {
+    let (_temp, meta, fs) = test_fs();
+    let root = fs.root_inode();
+    let name = OsStr::new("file");
+    let inode = fs.lookup(&context(), root, name).unwrap().inode;
+    let writer = fs.open(&context(), inode, libc::O_RDWR).unwrap();
+    let warm = || {
+        fs.lookup(&context(), root, name).unwrap();
+        let before = meta.get_inode_call_count();
+        fs.getattr(&context(), inode, None).unwrap();
+        assert_eq!(
+            meta.get_inode_call_count(),
+            before,
+            "expected warm attribute cache"
+        );
+    };
+    let refresh = || {
+        let before = meta.get_inode_call_count();
+        let attr = fs.getattr(&context(), inode, None).unwrap();
+        assert_eq!(
+            meta.get_inode_call_count(),
+            before + 1,
+            "local mutation must invalidate"
+        );
+        attr
+    };
+    warm();
+    fs.write(&context(), writer, 0, b"content").unwrap();
+    assert_eq!(refresh().size, 7);
+    warm();
+    fs.setattr(
+        &context(),
+        inode,
+        Some(writer),
+        &AttributeChange {
+            size: Some(3),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(refresh().size, 3);
+    warm();
+    fs.release(&context(), writer).unwrap();
+    assert_eq!(refresh().size, 3);
+    warm();
+    fs.setattr(
+        &context(),
+        inode,
+        None,
+        &AttributeChange {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(refresh().mode & 0o777, 0o600);
+    warm();
+    fs.rename(
+        &context(),
+        root,
+        name,
+        root,
+        OsStr::new("moved"),
+        RenameFlags(0),
+    )
+    .unwrap();
+    refresh();
+    warm();
+    fs.unlink(&context(), root, OsStr::new("moved")).unwrap();
+    refresh();
+}
+
+#[tokio::test(start_paused = true)]
+async fn t6_attribute_capacity_evicts_the_least_recently_used_inode() {
+    let (_temp, meta, fs) = test_fs();
+    let lookup = |index: usize| {
+        meta.inode.lock().unwrap().inode_id = InodeId::new(format!("inode:{index}"));
+        fs.lookup(&context(), fs.root_inode(), OsStr::new("file"))
+            .unwrap()
+            .inode
+    };
+    let oldest = lookup(0);
+    let victim = lookup(1);
+    for index in 2..65_536 {
+        lookup(index);
+    }
+    let before = meta.get_inode_call_count();
+    fs.getattr(&context(), oldest, None).unwrap();
+    lookup(65_536);
+    fs.getattr(&context(), oldest, None).unwrap();
+    assert_eq!(
+        meta.get_inode_call_count(),
+        before,
+        "recently used entry was lost"
+    );
+    meta.inode.lock().unwrap().inode_id = InodeId::new("inode:1");
+    fs.getattr(&context(), victim, None).unwrap();
+    assert_eq!(meta.get_inode_call_count(), before + 1);
+}
+
+#[test]
+fn t7_disabled_attribute_window_reaches_meta_on_every_getattr() {
+    let (_temp, meta, fs) = test_fs();
+    let fs = fs.with_attr_coalesce_window(Duration::ZERO);
+    let entry = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let before = meta.get_inode_call_count();
+    for uid in [51, 52] {
+        meta.inode.lock().unwrap().attributes.uid = uid;
+        assert_eq!(fs.getattr(&context(), entry.inode, None).unwrap().uid, uid);
+    }
+    assert_eq!(meta.get_inode_call_count() - before, 2);
+}
+
+#[test]
+fn t3_inflight_lookup_cannot_restore_an_invalidated_head() {
+    let (_temp, meta, fs) = test_fs();
+    let old = meta.inode.lock().unwrap().clone();
+    let delayed_lookup = fs.attr_cache.begin();
+    let id = fs.backend_inode(&old.inode_id).unwrap();
+    fs.page_cache_version_changed(id);
+    fs.attr_cache.observe(delayed_lookup, &old);
+    meta.inode.lock().unwrap().attributes.uid = 55;
+    let before = meta.get_inode_call_count();
+    assert_eq!(fs.getattr(&context(), id, None).unwrap().uid, 55);
+    assert_eq!(meta.get_inode_call_count(), before + 1);
+}
+
+#[test]
+fn directory_permission_ttl_does_not_gain_a_second_attribute_window() {
+    let (_temp, meta, fs) = test_fs();
+    let fs = fs
+        .with_open_name_check(Duration::from_secs(1), None)
+        .unwrap();
+    meta.inode.lock().unwrap().kind = InodeKind::Directory;
+    let dir = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("dir"))
+        .unwrap();
+    meta.inode.lock().unwrap().attributes.mode = libc::S_IFDIR | 0o700;
+    let before = meta.get_inode_call_count();
+    assert_eq!(
+        fs.getattr(&context(), dir.inode, None).unwrap().mode & 0o777,
+        0o700
+    );
+    assert_eq!(meta.get_inode_call_count() - before, 1);
+}

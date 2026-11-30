@@ -24,6 +24,8 @@ use std::{
 use afs_error::{Error, Result};
 use afs_tracing::tracing;
 
+mod attr_cache;
+use attr_cache::AttrCache;
 mod backend;
 mod commit;
 mod commit_prepare;
@@ -142,6 +144,7 @@ const OWNER_HANDLE_REAP_MAX_PEERS: usize = 64;
 pub struct DistributedFs {
     identity: Arc<NodeIdentity>,
     inode_map: InodeMap,
+    attr_cache: AttrCache,
     versions: VersionCache,
     gc: GcCoordinator,
     writes: InodeWriteTable,
@@ -208,6 +211,9 @@ impl DistributedFs {
             write_coordinator: WriteCoordinator::new(identity.clone(), meta.clone()),
             identity,
             inode_map: InodeMap::default(),
+            attr_cache: AttrCache::new(Duration::from_millis(
+                crate::config::DEFAULT_DFS_ATTR_COALESCE_MS,
+            )),
             versions: VersionCache::default(),
             gc: GcCoordinator::default(),
             writes: InodeWriteTable::default(),
@@ -286,9 +292,10 @@ impl DistributedFs {
         let on_error = |error: &Error| self.invalidate_native_inode_views_on_error(inode_id, error);
         match self.recent_names.check(inode_id, pid) {
             recent_names::NameCheck::Verify { parent, name } => {
-                match self.meta.lookup(&parent, &name).inspect_err(on_error)? {
+                match self.lookup_head(&parent, &name).inspect_err(on_error)? {
                     Some(record) if record.inode_id == *inode_id => Ok(record),
                     _ => {
+                        self.attr_cache.invalidate(Some(inode_id));
                         self.recent_names.mark_stale(inode_id, &parent, &name, pid);
                         Err(Error::coded(
                             afs_error::NODE_DFS_STALE_NAME,
@@ -297,9 +304,7 @@ impl DistributedFs {
                     }
                 }
             }
-            recent_names::NameCheck::Fallback(_) => {
-                self.meta.get_inode(inode_id).inspect_err(on_error)
-            }
+            recent_names::NameCheck::Fallback(_) => self.get_head(inode_id).inspect_err(on_error),
         }
     }
 
@@ -332,6 +337,7 @@ impl DistributedFs {
                 return Ok((self.open_preflight(inode_id, pid)?, None, false));
             };
             let share = self.gc.share_read_cache;
+            let observation = self.attr_cache.begin();
             let opened = self.meta.open_file_read(
                 reader,
                 inode_id,
@@ -370,6 +376,7 @@ impl DistributedFs {
             )?;
             let Some(inode) = opened.inode else {
                 if let Some((parent, name)) = &name {
+                    self.attr_cache.invalidate(Some(inode_id));
                     self.recent_names.mark_stale(inode_id, parent, name, pid);
                 }
                 return Err(Error::coded(
@@ -377,6 +384,9 @@ impl DistributedFs {
                     "DFS name no longer names the opened inode",
                 ));
             };
+            if inode.inode_id == *inode_id && inode.namespace_id == self.identity.namespace_id {
+                self.attr_cache.observe(observation, &inode);
+            }
             return Ok((inode, pin, opened.writer_elsewhere));
         }
     }

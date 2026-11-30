@@ -1766,3 +1766,25 @@ fn r75_authority_change_during_a_slow_read_still_rejects_delivery() {
         fs.release(&context(), reader).unwrap();
     }
 }
+
+#[test]
+fn t5_getattr_with_handle_keeps_the_opened_size_after_head_shrinks() {
+    let (_temp, meta, fs, _fixture) = test_fs_with_current_external_fixture();
+    meta.publish_external_version(8192);
+    let inode = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap()
+        .inode;
+    let pinned = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
+    meta.publish_external_version(64);
+    fs.lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let before = meta.get_inode_call_count();
+    assert_eq!(fs.getattr(&context(), inode, None).unwrap().size, 64);
+    assert_eq!(meta.get_inode_call_count(), before);
+    assert_eq!(
+        fs.getattr(&context(), inode, Some(pinned)).unwrap().size,
+        8192
+    );
+    fs.release(&context(), pinned).unwrap();
+}
