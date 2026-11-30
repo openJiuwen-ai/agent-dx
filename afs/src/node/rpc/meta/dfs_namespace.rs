@@ -894,6 +894,7 @@ impl GrpcDfsMeta {
                         "afs.meta.v1.DfsMeta/ResolveWriteAuthority",
                         self.client().resolve_write_authority(
                             afs_protocol::meta::ResolveDfsWriteAuthorityRequest {
+                                reader: None,
                                 caller_id: self.node_id.clone(),
                                 owner_session_id: self.session_id.clone(),
                                 operation_id: self.request_id(),
