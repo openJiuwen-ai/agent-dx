@@ -501,7 +501,7 @@ def action(plan, path, key, name, action_name, *, check=True, **extra):
         if name is not None:
             binding = journal["nodes"][name].get("binding") or next(
                 node for node in plan["nodes"] if node["node_id"] == name)
-            body.update(binding)
+            body.update({k: binding[k] for k in ("node_id", "pod_uid", "node_session_id") if k in binding})
         body.update(extra)
         pending = {"body": body, "action": action_name, "done": False}
         journal["operations"][key] = pending
@@ -546,7 +546,7 @@ def migrate(plan, path, name, item):
                 "defer_on_capacity": True,
                 "expected_source_generation": item["generation"],
                 "expected_source_revision": item["revision"]}
-        body.update(binding)
+        body.update({k: binding[k] for k in ("node_id", "pod_uid", "node_session_id") if k in binding})
         # Persist in_flight index and full operation body in one atomic snapshot.
         journal["in_flight"][environment] = operation
         journal["operations"][key] = {"body": body, "action": "migrate", "done": False}
