@@ -47,8 +47,9 @@ pub struct QuotaState {
 }
 
 /// `list_records` 返回的一条账目。
-// 消费方是里程碑 2 的删除回收/对账（leak detection）；先随 M1 落地内核
-// 封装本体，gated 内核测试覆盖其行为。
+///
+/// 目前没有生产消费方：泄漏对账任务尚未实现，只有 gated 内核测试读取它。
+/// 这是一条预留的内核原语（枚举卷上全部 project 账目），不是已接线的功能。
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QuotaRecord {
@@ -234,7 +235,14 @@ fn quota_error(operation: &str, errno: i32) -> Error {
         "{operation} failed: {}",
         io::Error::from_raw_os_error(errno)
     );
-    if matches!(errno, libc::ENOTSUP | libc::ENOTTY | libc::ESRCH) {
+    // `ENODEV`/`ENOTBLK`：卷没有激活 quota 子系统，或 special 参数不是块设备。
+    // 两者都无法由本进程修复，与"缺 prjquota 挂载"是同一类环境信号；缺了它们
+    // 会被归成 500，让运维以为代码有 bug，且删除路径的 `NOT_SUPPORTED` 降级
+    // （`release_workspace_quota`）也不会生效。
+    if matches!(
+        errno,
+        libc::ENOTSUP | libc::ENOTTY | libc::ESRCH | libc::ENODEV | libc::ENOTBLK
+    ) {
         // 卷缺少 project quota 特性或未以 prjquota 挂载。
         Error::coded(afs_error::IO_QUOTA_NOT_SUPPORTED, message)
     } else if errno == libc::EDQUOT {
@@ -424,6 +432,31 @@ fn read_mount_table() -> Result<MountTable> {
     })
 }
 
+/// 把一次挂载表查询结果转成可用作 quotactl `special` 的块设备路径。
+///
+/// 校验与查询解耦，缓存命中路径与首次加载路径共用同一判定：tmpfs、proc、
+/// overlay 等伪文件系统的挂载源不是 `/dev/` 下的块设备，传给 quotactl 只会
+/// 得到 ENOTBLK/ENODEV 并被错分类成 500；这里统一升级为 `NOT_SUPPORTED`
+/// （503），与"卷不支持 project quota"是同一类环境信号。
+fn block_device_entry(path: &Path, covering: Option<(PathBuf, PathBuf)>) -> Result<PathBuf> {
+    let (mount_point, device) = covering.ok_or_else(|| {
+        Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!("no mount covers {path:?}; cannot resolve a quota block device"),
+        )
+    })?;
+    if !mount_point.is_absolute() || !device.starts_with("/dev/") {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!(
+                "filesystem backing {path:?} is not on a block device \
+                 ({device:?}); project quota requires an ext4 volume",
+            ),
+        ));
+    }
+    Ok(device)
+}
+
 /// `path` 所在文件系统的块设备路径（/proc/self/mountinfo 的挂载源）。
 ///
 /// 挂载表解析一次后缓存；查询未命中（进程启动后有新挂载）时重载一次再试，
@@ -437,48 +470,20 @@ fn block_device_of(path: &Path) -> Result<PathBuf> {
     });
     let lookup = |table: &MountTable| table.covering(path);
     if let Ok(mut table) = table.lock() {
-        // 空表表示尚未加载；此时先加载再查，命中后直接返回。
+        // 空表表示尚未加载；命中缓存时同样必须过块设备校验——否则首次
+        // 查询落在 /dev 卷上之后，同一进程内对 tmpfs/proc 的查询会直接
+        // 返回 `tmpfs` 当 special，把环境信号错分类成 500。
         if !table.entries.is_empty()
-            && let Some((_, device)) = lookup(&table)
+            && let Some(entry) = lookup(&table)
         {
-            return Ok(device);
+            return block_device_entry(path, Some(entry));
         }
         *table = read_mount_table()?;
-        if let Some((mount_point, device)) = lookup(&table) {
-            if !mount_point.is_absolute() || !device.starts_with("/dev/") {
-                return Err(Error::coded(
-                    afs_error::IO_QUOTA_NOT_SUPPORTED,
-                    format!(
-                        "filesystem backing {path:?} is not on a block device \
-                         ({device:?}); project quota requires an ext4 volume",
-                    ),
-                ));
-            }
-            return Ok(device);
-        }
-        return Err(Error::coded(
-            afs_error::IO_QUOTA_NOT_SUPPORTED,
-            format!("no mount covers {path:?}; cannot resolve a quota block device"),
-        ));
+        return block_device_entry(path, lookup(&table));
     }
     // 锁中毒（其他线程 panic 过）时不缓存，直接走一次解析，保证功能可用。
     let table = read_mount_table()?;
-    let (_, device) = table.covering(path).ok_or_else(|| {
-        Error::coded(
-            afs_error::IO_QUOTA_NOT_SUPPORTED,
-            format!("no mount covers {path:?}; cannot resolve a quota block device"),
-        )
-    })?;
-    if !device.starts_with("/dev/") {
-        return Err(Error::coded(
-            afs_error::IO_QUOTA_NOT_SUPPORTED,
-            format!(
-                "filesystem backing {path:?} is not on a block device \
-                 ({device:?}); project quota requires an ext4 volume",
-            ),
-        ));
-    }
-    Ok(device)
+    block_device_entry(path, table.covering(path))
 }
 
 /// 对 `path` 所在文件系统执行 quotactl(2)。special 参数必须是该文件
@@ -544,6 +549,57 @@ pub(crate) fn apply_project_id(file: &Path, projid: u32) -> Result<()> {
     }
     fsx.projid = projid;
     fssetxattr_handle(&handle, &mut fsx)
+}
+
+/// 判断整棵树是否已全部归属 `projid`（`apply_project_tree` 的快速路径）。
+///
+/// 返回 `true` 表示：根目录已带正确 projid + `PROJINHERIT`，且递归扫描到的
+/// 每个目录/普通文件都持有同一 projid。用于重复准备（重试 / 保留目录）：
+/// 一次中断的 Create 重试时目录可能已打标完毕，整树重扫在 workspace 锁内
+/// 对大目录是纯浪费。
+///
+/// 只读、不改账目；扫描中遇到不支持的条目（socket/FIFO/设备）与 symlink
+/// 按"已打标"放过，与 `apply_project_tree` 的跳过集合一致。任何一次读取
+/// 失败都返回 `false`（保守地退回完整门禁），不把错误当成"已完成"。
+pub(crate) fn project_tree_matches(root: &Path, projid: u32) -> bool {
+    let Ok(fsx) = fsgetxattr(root) else {
+        return false;
+    };
+    if fsx.projid != projid || fsx.xflags & FS_XFLAG_PROJINHERIT == 0 {
+        return false;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                return false;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if !file_type.is_dir() && !file_type.is_file() {
+                // socket/FIFO/设备：`apply_project_tree` 同样跳过。
+                continue;
+            }
+            let path = entry.path();
+            let Ok(item) = fsgetxattr(&path) else {
+                return false;
+            };
+            if item.projid != projid {
+                return false;
+            }
+            if file_type.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    true
 }
 
 /// 递归把 `root` 及其全部存量条目（目录、普通文件；跳过符号链接与
@@ -695,8 +751,8 @@ pub(crate) fn release_quota(dir: &Path, projid: u32) -> Result<()> {
     // 先剥归属、后清限额（N2）：失败点不得产生"限额已清而归属仍在"
     // 的半状态。strip 失败 ⇒ 账目原样保留，调用方按"未摘账"回滚即可；
     // strip 成功后的 zero 失败只残留一条无归属的 limit 记录，不影响
-    // 生效中的配额（目录已无 projid，不再记账），残留由偏差 14 的
-    // 泄漏检测收口。
+    // 生效中的配额（目录已无 projid，不再记账）。这条残留没有自动回收
+    // 路径（`list_records` 无生产调用者），只记录告警供人工清零。
     strip_project(dir)?;
     if let Err(error) = zero_limit(dir, projid) {
         afs_logging::warn!("ownerfs.quota.release.zero_limit_failed";
@@ -768,8 +824,8 @@ pub(crate) fn verify(dir: &Path, projid: u32, limit_bytes: u64) -> Result<()> {
 /// 下一条记录（uapi/man 2 语义），因此迭代用 `dqb_id + 1` 推进；
 /// `ESRCH`（PRJQUOTA 未激活）与 `ENOENT`（qtree 无更大 id）都表示
 /// 枚举结束（真机实证）。
-// 消费方是里程碑 2 的对账/泄漏检测（5.4）；M1 仅落地内核封装本体，
-// gated 内核测试覆盖其行为，故定向 allow。
+// 目前没有生产调用者：泄漏对账尚未实现，本函数只由 gated 内核测试覆盖，
+// 故定向 allow。接入对账时删除这行注解。
 #[allow(dead_code)]
 pub(crate) fn list_records(volume_path: &Path) -> Result<Vec<QuotaRecord>> {
     let special = quotactl_path(&block_device_of(volume_path)?)?;
@@ -1071,8 +1127,40 @@ mod tests {
         guard.cleanup();
     }
 
-    /// 真机内核语义：`Q_GETNEXTQUOTA` 枚举卷上 project 配额记录（列表
-    /// 驱动 future 的对账/泄漏检测，M1 仅落地内核封装）。同样需要
+    /// 整树"已完成"判定的快速路径：全树归属同一 projid 时返回 true，
+    /// 任一子目录/普通文件归属不同就返回 false；未打标的根直接 false。
+    #[test]
+    fn project_tree_matches_detects_a_fully_tagged_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("file"), b"x").unwrap();
+        std::fs::write(root.join("sub/deep"), b"y").unwrap();
+        if !project_quota_supported(temp.path()) {
+            // 无 prjquota 的卷上无法构造已打标现场。
+            return;
+        }
+        let projid = 100_000;
+        // 未打标：false。
+        assert!(!project_tree_matches(&root, projid));
+        // 只打根目录：子项仍在 projid 0，必须 false（否则跳过整树会漏掉
+        // 既有数据）。
+        apply_project(&root, projid).unwrap();
+        assert!(
+            !project_tree_matches(&root, projid),
+            "children must be tagged before the fast path may skip the tree"
+        );
+        // 整树打标后：true，且查询不同 projid 必须 false。
+        apply_project_tree(&root, projid).unwrap();
+        assert!(project_tree_matches(&root, projid));
+        assert!(!project_tree_matches(&root, projid + 1));
+        let _ = strip_project(&root);
+        let _ = zero_limit(temp.path(), projid);
+    }
+
+    /// 真机内核语义：`Q_GETNEXTQUOTA` 枚举卷上 project 配额记录。目前没有
+    /// 生产调用者（泄漏对账未实现），本用例只固定内核枚举语义。同样需要
     /// `AFS_QUOTA_TEST_DIR`。
     #[test]
     #[ignore = "requires AFS_QUOTA_TEST_DIR on an ext4 volume mounted with prjquota"]
@@ -1404,7 +1492,13 @@ mod tests {
 
     #[test]
     fn quota_error_classifies_not_supported() {
-        for errno in [libc::ENOTSUP, libc::ENOTTY, libc::ESRCH] {
+        for errno in [
+            libc::ENOTSUP,
+            libc::ENOTTY,
+            libc::ESRCH,
+            libc::ENODEV,
+            libc::ENOTBLK,
+        ] {
             let error = quota_error("test", errno);
             assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
         }
@@ -1412,5 +1506,37 @@ mod tests {
         assert_eq!(error.code(), afs_error::IO_QUOTA_EXCEEDED);
         let error = quota_error("test", libc::EIO);
         assert_eq!(error.code(), afs_error::IO_QUOTA_UPDATE_FAILED);
+    }
+
+    /// 缓存命中路径必须与首次加载路径过同一块设备校验：伪文件系统的挂载源
+    /// （tmpfs/proc）不是 `/dev` 下的块设备，不能当 quotactl 的 special。
+    #[test]
+    fn block_device_entry_rejects_pseudo_filesystems_on_the_cached_path() {
+        let error = block_device_entry(
+            Path::new("/proc/sys"),
+            Some((PathBuf::from("/proc"), PathBuf::from("proc"))),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
+
+        let error = block_device_entry(
+            Path::new("/run/shm"),
+            Some((PathBuf::from("/run/shm"), PathBuf::from("tmpfs"))),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
+
+        assert_eq!(
+            block_device_entry(
+                Path::new("/data/ownerfs"),
+                Some((PathBuf::from("/data"), PathBuf::from("/dev/vda1"))),
+            )
+            .unwrap(),
+            PathBuf::from("/dev/vda1")
+        );
+
+        // 没有任何挂载覆盖该路径：同样按环境不支持拒绝。
+        let error = block_device_entry(Path::new("/nowhere"), None).unwrap_err();
+        assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
     }
 }

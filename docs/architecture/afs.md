@@ -1200,6 +1200,12 @@ reconcile 按 Meta 权威值收敛。入口节点通过
 `OwnerControl.WorkspaceQuotaUpdate` 把调额请求转发给 Home，通过
 `OwnerControl.WorkspaceQuota` 查询 Home 的内核账目。
 
+Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容量变小（换盘、缩容）后，
+重启 reconcile 只在日志里记 `root.reconcile.quota_limit_exceeds_volume`，不把内核限额
+改成卷上限——截断会让 `GET /quota` 报一个内核并不执行的额度，且每次重启都再截一次，
+等于悄悄缩小运维配置的额度。需要收敛时由运维用 `PUT /v1/workspaces/{owner}/quota` 显式下调；
+收敛前的写入仍受内核 project quota 硬限，超出卷容量时由 ENOSPC 兜底。
+
 管理接口：`POST /v1/workspaces` 接受可选 `quota_limit_bytes`；
 `GET /v1/workspaces/{owner}/quota` 与 `PUT /v1/workspaces/{owner}/quota` 查询/调整单个
 workspace 的配额；lookup/list 响应内嵌 `quota` 状态块（limit、used、usage_ratio、

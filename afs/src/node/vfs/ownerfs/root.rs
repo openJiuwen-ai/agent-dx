@@ -1800,7 +1800,25 @@ impl RootManager {
             // “本地记录存在 ⇒ 配额已生效” 的不变式。目录与记录是此前一次
             // Create 准备的持久产物，失败时按既有策略保留现场，由启动
             // 扫描收口。
-            self.enforce_quota_gate(&data_dir, reservation.epoch, quota_limit, true)?;
+            //
+            // 这一步在 workspace 锁内，而整树打标是同步全量递归 ioctl：大
+            // 目录上每次重试都重扫一遍会长时间挡住该 workspace 的删除/调额。
+            // 先做一次只读的"已全部归属本代际"判定，满足时只需确认 root 的
+            // 限额，不走整树。
+            let path = self.disk.root_path().join(data_dir.as_path());
+            let already_tagged = match (
+                quota_limit,
+                super::quota::projid_from_epoch(reservation.epoch),
+            ) {
+                (Some(limit), Ok(projid)) if super::quota::project_tree_matches(&path, projid) => {
+                    self.apply_quota_limit(&path, projid, limit)?;
+                    true
+                }
+                _ => false,
+            };
+            if !already_tagged {
+                self.enforce_quota_gate(&data_dir, reservation.epoch, quota_limit, true)?;
+            }
         } else {
             match mode {
                 PrepareMode::Create(params) => {
@@ -2180,18 +2198,22 @@ impl RootManager {
         if !quota.enforced {
             return Ok(QuotaReconcile::Skipped);
         }
-        let limit = if limit > quota.max_limit_bytes {
+        // 额度超过当前卷容量**不是故障，也不改写它**：Meta 是 limit 的唯一
+        // 权威来源，内核把超容量的额度当作普通上限接受，写入时先撞住自己
+        // 的 quota、再由 ENOSPC 兜底。若在这里按 `max_limit_bytes` 截断并
+        // 重设内核，就会产生"GET 报大额度、写入按小额度被拒"的长期矛盾，
+        // 而且每次重启都再截一次，把运维配置的额度永久性地悄悄缩小。
+        // 只记录偏差，让运维能用 `PUT /v1/workspaces/{owner}/quota` 主动收敛。
+        if limit > quota.max_limit_bytes {
             afs_logging::warn!(
                 "root.reconcile.quota_limit_exceeds_volume";
                 "root_id" => ?id,
                 "epoch" => epoch,
                 "limit_bytes" => limit,
-                "max_limit_bytes" => quota.max_limit_bytes
+                "max_limit_bytes" => quota.max_limit_bytes,
+                "action" => "kept: Meta is authoritative for the limit"
             );
-            quota.max_limit_bytes
-        } else {
-            limit
-        };
+        }
         let path = self.disk.root_path().join(data_dir.as_path());
         let projid = super::quota::projid_from_epoch(epoch)?;
         match super::quota::verify(&path, projid, limit) {
@@ -2250,8 +2272,10 @@ impl RootManager {
     /// 摘账（strip+zero）→ 撤销预留 → 清掉 prepared 记录；仅在 Create
     /// 本次自建目录时一并移除目录（复用目录承载存量数据，绝不删除，原地
     /// 保留等待重试/纳管），防止孤儿空目录被启动扫描纳管成幽灵
-    /// workspace。补偿步失败只告警不吞并原始错误：残留的泄漏账目由
-    /// `list_records` 泄漏检测暴露，交由运维收敛。
+    /// workspace。补偿步失败只告警不吞并原始错误：残留的限额账目不会影响
+    /// 任何 workspace 的写入（目录已无 projid，不再记账），但也**没有自动
+    /// 回收机制**——`list_records` 目前只在测试里使用，没有对账任务。需要
+    /// 收敛时由运维在该卷上手工枚举 project quota 并清零。
     fn compensate_activation_capacity_rejection(&self, prepared: &PreparedRoot, name: &OsStr) {
         let reservation = prepared.reservation();
         if let Err(release_error) =
@@ -2393,6 +2417,7 @@ impl RootManager {
                 ),
             ));
         }
+        let capacity_available_bytes = quota.capacity_available_bytes;
         let lock = self.workspace_lock(&location.id)?;
         let _guard = lock
             .lock()
@@ -2417,10 +2442,12 @@ impl RootManager {
         }
         let path = self.disk.root_path().join(root.data_dir.as_path());
         let projid = super::quota::projid_from_epoch(location.epoch)?;
-        // 调用方的 `location` 可能只是一个旧快照；方向（提额/降额）必须
-        // 以 Home 锁内的 Meta 当前值为准。否则“快照 20 GiB、当前 5 GiB、
-        // 请求 10 GiB”会被误判为降额，先在已经更低的卷上把内核改成
-        // 10 GiB，再被 Meta 的容量条件拒绝时就会短暂超过 Meta 限额。
+        // 方向判定必须用**锁内**读到的 Meta 当前值，不能改用调用方快照或锁外
+        // 预读：方向一旦判错，降额路径会先在内核上把额度放宽到超过 Meta 的
+        // 权威值，直接违反"内核限额 ≤ Meta 限额"这条不变式（预读值与当前值
+        // 之间恰好发生并发降额时就会踩到）。这里的额外一次 Meta 往返是为此
+        // 付的必要代价，它的超时由 `GrpcRootMeta::run` 的请求 deadline 限定，
+        // 不会无限期占住 workspace 锁。
         let current = self.meta.lookup_root(&location.id)?.ok_or_else(|| {
             Error::coded(
                 afs_error::NODE_VFS_NOT_FOUND,
@@ -2439,11 +2466,6 @@ impl RootManager {
                 "workspace has no disk quota to update",
             ));
         };
-        let capacity_available_bytes = self
-            .quota
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .capacity_available_bytes;
         // 调额按方向选择顺序，保证任何失败路径上“内核限额 ≤ Meta 权威
         // 限额”，因此不需要把 workspace 移出授权缓存：
         //
@@ -2497,20 +2519,28 @@ impl RootManager {
                 return Err(error);
             }
             if let Err(error) = super::quota::verify(&path, projid, limit) {
-                // set 已成功、Meta 已是新值；内核与 Meta 都按新额度生效。
-                // 不回滚，避免把已经生效的新额度改回旧值；由重试/重启
-                // reconcile 重新读回校验。
+                // `verify` 失败意味着内核**没有**达到 Meta 已落账的新额度
+                // （`set_limit` 返回成功但读回不符、目录归属漂移、或外部
+                // `setquota` 留下了 soft < hard 的宽限期）。所以这里是
+                // "Meta 新 / 内核旧"的欠配，不是"两边都已生效"。
+                //
+                // 保留欠配、不回滚 Meta：欠配是安全方向（写入比 Meta 声明
+                // 的更受限，绝不超发），而回滚会把一次已经落账的提额改回
+                // 被拒，调用方无法区分。不一致由重启 reconcile 按 Meta 权威
+                // 值重放门禁收敛。
                 afs_logging::warn!(
                     "ownerfs.quota.update_verify_failed";
                     "root_id" => ?location.id,
                     "epoch" => location.epoch,
                     "limit_bytes" => limit,
+                    "meta_limit_bytes" => limit,
+                    "action" => "kept: Meta holds the new limit, the kernel stays lower until reconcile",
                     "error" => error.to_string()
                 );
                 return Err(error);
             }
         } else if limit < old_limit {
-            // 内核未变，Meta 也未变：保持原状。
+            // 降额先改内核、再落 Meta：任何失败点上都只会"内核 ≤ Meta"。
             super::quota::set_limit(&path, projid, limit)?;
             if let Err(error) = super::quota::verify(&path, projid, limit) {
                 // 内核可能已降到新值，Meta 仍是旧值（内核更低，欠配）。
@@ -2545,16 +2575,25 @@ impl RootManager {
                 }
                 return Err(error);
             }
-        } else if let Err(error) = self.apply_quota_limit(&path, projid, limit) {
-            // 值不变，不需要写 Meta；只确认内核账面。
-            afs_logging::warn!(
-                "ownerfs.quota.update_verify_failed";
-                "root_id" => ?location.id,
-                "epoch" => location.epoch,
-                "limit_bytes" => limit,
-                "error" => error.to_string()
-            );
-            return Err(error);
+        } else {
+            // 值不变：Meta 无需写入，只读回校验内核账面。这里不能调
+            // `set_limit`——额度没有变化，写一次内核没有收益，反而让一个
+            // 本来"什么都没变"的请求因为内核写失败而返回错误。
+            match super::quota::verify(&path, projid, limit) {
+                Ok(()) => {}
+                Err(error) => {
+                    // 账面与实际不一致：按 Meta 权威值重放门禁修正，而不是
+                    // 直接报错——持平请求正是运维用来触发一次校正的入口。
+                    afs_logging::warn!(
+                        "ownerfs.quota.update_verify_mismatch";
+                        "root_id" => ?location.id,
+                        "epoch" => location.epoch,
+                        "limit_bytes" => limit,
+                        "error" => error.to_string()
+                    );
+                    self.enforce_quota_gate(&root.data_dir, location.epoch, Some(limit), true)?;
+                }
+            }
         }
         // 读账失败不回滚已成功的更新，只把 used 置 0 并显式告警；`verify`
         // 刚刚成功过，这一步失败属于瞬时观测问题，不应让调用方误以为
@@ -2775,9 +2814,9 @@ impl RootManager {
         if !quota.enforced {
             return Ok(());
         }
-        // 额度超过当前卷容量不是故障：按上限生效（写入仍受内核硬限兜底），
-        // 与启动 reconcile 保持同一处置。
-        let limit = limit.min(quota.max_limit_bytes);
+        // 额度超过当前卷容量不是故障：按 Meta 原值生效（写入仍受内核硬限
+        // 兜底），与启动 reconcile 保持同一处置——两处都不截断，Meta 是
+        // limit 的权威来源。
         let path = self.disk.root_path().join(record.data_dir.as_path());
         let projid = super::quota::projid_from_epoch(record.epoch)?;
         if super::quota::verify(&path, projid, limit).is_ok() {
@@ -5206,6 +5245,9 @@ mod tests {
         fail_activate_capacity: bool,
         /// 注入调额的容量准入拒绝：镜像 Meta 在持久化前拒绝提额。
         fail_update_capacity: bool,
+        /// 注入 `update_root_quota` 的通用失败（非容量）：用于验证调额落账
+        /// 失败时内核被恢复成 Meta 的旧值。
+        fail_update_meta: bool,
         fail_deactivate: bool,
         timeout_deactivate: bool,
         lose_deactivate_reply: bool,
@@ -5337,6 +5379,9 @@ mod tests {
                     afs_error::META_OWNER_QUOTA_CAPACITY,
                     "injected quota update capacity rejection",
                 ));
+            }
+            if std::mem::take(&mut state.fail_update_meta) {
+                return Err(invalid_grant("injected quota update persistence failure"));
             }
             state.reported_capacity = Some(capacity_available_bytes);
             state.active_limit = Some(limit);
@@ -6834,9 +6879,12 @@ mod tests {
         let temp = base.path();
         let disk = Arc::new(LocalFs::open(temp).unwrap());
         let meta = Arc::new(RecoveryMeta::default());
+        // 会话名必须与 `RecoveryMeta::reserve_root` 铸造的预留一致；该桩把
+        // `session_id`/`requester_session_id` 固定为 `old-session`，用别的
+        // 会话名会在 `reserve_workspace` 的身份校验上先失败。
         let manager = RootManager::open(
             "node-a".into(),
-            "session-a".into(),
+            "old-session".into(),
             meta.clone(),
             disk.clone(),
         )
@@ -7038,6 +7086,159 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 提额落账成功、内核 `set_limit` 失败：必须把 Meta 回滚到旧值，否则
+    /// 会出现"Meta 记着大额度、内核仍是小额度"的欠配——虽然写入仍受内核
+    /// 保护，但 `GET /quota` 会长期报一个从未生效的额度。
+    ///
+    /// 不依赖 prjquota：`set_limit` 在普通 tempdir 上必然失败，正是要注入
+    /// 的失败点。
+    #[test]
+    fn raise_rolls_back_meta_when_the_kernel_rejects_the_new_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        let data_dir = root_data_dir(OsStr::new("job"), 1).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        LocalFsRootCatalog::new(disk.clone())
+            .lock_and_open()
+            .unwrap()
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: OsString::from_vec(b"job".to_vec()),
+                epoch: 1,
+                data_dir: data_dir.clone(),
+                local_prepare_id: "prepare-1:old-session".into(),
+                adopted: false,
+            })
+            .unwrap();
+        meta.0.lock().unwrap().active = Some(RootLocation {
+            id: id.clone(),
+            epoch: 1,
+            home_node_id: "node-a".into(),
+            home_session_id: "old-session".into(),
+            quota_limit_bytes: Some(1 << 20),
+        });
+        // 缓存重建要求本地 prepare 证据与 Meta 一致。
+        meta.0.lock().unwrap().active_prepare_id = Some("prepare-1:old-session".into());
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        // 配额开启但内核不可用：set_limit 会以 NOT_SUPPORTED 失败。
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
+        });
+        if crate::node::vfs::ownerfs::quota::project_quota_supported(temp.path()) {
+            // 本卷真能打标：这条失败分支由 gated 用例覆盖，跳过以免误判。
+            return;
+        }
+        let location = meta.lookup_root(&id).unwrap().unwrap();
+        let error = manager
+            .update_workspace_quota(&location, 2 << 20)
+            .expect_err("the kernel must reject the raise on a volume without prjquota");
+        assert!(
+            matches!(
+                error.code(),
+                afs_error::IO_QUOTA_NOT_SUPPORTED | afs_error::IO_QUOTA_UPDATE_FAILED
+            ),
+            "unexpected failure code {}",
+            error.code()
+        );
+        // Meta 必须回到旧值：落账成功但内核失败的补偿路径。
+        assert_eq!(
+            meta.lookup_root(&id).unwrap().unwrap().quota_limit_bytes,
+            Some(1 << 20),
+            "a failed kernel raise must roll the Meta limit back to the old value"
+        );
+        // 回滚不得把 workspace 移出授权缓存。
+        assert!(manager.enter_root(&id, RootRight::Read).is_ok());
+    }
+
+    /// 降额落账失败：内核已被降到新值、Meta 仍是旧值（内核更低，欠配是安全
+    /// 方向），此时应把内核恢复成 Meta 的旧值，并在内核恢复不了时仍然保持
+    /// workspace 可用而不是把它封闭。
+    #[test]
+    fn lower_restores_the_kernel_limit_when_meta_persistence_fails() {
+        let Ok(dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            // 需要真实打标才能观察内核限额的前后变化。
+            return;
+        };
+        let base = tempfile::tempdir_in(dir).unwrap();
+        let temp = base.path();
+        let disk = Arc::new(LocalFs::open(temp).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        let data_dir = root_data_dir(OsStr::new("job"), 3).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        LocalFsRootCatalog::new(disk.clone())
+            .lock_and_open()
+            .unwrap()
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: OsString::from_vec(b"job".to_vec()),
+                epoch: 3,
+                data_dir: data_dir.clone(),
+                local_prepare_id: "prepare-3:old-session".into(),
+                adopted: false,
+            })
+            .unwrap();
+        meta.0.lock().unwrap().active = Some(RootLocation {
+            id: id.clone(),
+            epoch: 3,
+            home_node_id: "node-a".into(),
+            home_session_id: "old-session".into(),
+            quota_limit_bytes: Some(1 << 20),
+        });
+        // 缓存重建要求本地 prepare 证据与 Meta 一致。
+        meta.0.lock().unwrap().active_prepare_id = Some("prepare-3:old-session".into());
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 4 << 20,
+            capacity_available_bytes: u64::MAX,
+        });
+        let projid = quota::projid_from_epoch(3).unwrap();
+        quota::apply_project(&temp.join(data_dir.as_path()), projid).unwrap();
+        quota::set_limit(temp, projid, 1 << 20).unwrap();
+        let _cleanup = GatedQuotaCleanup {
+            volume: temp.to_path_buf(),
+            dir: temp.join(data_dir.as_path()),
+            projid,
+        };
+        meta.0.lock().unwrap().fail_update_meta = true;
+        let location = meta.lookup_root(&id).unwrap().unwrap();
+        manager
+            .update_workspace_quota(&location, 512 << 10)
+            .expect_err("injected Meta persistence failure must surface");
+        // Meta 未落账（旧值），内核已被恢复成同一旧值，两者重新一致。
+        assert_eq!(
+            meta.lookup_root(&id).unwrap().unwrap().quota_limit_bytes,
+            Some(1 << 20)
+        );
+        assert_eq!(
+            quota::read_state(temp, projid).unwrap().limit_bytes,
+            1 << 20,
+            "a failed decrease must restore the kernel limit to the Meta value"
+        );
+        assert!(manager.enter_root(&id, RootRight::Read).is_ok());
     }
 
     fn prepared_job(manager: &RootManager, root: &std::path::Path) -> (RootId, std::path::PathBuf) {

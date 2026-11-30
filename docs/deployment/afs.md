@@ -1203,10 +1203,50 @@ uid/gid/mode。
    该名字既不纳管也不能同名创建，对应 trash 条目也不回收；人工核对并移走活目录后由后台维护
    循环完成回收。移入 trash 失败时同样只告警、不阻止启动。
 8. **配额与纳管**。默认 `ownerfs_quota_enforced=true` 要求数据卷是 ext4 且以 `prjquota`
-   挂载；纳管会递归给存量文件打 project id 并按默认额度设置硬限。存量用量超过默认额度
-   时纳管本身会成功，但后续写入立即 `EDQUOT`，`GET /v1/workspaces/<owner>/quota` 显示
-   `over_quota=true`；需要先用 `PUT /v1/workspaces/<owner>/quota` 提额（受卷上限和容量线
-   约束）或显式下调默认额度。socket/FIFO 等特殊文件跳过打标。
+   挂载；纳管会递归给存量文件打 project id（socket/FIFO/设备条目跳过）并按默认额度设置
+   硬限。存量用量超过默认额度时纳管本身会成功，但后续写入立即 `EDQUOT`，
+   `GET /v1/workspaces/<owner>/quota` 显示 `over_quota=true`；需要先用
+   `PUT /v1/workspaces/<owner>/quota` 提额（受卷上限和容量线约束）或显式下调默认额度。
+
+   数据卷的前置改造（必须在新二进制启动前完成，否则 create 一律 503）：
+
+   ```bash
+   # 1) 新建卷：project 特性 + quota 元数据文件同时开启。
+   #    漏掉 `quota` 会让 Q_QUOTAON 因缺 aquota.project 失败，prjquota 挂载随后
+   #    在 quotactl 上返回 ENODEV/ESRCH —— 两者都会被判成"卷不支持配额"。
+   mkfs.ext4 -O quota,project /dev/<data-device>
+
+   # 2) 用于已有卷时补特性（必须先卸载或做只读检查）。
+   umount /dev/<data-device>
+   tune2fs -O quota,project /dev/<data-device>
+   e2fsck -f /dev/<data-device>
+
+   # 3) 以 prjquota 挂载。写入 /etc/fstab 让重启后保持。
+   #    prjquota 是挂载选项，不是 mkfs 选项，两者缺一不可。
+   echo '/dev/<data-device> /data ext4 defaults,prjquota 0 2' >> /etc/fstab
+   mount /data
+   findmnt -no OPTIONS /data | grep -q prjquota && echo "prjquota ok"
+
+   # 4) 自检：能设限额且能读回，才算卷就绪。
+   mkdir -p /data/.quota-check
+   chattr -p 100000 /data/.quota-check        # 打 project id
+   setquota -P 100000 1024 1024 0 0 /data     # 1 MiB 硬限
+   repquota -P /data                          # 应看到 100000 一行
+   rm -rf /data/.quota-check
+   ```
+
+   `ownerfs_data_dir` 必须是该卷上的目录。卷不支持配额时保持
+   `ownerfs_quota_enforced=false` 可正常读写（无硬限），这也是回退开关。
+
+9. **纳管大目录的耗时**。整树打标是同步递归 ioctl，且重复准备（中断后重试）会
+   再做一次；已经全部归属当前代际时走只读快速判定、不再重扫。纳管 10 万级条目
+   的目录按每个 ioctl 约 10–50 µs 估算需要数秒到数十秒，期间该节点的启动纳管按
+   目录串行推进，日志 `ownerfs.quota.adopt_slow` 在单目录超过 10 秒时告警。
+
+10. **卷缩容后已超额度的 workspace 会保留原额度**。Meta 是 limit 的唯一权威来源，
+    重启 reconcile 只在日志里记 `root.reconcile.quota_limit_exceeds_volume`，不会
+    把内核限额改成卷上限（那会造成 `GET` 报大额度、写入按小额度被拒的长期矛盾）。
+    需要收敛时用 `PUT /v1/workspaces/<owner>/quota` 显式下调。
 
 回退：命名与旧实现不兼容，只能回退二进制并重置 AFS 环境；不要期望新二进制读取
 旧的 `root-*` 数据目录。
