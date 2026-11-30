@@ -303,8 +303,8 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `dfs_rdma_require_server_generation` | 产品差异 | Node | `false` | DFS RDMA 强围栏。开启后拒绝旧客户端请求和旧服务端返回的空代际会话。滚动升级期间允许兼容会话时，留意服务端重启后的旧会话 ID 复用风险及 `afs_dfs_rdma_unbound_sessions`、`afs_dfs_rdma_unbound_server_replies_total` |
 | `data_dir` | 产品差异 | 两者 | `/tmp/afs-<id>/data` | 数据目录，必须是绝对路径；默认值只适合临时运行 |
 | `ownerfs_data_dir` | 产品差异 | Node | `<data_dir>/ownerfs` | OwnerFs 存储根：workspace 数据目录、catalog 与 trash 都在这一层。必须是绝对路径；纳管既有数据时指向这些目录的父目录；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
-| `ownerfs_quota_enforced` | 产品差异 | Node | `true` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。开启时创建必须通过 apply/set/verify 门禁：卷不支持 project 配额或设置失败一律 503/500，workspace 绝不进入可写路径；Meta 还对新建与调额做容量准入（Σ 活跃根限额 ≤ 启动快照可用字节，超出返回 503），存量目录纳管激活豁免该准入并只记 `ownerfs.quota.adopt_overcommitted` 观测日志；关闭只影响新的 create/纳管（不再设置配额），已打标 workspace 的内核硬限额仍然生效，删除路径仍会摘账（zero_limit + strip_project） |
-| `ownerfs_quota_default_limit_bytes` | 产品差异 | Node | `21474836480` | create 请求未带 `quota_limit_bytes` 时回落到的默认硬配额（字节，默认 20 GiB）；启用配额时必须为正。请求上限还受卷容量约束：节点启动时按卷容量推导一次（statvfs，5% 保留），运行期卷扩缩容不刷新；越界返回 400 |
+| `ownerfs_quota_enforced` | 产品差异 | Node | `true` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。开启时创建必须通过 apply/set/verify 门禁：卷不支持 project 配额或设置失败一律 503/500，workspace 绝不进入可写路径；Meta 还对新建与提额做容量准入（Σ 活跃根限额 ≤ 节点会话启动时 statvfs `f_bavail` 快照，超出返回 503；降额/持平不受容量线约束），存量目录纳管激活豁免该准入并只记 `ownerfs.quota.adopt_overcommitted` 观测日志；调额按方向选择顺序：提额先经 Meta `UpdateRootQuota` 容量准入/落账再改内核，降额/持平先改内核再落 Meta；内核失败时回滚，回滚不完整时保留“内核不高于 Meta”的欠配状态，不封闭 workspace，由重启 reconcile 收敛。关闭后不再为新 create/纳管设置配额；已有 workspace 的内核硬限额仍生效，删除仍会摘账；已有 workspace 的 PUT 调额返回 503（`IO_QUOTA_NOT_SUPPORTED`），启动 reconcile 跳过。`FS_IOC_FSGETXATTR` 不受支持时删除按“未打标”处理，不阻塞删除 |
+| `ownerfs_quota_default_limit_bytes` | 产品差异 | Node | `21474836480` | create 请求未带 `quota_limit_bytes` 时回落到的默认硬配额（字节，默认 20 GiB）；启用配额时必须为正。请求上限还受卷容量约束：节点启动时按卷容量推导一次（statvfs 总量 − 5% 保留），运行期卷扩缩容不刷新；越界返回 400。默认额度超过推导上限时节点启动失败（`CONFIG_INVALID`），因此默认配置下数据卷总容量需大于约 21.05 GiB；较小卷请显式下调本值 |
 | `uds_path` | 产品差异 | Node | `/tmp/afs-<id>/local.sock` | Local SDK 的 Unix socket 路径 |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
 | `ownerfs_mkdir_load_balance` | 产品差异 | Meta | `false` | 新 OwnerFs workspace 由 Meta 按 HRW 放置；写在 Node 配置里会启动失败 |
@@ -1202,9 +1202,35 @@ uid/gid/mode。
    `.ownerfs-trash/root-<hex>-e<epoch>` 时，保留目录并告警 `root.reconcile.tombstone_pending`，
    该名字既不纳管也不能同名创建，对应 trash 条目也不回收；人工核对并移走活目录后由后台维护
    循环完成回收。移入 trash 失败时同样只告警、不阻止启动。
+8. **配额与纳管**。默认 `ownerfs_quota_enforced=true` 要求数据卷是 ext4 且以 `prjquota`
+   挂载；纳管会递归给存量文件打 project id 并按默认额度设置硬限。存量用量超过默认额度
+   时纳管本身会成功，但后续写入立即 `EDQUOT`，`GET /v1/workspaces/<owner>/quota` 显示
+   `over_quota=true`；需要先用 `PUT /v1/workspaces/<owner>/quota` 提额（受卷上限和容量线
+   约束）或显式下调默认额度。socket/FIFO 等特殊文件跳过打标。
 
 回退：命名与旧实现不兼容，只能回退二进制并重置 AFS 环境；不要期望新二进制读取
 旧的 `root-*` 数据目录。
+
+## OwnerFs workspace 磁盘配额管理
+
+- **创建**：`POST /v1/workspaces` 可带 `quota_limit_bytes`。0 → 400；缺省取
+  `ownerfs_quota_default_limit_bytes`；超过卷容量推导上限 → 400；卷不支持 project quota →
+  503 `quota_not_supported`；容量准入拒绝 → 503 `quota_capacity_exceeded`（不带
+  `Retry-After`，确定性拒绝）。
+- **查询**：`GET /v1/workspaces/<owner>/quota`。`limit` 以 Meta 为准，`used` 来自 Home
+  内核 project quota 账目；未启用配额的 workspace → 404。
+- **调额**：`PUT /v1/workspaces/<owner>/quota`，body `{"limit_bytes": <u64>}`。0、缺字段、
+  未知字段（含未实现的 `epoch`）→ 400；workspace 不存在或未纳管 → 404。顺序按方向：
+  **提额**先由 Meta 做容量准入并持久化，再由 Home 本地 set+verify；**降额/持平**先由
+  Home 本地 set+verify，再落 Meta，且不受容量线约束。内核步骤失败时 Home 回滚，
+  回滚不完整时保留“内核不高于 Meta”的欠配状态，
+  不封闭 workspace，由重启 reconcile 按 Meta 权威值收敛；调额成功后 `used` 读账失败
+  不改变 200，只把 `used` 报 0 并记
+  `ownerfs.quota.updated_used_unavailable`。
+- **内嵌**：`GET /v1/workspaces/<owner>` 与 `GET /v1/workspaces` 的每项都带 `quota`
+  状态块；list 读账失败时该项 `quota` 为空且 `complete=false`。
+- **容量线**：节点会话启动时取一次 `f_bavail` 作为静态线，只增不减；删除 workspace 或
+  trash 回收释放空间后重新读取并抬高，避免满盘重启后删除仍无法新建。
 
 ## OwnerFs HIXL 预读窗口与目录批量
 

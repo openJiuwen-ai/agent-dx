@@ -251,19 +251,21 @@ fn ioctl_errno(operation: &str) -> Error {
     quota_error(operation, errno)
 }
 
+/// 打开待打标的 inode。`O_NONBLOCK` 防止路径在 `file_type()` 与 `open()`
+/// 之间被替换成 FIFO 时永久阻塞；`O_NOFOLLOW` 防止符号链接竞态把打标带到
+/// 树外。目录与普通文件都接受这两个标志。
 fn open_dir_handle(path: &Path, operation: &str) -> Result<File> {
     File::options()
         .read(true)
-        .custom_flags(libc::O_CLOEXEC)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .map_err(|error| Error::coded(afs_error::IO_OTHER, format!("{operation} failed: {error}")))
 }
 
-fn fsgetxattr(dir: &Path) -> Result<Fsxattr> {
-    let handle = open_dir_handle(dir, "FS_IOC_FSGETXATTR")?;
+fn fsgetxattr_handle(handle: &File) -> Result<Fsxattr> {
     let mut fsx = Fsxattr::zeroed();
     // SAFETY: `fsx` 是本函数栈上的 `Fsxattr`（repr(C)、28 字节），按
-    // ioctl 约定传入可变指针；`handle` 打开时带 O_CLOEXEC 不跨 exec 泄漏。
+    // ioctl 约定传入可变指针；`handle` 带 O_CLOEXEC 不跨 exec 泄漏。
     let rc = unsafe {
         libc::ioctl(
             handle.as_raw_fd(),
@@ -277,8 +279,7 @@ fn fsgetxattr(dir: &Path) -> Result<Fsxattr> {
     Ok(fsx)
 }
 
-fn fssetxattr(dir: &Path, fsx: &mut Fsxattr) -> Result<()> {
-    let handle = open_dir_handle(dir, "FS_IOC_FSSETXATTR")?;
+fn fssetxattr_handle(handle: &File, fsx: &mut Fsxattr) -> Result<()> {
     // SAFETY: `fsx` 由调用方提供且已按内核 ABI 布局填充；ioctl 期间借用
     // 不逃逸，`handle` 带 O_CLOEXEC。
     let rc = unsafe {
@@ -292,6 +293,16 @@ fn fssetxattr(dir: &Path, fsx: &mut Fsxattr) -> Result<()> {
         return Err(ioctl_errno("FS_IOC_FSSETXATTR"));
     }
     Ok(())
+}
+
+fn fsgetxattr(dir: &Path) -> Result<Fsxattr> {
+    let handle = open_dir_handle(dir, "FS_IOC_FSGETXATTR")?;
+    fsgetxattr_handle(&handle)
+}
+
+fn fssetxattr(dir: &Path, fsx: &mut Fsxattr) -> Result<()> {
+    let handle = open_dir_handle(dir, "FS_IOC_FSSETXATTR")?;
+    fssetxattr_handle(&handle, fsx)
 }
 
 fn quotactl_path(path: &Path) -> Result<CString> {
@@ -498,17 +509,46 @@ pub(crate) fn apply_project(dir: &Path, projid: u32) -> Result<()> {
 
 /// 给普通文件设置 `projid`（不带 `PROJINHERIT`：该标志仅对目录合法，
 /// 内核对非目录置位返回 `EOPNOTSUPP`，真机实证）。幂等。
+///
+/// 只对**普通文件**生效：FIFO/socket/设备/symlink 直接跳过。除了语义上
+/// project quota 只统计可写数据外，这也是安全要求——`open(FIFO, O_RDONLY)`
+/// 会阻塞到有写者，socket 会返回 ENXIO；如果调用点只按 `file_type()` 过滤，
+/// 路径在 check 与 open 之间被替换时仍可能阻塞/失败。
 pub(crate) fn apply_project_id(file: &Path, projid: u32) -> Result<()> {
-    let mut fsx = fsgetxattr(file)?;
+    let metadata = std::fs::symlink_metadata(file).map_err(|error| {
+        Error::coded(
+            afs_error::IO_OTHER,
+            format!("FS_IOC_FSGETXATTR stat failed: {error}"),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let handle = match open_dir_handle(file, "FS_IOC_FSGETXATTR") {
+        Ok(handle) => handle,
+        Err(error) => {
+            // open 与 stat 之间的竞态：路径被替换成 socket 时 open 返回
+            // ENXIO。重新 stat，非普通文件按跳过处理。
+            if std::fs::symlink_metadata(file).is_ok_and(|metadata| !metadata.is_file()) {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    };
+    if !handle.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(());
+    }
+    let mut fsx = fsgetxattr_handle(&handle)?;
     if fsx.projid == projid {
         return Ok(());
     }
     fsx.projid = projid;
-    fssetxattr(file, &mut fsx)
+    fssetxattr_handle(&handle, &mut fsx)
 }
 
-/// 递归把 `root` 及其全部存量条目（目录、普通文件；跳过符号链接——
-/// projid 属于 inode 本身，链接指向的目标各自打标）迁移到 `projid`。
+/// 递归把 `root` 及其全部存量条目（目录、普通文件；跳过符号链接与
+/// socket/FIFO/设备等特殊文件——符号链接没有自己的数据块，特殊文件部分
+/// 文件系统不接受 project id）迁移到 `projid`。
 ///
 /// 存量纳管（5.2）路径：先根目录（此后新建条目自动继承），再深度优先
 /// 递归打标存量条目。目录打 projid + `PROJINHERIT`；普通文件只设
@@ -548,10 +588,14 @@ pub(crate) fn apply_project_tree(root: &Path, projid: u32) -> Result<u64> {
             if file_type.is_dir() {
                 stack.push(path.clone());
                 apply_project(&path, projid)?;
-            } else {
+                applied += 1;
+            } else if file_type.is_file() {
                 apply_project_id(&path, projid)?;
+                applied += 1;
             }
-            applied += 1;
+            // 特殊文件（socket/FIFO/设备）没有可配额的数据块，且部分文件
+            // 系统不接受在其上设置 project id；跳过它们，避免整树纳管因
+            // 一个 socket 失败，也避免把非普通文件算进“已打标”统计。
         }
     }
     Ok(applied)
@@ -1183,6 +1227,35 @@ mod tests {
         assert_eq!(&data[..4], &[0xA5u8; 4]);
         assert_eq!(&data[data.len() - 4..], &[0xA5u8; 4]);
         guard.cleanup();
+    }
+
+    /// FIFO 的 open(O_RDONLY) 会阻塞到有写者，socket 的 open 返回 ENXIO；
+    /// 存量目录里这两类条目很常见。`apply_project_id` 必须在 open 之前按
+    /// inode 类型跳过，且即便发生类型竞态也不能阻塞或让纳管失败。
+    #[test]
+    fn project_tag_skips_fifo_and_socket_without_blocking() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("pipe");
+        let fifo_c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo_c 是有效 NUL 结尾路径；mkfifo 只创建文件节点。
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let started = std::time::Instant::now();
+        apply_project_id(&fifo, 100_000).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "a FIFO must be skipped without opening it in blocking mode"
+        );
+
+        let socket = temp.path().join("sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let started = std::time::Instant::now();
+        apply_project_id(&socket, 100_000).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "a unix socket must be skipped instead of failing adoption"
+        );
+        drop(listener);
     }
 
     #[test]

@@ -1412,6 +1412,59 @@ async fn update_root_quota_cannot_raise_past_remaining_capacity() {
     assert_eq!(root.quota_limit_bytes, Some(20 * GIB));
 }
 
+/// 降额不得被容量线拦截：adopt 豁免使 Σ 超线后，操作者必须还能把某个
+/// root 调低来恢复预算；否则只能删除 workspace。
+#[tokio::test]
+async fn update_root_quota_can_lower_an_overcommitted_root() {
+    let (store, _log, authority) = fixture().await;
+    let mut first = None;
+    for index in 0..10 {
+        let reservation = reserve_root_id(
+            &authority,
+            &format!("ws-lower-{index:02}"),
+            &format!("lower-{index}"),
+        )
+        .await;
+        let grant = activate_with_quota(&authority, &reservation, Some(10 * GIB), 100 * GIB)
+            .await
+            .unwrap();
+        if index == 0 {
+            first = Some(grant);
+        }
+    }
+    // 第 11 个以纳管方式接入，豁免容量线：Σ=110 GiB > 100 GiB。
+    let legacy = reserve_root_id(&authority, "ws-lower-legacy", "lower-legacy").await;
+    activate_adopted_with_quota(&authority, &legacy, Some(10 * GIB), 100 * GIB)
+        .await
+        .unwrap();
+    let first = first.expect("first root activated");
+    // 其余 root（含纳管）合计 100 GiB；把 first 降到 5 GiB 后 105 > 100。
+    // 旧实现会在这里返回 503，导致超线后无法降额。
+    authority
+        .update_root_quota(UpdateRootQuotaInput {
+            request_id: "lower-overcommitted".into(),
+            root_id: first.root_id.clone(),
+            root_epoch: first.root_epoch,
+            home_node_id: first.home_node_id.clone(),
+            home_session_id: first.home_session_id.clone(),
+            quota_limit_bytes: 5 * GIB,
+            capacity_available_bytes: 100 * GIB,
+        })
+        .await
+        .expect("a decrease must not be blocked by the capacity line");
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: first.root_id,
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing");
+    };
+    assert_eq!(root.quota_limit_bytes, Some(5 * GIB));
+}
+
 /// 并发竞态（锁内复检）：容量线 20 GiB、Σ=10 GiB。绕过读阶段预检查、
 /// 直接构建只带容量条件的事务——即"预检查已通过、提交前被并发激活抢先"
 /// 的窗口内事务。提交锁内按当前权威 Σ 复检：15 GiB 请求被拒
@@ -1508,41 +1561,58 @@ async fn concurrent_activations_cannot_oversell_and_the_loser_gets_quota_capacit
     );
 }
 
-/// 竞态败者的错误翻译逻辑：提交后权威 Σ 已超线 → 翻译为带数值的容量
-/// 错误（503）；未超线 → 维持原错误（其他条件失败，如会话过期）。
+/// 竞态败者的容量翻译必须精确：只有 root 记录/会话/请求结果都仍与本次
+/// 尝试一致，且按提交后的权威 Σ 确实超线时，才把它识别为容量失败。
+/// 任意条件失败 + 当前超线不能直接翻译，否则会话过期等错误会被 Home
+/// 当成容量拒绝并触发错误的补偿路径。
 #[tokio::test]
-async fn condition_failure_translation_reports_capacity_only_when_over_the_line() {
+async fn capacity_translation_requires_the_capacity_condition_to_be_the_blocker() {
     let (store, _log, authority) = fixture().await;
     let first = reserve_root_id(&authority, "ws-xlate-0", "xlate-0").await;
     activate_with_quota(&authority, &first, Some(10 * GIB), 20 * GIB)
         .await
         .unwrap();
-    // Σ=10 GiB：新 15 GiB 请求超线——翻译为容量错误。
-    let over = crate::meta::owner_roots::translate_condition_failure_as_capacity(
-        store.as_ref(),
-        "home",
-        "ws-xlate-1",
-        15 * GIB,
-        20 * GIB,
-        afs_error::Error::coded(
-            afs_error::META_CATALOG_INVALID_REQUEST,
-            "Meta transaction conditions failed; caller must refresh authority state",
-        ),
-    )
-    .await;
-    assert_eq!(over.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
-    // Σ=10 GiB：新 5 GiB 在线内——维持原错误（其他条件失败）。
-    let unchanged = crate::meta::owner_roots::translate_condition_failure_as_capacity(
-        store.as_ref(),
-        "home",
-        "ws-xlate-2",
-        5 * GIB,
-        20 * GIB,
-        afs_error::Error::coded(
-            afs_error::META_CATALOG_INVALID_REQUEST,
-            "Meta transaction conditions failed; caller must refresh authority state",
-        ),
-    )
-    .await;
-    assert_eq!(unchanged.code(), afs_error::META_CATALOG_INVALID_REQUEST);
+    let Some(MetaEntity::Root(original)) = store
+        .read(MetaRead::Root {
+            root_id: "ws-xlate-0".into(),
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing");
+    };
+    let key = RequestKey::new("home/s", "capacity-blocker-absent");
+    // 本 root 的旧值在 replace 语义下不计入 Σ（Σ 其余根=0）；新 15 GiB
+    // 相对 10 GiB 线仍超线，且 root/会话/请求结果都未变化。
+    assert_eq!(
+        update_capacity_blocker(store.as_ref(), &key, &original, 15 * GIB, 10 * GIB).await,
+        Some(0)
+    );
+    // 容量线足够时不翻译。
+    assert_eq!(
+        update_capacity_blocker(store.as_ref(), &key, &original, 15 * GIB, 100 * GIB).await,
+        None
+    );
+    // root 已被并发改写（这里用旧记录模拟）时，失败不是容量条件。
+    let mut stale = original.clone();
+    stale.local_prepare_id = "another-prepared".into();
+    assert_eq!(
+        update_capacity_blocker(store.as_ref(), &key, &stale, 15 * GIB, 20 * GIB).await,
+        None
+    );
+
+    // 激活路径：reservation 尚存、root 不存在、Σ=0，容量 0 时新 10 GiB
+    // 是唯一未满足的条件。
+    let pending = reserve_root_id(&authority, "ws-xlate-1", "xlate-1").await;
+    let activate_key = RequestKey::new("home/s", "activate-capacity-blocker-absent");
+    assert_eq!(
+        activate_capacity_blocker(store.as_ref(), &activate_key, &pending, 10 * GIB, 0).await,
+        Some(10 * GIB)
+    );
+    assert_eq!(
+        activate_capacity_blocker(store.as_ref(), &activate_key, &pending, 10 * GIB, 20 * GIB)
+            .await,
+        None
+    );
 }
