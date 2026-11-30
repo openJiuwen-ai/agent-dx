@@ -1568,6 +1568,8 @@ Coordinator 挂载同一 namespace，统一管理共享文件的回收；节点�
   仍是 inode 的 head 且 nlink 大于 0，登记才保留。否则回 `META_DFS_READER_NOT_HEAD`，Node 改用持久的
   `UpdateGcReference`，例如已 unlink 的 inode 经 `/proc/self/fd` 重开、或 head 已前移的版本。
   读打开与目录打开把解析、名字校验和这次登记合成一次 `OpenFileRead`。
+- **普通文件读写打开**：支持该能力的 Meta 在 Node 注册时返回能力位和本届 term。Node 在 `ResolveWriteAuthority` 里同时请求登记读者和解析写权。Meta 先保护候选 head，再用同一个视图核对会话、名字、链接数和版本。需要新租约时，把这些条件和旧租约状态一起交给存储事务。每个在途尝试单独结束，失败的重放不能撤销已经确认的登记。
+- Node 只有收到与本次尝试、读者号、inode、head 和注册 term 一致的确认，才把登记交给句柄。缺少确认时，Node 重新执行 `OpenFileRead` 和写权解析。名字已解绑或版本已移动、需要持久保护时，必须先取得相应的持久引用。写者交接重试期间，Node 持有原版本的保护，直到取得替代保护。
 - **GC**：GC 把表里的条目当作活引用；提交前在提交循环里复核，有规划之后登记、落在整个计划受保护 inode 上的条目时，
   计划作废。离开的会话的条目保留到 `max(deadline, now) + dfs_gc_grace_ms`。
 - **Meta 重启**：表随进程丢失。Meta 不是日志的第一个写者（writer term 大于 1）时，GC 先不删任何 inode 与版本，
