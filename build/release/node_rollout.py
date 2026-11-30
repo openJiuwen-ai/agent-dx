@@ -59,13 +59,13 @@ def http(origin, method, path, body=None, *, timeout=660):
                           payload.get("message", str(error))) from error
 
 
-def kubectl(args, *, context=None, namespace=None, input=None, text=False, timeout=120):
+def kubectl(args, *, context=None, namespace=None, text=False, timeout=120):
     command = ["kubectl"]
     if context:
         command += ["--context", context]
     if namespace:
         command += ["--namespace", namespace]
-    result = subprocess.run(command + args, input=input, text=True,
+    result = subprocess.run(command + args, text=True,
                             capture_output=True, check=False, timeout=timeout)
     if result.returncode:
         raise RolloutError(f"kubectl failed: {result.stderr.strip()}")
@@ -158,9 +158,9 @@ def digest(image):
 def validate_binary_url(value):
     try:
         url = urlsplit(value) if isinstance(value, str) else None
-        if (url is None or url.scheme not in ("http", "https") or not url.hostname
-                or url.username is not None or url.password is not None
-                or any(character.isspace() for character in value)):
+        if url is None or url.scheme not in ("http", "https") or not url.hostname:
+            raise ValueError("invalid artifact URL")
+        if url.username is not None or url.password is not None or any(c.isspace() for c in value):
             raise ValueError("invalid artifact URL")
         # Accessing port also validates malformed ports without including the URL in errors.
         _ = url.port
@@ -226,14 +226,19 @@ def kget(plan, resource, name=None):
 
 def artifacts_configmap(sts):
     spec = sts["spec"]["template"]["spec"]
-    mounts = {mount["name"] for item in spec.get("containers", [])
-              for mount in item.get("volumeMounts", [])
-              if mount.get("mountPath", "").rstrip("/") == "/etc/adx-iac"}
-    volumes = [volume for volume in spec.get("volumes", []) if "configMap" in volume]
-    preferred = [volume for volume in volumes if volume.get("name") in mounts
-                 or volume.get("name", "").startswith("adx-iac")
-                 or volume["configMap"].get("name", "").startswith("adx-iac")]
-    names = {volume["configMap"].get("name") for volume in preferred}
+    mounts = set()
+    for item in spec.get("containers", []):
+        for mount in item.get("volumeMounts", []):
+            if mount.get("mountPath", "").rstrip("/") == "/etc/adx-iac":
+                mounts.add(mount["name"])
+    names = set()
+    for volume in spec.get("volumes", []):
+        if "configMap" not in volume:
+            continue
+        volume_name = volume.get("name", "")
+        if (volume_name in mounts or volume_name.startswith("adx-iac")
+                or volume["configMap"].get("name", "").startswith("adx-iac")):
+            names.add(volume["configMap"].get("name"))
     if not names:
         return None
     if len(names) != 1 or not all(isinstance(name, str) and name for name in names):
@@ -345,12 +350,12 @@ def check_template(plan):
 
 def check_pod(plan, pod, name):
     metadata = pod["metadata"]
-    if (metadata.get("name") != name or not metadata.get("uid")
-            or not metadata.get("resourceVersion") or metadata.get("deletionTimestamp")):
+    identified = metadata.get("name") == name and metadata.get("uid") and metadata.get("resourceVersion")
+    if not identified or metadata.get("deletionTimestamp"):
         raise RolloutError(f"{name}: missing identity or terminating Pod")
     owners = [owner for owner in metadata.get("ownerReferences", []) if owner.get("controller")]
-    if len(owners) != 1 or any(owners[0].get(key) != value for key, value in {
-            "kind": "StatefulSet", "name": STATEFULSET, "uid": plan["statefulset_uid"]}.items()):
+    expected = {"kind": "StatefulSet", "name": STATEFULSET, "uid": plan["statefulset_uid"]}
+    if len(owners) != 1 or any(owners[0].get(key) != value for key, value in expected.items()):
         raise RolloutError(f"{name}: controller owner UID mismatch")
 
 
@@ -361,27 +366,33 @@ def inspect(plan, name, pod, *, previous_session=None, timeout=None):
         # The catalog can still refer to the known original session during registration.
         # It grants no authority for this new Pod and must not be bound or verified.
         return None
-    if (view.get("protocol_version") != 3 or view.get("unknown") is not False
-            or not view.get("node_session_id")
-            or view.get("observed_pod_uid") != pod["metadata"]["uid"]):
+    known_session = view.get("unknown") is False and view.get("node_session_id")
+    pod_matches = view.get("observed_pod_uid") == pod["metadata"]["uid"]
+    if not known_session or view.get("protocol_version") != 3 or not pod_matches:
         raise RolloutError(f"{name}: unknown inspection, protocol or observed_pod_uid mismatch")
     return view
 
 
 def capabilities(plan):
-    view = http(plan["coordinator"], "GET", PREFIX + "/capabilities")
+    view = http(plan["coordinator"], "GET", f"{PREFIX}/capabilities")
     if (view.get("version") != 2 or view.get("node_protocol_version") != 3
             or view.get("migrate_deferral") is not True):
         raise RolloutError("Coordinator capability v2 / node protocol v3 / migrate_deferral required")
 
 
+def check_coordinator_origin(value):
+    origin = urlsplit(value)
+    if origin.scheme not in ("http", "https") or not origin.netloc:
+        raise RolloutError("coordinator must be an HTTP(S) origin URL")
+    if origin.query or origin.fragment or origin.path not in ("", "/"):
+        raise RolloutError("coordinator must be an HTTP(S) origin URL")
+
+
+
 def create_plan(args):
     if not args.coordinator:
         raise RolloutError("--coordinator or ADX_COORDINATOR required for a new plan")
-    origin = urlsplit(args.coordinator)
-    if (origin.scheme not in ("http", "https") or not origin.netloc
-            or origin.query or origin.fragment or origin.path not in ("", "/")):
-        raise RolloutError("coordinator must be an HTTP(S) origin URL")
+    check_coordinator_origin(args.coordinator)
     context = args.context or kubectl(["config", "current-context"], text=True)
     namespace = args.namespace
     if not namespace:
@@ -393,12 +404,13 @@ def create_plan(args):
         plan["disconnect_streams_after_seconds"] = args.disconnect_streams_after
     sts = kget(plan, "statefulset", STATEFULSET)
     image, revision = template(sts)
-    plan.update(statefulset_uid=sts["metadata"]["uid"], target_image=image, update_revision=revision)
+    controller_uid = sts["metadata"]["uid"]
+    plan.update(statefulset_uid=controller_uid, target_image=image, update_revision=revision)
     freeze_artifacts(plan, sts)
     pods = []
     for pod in kget(plan, "pods")["items"]:
         name = pod["metadata"]["name"]
-        owned = any(owner.get("uid") == plan["statefulset_uid"]
+        owned = any(owner.get("uid") == controller_uid
                     for owner in pod["metadata"].get("ownerReferences", []))
         if not owned and not name.startswith(STATEFULSET + "-"):
             continue
@@ -432,6 +444,21 @@ def integer_in_range(value, lower, upper):
     return isinstance(value, int) and not isinstance(value, bool) and lower <= value <= upper
 
 
+def batch_partition_matches(names, batches):
+    flattened = [name for batch in batches for name in batch]
+    return bool(names) and len(set(names)) == len(names) and sorted(flattened) == sorted(names)
+
+
+def valid_confirmation_policy(plan):
+    batches = plan["batches"]
+    return all(batches) and all(integer_in_range(i, 1, len(batches)) for i in plan["confirm_after_batches"])
+
+
+def canonical_ordinals(names):
+    return all(re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", name) for name in names)
+
+
+
 def validate_plan(plan):
     if plan.get("kind") == "relay":
         validate_relay_plan(plan)
@@ -441,8 +468,8 @@ def validate_plan(plan):
         return
     if plan.get("kind") not in (None, "pod"):
         raise RolloutError("invalid frozen plan kind")
-    if (plan["statefulset"] != STATEFULSET or plan["container"] != CONTAINER
-            or not isinstance(plan["epoch"], int) or plan["epoch"] <= 0):
+    valid_epoch = isinstance(plan["epoch"], int) and plan["epoch"] > 0
+    if plan["statefulset"] != STATEFULSET or plan["container"] != CONTAINER or not valid_epoch:
         raise RolloutError("invalid frozen rollout identity")
     disconnect_after = plan.get("disconnect_streams_after_seconds")
     if disconnect_after is not None and not integer_in_range(disconnect_after, 0, 3600):
@@ -461,12 +488,8 @@ def validate_plan(plan):
         for value in targets.values():
             normalize_sha256(value)
     names = [node["node_id"] for node in plan["nodes"]]
-    flattened = [name for batch in plan["batches"] for name in batch]
-    if (not names or len(set(names)) != len(names) or sorted(flattened) != sorted(names)
-            or any(not batch for batch in plan["batches"])
-            or any(not re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", name) for name in names)
-            or any(not isinstance(index, int) or not 1 <= index <= len(plan["batches"])
-                   for index in plan["confirm_after_batches"])):
+    if (not batch_partition_matches(names, plan["batches"]) or not canonical_ordinals(names)
+            or not valid_confirmation_policy(plan)):
         raise RolloutError("invalid batch partition or confirmation policy")
     actual = plan_hash(plan)
     if plan["plan_hash"] is not None and plan["plan_hash"] != actual:
@@ -485,7 +508,7 @@ def instances(plan, name):
         rows, page, snapshot = [], 1, None
         while True:
             query = urlencode({"node_id": name, "page": page, "page_size": 1000})
-            result = http(plan["coordinator"], "GET", "/instance-manager/query-tenant-instances?" + query)
+            result = http(plan["coordinator"], "GET", f"/instance-manager/query-tenant-instances?{query}")
             version = (result["epoch"], result["revision"])
             if snapshot is not None and version != snapshot:
                 break
@@ -499,6 +522,8 @@ def instances(plan, name):
 def action(plan, path, key, name, action_name, *, check=True, **extra):
     journal = plan["journal"]
     pending = journal["operations"].get(key)
+    if pending is not None and pending["done"]:
+        return pending["result"]
     if pending is None:
         body = {"task_id": plan["task_id"], "epoch": plan["epoch"],
                 "operation_id": uuid.uuid4().hex}
@@ -510,11 +535,9 @@ def action(plan, path, key, name, action_name, *, check=True, **extra):
         pending = {"body": body, "action": action_name, "done": False}
         journal["operations"][key] = pending
         save(path, plan)
-    if pending["done"]:
-        return pending["result"]
     if check:
         check_template(plan)
-    route = (PREFIX + "/tasks" if action_name == "begin" else
+    route = (f"{PREFIX}/tasks" if action_name == "begin" else
              f"{PREFIX}/tasks/{quote(plan['task_id'], safe='')}/{action_name}")
     result = http(plan["coordinator"], "POST", route, pending["body"])
     pending.update(done=True, result=result)
@@ -651,12 +674,12 @@ def running_version(plan, name, pod, *, require_ready=True):
     statuses = pod.get("status", {}).get("containerStatuses", [])
     runtime = container(statuses)
     actual = runtime.get("imageID", "unknown")
-    if (declared != plan["target_image"] or pod["metadata"].get("labels", {}).get(
-            "controller-revision-hash") != plan["update_revision"]
-            or pod.get("status", {}).get("phase") != "Running"
-            or expected not in actual.lower()
-            or (require_ready and runtime.get("ready") is not True)
-            or "running" not in runtime.get("state", {})):
+    revision = pod["metadata"].get("labels", {}).get("controller-revision-hash")
+    target_matches = (declared == plan["target_image"] and revision == plan["update_revision"]
+                      and expected in actual.lower())
+    running = pod.get("status", {}).get("phase") == "Running" and "running" in runtime.get("state", {})
+    ready = not require_ready or runtime.get("ready") is True
+    if not target_matches or not running or not ready:
         raise RolloutError(f"{name}: target={plan['target_image']} actual={actual} not ready/mismatched")
     return actual
 
@@ -736,12 +759,13 @@ def check_replacement_deadline(plan, state, name, *, identity_pending=False):
 
 def replacement_artifacts_ready(plan, path, name, pod, status):
     artifacts = status.get("artifacts") if isinstance(status, dict) else None
-    if (not isinstance(status, dict) or status.get("pod_uid") != pod["metadata"]["uid"]
-            or not isinstance(artifacts, dict)
-            or not {"state", "fallback_active", "external_declared", "components"} <= artifacts.keys()
-            or artifacts["state"] not in ("starting", "ready", "failed")
-            or not isinstance(artifacts["fallback_active"], bool)
-            or not isinstance(artifacts["components"], dict)):
+    if not isinstance(status, dict) or status.get("pod_uid") != pod["metadata"]["uid"]:
+        raise RolloutError(f"{name}: invalid adxctl status artifacts contract or Pod UID mismatch")
+    fields = ("state", "fallback_active", "external_declared")
+    if not isinstance(artifacts, dict) or not set(fields) <= artifacts.keys():
+        raise RolloutError(f"{name}: invalid adxctl status artifacts contract or Pod UID mismatch")
+    if (artifacts["state"] not in ("starting", "ready", "failed") or not isinstance(artifacts["fallback_active"], bool)
+            or not isinstance(artifacts.get("components"), dict)):
         raise RolloutError(f"{name}: invalid adxctl status artifacts contract or Pod UID mismatch")
     state = plan["journal"]["nodes"][name]
     instance = status.get("supervisor_instance")
@@ -754,8 +778,7 @@ def replacement_artifacts_ready(plan, path, name, pod, status):
     state["replacement_supervisor_instance"] = instance
     # Keep target diagnostics even when fallback recovered enough to register with Coordinator.
     state["target_error"] = artifacts.get("target_error")
-    state["artifacts"] = {key: artifacts[key] for key in
-                          ("state", "fallback_active", "external_declared")}
+    state["artifacts"] = {key: artifacts[key] for key in fields}
     state["artifacts"]["components"] = {
         role: {"actual_sha256": item.get("actual_sha256") if isinstance(item, dict) else None}
         for role, item in artifacts["components"].items() if role in ("adxlet", "relay")}
@@ -899,11 +922,10 @@ def upgrade_node(plan, path, name):
                 state["actual_version"] = actual
                 save(path, plan)
             else:
-                if (pod["metadata"]["uid"] != bound["pod_uid"]
-                        or view["node_session_id"] != bound["node_session_id"]
-                        or view.get("task_id") != plan["task_id"]
-                        or view.get("epoch") != plan["epoch"]
-                        or phase not in ("isolated", "quiescing", "verified")):
+                pod_matches = (pod["metadata"]["uid"] == bound["pod_uid"]
+                               and view["node_session_id"] == bound["node_session_id"])
+                task_matches = view.get("task_id") == plan["task_id"] and view.get("epoch") == plan["epoch"]
+                if not pod_matches or not task_matches or phase not in ("isolated", "quiescing", "verified"):
                     raise RolloutError(f"{name}: replacement identity or phase mismatch on resume")
                 state["actual_version"] = actual
                 save(path, plan)
@@ -1060,7 +1082,7 @@ def abort(plan, path):
             # Replay only the original migration, bypassing the forward template guard.
             body = dict(pending["body"], rollback=True)
             while True:
-                http(plan["coordinator"], "POST", route + "/migrate", body)
+                http(plan["coordinator"], "POST", f"{route}/migrate", body)
                 observed = http(plan["coordinator"], "GET", route)
                 if observed["operations"][operation]["phase"] in settled:
                     break
@@ -1171,10 +1193,7 @@ def create_adxlet_plan(args):
     args.sha256 = normalize_sha256(args.sha256)
     if not args.coordinator:
         raise RolloutError("--coordinator required")
-    origin = urlsplit(args.coordinator)
-    if (origin.scheme not in ("http", "https") or not origin.netloc
-            or origin.query or origin.fragment or origin.path not in ("", "/")):
-        raise RolloutError("coordinator must be an HTTP(S) origin URL")
+    check_coordinator_origin(args.coordinator)
     context = args.context or kubectl(["config", "current-context"], text=True)
     namespace = args.namespace
     if not namespace:
@@ -1208,7 +1227,7 @@ def create_adxlet_plan(args):
         entries[name] = {"owner": plan["task_id"] + "-" + name,
                          "task_id": plan["task_id"] + "-" + name, "attempt": uuid.uuid4().hex,
                          "pod_uid": view["pod_uid"], "supervisor_instance": view["supervisor_instance"],
-                         "target_sha256": args.sha256, "node_binary": plan["node_binary"], "state": view["status"]}
+                         "target_sha256": args.sha256, "node_binary": source["node_binary"], "state": view["status"]}
     plan.update(nodes=names, batches=batch_layout(names, args.batch_size),
                 confirm_after_batches=[1] if args.confirm else [],
                 journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [], "nodes": entries})
@@ -1226,12 +1245,9 @@ def validate_adxlet_plan(plan):
     if plan["plan_hash"] is None and plan["journal"]["phase"] != "planned":
         raise RolloutError("an active journal cannot be resealed")
     names = plan["nodes"]
-    flattened = [name for batch in plan["batches"] for name in batch]
-    if not names or len(set(names)) != len(names) or sorted(flattened) != sorted(names):
+    if not batch_partition_matches(names, plan["batches"]):
         raise RolloutError("invalid batch partition")
-    if any(not batch for batch in plan["batches"]) or any(
-            not isinstance(index, int) or not 1 <= index <= len(plan["batches"])
-            for index in plan["confirm_after_batches"]):
+    if not valid_confirmation_policy(plan):
         raise RolloutError("invalid confirmation policy")
     binary_arguments(plan)
     plan["target_sha256"] = normalize_sha256(plan["target_sha256"])
@@ -1255,8 +1271,8 @@ def maintenance(plan, entry):
 
 
 def check_maintenance(entry, name, record):
-    if any(record.get(key) != value for key, value in {
-            "owner": entry["owner"], "node_id": name, "pod_uid": entry["pod_uid"]}.items()):
+    expected = {"owner": entry["owner"], "node_id": name, "pod_uid": entry["pod_uid"]}
+    if any(record.get(key) != value for key, value in expected.items()):
         raise RolloutError(f"{name}: maintenance identity changed")
 
 
@@ -1293,7 +1309,7 @@ def upgrade_adxlet_node(plan, name):
             return
         if view.get("status") == "in_progress" or not adxlet_ready(view):
             raise RolloutError(f"{name}: cannot prepare unhealthy or busy process")
-        record = http(plan["coordinator"], "POST", MAINTENANCE + "/prepare", {
+        record = http(plan["coordinator"], "POST", f"{MAINTENANCE}/prepare", {
             "owner": entry["owner"], "node_id": name, "pod_uid": entry["pod_uid"],
             "expected_session_id": view["adxlet"]["session_id"]})
         check_maintenance(entry, name, record)
@@ -1346,18 +1362,17 @@ def upgrade_adxlet_node(plan, name):
                                      and record.get("current_session_routable") is True
                                      and record.get("current_reconciling") is False)
                 if coordinator_ready:
-                    receipt = http(plan["coordinator"], "POST", MAINTENANCE + "/release", {
+                    receipt = http(plan["coordinator"], "POST", f"{MAINTENANCE}/release", {
                         "owner": entry["owner"], "node_id": name, "expected_session_id": node["session_id"]})
                     check_maintenance(entry, name, receipt)
                     if (receipt.get("state") != "released" or receipt.get("released") is not True
                             or receipt.get("released_session_id") != node["session_id"]):
                         raise RolloutError(f"{name}: invalid release receipt")
-                    if rolled_back and (not isinstance(record.get("admin_scheduling_paused"), bool)
-                                        or receipt.get("admin_scheduling_paused") is not
-                                        record["admin_scheduling_paused"]
-                                        or receipt.get("accepting_allocations") is not
-                                        (not record["admin_scheduling_paused"])):
-                        raise RolloutError(f"{name}: rollback release did not preserve administrator pause")
+                    if rolled_back:
+                        paused = record.get("admin_scheduling_paused")
+                        if (not isinstance(paused, bool) or receipt.get("admin_scheduling_paused") is not paused
+                                or receipt.get("accepting_allocations") is not (not paused)):
+                            raise RolloutError(f"{name}: rollback release did not preserve administrator pause")
             else:
                 raise RolloutError(f"{name}: invalid maintenance state")
         if time.monotonic() >= deadline:
@@ -1411,7 +1426,8 @@ def relayctl(plan, name, operation, *args):
         view = json.loads(result.stdout)
     except ValueError as error:
         raise RolloutError(f"{name}: relay {operation} invalid response: {result.stderr.strip()}") from error
-    if not isinstance(view, dict) or "status" not in view or (result.returncode and operation != "apply"):
+    command_failed = result.returncode and operation != "apply"
+    if not isinstance(view, dict) or "status" not in view or command_failed:
         raise RolloutError(f"{name}: relay {operation} failed: {result.stderr.strip()}")
     return view
 
@@ -1471,21 +1487,24 @@ def create_relay_plan(args):
             raise RolloutError(f"noncanonical ordinal Pod name: {name}")
         names.append(name)
     names.sort(key=lambda name: int(name.rsplit("-", 1)[1]))
-    if not names or len(set(names)) != len(names) or (selected is not None and selected != set(names)):
+    available = set(names)
+    selection_matches = selected is None or selected == available
+    if not names or len(available) != len(names) or not selection_matches:
         raise RolloutError("--nodes must select existing adx-node Pods")
+    entries = {}
     plan.update(nodes=names, batches=batch_layout(names, args.batch_size),
                 confirm_after_batches=[1] if args.confirm else [],
-                journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [], "nodes": {}})
+                journal={"phase": "planned", "current_batch": 0, "confirmed_batches": [], "nodes": entries})
     for name in names:
         view = relayctl(plan, name, "query")
         check_boot_fallback(name, view)
         if not relay_available(view):
             raise RolloutError(f"{name}: busy or not ready for relay replacement")
-        plan["journal"]["nodes"][name] = {
+        entries[name] = {
             "task_id": plan["task_id"] + "-" + name, "attempt": uuid.uuid4().hex,
             "pod_uid": view["pod_uid"], "supervisor_instance": view["supervisor_instance"],
             "old_proxy_session_id": view["relay"]["proxy_session_id"], "target_sha256": args.sha256,
-            "node_binary": plan["node_binary"], "state": "pending"}
+            "node_binary": source["node_binary"], "state": "pending"}
         check_relay_identity(plan, name, view)
     return plan
 
@@ -1496,12 +1515,10 @@ def validate_relay_plan(plan):
     if plan["plan_hash"] is None and plan["journal"]["phase"] != "planned":
         raise RolloutError("an active journal cannot be resealed")
     names = plan["nodes"]
-    if (plan["statefulset"] != STATEFULSET or not plan["statefulset_uid"] or not names
-            or len(set(names)) != len(names) or any(not re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", n) for n in names)
-            or sorted(n for batch in plan["batches"] for n in batch) != sorted(names)
-            or any(not batch for batch in plan["batches"])
-            or any(not integer_in_range(index, 1, len(plan["batches"])) for index in plan["confirm_after_batches"])
-            or set(plan["journal"]["nodes"]) != set(names)):
+    if plan["statefulset"] != STATEFULSET or not plan["statefulset_uid"] or set(plan["journal"]["nodes"]) != set(names):
+        raise RolloutError("invalid relay plan partition or identity")
+    if (not batch_partition_matches(names, plan["batches"]) or not canonical_ordinals(names)
+            or not valid_confirmation_policy(plan)):
         raise RolloutError("invalid relay plan partition or identity")
     binary_arguments(plan)
     plan["target_sha256"] = normalize_sha256(plan["target_sha256"])
@@ -1511,8 +1528,9 @@ def validate_relay_plan(plan):
     for name in names:
         entry = plan["journal"]["nodes"][name]
         entry["target_sha256"] = normalize_sha256(entry["target_sha256"])
-        if (set(entry) != RELAY_JOURNAL_FIELDS or not all(isinstance(v, str) and v for v in entry.values())
-                or entry["target_sha256"] != plan["target_sha256"] or entry["node_binary"] != plan["node_binary"]):
+        if set(entry) != RELAY_JOURNAL_FIELDS or not all(isinstance(v, str) and v for v in entry.values()):
+            raise RolloutError("invalid relay journal identity")
+        if entry["target_sha256"] != plan["target_sha256"] or entry["node_binary"] != plan["node_binary"]:
             raise RolloutError("invalid relay journal identity")
 
 
@@ -1540,9 +1558,11 @@ def upgrade_relay_node(plan, name):
         status = view.get("status")
         relay = view.get("relay") or {}
         if status == "succeeded":
-            if (not relay_ready(view) or not sha256_matches(relay.get("sha256"), entry["target_sha256"])
-                    or not sha256_matches(view.get("target_sha256"), entry["target_sha256"])
-                    or relay.get("proxy_session_id") == entry["old_proxy_session_id"]):
+            target = entry["target_sha256"]
+            digests_match = (sha256_matches(relay.get("sha256"), target)
+                             and sha256_matches(view.get("target_sha256"), target))
+            new_session = relay.get("proxy_session_id") != entry["old_proxy_session_id"]
+            if not relay_ready(view) or not digests_match or not new_session:
                 raise RolloutError(f"{name}: unverified relay success")
             entry["state"] = "succeeded"
             return
