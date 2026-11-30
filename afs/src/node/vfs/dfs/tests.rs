@@ -128,6 +128,7 @@ struct RecordingMeta {
     next_metadata_sync_error: Mutex<Option<Error>>,
     next_renew_error: Mutex<Option<Error>>,
     next_open_write_error: Mutex<Option<Error>>,
+    unlink_at_resolve: std::sync::atomic::AtomicBool,
     next_get_inode_error: Mutex<Option<Error>>,
     next_get_inode_pause: Mutex<Option<Arc<NativeReadPause>>>,
     next_get_file_version_error: Mutex<Option<Error>>,
@@ -161,6 +162,11 @@ struct RecordingMeta {
     rename_errors: Mutex<VecDeque<Error>>,
     /// Operation ids `rename` was called with.
     rename_operations: Mutex<Vec<OperationId>>,
+    rw_capability: Mutex<Option<u64>>,
+    rw_calls: Mutex<Vec<u64>>,
+    rw_reply: Mutex<Option<(bool, u64)>>,
+    rw_before_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    legacy_readers: Mutex<Vec<u64>>,
     /// Scripted `open_file_read` answers (registered, Meta term, writer
     /// elsewhere); none left: today's resolution, nothing registered.
     open_read_replies: Mutex<VecDeque<(bool, u64, bool)>>,
@@ -214,6 +220,7 @@ impl RecordingMeta {
             next_metadata_sync_error: Mutex::new(None),
             next_renew_error: Mutex::new(None),
             next_open_write_error: Mutex::new(None),
+            unlink_at_resolve: Default::default(),
             next_get_inode_error: Mutex::new(None),
             next_get_inode_pause: Mutex::new(None),
             next_get_file_version_error: Mutex::new(None),
@@ -235,6 +242,11 @@ impl RecordingMeta {
             dir_page_calls: AtomicUsize::new(0),
             rename_errors: Mutex::new(VecDeque::new()),
             rename_operations: Mutex::new(Vec::new()),
+            rw_capability: Mutex::new(None),
+            rw_calls: Mutex::new(Vec::new()),
+            rw_reply: Mutex::new(None),
+            rw_before_reply: Mutex::new(None),
+            legacy_readers: Mutex::new(Vec::new()),
             open_read_replies: Mutex::new(VecDeque::new()),
             create_registers: Mutex::new(None),
             file_version_loads: AtomicUsize::new(0),
@@ -484,13 +496,44 @@ impl DfsMeta for RecordingMeta {
         Ok((inode, lease, term))
     }
 
+    fn write_reader_capability(&self) -> Option<u64> {
+        *self.rw_capability.lock().unwrap()
+    }
+
+    fn resolve_write_with_reader(
+        &self,
+        reader: u64,
+        _inode: &InodeId,
+        _name: Option<(&InodeId, &[u8])>,
+        _shared: bool,
+    ) -> Result<Option<(super::OpenedForRead, WriteLease)>> {
+        self.rw_calls.lock().unwrap().push(reader);
+        if let Some(check) = self.rw_before_reply.lock().unwrap().take() {
+            check();
+        }
+        let Some((registered, meta_term)) = *self.rw_reply.lock().unwrap() else {
+            return Ok(None);
+        };
+        let (inode, lease) = self.observed_write_authority()?;
+        Ok(Some((
+            super::OpenedForRead {
+                inode: Some(inode),
+                registered,
+                meta_term,
+                writer_elsewhere: false,
+            },
+            lease,
+        )))
+    }
+
     fn open_file_read(
         &self,
-        _: u64,
+        reader: u64,
         inode_id: &InodeId,
         _: Option<(&InodeId, &[u8])>,
         _: bool,
     ) -> Result<super::OpenedForRead> {
+        self.legacy_readers.lock().unwrap().push(reader);
         let Some((registered, meta_term, writer_elsewhere)) =
             self.open_read_replies.lock().unwrap().pop_front()
         else {
@@ -562,6 +605,9 @@ impl DfsMeta for RecordingMeta {
 
     fn resolve_write_authority(&self, _: &InodeId) -> Result<(InodeRecord, WriteLease)> {
         self.resolve_write_calls.fetch_add(1, Ordering::SeqCst);
+        if self.unlink_at_resolve.swap(false, Ordering::SeqCst) {
+            self.inode.lock().unwrap().attributes.nlink = 0;
+        }
         self.observed_write_authority()
     }
 

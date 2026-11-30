@@ -12,6 +12,7 @@ pub struct GrpcDfsMeta {
     pub(super) namespace_id: crate::dfs::NamespaceId,
     pub(super) timeout: Duration,
     sequence: AtomicU64,
+    pub(crate) registration: std::sync::OnceLock<std::sync::Weak<crate::node::NodeReadiness>>,
     pub(super) placement: Mutex<Option<Arc<crate::dfs::PlacementSnapshot>>>,
     pub(super) read_work: Option<crate::node::metrics::work::ReadWorkMetrics>,
 }
@@ -48,6 +49,7 @@ impl GrpcDfsMeta {
             namespace_id,
             timeout,
             sequence: AtomicU64::new(1),
+            registration: Default::default(),
             placement: Mutex::new(None),
             read_work: None,
         })
