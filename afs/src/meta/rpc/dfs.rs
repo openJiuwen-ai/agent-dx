@@ -906,6 +906,7 @@ impl DfsMetaService for DfsMetaRpc {
             .await
             .map_err(afs_transport::grpc::error_status::error_to_status)?;
         Ok(Response::new(ResolveDfsWriteAuthorityReply {
+            reader: None,
             inode: Some(wire_dfs_inode(inode)),
             write_lease: Some(wire_dfs_write_lease(lease)),
         }))

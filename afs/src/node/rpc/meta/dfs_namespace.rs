@@ -837,6 +837,7 @@ impl GrpcDfsMeta {
                             operation_id: self.request_id(),
                             inode_id: inode_id.0,
                             lease_seconds,
+                            reader: None,
                         },
                     ))
                     .await?
