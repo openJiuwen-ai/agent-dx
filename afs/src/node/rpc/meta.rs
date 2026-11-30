@@ -429,6 +429,8 @@ impl RootMeta for GrpcRootMeta {
                 quota_limit_bytes: prepared.quota_limit_bytes().unwrap_or(0),
                 // Home 现取的 statvfs 当前可用字节，Meta 容量准入用。
                 capacity_available_bytes,
+                // 存量纳管豁免容量线，新建仍受约束。
+                adopted: prepared.adopted(),
             }))?
             .into_inner();
         grant_from_wire(required(reply.access, "ActivateRoot.access")?)

@@ -480,6 +480,8 @@ impl OwnerRootsService for OwnerRootsRpc {
                     .then_some(request.quota_limit_bytes),
                 // Home 上报的 statvfs 当前可用字节，配额启用时做容量准入。
                 capacity_available_bytes: request.capacity_available_bytes,
+                // 存量纳管激活豁免容量线；新建恒为 false。
+                adopted: request.adopted,
             })
             .await
             .map_err(afs_transport::grpc::error_status::error_to_status)?;

@@ -193,6 +193,7 @@ async fn activate_root(meta: &Meta, root_id: &str, session_id: &str) {
         .activate_root(ActivateRootInput {
             quota_limit_bytes: None,
             capacity_available_bytes: 0,
+            adopted: false,
             request_id: format!("activate-{root_id}"),
             reservation: WireRootReservation {
                 root_id: reserved.root_id,

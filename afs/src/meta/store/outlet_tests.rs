@@ -61,6 +61,7 @@ mod outlet_active_roots_tests {
             .activate_root(ActivateRootInput {
                 quota_limit_bytes: None,
                 capacity_available_bytes: 0,
+                adopted: false,
                 request_id: format!("activate-{intent}"),
                 local_prepare_id: "prepared".into(),
                 reservation: WireRootReservation {
@@ -295,6 +296,7 @@ mod outlet_digest_tests {
             .activate_root(ActivateRootInput {
                 quota_limit_bytes: None,
                 capacity_available_bytes: 0,
+                adopted: false,
                 request_id: format!("activate-{intent}"),
                 local_prepare_id: "prepared".into(),
                 reservation: WireRootReservation {

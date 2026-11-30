@@ -738,15 +738,32 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                 let snapshot = self.store.read(MetaRead::ActiveRoots).await?;
                 let committed =
                     quota_limits_of(&snapshot.entities, &root.home_node_id, &root.root_id);
-                if committed.saturating_add(limit) > input.capacity_available_bytes {
+                // 存量纳管（adopted）豁免容量线：目录里的数据已占用物理
+                // 空间，拒绝只会让存量业务整体不可用。代价是多根限额之和
+                // 可超过卷容量，单根仍受内核硬限约束，全局由 ENOSPC 兜底。
+                // 这里只记录观测日志；新建与调额不豁免。
+                let reserved = committed.saturating_add(limit);
+                if input.adopted {
+                    if reserved > input.capacity_available_bytes {
+                        afs_logging::warn!("ownerfs.quota.adopt_overcommitted";
+                            "home_node_id" => root.home_node_id.clone(),
+                            "root_id" => root.root_id.clone(),
+                            "reserved_bytes" => reserved,
+                            "limit_bytes" => limit,
+                            "capacity_bytes" => input.capacity_available_bytes,
+                            "overcommit_bytes" => reserved
+                                .saturating_sub(input.capacity_available_bytes));
+                    }
+                } else if reserved > input.capacity_available_bytes {
                     return Err(quota_capacity_exceeded(
                         &root.home_node_id,
                         committed,
                         limit,
                         input.capacity_available_bytes,
                     ));
+                } else {
+                    capacity_recheck_ids = Some((root.home_node_id.clone(), root.root_id.clone()));
                 }
-                capacity_recheck_ids = Some((root.home_node_id.clone(), root.root_id.clone()));
             }
             let grant = home_grant(&root, 1);
             let mut txn = MetaTxn::new(key.clone(), StoreOperation::ActivateRoot);
@@ -761,7 +778,9 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                 }),
                 TxnCondition::EntityEquals(MetaEntity::RootReservation(record.clone())),
             ]);
-            if let Some(limit) = input.quota_limit_bytes {
+            if !input.adopted
+                && let Some(limit) = input.quota_limit_bytes
+            {
                 txn.conditions.push(TxnCondition::RootQuotaCapacity {
                     home_node_id: root.home_node_id.clone(),
                     root_id: root.root_id.clone(),
@@ -1598,6 +1617,10 @@ pub struct ActivateRootInput {
     /// （静态容量线，随请求复述）。配额启用时做容量准入（见
     /// `admit_quota_capacity`）；0 表示未上报/未启用。
     pub capacity_available_bytes: u64,
+    /// 是否来自存量目录纳管。纳管豁免容量线：存量数据已占用空间，
+    /// 拒绝只会让业务不可用；限额仍按默认额度持久化，超线仅记观测日志。
+    /// 新建恒为 false。
+    pub adopted: bool,
 }
 
 pub struct WireRootReservation {
@@ -2469,6 +2492,7 @@ mod tests {
             .activate_root(ActivateRootInput {
                 quota_limit_bytes: None,
                 capacity_available_bytes: 0,
+                adopted: false,
                 request_id: "activate-1".into(),
                 reservation: wire_reservation(&reservation),
                 local_prepare_id: "local-prepare-1".into(),
@@ -2480,6 +2504,7 @@ mod tests {
             .activate_root(ActivateRootInput {
                 quota_limit_bytes: None,
                 capacity_available_bytes: 0,
+                adopted: false,
                 request_id: "activate-1".into(),
                 reservation: wire_reservation(&reservation),
                 local_prepare_id: "local-prepare-2".into(),

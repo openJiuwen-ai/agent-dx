@@ -746,6 +746,7 @@ async fn persistent_mtls_activate_and_abort_cannot_both_commit() {
         local_prepare_id: "persisted-prepare-evidence".into(),
         parent_fsync_generation: 1,
         parent_fsync_complete: true,
+        adopted: false,
     };
     let abort_request = Fixture::abort_request(&reservation, "abort");
     let (activated, aborted) = tokio::join!(

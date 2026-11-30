@@ -1476,16 +1476,10 @@ impl RootManager {
                 return Err(error);
             }
         };
-        if let Err(error) = self.activate_prepared(name.to_os_string(), &prepared) {
-            // 容量准入拒绝（§5.6）：Meta 确定性拒绝，当场摘账、撤销预留并
-            // 清掉 prepared 记录；存量业务目录原地保留，等容量回升后重扫
-            // 再纳管。其他激活错误（回复丢失的网络歧义）交由启动 reconcile
-            // 收口。
-            if error.code() == afs_error::META_OWNER_QUOTA_CAPACITY {
-                self.compensate_activation_capacity_rejection(&prepared, name);
-            }
-            return Err(error);
-        }
+        // 纳管激活豁免容量准入（Meta 侧 adopted=true 不推容量条件），
+        // 因此这里不再有容量拒绝的补偿分支。其他激活错误（回复丢失的
+        // 网络歧义）交由启动 reconcile 收口。
+        self.activate_prepared(name.to_os_string(), &prepared)?;
         afs_logging::info!("ownerfs.adopt.adopted";
             "root_id" => ?id,
             "epoch" => reservation.epoch);
@@ -2170,9 +2164,9 @@ impl RootManager {
     /// 隐形记账状态与同会话无法重试的悬挂预留。与其他激活错误（回复丢失
     /// 的网络歧义，交由启动 reconcile 收口）不同，这里必须当场收口：
     /// 摘账（strip+zero）→ 撤销预留 → 清掉 prepared 记录；仅在 Create
-    /// 本次自建目录时一并移除目录（adopt 与复用目录承载存量数据，绝不
-    /// 删除，原地保留等待重试/纳管），防止孤儿空目录被启动扫描纳管成
-    /// 幽灵 workspace。补偿步失败只告警不吞并原始错误：残留的泄漏账目由
+    /// 本次自建目录时一并移除目录（复用目录承载存量数据，绝不删除，原地
+    /// 保留等待重试/纳管），防止孤儿空目录被启动扫描纳管成幽灵
+    /// workspace。补偿步失败只告警不吞并原始错误：残留的泄漏账目由
     /// `list_records` 泄漏检测暴露，交由运维收敛。
     fn compensate_activation_capacity_rejection(&self, prepared: &PreparedRoot, name: &OsStr) {
         let reservation = prepared.reservation();
@@ -5070,8 +5064,9 @@ mod tests {
             let mut state = self.0.lock().unwrap();
             let reservation = prepared.reservation();
             assert_eq!(state.pending.as_ref(), Some(reservation));
-            if state.fail_activate_capacity {
-                // 镜像真实 Meta：容量准入在事务提交前拒绝（预留保持悬挂）。
+            if state.fail_activate_capacity && !prepared.adopted() {
+                // 镜像真实 Meta：配额启用时新建的容量准入在事务提交前拒绝
+                // （预留保持悬挂）；存量纳管豁免该检查。
                 return Err(Error::coded(
                     afs_error::META_OWNER_QUOTA_CAPACITY,
                     "injected capacity rejection",
@@ -6934,13 +6929,12 @@ mod tests {
         assert_eq!(root.grant().home_session_id, "new-session");
     }
 
-    /// §5.6 兑现：纳管激活被容量准入确定性拒绝时，prepare 已在内核打标设
-    /// 限并写入 catalog——必须当场摘账、撤销悬挂预留并清掉 prepared 记录，
-    /// 不留"目录已记账而 Meta 无根"的隐形记账状态；存量业务目录原地保留。
-    /// 容量回升后重扫即可纳管成功（预留可重新发起）。容量拒绝由 Meta 注入
-    /// （与本卷 quota 开关无关：未启用时本地无内核门禁，仅驱动补偿路径）。
+    /// §5.6 兑现：存量纳管豁免容量准入。卷已无可留空间（Meta 注入容量拒绝）
+    /// 时，纳管仍须成功——目录承载既有业务数据，拒绝只会让它直接不可用；
+    /// Meta 侧以 adopted=true 跳过容量条件，仅记录超线观测日志。豁免不得
+    /// 外溢到新建：同卷 create 仍返回容量错误，纳管根与存量数据不受影响。
     #[test]
-    fn adopt_capacity_rejection_releases_pending_state_and_keeps_data() {
+    fn adopt_skips_capacity_admission_while_creation_stays_guarded() {
         let temp = tempfile::tempdir().unwrap();
         let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
         let meta = Arc::new(RecoveryMeta::default());
@@ -6954,29 +6948,50 @@ mod tests {
         )
         .unwrap();
         meta.0.lock().unwrap().fail_activate_capacity = true;
+
+        // 纳管成功：预留被消费、Meta 有 active 根、catalog 有记录。
         let summary = manager.adopt_pre_existing_roots();
-        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.adopted, 1);
+        assert_eq!(summary.failed, 0);
         let id = root_id_from_name(OsStr::new("alice")).unwrap();
         {
             let state = meta.0.lock().unwrap();
             assert!(
                 state.pending.is_none(),
-                "capacity rejection must abort the reservation"
+                "successful adoption must consume the reservation"
             );
-            assert!(state.active.is_none());
+            assert!(
+                state.active.as_ref().is_some_and(|active| active.id == id),
+                "adopted root must be active in Meta"
+            );
         }
-        assert!(manager.catalog.lookup_root(&id).unwrap().is_none());
-        // 存量数据原地完整保留（与 prepare 失败同一策略）。
+        assert!(manager.catalog.lookup_root(&id).unwrap().is_some());
+        // 存量数据原地完整保留。
         assert_eq!(
             std::fs::read(temp.path().join("alice/marker.txt")).unwrap(),
             b"old"
         );
 
-        // 容量回升（拒绝解除）后重扫：预留重新发起，纳管成功。
-        meta.0.lock().unwrap().fail_activate_capacity = false;
-        let summary = manager.adopt_pre_existing_roots();
-        assert_eq!(summary.adopted, 1);
+        // 新建仍受容量线约束：纳管豁免不外溢到 create。
+        let owner = std::fs::metadata(temp.path()).unwrap();
+        let params = RootCreateParams {
+            quota_limit_bytes: None,
+            name: b"job".to_vec(),
+            uid: owner.uid(),
+            gid: owner.gid(),
+            mode: 0o700,
+        };
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        let error = manager
+            .prepare_owner_root("node-a", &reservation, &params)
+            .unwrap_err();
+        assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+        // 纳管根与存量数据不受后续新建拒绝影响。
         assert!(meta.lookup_root(&id).unwrap().is_some());
+        assert_eq!(
+            std::fs::read(temp.path().join("alice/marker.txt")).unwrap(),
+            b"old"
+        );
     }
 
     /// §5.6 兑现：Create 激活被容量准入确定性拒绝时，prepare 落下的半状态

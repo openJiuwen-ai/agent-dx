@@ -303,7 +303,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `dfs_rdma_require_server_generation` | 产品差异 | Node | `false` | DFS RDMA 强围栏。开启后拒绝旧客户端请求和旧服务端返回的空代际会话。滚动升级期间允许兼容会话时，留意服务端重启后的旧会话 ID 复用风险及 `afs_dfs_rdma_unbound_sessions`、`afs_dfs_rdma_unbound_server_replies_total` |
 | `data_dir` | 产品差异 | 两者 | `/tmp/afs-<id>/data` | 数据目录，必须是绝对路径；默认值只适合临时运行 |
 | `ownerfs_data_dir` | 产品差异 | Node | `<data_dir>/ownerfs` | OwnerFs 存储根：workspace 数据目录、catalog 与 trash 都在这一层。必须是绝对路径；纳管既有数据时指向这些目录的父目录；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
-| `ownerfs_quota_enforced` | 产品差异 | Node | `true` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。开启时创建必须通过 apply/set/verify 门禁：卷不支持 project 配额或设置失败一律 503/500，workspace 绝不进入可写路径；关闭只影响新的 create/纳管（不再设置配额），已打标 workspace 的内核硬限额仍然生效，删除路径仍会摘账（zero_limit + strip_project） |
+| `ownerfs_quota_enforced` | 产品差异 | Node | `true` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。开启时创建必须通过 apply/set/verify 门禁：卷不支持 project 配额或设置失败一律 503/500，workspace 绝不进入可写路径；Meta 还对新建与调额做容量准入（Σ 活跃根限额 ≤ 启动快照可用字节，超出返回 503），存量目录纳管激活豁免该准入并只记 `ownerfs.quota.adopt_overcommitted` 观测日志；关闭只影响新的 create/纳管（不再设置配额），已打标 workspace 的内核硬限额仍然生效，删除路径仍会摘账（zero_limit + strip_project） |
 | `ownerfs_quota_default_limit_bytes` | 产品差异 | Node | `21474836480` | create 请求未带 `quota_limit_bytes` 时回落到的默认硬配额（字节，默认 20 GiB）；启用配额时必须为正。请求上限还受卷容量约束：节点启动时按卷容量推导一次（statvfs，5% 保留），运行期卷扩缩容不刷新；越界返回 400 |
 | `uds_path` | 产品差异 | Node | `/tmp/afs-<id>/local.sock` | Local SDK 的 Unix socket 路径 |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |

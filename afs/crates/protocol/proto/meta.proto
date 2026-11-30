@@ -240,6 +240,11 @@ message ActivateRootRequest {
   // （META_OWNER_QUOTA_CAPACITY）。0 表示未上报/未启用：配额启用时按
   // 容量不足拒绝（fail-closed）；配额未启用时忽略。
   uint64 capacity_available_bytes = 7;
+  // 该激活是否来自存量目录纳管（Adopt）。true 时跳过容量准入：存量业务
+  // 已占用空间，拒绝纳管会让它直接不可用；限额仍按默认额度写入，Meta
+  // 只记录 overcommit 观测日志。新建 workspace 恒为 false，仍受容量线
+  // 约束。
+  bool adopted = 8;
 }
 
 message ActivateRootReply {

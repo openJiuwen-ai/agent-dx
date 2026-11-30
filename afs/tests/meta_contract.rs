@@ -1341,6 +1341,7 @@ async fn owner_authority_reserve_activate_acquire_validate_and_recover() {
             local_prepare_id: "local-prepare-a".into(),
             parent_fsync_generation: 1,
             parent_fsync_complete: true,
+            adopted: false,
         }))
         .await
         .unwrap()

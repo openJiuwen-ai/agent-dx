@@ -53,6 +53,7 @@ async fn activate(
         .activate_root(ActivateRootInput {
             quota_limit_bytes: None,
             capacity_available_bytes: 0,
+            adopted: false,
             request_id: format!("activate-{}", r.create_intent_id),
             local_prepare_id: "prepared".into(),
             reservation: WireRootReservation {
@@ -252,6 +253,7 @@ async fn requester_abort_and_home_activation_cannot_both_win() {
             .activate_root(ActivateRootInput {
                 quota_limit_bytes: None,
                 capacity_available_bytes: 0,
+                adopted: false,
                 request_id: "late-activate".into(),
                 local_prepare_id: "prepared".into(),
                 reservation: WireRootReservation {
@@ -677,6 +679,7 @@ async fn restarted_home_aborts_old_reservation_without_reviving_its_session() {
             .activate_root(ActivateRootInput {
                 quota_limit_bytes: None,
                 capacity_available_bytes: 0,
+                adopted: false,
                 request_id: "late-activate-after-abort".into(),
                 local_prepare_id: "prepared".into(),
                 reservation: WireRootReservation {
@@ -1105,12 +1108,47 @@ async fn activate_with_quota(
     quota_limit_bytes: Option<u64>,
     capacity_available_bytes: u64,
 ) -> afs_error::Result<RootAccessGrant> {
+    activate_with_quota_kind(
+        authority,
+        reservation,
+        quota_limit_bytes,
+        capacity_available_bytes,
+        false,
+    )
+    .await
+}
+
+/// 存量纳管激活：豁免容量线（Meta 仍持久化限额，只记 overcommit 日志）。
+async fn activate_adopted_with_quota(
+    authority: &StoreOwnerRootAuthority,
+    reservation: &RootReservationRecord,
+    quota_limit_bytes: Option<u64>,
+    capacity_available_bytes: u64,
+) -> afs_error::Result<RootAccessGrant> {
+    activate_with_quota_kind(
+        authority,
+        reservation,
+        quota_limit_bytes,
+        capacity_available_bytes,
+        true,
+    )
+    .await
+}
+
+async fn activate_with_quota_kind(
+    authority: &StoreOwnerRootAuthority,
+    reservation: &RootReservationRecord,
+    quota_limit_bytes: Option<u64>,
+    capacity_available_bytes: u64,
+    adopted: bool,
+) -> afs_error::Result<RootAccessGrant> {
     authority
         .activate_root(ActivateRootInput {
             request_id: format!("activate-{}", reservation.create_intent_id),
             local_prepare_id: "prepared".into(),
             quota_limit_bytes,
             capacity_available_bytes,
+            adopted,
             reservation: WireRootReservation {
                 root_id: reservation.root_id.clone(),
                 root_epoch: reservation.root_epoch,
@@ -1189,6 +1227,45 @@ async fn activate_root_rejects_the_root_that_would_oversell_home_capacity() {
         panic!("root record missing");
     };
     assert_eq!(root.quota_limit_bytes, Some(10 * GIB));
+}
+
+/// 存量纳管豁免：100 GiB 卷上已有 10 × 10 GiB 根后，第 11 个目录以纳管
+/// 方式接入不被容量线拒绝，限额照常持久化；同一容量线下新建仍被拒绝——
+/// 豁免只放行存量接入，不放宽 create。
+#[tokio::test]
+async fn adopted_root_skips_capacity_admission_while_creation_stays_guarded() {
+    let (store, _log, authority) = fixture().await;
+    for index in 0..10 {
+        let reservation = reserve_root_id(
+            &authority,
+            &format!("ws-{index:02}"),
+            &format!("fill-{index}"),
+        )
+        .await;
+        activate_with_quota(&authority, &reservation, Some(10 * GIB), 100 * GIB)
+            .await
+            .unwrap();
+    }
+    let legacy = reserve_root_id(&authority, "ws-legacy", "legacy").await;
+    activate_adopted_with_quota(&authority, &legacy, Some(10 * GIB), 100 * GIB)
+        .await
+        .expect("adoption must be exempt from the capacity line");
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: "ws-legacy".into(),
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("adopted root record missing");
+    };
+    assert_eq!(root.quota_limit_bytes, Some(10 * GIB));
+    let next = reserve_root_id(&authority, "ws-next", "next").await;
+    let error = activate_with_quota(&authority, &next, Some(10 * GIB), 100 * GIB)
+        .await
+        .expect_err("a new workspace must still be rejected");
+    assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
 }
 
 /// fail-closed：配额启用而容量未上报（0）时按容量不足拒绝。

@@ -1183,6 +1183,17 @@ root 调用者可显式指定属主，与 `chown(2)` 一致，供管理员启用
 此信任边界与其余 OwnerFiles 数据路径相同，防止该情形需要节点侧用户身份证明。
 检查失败时 Home 不创建目录，也不写 catalog 或 Meta。
 
+OwnerFs workspace 可启用基于 ext4 project quota 的磁盘硬配额（`ownerfs_quota_enforced`）：
+create 按请求的 `quota_limit_bytes` 或 `ownerfs_quota_default_limit_bytes` 在 Home 卷上
+apply/set/verify 内核限额，任何一步失败都拒绝创建（fail-closed），workspace 不进入可写路径。
+启用配额时 Meta 还做容量准入：以 Home 会话上报的卷当前可用字节复检该 Home 活跃根限额
+之和，新建与调额超出静态容量线即返回 `META_OWNER_QUOTA_CAPACITY`（503，确定性拒绝）。
+存量目录纳管（adopt）豁免该准入——目录里的数据已占用物理空间，拒绝只会让存量业务不可用；
+限额仍按默认额度写入，Meta 超线时只记 `ownerfs.quota.adopt_overcommitted` 观测日志。
+因此容量线是新建准入线而非物理预留：单根仍受内核 project quota 硬限，多根争抢到物理满时
+以 ENOSPC 兜底。已落盘 workspace 的限额由内核执行，调额先经 Meta `UpdateRootQuota`
+持久化，再由节点间 `OwnerControl.WorkspaceQuotaUpdate` 转发到 Home 同步内核限额。
+
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录
 的原子判空是唯一的决策点：非空返回 `ENOTEMPTY`，已封闭的准入会恢复、已卸载的 egress bind
