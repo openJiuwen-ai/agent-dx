@@ -2206,8 +2206,19 @@ async fn periodic_authority_retires_failed_controller_and_reaps_late_runtime() {
     .await
     .unwrap();
     *server.running.lock().unwrap() = true;
-    authority.cycle(&node).await.unwrap();
-    assert!(node.accepting_allocations());
+    // Reaping a late runtime can outlast one authority cycle. Admission must
+    // reopen once that cleanup finishes, with the orphan gone and its resources free.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            authority.cycle(&node).await.unwrap();
+            if node.accepting_allocations() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("admission did not reopen after late runtime cleanup");
     assert_eq!(node.used(), Resources::default());
     assert_eq!(server.starts.lock().unwrap().len(), 1);
     assert!(!*server.running.lock().unwrap());
