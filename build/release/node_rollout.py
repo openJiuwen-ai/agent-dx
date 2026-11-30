@@ -75,7 +75,7 @@ def kubectl(args, *, context=None, namespace=None, input=None, text=False, timeo
 @contextlib.contextmanager
 def plan_lock(path):
     # The OS releases this lock on interruption. Never unlink a locked inode.
-    with open(str(path) + ".lock", "a+b") as lock:
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
         if os.name == "nt":
             import msvcrt
             lock.seek(0, os.SEEK_END)
@@ -428,6 +428,10 @@ def create_plan(args):
     return plan
 
 
+def integer_in_range(value, lower, upper):
+    return isinstance(value, int) and not isinstance(value, bool) and lower <= value <= upper
+
+
 def validate_plan(plan):
     if plan.get("kind") == "relay":
         validate_relay_plan(plan)
@@ -441,8 +445,7 @@ def validate_plan(plan):
             or not isinstance(plan["epoch"], int) or plan["epoch"] <= 0):
         raise RolloutError("invalid frozen rollout identity")
     disconnect_after = plan.get("disconnect_streams_after_seconds")
-    if disconnect_after is not None and (type(disconnect_after) is not int
-                                         or not 0 <= disconnect_after <= 3600):
+    if disconnect_after is not None and not integer_in_range(disconnect_after, 0, 3600):
         raise RolloutError("disconnect_streams_after_seconds must be between 0 and 3600")
     digest(plan["target_image"])
     mode = plan.get("artifacts_mode", "image-only")
@@ -737,7 +740,7 @@ def replacement_artifacts_ready(plan, path, name, pod, status):
             or not isinstance(artifacts, dict)
             or not {"state", "fallback_active", "external_declared", "components"} <= artifacts.keys()
             or artifacts["state"] not in ("starting", "ready", "failed")
-            or type(artifacts["fallback_active"]) is not bool
+            or not isinstance(artifacts["fallback_active"], bool)
             or not isinstance(artifacts["components"], dict)):
         raise RolloutError(f"{name}: invalid adxctl status artifacts contract or Pod UID mismatch")
     state = plan["journal"]["nodes"][name]
@@ -1497,13 +1500,13 @@ def validate_relay_plan(plan):
             or len(set(names)) != len(names) or any(not re.fullmatch(r"adx-node-(0|[1-9][0-9]*)", n) for n in names)
             or sorted(n for batch in plan["batches"] for n in batch) != sorted(names)
             or any(not batch for batch in plan["batches"])
-            or any(type(i) is not int or not 1 <= i <= len(plan["batches"]) for i in plan["confirm_after_batches"])
+            or any(not integer_in_range(index, 1, len(plan["batches"])) for index in plan["confirm_after_batches"])
             or set(plan["journal"]["nodes"]) != set(names)):
         raise RolloutError("invalid relay plan partition or identity")
     binary_arguments(plan)
     plan["target_sha256"] = normalize_sha256(plan["target_sha256"])
-    if (type(plan["drain_timeout_secs"]) is not int or not 0 <= plan["drain_timeout_secs"] <= 30
-            or type(plan["ready_timeout_secs"]) is not int or not 1 <= plan["ready_timeout_secs"] <= 86400):
+    if (not integer_in_range(plan["drain_timeout_secs"], 0, 30)
+            or not integer_in_range(plan["ready_timeout_secs"], 1, 86400)):
         raise RolloutError("invalid relay target or timeout")
     for name in names:
         entry = plan["journal"]["nodes"][name]
