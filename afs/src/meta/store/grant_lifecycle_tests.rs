@@ -1334,3 +1334,138 @@ async fn update_root_quota_cannot_raise_past_remaining_capacity() {
     };
     assert_eq!(root.quota_limit_bytes, Some(20 * GIB));
 }
+
+/// 并发竞态（锁内复检）：容量线 20 GiB、Σ=10 GiB。绕过读阶段预检查、
+/// 直接构建只带容量条件的事务——即"预检查已通过、提交前被并发激活抢先"
+/// 的窗口内事务。提交锁内按当前权威 Σ 复检：15 GiB 请求被拒
+/// （10+15 > 20），恰好放满的 10 GiB 请求通过（10+10 = 20）。不超卖由
+/// 提交锁保证，不依赖预检查的快照新鲜度。
+#[tokio::test]
+async fn root_quota_capacity_rechecks_under_the_commit_lock() {
+    let (store, _log, authority) = fixture().await;
+    let first = reserve_root_id(&authority, "ws-race-0", "race-0").await;
+    activate_with_quota(&authority, &first, Some(10 * GIB), 20 * GIB)
+        .await
+        .unwrap();
+    // 窗口内事务：预检查时刻快照仍是 Σ=0（15 GiB ≤ 20 GiB 通过），
+    // 提交时 Σ 已被并发激活顶到 10 GiB。
+    let loser_key = RequestKey::new("race", "loser");
+    let mut loser = MetaTxn::new(loser_key.clone(), StoreOperation::ActivateRoot);
+    loser
+        .conditions
+        .push(TxnCondition::RequestAbsent(loser_key.clone()));
+    loser.conditions.push(TxnCondition::RootQuotaCapacity {
+        home_node_id: "home".into(),
+        root_id: "ws-race-1".into(),
+        new_limit_bytes: 15 * GIB,
+        capacity_available_bytes: 20 * GIB,
+    });
+    loser
+        .mutations
+        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+            request: loser_key,
+            operation: loser.operation,
+            result: OperationResult::Empty,
+        }));
+    assert!(
+        matches!(
+            store.compare_and_commit(loser).await.unwrap(),
+            TxnOutcome::ConditionFailed {
+                existing_outcome: None,
+                ..
+            }
+        ),
+        "the in-lock recheck must see the concurrent 10GiB root and reject 15GiB"
+    );
+    // 边界精确性：10 GiB（Σ=10，10+10=20 ≤ 线）的事务通过。
+    let exact_key = RequestKey::new("race", "exact");
+    let mut exact = MetaTxn::new(exact_key.clone(), StoreOperation::ActivateRoot);
+    exact
+        .conditions
+        .push(TxnCondition::RequestAbsent(exact_key.clone()));
+    exact.conditions.push(TxnCondition::RootQuotaCapacity {
+        home_node_id: "home".into(),
+        root_id: "ws-race-2".into(),
+        new_limit_bytes: 10 * GIB,
+        capacity_available_bytes: 20 * GIB,
+    });
+    exact
+        .mutations
+        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+            request: exact_key,
+            operation: exact.operation,
+            result: OperationResult::Empty,
+        }));
+    assert!(matches!(
+        store.compare_and_commit(exact).await.unwrap(),
+        TxnOutcome::Committed { .. }
+    ));
+}
+
+/// 并发激活不超卖：容量线 20 GiB、两个 15 GiB 请求并发提交——无论交错
+/// 落在哪条路径（败者的读阶段预检查、或提交锁内条件失败经错误翻译），
+/// 恰好一个成功，另一个以 META_OWNER_QUOTA_CAPACITY（503 资源不足）
+/// 被确定性拒绝，Σ 不超线。
+#[tokio::test]
+async fn concurrent_activations_cannot_oversell_and_the_loser_gets_quota_capacity() {
+    let (_store, _log, authority) = fixture().await;
+    let a = reserve_root_id(&authority, "ws-con-0", "con-0").await;
+    let b = reserve_root_id(&authority, "ws-con-1", "con-1").await;
+    let (a, b) = tokio::join!(
+        activate_with_quota(&authority, &a, Some(15 * GIB), 20 * GIB),
+        activate_with_quota(&authority, &b, Some(15 * GIB), 20 * GIB),
+    );
+    let results = [a, b];
+    let winners = results.iter().filter(|result| result.is_ok()).count();
+    let capacity_rejected = results
+        .iter()
+        .filter(|result| matches!(result, Err(error) if error.code() == afs_error::META_OWNER_QUOTA_CAPACITY))
+        .count();
+    assert_eq!(
+        winners, 1,
+        "exactly one 15GiB activation must win on a 20GiB line"
+    );
+    assert_eq!(
+        capacity_rejected, 1,
+        "the loser must surface quota capacity (503), not a generic condition failure"
+    );
+}
+
+/// 竞态败者的错误翻译逻辑：提交后权威 Σ 已超线 → 翻译为带数值的容量
+/// 错误（503）；未超线 → 维持原错误（其他条件失败，如会话过期）。
+#[tokio::test]
+async fn condition_failure_translation_reports_capacity_only_when_over_the_line() {
+    let (store, _log, authority) = fixture().await;
+    let first = reserve_root_id(&authority, "ws-xlate-0", "xlate-0").await;
+    activate_with_quota(&authority, &first, Some(10 * GIB), 20 * GIB)
+        .await
+        .unwrap();
+    // Σ=10 GiB：新 15 GiB 请求超线——翻译为容量错误。
+    let over = crate::meta::owner_roots::translate_condition_failure_as_capacity(
+        store.as_ref(),
+        "home",
+        "ws-xlate-1",
+        15 * GIB,
+        20 * GIB,
+        afs_error::Error::coded(
+            afs_error::META_CATALOG_INVALID_REQUEST,
+            "Meta transaction conditions failed; caller must refresh authority state",
+        ),
+    )
+    .await;
+    assert_eq!(over.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+    // Σ=10 GiB：新 5 GiB 在线内——维持原错误（其他条件失败）。
+    let unchanged = crate::meta::owner_roots::translate_condition_failure_as_capacity(
+        store.as_ref(),
+        "home",
+        "ws-xlate-2",
+        5 * GIB,
+        20 * GIB,
+        afs_error::Error::coded(
+            afs_error::META_CATALOG_INVALID_REQUEST,
+            "Meta transaction conditions failed; caller must refresh authority state",
+        ),
+    )
+    .await;
+    assert_eq!(unchanged.code(), afs_error::META_CATALOG_INVALID_REQUEST);
+}

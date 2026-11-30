@@ -732,6 +732,8 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
             // 会话启动时 statvfs 取一次，预分配语义）。预检查给出带数值
             // 的错误；事务条件在提交锁内复检，闭合并发激活的竞态窗口。
             // 未启用配额（None）跳过整条检查。
+            // 提交段错误翻译用的身份对（root 随事务 mutation 移动）。
+            let mut capacity_recheck_ids: Option<(String, String)> = None;
             if let Some(limit) = input.quota_limit_bytes {
                 let snapshot = self.store.read(MetaRead::ActiveRoots).await?;
                 let committed =
@@ -744,6 +746,7 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                         input.capacity_available_bytes,
                     ));
                 }
+                capacity_recheck_ids = Some((root.home_node_id.clone(), root.root_id.clone()));
             }
             let grant = home_grant(&root, 1);
             let mut txn = MetaTxn::new(key.clone(), StoreOperation::ActivateRoot);
@@ -778,10 +781,28 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                     result: OperationResult::RootGrant(grant.clone()),
                 }),
             ]);
-            let OperationResult::RootGrant(grant) =
-                commit_or_replay(self.store.as_ref(), txn).await?
-            else {
-                return Err(invalid("activate replay returned wrong result type"));
+            let grant = match commit_or_replay(self.store.as_ref(), txn).await {
+                Ok(OperationResult::RootGrant(grant)) => grant,
+                Ok(_) => return Err(invalid("activate replay returned wrong result type")),
+                Err(error) => {
+                    // 并发竞态败者：容量条件在提交锁内失败时，通用条件失败
+                    // 无法让调用方识别"资源不足"——按提交后的权威 Σ 复核，
+                    // 超线翻译为带数值的容量错误（503）；未超线维持原错误。
+                    if let (Some(limit), Some((home_node_id, root_id))) =
+                        (input.quota_limit_bytes, capacity_recheck_ids)
+                    {
+                        return Err(translate_condition_failure_as_capacity(
+                            self.store.as_ref(),
+                            &home_node_id,
+                            &root_id,
+                            limit,
+                            input.capacity_available_bytes,
+                            error,
+                        )
+                        .await);
+                    }
+                    return Err(error);
+                }
             };
             Ok(grant)
         })
@@ -1408,10 +1429,22 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                     result: OperationResult::RootRecord(updated.clone()),
                 }),
             ]);
-            let OperationResult::RootRecord(replayed) =
-                commit_or_replay(self.store.as_ref(), txn).await?
-            else {
-                return Err(invalid("quota update replay returned wrong result type"));
+            let replayed = match commit_or_replay(self.store.as_ref(), txn).await {
+                Ok(OperationResult::RootRecord(replayed)) => replayed,
+                Ok(_) => return Err(invalid("quota update replay returned wrong result type")),
+                Err(error) => {
+                    // 同 activate_root：并发竞态败者按提交后的权威 Σ 复核，
+                    // 超线翻译为容量错误（503），未超线维持原错误。
+                    return Err(translate_condition_failure_as_capacity(
+                        self.store.as_ref(),
+                        &updated.home_node_id,
+                        &updated.root_id,
+                        input.quota_limit_bytes,
+                        input.capacity_available_bytes,
+                        error,
+                    )
+                    .await);
+                }
             };
             if replayed.root_id != updated.root_id
                 || replayed.root_epoch != updated.root_epoch
@@ -1982,6 +2015,33 @@ fn merge_rights(
         out.push(RootRight::Admin);
     }
     out
+}
+
+/// 并发竞态败者的错误翻译：`TxnCondition::RootQuotaCapacity` 在提交锁内
+/// 失败时，通用条件失败无法让调用方识别"资源不足"。按提交后的权威 Σ
+/// 复核：超线返回带数值的容量错误（HTTP 503）；未超线维持原错误（其他
+/// 条件失败，如会话过期）；复核读失败同样维持原错误。
+pub(crate) async fn translate_condition_failure_as_capacity(
+    store: &dyn MetaStore,
+    home_node_id: &str,
+    root_id: &str,
+    new_limit_bytes: u64,
+    capacity_available_bytes: u64,
+    error: Error,
+) -> Error {
+    let Ok(snapshot) = store.read(MetaRead::ActiveRoots).await else {
+        return error;
+    };
+    let committed = quota_limits_of(&snapshot.entities, home_node_id, root_id);
+    if committed.saturating_add(new_limit_bytes) > capacity_available_bytes {
+        return quota_capacity_exceeded(
+            home_node_id,
+            committed,
+            new_limit_bytes,
+            capacity_available_bytes,
+        );
+    }
+    error
 }
 
 fn invalid(message: impl Into<String>) -> Error {
