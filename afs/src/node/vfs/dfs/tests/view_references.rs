@@ -494,6 +494,27 @@ fn r94_a_shared_base_reference_ends_with_the_commit_after_a_dirty_close() {
     assert_eq!(fx.gc.live(&v3), 0);
 }
 
+#[test]
+fn rw_open_claiming_soft_registration_of_an_unlinked_inode_revalidates_durably() {
+    let fx = rw_fixture(3);
+    fx.meta.inode.lock().unwrap().attributes.nlink = 0;
+    *fx.meta.rw_reply.lock().unwrap() = Some((true, 3));
+    fx.meta
+        .open_read_replies
+        .lock()
+        .unwrap()
+        .push_back((false, 3, false));
+    fx.gc.refuse_open.store(true, Ordering::SeqCst);
+    let handle = fx.fs.open(&context(), fx.inode, libc::O_RDWR);
+    assert!(
+        handle.is_err(),
+        "a contradictory soft registration cannot deliver an unlinked inode"
+    );
+    assert_eq!(fx.meta.rw_calls.lock().unwrap().len(), 1);
+    assert_eq!(fx.meta.legacy_readers.lock().unwrap().len(), 1);
+    assert_eq!(fx.gc.refused.lock().unwrap().len(), 1);
+}
+
 /// B2: a read open whose single Meta call registered the head keeps that
 /// registration as its pin: no durable admission, released as a reader.
 #[test]

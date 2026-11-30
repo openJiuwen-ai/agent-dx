@@ -117,7 +117,8 @@ impl DistributedFs {
             }
         };
         let inode = opened.inode.filter(|i| {
-            &i.inode_id == id
+            i.attributes.nlink > 0
+                && &i.inode_id == id
                 && i.namespace_id == self.identity.namespace_id
                 && lease.inode_id == *id
         });
