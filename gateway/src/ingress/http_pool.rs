@@ -344,11 +344,19 @@ impl BackendHttpPool {
             ))
         }
         .await;
-        let (mut sender, mut driver, transport_health, opened_at, endpoint, permit, reused, observation) =
-            match prepared {
-                Ok(value) => value,
-                Err(error) => return Err((error, Some(request))),
-            };
+        let (
+            mut sender,
+            mut driver,
+            transport_health,
+            opened_at,
+            endpoint,
+            permit,
+            reused,
+            observation,
+        ) = match prepared {
+            Ok(value) => value,
+            Err(error) => return Err((error, Some(request))),
+        };
         if !endpoint.is_valid() {
             return Err((BackendHttpPoolError::Closed, Some(request)));
         }
@@ -1163,10 +1171,18 @@ mod retry_tests {
             let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
                 .await
                 .unwrap();
-            let task = tokio::spawn(async move { let _ = connection.await; });
+            let task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
             drivers.push(task.abort_handle());
-            pool.inner
-                .return_idle(&endpoint, sender, DriverWatch::new(task), Instant::now(), None, transport_health);
+            pool.inner.return_idle(
+                &endpoint,
+                sender,
+                DriverWatch::new(task),
+                Instant::now(),
+                None,
+                transport_health,
+            );
         }
         assert_eq!(pool.metrics().idle_connections, 2);
         peer.abort();
