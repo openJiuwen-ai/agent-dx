@@ -218,6 +218,7 @@ mod tests {
             .tempdir_in("/tmp")
             .unwrap();
         let config = RelayConfig {
+            transfer_observation: Default::default(),
             bind: "127.0.0.1:0".parse().unwrap(),
             advertise_address: String::new(),
             health_bind: "127.0.0.1:0".parse().unwrap(),
