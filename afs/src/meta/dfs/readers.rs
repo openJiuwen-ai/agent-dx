@@ -701,7 +701,7 @@ impl DfsService {
 
     /// The inode an open names in `view`: `None` when `name` is given and no
     /// longer names it.
-    fn resolve_for_open(
+    pub(super) fn resolve_for_open(
         &self,
         view: &crate::meta::store::MetaReadView,
         request: &OpenFileRead,

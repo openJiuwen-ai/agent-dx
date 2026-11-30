@@ -895,6 +895,73 @@ impl DfsMetaService for DfsMetaRpc {
         require_text(&request.owner_session_id, "owner_session_id")?;
         require_text(&request.operation_id, "operation_id")?;
         require_text(&request.inode_id, "inode_id")?;
+        if let Some(reader) = request.reader {
+            if request.lease_seconds != 0 || reader.acquire_lease_seconds == 0 {
+                return Err(Status::invalid_argument(
+                    "combined opens require zero outer and positive reader lease duration",
+                ));
+            }
+            require_text(&reader.namespace_id, "namespace_id")?;
+            require_text(&reader.attempt_id, "attempt_id")?;
+            let namespace = crate::dfs::NamespaceId::new(reader.namespace_id);
+            let name = if reader.name_check {
+                require_text(&reader.parent_inode_id, "parent_inode_id")?;
+                Some((
+                    namespace.clone(),
+                    crate::dfs::InodeId::new(reader.parent_inode_id),
+                    reader.name,
+                ))
+            } else {
+                None
+            };
+            let opened = dfs_service(&self.0)?
+                .resolve_write_with_reader(
+                    crate::meta::dfs::OpenFileRead {
+                        node_id: request.caller_id,
+                        session_id: request.owner_session_id,
+                        inode_id: crate::dfs::InodeId::new(request.inode_id),
+                        reader: reader.reader,
+                        name,
+                        share_read_cache: reader.share_read_cache,
+                    },
+                    &reader.attempt_id,
+                    crate::dfs::OperationId::new(request.operation_id),
+                    reader.acquire_lease_seconds,
+                    &namespace,
+                )
+                .await
+                .map_err(afs_transport::grpc::error_status::error_to_status)?;
+            let Some((opened, lease)) = opened else {
+                return Ok(Response::new(ResolveDfsWriteAuthorityReply {
+                    reader: Some(afs_protocol::meta::DfsWriteReaderResult {
+                        reader: reader.reader,
+                        attempt_id: reader.attempt_id,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }));
+            };
+            let inode = opened
+                .inode
+                .ok_or_else(|| Status::internal("registered open missing inode"))?;
+            let admission = afs_protocol::meta::DfsWriteReaderResult {
+                registered: opened.registered,
+                meta_term: Some(opened.meta_term),
+                inode_id: inode.inode_id.0.clone(),
+                head_version_id: inode
+                    .head_version
+                    .as_ref()
+                    .map(|v| v.0.clone())
+                    .unwrap_or_default(),
+                reader: reader.reader,
+                attempt_id: reader.attempt_id,
+            };
+            return Ok(Response::new(ResolveDfsWriteAuthorityReply {
+                inode: Some(wire_dfs_inode(inode)),
+                write_lease: Some(wire_dfs_write_lease(lease)),
+                reader: Some(admission),
+            }));
+        }
         let (inode, lease) = dfs_service(&self.0)?
             .resolve_write_authority(
                 request.caller_id,
