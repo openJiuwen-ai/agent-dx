@@ -190,6 +190,9 @@ async fn running_backend(
 }
 
 #[cfg(feature = "mock-e2e")]
+const DISCONNECT_AFTER_POST: u8 = 10;
+
+#[cfg(feature = "mock-e2e")]
 async fn running_backend_with_connect_timeout(
     mode: u8,
     connect_timeout: std::time::Duration,
@@ -239,7 +242,7 @@ async fn running_backend_with_connect_timeout(
             assert_eq!(&body, b"{}");
         }
         executions.fetch_add(1, Ordering::SeqCst);
-        if mode == 9 {
+        if mode == DISCONNECT_AFTER_POST {
             // Lose the response after consuming the POST body. Leave the listener
             // alive long enough to detect an unsafe second business attempt.
             drop(stream);
@@ -273,8 +276,6 @@ async fn running_backend_with_connect_timeout(
                 body.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();
-            return;
-        } else if mode == 10 {
             return;
         }
         if (3..=5).contains(&mode) {
@@ -405,7 +406,7 @@ async fn relay_connect_timeout_proves_only_native_direct_invoke_was_not_forwarde
 #[cfg(feature = "mock-e2e")]
 #[tokio::test]
 async fn direct_invoke_never_attests_a_guest_504_or_a_disconnect_after_forwarding() {
-    for (mode, status) in [(9, "HTTP/1.1 504"), (10, "HTTP/1.1 502")] {
+    for (mode, status) in [(9, "HTTP/1.1 504"), (DISCONNECT_AFTER_POST, "HTTP/1.1 502")] {
         let (ingress, tasks, count) = running_backend(mode).await;
         let response = request(ingress, "").await;
         assert!(response.starts_with(status), "{response}");
@@ -435,7 +436,7 @@ async fn processing_timeout_after_forwarding_is_never_reported_as_resuming() {
 #[cfg(feature = "mock-e2e")]
 #[tokio::test]
 async fn lost_post_response_after_connect_admission_is_never_replayed() {
-    let (ingress, mut tasks, count) = running_backend(9).await;
+    let (ingress, mut tasks, count) = running_backend(DISCONNECT_AFTER_POST).await;
     let response = request(ingress, "").await;
     assert!(response.starts_with("HTTP/1.1 502"), "{response}");
     assert_eq!(count.load(Ordering::SeqCst), 1);
