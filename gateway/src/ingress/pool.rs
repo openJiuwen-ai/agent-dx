@@ -227,11 +227,12 @@ impl H2ConnectionPool {
             let backoffs = [20, 50, 100, 200, 300, 500];
             let mut attempt = 0usize;
             loop {
-                let (error, sender_id) = match self.connect_once(node, target, passive, tunnel_id).await {
-                    Ok(stream) => return Ok(stream),
-                    Err(ConnectAttemptError::Fatal(error)) => return Err(error),
-                    Err(ConnectAttemptError::Retry(error, sender_id)) => (error, sender_id),
-                };
+                let (error, sender_id) =
+                    match self.connect_once(node, target, passive, tunnel_id).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(ConnectAttemptError::Fatal(error)) => return Err(error),
+                        Err(ConnectAttemptError::Retry(error, sender_id)) => (error, sender_id),
+                    };
                 if let Some(sender_id) = sender_id {
                     self.invalidate_sender(node, sender_id).await;
                 }
