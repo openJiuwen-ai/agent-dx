@@ -141,27 +141,42 @@ impl DfsService {
                     "write acquire operation id belongs to another operation",
                 ));
             }
-            let lease = if let Some(live) = previous
+            let now = now_unix_ms();
+            let live = previous
                 .as_ref()
-                .filter(|l| l.expires_at_unix_ms > now_unix_ms())
-            {
-                live.clone()
+                .filter(|lease| lease.expires_at_unix_ms > now);
+            let reusable = live.filter(|lease| {
+                recorded.is_some()
+                    || lease.owner_node_id != open.node_id
+                    || lease.owner_session_id != open.session_id
+                    || !lease.needs_sync_renewal_at(now)
+            });
+            let lease = if let Some(current) = reusable {
+                current.clone()
             } else {
-                // A past acquire is not a reader admission or a current lease.
-                // Its idempotency key cannot acquire another epoch.
+                // A lost reply must not extend twice or create another epoch.
                 if recorded.is_some() {
                     return Ok(None);
                 }
-                let lease = WriteLease {
-                    inode_id: inode.inode_id.clone(),
-                    owner_node_id: open.node_id.clone(),
-                    owner_session_id: open.session_id.clone(),
-                    lease_epoch: previous
-                        .as_ref()
-                        .map_or(0, |l| l.lease_epoch)
-                        .checked_add(1)
-                        .ok_or_else(|| conflict("lease epoch exhausted"))?,
-                    expires_at_unix_ms: lease_expiry(lease_seconds)?,
+                let expiry = lease_expiry(lease_seconds)?;
+                let lease = match live {
+                    // The same owner is within Node's synchronous renewal
+                    // window. Extend its current epoch in this checked CAS.
+                    Some(current) => WriteLease {
+                        expires_at_unix_ms: current.expires_at_unix_ms.max(expiry),
+                        ..current.clone()
+                    },
+                    None => WriteLease {
+                        inode_id: inode.inode_id.clone(),
+                        owner_node_id: open.node_id.clone(),
+                        owner_session_id: open.session_id.clone(),
+                        lease_epoch: previous
+                            .as_ref()
+                            .map_or(0, |lease| lease.lease_epoch)
+                            .checked_add(1)
+                            .ok_or_else(|| conflict("lease epoch exhausted"))?,
+                        expires_at_unix_ms: expiry,
+                    },
                 };
                 let mut conditions = vec![
                     TxnCondition::EntityEquals(MetaEntity::DfsInode(inode.clone())),
