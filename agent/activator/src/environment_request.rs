@@ -122,6 +122,14 @@ pub fn create_input(
     });
     if let Some(snapshot_id) = &execution.snapshot_id {
         input["snapshotId"] = json!(snapshot_id);
+        if !execution.prefer_golden_snapshot_source {
+            // Explicit placement suppresses the implicit source preference. Every
+            // eligible shared-storage node matches this soft rule equally.
+            input["scheduleAffinities"] = json!([{
+                "kind": 0, "affinity": 0, "weight": 1,
+                "labelOps": [{"type": 2, "labelKey": "ADX_CHECKPOINT_STORAGE"}]
+            }]);
+        }
     } else {
         input["image"] = json!(execution.image);
         input["runtime"] = json!(execution.isolation_runtime);

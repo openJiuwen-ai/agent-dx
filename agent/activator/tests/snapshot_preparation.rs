@@ -771,7 +771,9 @@ async fn digitalmate_first_binding(inner: Arc<dyn Repository>) {
     let platform = Arc::new(Platform::default());
     let a = Activator::new(state.clone(), platform.clone());
     let b = Activator::new(AgentState::new(repo.clone()), platform.clone());
-    a.publish("tenant", &draft(true)).await.unwrap();
+    let mut golden = draft(true);
+    golden.prefer_golden_snapshot_source = false;
+    a.publish("tenant", &golden).await.unwrap();
     a.publish("tenant", &draft(false)).await.unwrap();
     platform
         .replies
@@ -834,7 +836,8 @@ async fn digitalmate_first_binding(inner: Arc<dyn Repository>) {
     assert!(creations
         .iter()
         .all(|request| request.id == committed.current.environment_id
-            && request.execution.snapshot_id == committed.current.snapshot_id));
+            && request.execution.snapshot_id == committed.current.snapshot_id
+            && !request.execution.prefer_golden_snapshot_source));
 }
 
 #[tokio::test]
