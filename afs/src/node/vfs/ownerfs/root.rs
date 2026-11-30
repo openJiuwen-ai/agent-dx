@@ -157,6 +157,10 @@ pub struct PreparedRoot {
     local_prepare_id: String,
     parent_fsync_generation: u64,
     adopted: bool,
+    /// 本次 Create 准备是否新 mkdir 了 `data_dir`（复用既有目录为 false，
+    /// Adopt 恒为 false）。容量准入拒绝后的补偿据此决定能否移除目录：
+    /// 只有自建的空目录可删，复用/纳管目录承载存量数据，绝不删除。
+    created_now: bool,
     /// 该代际生效的磁盘硬配额（字节）；`None` 表示配额未启用。
     /// Create 时由门禁解析（请求值或 Home 默认），随激活写入 Meta。
     quota_limit_bytes: Option<u64>,
@@ -169,12 +173,15 @@ impl PreparedRoot {
     /// and synced the data directory plus the parent directory before using it.
     /// `adopted` names the preparation origin: adopted directories are
     /// pre-existing business data, never an AFS-created predecessor.
+    /// `created_now` records whether this preparation itself created the
+    /// directory (only then may a rollback remove it).
     pub fn new(
         reservation: RootReservation,
         data_dir: StoragePath,
         local_prepare_id: String,
         parent_fsync_generation: u64,
         adopted: bool,
+        created_now: bool,
         quota_limit_bytes: Option<u64>,
     ) -> Self {
         Self {
@@ -183,6 +190,7 @@ impl PreparedRoot {
             local_prepare_id,
             parent_fsync_generation,
             adopted,
+            created_now,
             quota_limit_bytes,
         }
     }
@@ -205,6 +213,16 @@ impl PreparedRoot {
 
     pub fn quota_limit_bytes(&self) -> Option<u64> {
         self.quota_limit_bytes
+    }
+
+    pub fn created_now(&self) -> bool {
+        self.created_now
+    }
+
+    /// 该准备是否来自存量纳管（Adopt）；纳管目录承载既有业务数据，
+    /// 任何回滚都不得删除或改动其内容。
+    pub fn adopted(&self) -> bool {
+        self.adopted
     }
 }
 
@@ -1458,7 +1476,16 @@ impl RootManager {
                 return Err(error);
             }
         };
-        self.activate_prepared(name.to_os_string(), &prepared)?;
+        if let Err(error) = self.activate_prepared(name.to_os_string(), &prepared) {
+            // 容量准入拒绝（§5.6）：Meta 确定性拒绝，当场摘账、撤销预留并
+            // 清掉 prepared 记录；存量业务目录原地保留，等容量回升后重扫
+            // 再纳管。其他激活错误（回复丢失的网络歧义）交由启动 reconcile
+            // 收口。
+            if error.code() == afs_error::META_OWNER_QUOTA_CAPACITY {
+                self.compensate_activation_capacity_rejection(&prepared, name);
+            }
+            return Err(error);
+        }
         afs_logging::info!("ownerfs.adopt.adopted";
             "root_id" => ?id,
             "epoch" => reservation.epoch);
@@ -1579,7 +1606,18 @@ impl RootManager {
         }
         // Activation may commit before a reply is lost. Keep the durable catalog
         // on any activation error; startup recovery resolves the current state.
-        self.activate_prepared(OsString::from_vec(params.name.clone()), &prepared)
+        // 容量准入拒绝是例外：Meta 事务从未提交（确定性失败），必须当场
+        // 回收 prepare 留下的目录、账目、catalog 记录与悬挂预留，否则同会话
+        // 无法重试，空目录还会被启动扫描纳管成幽灵 workspace（§5.6）。
+        let name = OsString::from_vec(params.name.clone());
+        match self.activate_prepared(name.clone(), &prepared) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == afs_error::META_OWNER_QUOTA_CAPACITY => {
+                self.compensate_activation_capacity_rejection(&prepared, &name);
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn validate_home_reservation(
@@ -1692,6 +1730,9 @@ impl RootManager {
             self.retire_fenced_root(record)?;
             local_record = None;
         }
+        // 容量拒绝补偿需要知道目录是否为本次准备所建：只有自建的空目录
+        // 可在回滚中移除（adopt 与复用目录承载存量数据）。
+        let mut created_now = false;
         if let Some(record) = local_record {
             // Same-epoch reuse: adoption and create mint byte-identical intents,
             // so the same session re-reserves and Meta hands back this very
@@ -1729,7 +1770,6 @@ impl RootManager {
                     // handle. The requested final mode may be 000, and LocalFs opens
                     // directories with O_RDONLY.
                     let temporary_mode = params.mode | 0o700;
-                    let mut created_now = false;
                     match self.disk.mkdir(&data_dir, temporary_mode) {
                         Ok(()) => created_now = true,
                         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1862,6 +1902,7 @@ impl RootManager {
             local_prepare_id,
             1,
             adopted,
+            created_now,
             quota_limit,
         ))
     }
@@ -2121,6 +2162,59 @@ impl RootManager {
         let path = self.disk.root_path().join(data_dir.as_path());
         let projid = super::quota::projid_from_epoch(epoch)?;
         super::quota::release_quota(&path, projid)
+    }
+
+    /// 容量准入拒绝（§5.6）后的立即补偿。`META_OWNER_QUOTA_CAPACITY` 是
+    /// Meta 的确定性拒绝——激活事务从未提交；而本地 prepare 已经打标设限、
+    /// 写入 catalog 并悬挂预留。不补偿会留下"目录已记账而 Meta 无根"的
+    /// 隐形记账状态与同会话无法重试的悬挂预留。与其他激活错误（回复丢失
+    /// 的网络歧义，交由启动 reconcile 收口）不同，这里必须当场收口：
+    /// 摘账（strip+zero）→ 撤销预留 → 清掉 prepared 记录；仅在 Create
+    /// 本次自建目录时一并移除目录（adopt 与复用目录承载存量数据，绝不
+    /// 删除，原地保留等待重试/纳管），防止孤儿空目录被启动扫描纳管成
+    /// 幽灵 workspace。补偿步失败只告警不吞并原始错误：残留的泄漏账目由
+    /// `list_records` 泄漏检测暴露，交由运维收敛。
+    fn compensate_activation_capacity_rejection(&self, prepared: &PreparedRoot, name: &OsStr) {
+        let reservation = prepared.reservation();
+        if let Err(release_error) =
+            self.release_workspace_quota(prepared.data_dir(), reservation.epoch)
+        {
+            afs_logging::warn!("ownerfs.quota.capacity_rollback_release_failed";
+                "root_id" => ?reservation.id,
+                "data_dir" => ?prepared.data_dir(),
+                "release_error" => release_error.to_string());
+        }
+        if let Err(abort_error) = self.meta.abort_root(reservation) {
+            afs_logging::warn!("ownerfs.quota.capacity_rollback_abort_failed";
+                "root_id" => ?reservation.id,
+                "abort_error" => abort_error.to_string());
+        }
+        let record = LocalRootRecord {
+            id: reservation.id.clone(),
+            name: name.to_os_string(),
+            epoch: reservation.epoch,
+            data_dir: prepared.data_dir().clone(),
+            local_prepare_id: prepared.local_prepare_id().to_owned(),
+            adopted: prepared.adopted(),
+        };
+        if let Err(record_error) = self.catalog.remove_prepared_root(&record) {
+            afs_logging::warn!("ownerfs.quota.capacity_rollback_record_failed";
+                "root_id" => ?reservation.id,
+                "record_error" => record_error.to_string());
+        } else if prepared.created_now() {
+            // 走 LocalFs 原语并 fsync 根目录（m5），与门禁失败的回滚同构。
+            if let Err(remove_error) = self.disk.remove_dir(prepared.data_dir()) {
+                afs_logging::warn!("ownerfs.quota.capacity_rollback_remove_dir_failed";
+                    "root_id" => ?reservation.id,
+                    "data_dir" => ?prepared.data_dir(),
+                    "remove_error" => remove_error.to_string());
+            } else if let Err(sync_error) = self.disk.sync_root() {
+                afs_logging::warn!("ownerfs.quota.capacity_rollback_sync_root_failed";
+                    "root_id" => ?reservation.id,
+                    "data_dir" => ?prepared.data_dir(),
+                    "sync_error" => sync_error.to_string());
+            }
+        }
     }
 
     /// 删除失败路径上的配额补偿（B1/N1）：删除（remove_dir /
@@ -3718,7 +3812,7 @@ impl RootManager {
     ///
     /// Node startup calls this after wiring the MountManager to reconcile
     /// residual egress binds (D4 §4.4) and to re-trigger mounts for recovered
-    /// roots whose claims were lost with the previous process (v3 §5.6).
+    /// roots whose claims were lost with the previous process (v3 §6.1).
     pub(crate) fn recovered_roots(&self) -> Vec<(RootId, OsString)> {
         self.roots
             .read()
@@ -4247,6 +4341,7 @@ mod tests {
             data_dir,
             local_prepare_id: "local-a".into(),
             adopted: false,
+            created_now: true,
             parent_fsync_generation: 1,
         };
         let grant = RootGrant {
@@ -4315,6 +4410,7 @@ mod tests {
             data_dir,
             local_prepare_id: "local-a".into(),
             adopted: false,
+            created_now: true,
             parent_fsync_generation: 1,
         };
         let local_grant = RootGrant {
@@ -4609,6 +4705,7 @@ mod tests {
             data_dir,
             local_prepare_id: "local-a".into(),
             adopted: false,
+            created_now: true,
             parent_fsync_generation: 1,
         };
         let local_grant = RootGrant {
@@ -4823,6 +4920,7 @@ mod tests {
             data_dir,
             local_prepare_id: "local-a".into(),
             adopted: false,
+            created_now: true,
             parent_fsync_generation: 1,
         };
         let local_grant = RootGrant {
@@ -4896,6 +4994,9 @@ mod tests {
         active: Option<RootLocation>,
         active_prepare_id: Option<String>,
         lose_activate_reply: bool,
+        /// 注入 `META_OWNER_QUOTA_CAPACITY`：镜像真实 Meta 的容量准入拒绝
+        /// ——事务在提交前失败，预留原样悬挂（pending 不被消费）。
+        fail_activate_capacity: bool,
         fail_deactivate: bool,
         timeout_deactivate: bool,
         lose_deactivate_reply: bool,
@@ -4969,6 +5070,13 @@ mod tests {
             let mut state = self.0.lock().unwrap();
             let reservation = prepared.reservation();
             assert_eq!(state.pending.as_ref(), Some(reservation));
+            if state.fail_activate_capacity {
+                // 镜像真实 Meta：容量准入在事务提交前拒绝（预留保持悬挂）。
+                return Err(Error::coded(
+                    afs_error::META_OWNER_QUOTA_CAPACITY,
+                    "injected capacity rejection",
+                ));
+            }
             state.pending = None;
             // 镜像真实 Meta：activate 事务把 prepared 的配额限制持久化进
             // active location（owner_roots.rs activate_root txn）；容量上报
@@ -6824,6 +6932,144 @@ mod tests {
             )
             .unwrap();
         assert_eq!(root.grant().home_session_id, "new-session");
+    }
+
+    /// §5.6 兑现：纳管激活被容量准入确定性拒绝时，prepare 已在内核打标设
+    /// 限并写入 catalog——必须当场摘账、撤销悬挂预留并清掉 prepared 记录，
+    /// 不留"目录已记账而 Meta 无根"的隐形记账状态；存量业务目录原地保留。
+    /// 容量回升后重扫即可纳管成功（预留可重新发起）。容量拒绝由 Meta 注入
+    /// （与本卷 quota 开关无关：未启用时本地无内核门禁，仅驱动补偿路径）。
+    #[test]
+    fn adopt_capacity_rejection_releases_pending_state_and_keeps_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        std::fs::create_dir(temp.path().join("alice")).unwrap();
+        std::fs::write(temp.path().join("alice/marker.txt"), b"old").unwrap();
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        meta.0.lock().unwrap().fail_activate_capacity = true;
+        let summary = manager.adopt_pre_existing_roots();
+        assert_eq!(summary.failed, 1);
+        let id = root_id_from_name(OsStr::new("alice")).unwrap();
+        {
+            let state = meta.0.lock().unwrap();
+            assert!(
+                state.pending.is_none(),
+                "capacity rejection must abort the reservation"
+            );
+            assert!(state.active.is_none());
+        }
+        assert!(manager.catalog.lookup_root(&id).unwrap().is_none());
+        // 存量数据原地完整保留（与 prepare 失败同一策略）。
+        assert_eq!(
+            std::fs::read(temp.path().join("alice/marker.txt")).unwrap(),
+            b"old"
+        );
+
+        // 容量回升（拒绝解除）后重扫：预留重新发起，纳管成功。
+        meta.0.lock().unwrap().fail_activate_capacity = false;
+        let summary = manager.adopt_pre_existing_roots();
+        assert_eq!(summary.adopted, 1);
+        assert!(meta.lookup_root(&id).unwrap().is_some());
+    }
+
+    /// §5.6 兑现：Create 激活被容量准入确定性拒绝时，prepare 落下的半状态
+    /// （自建目录、catalog 记录、悬挂预留）必须当场全部回收——空目录一并
+    /// 移除，防止下次启动扫描把孤儿目录纳管成幽灵 workspace；腾出容量后
+    /// 同会话重试创建成功。
+    #[test]
+    fn create_capacity_rejection_rolls_back_prepared_state_for_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        meta.0.lock().unwrap().fail_activate_capacity = true;
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        let owner = std::fs::metadata(temp.path()).unwrap();
+        let params = RootCreateParams {
+            quota_limit_bytes: None,
+            name: b"job".to_vec(),
+            uid: owner.uid(),
+            gid: owner.gid(),
+            mode: 0o700,
+        };
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        let data_dir = root_data_dir(OsStr::new("job"), reservation.epoch).unwrap();
+        let error = manager
+            .prepare_owner_root("node-a", &reservation, &params)
+            .unwrap_err();
+        assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+        {
+            let state = meta.0.lock().unwrap();
+            assert!(
+                state.pending.is_none(),
+                "capacity rejection must abort the reservation"
+            );
+            assert!(state.active.is_none());
+        }
+        assert!(manager.catalog.lookup_root(&id).unwrap().is_none());
+        // 本次自建的空目录已移除：不留孤儿目录供启动扫描纳管成幽灵根。
+        assert!(disk.metadata(&data_dir).is_err());
+
+        // 容量回升（拒绝解除）后同会话重试：重新预留、重新准备、激活成功。
+        meta.0.lock().unwrap().fail_activate_capacity = false;
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        manager
+            .prepare_owner_root("node-a", &reservation, &params)
+            .unwrap();
+        assert!(meta.lookup_root(&id).unwrap().is_some());
+        assert!(manager.enter_root(&id, RootRight::Read).is_ok());
+    }
+
+    /// §5.6 兑现：容量拒绝的补偿只回收本次自建的目录。Create 复用的既有
+    /// 空目录（`created_now == false`）与纳管目录一样承载现场，补偿只摘账、
+    /// 撤销预留并清掉 prepared 记录，绝不 rmdir。
+    #[test]
+    fn create_capacity_rejection_keeps_a_reused_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        meta.0.lock().unwrap().fail_activate_capacity = true;
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        let owner = std::fs::metadata(temp.path()).unwrap();
+        let params = RootCreateParams {
+            quota_limit_bytes: None,
+            name: b"job".to_vec(),
+            uid: owner.uid(),
+            gid: owner.gid(),
+            mode: 0o700,
+        };
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        let data_dir = root_data_dir(OsStr::new("job"), 1).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        let error = manager
+            .prepare_owner_root("node-a", &reservation, &params)
+            .unwrap_err();
+        assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+        assert!(meta.0.lock().unwrap().pending.is_none());
+        assert!(manager.catalog.lookup_root(&id).unwrap().is_none());
+        // 复用目录不是本次自建：补偿绝不删除。
+        assert!(disk.metadata(&data_dir).unwrap().is_dir());
     }
 
     #[test]
