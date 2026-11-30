@@ -1335,6 +1335,7 @@ async fn owner_authority_reserve_activate_acquire_validate_and_recover() {
     let home_access = owner_rpc
         .activate_root(Request::new(ActivateRootRequest {
             quota_limit_bytes: 0,
+            capacity_available_bytes: 0,
             request_id: "activate-a".into(),
             reservation: Some(reservation.clone()),
             local_prepare_id: "local-prepare-a".into(),

@@ -478,6 +478,8 @@ impl OwnerRootsService for OwnerRootsRpc {
                 // 激活进入 RootRecord。
                 quota_limit_bytes: (request.quota_limit_bytes > 0)
                     .then_some(request.quota_limit_bytes),
+                // Home 上报的 statvfs 当前可用字节，配额启用时做容量准入。
+                capacity_available_bytes: request.capacity_available_bytes,
             })
             .await
             .map_err(afs_transport::grpc::error_status::error_to_status)?;
@@ -627,6 +629,8 @@ impl OwnerRootsService for OwnerRootsRpc {
                 home_node_id: request.home_node_id,
                 home_session_id: request.home_session_id,
                 quota_limit_bytes: request.quota_limit_bytes,
+                // Home 上报的 statvfs 当前可用字节；提额过同一容量准入。
+                capacity_available_bytes: request.capacity_available_bytes,
             })
             .await
             .map_err(afs_transport::grpc::error_status::error_to_status)?;

@@ -233,6 +233,13 @@ message ActivateRootRequest {
   // Home 门禁已生效的磁盘硬配额上限（字节），随激活写入 RootRecord。
   // 0 表示配额未启用。仅 create/activate 路径使用；recover 不带配额。
   uint64 quota_limit_bytes = 6;
+  // Home 节点会话启动时对数据卷 statvfs 取一次的 f_bavail 可用字节
+  // （静态容量线，随请求复述给 Meta；运行期不刷新，重启重取）。配额
+  // 启用（quota_limit_bytes > 0）时 Meta 做容量准入：同一 home 全部
+  // 活跃根限额之和 + 新根限额不得超过该线，超出即确定性拒绝
+  // （META_OWNER_QUOTA_CAPACITY）。0 表示未上报/未启用：配额启用时按
+  // 容量不足拒绝（fail-closed）；配额未启用时忽略。
+  uint64 capacity_available_bytes = 7;
 }
 
 message ActivateRootReply {
@@ -248,6 +255,11 @@ message UpdateRootQuotaRequest {
   string home_session_id = 5;
   // 新的硬配额上限（字节）；0 非法。
   uint64 quota_limit_bytes = 6;
+  // Home 节点会话启动时对数据卷 statvfs 取一次的 f_bavail 可用字节
+  // （静态容量线，随请求复述；语义同 ActivateRootRequest）。
+  // 提额必须通过同一容量准入（Σ 其余活跃根限额 + 新限额 ≤ 该线），
+  // 防止调额旁路超卖；0 表示未上报，按容量不足拒绝（fail-closed）。
+  uint64 capacity_available_bytes = 7;
 }
 
 message UpdateRootQuotaReply {}

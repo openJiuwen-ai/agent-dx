@@ -40,6 +40,17 @@ pub enum TxnCondition {
         root_id: String,
         root_epoch: u64,
     },
+    /// 容量准入（不超卖）：`home_node_id` 上全部活跃根的 quota_limit_bytes
+    /// 之和（不含 `root_id` 自身——activate 时它尚不存在，update 时旧值
+    /// 被新值替换）加上 `new_limit_bytes`，不得超过 `capacity_available_bytes`
+    /// （Home 随请求上报的 statvfs 当前可用字节）。在提交事务的同一把
+    /// 状态锁内评估，闭合"预检查与提交之间并发激活"的超卖窗口。
+    RootQuotaCapacity {
+        home_node_id: String,
+        root_id: String,
+        new_limit_bytes: u64,
+        capacity_available_bytes: u64,
+    },
     RootCommandAcked {
         command_id: String,
         node_id: String,

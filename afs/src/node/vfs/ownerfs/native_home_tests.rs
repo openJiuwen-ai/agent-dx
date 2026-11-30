@@ -73,7 +73,11 @@ impl RootMeta for NativeHomeMeta {
         Ok(reservation)
     }
 
-    fn activate_root(&self, prepared: &root::PreparedRoot) -> Result<RootGrant> {
+    fn activate_root(
+        &self,
+        prepared: &root::PreparedRoot,
+        _capacity_available_bytes: u64,
+    ) -> Result<RootGrant> {
         let reservation = prepared.reservation();
         let pending = self.pending.lock().unwrap().remove(&reservation.id);
         if pending.as_ref() != Some(reservation) {

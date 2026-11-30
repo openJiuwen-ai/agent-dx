@@ -230,6 +230,17 @@ impl Heap for super::TxnCondition {
                 c.value(root_id)?;
                 c.value(root_epoch)
             }
+            Self::RootQuotaCapacity {
+                home_node_id,
+                root_id,
+                new_limit_bytes,
+                capacity_available_bytes,
+            } => {
+                c.value(home_node_id)?;
+                c.value(root_id)?;
+                c.value(new_limit_bytes)?;
+                c.value(capacity_available_bytes)
+            }
             Self::RootCommandAcked {
                 command_id,
                 node_id,

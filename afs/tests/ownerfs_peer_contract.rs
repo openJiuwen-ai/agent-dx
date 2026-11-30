@@ -241,7 +241,11 @@ impl RootMeta for ContractMeta {
         Ok(reservation)
     }
 
-    fn activate_root(&self, prepared: &PreparedRoot) -> afs_error::Result<RootGrant> {
+    fn activate_root(
+        &self,
+        prepared: &PreparedRoot,
+        _capacity_available_bytes: u64,
+    ) -> afs_error::Result<RootGrant> {
         let reservation = prepared.reservation();
         let pending = self.pending.lock().unwrap().take();
         if pending.as_ref() != Some(reservation) {

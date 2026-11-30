@@ -98,8 +98,14 @@ impl RootMeta for LossyActivation {
     ) -> afs_error::Result<RootReservation> {
         self.inner.reserve_root(id, intent, _pin_home)
     }
-    fn activate_root(&self, prepared: &root::PreparedRoot) -> afs_error::Result<root::RootGrant> {
-        let grant = self.inner.activate_root(prepared)?;
+    fn activate_root(
+        &self,
+        prepared: &root::PreparedRoot,
+        capacity_available_bytes: u64,
+    ) -> afs_error::Result<root::RootGrant> {
+        let grant = self
+            .inner
+            .activate_root(prepared, capacity_available_bytes)?;
         if self.lose.swap(false, Ordering::SeqCst) {
             self.fail_recovery.store(true, Ordering::SeqCst);
             return Err(Error::coded(

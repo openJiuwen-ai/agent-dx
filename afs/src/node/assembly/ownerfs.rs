@@ -201,13 +201,17 @@ pub(super) async fn assemble(
         );
         // Workspace 磁盘硬配额（fail-closed）：启用时上限从卷容量实时推导
         // （容量 − 5% 保留）；statvfs 失败即启动失败，不允许在未知上限的
-        // 卷上开放配额。
+        // 卷上开放配额。容量准入线为启动时取一次的 f_bavail 静态快照
+        // （预分配语义：Σ 限额 ≤ 线即不超卖；线不随写入收缩，重启重取）。
         if cfg.ownerfs_quota_enforced {
             let capacity = vfs::ownerfs::quota::volume_total_bytes(&cfg.ownerfs_data_dir)?;
+            let capacity_available_bytes =
+                vfs::ownerfs::quota::volume_available_bytes(&cfg.ownerfs_data_dir)?;
             let settings = vfs::ownerfs::root::QuotaSettings {
                 enforced: true,
                 default_limit_bytes: cfg.ownerfs_quota_default_limit_bytes,
                 max_limit_bytes: capacity.saturating_sub(capacity / 20),
+                capacity_available_bytes,
             };
             // B4：默认额度超过卷容量派生的上限时启动即失败，不再等到运行
             // 期逐条把缺省 create/adopt 全部 400。

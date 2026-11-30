@@ -8980,7 +8980,11 @@ mod tests {
             Ok(reservation)
         }
 
-        fn activate_root(&self, prepared: &PreparedRoot) -> Result<RootGrant> {
+        fn activate_root(
+            &self,
+            prepared: &PreparedRoot,
+            _capacity_available_bytes: u64,
+        ) -> Result<RootGrant> {
             let reservation = prepared.reservation();
             let pending = self.pending.lock().unwrap().remove(&reservation.id);
             if pending.as_ref() != Some(reservation) {
@@ -9164,7 +9168,11 @@ mod tests {
             Err(Error::coded(afs_error::NODE_VFS_UNIMPLEMENTED, "test"))
         }
 
-        fn activate_root(&self, _: &PreparedRoot) -> Result<RootGrant> {
+        fn activate_root(
+            &self,
+            _: &PreparedRoot,
+            _capacity_available_bytes: u64,
+        ) -> Result<RootGrant> {
             Err(Error::coded(afs_error::NODE_VFS_UNIMPLEMENTED, "test"))
         }
 

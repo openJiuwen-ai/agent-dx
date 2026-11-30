@@ -795,6 +795,32 @@ pub(crate) fn volume_total_bytes(volume_path: &Path) -> Result<u64> {
         })
 }
 
+/// 卷当前可用字节（`statvfs(2)` 的 `f_bavail * f_frsize`），即普通
+///（非特权）写入者还能落盘的量。容量准入把它当**静态线**：节点会话启动
+/// 时取一次（随 QuotaSettings 注入），运行期不刷新——预分配语义下
+/// Σ 限额 ≤ 线即不超卖，线随写入收缩只会引入"Σ 未满却拒绝"的难解释
+/// 行为；重启重取一次即收敛敞口。与 `volume_total_bytes` 同理用
+/// `f_frsize` 而非 `f_bsize`，且 `f_bavail`（非 `f_bfree`）不含 root
+/// 保留块——准入口径按普通写入者可用计。
+pub(crate) fn volume_available_bytes(volume_path: &Path) -> Result<u64> {
+    let path = quotactl_path(volume_path)?;
+    // SAFETY: `vfs` 是栈上 `statvfs`（repr(C)）输出缓冲；`path` 无 NUL。
+    let mut vfs = unsafe { std::mem::zeroed::<libc::statvfs>() };
+    // SAFETY: 同上，内核仅写入 `vfs` 指向的缓冲。
+    let rc = unsafe { libc::statvfs(path.as_ptr(), &mut vfs) };
+    if rc != 0 {
+        return Err(ioctl_errno("statvfs"));
+    }
+    vfs.f_bavail
+        .checked_mul(vfs.f_frsize as u64)
+        .ok_or_else(|| {
+            Error::coded(
+                afs_error::IO_QUOTA_UPDATE_FAILED,
+                "volume available capacity overflows when admitting quota",
+            )
+        })
+}
+
 /// 仅测试：探测 `volume` 所在卷是否实际支持 project quota（apply + set
 /// 都成功才算支持）。fail-closed 断言类测试用它显式声明"本卷无
 /// prjquota"前提；宿主真有 prjquota 时跳过而不是反向断言失败（M17）。
@@ -1287,6 +1313,20 @@ mod tests {
         assert_eq!(qcmd(libc::Q_GETQUOTA, PRJQUOTA) as u32, 0x8000_0702);
         assert_eq!(qcmd(libc::Q_SETQUOTA, PRJQUOTA) as u32, 0x8000_0802);
         assert_eq!(qcmd(Q_GETNEXTQUOTA, PRJQUOTA) as u32, 0x8000_0902);
+    }
+
+    #[test]
+    fn volume_available_bytes_reports_a_sane_capacity_line() {
+        // 容量准入的静态线：任意支持 statvfs 的目录都应给出正的可用字节，
+        // 且不超过卷总容量（f_bavail ≤ f_blocks × f_frsize）。
+        let temp = tempfile::tempdir().unwrap();
+        let available = volume_available_bytes(temp.path()).unwrap();
+        assert!(available > 0, "available bytes must be positive");
+        let total = volume_total_bytes(temp.path()).unwrap();
+        assert!(
+            available <= total,
+            "available {available} must not exceed total {total}"
+        );
     }
 
     #[test]

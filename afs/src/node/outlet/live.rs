@@ -2193,6 +2193,7 @@ mod tests {
         fn activate_root(
             &self,
             _prepared: &crate::node::vfs::ownerfs::root::PreparedRoot,
+            _capacity_available_bytes: u64,
         ) -> Result<crate::node::vfs::ownerfs::root::RootGrant> {
             unreachable!("not exercised by mirror tests")
         }

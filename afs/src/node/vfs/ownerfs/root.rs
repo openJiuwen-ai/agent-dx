@@ -280,7 +280,14 @@ pub trait RootMeta: Send + Sync {
         create_intent_id: &str,
         pin_home: bool,
     ) -> Result<RootReservation>;
-    fn activate_root(&self, prepared: &PreparedRoot) -> Result<RootGrant>;
+    /// 激活本地已准备的根。`capacity_available_bytes` 是 Home 现取的
+    /// statvfs 卷当前可用字节：配额启用时 Meta 用它做容量准入（不超卖），
+    /// 未启用（0）时 Meta 跳过检查。
+    fn activate_root(
+        &self,
+        prepared: &PreparedRoot,
+        capacity_available_bytes: u64,
+    ) -> Result<RootGrant>;
     fn abort_root(&self, reservation: &RootReservation) -> Result<()>;
     /// D4: 权威删除一个已 activate 的 active root。
     ///
@@ -393,9 +400,17 @@ pub trait RootMeta: Send + Sync {
         ))
     }
     /// 5.5 动态调额的 Meta 持久化：Home 已在内核生效并读回校验后更新
-    /// RootRecord 的权威 limit。默认 UNIMPLEMENTED，gRPC client 覆写。
-    fn update_root_quota(&self, id: &RootId, epoch: u64, limit: u64) -> Result<()> {
-        let _ = (id, epoch, limit);
+    /// RootRecord 的权威 limit。`capacity_available_bytes` 为 Home 现取的
+    /// statvfs 当前可用字节，提额与创建过同一容量准入。默认
+    /// UNIMPLEMENTED，gRPC client 覆写。
+    fn update_root_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+        limit: u64,
+        capacity_available_bytes: u64,
+    ) -> Result<()> {
+        let _ = (id, epoch, limit, capacity_available_bytes);
         Err(Error::coded(
             afs_error::META_STORE_UNIMPLEMENTED,
             "RootMeta quota update is not wired",
@@ -676,6 +691,12 @@ pub struct QuotaSettings {
     pub enforced: bool,
     pub default_limit_bytes: u64,
     pub max_limit_bytes: u64,
+    /// 容量准入线（静态）：启动时对数据卷 statvfs 取一次的 f_bavail
+    /// 可用字节，随 create/调额请求复述给 Meta 做准入分母。预分配
+    /// 语义下 Σ 限额 ≤ 线即不超卖；线不随运行期写入收缩（收缩只会
+    /// 引入"Σ 未满却拒绝"的难解释行为），重启重取一次即收敛敞口。
+    /// 未启用配额时为 0（Meta 跳过容量准入）。
+    pub capacity_available_bytes: u64,
 }
 
 impl QuotaSettings {
@@ -2228,10 +2249,21 @@ impl RootManager {
         // 查询接口的 `limit_bytes` 取自 Meta。两者不一致的窗口只能靠重启
         // reconcile 按 Meta 权威值收敛（偏差 15），期间必须显式告警，否则
         // 只能看到"GET 显示旧额度、写入却按新额度被拒"的矛盾现象。
-        if let Err(error) = self
-            .meta
-            .update_root_quota(&location.id, location.epoch, limit)
-        {
+        // 容量上报在内核生效之后、持久化之前取节点会话启动时注入的静态
+        // 线（statvfs f_bavail 快照，运行期不刷新）：提额与创建过同一
+        // 容量准入（Σ 其余活跃根限额 + 新限额 ≤ 静态线），Meta 拒绝时
+        // 保持 kernel-first 的告警语义不变。
+        let capacity_available_bytes = self
+            .quota
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .capacity_available_bytes;
+        if let Err(error) = self.meta.update_root_quota(
+            &location.id,
+            location.epoch,
+            limit,
+            capacity_available_bytes,
+        ) {
             afs_logging::warn!(
                 "ownerfs.quota.update_meta_failed_kernel_applied";
                 "root_id" => ?location.id,
@@ -2298,7 +2330,18 @@ impl RootManager {
         {
             return Err(invalid_grant("prepared root is not a directory"));
         }
-        let grant = self.meta.activate_root(prepared)?;
+        // 容量准入上报值：节点会话启动时取一次的 statvfs f_bavail 静态线
+        // （随 QuotaSettings 注入，运行期不刷新）。Meta 据此做"Σ 同 Home
+        // 活跃根限额 + 新根限额 ≤ 线"的确定性拒绝；未启用配额时为 0，
+        // Meta 跳过整条检查。
+        let capacity_available_bytes = self
+            .quota
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .capacity_available_bytes;
+        let grant = self
+            .meta
+            .activate_root(prepared, capacity_available_bytes)?;
         self.cache_local_root(
             &LocalRootRecord {
                 id: prepared.reservation.id.clone(),
@@ -4125,7 +4168,11 @@ mod tests {
             unreachable!("not used by activation test")
         }
 
-        fn activate_root(&self, _: &PreparedRoot) -> Result<RootGrant> {
+        fn activate_root(
+            &self,
+            _: &PreparedRoot,
+            _capacity_available_bytes: u64,
+        ) -> Result<RootGrant> {
             Ok(self.activate.clone())
         }
 
@@ -4863,6 +4910,8 @@ mod tests {
         fail_mark: bool,
         /// Meta 权威 limit：activate 时落入 RootLocation。
         active_limit: Option<u64>,
+        /// 最近一次 activate/调额随请求上报的容量（statvfs 现取值）。
+        reported_capacity: Option<u64>,
         /// 注入 `lookup_root` 失败（M3：reconcile 隔离回归）。
         fail_lookup: Option<RootId>,
     }
@@ -4912,13 +4961,19 @@ mod tests {
             Ok(reservation)
         }
 
-        fn activate_root(&self, prepared: &PreparedRoot) -> Result<RootGrant> {
+        fn activate_root(
+            &self,
+            prepared: &PreparedRoot,
+            capacity_available_bytes: u64,
+        ) -> Result<RootGrant> {
             let mut state = self.0.lock().unwrap();
             let reservation = prepared.reservation();
             assert_eq!(state.pending.as_ref(), Some(reservation));
             state.pending = None;
             // 镜像真实 Meta：activate 事务把 prepared 的配额限制持久化进
-            // active location（owner_roots.rs activate_root txn）。
+            // active location（owner_roots.rs activate_root txn）；容量上报
+            // 值随请求到达，供断言 Home 现取 statvfs 的动态线。
+            state.reported_capacity = Some(capacity_available_bytes);
             state.active_limit = prepared.quota_limit_bytes();
             state.active = Some(RootLocation {
                 quota_limit_bytes: state.active_limit,
@@ -4945,7 +5000,13 @@ mod tests {
             Ok(())
         }
 
-        fn update_root_quota(&self, id: &RootId, epoch: u64, limit: u64) -> Result<()> {
+        fn update_root_quota(
+            &self,
+            id: &RootId,
+            epoch: u64,
+            limit: u64,
+            capacity_available_bytes: u64,
+        ) -> Result<()> {
             let mut state = self.0.lock().unwrap();
             let Some(active) = state.active.as_ref() else {
                 return Err(invalid_grant("quota update without an active root"));
@@ -4953,6 +5014,7 @@ mod tests {
             if active.id != *id || active.epoch != epoch {
                 return Err(invalid_grant("quota update on a stale root"));
             }
+            state.reported_capacity = Some(capacity_available_bytes);
             state.active_limit = Some(limit);
             state.active.as_mut().unwrap().quota_limit_bytes = Some(limit);
             Ok(())
@@ -5994,6 +6056,7 @@ mod tests {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         });
         let summary = manager.adopt_pre_existing_roots();
         assert_eq!(summary.adopted, 0);
@@ -6058,6 +6121,7 @@ mod tests {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         });
         let summary = manager.adopt_pre_existing_roots();
         assert_eq!(summary.adopted, 1, "quota volume must adopt: {summary:?}");
@@ -6109,6 +6173,7 @@ mod tests {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         });
         manager
             .delete_root_with(&id, Some(1), true, || Ok(()), || Ok(()))
@@ -6166,6 +6231,7 @@ mod tests {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         });
         manager.reconcile_quota_on_startup().unwrap();
 
@@ -6267,6 +6333,7 @@ mod tests {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         });
         // 契约：查不到 Meta 不等于配额损坏，root 保持准入。
         manager.reconcile_quota_on_startup().unwrap();
@@ -6291,6 +6358,7 @@ mod tests {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         }
         .validate()
         .unwrap();
@@ -6298,6 +6366,7 @@ mod tests {
             enforced: true,
             default_limit_bytes: 3 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         }
         .validate()
         .unwrap_err();
@@ -6306,6 +6375,7 @@ mod tests {
             enforced: false,
             default_limit_bytes: 3 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         }
         .validate()
         .unwrap();
@@ -6365,6 +6435,7 @@ mod tests {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
         });
         let location = meta.lookup_root(&id).unwrap().unwrap();
 

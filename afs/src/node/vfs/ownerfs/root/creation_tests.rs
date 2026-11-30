@@ -10,6 +10,8 @@ struct State {
     fail_before_activate: bool,
     lose_activate_reply: bool,
     fail_abort: bool,
+    /// 最近一次 activate 随请求上报的容量（statvfs 现取值）。
+    reported_capacity: Option<u64>,
 }
 
 #[derive(Default)]
@@ -20,10 +22,15 @@ impl RootMeta for Meta {
         Err(invalid_grant("not used by Home preparation tests"))
     }
 
-    fn activate_root(&self, prepared: &PreparedRoot) -> Result<RootGrant> {
+    fn activate_root(
+        &self,
+        prepared: &PreparedRoot,
+        capacity_available_bytes: u64,
+    ) -> Result<RootGrant> {
         let mut state = self.0.lock().unwrap();
         assert_eq!(state.pending.as_ref(), Some(prepared.reservation()));
         state.activations += 1;
+        state.reported_capacity = Some(capacity_available_bytes);
         if state.fail_before_activate {
             return Err(unavailable_grant("activation unavailable"));
         }
@@ -273,6 +280,8 @@ fn prepared_directory_reuse_and_duplicate_preserve_original_permissions() {
             (fixture.params.uid, fixture.params.gid)
         );
         assert_eq!(fixture.meta.0.lock().unwrap().activations, 2);
+        // 配额未启用：容量上报为 0（Meta 随之跳过容量准入）。
+        assert_eq!(fixture.meta.0.lock().unwrap().reported_capacity, Some(0));
         assert!(
             fixture
                 .manager
@@ -589,6 +598,7 @@ fn quota_limits_resolve_from_request_default_and_cap() {
         enforced: true,
         default_limit_bytes: 64 * 1024 * 1024,
         max_limit_bytes: 128 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
     });
     assert_eq!(
         fixture.manager.resolve_quota_limit(None).unwrap().unwrap(),
@@ -621,6 +631,7 @@ fn quota_limits_resolve_from_request_default_and_cap() {
         enforced: true,
         default_limit_bytes: 0,
         max_limit_bytes: 128 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
     });
     let error = fixture.manager.resolve_quota_limit(None).unwrap_err();
     assert_eq!(error.code(), afs_error::IO_QUOTA_UPDATE_FAILED);
@@ -643,6 +654,7 @@ fn quota_gate_fails_closed_without_project_support() {
         enforced: true,
         default_limit_bytes: 64 * 1024 * 1024,
         max_limit_bytes: 2 * 64 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
     });
     let error = fixture.prepare().unwrap_err();
     assert_eq!(

@@ -52,6 +52,7 @@ async fn activate(
     authority
         .activate_root(ActivateRootInput {
             quota_limit_bytes: None,
+            capacity_available_bytes: 0,
             request_id: format!("activate-{}", r.create_intent_id),
             local_prepare_id: "prepared".into(),
             reservation: WireRootReservation {
@@ -250,6 +251,7 @@ async fn requester_abort_and_home_activation_cannot_both_win() {
         authority
             .activate_root(ActivateRootInput {
                 quota_limit_bytes: None,
+                capacity_available_bytes: 0,
                 request_id: "late-activate".into(),
                 local_prepare_id: "prepared".into(),
                 reservation: WireRootReservation {
@@ -674,6 +676,7 @@ async fn restarted_home_aborts_old_reservation_without_reviving_its_session() {
         authority
             .activate_root(ActivateRootInput {
                 quota_limit_bytes: None,
+                capacity_available_bytes: 0,
                 request_id: "late-activate-after-abort".into(),
                 local_prepare_id: "prepared".into(),
                 reservation: WireRootReservation {
@@ -915,6 +918,7 @@ async fn update_root_quota_persists_the_new_limit_and_replays_idempotently() {
         home_node_id: home.home_node_id.clone(),
         home_session_id: home.home_session_id.clone(),
         quota_limit_bytes: 64 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
     };
     authority.update_root_quota(input.clone()).await.unwrap();
     // 同一 request_id 重放：RequestAbsent 命中已记录结果，幂等成功。
@@ -946,6 +950,7 @@ async fn update_root_quota_replay_rejects_a_mismatched_limit() {
         home_node_id: home.home_node_id.clone(),
         home_session_id: home.home_session_id.clone(),
         quota_limit_bytes: 64 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
     };
     authority.update_root_quota(input.clone()).await.unwrap();
     let mut replay = input;
@@ -980,6 +985,7 @@ async fn recover_root_preserves_a_committed_quota_limit() {
             home_node_id: old.home_node_id.clone(),
             home_session_id: old.home_session_id.clone(),
             quota_limit_bytes: 128 * 1024 * 1024,
+            capacity_available_bytes: u64::MAX,
         })
         .await
         .unwrap();
@@ -1037,6 +1043,7 @@ async fn update_root_quota_rejects_stale_or_invalid_callers() {
         home_node_id: home.home_node_id.clone(),
         home_session_id: home.home_session_id.clone(),
         quota_limit_bytes: 32 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
     };
     input.quota_limit_bytes = 0;
     assert!(authority.update_root_quota(input.clone()).await.is_err());
@@ -1060,4 +1067,270 @@ async fn update_root_quota_rejects_stale_or_invalid_callers() {
         panic!("root record missing");
     };
     assert_eq!(root.quota_limit_bytes, None);
+}
+
+// ---------------------------------------------------------------------------
+// 容量准入（不超卖）：配额启用时，同一 Home 全部活跃根的限额之和加
+// 新限额不得超过 Home 复述的静态容量线（节点会话启动时 statvfs 取一次，
+// 预分配语义）；未启用配额跳过整条检查；配额启用而容量未上报（0）按
+// 容量不足拒绝（fail-closed）。
+// ---------------------------------------------------------------------------
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+async fn reserve_root_id(
+    authority: &StoreOwnerRootAuthority,
+    root_id: &str,
+    intent: &str,
+) -> RootReservationRecord {
+    authority
+        .reserve_root(ReserveRootInput {
+            request_id: format!("reserve-{intent}"),
+            root_id: root_id.into(),
+            preferred_home_node_id: "home".into(),
+            session_id: "s".into(),
+            rights: vec![RootRight::Read],
+            expected_root_epoch: 0,
+            create_intent_id: intent.into(),
+            pin_home: false,
+        })
+        .await
+        .unwrap()
+        .reservation
+}
+
+async fn activate_with_quota(
+    authority: &StoreOwnerRootAuthority,
+    reservation: &RootReservationRecord,
+    quota_limit_bytes: Option<u64>,
+    capacity_available_bytes: u64,
+) -> afs_error::Result<RootAccessGrant> {
+    authority
+        .activate_root(ActivateRootInput {
+            request_id: format!("activate-{}", reservation.create_intent_id),
+            local_prepare_id: "prepared".into(),
+            quota_limit_bytes,
+            capacity_available_bytes,
+            reservation: WireRootReservation {
+                root_id: reservation.root_id.clone(),
+                root_epoch: reservation.root_epoch,
+                home_node_id: reservation.home_node_id.clone(),
+                session_id: reservation.home_session_id.clone(),
+                create_intent_id: reservation.create_intent_id.clone(),
+                prepare_token: reservation.prepare_token.clone(),
+                requester_node_id: reservation.requester_node_id.clone(),
+                requester_session_id: reservation.requester_session_id.clone(),
+            },
+        })
+        .await
+}
+
+fn deactivate_root_id(root_id: &str, epoch: u64) -> DeactivateRootInput {
+    DeactivateRootInput {
+        request_id: format!("deactivate-{root_id}"),
+        root_id: root_id.into(),
+        root_epoch: epoch,
+        home_node_id: "home".into(),
+        home_session_id: "s".into(),
+        reason: "finished".into(),
+        authenticated_home_node_id: Some("home".into()),
+        retain_tombstone: false,
+    }
+}
+
+/// 100 GiB 卷上 10 × 10 GiB 恰好占满；第 11 个 10 GiB 根被确定性拒绝，
+/// 且更小的第 11 根也不得在零剩余下放行——Σ 限额口径不随请求大小软化。
+#[tokio::test]
+async fn activate_root_rejects_the_root_that_would_oversell_home_capacity() {
+    let (store, _log, authority) = fixture().await;
+    for index in 0..10 {
+        let reservation = reserve_root_id(
+            &authority,
+            &format!("ws-{index:02}"),
+            &format!("fill-{index}"),
+        )
+        .await;
+        activate_with_quota(&authority, &reservation, Some(10 * GIB), 100 * GIB)
+            .await
+            .unwrap();
+    }
+    // 第 11 个 10 GiB 根：Σ(100 GiB) + 10 GiB > 100 GiB。
+    let eleventh = reserve_root_id(&authority, "ws-10", "eleventh").await;
+    let error = activate_with_quota(&authority, &eleventh, Some(10 * GIB), 100 * GIB)
+        .await
+        .expect_err("the 11th 10GiB root must be rejected");
+    assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+    // 拒绝不留半状态：根未激活。
+    assert!(
+        authority
+            .lookup_root(LookupRootInput {
+                root_id: "ws-10".into()
+            })
+            .await
+            .unwrap()
+            .root
+            .is_none()
+    );
+    // 零剩余下更小的 5 GiB 也不放行。
+    let smaller = reserve_root_id(&authority, "ws-small", "small").await;
+    let error = activate_with_quota(&authority, &smaller, Some(5 * GIB), 100 * GIB)
+        .await
+        .expect_err("a 5GiB root must still be rejected at zero remaining capacity");
+    assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+    // 前 10 个根的限额账面不受拒绝影响。
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: "ws-05".into(),
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing");
+    };
+    assert_eq!(root.quota_limit_bytes, Some(10 * GIB));
+}
+
+/// fail-closed：配额启用而容量未上报（0）时按容量不足拒绝。
+#[tokio::test]
+async fn activate_root_fails_closed_when_capacity_is_not_reported() {
+    let (_store, _log, authority) = fixture().await;
+    let reservation = reserve_root_id(&authority, "ws-lone", "lone").await;
+    let error = activate_with_quota(&authority, &reservation, Some(10 * GIB), 0)
+        .await
+        .expect_err("quota root without a capacity report must be rejected");
+    assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+}
+
+/// 决策 3：未启用配额（None/0）时容量准入整条跳过——容量 0 也放行。
+#[tokio::test]
+async fn activate_root_skips_capacity_admission_when_quota_is_not_enforced() {
+    let (_store, _log, authority) = fixture().await;
+    let reservation = reserve_root_id(&authority, "ws-open", "open").await;
+    activate_with_quota(&authority, &reservation, None, 0)
+        .await
+        .expect("quota disabled must skip capacity admission");
+}
+
+/// 未启用配额的根不占预算：Σ 只计有限额的活跃根。
+#[tokio::test]
+async fn quotaless_roots_do_not_consume_capacity_budget() {
+    let (_store, _log, authority) = fixture().await;
+    for index in 0..5 {
+        let reservation = reserve_root_id(
+            &authority,
+            &format!("open-{index:02}"),
+            &format!("open-{index}"),
+        )
+        .await;
+        activate_with_quota(&authority, &reservation, None, 0)
+            .await
+            .unwrap();
+    }
+    // 无限额根不计入 Σ：10 GiB 限额根在 10 GiB 容量下仍可准入。
+    let reservation = reserve_root_id(&authority, "ws-quota", "budget").await;
+    activate_with_quota(&authority, &reservation, Some(10 * GIB), 10 * GIB)
+        .await
+        .expect("quota-less roots must not consume the capacity budget");
+}
+
+/// DELETE 释放预算：停用一个根后，原本被拒的第 11 个根可准入。
+#[tokio::test]
+async fn deactivated_roots_release_capacity_for_later_activations() {
+    let (_store, _log, authority) = fixture().await;
+    let mut epochs = Vec::new();
+    for index in 0..10 {
+        let reservation = reserve_root_id(
+            &authority,
+            &format!("ws-{index:02}"),
+            &format!("fill-{index}"),
+        )
+        .await;
+        let grant = activate_with_quota(&authority, &reservation, Some(10 * GIB), 100 * GIB)
+            .await
+            .unwrap();
+        epochs.push(grant.root_epoch);
+    }
+    let eleventh = reserve_root_id(&authority, "ws-10", "eleventh").await;
+    activate_with_quota(&authority, &eleventh, Some(10 * GIB), 100 * GIB)
+        .await
+        .expect_err("must be rejected while the home is full");
+    // 停用一个根释放 10 GiB 预算。
+    authority
+        .deactivate_root(deactivate_root_id("ws-00", epochs[0]))
+        .await
+        .unwrap();
+    // 预占仍在（失败激活不消耗预占），重放同一激活即成功。
+    activate_with_quota(&authority, &eleventh, Some(10 * GIB), 100 * GIB)
+        .await
+        .expect("a freed budget must admit the next root");
+}
+
+/// PUT 提额不得旁路容量准入：Σ 其余活跃根限额 + 新限额 > 上报容量时
+/// 拒绝且账面不变；预算释放后同一提额成功。
+#[tokio::test]
+async fn update_root_quota_cannot_raise_past_remaining_capacity() {
+    let (store, _log, authority) = fixture().await;
+    let a = reserve_root_id(&authority, "ws-a", "raise-a").await;
+    let a_grant = activate_with_quota(&authority, &a, Some(10 * GIB), 100 * GIB)
+        .await
+        .unwrap();
+    let b = reserve_root_id(&authority, "ws-b", "raise-b").await;
+    let b_grant = activate_with_quota(&authority, &b, Some(90 * GIB), 100 * GIB)
+        .await
+        .unwrap();
+    // 10 + 90 = 100 已满：a 提额到 20 GiB 被拒（20 + 90 > 100）。
+    let error = authority
+        .update_root_quota(UpdateRootQuotaInput {
+            request_id: "quota-raise-rejected".into(),
+            root_id: a_grant.root_id.clone(),
+            root_epoch: a_grant.root_epoch,
+            home_node_id: a.home_node_id.clone(),
+            home_session_id: a.home_session_id.clone(),
+            quota_limit_bytes: 20 * GIB,
+            capacity_available_bytes: 100 * GIB,
+        })
+        .await
+        .expect_err("raising past the remaining capacity must be rejected");
+    assert_eq!(error.code(), afs_error::META_OWNER_QUOTA_CAPACITY);
+    // 账面保持 10 GiB。
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: "ws-a".into(),
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing");
+    };
+    assert_eq!(root.quota_limit_bytes, Some(10 * GIB));
+    // 释放 b 的 90 GiB 预算后，同一提额成功。
+    authority
+        .deactivate_root(deactivate_root_id("ws-b", b_grant.root_epoch))
+        .await
+        .unwrap();
+    authority
+        .update_root_quota(UpdateRootQuotaInput {
+            request_id: "quota-raise-after-free".into(),
+            root_id: a_grant.root_id.clone(),
+            root_epoch: a_grant.root_epoch,
+            home_node_id: a.home_node_id.clone(),
+            home_session_id: a.home_session_id.clone(),
+            quota_limit_bytes: 20 * GIB,
+            capacity_available_bytes: 100 * GIB,
+        })
+        .await
+        .expect("raising must succeed once the budget is freed");
+    let Some(MetaEntity::Root(root)) = store
+        .read(MetaRead::Root {
+            root_id: "ws-a".into(),
+        })
+        .await
+        .unwrap()
+        .entity
+    else {
+        panic!("root record missing");
+    };
+    assert_eq!(root.quota_limit_bytes, Some(20 * GIB));
 }

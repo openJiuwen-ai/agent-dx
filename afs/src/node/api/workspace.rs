@@ -136,6 +136,16 @@ impl ApiError {
                 message: error.to_string(),
             };
         }
+        // 容量准入（不超卖）：Meta 判定该 Home 卷的已提交限额 + 新限额
+        // 超出上报的当前可用字节。确定性拒绝——立即重试无意义，容量
+        // 只会随删除/降额回升；语义为"资源不足"。
+        if error.code() == afs_error::META_OWNER_QUOTA_CAPACITY {
+            return Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "quota_capacity_exceeded",
+                message: error.to_string(),
+            };
+        }
         let (status, code) = match error.kind() {
             ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => {
                 (StatusCode::FORBIDDEN, "permission_denied")
@@ -184,7 +194,12 @@ impl IntoResponse for ApiError {
             .into_response();
         // 503 附带 Retry-After 引导客户端重试；quota_not_supported 是永久性
         // 环境信号（卷缺 prjquota），重试无意义，不引导客户端每秒打转（M11）。
-        if self.status == StatusCode::SERVICE_UNAVAILABLE && self.code != "quota_not_supported" {
+        // quota_capacity_exceeded 同理是容量准入的确定性拒绝，立即重试
+        // 无意义（容量随删除/降额回升，不是秒级状态）。
+        if self.status == StatusCode::SERVICE_UNAVAILABLE
+            && self.code != "quota_not_supported"
+            && self.code != "quota_capacity_exceeded"
+        {
             response
                 .headers_mut()
                 .insert(RETRY_AFTER, axum::http::HeaderValue::from_static("1"));

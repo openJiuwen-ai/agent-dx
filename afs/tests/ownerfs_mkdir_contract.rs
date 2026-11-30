@@ -740,6 +740,7 @@ async fn persistent_mtls_activate_and_abort_cannot_both_commit() {
     let mut abort = fixture.owner_client("node-b").await;
     let activate_request = ActivateRootRequest {
         quota_limit_bytes: 0,
+        capacity_available_bytes: 0,
         request_id: "activate".into(),
         reservation: Some(reservation.clone()),
         local_prepare_id: "persisted-prepare-evidence".into(),
