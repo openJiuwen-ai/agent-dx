@@ -69,9 +69,16 @@ impl pb::relay_service_server::RelayService for ChildAdmin {
         _: tonic::Request<pb::GetBindingStateRequest>,
     ) -> Result<tonic::Response<pb::BindingState>, tonic::Status> {
         let session = fs::read_to_string(self.root.join("node.session")).unwrap_or_default();
+        // Match real UdsRoutes::new: controller_session_id is a distinct owner UUID,
+        // NOT adxlet's Coordinator registration session_id.
+        let controller_session_id = if session.is_empty() {
+            String::new()
+        } else {
+            format!("routes-owner-{session}")
+        };
         Ok(tonic::Response::new(pb::BindingState {
             proxy_session_id: self.session.clone(),
-            controller_session_id: session.clone(),
+            controller_session_id,
             ready: !session.is_empty(),
             ..Default::default()
         }))

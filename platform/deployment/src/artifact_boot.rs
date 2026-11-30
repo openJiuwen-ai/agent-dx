@@ -582,10 +582,13 @@ impl Boot {
                     return observation;
                 };
                 observation.proxy = Some(binding.proxy_session_id.clone());
+                // UdsRoutes uses its own random controller_session_id (distinct from
+                // adxlet's Coordinator session_id); cold_ready() already verified
+                // relay_takeover_complete against this Relay's owner/epoch.
                 if !binding.ready
                     || binding.proxy_session_id.is_empty()
                     || proxies.contains(&binding.proxy_session_id)
-                    || binding.controller_session_id != node.session_id
+                    || binding.controller_session_id.is_empty()
                 {
                     return observation;
                 }
