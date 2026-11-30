@@ -38,6 +38,8 @@ struct Entry {
     version_id: Option<FileVersionId>,
     seq: u64,
     shared: bool,
+    confirmed: bool,
+    pending: usize,
 }
 
 #[derive(Debug, Default)]
@@ -61,6 +63,32 @@ struct Inner {
 }
 
 impl Inner {
+    fn install(
+        &mut self,
+        key: (String, String, u64),
+        inode_id: &InodeId,
+        version_id: Option<&FileVersionId>,
+        shared: bool,
+        confirmed: bool,
+    ) -> u64 {
+        self.remove(&key);
+        self.seq += 1;
+        let seq = self.seq;
+        self.by_seq.insert(seq, inode_id.clone());
+        self.entries.insert(
+            key,
+            Entry {
+                inode_id: inode_id.clone(),
+                version_id: version_id.cloned(),
+                seq,
+                shared,
+                confirmed,
+                pending: usize::from(!confirmed),
+            },
+        );
+        seq
+    }
+
     fn remove(&mut self, key: &(String, String, u64)) -> Option<Entry> {
         let entry = self.entries.remove(key)?;
         self.by_seq.remove(&entry.seq);
@@ -70,6 +98,41 @@ impl Inner {
         self.sessions
             .entry((node.to_owned(), session.to_owned()))
             .or_default()
+    }
+}
+
+/// One provisional claim. Replays of the same candidate share one GC entry;
+/// each invocation owns exactly one claim, including on cancellation.
+pub(super) struct ReaderAttempt<'a> {
+    table: &'a SoftReaders,
+    key: (String, String, u64),
+    seq: u64,
+}
+
+impl ReaderAttempt<'_> {
+    pub(super) fn confirm(self) -> bool {
+        let mut inner = self.table.lock();
+        if let Some(entry) = inner.entries.get_mut(&self.key)
+            && entry.seq == self.seq
+        {
+            entry.confirmed = true;
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for ReaderAttempt<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.table.lock();
+        if let Some(entry) = inner.entries.get_mut(&self.key)
+            && entry.seq == self.seq
+        {
+            entry.pending -= 1;
+            if !entry.confirmed && entry.pending == 0 {
+                inner.remove(&self.key);
+            }
+        }
     }
 }
 
@@ -133,9 +196,7 @@ impl SoftReaders {
         self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Step ② of a registration: insert (or keep) the entry, under the table
-    /// lock, and return its sequence. An existing identical entry keeps its
-    /// sequence; anything else gets a new one.
+    /// Restore an authoritative entry from a session report.
     pub(super) fn insert(
         &self,
         node: &str,
@@ -147,28 +208,49 @@ impl SoftReaders {
     ) -> u64 {
         let mut inner = self.lock();
         let key = (node.to_owned(), session.to_owned(), reader);
-        if let Some(entry) = inner.entries.get(&key)
+        let shared = shared && version_id.is_some();
+        if let Some(entry) = inner.entries.get_mut(&key)
             && &entry.inode_id == inode_id
             && entry.version_id.as_ref() == version_id
             && entry.shared == shared
         {
+            entry.confirmed = true;
             return entry.seq;
         }
-        inner.remove(&key);
-        inner.seq += 1;
-        let seq = inner.seq;
-        inner.by_seq.insert(seq, inode_id.clone());
-        inner.entries.insert(
+        inner.install(key, inode_id, version_id, shared, true)
+    }
+
+    pub(super) fn begin(
+        &self,
+        node: &str,
+        session: &str,
+        reader: u64,
+        inode_id: &InodeId,
+        version_id: Option<&FileVersionId>,
+        shared: bool,
+    ) -> Option<ReaderAttempt<'_>> {
+        let mut inner = self.lock();
+        let key = (node.to_owned(), session.to_owned(), reader);
+        let shared = shared && version_id.is_some();
+        let seq = if let Some(entry) = inner.entries.get_mut(&key) {
+            if &entry.inode_id != inode_id
+                || entry.version_id.as_ref() != version_id
+                || entry.shared != shared
+            {
+                // This reader may already have escaped to the application.
+                // Only its owner can replace it through an authoritative report.
+                return None;
+            }
+            entry.pending += 1;
+            entry.seq
+        } else {
+            inner.install(key.clone(), inode_id, version_id, shared, false)
+        };
+        Some(ReaderAttempt {
+            table: self,
             key,
-            Entry {
-                inode_id: inode_id.clone(),
-                version_id: version_id.cloned(),
-                seq,
-                // Only a registered version can be shared.
-                shared: shared && version_id.is_some(),
-            },
-        );
-        seq
+            seq,
+        })
     }
 
     /// Whether `(node, session)` holds any reader of `version`.
@@ -203,20 +285,6 @@ impl SoftReaders {
             .filter(|(_, entry)| entry.shared && entry.version_id.as_ref() == Some(version))
             .map(|((node, session, _), _)| (node.clone(), session.clone()))
             .collect()
-    }
-
-    /// Undoes `insert` after a failed validation, unless a later
-    /// registration of the same reader replaced the entry.
-    pub(super) fn remove_if(&self, node: &str, session: &str, reader: u64, seq: u64) {
-        let mut inner = self.lock();
-        let key = (node.to_owned(), session.to_owned(), reader);
-        if inner
-            .entries
-            .get(&key)
-            .is_some_and(|entry| entry.seq == seq)
-        {
-            inner.remove(&key);
-        }
     }
 
     pub(super) fn release(&self, node: &str, session: &str, readers: &[u64]) {
@@ -456,30 +524,34 @@ impl DfsService {
             ));
         }
         // ② then ③ and ④
-        let (seq, validated) = self
+        let (attempt, validated) = self
             .register_then_check(
                 || {
                     self.readers
-                        .insert(node, session, reader, inode_id, version_id, false)
+                        .begin(node, session, reader, inode_id, version_id, false)
                 },
                 || self.validate_reader(node, session, inode_id, version_id),
             )
             .await;
-        if validated.is_err() {
-            self.readers.remove_if(node, session, reader, seq);
+        validated?;
+        if !attempt.is_some_and(ReaderAttempt::confirm) {
+            return Err(afs_error::Error::coded(
+                afs_error::META_DFS_READER_NOT_HEAD,
+                "reader already protects another open; pin durably",
+            ));
         }
-        validated.map(|()| self.store.writer_term())
+        Ok(self.store.writer_term())
     }
 
     /// ② then ③: the insertion, then `check` on a view taken after it
     /// (L1). In a diagnostics build, `AFS_DIAG_READER_REGISTER_DELAY_MS`
     /// widens the gap between the two and `AFS_DIAG_READER_REGISTER_AFTER_VIEW=1`
     /// takes the view first: the unsafe order E1's control arm must catch.
-    async fn register_then_check<T, F>(
+    pub(super) async fn register_then_check<T, F, A>(
         &self,
-        insert: impl FnOnce() -> u64,
+        insert: impl FnOnce() -> A,
         check: impl FnOnce() -> F,
-    ) -> (u64, Result<T>)
+    ) -> (A, Result<T>)
     where
         F: std::future::Future<Output = Result<T>>,
     {
@@ -562,7 +634,7 @@ impl DfsService {
         for _ in 0..OPEN_REGISTER_ATTEMPTS {
             // ② then ③ and ④, the name check included
             let insert = || {
-                self.readers.insert(
+                self.readers.begin(
                     &request.node_id,
                     &request.session_id,
                     request.reader,
@@ -593,34 +665,19 @@ impl DfsService {
                 };
                 Ok::<_, afs_error::Error>((inode, writer_elsewhere))
             };
-            let (seq, checked) = self.register_then_check(insert, check).await;
-            let (inode, writer_elsewhere) = match checked {
-                Ok(checked) => checked,
-                Err(error) => {
-                    self.readers.remove_if(
-                        &request.node_id,
-                        &request.session_id,
-                        request.reader,
-                        seq,
-                    );
-                    return Err(error);
-                }
-            };
+            let (attempt, checked) = self.register_then_check(insert, check).await;
+            let (inode, writer_elsewhere) = checked?;
             let Some(inode) = inode else {
-                self.readers
-                    .remove_if(&request.node_id, &request.session_id, request.reader, seq);
                 return Ok(OpenedForRead::renamed());
             };
             if inode.head_version == head && inode.attributes.nlink > 0 {
                 return Ok(OpenedForRead {
                     inode: Some(inode),
-                    registered: true,
+                    registered: attempt.is_some_and(ReaderAttempt::confirm),
                     meta_term: self.store.writer_term(),
                     writer_elsewhere,
                 });
             }
-            self.readers
-                .remove_if(&request.node_id, &request.session_id, request.reader, seq);
             if inode.attributes.nlink == 0 {
                 return Ok(OpenedForRead {
                     inode: Some(inode),
@@ -783,9 +840,11 @@ mod tests {
         );
         table.insert("n", "s", 2, &InodeId::new("b"), None, false);
         assert!(!table.registered_since(since, &planned), "another inode");
-        let seq = table.insert("n", "s", 3, &InodeId::new("a"), None, false);
+        let attempt = table
+            .begin("n", "s", 3, &InodeId::new("a"), None, false)
+            .unwrap();
         assert!(table.registered_since(since, &planned));
-        table.remove_if("n", "s", 3, seq);
+        drop(attempt);
         assert!(!table.registered_since(since, &planned));
     }
 
