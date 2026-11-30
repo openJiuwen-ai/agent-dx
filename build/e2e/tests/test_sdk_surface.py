@@ -48,13 +48,13 @@ class PublicSdkSurfaceTests(unittest.TestCase):
                 exports = ast.literal_eval(node.value)
                 break
         self.assertIsNotNone(exports, '__all__ assignment is missing')
-        self.assertEqual(len(exports), 53)
+        self.assertEqual(len(exports), 54)
         self.assertTrue(
             {
                 'Environment', 'CommandHandle', 'PtySession', 'PausePolicy', 'EnvironmentFailure', 'resources'
             }.issubset(exports)
         )
-        self.assertTrue({'ReadinessProbe', 'HealthcheckProbe', 'LocalRootfs'}.issubset(exports))
+        self.assertTrue({'ReadinessProbe', 'HealthcheckProbe', 'LocalRootfs', 'ProcessUser'}.issubset(exports))
         self.assertIn('resources', exports)
         self.assertEqual(surface.SURFACE['<module>'], {'resources': 'standalone'})
 

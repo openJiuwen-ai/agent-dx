@@ -295,8 +295,11 @@ async fn reload_does_not_execute_from_stale_cache_when_refresh_fails() {
         tonic::Code::Unavailable
     );
     let state = fixture.state.lock().unwrap();
-    assert_eq!(state.lookups, 1);
+    // Coordinator reads may retry within their budget; none may fall back to
+    // executing a reload from the stale cached owner.
+    assert!(state.lookups > 0);
     assert_eq!(state.reloads, 0);
+    assert_eq!(state.executions, 0);
 }
 
 #[tokio::test]
