@@ -59,6 +59,51 @@ async fn unsupported_runtime_create_options_return_not_started_without_submissio
 }
 
 #[tokio::test]
+async fn http_create_returns_the_persisted_tunnel_timeout_on_reuse() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let fixture = Fixture::new().await;
+    let headers = [
+        ("Authorization", format!("Bearer {}", "k".repeat(32))),
+        ("Content-Type", "application/json".into()),
+    ];
+    for (requested, newly_created) in [(3600, true), (1200, false)] {
+        let response = http::request(
+            fixture.api.clone(),
+            "POST",
+            "/api/environment/v1/environments",
+            &headers,
+            &json!({
+                "name":"tunneled", "image":"tools:1",
+                "tunnel":{"enabled":true,"httpTimeoutSeconds":requested}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), 200, "{:?}", response.body());
+        let envelope: Value = serde_json::from_slice(response.body()).unwrap();
+        let result: Value =
+            serde_json::from_slice(&STANDARD.decode(envelope["data"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(result["newlyCreated"], newly_created);
+        assert_eq!(result["tunnel"]["httpTimeoutSeconds"], 3600);
+        let environments = fixture.state.owners.lock().unwrap();
+        let spec = environments[result["environmentId"].as_str().unwrap()]
+            .record
+            .as_ref()
+            .unwrap()
+            .spec
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            spec.execution.as_ref().unwrap().tunnel_http_timeout_seconds,
+            Some(3600)
+        );
+        assert!(!spec.env.contains_key("ADX_TUNNEL_HTTP_TIMEOUT"));
+    }
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture = Fixture::new().await;

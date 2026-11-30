@@ -890,6 +890,9 @@ pub(crate) fn build_start_request(
         envs.insert("EXECD_TUNNEL_HTTP_PORT".into(), port.to_string());
         envs.insert("EXECD_TUNNEL_WS_PORT".into(), (port - 1).to_string());
     }
+    if let Some(seconds) = options.tunnel_http_timeout_seconds {
+        envs.insert("ADX_TUNNEL_HTTP_TIMEOUT".into(), seconds.to_string());
+    }
     // Only the typed constructor option may configure runtime initialization.
     envs.remove("ADX_ENVIRONMENT_CWD");
     if let Some(cwd) = &options.cwd {
@@ -2066,6 +2069,19 @@ mod tests {
         assert_eq!(request.envs["USER_ENV"], "kept");
         assert_eq!(request.envs["USER_VALUE"], "preserved");
         assert!(start_request(&spec, "i-7", 0, &[], &config).is_err());
+        let deployment_default = Config {
+            env: HashMap::from([("ADX_TUNNEL_HTTP_TIMEOUT".into(), "900".into())]),
+            ..Config::default()
+        };
+        let mut tunneled = spec.clone();
+        tunneled.execution.tunnel_http_port = Some(8766);
+        let inherited = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        assert_eq!(inherited.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "900");
+        tunneled.execution.tunnel_http_timeout_seconds = Some(3600);
+        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        assert_eq!(explicit.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "3600");
+        tunneled.execution.tunnel_http_timeout_seconds = Some(0);
+        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
         assert!(request.sandbox_id.is_empty());
         assert_eq!(request.labels["adx.runtime_id"], "i-7");
         assert_eq!(request.labels["adx.generation"], "7");

@@ -2847,12 +2847,21 @@ async fn proxy_streaming_http_request(
             return plain_response(StatusCode::BAD_GATEWAY, "Invalid legacy tunnel response");
         }
         Ok(Ok(Err(message))) => {
+            execd_warn!(
+                "[adx-execd] tunnel upstream_error_frame frame_id={} status=502",
+                id,
+            );
             return plain_response(StatusCode::BAD_GATEWAY, &message);
         }
         Ok(Err(_)) => {
             return plain_response(StatusCode::BAD_GATEWAY, "Tunnel response stream closed");
         }
         Err(_) => {
+            execd_warn!(
+                "[adx-execd] tunnel http_timeout frame_id={} waiting_for=upstream_response status=504 timeout_seconds={}",
+                id,
+                state.http_timeout.as_secs_f64(),
+            );
             return plain_response(StatusCode::GATEWAY_TIMEOUT, "Tunnel timeout");
         }
     };
@@ -3122,12 +3131,21 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
             return streaming_response_to_downstream(method, id, state, response, permit);
         }
         Ok(Ok(Err(message))) => {
+            execd_warn!(
+                "[adx-execd] tunnel upstream_error_frame frame_id={} status=502",
+                id,
+            );
             return plain_response(StatusCode::BAD_GATEWAY, &message);
         }
         Ok(Ok(Ok(TunnelResponse::Legacy(_)))) | Ok(Err(_)) => {
             return plain_response(StatusCode::BAD_GATEWAY, "Invalid tunnel response");
         }
         Err(_) => {
+            execd_warn!(
+                "[adx-execd] tunnel http_timeout frame_id={} waiting_for=upstream_response status=504 timeout_seconds={}",
+                id,
+                state.http_timeout.as_secs_f64(),
+            );
             return plain_response(StatusCode::GATEWAY_TIMEOUT, "Tunnel timeout");
         }
     };

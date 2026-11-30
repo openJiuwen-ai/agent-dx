@@ -209,6 +209,7 @@ message ExecutionOptions {
   optional bool prefer_image_path = 20;
   // Missing preserves the OCI user; a present zero-valued message selects root.
   ProcessUser process_user = 21;
+  optional uint32 tunnel_http_timeout_seconds = 22;
 }
 
 enum IdleAction { IDLE_ACTION_DELETE = 0; IDLE_ACTION_PAUSE = 1; }

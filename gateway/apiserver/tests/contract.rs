@@ -611,6 +611,44 @@ fn tunnel_configuration_is_not_stored_in_untrusted_environment() {
 }
 
 #[test]
+fn tunnel_http_timeout_is_a_bounded_execution_option() {
+    for seconds in [1, 3600, 86400] {
+        let spec = create_spec(
+            json!({"image":"image","tunnel":{"enabled":true,"httpTimeoutSeconds":seconds}}),
+            &caller(),
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("ADX_TUNNEL_HTTP_TIMEOUT"));
+        let options: adx_core::execution::ExecutionOptions =
+            spec.execution.unwrap().try_into().unwrap();
+        // Serialize the domain model and go through the internal wire format.
+        let saved = serde_json::to_value(&options).unwrap();
+        assert_eq!(saved["tunnel_http_timeout_seconds"], seconds);
+        let captured: adx_core::execution::ExecutionOptions =
+            serde_json::from_value(saved).unwrap();
+        let roundtrip =
+            adx_core::execution::ExecutionOptions::try_from(pb::ExecutionOptions::from(captured))
+                .unwrap();
+        assert_eq!(roundtrip, options);
+    }
+    for request in [
+        json!({"image":"image","tunnel":{"enabled":true,"httpTimeoutSeconds":0}}),
+        json!({"image":"image","tunnel":{"enabled":true,"httpTimeoutSeconds":-1}}),
+        json!({"image":"image","tunnel":{"enabled":true,"httpTimeoutSeconds":86401}}),
+        json!({"image":"image","tunnel":{"enabled":true,"httpTimeoutSeconds":1.5}}),
+        json!({"image":"image","tunnel":{"enabled":true,"httpTimeoutSeconds":"3600"}}),
+        json!({"image":"image","tunnel":{"httpTimeoutSeconds":3600}}),
+        json!({"snapshotId":"snapshot","tunnel":{"enabled":true,"httpTimeoutSeconds":3600}}),
+        json!({"image":"image","env":{"ADX_TUNNEL_HTTP_TIMEOUT":"3600"}}),
+    ] {
+        assert_eq!(
+            create_spec(request, &caller()).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+}
+
+#[test]
 fn tunnel_listeners_roundtrip_with_default_and_custom_ports() {
     for (input, expected) in [(0, 8766), (18766, 18766)] {
         let spec = create_spec(json!({"image":"image", "tunnel":{"enabled":true,"proxyPort":input},"network":{"blockNetwork":true}}), &caller()).unwrap();

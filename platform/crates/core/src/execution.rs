@@ -522,6 +522,9 @@ pub struct ExecutionOptions {
     /// Server-owned reverse-tunnel HTTP listener; the WS listener is one port lower.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_http_port: Option<u16>,
+    /// Explicit per-environment timeout. Omitted leaves the deployment default in effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_http_timeout_seconds: Option<u32>,
     pub failover: bool,
     pub inherit_entrypoint: bool,
     #[serde(default)]
@@ -531,6 +534,8 @@ pub struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
+    const MAX_TUNNEL_HTTP_TIMEOUT_SECONDS: u32 = 86_400;
+
     /// Resolve the validated initial-process identity for a numeric-only backend.
     pub fn numeric_process_user(&self) -> Result<Option<ProcessUser>> {
         if let Some(user) = self.process_user {
@@ -708,6 +713,15 @@ impl ExecutionOptions {
         }
         self.validate_protected_ingress(self.network.as_ref())?;
         self.validate_private_service_ports()?;
+        if self
+            .tunnel_http_timeout_seconds
+            .is_some_and(|seconds| !(1..=Self::MAX_TUNNEL_HTTP_TIMEOUT_SECONDS).contains(&seconds))
+        {
+            return Err(Error::Invalid(format!(
+                "tunnel.httpTimeoutSeconds must be between 1 and {}",
+                Self::MAX_TUNNEL_HTTP_TIMEOUT_SECONDS
+            )));
+        }
         self.validate_tunnel_network(self.network.as_ref())?;
         if self.ports.contains(&0) {
             return Err(Error::Invalid("published port must be positive".into()));

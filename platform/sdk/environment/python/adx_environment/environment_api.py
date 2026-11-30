@@ -386,6 +386,7 @@ class Environment:
         detached: bool = False,
         node_id: Optional[str] = None,
         *,
+        tunnel_http_timeout_seconds: Optional[int] = None,
         rootfs_readonly: Optional[bool] = None,
         labels: Optional[Dict[str, str]] = None,
         schedule_affinities: Optional[List[Dict[str, Any]]] = None,
@@ -456,6 +457,9 @@ class Environment:
                 frontend derives the WebSocket tunnel port as
                 ``proxy_port - 1``. Defaults to 8766.
             tunnel_connect_timeout: Seconds to wait for the tunnel WebSocket.
+            tunnel_http_timeout_seconds: HTTP wait for this new environment's
+                Execd and TunnelClient, from 1 through 86400 seconds. Requires
+                an upstream and cannot override a captured snapshot setting.
             detached: If True, ``kill()`` / context-manager exit skips teardown.
             xpu: Optional whole-device XPU request in ``type:model:count``
                 format. Leave ``model`` empty to accept any model. The first
@@ -605,6 +609,14 @@ class Environment:
         if not 2 <= proxy_port <= 65535:
             raise ValueError("proxy_port must be between 2 and 65535")
 
+        if tunnel_http_timeout_seconds is not None:
+            if type(tunnel_http_timeout_seconds) is not int or not 1 <= tunnel_http_timeout_seconds <= 86400:
+                raise ValueError("tunnel_http_timeout_seconds must be an integer between 1 and 86400")
+            if upstream is None:
+                raise ValueError("tunnel_http_timeout_seconds requires upstream")
+            if snapshot_id is not None:
+                raise ValueError("tunnel_http_timeout_seconds cannot be combined with snapshot_id")
+
         # ── port_forwardings ──────────────────────────────────────────────
         self._forwarded_ports: set = set()
         pf_ports: List[str] = []
@@ -737,6 +749,8 @@ class Environment:
             # forwarded ports and EXECD_TUNNEL_* env injection, then returns a
             # stable /tunnel/{safeID} URL path.
             body["tunnel"] = {"enabled": True, "proxyPort": proxy_port}
+            if tunnel_http_timeout_seconds is not None:
+                body["tunnel"]["httpTimeoutSeconds"] = tunnel_http_timeout_seconds
 
         self._detached = detached
         self._image = image
@@ -764,6 +778,8 @@ class Environment:
         try:
             if readiness_probe is not None or healthcheck_probe is not None:
                 self._client.require_workload_probes()
+            if tunnel_http_timeout_seconds is not None:
+                self._client.require_tunnel_http_timeout()
             create_info = self._create(body)
             environment_id = create_info.get("environmentId")
             if not isinstance(environment_id, str) or not environment_id:
@@ -780,6 +796,9 @@ class Environment:
                 tunnel_info = create_info.get("tunnel") or {}
                 if not isinstance(tunnel_info, dict):
                     tunnel_info = {}
+                confirmed_timeout = tunnel_info.get("httpTimeoutSeconds")
+                if tunnel_http_timeout_seconds is not None and confirmed_timeout != tunnel_http_timeout_seconds:
+                    raise RuntimeError("Environment API did not confirm the requested tunnel HTTP timeout")
                 self._tunnel_url = tunnel_info.get("proxyUrl") or f"http://127.0.0.1:{proxy_port}"
                 tunnel_url = tunnel_info.get("url") or tunnel_info.get("path")
                 safe_id = self._client._safe_id(self._sid)
@@ -797,7 +816,10 @@ class Environment:
                 # Only carry the JWT over a TLS tunnel. Plaintext mode is for
                 # auth-disabled local/dev frontends.
                 tunnel_token = self._client.token if tls else None
-                self._tunnel_client = TunnelClient(upstream, token=tunnel_token, environment_id=self._sid)
+                timeout_options = {} if confirmed_timeout is None else {"http_timeout_seconds": confirmed_timeout}
+                self._tunnel_client = TunnelClient(
+                    upstream, token=tunnel_token, environment_id=self._sid, **timeout_options,
+                )
                 logger.info(
                     "Starting TunnelClient: environment_id=%s name=%s url=%s timeout=%.1fs",
                     safe_id,

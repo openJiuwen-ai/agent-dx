@@ -23,6 +23,20 @@ inherit the captured settings; explicit values, including `false` and `0:0`,
 configure the target runtime. The runtime owns restored credentials and restore
 compatibility checks.
 
+For a fresh Environment with a reverse tunnel, set
+`"tunnel": {"enabled": true, "httpTimeoutSeconds": 3600}` to configure Execd's
+HTTP response wait. The optional field accepts integer seconds from 1 through
+86400. An explicit value takes precedence over the deployment's Execd default;
+omission preserves that default (600 seconds without an override). The WebSocket
+connection timeout is independent. `ADX_TUNNEL_HTTP_TIMEOUT` remains a reserved
+key in the public `env` map. Clients can check for `tunnel-http-timeout-v1`
+in `GET /api/environment/v1/capabilities` before submitting a create.
+
+When the running Environment has an explicit tunnel HTTP timeout, the response
+includes its confirmed value in `tunnel.httpTimeoutSeconds`. A named create
+that reuses an Environment returns the existing setting. Snapshot restore
+inherits the captured setting and rejects a request that supplies a new value.
+
 An explicit `process.commands` starts a managed workload independently of OCI
 entrypoint inheritance, including on a local EROFS rootfs. Its optional user and
 working directory default to the Execd identity and `/`; readiness and healthcheck

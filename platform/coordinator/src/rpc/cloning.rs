@@ -72,6 +72,15 @@ fn inherit_template(
         limits.disk_bytes = saved_limits.disk_bytes;
     }
     let captured: pb::ExecutionOptions = template.execution.clone().into();
+    if execution
+        .tunnel_http_timeout_seconds
+        .is_some_and(|seconds| Some(seconds) != captured.tunnel_http_timeout_seconds)
+    {
+        return Err(Error::Invalid(
+            "snapshot tunnel HTTP timeout must match its source".into(),
+        ));
+    }
+    execution.tunnel_http_timeout_seconds = captured.tunnel_http_timeout_seconds;
     execution.prefer_image_path = execution.prefer_image_path.or(captured.prefer_image_path);
     if execution.process_user.is_none() {
         execution.process_user =
@@ -348,6 +357,30 @@ mod tests {
         let defaults = inherit_template(clone_request(&legacy), &legacy, None).unwrap();
         assert_eq!(defaults.execution.prefer_image_path, None);
         assert_eq!(defaults.execution.process_user, None);
+    }
+
+    #[test]
+    fn clone_inherits_tunnel_http_timeout_and_rejects_overrides() {
+        let mut snapshot = source("local");
+        snapshot.template.execution.tunnel_http_port = Some(8766);
+        snapshot.template.execution.tunnel_http_timeout_seconds = Some(3600);
+        let mut request = clone_request(&snapshot);
+        request.execution = Some(pb::ExecutionOptions {
+            tunnel_http_port: Some(8766),
+            ..Default::default()
+        });
+        let normalized = inherit_template(request.clone(), &snapshot, None).unwrap();
+        assert_eq!(normalized.execution.tunnel_http_timeout_seconds, Some(3600));
+        assert_eq!(
+            inherit_template(normalized.clone().into(), &snapshot, Some(&normalized)).unwrap(),
+            normalized
+        );
+        request
+            .execution
+            .as_mut()
+            .unwrap()
+            .tunnel_http_timeout_seconds = Some(600);
+        assert!(inherit_template(request, &snapshot, None).is_err());
     }
 
     #[test]

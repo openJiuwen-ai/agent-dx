@@ -586,6 +586,16 @@ published ports with the highest rule priority so a user default-deny policy
 cannot cut the control route. User priorities must be in `1..UINT32_MAX-1`.
 Enforcement is provided by sandboxd's network policy implementation.
 
+To set the HTTP wait for a fresh Environment and its SDK-side TunnelClient,
+pass `tunnel_http_timeout_seconds=3600` together with `upstream=` when creating
+the Environment. This option accepts integer seconds from 1 through 86400 and
+requires a server that confirms the configured value. It is separate from
+`tunnel_connect_timeout`, which controls WebSocket setup. Snapshot restores
+inherit the captured server setting. If the option is omitted and the server
+has no explicit setting to confirm, the client continues to use its process
+`ADX_TUNNEL_HTTP_TIMEOUT` configuration (600 seconds by default). Deployment
+defaults for Execd are configured separately via adxlet `execd_env`.
+
 Reverse tunnels also retain their server-owned WS listener (default 8765;
 `upstream` HTTP port minus one). The HTTP proxy remains guest-loopback only.
 Tunnel ports cannot overlap the Execd control or published ports, and caller
