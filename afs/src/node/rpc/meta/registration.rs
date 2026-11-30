@@ -96,6 +96,7 @@ impl From<MetaBackendPersistence> for MetaPersistenceCapability {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NodeRegistrationReadiness {
+    pub write_reader_term: Option<u64>,
     pub lease_epoch: u64,
     pub expires_at_unix_ms: u64,
     /// Conservative local cutoff, independent of Node/Meta wall-clock skew.
@@ -125,6 +126,9 @@ fn registration_readiness_from_reply_at(
         && reply.meta_backend_healthy
         && reply.meta_persistence_ready;
     NodeRegistrationReadiness {
+        write_reader_term: reply
+            .write_reader_meta_term
+            .filter(|_| reply.supports_write_reader),
         lease_epoch: reply.lease_epoch,
         expires_at_unix_ms: reply.expires_at_unix_ms,
         session_deadline: request_started_at + remaining,

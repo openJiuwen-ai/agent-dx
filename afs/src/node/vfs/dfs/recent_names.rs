@@ -54,6 +54,15 @@ pub(super) enum NameCheck {
     Fallback(FallbackReason),
 }
 
+impl NameCheck {
+    pub(super) fn as_name(&self) -> Option<(&InodeId, &[u8])> {
+        match self {
+            Self::Verify { parent, name } => Some((parent, name)),
+            Self::Fallback(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FallbackReason {
     /// Kernel caching is off (TTL 0): today's behavior, not counted.

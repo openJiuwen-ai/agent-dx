@@ -50,6 +50,7 @@ mod owner_op_table;
 mod read_view;
 mod recent_names;
 mod remote_client;
+mod rw_open;
 mod sharded;
 #[cfg(test)]
 mod test_hooks;
@@ -288,23 +289,26 @@ impl DistributedFs {
     /// name holds now (see `recent_names`). `pid` is the FUSE request's
     /// thread id (0 when unknown): the kernel's retry of this open comes from
     /// the same thread and is not compared again.
-    fn open_preflight(&self, inode_id: &InodeId, pid: u32) -> Result<InodeRecord> {
+    fn open_preflight(
+        &self,
+        inode_id: &InodeId,
+        pid: u32,
+        name: Option<(&InodeId, &[u8])>,
+    ) -> Result<InodeRecord> {
         let on_error = |error: &Error| self.invalidate_native_inode_views_on_error(inode_id, error);
-        match self.recent_names.check(inode_id, pid) {
-            recent_names::NameCheck::Verify { parent, name } => {
-                match self.lookup_head(&parent, &name).inspect_err(on_error)? {
-                    Some(record) if record.inode_id == *inode_id => Ok(record),
-                    _ => {
-                        self.attr_cache.invalidate(Some(inode_id));
-                        self.recent_names.mark_stale(inode_id, &parent, &name, pid);
-                        Err(Error::coded(
-                            afs_error::NODE_DFS_STALE_NAME,
-                            "DFS name no longer names the opened inode",
-                        ))
-                    }
+        match name {
+            Some((parent, name)) => match self.lookup_head(parent, name).inspect_err(on_error)? {
+                Some(record) if record.inode_id == *inode_id => Ok(record),
+                _ => {
+                    self.attr_cache.invalidate(Some(inode_id));
+                    self.recent_names.mark_stale(inode_id, parent, name, pid);
+                    Err(Error::coded(
+                        afs_error::NODE_DFS_STALE_NAME,
+                        "DFS name no longer names the opened inode",
+                    ))
                 }
-            }
-            recent_names::NameCheck::Fallback(_) => self.get_head(inode_id).inspect_err(on_error),
+            },
+            None => self.get_head(inode_id).inspect_err(on_error),
         }
     }
 
@@ -319,32 +323,32 @@ impl DistributedFs {
         inode_id: &InodeId,
         pid: u32,
     ) -> Result<(InodeRecord, Option<Arc<crate::node::gc::GcPin>>, bool)> {
+        let check = self.recent_names.check(inode_id, pid);
+        self.open_preflight_for_name(inode_id, pid, check.as_name())
+    }
+
+    fn open_preflight_for_name(
+        &self,
+        inode_id: &InodeId,
+        pid: u32,
+        name: Option<(&InodeId, &[u8])>,
+    ) -> Result<(InodeRecord, Option<Arc<crate::node::gc::GcPin>>, bool)> {
         #[cfg(feature = "diagnostics")]
         let unpinned_reader = crate::node::fault::experiment::reader_pin_off();
         #[cfg(not(feature = "diagnostics"))]
         let unpinned_reader = false;
         let Some(references) = self.gc.references.as_ref().filter(|_| !unpinned_reader) else {
-            return Ok((self.open_preflight(inode_id, pid)?, None, false));
+            return Ok((self.open_preflight(inode_id, pid, name)?, None, false));
         };
         let on_error = |error: &Error| self.invalidate_native_inode_views_on_error(inode_id, error);
-        let name = match self.recent_names.check(inode_id, pid) {
-            recent_names::NameCheck::Verify { parent, name } => Some((parent, name)),
-            recent_names::NameCheck::Fallback(_) => None,
-        };
         let mut reported = false;
         loop {
             let Some(reader) = references.begin_reader()? else {
-                return Ok((self.open_preflight(inode_id, pid)?, None, false));
+                return Ok((self.open_preflight(inode_id, pid, name)?, None, false));
             };
             let share = self.gc.share_read_cache;
             let observation = self.attr_cache.begin();
-            let opened = self.meta.open_file_read(
-                reader,
-                inode_id,
-                name.as_ref()
-                    .map(|(parent, name)| (parent, name.as_slice())),
-                share,
-            );
+            let opened = self.meta.open_file_read(reader, inode_id, name, share);
             let opened = match opened {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -375,7 +379,7 @@ impl DistributedFs {
                 share,
             )?;
             let Some(inode) = opened.inode else {
-                if let Some((parent, name)) = &name {
+                if let Some((parent, name)) = name {
                     self.attr_cache.invalidate(Some(inode_id));
                     self.recent_names.mark_stale(inode_id, parent, name, pid);
                 }
