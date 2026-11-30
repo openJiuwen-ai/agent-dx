@@ -17,6 +17,7 @@ from adx_environment import (
     LocalRootfs,
     TrafficPolicy,
 )
+from adx_environment._transport import EnvironmentError as SDKEnvironmentError
 
 
 class CreateRequestTests(unittest.TestCase):
@@ -97,8 +98,60 @@ class CreateRequestTests(unittest.TestCase):
         self.assertNotIn("autoResume", body)
         self.assertEqual(body["pauseOptions"]["retention"], {"kind": "forever"})
 
+    def create_tunneled_environment(self):
+        return Environment(
+            image="adx-contract-fixture:1",
+            name="shared",
+            detached=True,
+            upstream="http://127.0.0.1:9000",
+            tunnel_http_timeout_seconds=3600,
+            connection=self.connection,
+        )
+
+    def test_tunnel_http_timeout_is_rejected_before_create_if_unsupported(self):
+        self.capabilities = ["workload-probes-v1"]
+        with self.assertRaisesRegex(SDKEnvironmentError, "does not support tunnel HTTP timeouts"):
+            self.create_tunneled_environment()
+        self.assertEqual(
+            [(request.method, request.url.path) for request in self.exchanges],
+            [("GET", "/api/environment/v1/capabilities")],
+        )
+
+    def test_tunnel_http_timeout_requires_confirmation_and_preserves_ownership(self):
+        self.capabilities = ["tunnel-http-timeout-v1"]
+        capability = ("GET", "/api/environment/v1/capabilities")
+        create = ("POST", "/api/environment/v1/environments")
+        delete = ("DELETE", "/api/environment/v1/environments/create-contract")
+        for confirmed, newly_created, expected in (
+            (3600, True, [capability, create]),
+            (None, True, [capability, create, delete]),
+            (600, False, [capability, create]),
+        ):
+            with self.subTest(confirmed=confirmed, newly_created=newly_created):
+                self.create_response["newlyCreated"] = newly_created
+                self.create_response["tunnel"] = (
+                    {} if confirmed is None else {"httpTimeoutSeconds": confirmed}
+                )
+                start = len(self.exchanges)
+                with patch("adx_environment.tunnel_client.TunnelClient") as client:
+                    client.return_value.start.return_value = True
+                    if confirmed == 3600:
+                        with self.create_tunneled_environment():
+                            self.assertEqual(client.call_args.kwargs["http_timeout_seconds"], 3600)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                            self.create_tunneled_environment()
+                        client.assert_not_called()
+                exchanges = self.exchanges[start:]
+                self.assertEqual([(request.method, request.url.path) for request in exchanges], expected)
+                body = json.loads(exchanges[1].content)
+                self.assertEqual(body["tunnel"]["httpTimeoutSeconds"], 3600)
+                self.assertNotIn("ADX_TUNNEL_HTTP_TIMEOUT", body.get("env", {}))
+
     def setUp(self):
         self.exchanges = []
+        self.capabilities = []
+        self.create_response = {"environmentId": "create-contract", "status": "running"}
         self.http_clients = []
         self.connection = ConnectionConfig(server_address="create.adx.test:7443", token="fixture-token")
         self.pool_patch = patch(
@@ -120,8 +173,12 @@ class CreateRequestTests(unittest.TestCase):
 
     def answer_gateway_request(self, request):
         self.exchanges.append(request)
+        if request.method == "GET" and request.url.path == "/api/environment/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": self.capabilities})
+        if request.method == "DELETE" and request.url.path == "/api/environment/v1/environments/create-contract":
+            return httpx.Response(200, json={})
         if request.method == "POST" and request.url.path == "/api/environment/v1/environments":
-            final_event = json.dumps({"environmentId": "create-contract", "status": "running"})
+            final_event = json.dumps(self.create_response)
             return httpx.Response(
                 200,
                 headers={"Content-Type": "text/event-stream"},

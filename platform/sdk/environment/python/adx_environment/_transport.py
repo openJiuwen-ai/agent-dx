@@ -284,10 +284,17 @@ class EnvironmentClient:
 
     def require_workload_probes(self) -> None:
         """Reject unsupported servers before accepting a probe-dependent create."""
+        self._require_capability("workload-probes-v1", "workload probes")
+
+    def require_tunnel_http_timeout(self) -> None:
+        """Reject unsupported servers before sending a timeout-dependent create."""
+        self._require_capability("tunnel-http-timeout-v1", "tunnel HTTP timeouts")
+
+    def _require_capability(self, name: str, description: str) -> None:
         response = self._http.get(f"{self._base}/capabilities", headers={"X-Auth": self._token}, timeout=10)
         if response.status_code in (404, 405, 501):
             raise EnvironmentError(
-                "server does not support workload probes", code="UNSUPPORTED", retry="never", outcome="not_started"
+                f"server does not support {description}", code="UNSUPPORTED", retry="never", outcome="not_started"
             )
         if response.status_code >= 400:
             raise self._http_error(response)
@@ -300,10 +307,10 @@ class EnvironmentClient:
         if (
             not isinstance(payload, dict)
             or not isinstance(payload.get("capabilities"), list)
-            or "workload-probes-v1" not in payload["capabilities"]
+            or name not in payload["capabilities"]
         ):
             raise EnvironmentError(
-                "server does not support workload probes", code="UNSUPPORTED", retry="never", outcome="not_started"
+                f"server does not support {description}", code="UNSUPPORTED", retry="never", outcome="not_started"
             )
 
     def create(self, body: Dict[str, Any]) -> str:

@@ -195,11 +195,18 @@ class TunnelClient:
         ping_timeout: float = _PING_TIMEOUT,
         *,
         environment_id: Optional[str] = None,
+        http_timeout_seconds: Optional[int] = None,
     ):
         if ping_interval <= 0:
             raise ValueError("ping_interval must be greater than zero")
         if ping_timeout <= 0:
             raise ValueError("ping_timeout must be greater than zero")
+        if http_timeout_seconds is not None:
+            if type(http_timeout_seconds) is not int or not 1 <= http_timeout_seconds <= 86400:
+                raise ValueError("http_timeout_seconds must be an integer between 1 and 86400")
+        self._http_timeout = (
+            _http_timeout_for_tunnel() if http_timeout_seconds is None else httpx.Timeout(http_timeout_seconds)
+        )
         self._upstream = upstream
         self._token = token
         self._environment_id = environment_id
@@ -385,7 +392,7 @@ class TunnelClient:
         }
         self._http_client = httpx.AsyncClient(
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
-            timeout=_http_timeout_for_tunnel(),
+            timeout=self._http_timeout,
             verify=http_ssl_context,
             trust_env=False,
             cookies=_NoCookieJar(),
@@ -456,6 +463,8 @@ class TunnelClient:
                     # Normalize a clean iterator end into the same retry path as
                     # connection errors so accounting and backoff cannot diverge.
                     raise ConnectionError("tunnel peer ended the connection")
+            # asyncio.TimeoutError is a separate class on Python 3.10.
+            # pylint: disable-next=overlapping-except
             except (ws_exc.ConnectionClosed, OSError, asyncio.TimeoutError) as e:
                 self._connected.clear()
                 if connected_at is not None and time.monotonic() - connected_at >= self._ping_interval:
@@ -510,7 +519,7 @@ class TunnelClient:
         verify = http_ssl_context if http_ssl_context is not None else True
         async with httpx.AsyncClient(
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
-            timeout=_http_timeout_for_tunnel(),
+            timeout=self._http_timeout,
             verify=verify,
             trust_env=False,
             cookies=_NoCookieJar(),
@@ -783,7 +792,10 @@ class TunnelClient:
                     "body": base64.b64encode(raw_body).decode("ascii"),
                 }
             except Exception as e:  # upstream unreachable / fetch error
-                logger.debug("tunnel http_req upstream error: %s", e)
+                if isinstance(e, httpx.TimeoutException):
+                    logger.warning("tunnel HTTP timeout frame_id=%s direction=upstream error=%s", rid, type(e).__name__)
+                else:
+                    logger.debug("tunnel http_req upstream error: %s", e)
                 return {"type": "error", "id": rid, "message": str(e)}
 
         async def stream_http_response(
@@ -837,7 +849,12 @@ class TunnelClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.debug("tunnel streaming request error: %s", exc)
+                if isinstance(exc, httpx.TimeoutException):
+                    logger.warning(
+                        "tunnel HTTP timeout frame_id=%s direction=upstream error=%s", rid, type(exc).__name__,
+                    )
+                else:
+                    logger.debug("tunnel streaming request error: %s", exc)
                 try:
                     await send_frame({"type": "error", "id": rid, "message": str(exc)})
                 except ws_exc.ConnectionClosed:

@@ -750,10 +750,12 @@ fn existing_running_response(
         "newlyCreated": false,
     });
     if input.pointer("/tunnel/enabled").and_then(Value::as_bool) == Some(true) {
-        let port = confirmed_spec
+        let options = confirmed_spec
             .execution
             .as_ref()
-            .and_then(|options| options.tunnel_http_port)
+            .ok_or_else(|| Status::data_loss("environment tunnel configuration is missing"))?;
+        let port = options
+            .tunnel_http_port
             .and_then(|port| u16::try_from(port).ok())
             .filter(|port| *port > 1)
             .ok_or_else(|| Status::data_loss("environment tunnel configuration is missing"))?;
@@ -773,6 +775,9 @@ fn existing_running_response(
             "proxyUrl": format!("http://127.0.0.1:{port}"),
             "proxyPort": port,
         });
+        if let Some(seconds) = options.tunnel_http_timeout_seconds {
+            response["tunnel"]["httpTimeoutSeconds"] = json!(seconds);
+        }
     }
     Ok(response)
 }
@@ -1127,6 +1132,7 @@ mod tests {
         };
         spec.execution = Some(pb::ExecutionOptions {
             tunnel_http_port: Some(18766),
+            tunnel_http_timeout_seconds: Some(3600),
             ..Default::default()
         });
         // Raw environment values cannot redirect the public response either.
@@ -1148,6 +1154,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(response["tunnel"]["path"], "/tunnel/tenant-worker/18765");
+        assert_eq!(response["tunnel"]["httpTimeoutSeconds"], 3600);
     }
 
     #[test]

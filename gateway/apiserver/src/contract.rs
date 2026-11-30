@@ -141,6 +141,7 @@ impl RawProbe {
 struct Tunnel {
     enabled: bool,
     proxy_port: i64,
+    http_timeout_seconds: Option<u32>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -678,6 +679,18 @@ pub fn create_spec_with_environment(
         root.r#type = "image".into();
     }
     let snapshot = (!r.snapshot_id.trim().is_empty()).then(|| r.snapshot_id.trim().to_string());
+    if r.tunnel.http_timeout_seconds.is_some() {
+        if !r.tunnel.enabled {
+            return Err(invalid(
+                "tunnel.httpTimeoutSeconds requires an enabled tunnel",
+            ));
+        }
+        if snapshot.is_some() {
+            return Err(invalid(
+                "tunnel.httpTimeoutSeconds cannot be combined with snapshotId",
+            ));
+        }
+    }
     // Match the native SDK: this option starts a fresh image workload. Restore
     // resumes captured processes and inherits their metadata from the snapshot.
     if snapshot.is_some() && r.inherit {
@@ -848,6 +861,7 @@ pub fn create_spec_with_environment(
         group: r.group,
         process: r.process,
         cwd: r.cwd,
+        tunnel_http_timeout_seconds: r.tunnel.http_timeout_seconds,
         tunnel_http_port: if r.tunnel.enabled {
             Some(
                 u16::try_from(if r.tunnel.proxy_port > 1 {

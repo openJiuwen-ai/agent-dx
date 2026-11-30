@@ -92,12 +92,13 @@ fn filesystem(source: &str) -> Result<Filesystem> {
     }
     // SAFETY: fstatfs returned success and initialized the statfs structure.
     let stat = unsafe { stat.assume_init() };
-    // The libc crate binds f_type as u64 under musl and i64 under glibc;
-    // the SUPER_MAGIC constants stay i64 on both. The magic values are
-    // small positives, so the widening cast is lossless on either ABI.
-    Ok(match stat.f_type as i64 {
-        libc::NFS_SUPER_MAGIC | libc::FUSE_SUPER_MAGIC => Filesystem::Remote,
-        libc::AUTOFS_SUPER_MAGIC => Filesystem::Autofs,
+    // Widen the signed or unsigned f_type value without depending on the libc ABI.
+    const NFS_MAGIC: i128 = libc::NFS_SUPER_MAGIC as i128;
+    const FUSE_MAGIC: i128 = libc::FUSE_SUPER_MAGIC as i128;
+    const AUTOFS_MAGIC: i128 = libc::AUTOFS_SUPER_MAGIC as i128;
+    Ok(match i128::from(stat.f_type) {
+        NFS_MAGIC | FUSE_MAGIC => Filesystem::Remote,
+        AUTOFS_MAGIC => Filesystem::Autofs,
         _ => Filesystem::Other,
     })
 }

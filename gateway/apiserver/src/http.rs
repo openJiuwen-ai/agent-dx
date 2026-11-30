@@ -443,7 +443,10 @@ impl Api {
             }
         }
         if method == "GET" && path == "/api/environment/v1/capabilities" {
-            return plain(200, json!({"capabilities": ["workload-probes-v1"]}));
+            return plain(
+                200,
+                json!({"capabilities": ["workload-probes-v1", "tunnel-http-timeout-v1"]}),
+            );
         }
         if method == "GET" && path == "/api/environment/v1/resources" {
             return match self.clients.nodes().await {
