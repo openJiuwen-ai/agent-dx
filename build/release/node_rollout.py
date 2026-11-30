@@ -25,6 +25,7 @@ import uuid
 STATEFULSET = "adx-node"
 CONTAINER = "runtime"
 PREFIX = "/v1/node-upgrades"
+PLAN_KINDS = {"apply-pod": "pod", "abort-pod": "pod", "apply-adxlet": "adxlet", "apply-relay": "relay"}
 FETCH_BUDGET = 120
 REPLACEMENT_STARTUP_BUDGET = 900
 HELP = ("Creation parameters only create new plans; --plan/--proceed strictly use "
@@ -1296,7 +1297,7 @@ def upgrade_adxlet_node(plan, name):
         # This is the sole initial apply. Replays thereafter require task-query evidence.
         view = adxctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
                       *binary_arguments(plan), "--sha256", normalize_sha256(entry["target_sha256"]))
-    # Cover default BeginExit (30) + old reap (30) + candidate ready (60) + candidate reap (30) + rollback ready (60) + margin.
+    # Allow time for BeginExit, reaping both processes, candidate and rollback readiness, and a safety margin.
     deadline = time.monotonic() + 300 + fetch_budget(plan)
     while True:
         check_maintenance(entry, name, record)
@@ -1649,7 +1650,7 @@ def main(argv=None):
                     and plan.get("disconnect_streams_after_seconds") != args.disconnect_streams_after):
                 raise RolloutError("--disconnect-streams-after differs from frozen plan")
             validate_plan(plan)
-            if {"apply-pod": "pod", "apply-adxlet": "adxlet", "apply-relay": "relay"}[args.command] != (plan.get("kind") or "pod"):
+            if PLAN_KINDS[args.command] != (plan.get("kind") or "pod"):
                 raise RolloutError("command does not match frozen plan kind")
             if args.command == "apply-relay":
                 for field in ("drain_timeout_secs", "ready_timeout_secs"):
@@ -1666,7 +1667,7 @@ def main(argv=None):
                     and plan.get("disconnect_streams_after_seconds") != args.disconnect_streams_after):
                 raise RolloutError("--disconnect-streams-after differs from frozen plan")
             validate_plan(plan)
-            expected = {"apply-pod": "pod", "abort-pod": "pod", "apply-adxlet": "adxlet", "apply-relay": "relay"}[args.command]
+            expected = PLAN_KINDS[args.command]
             if expected != (plan.get("kind") or "pod"):
                 raise RolloutError("command does not match frozen plan kind")
             if args.command == "apply-relay":

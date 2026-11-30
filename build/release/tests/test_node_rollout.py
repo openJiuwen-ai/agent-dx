@@ -658,45 +658,51 @@ class AdxletRolloutTests(unittest.TestCase):
         for key, value in (("current_session_routable", False), ("current_reconciling", True),
                            ("current_session_id", "other-session")):
             with self.subTest(key=key):
-                self.cluster.__init__()
-                self.path.unlink(missing_ok=True)
-                self.cluster.rolled_back = True
-                original_http = self.cluster.http
+                self.check_rollback_waits_for_readiness(key, value)
 
-                def unready(origin, method, path, body=None):
-                    result = original_http(origin, method, path, body)
-                    if path.startswith(rollout.MAINTENANCE):
-                        result[key] = value
-                    return result
+    def check_rollback_waits_for_readiness(self, key, value):
+        self.cluster.__init__()
+        self.path.unlink(missing_ok=True)
+        self.cluster.rolled_back = True
+        original_http = self.cluster.http
 
-                with patch.object(rollout, "http", side_effect=unready), \
-                        patch.object(rollout.time, "monotonic", side_effect=range(0, 2000, 100)):
-                    self.assertEqual(self.create(), 1)
-                self.assertEqual(self.releases(), [])
-                self.assertEqual(len(self.cluster.applies), 1)
-                self.assertEqual(next(iter(self.cluster.maintenance.values()))["state"], "active")
+        def unready(origin, method, path, body=None):
+            result = original_http(origin, method, path, body)
+            if path.startswith(rollout.MAINTENANCE):
+                result[key] = value
+            return result
+
+        with patch.object(rollout, "http", side_effect=unready), \
+                patch.object(rollout.time, "monotonic", side_effect=range(0, 2000, 100)):
+            self.assertEqual(self.create(), 1)
+        self.assertEqual(self.releases(), [])
+        self.assertEqual(len(self.cluster.applies), 1)
+        self.assertEqual(next(iter(self.cluster.maintenance.values()))["state"], "active")
 
     def test_rollback_rejects_corrupt_release_receipt_and_changed_pause(self):
         for key, value in (("released_session_id", "other-session"), ("released", False),
                            ("admin_scheduling_paused", True), ("accepting_allocations", False)):
             with self.subTest(key=key):
-                self.cluster.__init__()
-                self.path.unlink(missing_ok=True)
-                self.cluster.rolled_back = True
-                original_http = self.cluster.http
+                self.check_corrupt_release_receipt(key, value)
 
-                def corrupt(origin, method, path, body=None):
-                    result = original_http(origin, method, path, body)
-                    if method == "POST" and path.endswith("/release"):
-                        result[key] = value
-                    return result
+    def check_corrupt_release_receipt(self, key, value):
+        self.cluster.__init__()
+        self.path.unlink(missing_ok=True)
+        self.cluster.rolled_back = True
+        original_http = self.cluster.http
 
-                with patch.object(rollout, "http", side_effect=corrupt):
-                    self.assertEqual(self.create(), 1)
-                self.assertEqual(len(self.cluster.applies), 1)
-                self.assertEqual(len(self.releases()), 1)
-                self.assertIn("receipt" if key in ("released", "released_session_id") else "pause",
-                              self.output.getvalue())
+        def corrupt(origin, method, path, body=None):
+            result = original_http(origin, method, path, body)
+            if method == "POST" and path.endswith("/release"):
+                result[key] = value
+            return result
+
+        with patch.object(rollout, "http", side_effect=corrupt):
+            self.assertEqual(self.create(), 1)
+        self.assertEqual(len(self.cluster.applies), 1)
+        self.assertEqual(len(self.releases()), 1)
+        self.assertIn("receipt" if key in ("released", "released_session_id") else "pause",
+                      self.output.getvalue())
 
     def test_prepare_lost_reply_after_previous_rollback_resumes_and_budget_covers_rollback(self):
         # 1) After a prior healthy rollback (un-scoped query reports status=rolled_back),
@@ -1216,29 +1222,32 @@ class RolloutTests(unittest.TestCase):
     def test_artifact_manifest_drift_guard_runs_immediately_before_delete(self):
         for change in ("bytes", "name", "removed", "appeared"):
             with self.subTest(change=change):
-                self.fresh_cluster()
-                self.external_manifest()
-                if change == "appeared":
+                self.check_manifest_drift_before_delete(change)
+
+    def check_manifest_drift_before_delete(self, change):
+        self.fresh_cluster()
+        self.external_manifest()
+        if change == "appeared":
+            self.cluster.configmaps["adx-iac-123"]["data"] = {}
+        original = self.cluster.http
+
+        def drift(origin, method, path, body=None, **kwargs):
+            result = original(origin, method, path, body, **kwargs)
+            if body and body.get("delete_intent"):
+                if change == "name":
+                    spec = self.cluster.sts["spec"]["template"]["spec"]
+                    spec["volumes"][0]["configMap"]["name"] = "adx-iac-other"
+                    self.cluster.configmaps["adx-iac-other"] = {"data": {"artifacts.yaml": "{}"}}
+                elif change == "removed":
                     self.cluster.configmaps["adx-iac-123"]["data"] = {}
-                original = self.cluster.http
+                else:
+                    self.cluster.configmaps["adx-iac-123"]["data"]["artifacts.yaml"] = "{}\n"
+            return result
 
-                def drift(origin, method, path, body=None, **kwargs):
-                    result = original(origin, method, path, body, **kwargs)
-                    if body and body.get("delete_intent"):
-                        if change == "name":
-                            spec = self.cluster.sts["spec"]["template"]["spec"]
-                            spec["volumes"][0]["configMap"]["name"] = "adx-iac-other"
-                            self.cluster.configmaps["adx-iac-other"] = {"data": {"artifacts.yaml": "{}"}}
-                        elif change == "removed":
-                            self.cluster.configmaps["adx-iac-123"]["data"] = {}
-                        else:
-                            self.cluster.configmaps["adx-iac-123"]["data"]["artifacts.yaml"] = "{}\n"
-                    return result
-
-                with patch.object(rollout, "http", drift):
-                    self.assertEqual(self.create(), 1)
-                self.assertFalse(any(call[0] == "delete_pod" for call in self.cluster.calls))
-                self.assertIn("artifact", self.journal()["last_error"].lower())
+        with patch.object(rollout, "http", drift):
+            self.assertEqual(self.create(), 1)
+        self.assertFalse(any(call[0] == "delete_pod" for call in self.cluster.calls))
+        self.assertIn("artifact", self.journal()["last_error"].lower())
 
     def test_image_only_freeze_skips_status_and_unreferenced_configmap_reads(self):
         self.assertEqual(self.create(), 0)
@@ -1301,32 +1310,35 @@ class RolloutTests(unittest.TestCase):
         for phase, observation in (("first", 1), ("waiting", 2), ("batch", 2)):
             for change in ("sha", "fallback", "supervisor"):
                 with self.subTest(phase=phase, change=change):
-                    self.fresh_cluster()
-                    self.external_manifest()
-                    self.cluster.isolated_not_ready = phase == "waiting"
-                    original = self.cluster.kubectl
-                    verified_statuses = []
+                    self.check_external_status_before_inspect(phase, observation, change)
 
-                    def changed_status(args, **kwargs):
-                        result = original(args, **kwargs)
-                        if args[0] == "exec" and self.cluster.task["nodes"][args[1]]["phase"] == "verified":
-                            verified_statuses.append(args[1])
-                            if len(verified_statuses) == observation:
-                                if change == "sha":
-                                    result["artifacts"]["components"]["relay"]["actual_sha256"] = "d" * 64
-                                elif change == "fallback":
-                                    result["artifacts"]["fallback_active"] = True
-                                else:
-                                    result["supervisor_instance"] = "restarted"
-                        return result
+    def check_external_status_before_inspect(self, phase, observation, change):
+        self.fresh_cluster()
+        self.external_manifest()
+        self.cluster.isolated_not_ready = phase == "waiting"
+        original = self.cluster.kubectl
+        verified_statuses = []
 
-                    with patch.object(rollout, "kubectl", changed_status):
-                        self.assertEqual(self.create(), 1)
-                    self.assertEqual(len(verified_statuses), observation)
-                    # The failing status must stop before the next Coordinator inspect.
-                    self.assertEqual(self.cluster.calls[-1][0], "kubectl")
-                    self.assertEqual(self.cluster.calls[-1][1][0], "exec")
-                    self.assertEqual(len(self.actions("prepare-node")), 1)
+        def changed_status(args, **kwargs):
+            result = original(args, **kwargs)
+            if args[0] == "exec" and self.cluster.task["nodes"][args[1]]["phase"] == "verified":
+                verified_statuses.append(args[1])
+                if len(verified_statuses) == observation:
+                    if change == "sha":
+                        result["artifacts"]["components"]["relay"]["actual_sha256"] = "d" * 64
+                    elif change == "fallback":
+                        result["artifacts"]["fallback_active"] = True
+                    else:
+                        result["supervisor_instance"] = "restarted"
+            return result
+
+        with patch.object(rollout, "kubectl", changed_status):
+            self.assertEqual(self.create(), 1)
+        self.assertEqual(len(verified_statuses), observation)
+        # The failing status must stop before the next Coordinator inspect.
+        self.assertEqual(self.cluster.calls[-1][0], "kubectl")
+        self.assertEqual(self.cluster.calls[-1][1][0], "exec")
+        self.assertEqual(len(self.actions("prepare-node")), 1)
 
     def test_external_requires_and_persists_supervisor_instance(self):
         for instance in (None, "", "  ", 3):
@@ -1635,30 +1647,33 @@ class RolloutTests(unittest.TestCase):
     def test_startup_deadline_covers_container_boot_and_coordinator_read_timeouts(self):
         for phase in ("container", "inspect"):
             with self.subTest(phase=phase):
-                self.fresh_cluster()
-                self.external_manifest()
-                if phase == "container":
-                    self.cluster.boot_polls = 100
-                original = self.cluster.http
-                clock = [1000]
-                timed_out = []
+                self.check_startup_deadline(phase)
 
-                def slow_inspect(origin, method, path, body=None, **kwargs):
-                    if path.endswith("/inspect") and kwargs.get("timeout") == 5:
-                        timed_out.append(path)
-                        raise TimeoutError("slow Coordinator")
-                    return original(origin, method, path, body, **kwargs)
+    def check_startup_deadline(self, phase):
+        self.fresh_cluster()
+        self.external_manifest()
+        if phase == "container":
+            self.cluster.boot_polls = 100
+        original = self.cluster.http
+        clock = [1000]
+        timed_out = []
 
-                def expire(_):
-                    clock[0] = 1901
+        def slow_inspect(origin, method, path, body=None, **kwargs):
+            if path.endswith("/inspect") and kwargs.get("timeout") == 5:
+                timed_out.append(path)
+                raise TimeoutError("slow Coordinator")
+            return original(origin, method, path, body, **kwargs)
 
-                with patch.object(rollout, "http", slow_inspect), \
-                        patch.object(rollout.time, "time", side_effect=lambda: clock[0]), \
-                        patch.object(rollout.time, "sleep", side_effect=expire):
-                    self.assertEqual(self.create(), 1)
-                self.assertEqual(len(timed_out), 1 if phase == "inspect" else 0)
-                self.assertFalse(self.actions("verify-node"))
-                self.assertIn("900", self.journal()["last_error"])
+        def expire(_):
+            clock[0] = 1901
+
+        with patch.object(rollout, "http", slow_inspect), \
+                patch.object(rollout.time, "time", side_effect=lambda: clock[0]), \
+                patch.object(rollout.time, "sleep", side_effect=expire):
+            self.assertEqual(self.create(), 1)
+        self.assertEqual(len(timed_out), 1 if phase == "inspect" else 0)
+        self.assertFalse(self.actions("verify-node"))
+        self.assertIn("900", self.journal()["last_error"])
 
     def test_disconnect_streams_option(self):
         for value in (None, 0, 30):
