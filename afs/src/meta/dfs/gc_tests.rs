@@ -3228,3 +3228,72 @@ async fn a_restart_preserves_a_live_reader_above_the_report_watermark() {
     assert!(closed.chunks.contains(&ChunkId::new("old")));
     assert!(!exists(&store, MetaKey::DfsFileVersion(FileVersionId::new("v1"))).await);
 }
+
+#[tokio::test]
+async fn rw_c1_delayed_named_open_preserves_the_successful_readers_gc_reference() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let key = crate::dfs::DentryKey {
+            namespace_id: NamespaceId::new("ns"),
+            parent_inode_id: InodeId::new("1"),
+            name: b"f".to_vec(),
+        };
+        let dentry = |id: &str| {
+            MetaEntity::DfsDentry(crate::dfs::Dentry {
+                key: key.clone(),
+                inode_id: InodeId::new(id),
+            })
+        };
+        let mut initial = vec![inode("i", 1, "v1"), chunk("old"), dentry("i")];
+        initial.extend(version("v1", "i", "old"));
+        let (store, _) = seeded_store(initial).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        service.set_reader_hook(Some(Arc::new({
+            let (entered, release) = (entered.clone(), release.clone());
+            move || {
+                let pause = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    if pause {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+            }
+        })));
+        let delayed = service.open_file_read(open_read(7, "i", Some("f")));
+        let success = async {
+            entered.notified().await;
+            let accepted = service
+                .open_file_read(open_read(7, "i", Some("f")))
+                .await
+                .unwrap();
+            assert!(accepted.registered);
+            let mut moved = vec![inode("i", 1, "v2"), chunk("new"), dentry("other")];
+            moved.extend(version("v2", "i", "new"));
+            put_entities(&store, "moved-name", moved).await;
+            release.notify_one();
+        };
+        let (late, ()) = tokio::join!(delayed, success);
+        assert!(late.unwrap().inode.is_none());
+        let refs = service
+            .readers
+            .snapshot(&[("n".into(), "s".into())].into(), &BTreeMap::new(), 0, 0)
+            .references;
+        let mut entities = vec![inode("i", 1, "v2"), chunk("old"), chunk("new")];
+        entities.extend(version("v1", "i", "old"));
+        entities.extend(version("v2", "i", "new"));
+        let plan = plan_collection(&entities, &refs, 100, 0);
+        assert!(
+            !plan
+                .keys
+                .contains(&MetaKey::DfsFileVersion(FileVersionId::new("v1"))),
+            "the winning open must keep v1 out of the GC deletion plan"
+        );
+    })
+    .await
+    .expect("reader test deadline");
+}
