@@ -1567,6 +1567,9 @@ class RolloutTests(unittest.TestCase):
                             and call[1].endswith("/verify-node"))
         self.assertGreaterEqual(len([i for i in statuses if i < first_verify]), 3)
         self.assertIn(5, self.cluster.inspect_timeouts)
+        self.assertTrue(self.journal()["nodes"]["adx-node-2"]["binding"].get("supervisor_instance"))
+        self.assertFalse(any("supervisor_instance" in (call[2] or {})
+                             for call in calls if call[0] == "POST"))
         self.assertEqual(self.journal()["phase"], "completed")
 
     def test_status_is_rechecked_before_retrying_a_slow_coordinator_read(self):
