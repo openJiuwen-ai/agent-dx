@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -17,6 +19,16 @@ from urllib.parse import parse_qs, urlsplit
 SCRIPT = Path(__file__).resolve().parents[1] / "node_rollout.py"
 IMAGE = "registry/runtime@sha256:" + "a" * 64
 OLD = "registry/runtime@sha256:" + "b" * 64
+
+
+def load_rollout():
+    spec = importlib.util.spec_from_file_location("node_rollout", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+rollout = load_rollout()
 
 
 class Cluster:
@@ -341,13 +353,14 @@ class Cluster:
             elif stage == "restore-original":
                 entry = self.task["nodes"][name]
                 assert self.task["phase"] == "Aborting"
-                if (entry["delete_resource_version"] is not None
-                        or body["pod_uid"] != name + "-old"
-                        or body["node_session_id"] != entry["original_session_id"]
-                        or any(op["phase"] not in ("Completed", "Cancelled", "Deferred")
-                               and name in (op["source_node_id"], op["target_node_id"])
-                               for op in self.task["operations"].values())):
+                original_session = (body["pod_uid"] == name + "-old"
+                                    and body["node_session_id"] == entry["original_session_id"])
+                if entry["delete_resource_version"] is not None or not original_session:
                     raise rollout.RemoteError(409, "Conflict", "original restore blocked")
+                for op in self.task["operations"].values():
+                    involves_node = name in (op["source_node_id"], op["target_node_id"])
+                    if involves_node and op["phase"] not in ("Completed", "Cancelled", "Deferred"):
+                        raise rollout.RemoteError(409, "Conflict", "original restore blocked")
                 entry["phase"] = "RestoredOriginal"
             elif stage == "finalize":
                 assert body["template_restored"] is True
@@ -486,10 +499,6 @@ class AdxletCluster(Cluster):
 
 class AdxletRolloutTests(unittest.TestCase):
     def setUp(self):
-        global rollout
-        spec = importlib.util.spec_from_file_location("node_rollout", SCRIPT)
-        rollout = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rollout)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "process.json"
@@ -512,9 +521,12 @@ class AdxletRolloutTests(unittest.TestCase):
     def resume(self, *args):
         return rollout.main(["apply-adxlet", "--plan", str(self.path), *args])
 
+    def maintenance_posts(self, action):
+        endpoint = ("POST", f"/v1/node-process-maintenance/{action}")
+        return [call for call in self.cluster.calls if call[:2] == endpoint]
+
     def releases(self):
-        return [call for call in self.cluster.calls if call[:2] ==
-                ("POST", "/v1/node-process-maintenance/release")]
+        return self.maintenance_posts("release")
 
     def test_url_source_normalizes_sha_and_freezes_replay_arguments(self):
         url = "https://artifacts.example/adxlet?version=4"
@@ -523,8 +535,8 @@ class AdxletRolloutTests(unittest.TestCase):
         self.assertEqual((plan["binary_source"], plan["binary_ref"]), ("url", url))
         self.assertEqual(plan["target_sha256"], "a" * 64)
         self.assertEqual(self.resume("--proceed"), 0)
-        applies = [call[1] for call in self.cluster.calls if call[0] == "kubectl"
-                   and "apply" in call[1]]
+        commands = (call[1] for call in self.cluster.calls if call[0] == "kubectl")
+        applies = [command for command in commands if "apply" in command]
         self.assertEqual(len(applies), 2)
         for args in applies:
             self.assertNotIn("--binary", args)
@@ -634,10 +646,10 @@ class AdxletRolloutTests(unittest.TestCase):
                  ("rollback_spawn_count", 2), ("running_sha256", "c" * 64),
                  ("old_sha256", "a" * 64), ("old_sha256", None),
                  ("candidate_session_id", "rollback-adx-node-2")]
-        cases += [("node:" + key, False) for key in
-                  ("authority_initialized", "lifecycle_ready", "recovery_complete", "relay_takeover_complete")]
-        cases += [("node:" + key, True) for key in
-                  ("authority_reconciling", "exiting", "bootstrap_isolated")]
+        ready_flags = ("authority_initialized", "lifecycle_ready", "recovery_complete", "relay_takeover_complete")
+        blocked_flags = ("authority_reconciling", "exiting", "bootstrap_isolated")
+        cases += [("node:" + key, False) for key in ready_flags]
+        cases += [("node:" + key, True) for key in blocked_flags]
         cases += [("node:session_id", "old-adx-node-2"), ("node:last_recovery_error", "failed")]
         for key, value in cases:
             with self.subTest(key=key):
@@ -725,8 +737,8 @@ class AdxletRolloutTests(unittest.TestCase):
 
         def slow_rollback(args, **kwargs):
             result = original_kubectl(args, **kwargs)
-            if (args and args[0] == "exec" and "query" in args and "--task-id" in args
-                    and result.get("status") == "rolled_back"):
+            task_query = args[:1] == ["exec"] and "query" in args and "--task-id" in args
+            if task_query and result.get("status") == "rolled_back":
                 polls["count"] += 1
                 if polls["count"] == 1:
                     pending = copy.deepcopy(result)
@@ -776,9 +788,7 @@ class AdxletRolloutTests(unittest.TestCase):
         self.cluster.lost.add("release")
         self.assertEqual(self.create(), 1)
         self.assertEqual(self.resume(), 0)
-        prepares = [call for call in self.cluster.calls if call[:2] ==
-                    ("POST", "/v1/node-process-maintenance/prepare")]
-        self.assertEqual(len(prepares), 2)
+        self.assertEqual(len(self.maintenance_posts("prepare")), 2)
 
     def test_missing_maintenance_cannot_turn_own_upgrade_into_target_skip(self):
         self.cluster.lost.add("apply")
@@ -836,8 +846,8 @@ class AdxletRolloutTests(unittest.TestCase):
         self.assertEqual(self.resume("--proceed"), 1)
 
     def test_each_readiness_fact_is_required_before_release(self):
-        cases = [(key, False) for key in ("authority_initialized", "lifecycle_ready",
-                                         "recovery_complete", "relay_takeover_complete")]
+        ready_flags = ("authority_initialized", "lifecycle_ready", "recovery_complete", "relay_takeover_complete")
+        cases = [(key, False) for key in ready_flags]
         cases += [(key, True) for key in ("authority_reconciling", "exiting", "bootstrap_isolated")]
         cases += [("last_recovery_error", "recovery failed"), ("session_id", "old-adx-node-2")]
         for key, value in cases:
@@ -891,10 +901,6 @@ class AdxletRolloutTests(unittest.TestCase):
 
 class RelayRolloutTests(unittest.TestCase):
     def setUp(self):
-        global rollout
-        spec = importlib.util.spec_from_file_location("node_rollout", SCRIPT)
-        rollout = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rollout)
         self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[3])
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "relay.json"
@@ -1047,9 +1053,11 @@ class RelayRolloutTests(unittest.TestCase):
             if command == "apply-adxlet":
                 base += ["--coordinator", "http://coordinator"]
             with self.subTest(command=command):
-                with self.assertRaises(SystemExit) as error:
-                    rollout.main([*base, "--binary", "/work/bin", "--binary-url", "https://example/bin"])
-                self.assertEqual(error.exception.code, 2)
+                argv = [sys.executable, str(SCRIPT), *base, "--binary", "/work/bin",
+                        "--binary-url", "https://example/bin"]
+                result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=30)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("not allowed with argument", result.stderr)
                 self.assertEqual(rollout.main(base), 1)
                 missing_sha = [command, "--binary-url", "https://example/bin"]
                 if command == "apply-adxlet":
@@ -1141,11 +1149,6 @@ class RelayRolloutTests(unittest.TestCase):
 
 class RolloutTests(unittest.TestCase):
     def setUp(self):
-        self.assertTrue(SCRIPT.exists(), "node_rollout implementation is missing")
-        global rollout
-        spec = importlib.util.spec_from_file_location("node_rollout", SCRIPT)
-        rollout = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(rollout)
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "plan.json"
@@ -1283,7 +1286,7 @@ class RolloutTests(unittest.TestCase):
                 self.fresh_cluster()
                 self.external_manifest()
                 components = {"adxlet": {"actual_sha256": "a" * 64}, "relay": {"actual_sha256": "c" * 64}}
-                components[role]["actual_sha256"] = None
+                components[role] = {"actual_sha256": None}
                 self.cluster.artifact_statuses = [{"components": components}]
                 with patch.object(rollout.time, "time", return_value=1000), \
                         patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
@@ -1575,8 +1578,8 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(self.create(), 0)
         calls = self.cluster.calls
         statuses = [i for i, call in enumerate(calls) if call[0] == "kubectl" and call[1][0] == "exec"]
-        first_verify = next(i for i, call in enumerate(calls) if call[0] == "POST"
-                            and call[1].endswith("/verify-node"))
+        verify_call = self.actions("verify-node")[0]
+        first_verify = calls.index(verify_call)
         self.assertGreaterEqual(len([i for i in statuses if i < first_verify]), 3)
         self.assertIn(5, self.cluster.inspect_timeouts)
         self.assertTrue(self.journal()["nodes"]["adx-node-2"]["binding"].get("supervisor_instance"))
@@ -1607,12 +1610,13 @@ class RolloutTests(unittest.TestCase):
     def test_external_status_contract_and_target_sha_fail_closed(self):
         cases = [{"artifacts": None}, {"artifacts": {}}, {"pod_uid": "stale"}]
         required = {"state": "ready", "fallback_active": False, "external_declared": True, "components": {}}
-        cases += [{"artifacts": {k: v for k, v in required.items() if k != missing}}
-                  for missing in required]
-        cases += [{"artifacts": dict(required, **change)} for change in (
+        for missing in required:
+            cases.append({"artifacts": {k: v for k, v in required.items() if k != missing}})
+        changes = (
             {"external_declared": False}, {"external_declared": 1}, {"fallback_active": None},
             {"state": "unknown"}, {"components": {"adxlet": {"actual_sha256": "b" * 64}}},
-            {"components": {"adxlet": {}}})]
+            {"components": {"adxlet": {}}})
+        cases += [{"artifacts": dict(required, **change)} for change in changes]
         for overrides in cases:
             with self.subTest(overrides=overrides):
                 self.fresh_cluster()
@@ -1737,8 +1741,8 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(len(waits), 6)
 
     def actions(self, action):
-        return [call for call in self.cluster.calls if call[0] == "POST"
-                and call[1].endswith("/" + action)]
+        posts = (call for call in self.cluster.calls if call[0] == "POST")
+        return [call for call in posts if call[1].endswith(f"/{action}")]
 
     def journal(self):
         return json.loads(self.path.read_text())["journal"]
@@ -2204,7 +2208,8 @@ class RolloutTests(unittest.TestCase):
             def terminate(self):
                 self.terminated = True
 
-            def wait(self, timeout=None):
+            @staticmethod
+            def wait(timeout=None):
                 return 0
 
         proxy = FakeProxy()
