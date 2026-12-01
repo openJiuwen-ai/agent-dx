@@ -1148,7 +1148,7 @@ impl RootManager {
                     // 无需配额补偿：该代次已在 Meta 注销、无任何准入路径，
                     // 无配额可写的"fail-open"危害不存在；重试时摘账幂等
                     // 跳过（目录已剥标），rename 继续收敛。
-                    self.release_workspace_quota(&record.data_dir, tombstone.epoch)?;
+                    self.release_workspace_quota(&record.id, &record.data_dir, tombstone.epoch)?;
                     self.rename_to_trash(record)?;
                     self.sync_trash()?;
                     afs_logging::info!("root.reconcile.tombstone_isolated";
@@ -2235,22 +2235,39 @@ impl RootManager {
     }
 
     /// 删除回收（5.4）：移入 trash / 删除目录之前摘除该代次的配额账目
-    /// 并剥离目录的 project 归属（穿刺实证：mv 进 trash 不清账，账目残留
-    /// 会持续占用 projid 记录并触发泄漏告警）。未打标的目录（含配额未
-    /// 启用期间创建的 workspace）幂等跳过，不凭空创建配额记录。删除失败
-    /// 回滚时调用方一律按 Meta 权威记录重放门禁补偿（N1），不区分本次
-    /// 是否真的摘过账。
+    /// 并剥离目录的 project 归属（穿刺实证：mv 进 trash 不清账，账目残
+    /// 留会持续占用 projid 记录并触发泄漏告警）。删除失败回滚时调用方
+    /// 一律按 Meta 权威记录重放门禁补偿（N1），不区分本次是否真的摘过账。
+    ///
+    /// 是否“摘”不能只看目录上的号：`ownerfs_data_dir` 是客户卷上的普通
+    /// 目录，ext4 的 project 继承会让新建的 workspace 直接带上父目录的
+    /// 外部 projid，而配额关闭（默认部署）时 AFS 一次都不碰 xattr。是否
+    /// 由本代次设过，只认两种证据：Meta 该代次的 `quota_limit_bytes`，
+    /// 或目录号等于本代次派生值（见 `release_claim`）。
     ///
     /// `IO_QUOTA_NOT_SUPPORTED` 表示卷/文件系统根本不支持 project quota
     /// 的 xattr（典型：配额关闭后把数据根放到 NFS/tmpfs/overlay，或
     /// `FS_IOC_FSGETXATTR` 不可用）。此时没有可摘的账目，删除不能因此
     /// 失败；按未打标处理并告警，保证 `ownerfs_quota_enforced=false`
     /// 的回退开关仍能正常删除 workspace。
-    fn release_workspace_quota(&self, data_dir: &StoragePath, epoch: u64) -> Result<()> {
+    fn release_workspace_quota(
+        &self,
+        id: &RootId,
+        data_dir: &StoragePath,
+        epoch: u64,
+    ) -> Result<()> {
         let path = self.disk.root_path().join(data_dir.as_path());
         let projid = super::quota::projid_from_epoch(epoch)?;
-        match super::quota::release_quota(&path, projid) {
-            Ok(()) => Ok(()),
+        let claim = self.release_claim(id, epoch);
+        match super::quota::release_quota(&path, projid, claim) {
+            Ok(outcome) => {
+                afs_logging::info!("ownerfs.quota.release";
+                    "root_id" => ?id,
+                    "data_dir" => ?data_dir,
+                    "epoch" => epoch,
+                    "outcome" => ?outcome);
+                Ok(())
+            }
             Err(error) if error.code() == afs_error::IO_QUOTA_NOT_SUPPORTED => {
                 afs_logging::warn!(
                     "ownerfs.quota.release_unsupported";
@@ -2261,6 +2278,31 @@ impl RootManager {
                 Ok(())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// 这一代次的磁盘配额是否由 AFS 设过。Meta 的 `quota_limit_bytes` 是
+    /// 唯一的持久证据（创建与纳管都在激活事务里落账）；查不到时说明记录
+    /// 已注销（tombstone 回收）或暂时不可达，返回 `Maybe` 让
+    /// `release_quota` 只在目录号与本代次派生值相等时才回收——外部项目号
+    /// 因此原样不动，删除照常完成。
+    fn release_claim(&self, id: &RootId, epoch: u64) -> super::quota::ReleaseClaim {
+        match self.meta.lookup_root(id) {
+            Ok(Some(location))
+                if location.epoch == epoch && location.quota_limit_bytes.is_some() =>
+            {
+                super::quota::ReleaseClaim::Ours
+            }
+            Ok(_) => super::quota::ReleaseClaim::Maybe,
+            Err(error) => {
+                // 摘账不能因为一次 Meta 抖动阻塞删除：退回“只认派生值”
+                // 的判定，宁可漏清一条账目，也不让普通 workspace 删不掉。
+                afs_logging::warn!("ownerfs.quota.release.claim_unavailable";
+                    "root_id" => ?id,
+                    "epoch" => epoch,
+                    "error" => error.to_string());
+                super::quota::ReleaseClaim::Maybe
+            }
         }
     }
 
@@ -2278,7 +2320,7 @@ impl RootManager {
     fn compensate_activation_capacity_rejection(&self, prepared: &PreparedRoot, name: &OsStr) {
         let reservation = prepared.reservation();
         if let Err(release_error) =
-            self.release_workspace_quota(prepared.data_dir(), reservation.epoch)
+            self.release_workspace_quota(&reservation.id, prepared.data_dir(), reservation.epoch)
         {
             afs_logging::warn!("ownerfs.quota.capacity_rollback_release_failed";
                 "root_id" => ?reservation.id,
@@ -3346,7 +3388,8 @@ impl RootManager {
         // 覆盖前次失败重试时已摘账的半状态；补偿失败置 Invalid 封闭准入，
         // 由删除重试或重启 reconcile（偏差 15）收敛，不放行无配额可写
         // 的 workspace。
-        if let Err(error) = self.release_workspace_quota(&record.data_dir, record.epoch) {
+        if let Err(error) = self.release_workspace_quota(&record.id, &record.data_dir, record.epoch)
+        {
             self.rollback_delete(&root)?;
             return Err(error);
         }
@@ -3419,7 +3462,7 @@ impl RootManager {
         );
         before()?;
         // 摘账失败即从未摘账：workspace 状态不变，直接可重试。
-        self.release_workspace_quota(&record.data_dir, record.epoch)?;
+        self.release_workspace_quota(&record.id, &record.data_dir, record.epoch)?;
         match self.disk.remove_dir(&record.data_dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -3577,7 +3620,7 @@ impl RootManager {
                 // limit ⇒ 无可补偿），同时覆盖前次失败重试时已摘账的半状态；
                 // 补偿失败置 Invalid 封闭准入，由删除重试或重启 reconcile
                 // （偏差 15）收敛，不放行无配额可写的 workspace。
-                self.release_workspace_quota(&record.data_dir, record.epoch)?;
+                self.release_workspace_quota(&record.id, &record.data_dir, record.epoch)?;
                 if let Err(error) = self.rename_to_trash(&record) {
                     if let Err(restore_error) = self.restore_workspace_quota(&record) {
                         if let Ok(roots) = self.roots.read()
@@ -9204,6 +9247,205 @@ mod tests {
             )
             .unwrap();
         assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+    }
+
+    /// 摘账归属只认持久记录：Meta 该代次有 `quota_limit_bytes` 才算“我们的”；
+    /// 查不到（记录已注销或暂时不可达）时退回派生值判定，绝不因为一次 RPC
+    /// 失败就把目录当成外部项目号，也绝不因此阻塞删除。
+    #[test]
+    fn release_claim_only_trusts_the_recorded_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let manager =
+            RootManager::open("node-a".into(), "session-a".into(), meta.clone(), disk).unwrap();
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        assert_eq!(manager.release_claim(&id, 1), quota::ReleaseClaim::Maybe);
+        meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: Some(1 << 20),
+            id: id.clone(),
+            epoch: 1,
+            home_node_id: "node-a".into(),
+            home_session_id: "session-a".into(),
+        });
+        assert_eq!(manager.release_claim(&id, 1), quota::ReleaseClaim::Ours);
+        // 记录属于另一代：不能拿来给这一代背书。
+        assert_eq!(manager.release_claim(&id, 2), quota::ReleaseClaim::Maybe);
+        meta.0.lock().unwrap().fail_lookup = Some(id.clone());
+        assert_eq!(manager.release_claim(&id, 1), quota::ReleaseClaim::Maybe);
+    }
+
+    /// P1 回归（gated 真实 project 文件系统）：配额关闭的默认部署下，
+    /// workspace 从父目录继承了外部 project 号。删除不得校验、剥离或
+    /// 清零它——目录非空让 remove_dir 失败回滚，才能断言 xattr 原样；
+    /// 清空后删除必须成功。
+    #[test]
+    fn delete_keeps_a_foreign_project_id_intact() {
+        let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            // 普通 tempdir 没有 project 特性，构造不出外部项目号。
+            return;
+        };
+        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, None);
+        let foreign = 197_431u32;
+        quota::apply_project(&path, foreign).unwrap();
+        assert_eq!(quota::project_identity(&path).unwrap(), (foreign, true));
+        std::fs::write(path.join("payload"), b"x").unwrap();
+
+        let error = manager.delete_root(&id, None).unwrap_err();
+        assert_eq!(error.code(), afs_error::IO_DIRECTORY_NOT_EMPTY);
+        assert_eq!(
+            quota::project_identity(&path).unwrap(),
+            (foreign, true),
+            "a failed delete must not strip or renumber an external project id"
+        );
+
+        std::fs::remove_file(path.join("payload")).unwrap();
+        manager.delete_root(&id, None).unwrap();
+        assert!(!path.exists());
+        assert!(manager.cached_local_roots().unwrap().is_empty());
+        drop(temp);
+    }
+
+    /// P1 回归（gated）：递归删除（隔离 rename）同样不得改动外部项目号，
+    /// 数据原样进 trash。
+    #[test]
+    fn recursive_delete_removes_a_workspace_with_a_foreign_project_id() {
+        let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, None);
+        let foreign = 197_431u32;
+        quota::apply_project(&path, foreign).unwrap();
+        std::fs::write(path.join("payload"), b"x").unwrap();
+
+        manager
+            .delete_root_with(&id, Some(1), true, || Ok(()), || Ok(()))
+            .unwrap();
+        assert!(!path.exists());
+        let trash = temp
+            .path()
+            .join(TRASH_DIR)
+            .join(trash_name(&id, 1).unwrap().as_path());
+        assert_eq!(std::fs::read(trash.join("payload")).unwrap(), b"x");
+        assert_eq!(
+            quota::project_identity(&trash).unwrap(),
+            (foreign, true),
+            "moving to trash must not rewrite the inherited project id"
+        );
+        drop(temp);
+    }
+
+    /// P1 回归（gated）：tombstone 回收（Meta 记录已注销，只剩本地 catalog
+    /// 证据）也不得剥外部项目号，更不能让启动失败。
+    #[test]
+    fn tombstone_reclaim_keeps_a_foreign_project_id() {
+        let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let base = tempfile::tempdir_in(quota_dir).unwrap();
+        let temp = base.path().to_path_buf();
+        let disk = Arc::new(LocalFs::open(&temp).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        std::fs::create_dir(temp.join("alice")).unwrap();
+        std::fs::write(temp.join("alice/marker.txt"), b"old").unwrap();
+        let foreign = 197_431u32;
+        quota::apply_project(&temp.join("alice"), foreign).unwrap();
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        assert_eq!(manager.adopt_pre_existing_roots().adopted, 1);
+        let id = root_id_from_name(OsStr::new("alice")).unwrap();
+        drop(manager);
+
+        meta.force_delete(&id);
+        let manager =
+            RootManager::open("node-a".into(), "old-session".into(), meta.clone(), disk).unwrap();
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 0);
+        let trash = temp
+            .join(TRASH_DIR)
+            .join(trash_name(&id, 1).unwrap().as_path());
+        assert_eq!(std::fs::read(trash.join("marker.txt")).unwrap(), b"old");
+        assert_eq!(
+            quota::project_identity(&trash).unwrap(),
+            (foreign, true),
+            "tombstone isolation must not strip an external project id"
+        );
+        drop(base);
+    }
+
+    /// 一个 workspace 目录 + 已激活的 Meta 记录（无配额），供外部项目号
+    /// 用例复用。
+    fn foreign_project_workspace(
+        quota_dir: &str,
+        quota_limit: Option<u64>,
+    ) -> (
+        Arc<RootManager>,
+        RootId,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let base = tempfile::tempdir_in(quota_dir).unwrap();
+        let disk = Arc::new(LocalFs::open(base.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let name = OsStr::new("job");
+        let id = root_id_from_name(name).unwrap();
+        let data_dir = root_data_dir(name, 1).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        meta.0.lock().unwrap().active = Some(RootLocation {
+            quota_limit_bytes: quota_limit,
+            id: id.clone(),
+            epoch: 1,
+            home_node_id: "node-a".into(),
+            home_session_id: "session-a".into(),
+        });
+        meta.0.lock().unwrap().active_prepare_id = Some("prepare-1:session-a".into());
+        let catalog = LocalFsRootCatalog::new(disk.clone());
+        let locked = catalog.lock_and_open().unwrap();
+        locked
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: name.into(),
+                epoch: 1,
+                data_dir: data_dir.clone(),
+                local_prepare_id: "prepare-1:session-a".into(),
+                adopted: false,
+            })
+            .unwrap();
+        drop(locked);
+        let manager =
+            RootManager::open("node-a".into(), "session-a".into(), meta, disk.clone()).unwrap();
+        let path = base.path().join(data_dir.as_path());
+        (Arc::new(manager), id, path, base)
+    }
+
+    /// P1 回归（gated prjquota 卷）：这一代在配额开启时由 AFS 打过标，
+    /// 之后开关被关掉（默认部署的回退方式）。删除仍必须按 Meta 记录认定
+    /// 归属并真正回收账目，而不是因为开关关闭就漏掉。
+    #[test]
+    fn delete_reclaims_a_generation_tagged_before_quota_was_disabled() {
+        let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, Some(1 << 20));
+        let projid = quota::projid_from_epoch(1).unwrap();
+        // 模拟“开启期间创建”：目录打标本代次派生值 + 内核设额。
+        quota::apply_project(&path, projid).unwrap();
+        quota::set_limit(&temp.path(), projid, 1 << 20).unwrap();
+        quota::verify(&path, projid, 1 << 20).unwrap();
+
+        manager.delete_root(&id, None).unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            quota::read_state(&temp.path(), projid).unwrap().limit_bytes,
+            0,
+            "a generation that AFS tagged must still be reclaimed after the switch is off"
+        );
+        drop(temp);
     }
 }
 

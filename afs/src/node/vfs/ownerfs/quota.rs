@@ -666,6 +666,15 @@ pub(crate) fn strip_project(dir: &Path) -> Result<()> {
     fssetxattr(dir, &mut fsx)
 }
 
+/// 目录当前的 project 归属（projid, 是否带 `PROJINHERIT`）。
+///
+/// 诊断与测试用：删除回收的判定必须能区分“目录持有本代次派生值”“目录
+/// 未打标”和“目录带外部项目号”，只靠布尔是否成功看不出来。
+pub(crate) fn project_identity(dir: &Path) -> Result<(u32, bool)> {
+    let fsx = fsgetxattr(dir)?;
+    Ok((fsx.projid, (fsx.xflags & FS_XFLAG_PROJINHERIT) != 0))
+}
+
 /// 为 `projid` 设置硬块配额 `limit_bytes`（向上取整到 1 KiB 块账面）。
 /// 软限制与硬限制一致，纯硬语义、无宽限期。`volume_path` 为目标卷上
 /// 任一路径。
@@ -713,50 +722,154 @@ pub(crate) fn zero_limit(volume_path: &Path, projid: u32) -> Result<()> {
     )
 }
 
-/// 删除回收（5.4）的摘账原语：目录确持有 `projid` 时清空该 projid 的
-/// 配额账目并剥离目录归属；目录未打标（projid 0 且无 PROJINHERIT，
-/// 含配额未启用期间创建的 workspace）或已不存在则直接成功，不凭空创建
-/// 配额记录。调用方在删除失败回滚时一律重放门禁补偿（见
-/// `restore_workspace_quota`），不区分本次是否真的摘过账。
+/// 摘账时对“这一代次的配额是不是 AFS 设的”已知到什么程度。
+///
+/// 这个事实不能用“目录 projid 落在 AFS 号段内”推断：号段由全局 epoch
+/// 派生，外部系统（运维按团队分号、宿主机镜像、纳管前就存在的数据）完全
+/// 可以在同一段里放自己的 project id，`197431` 就是 `100000 + 97431`。
+/// 判据只能来自持久记录或本代次派生值本身。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReleaseClaim {
+    /// 权威记录证明这一代由 AFS 设过配额（Meta 的 `quota_limit_bytes`），
+    /// 或本进程刚刚完成打标。此时目录上出现别的 projid 说明归属被人改过：
+    /// 我们的账目会被永久遗弃，失败关闭交由运维排查。
+    Ours,
+    /// 没有权威记录（tombstone 回收时 Meta 记录已注销、Meta 暂不可达、
+    /// 门禁中途失败）。只把“目录 projid 等于本代次派生值”当正向证据；
+    /// 其余一律视为外部项目号，原样不动。
+    Maybe,
+}
+
+/// `release_quota` 实际做了什么，供日志与断言区分“真的回收了”和“不是我们的”。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReleaseOutcome {
+    /// 目录已不在：账目随 inode 消失收敛。
+    Absent,
+    /// 目录未打标（projid 0 且无继承位）：不是我们的，什么都没改。
+    Unlabelled,
+    /// 目录带外部项目号：什么都没改，删除必须继续。
+    Foreign,
+    /// 目录已剥标，只补清账目（删除重试的幂等分支）。
+    LimitCleared,
+    /// 正常回收：剥归属 + 清账目。
+    Released,
+}
+
+/// 摘账计划（纯函数，便于穷举判定矩阵）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleasePlan {
+    Leave,
+    ClearLimit,
+    Release,
+    Conflict,
+}
+
+/// 判定矩阵：唯一正向证据是“目录 projid == 本代次派生值”。
+///
+/// - 相等：无论 `claim` 都回收（派生值卷内唯一，命中即这棵树的账）。
+/// - 目录 projid 0 且有继承位：`+P` 没有 project id 对任何外部记账都是
+///   空操作，这种组合只来自本实现的半打标（内核留下继承位却没存下
+///   projid），`Ours` 时连继承位一起剥掉；`Maybe` 仍原样不动。
+/// - 目录 projid 0 且无继承位：`Ours` 说明归属已被剥过、账目可能还在，
+///   只补清账目；`Maybe` 无事可做。
+/// - 其它非 0 值：`Ours` 说明是我们的号被人改了，失败关闭；`Maybe`
+///   视为外部项目号，原样不动。
+fn plan_release(
+    held_projid: u32,
+    held_inherit: bool,
+    projid: u32,
+    claim: ReleaseClaim,
+) -> ReleasePlan {
+    if held_projid == projid {
+        return ReleasePlan::Release;
+    }
+    if held_projid == 0 {
+        if held_inherit {
+            // `+P` 而没有 project id 对任何外部记账都是空操作：这种组合
+            // 只会来自本实现自己的半打标（内核留下了继承位、却没存下
+            // projid 的文件系统），所以 `Ours` 时连继承位一起剥掉。
+            return match claim {
+                ReleaseClaim::Ours => ReleasePlan::Release,
+                ReleaseClaim::Maybe => ReleasePlan::Leave,
+            };
+        }
+        return match claim {
+            ReleaseClaim::Ours => ReleasePlan::ClearLimit,
+            ReleaseClaim::Maybe => ReleasePlan::Leave,
+        };
+    }
+    match claim {
+        ReleaseClaim::Ours => ReleasePlan::Conflict,
+        ReleaseClaim::Maybe => ReleasePlan::Leave,
+    }
+}
+
+/// 删除回收（5.4）的摘账原语：只有确认这一代由 AFS 打标时才清空账目并
+/// 剥离目录归属；目录未打标、已不存在或带外部项目号时直接成功且**不改
+/// 任何 xattr**，不凭空创建配额记录。
+///
+/// 无条件的“strip + zero”是错的：`ownerfs_data_dir` 是客户卷上的普通
+/// 目录，ext4 的 project 继承会把父目录的号带进 workspace；配额关闭
+/// （默认部署）时 AFS 一次都不碰 xattr，删除时就会撞上外部号。此时剥
+/// 归属会永久破坏外部的记账归属（删除失败回滚后数据仍在、归属已丢），
+/// 清零则可能清掉别人的限额记录。
+///
+/// 调用方在删除失败回滚时一律重放门禁补偿（见 `restore_workspace_quota`），
+/// 不区分本次是否真的摘过账。
 ///
 /// strip 只作用于根目录、不递归：子目录残留的 projid/PROJINHERIT 随整个
 /// 业务目录一并移入 trash、由 trash 清理最终消亡；projid 永不复用（元
 /// 数据裁决），不会被子树继续记账成泄漏。穿刺实证：mv 进 trash 不清账，
 /// 此步必须在移入 trash 之前完成。
-pub(crate) fn release_quota(dir: &Path, projid: u32) -> Result<()> {
+pub(crate) fn release_quota(
+    dir: &Path,
+    projid: u32,
+    claim: ReleaseClaim,
+) -> Result<ReleaseOutcome> {
     // 目录已不在（前次删除走到目录移除后才失败的重试路径）：账目已随
     // 目录删除收敛，无需摘账。
     if !dir.exists() {
-        return Ok(());
+        return Ok(ReleaseOutcome::Absent);
     }
     let fsx = fsgetxattr(dir)?;
-    if fsx.projid == 0 && (fsx.xflags & FS_XFLAG_PROJINHERIT) == 0 {
-        return Ok(());
-    }
-    if fsx.projid != 0 && fsx.projid != projid {
-        // 目录实际持有的 projid 与 Meta 记录的代际不一致：目录归属与账
-        // 目对不上号，盲目清账可能错误释放别的代际的账户，失败关闭交由
-        // 运维排查（M10）。
-        return Err(Error::coded(
+    let inherit = (fsx.xflags & FS_XFLAG_PROJINHERIT) != 0;
+    match plan_release(fsx.projid, inherit, projid, claim) {
+        ReleasePlan::Release => {
+            // 先剥归属、后清限额（N2）：失败点不得产生"限额已清而归属
+            // 仍在"的半状态。strip 失败 ⇒ 账目原样保留，调用方按"未摘账"
+            // 回滚即可。
+            strip_project(dir)?;
+            zero_limit_after_strip(dir, projid);
+            Ok(ReleaseOutcome::Released)
+        }
+        ReleasePlan::ClearLimit => {
+            zero_limit_after_strip(dir, projid);
+            Ok(ReleaseOutcome::LimitCleared)
+        }
+        ReleasePlan::Leave => Ok(if fsx.projid == 0 {
+            ReleaseOutcome::Unlabelled
+        } else {
+            ReleaseOutcome::Foreign
+        }),
+        ReleasePlan::Conflict => Err(Error::coded(
             afs_error::IO_QUOTA_UPDATE_FAILED,
             format!(
                 "release quota mismatch: directory holds projid {} but the \
                  workspace generation owns projid {projid}",
                 fsx.projid
             ),
-        ));
+        )),
     }
-    // 先剥归属、后清限额（N2）：失败点不得产生"限额已清而归属仍在"
-    // 的半状态。strip 失败 ⇒ 账目原样保留，调用方按"未摘账"回滚即可；
-    // strip 成功后的 zero 失败只残留一条无归属的 limit 记录，不影响
-    // 生效中的配额（目录已无 projid，不再记账）。这条残留没有自动回收
-    // 路径，只记录告警供人工清零。
-    strip_project(dir)?;
+}
+
+/// strip 成功后的清账。失败只残留一条无归属的 limit 记录，不影响生效中
+/// 的配额（目录已无 projid，不再记账）；这条残留没有自动回收路径，只
+/// 记录告警供人工 `setquota -P <projid> 0 0` 清零。
+fn zero_limit_after_strip(dir: &Path, projid: u32) {
     if let Err(error) = zero_limit(dir, projid) {
         afs_logging::warn!("ownerfs.quota.release.zero_limit_failed";
             "dir" => ?dir, "projid" => projid, "error" => error.to_string());
     }
-    Ok(())
 }
 
 /// 读回 `projid` 的块限额（hard 与 soft），供 `verify` 比对。
@@ -1540,5 +1653,48 @@ mod tests {
             error.to_string().contains("prjquota"),
             "the error must name the missing mount option: {error}"
         );
+    }
+
+    /// 摘账判定矩阵：唯一正向证据是目录号等于本代次派生值；有权威记录
+    /// （Ours）时外部号说明归属被人改过，必须失败关闭；无记录（Maybe）
+    /// 时外部号原样不动，删除继续。
+    #[test]
+    fn release_plan_separates_foreign_ids_from_tampered_ones() {
+        use ReleaseClaim::{Maybe, Ours};
+        let ours = 100_313u32;
+        let foreign = 197_431u32;
+        // 目录号就是本代次派生值：有没有记录都回收。
+        assert_eq!(plan_release(ours, true, ours, Ours), ReleasePlan::Release);
+        assert_eq!(plan_release(ours, true, ours, Maybe), ReleasePlan::Release);
+        // 外部号：无记录 → 原样不动；有记录 → 我们的号被改了，失败关闭。
+        assert_eq!(plan_release(foreign, true, ours, Maybe), ReleasePlan::Leave);
+        assert_eq!(
+            plan_release(foreign, true, ours, Ours),
+            ReleasePlan::Conflict
+        );
+        // 未打标：有记录说明归属剥过、账目可能还在 → 只清账。
+        assert_eq!(plan_release(0, false, ours, Ours), ReleasePlan::ClearLimit);
+        assert_eq!(plan_release(0, false, ours, Maybe), ReleasePlan::Leave);
+        // 只有继承位、没有号：本实现的半打标状态，有记录时连位一起剥；
+        // 没有记录则不动外部目录。
+        assert_eq!(plan_release(0, true, ours, Ours), ReleasePlan::Release);
+        assert_eq!(plan_release(0, true, ours, Maybe), ReleasePlan::Leave);
+    }
+
+    /// 普通临时目录没有 project 打标：无记录时摘账什么都不做，也不能失败
+    /// ——默认部署（配额关闭）下每个 workspace 的删除都会走到这里。
+    #[test]
+    fn release_quota_leaves_an_unlabelled_directory_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            release_quota(temp.path(), 100_000, ReleaseClaim::Maybe).unwrap(),
+            ReleaseOutcome::Unlabelled
+        );
+        // 有记录时只补清账目；本机没有 prjquota，清账失败只告警，不影响删除。
+        assert_eq!(
+            release_quota(temp.path(), 100_000, ReleaseClaim::Ours).unwrap(),
+            ReleaseOutcome::LimitCleared
+        );
+        assert!(temp.path().exists());
     }
 }
