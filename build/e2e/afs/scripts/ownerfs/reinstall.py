@@ -23,6 +23,15 @@ def read_config(path):
         spec = config[phase]
         if not re.fullmatch("[0-9a-f]{40}", spec["commit"]) or not Path(spec["package"]).is_absolute():
             raise ValueError(f"{phase} requires a full commit and an absolute guest package path")
+        if not re.fullmatch("[0-9a-f]{64}", spec["manifest_sha256"]) or "-linux-" not in spec["target"]:
+            raise ValueError(f"{phase} requires a frozen manifest SHA-256 and a Linux target")
+    storage = config["storage"]
+    home_root = Path(storage["home_root"])
+    host, separator, export = storage["home_nfs_source"].rpartition(":")
+    if not home_root.is_absolute() or home_root == Path("/") or ".." in home_root.parts:
+        raise ValueError("storage.home_root must be an absolute OwnerFs storage directory")
+    if not separator or not host or not Path(export).is_absolute():
+        raise ValueError("storage.home_nfs_source must identify the Home host and its absolute NFS export")
     return config
 
 
@@ -57,6 +66,9 @@ class Reinstall:
             if worker:
                 step["result"] = json.loads(output_path.read_bytes())
             step["status"] = "PASS"
+        except subprocess.TimeoutExpired as error:
+            step.update(status="FAILED" if worker else "UNKNOWN", error=str(error))
+            raise
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             step.update(status="FAILED", error=str(error))
             raise
@@ -66,7 +78,8 @@ class Reinstall:
         return step.get("result")
 
     def probe(self, phase, role, action, **values):
-        params = dict(values, owner=self.owner, role=role, api=self.config.get("api", "http://127.0.0.1:18889"))
+        params = dict(values, owner=self.owner, role=role, storage=self.config["storage"],
+                      api=self.config.get("api", "http://127.0.0.1:18889"))
         encoded = base64.urlsafe_b64encode(json.dumps(params).encode()).decode()
         command = list(self.config["roles"][role])
         if action == "negative":
@@ -75,36 +88,46 @@ class Reinstall:
         return self.command(f"{phase}-{role}-{action}", command, worker=True)
 
     def identities(self, phase):
-        nodes = {role: self.probe(phase, role, "identity", version=self.config[phase])["node_id"]
+        candidate = {"candidate": self.config["new"]} if phase == "old" else {}
+        nodes = {role: self.probe(phase, role, "identity", version=self.config[phase], **candidate)
                  for role in ("A", "B")}
-        if nodes["A"] == nodes["B"]:
+        if nodes["A"]["node_id"] == nodes["B"]["node_id"]:
             raise ValueError(f"expected two distinct live Node identities: {nodes}")
         return nodes
 
     def run(self):
         try:
-            original_home = self.identities("old")["A"]
-            ownership = {"expected_home": original_home}
-            original = self.probe("old", "A", "create", **ownership)["file"]
+            old = self.identities("old")
+            old_home = old["A"]
+            ownership = {"expected_home": old_home["node_id"]}
+            seeded = self.probe("old", "A", "create", **ownership)
+            original = seeded["file"]
+            ownership["expected_directory"] = seeded["directory"]
             self.probe("old", "B", "read", file=original, **ownership)
             for name in ("down", "uninstall", "install", "up"):
                 self.command(name, self.config["lifecycle"][name])
                 if name in ("down", "uninstall"):
                     for role in ("A", "B"):
                         self.probe(name, role, "stopped" if name == "down" else "uninstalled")
-            new_a = self.identities("new")["A"]
-            if new_a != original_home:
-                raise ValueError(f"Node A identity changed after reinstall: {new_a} != {original_home}")
+            new = self.identities("new")
             for role in ("A", "B"):
-                self.probe("adopted", role, "read", file=original, **ownership)
+                if new[role]["node_id"] != old[role]["node_id"]:
+                    raise ValueError(f"Node {role} identity changed after reinstall")
+            if new["A"]["storage"] != old_home["storage"]:
+                raise ValueError("the original OwnerFs storage root changed after reinstall")
+            adopted = {role: self.probe("adopted", role, "read", file=original, **ownership) for role in ("A", "B")}
             self.probe("new", "B", "negative", file=original, **ownership)
             self.probe("restored", "B", "read", file=original, **ownership)
             fresh = self.probe("new", "B", "publish", **ownership)["file"]
             self.probe("new", "A", "read", file=fresh, **ownership)
             self.probe("cleanup", "A", "remove", files=[original, fresh], **ownership)
             for role in ("A", "B"):
-                self.probe("cleanup", role, "absent")
+                self.probe("cleanup", role, "absent", access_path=adopted[role]["workspace"]["access_path"])
             self.report["status"] = "PASS"
+        except subprocess.TimeoutExpired as error:
+            status = "UNKNOWN" if self.report["steps"][-1]["status"] == "UNKNOWN" else "FAILED"
+            self.report.update(status=status, error=str(error))
+            raise
         except (OSError, ValueError, KeyError, subprocess.SubprocessError, KeyboardInterrupt) as error:
             self.report.update(status="FAILED", error=str(error))
             raise

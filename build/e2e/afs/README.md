@@ -24,17 +24,26 @@
   python3 -B build/e2e/afs/scripts/ownerfs/reinstall.py --config /path/to/reinstall.json --output /path/to/new-result
   ```
 
-  配置中的 `old`、`new` 各含 `commit`（完整制品 SHA）和 `package`（两个节点内均可读取的包根绝对路径）。
+  配置中的 `old`、`new` 各含 `commit`（完整源码 SHA）、`package`（两个节点内均可读取的解包根绝对路径）、
+  `manifest_sha256`（从冻结发布制品取得的 `manifest.json` 文件摘要）和 `target`（如 `x86_64-unknown-linux-gnu`）。
+  两个制品都须标记 `with_afs=true` 和 `dirty=false`。两端在停机前还会核对候选包的 AFS ELF。
+  `storage.home_root` 是 A 的 OwnerFs 原生存储根绝对路径，`storage.home_nfs_source` 是 B 应使用的 A 端 NFS 导出，
+  例如 `172.20.64.10:/home/agentos/.users`。
   `roles.A`、`roles.B` 是透传参数及标准输入的节点命令前缀，如 `["ssh", "root@afs-a"]`。
   `lifecycle.down`、`uninstall`、`install` 和 `up` 各是从配置所在目录执行的命令数组，如
   `["./site-deploy", "uninstall"]`。这些命令须等两端的实际部署步骤完成再返回；安装命令选择候选包。
-  节点需要 Python 3、systemd、util-linux 和执行私有挂载的权限。可用 `api` 覆盖节点内默认的 `http://127.0.0.1:18889`。
+  站点命令负责远端操作的完成与超时取消。控制器等待超时后记录状态 `UNKNOWN`，由环境所有者确认状态后再操作。
+  节点需要 Python 3、AgentOS 的 `agentos-afs-node.service`（A 还需 `agentos-afs-meta.service`）、
+  `pgrep`、util-linux 和执行私有挂载的权限。需启用两端 workspace API 与原生 outlet，B 需能挂载 A 的 NFS 导出。
+  可用 `api` 覆盖节点内默认的 `http://127.0.0.1:18889`。
 
   用例核对运行中的 ELF 和制品摘要，由 A 创建归属在 A 的工作区，通过 API 返回的 `access_path` 写入并同步随机文件。
-  重装后，A 的节点身份必须保持，两端都必须查到同一个工作区且归属仍为原来的 A。两端核对字节、UID/GID 和权限，
+  重装后，两端节点身份必须保持，A 保留原存储根和工作区目录，两端查询到的 Home 仍是原来的 A。
+  B 在访问前核对出口实际位于 A 的 NFS 导出。两端核对字节、UID/GID 和权限，
   再验证 B 的新写入对 A 可见。B 在私有挂载命名空间内用同名空目录
   遮住入口，确认出口确实指向该空目录，捕获旧文件不存在，并在恢复视图后再次读回原文。
-  成功后先核对并移除两个测试文件，再按当前 epoch 删除本次创建的工作区。失败时 `result.json`
+  成功后先核对并移除两个测试文件，再按当前 epoch 删除本次创建的工作区。两端确认 API 记录及 outlet 消失，
+  A 同时确认旧工作区原生路径已移除。失败时 `result.json`
   保留专属工作区名、首错和已执行阶段，供环境所有者取证与回收。
 - `scripts/check-rdma-cancellation.py`：RDMA 取消路径辅助检查。
 - `nydus_startup/` 包含 [Nydus 启动工具](../../../tools/nydus-startup/README.md)的回归测试。

@@ -79,13 +79,27 @@ def api(url, method="GET", data=None):
         return response.status, json.load(response)
 
 
-def package_identity(version, role):
+def package_manifest(version):
     root = Path(version["package"])
-    manifest = json.loads((root / "manifest.json").read_text())
-    if manifest["commit"] != version["commit"] or manifest.get("with_afs") is not True:
-        raise ValueError("package manifest differs from expected AFS version")
+    raw = (root / "manifest.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != version["manifest_sha256"]:
+        raise ValueError("package manifest SHA-256 differs from the frozen release")
+    manifest = json.loads(raw)
+    if manifest["commit"] != version["commit"] or manifest.get("target") != version["target"]:
+        raise ValueError("package manifest commit or target differs from the frozen release")
+    if manifest.get("with_afs") is not True or manifest.get("dirty") is not False:
+        raise ValueError("package must be an AFS-enabled build from clean source")
+    return manifest
+
+
+def role_services(role):
+    return ("afs-node", "afs-meta") if role == "A" else ("afs-node",)
+
+
+def package_identity(version, role):
+    manifest = package_manifest(version)
     services = {}
-    for name in (("afs-node", "afs-meta") if role == "A" else ("afs-node",)):
+    for name in role_services(role):
         unit = "agentos-" + name + ".service"
         pid = int(subprocess.check_output([executable("systemctl"), "show", "--value", "-p", "MainPID", unit]))
         if pid <= 1:
@@ -95,7 +109,104 @@ def package_identity(version, role):
         if elf != manifest["files"]["bin/" + name]:
             raise ValueError(f"running {name} does not match {version['commit']}")
         services[name] = {"pid": pid, "sha256": elf}
-    return {"commit": manifest["commit"], "services": services}
+    return {"commit": manifest["commit"], "target": manifest["target"],
+            "manifest_sha256": version["manifest_sha256"], "services": services}
+
+
+def directory_identity(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError(f"expected a native directory at {path}")
+    return {"path": str(path.resolve(strict=True)), "device": info.st_dev, "inode": info.st_ino}
+
+
+def outlet_identity(root, args):
+    target = root.resolve(strict=True)
+    storage = args["storage"]
+    if args["role"] == "A":
+        native = Path(storage["home_root"]) / args["owner"]
+        identity = directory_identity(native)
+        if not target.samefile(native):
+            raise ValueError(f"Home outlet does not resolve to its native workspace: {target}")
+        expected = args.get("expected_directory")
+        if expected is not None and identity != expected:
+            raise ValueError(f"the original workspace directory changed: {identity}")
+        return identity
+    output = subprocess.check_output([executable("findmnt"), "--json", "--target", target,
+                                      "--output", "SOURCE,TARGET,FSTYPE,OPTIONS"], text=True)
+    mount, = json.loads(output)["filesystems"]
+    if mount["fstype"] not in ("nfs", "nfs4") or mount["source"] != storage["home_nfs_source"]:
+        raise ValueError(f"B outlet does not use the expected Home NFS export: {mount}")
+    if target != Path(mount["target"]).resolve(strict=True) / args["owner"]:
+        raise ValueError(f"B outlet resolves to the wrong directory on the Home export: {target}")
+    return mount
+
+
+def confirm_absent(url, args):
+    try:
+        api(url)
+    except HTTPError as error:
+        if error.code != 404 or json.load(error).get("error") != "not_found":
+            raise
+    else:
+        raise ValueError("workspace still registered after cleanup")
+    owner = args["owner"]
+    outlet = Path(args["access_path"])
+    if not outlet.is_absolute() or outlet.name != owner:
+        raise ValueError("invalid former outlet path in cleanup")
+    paths = [outlet]
+    if args["role"] == "A":
+        paths.append(Path(args["storage"]["home_root"]) / owner)
+    deadline = time.monotonic() + 30
+    while True:
+        remaining = []
+        for path in paths:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            remaining.append(path)
+        if not remaining:
+            return {"removed": owner, "absent_paths": [str(path) for path in paths]}
+        if time.monotonic() >= deadline:
+            raise ValueError(f"workspace paths still present after cleanup: {remaining}")
+        time.sleep(0.25)
+
+
+def empty_directory_probe(root, file):
+    # The controller enters a private mount namespace before this action.
+    if os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt"):
+        raise ValueError("empty-directory control needs a private mount namespace")
+    target = root.resolve(strict=True)
+    propagation = subprocess.check_output([executable("findmnt"), "-n", "-o", "PROPAGATION", "-T", target],
+                                          text=True)
+    if propagation.strip() != "private":
+        raise ValueError(f"test outlet is not private: {propagation.strip()}")
+    with tempfile.TemporaryDirectory() as temp:
+        empty = Path(temp) / root.name
+        empty.mkdir()
+        subprocess.run([executable("mount"), "--bind", empty, target], check=True)
+        primary_error = None
+        try:
+            if not root.samefile(empty):
+                raise ValueError("workspace API outlet does not resolve to the injected empty directory")
+            try:
+                check_file(root, file)
+            except FileNotFoundError as error:
+                if Path(error.filename) != root / file["name"]:
+                    raise
+                return {"empty_directory_visible": True, "rejected": str(error.filename), "errno": error.errno}
+            raise ValueError("same-name empty directory passed the content check")
+        except BaseException as error:
+            primary_error = error
+            raise
+        finally:
+            try:
+                subprocess.run([executable("umount"), target], check=True)
+            except (OSError, subprocess.SubprocessError) as cleanup_error:
+                if primary_error is None:
+                    raise
+                sys.stderr.write(f"empty-directory probe cleanup also failed: {cleanup_error}\n")
 
 
 def run(action, args):
@@ -106,12 +217,28 @@ def run(action, args):
     url = api_root + "/v1/workspaces/" + owner
     if action == "identity":
         result = package_identity(args["version"], args["role"])
+        if "candidate" in args:
+            candidate = args["candidate"]
+            manifest = package_manifest(candidate)
+            for name in role_services(args["role"]):
+                with (Path(candidate["package"]) / "bin" / name).open("rb") as stream:
+                    if digest(stream) != manifest["files"]["bin/" + name]:
+                        raise ValueError(f"staged candidate {name} differs from the frozen manifest")
+            result["candidate_manifest_sha256"] = candidate["manifest_sha256"]
         _, health = api(api_root + "/healthz")
         if not health.get("node_id") or health.get("status") != "ok":
             raise ValueError(f"node API is not healthy: {health}")
+        executable("pgrep")
+        if args["role"] == "A":
+            result["storage"] = directory_identity(Path(args["storage"]["home_root"]))
+        else:
+            for name in ("findmnt", "mount", "umount"):
+                executable(name)
+            subprocess.run([executable("unshare"), "--mount", "--propagation", "private", "--",
+                            executable("true")], check=True)
         return dict(result, node_id=health["node_id"])
     if action in ("stopped", "uninstalled"):
-        names = ["afs-node", "afs-meta"] if args["role"] == "A" else ["afs-node"]
+        names = role_services(args["role"])
         for name in names:
             check = subprocess.run([executable("pgrep"), "-x", name], capture_output=True)
             if check.returncode != 1:
@@ -124,13 +251,7 @@ def run(action, args):
                     raise ValueError(f"unit was not removed: {unit}: {check.stdout} {check.stderr}")
         return {action: names}
     if action == "absent":
-        try:
-            api(url)
-        except HTTPError as error:
-            if error.code == 404 and json.load(error).get("error") == "not_found":
-                return {"removed": owner}
-            raise
-        raise ValueError("workspace still registered after cleanup")
+        return confirm_absent(url, args)
     if action == "create":
         status, record = api(api_root + "/v1/workspaces", "POST", {"owner": owner})
         if status != 201 or record.get("created") is not True:
@@ -149,7 +270,10 @@ def run(action, args):
         time.sleep(0.25)
     if not (root.is_symlink() and root.is_dir()):
         raise ValueError(f"published workspace outlet is unavailable: {root}")
+    directory = outlet_identity(root, args)
     if action == "remove":
+        if {entry.name for entry in root.iterdir()} != {item["name"] for item in args["files"]}:
+            raise ValueError("workspace contains entries outside the recorded test files")
         remove_test_files(root, args["files"])
         _, deletion = api(url + "?epoch=" + str(int(record["epoch"])), "DELETE")
         if deletion.get("deleted") is not True:
@@ -161,35 +285,10 @@ def run(action, args):
     elif action == "read":
         result = check_file(root, args["file"])
     elif action == "negative":
-        # The controller starts this probe in a private mount namespace. Refuse
-        # to mount if a transport dropped unshare or propagation is shared.
-        if os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt"):
-            raise ValueError("empty-directory control needs a private mount namespace")
-        target = root.resolve(strict=True)
-        propagation = subprocess.check_output([executable("findmnt"), "-n", "-o", "PROPAGATION", "-T", target],
-                                              text=True)
-        if propagation.strip() != "private":
-            raise ValueError(f"test outlet is not private: {propagation.strip()}")
-        with tempfile.TemporaryDirectory() as temp:
-            empty = Path(temp) / owner
-            empty.mkdir()
-            subprocess.run([executable("mount"), "--bind", empty, target], check=True)
-            try:
-                if not root.samefile(empty):
-                    raise ValueError("workspace API outlet does not resolve to the injected empty directory")
-                try:
-                    check_file(root, args["file"])
-                except FileNotFoundError as error:
-                    if Path(error.filename) != root / args["file"]["name"]:
-                        raise
-                    result = {"empty_directory_visible": True, "rejected": str(error.filename), "errno": error.errno}
-                else:
-                    raise ValueError("same-name empty directory passed the content check")
-            finally:
-                subprocess.run([executable("umount"), target], check=True)
+        result = empty_directory_probe(root, args["file"])
     else:
         raise ValueError(f"unknown probe {action}")
-    return {"workspace": record, "file": result}
+    return {"workspace": record, "file": result, "directory": directory}
 
 
 if __name__ == "__main__":
