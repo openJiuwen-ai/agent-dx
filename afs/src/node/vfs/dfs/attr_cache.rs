@@ -1,5 +1,15 @@
 //! Short-lived head metadata for handle-less getattr. Nothing here grants access,
 //! pins a version, or makes a path lookup succeed.
+//!
+//! With `default_permissions` the kernel decides open, exec, truncate and link
+//! permission from the mode, uid and gid of its last attribute reply, and a
+//! permission refresh reaches the Node as an ordinary handle-less GETATTR. The
+//! Node cannot tell that GETATTR apart from a stat. Only regular files are
+//! answered from this table, and every permission triple handed to the kernel
+//! from it is remembered. The operations whose permission the kernel checked
+//! with that reply fetch a fresh head from Meta anyway; if the remembered
+//! triple differs, they fail with ESTALE after the kernel's attributes are
+//! invalidated, and the VFS walks the path once more with fresh attributes.
 use super::*;
 use tokio::time::Instant as CacheInstant;
 
@@ -24,8 +34,30 @@ struct Entry {
     namespace_generation: u64,
 }
 
+/// The inode fields `generic_permission` reads. AFS has no POSIX ACLs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PermissionBasis {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl PermissionBasis {
+    fn of(mode: u32, uid: u32, gid: u32) -> Self {
+        Self {
+            mode: mode & 0o777,
+            uid,
+            gid,
+        }
+    }
+}
+
 struct State {
     entries: BoundedLru<InodeId, Entry>,
+    /// The permission basis last answered from `entries`, per inode. It is
+    /// never cleared by a fresh answer: the kernel may apply replies in
+    /// another order than the Node sent them. Only a failed check consumes it.
+    served: BoundedLru<InodeId, PermissionBasis>,
     generation: u64,
     namespace_generation: u64,
 }
@@ -41,6 +73,7 @@ impl AttrCache {
             window,
             state: Mutex::new(State {
                 entries: BoundedLru::new(CAPACITY),
+                served: BoundedLru::new(CAPACITY),
                 generation: 0,
                 namespace_generation: 0,
             }),
@@ -124,6 +157,47 @@ impl AttrCache {
         }
     }
 
+    fn record_served(&self, id: &InodeId, attr: &FileAttributes) {
+        if let Ok(mut state) = self.state.lock() {
+            state.served.insert(
+                id.clone(),
+                PermissionBasis::of(attr.mode, attr.uid, attr.gid),
+            );
+        }
+    }
+
+    /// Fails when this table answered the kernel with a permission basis that
+    /// `fresh` (read from Meta for the operation itself) no longer has. The
+    /// failure drops both the remembered answer and the observation, so the
+    /// kernel's retry is answered from Meta.
+    pub(super) fn check_permission_basis(&self, fresh: &InodeRecord) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| unavailable("DFS attribute cache is poisoned"))?;
+        let current = PermissionBasis::of(
+            fresh.attributes.mode,
+            fresh.attributes.uid,
+            fresh.attributes.gid,
+        );
+        if state
+            .served
+            .get(&fresh.inode_id)
+            .is_none_or(|served| *served == current)
+        {
+            return Ok(());
+        }
+        state.served.remove(&fresh.inode_id);
+        state.entries.remove(&fresh.inode_id);
+        state.generation = state.generation.wrapping_add(1);
+        // The kernel retries an ESTALE open, truncate or link once with a
+        // revalidating walk (`LOOKUP_REVAL`).
+        Err(Error::coded(
+            afs_error::NODE_DFS_STALE_NAME,
+            "DFS attributes the kernel checked permission with have changed",
+        ))
+    }
+
     pub(super) fn mutation<'a>(&'a self, inode: Option<&'a InodeId>) -> InvalidateOnReturn<'a> {
         self.invalidate(inode);
         InvalidateOnReturn { cache: self, inode }
@@ -195,9 +269,10 @@ impl DistributedFs {
         let Some(head) = self.attr_cache.get(id) else {
             return Ok(None);
         };
-        // The mount uses the same kernel TTL for names and directory attributes.
-        // A second window must not extend the permission lifetime of a directory.
-        if head.attributes.kind == FileKind::Directory && self.recent_names.enabled() {
+        // A directory's search and write permission, and a special file's open,
+        // are decided by the kernel alone; no later Node operation could
+        // re-check a stale answer. Only regular files take the window.
+        if head.attributes.kind != FileKind::Regular {
             return Ok(None);
         }
         // A fresh path getattr on a native reader can revoke its read view on
@@ -221,7 +296,9 @@ impl DistributedFs {
             if state.inode.revision != head.revision || state.inode.head_version != head.version {
                 return Ok(None);
             }
-            return Self::attributes_with_write_state(attr, &state).map(Some);
+            let attr = Self::attributes_with_write_state(attr, &state)?;
+            self.attr_cache.record_served(id, &attr);
+            return Ok(Some(attr));
         }
         if let Some(version_id) = head.version {
             // The cache holds no GC reference. If the old layout is gone, ask for the head.
@@ -247,6 +324,7 @@ impl DistributedFs {
             attr.blocks =
                 allocated_blocks(&version.layout, attr.size, None, &DirtyExtentMap::default())?;
         }
+        self.attr_cache.record_served(id, &attr);
         Ok(Some(attr))
     }
 }

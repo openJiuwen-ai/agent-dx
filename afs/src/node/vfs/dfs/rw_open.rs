@@ -40,6 +40,9 @@ impl DistributedFs {
         }
         let (preflight, old_pin, _) = self.open_preflight_for_name(id, pid, name)?;
         let preflight = self.validate_inode(preflight)?;
+        // The kernel authorized this open with its last attribute reply; check
+        // before the authority is resolved.
+        self.attr_cache.check_permission_basis(&preflight)?;
         validate_open_kind(&preflight, flags)?;
         let (inode, lease) = self.meta.resolve_write_authority(id)?;
         let inode = self.validate_inode(inode)?;
@@ -133,6 +136,8 @@ impl DistributedFs {
             return Ok(None);
         };
         validate_open_kind(&inode, libc::O_RDWR)?;
+        // The one Meta reply is also the first fresh record of this open.
+        self.attr_cache.check_permission_basis(&inode)?;
         Ok(Some(ResolvedWriteOpen {
             inode,
             lease,

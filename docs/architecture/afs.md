@@ -1122,7 +1122,7 @@ flush、fsync及release仍为排他屏障，后续READ不能越过。OwnerFs、S
 官方fuser默认协商buffered异步READ；本次没有额外启用ASYNC_DIO，不能将并发单测
 外推为O_DIRECT单流或整体E2E提速。
 
-Node 对无句柄 getattr 最多复用 65,536 个 inode 的近期 head 属性。窗口由 `dfs_attr_coalesce_ms` 指定，默认 100 毫秒，0 表示关闭。Lookup、GetInode 和 OpenFileRead 的观察以请求开始时间为窗口起点。本地写、关闭写句柄、名字变更和页缓存版本切换使相关观察失效。属性表保存 POSIX 属性和版本号，挂载内的写入仍按当前脏数据计算大小。带句柄的 getattr 继续使用原来的版本与授权路径。已有原生只读句柄的 inode 需要检查 Meta 拒绝，内核缓存属性的目录也继续查询 Meta。
+Node 对无句柄 getattr 最多复用 65,536 个 inode 的近期 head 属性。窗口由 `dfs_attr_coalesce_ms` 指定，默认 100 毫秒，0 表示关闭。Lookup、GetInode 和 OpenFileRead 的观察以请求开始时间为窗口起点。本地写、关闭写句柄、名字变更和页缓存版本切换使相关观察失效。属性表保存 POSIX 属性和版本号，挂载内的写入仍按当前脏数据计算大小。带句柄的 getattr 继续使用原来的版本与授权路径。已有原生只读句柄的 inode 需要检查 Meta 拒绝。只有普通文件复用近期属性；目录、符号链接和特殊文件每次查询 Meta，因为内核据目录属性判断搜索与写权限、据特殊文件属性直接打开设备，事后没有 Node 操作可以复核。挂载启用 `default_permissions`，内核做权限刷新时发出的也是无句柄 getattr，Node 无法把它与 stat 区分。因此 Node 记录从近期属性答给内核的 mode、uid 和 gid。open、按路径 truncate 和 link 本来就向 Meta 取当前 inode；若与记录不符，Node 撤销该观察，通知内核作废该 inode 的属性，并以 ESTALE 失败。内核据此重走一次路径并用新属性重新检查权限，正常路径不增加 Meta 调用。
 
 DFS普通I/O沿用cached write-through，不启用writeback。内核目录项TTL（所有类型）与目录属性TTL由
 `dfs_kernel_cache_ttl_ms`决定（默认1000毫秒，0为不缓存），负查找不缓存；**普通文件、符号链接与特殊文件的
