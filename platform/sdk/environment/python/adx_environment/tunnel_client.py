@@ -26,7 +26,7 @@ import ssl
 import threading
 import time
 import uuid
-from typing import Any, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import httpx
@@ -42,6 +42,7 @@ from .tunnel_protocol import (
     DEFAULT_STREAM_WINDOW_FRAMES,
     MAX_V1_BODY_BYTES,
     MIN_STREAM_CHUNK_BYTES,
+    MIN_STREAM_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
     BinaryEnvelope,
     BinaryKind,
@@ -50,9 +51,27 @@ from .tunnel_protocol import (
     validate_max_inflight,
 )
 
+# Inference-wait pause wiring: transparent continuation over the V3
+# protocol pair.  All of it is inert unless the caller enables it.
+from .call_registry import COLLECTING, CallRecord, CallRegistry
+from .inference_wait import DefaultInferenceDetector, InferenceRequestDetector, TunnelRequestInfo
+from .inflight import EnvInflightState
+from .iwp_metrics import IwpMetrics
+from .parking import SOLIDIFIED, ParkingEntry, ParkingRegistry, fingerprint
+from .inference_trigger import InferenceWaitPolicy, InferenceWaitTrigger
+
 logger = logging.getLogger(__name__)
 
 _RECONNECT_DELAY = 1.0
+#: Status poll cadence during self-pause suppression (10–15s).
+_IWP_POLL_INTERVAL = 12.0
+#: Delivery-driven resume attempts before abandoning the self-pause
+#: fail-open (a resume can hit Conflict while an
+#: unknown-outcome pause is still settling, or the control plane flaps).
+_IWP_RESUME_ATTEMPTS = 5
+#: Slice size the deliverer reads from the cache buffer per step; the
+#: emitter re-splits by the negotiated stream chunk anyway.
+_DELIVER_SLICE_BYTES = 256 * 1024
 _PING_INTERVAL = 20.0
 _PING_TIMEOUT = 10.0
 _ROUTE_404_WARNING_THRESHOLD = 5
@@ -149,6 +168,35 @@ def _headers_for_rebuilt_request(headers):
     return [(name, value) for name, value in pairs if name.lower() not in excluded]
 
 
+def _inference_entry(meta: Optional[Dict[str, Any]]) -> Optional[ParkingEntry]:
+    """Return the parked entry carried by request-scoped inference meta, if any.
+
+    The request layer attaches an ``entry`` only for inference calls that
+    found a parking slot; ``None`` covers "not an inference call" and
+    "nothing parked" alike — callers treat both as "no S&F handling".
+    """
+    if meta is None or not meta.get("inference"):
+        return None
+    return meta.get("entry")
+
+
+def _wake_if_already_settled(entry: ParkingEntry, fut: "asyncio.Future") -> bool:
+    """Deliver the terminal response to a late-registered coalesce waiter.
+
+    Registration happens on the waiter task's first step, but the
+    collection may have finished between the scheduling-time state check
+    and that step — the solidify-time wake only resolves futures that
+    were registered by then.  Self-wake with the terminal response
+    (``None`` on the oversize flip, a retryable error for the waiter) so
+    a late waiter never hangs on a wake that already happened.
+    """
+    if entry.response is not None or entry.over_size:
+        if not fut.done():
+            fut.set_result(entry.response)
+        return True
+    return False
+
+
 class _NoCookieJar(http.cookiejar.CookieJar):
     """Keep pooled tunnel requests free of ambient HTTP cookie state."""
 
@@ -213,6 +261,11 @@ class TunnelClient:
         environment_id: Optional[str] = None,
         http_timeout_seconds: Optional[int] = None,
         max_inflight: Optional[int] = None,
+        inference_wait_policy: Optional["InferenceWaitPolicy"] = None,
+        inference_pause: Optional[Callable[[], object]] = None,
+        inference_resume: Optional[Callable[[], object]] = None,
+        inference_status: Optional[Callable[[], str]] = None,
+        inference_detector: Optional[InferenceRequestDetector] = None,
     ):
         if ping_interval <= 0:
             raise ValueError("ping_interval must be greater than zero")
@@ -225,6 +278,32 @@ class TunnelClient:
             _http_timeout_for_tunnel() if http_timeout_seconds is None else httpx.Timeout(http_timeout_seconds)
         )
         self._upstream = upstream
+        # ── inference-wait pause wiring (inert unless all three provided) ──
+        self._iwp_policy = inference_wait_policy
+        self._iwp_pause = inference_pause
+        self._iwp_resume = inference_resume
+        self._iwp_status = inference_status
+        self._iwp_active = not (
+            inference_wait_policy is None
+            or inference_pause is None
+            or inference_resume is None
+        )
+        self._iwp_trigger: Optional[InferenceWaitTrigger] = None
+        self._iwp_registry: Optional[ParkingRegistry] = None
+        self._iwp_inflight: Optional[EnvInflightState] = None
+        self._iwp_metrics: Optional[IwpMetrics] = None
+        # V3 call registry: survives WS sessions so a
+        # checkpoint/restore or jitter drop keeps the delivery bookkeeping.
+        self._iwp_calls: Optional[CallRegistry] = None
+        # Last session's negotiated protocol version (readable from outside
+        # the proxy loop for the session-edge reset decision).
+        self._negotiated_protocol_version = 1
+        # Pluggable detector at the wiring level; None means the default
+        # OpenAI/Anthropic union detector.
+        self._iwp_detector: Optional[InferenceRequestDetector] = inference_detector
+        # Session-scoped per-request wiring state; cleared on every WS drop
+        # together with the in-flight tracker (session edge).
+        self._request_meta: Dict[str, Dict[str, Any]] = {}
         self._token = token
         self._environment_id = environment_id
         self._ping_interval = ping_interval
@@ -328,6 +407,10 @@ class TunnelClient:
             # closes the WebSocket above, letting _connect_loop exit cleanly.
             self._loop.call_soon_threadsafe(self._loop.stop)
             self._thread.join(timeout=2)
+        if self._iwp_calls is not None:
+            # The client session ends here: drop the call bookkeeping (the
+            # parking cache itself follows the environment lifecycle).
+            self._iwp_calls.clear()
 
     @contextlib.contextmanager
     def checkpoint_inflight(self):
@@ -418,7 +501,62 @@ class TunnelClient:
             trust_env=False,
             cookies=_NoCookieJar(),
         )
+        if self._iwp_active:
+            # Wire the trigger once its loop exists: the
+            # pause worker thread hops results back onto this loop.
+            self._iwp_registry = ParkingRegistry()
+            self._iwp_inflight = EnvInflightState()
+            self._iwp_metrics = IwpMetrics()
+            rescue_window = (
+                self._iwp_policy.rescue_window_seconds
+                if self._iwp_policy is not None
+                else 300.0
+            )
+            self._iwp_calls = CallRegistry(
+                self._iwp_registry,
+                metrics=self._iwp_metrics,
+                rescue_window_seconds=rescue_window,
+            )
+            self._iwp_trigger = InferenceWaitTrigger(
+                env_id=self._environment_id or "tunnel",
+                inflight=self._iwp_inflight,
+                parking=self._iwp_registry,
+                pause_callable=self._iwp_pause,
+                loop=asyncio.get_running_loop(),
+                policy=self._iwp_policy,
+                metrics=self._iwp_metrics,
+            )
+            self._iwp_inflight.set_event_handler(self._iwp_trigger.on_inflight_event)
         while not self._stopping.is_set():
+            # ── reconnect suppression ─────────────────────────────────────
+            # While the trigger considers itself paused, dialing this paused
+            # env would wake it (every dial of a paused env triggers
+            # EnsureRunning on the platform).  Poll the control-plane state
+            # instead; either the delivery-driven resume or an external
+            # resume observed here clears the self-pause and lets us dial.
+            if self._iwp_active and self._iwp_trigger is not None and self._iwp_trigger.in_self_pause:
+                while (
+                    not self._stopping.is_set()
+                    and self._iwp_trigger.in_self_pause
+                ):
+                    state = ""
+                    if self._iwp_status is not None:
+                        try:
+                            state = str(
+                                await asyncio.get_running_loop().run_in_executor(
+                                    None, self._iwp_status
+                                )
+                            ).lower()
+                        except Exception:
+                            state = ""
+                    if state == "running":
+                        # External resume: adopt it and reconnect.
+                        self._iwp_trigger.exit_self_pause()
+                        break
+                    await asyncio.sleep(_IWP_POLL_INTERVAL)
+                if self._stopping.is_set():
+                    await self._close_shared_http_client()
+                    return
             connected_at = None
             try:
                 _extra_headers = {}
@@ -460,6 +598,7 @@ class TunnelClient:
                                 max_ws_message_size=self._max_ws_message_size,
                                 resumable=True,
                                 session_id=self._session_id,
+                                call_registry=self._iwp_active,
                             )
                         )
                     )
@@ -478,6 +617,32 @@ class TunnelClient:
                             _reset_response_flow(response_state)
                         self._ws = None
                         self._connected.clear()
+                        # Session edge: all in-flight state is
+                        # scoped to this WS session; waiting responsibility for
+                        # anything still upstream transfers to the parking
+                        # registry (fingerprint).  Harness retries re-register.
+                        if self._iwp_active and self._iwp_inflight is not None:
+                            self._iwp_inflight.reset_session()
+                            if (
+                                self._negotiated_protocol_version >= 3
+                                and self._iwp_calls is not None
+                            ):
+                                # v3 continuation: calls survive the drop —
+                                # restore their age clocks so a jitter
+                                # reconnect cannot erase the trigger's age
+                                # condition for a live collection (solidified
+                                # records need no tracker entry: their
+                                # accounting calls are idempotent no-ops).
+                                for record in list(self._iwp_calls.iter_collecting()):
+                                    self._iwp_inflight.restore_inference(
+                                        record.call_id, record.registered_at
+                                    )
+                            self._request_meta.clear()
+                            if self._iwp_metrics is not None:
+                                if self._iwp_trigger is not None and self._iwp_trigger.in_self_pause:
+                                    self._iwp_metrics.incr("session_reset_quiesce")
+                                else:
+                                    self._iwp_metrics.incr("session_reset_jitter")
                     if self._stopping.is_set():
                         await self._close_shared_http_client()
                         return
@@ -582,10 +747,29 @@ class TunnelClient:
         stream_requests: dict[str, dict[str, Any]] = resume_state["stream_requests"]
         response_credits: dict[str, dict[str, Any]] = resume_state["response_credits"]
         terminated_streams: dict[str, float] = resume_state["terminated_streams"]
+        # ── inference-wait wiring (inert when disabled) ──────────────────────
+        iwp = self._iwp_active and self._iwp_registry is not None
+        iwp_registry = self._iwp_registry if iwp else None
+        iwp_tracker = self._iwp_inflight if iwp else None
+        iwp_trigger = self._iwp_trigger if iwp else None
+        iwp_calls = self._iwp_calls if iwp else None
+        request_meta = self._request_meta  # session-scoped; cleared per WS drop
+        iwp_metrics = self._iwp_metrics
+        detector: InferenceRequestDetector = (
+            self._iwp_detector
+            if self._iwp_detector is not None
+            else DefaultInferenceDetector()
+        )
+        iwp_resume_lock = asyncio.Lock()
         pong_received = asyncio.Event()
         pending_ping_id: str | None = None
         heartbeat_timed_out = asyncio.Event()
         negotiated_protocol_version = 1
+        # v3 transparent continuation engages per session once both sides
+        # negotiate protocol >= 3 (an old execd pair keeps the
+        # v1 store-and-forward semantics; records are only created — and the
+        # v2 delivery paths only taken — under continuation).
+        continuation = False
         negotiated_stream_chunk = self._max_stream_chunk
         negotiated_max_inflight = self._max_inflight
         negotiated_stream_window = self._stream_window_frames
@@ -765,15 +949,70 @@ class TunnelClient:
                 if state["resume_task"] is asyncio.current_task():
                     state["resume_task"] = None
 
-        async def send_streaming_response(
+        async def finish_response(rid: str, state: dict) -> None:
+            # Mark the stream ended and flush the end frame on the current
+            # connection.  A dead connection leaves the frame to the replay
+            # worker (resume_response re-sends it after the unacked body).
+            async with state["send_lock"]:
+                state["ended"] = True
+                connection = state["connection"]
+                if connection is not None and state["ready"].is_set():
+                    await send_response_message(
+                        state, connection, json.dumps({"type": "http_resp_end", "id": rid})
+                    )
+
+        async def emit_response_chunk(
+            rid: str,
+            state: dict,
+            payload: bytes,
+        ) -> None:
+            """Flow-controlled emission of one delivery chunk.
+
+            Offset accounting is serialized by the state's send lock so
+            concurrent emitters (delivery, replay) cannot interleave
+            offsets.  The chunk's own splitting and the unacked
+            bookkeeping match the single-writer path exactly.  Each chunk
+            is sent on the connection its credit was acquired for; a
+            mid-stream reconnect re-acquires instead of writing to the
+            dead socket, and a dropped stream (Cancel) propagates.
+            """
+            for offset in range(0, len(payload), negotiated_stream_chunk):
+                chunk = payload[offset:offset + negotiated_stream_chunk]
+                while True:
+                    connection = await acquire_response_credit(rid, state)
+                    async with state["send_lock"]:
+                        if state["connection"] is not connection or not state["ready"].is_set():
+                            continue
+                        chunk_offset = state["next_offset"]
+                        state["next_offset"] += len(chunk)
+                        state["emitted"] += len(chunk)
+                        if state["emitted"] > negotiated_max_body_size:
+                            raise ProtocolError("response body exceeds tunnel limit")
+                        state["unacked"].append((chunk_offset, chunk))
+                        message = BinaryEnvelope(
+                            request_id=rid,
+                            kind=BinaryKind.HTTP_RESPONSE_DATA,
+                            payload=chunk,
+                            offset=chunk_offset,
+                        ).encode(negotiated_stream_chunk)
+                        await send_response_message(state, connection, message)
+                        break
+
+        async def start_passthrough(
             rid: str,
             resp: httpx.Response,
-            body_expected: bool,
             legacy_headers: bool = False,
-        ) -> None:
+            record: Optional[CallRecord] = None,
+            defer_begin: bool = False,
+        ) -> dict:
+            """Begin the V2 chunked delivery path and mark delivery started.
+
+            For a streaming call this is the *early begin*: called the moment
+            upstream response headers arrive so the harness's first read
+            completes and its budget resets — long before any body byte
+            exists.
+            """
             response_headers, content_length = response_metadata(resp, legacy_headers)
-            if body_expected and content_length is not None and content_length > negotiated_max_body_size:
-                raise ProtocolError("response body exceeds tunnel limit")
             credit_queue: asyncio.Queue = asyncio.Queue(maxsize=negotiated_stream_window)
             response_ready = asyncio.Event()
             response_ready.set()
@@ -784,10 +1023,11 @@ class TunnelClient:
                 "headers": response_headers,
                 "content_length": content_length,
             }
-            response_state = {
+            state = {
                 "credits": credit_queue,
                 "unacked": [],
                 "next_offset": 0,
+                "emitted": 0,
                 "ready": response_ready,
                 "changed": asyncio.Event(),
                 "connection": self._ws or ws,
@@ -796,46 +1036,293 @@ class TunnelClient:
                 "ended": False,
                 "begin_frame": begin_frame,
             }
-            response_credits[rid] = response_state
-            try:
-                await send_frame(begin_frame)
-                response_size = 0
-                async for raw_chunk in resp.aiter_raw():
-                    response_size += len(raw_chunk)
-                    if response_size > negotiated_max_body_size:
-                        raise ProtocolError("response body exceeds tunnel limit")
-                    for offset in range(0, len(raw_chunk), negotiated_stream_chunk):
-                        chunk_end = offset + negotiated_stream_chunk
-                        chunk = raw_chunk[offset:chunk_end]
-                        while True:
-                            connection = await acquire_response_credit(rid, response_state)
-                            async with response_state["send_lock"]:
-                                if response_state["connection"] is not connection or not response_ready.is_set():
-                                    continue
-                                chunk_offset = response_state["next_offset"]
-                                response_state["next_offset"] += len(chunk)
-                                response_state["unacked"].append((chunk_offset, chunk))
-                                message = BinaryEnvelope(
-                                    request_id=rid, kind=BinaryKind.HTTP_RESPONSE_DATA,
-                                    payload=chunk, offset=chunk_offset,
-                                ).encode(negotiated_stream_chunk)
-                                await send_response_message(response_state, connection, message)
-                                break
-                if body_expected and content_length is not None and response_size != content_length:
-                    raise ProtocolError("response content length mismatch")
-                async with response_state["send_lock"]:
-                    response_state["ended"] = True
-                    connection = response_state["connection"]
-                    if connection is not None and response_ready.is_set():
-                        await send_response_message(
-                            response_state, connection, json.dumps({"type": "http_resp_end", "id": rid}),
-                        )
-            finally:
-                if not response_state["ended"] and response_credits.get(rid) is response_state:
-                    response_credits.pop(rid, None)
-                    _close_response_flow(response_state)
+            response_credits[rid] = state
+            if record is not None:
+                record.response_state = state
+                record.delivery_started = True
+            if defer_begin:
+                # The begin rides the delivery leg (R2-1): upstream
+                # collection must not wait on the tunnel — a self-paused
+                # environment suppresses the reconnect this send would
+                # wait for, while the collection terminal state is what
+                # drives that resume in the first place.  The caller's
+                # deliverer sends the begin as its first step.
+                return state
+            await send_frame(begin_frame)
+            if iwp and (record is not None or request_meta.get(rid, {}).get("inference")):
+                iwp_tracker.mark_delivered(rid)
+            return state
 
-        async def build_http_resp_frame(client, frame: dict) -> dict | None:
+        async def collect_and_deliver(
+            rid: str,
+            resp: httpx.Response,
+            body_expected: bool,
+            legacy_headers: bool,
+            record: CallRecord,
+        ) -> None:
+            """Collect-then-deliver path for one inference call.
+
+            The parking buffer keeps the exact upstream byte sequence
+            (byte-faithful cache for the rescue layer and verification).
+            Delivery is live (early begin, chunks as they arrive), so a
+            freeze slices the stream and the post-resume flush continues
+            it by offset.
+
+            Structure (smoke-test lesson): the collection loop NEVER awaits
+            delivery — a dedicated deliverer task reads the cache buffer as
+            it grows and absorbs all flow-control blocking.  Otherwise the
+            emission gate (dead tunnel during a freeze) stalls the
+            collection, the solidify never lands and the delivery-driven
+            resume deadlocks.  After the oversize flip the collect side may
+            block again: the flip itself drives the resume, so the tunnel
+            is coming back.
+            """
+            state = await start_passthrough(rid, resp, legacy_headers, record, defer_begin=True)
+            buf = record.entry.open_buffer()
+            progress = asyncio.Event()
+            done = False
+            flipped = False
+            # Post-flip spill: bounded, because the flip drove the resume so
+            # the deliverer is guaranteed to drain eventually.
+            spill: asyncio.Queue = asyncio.Queue(maxsize=64)
+
+            async def deliverer() -> None:
+                # The begin rides the delivery leg (R2-1): collection must
+                # never wait on the tunnel, so the deferred begin is sent
+                # here — it may block on the reconnect while the
+                # environment is self-paused, and that is exactly where
+                # flow-control blocking belongs.
+                await send_frame(state["begin_frame"])
+                if iwp and (record is not None or request_meta.get(rid, {}).get("inference")):
+                    iwp_tracker.mark_delivered(rid)
+                read_pos = 0
+                while True:
+                    progress.clear()
+                    if read_pos < len(buf):
+                        chunk = bytes(buf[read_pos:read_pos + _DELIVER_SLICE_BYTES])
+                        read_pos += len(chunk)
+                        await emit_response_chunk(rid, state, chunk)
+                    elif flipped and not spill.empty():
+                        chunk = await spill.get()
+                        spill.task_done()
+                        await emit_response_chunk(rid, state, chunk)
+                    elif done:
+                        break
+                    else:
+                        await progress.wait()
+                content_length = state["begin_frame"]["content_length"]
+                if (
+                    body_expected
+                    and content_length is not None
+                    and state["emitted"] != content_length
+                ):
+                    raise ProtocolError("response content length mismatch")
+                await finish_response(rid, state)
+
+            delivery_task = asyncio.create_task(deliverer())
+            try:
+                async for raw_chunk in resp.aiter_raw():
+                    if not record.entry.over_size:
+                        if len(buf) + len(raw_chunk) > iwp_registry.single_response_limit:
+                            # Stop caching, keep delivering live.  The
+                            # call loses its rescue value but not its stream;
+                            # drive the resume now so the post-flip backpressure
+                            # cannot deadlock.
+                            iwp_registry.mark_over_size(record.entry)
+                            iwp_metrics.incr("rescue_d12_rejected")
+                            # Coalesced waiters cannot be served from a cache
+                            # that will never complete: release them (the
+                            # None sentinel makes each retry re-execute the
+                            # upstream) and drop the entry so later retries
+                            # miss instead of waiting forever.
+                            wake_parked_waiters(record.entry)
+                            iwp_registry.consume(record.fingerprint)
+                            flipped = True
+                            # The boundary chunk itself must reach the spill
+                            # (R2-3): it cannot enter the cache (it crossed
+                            # the ceiling) and no later branch sees it —
+                            # dropping it silently truncated unknown-length
+                            # responses and failed the length check on
+                            # declared ones.
+                            await spill.put(raw_chunk)
+                            progress.set()
+                            if iwp_trigger is not None and iwp_trigger.in_self_pause:
+                                await drive_self_resume()
+                        else:
+                            buf.extend(raw_chunk)
+                            progress.set()
+                    elif flipped:
+                        await spill.put(raw_chunk)
+                        progress.set()
+                done = True
+                progress.set()
+                if not record.entry.over_size:
+                    # Cache ledger complete: the exact upstream byte
+                    # sequence, available to the rescue layer and the
+                    # byte-fidelity assertion.
+                    begin_headers = state["begin_frame"]["headers"]
+                    if isinstance(begin_headers, dict):
+                        begin_headers = list(begin_headers.items())
+                    iwp_registry.solidify(
+                        record.fingerprint,
+                        resp.status_code,
+                        tuple(begin_headers),
+                        bytes(buf),
+                    )
+                    iwp_calls.mark_solidified(record)
+                    wake_parked_waiters(record.entry)
+                else:
+                    # Collection terminal without a cache: the record
+                    # still needs a sweep anchor and a settled lifecycle.
+                    iwp_calls.mark_solidified(record)
+                # The inference WAIT is over at collection end — retire the
+                # age clock BEFORE driving the resume, else the exit-
+                # self-pause evaluation sees the restored entry still
+                # age-eligible and immediately re-pauses the environment
+                # the delivery-driven resume just brought back (smoke test).
+                iwp_tracker.complete_inference(rid)
+                if iwp_trigger is not None and iwp_trigger.in_self_pause:
+                    # Terminal state reached: drive the resume so the
+                    # deliverer's queued chunks and end frame flush.
+                    await drive_self_resume()
+                await delivery_task
+            finally:
+                if not delivery_task.done():
+                    delivery_task.cancel()
+                    await asyncio.gather(delivery_task, return_exceptions=True)
+                if not state["ended"] and response_credits.get(rid) is state:
+                    # A producer that died mid-stream releases its response
+                    # state so a later window frame cannot resurrect a dead
+                    # stream (unblock stream recovery).
+                    response_credits.pop(rid, None)
+                    _close_response_flow(state)
+                request_meta.pop(rid, None)
+                # v3 completion is registry-keyed and survives session
+                # edges; the tracker call is idempotent either way.
+                iwp_tracker.complete_inference(rid)
+
+        async def send_streaming_response(
+            rid: str,
+            resp: httpx.Response,
+            body_expected: bool,
+            legacy_headers: bool = False,
+            sf_meta: Optional[dict] = None,
+        ) -> None:
+            response_headers, content_length = response_metadata(resp, legacy_headers)
+            if body_expected and content_length is not None and content_length > negotiated_max_body_size:
+                raise ProtocolError("response body exceeds tunnel limit")
+            # ── collect-then-deliver for inference calls ────────────────────
+            # Only under a V3 pair; the v1 store-and-forward below stays the
+            # degraded mode for old execd peers.
+            sf_record = sf_meta.get("record") if sf_meta is not None else None
+            if iwp and continuation and sf_record is not None:
+                await collect_and_deliver(
+                    rid, resp, body_expected, legacy_headers, sf_record
+                )
+                return
+            # ── store-and-forward for inference streams ──────────────────────
+            # sf_meta rides with the request task (request-scoped): it survives
+            # a WS-generation drop so the solidify still lands in the registry.
+            sf_entry = None
+            candidate = _inference_entry(sf_meta) if iwp else None
+            if candidate is not None and candidate.state != SOLIDIFIED and not candidate.over_size:
+                sf_entry = candidate
+            # httpx allows aiter_raw() to be consumed exactly once
+            # (is_stream_consumed guard): the oversize fallback must keep
+            # draining the SAME iteration.  Re-entering the stream raises
+            # StreamConsumed, which used to lose the whole response at the
+            # S&F → pass-through boundary.
+            passthrough: Optional[dict] = None
+            try:
+                if sf_entry is not None:
+                    buf = sf_entry.open_buffer()
+                    oversize = False
+                    async for raw_chunk in resp.aiter_raw():
+                        if oversize:
+                            await emit_response_chunk(rid, passthrough, raw_chunk)
+                            continue
+                        if len(buf) + len(raw_chunk) > negotiated_max_body_size:
+                            raise ProtocolError("response body exceeds tunnel limit")
+                        if len(buf) + len(raw_chunk) > iwp_registry.single_response_limit:
+                            # Exceed the per-response ceiling → mark
+                            # non-candidate and switch to live pass-through
+                            # inside THIS stream iteration.  The boundary chunk
+                            # is already consumed from the stream and is emitted
+                            # instead of buffered.
+                            iwp_registry.mark_over_size(sf_entry)
+                            # Release coalesced waiters with the None sentinel
+                            # (they re-execute upstream) and drop the entry so
+                            # later retries miss instead of waiting forever.
+                            wake_parked_waiters(sf_entry)
+                            iwp_registry.consume(sf_entry.fingerprint)
+                            sf_meta["over_size"] = True
+                            oversize = True
+                            # Fail-open: an over-limit
+                            # response cannot drain through a suppressed
+                            # tunnel — pass-through would block on the
+                            # reconnect gate before reaching a terminal state,
+                            # so nothing could ever drive the resume.  Drive it
+                            # here and give up this round's pause benefit
+                            # instead.
+                            if iwp_trigger is not None and iwp_trigger.in_self_pause:
+                                await drive_self_resume()
+                            passthrough = await start_passthrough(rid, resp, legacy_headers)
+                            if buf:
+                                await emit_response_chunk(rid, passthrough, bytes(buf))
+                            await emit_response_chunk(rid, passthrough, raw_chunk)
+                            continue
+                        buf.extend(raw_chunk)
+                    if not oversize:
+                        # Stream complete: solidify the exact original SSE byte
+                        # sequence; the harness receives it as one whole replay
+                        # (either the full stream or zero bytes).
+                        iwp_registry.solidify(sf_entry.fingerprint, resp.status_code, response_headers, bytes(buf))
+                        wake_parked_waiters(sf_entry)
+                        try:
+                            await deliver_parked(rid, sf_entry)
+                        finally:
+                            request_meta.pop(rid, None)
+                            iwp_tracker.complete_inference(rid)
+                        return
+                else:
+                    passthrough = await start_passthrough(rid, resp, legacy_headers)
+                    async for raw_chunk in resp.aiter_raw():
+                        await emit_response_chunk(rid, passthrough, raw_chunk)
+                if passthrough is None:
+                    return
+                if (
+                    body_expected
+                    and content_length is not None
+                    and passthrough["emitted"] != content_length
+                ):
+                    raise ProtocolError("response content length mismatch")
+                await finish_response(rid, passthrough)
+                # Pass-through completion: non-inference requests, or the
+                # oversize fallback above (no solidified replay for those).
+                if iwp:
+                    done_marker = request_meta.pop(rid, None)
+                    if sf_meta is not None and sf_meta.get("inference"):
+                        # Oversize entries hold no replay value; free their
+                        # bytes regardless of the generation surviving.
+                        if sf_meta.get("over_size") and sf_meta.get("fp") is not None:
+                            iwp_registry.consume(sf_meta["fp"])
+                        if done_marker is not None:
+                            iwp_tracker.complete_inference(rid)
+                    elif done_marker is not None:
+                        iwp_tracker.non_inflight_decrement()
+            finally:
+                if (
+                    passthrough is not None
+                    and not passthrough["ended"]
+                    and response_credits.get(rid) is passthrough
+                ):
+                    # A producer that died mid-stream releases its response
+                    # state so a later window frame cannot resurrect a dead
+                    # stream (unblock stream recovery).
+                    response_credits.pop(rid, None)
+                    _close_response_flow(passthrough)
+
+        async def build_http_resp_frame(client, frame: dict, meta: Optional[dict] = None) -> dict | None:
             rid = frame.get("id", "")
             method = frame.get("method", "GET")
             path = frame.get("path", "/")
@@ -856,22 +1343,33 @@ class TunnelClient:
                     response_headers, content_length = response_metadata(resp, legacy_headers)
                     response_body_limit = (
                         negotiated_max_body_size
-                        if negotiated_protocol_version >= PROTOCOL_VERSION
+                        if negotiated_protocol_version >= MIN_STREAM_PROTOCOL_VERSION
                         else min(negotiated_max_body_size, MAX_V1_BODY_BYTES)
                     )
                     if content_length is not None and content_length > response_body_limit:
                         raise ProtocolError("response body requires tunnel protocol V2")
-                    if negotiated_protocol_version >= PROTOCOL_VERSION and (
+                    if negotiated_protocol_version >= MIN_STREAM_PROTOCOL_VERSION and (
                         content_length is None or content_length > self._fast_path_body_bytes
                     ):
                         body_expected = method.upper() != "HEAD" and not (
                             100 <= resp.status_code < 200 or resp.status_code in (204, 304)
                         )
-                        await send_streaming_response(rid, resp, body_expected, legacy_headers)
+                        await send_streaming_response(rid, resp, body_expected, legacy_headers, meta)
                         return None
                     raw_body = b"".join([chunk async for chunk in resp.aiter_raw()])
                     if len(raw_body) > response_body_limit:
                         raise ProtocolError("response body exceeds tunnel limit")
+                # Inference: solidify BEFORE delivery so a pause between now
+                # and the send still leaves a replayable entry; the
+                # meta rides with the task (request-scoped) so it survives a
+                # WS-generation drop and the harness retry replays the entry.
+                parked_entry = _inference_entry(meta) if iwp else None
+                if parked_entry is not None:
+                    iwp_registry.solidify(meta["fp"], resp.status_code, response_headers, raw_body)
+                    record = meta.get("record")
+                    if record is not None:
+                        iwp_calls.mark_solidified(record)
+                    wake_parked_waiters(parked_entry)
                 return {
                     "type": "http_resp",
                     "id": rid,
@@ -885,6 +1383,21 @@ class TunnelClient:
                 else:
                     logger.debug("tunnel http_req upstream error: %s", e)
                 message = f"{type(e).__name__}: {e}" if isinstance(e, httpx.TimeoutException) else str(e)
+                # Inference: upstream errors are terminal states too —
+                # park the error so a matching retry replays it instead of
+                # re-billing the upstream call.
+                error_entry = _inference_entry(meta) if iwp else None
+                if error_entry is not None:
+                    record = meta.get("record")
+                    if record is None or record.solidified_at is None:
+                        # A collect path that already solidified its cache
+                        # must not be overwritten by the error terminal.
+                        iwp_registry.solidify(meta["fp"], 0, (), str(e).encode("utf-8"))
+                        if record is not None:
+                            # The record left the collecting state even on the
+                            # error terminal (its sweep anchor is the window).
+                            iwp_calls.mark_solidified(record)
+                    wake_parked_waiters(error_entry)
                 return {"type": "error", "id": rid, "message": message}
 
         async def stream_http_response(
@@ -957,11 +1470,340 @@ class TunnelClient:
             finally:
                 stream_requests.pop(rid, None)
                 remember_terminated(rid)
+                if iwp and request_meta.pop(rid, None) is not None:
+                    iwp_tracker.non_inflight_decrement()
 
-        async def await_and_send(rid: str, task) -> None:
+        async def await_and_send(rid: str, task, meta: Optional[dict] = None) -> None:
             frame = await task
+            record = meta.get("record") if (iwp and meta is not None) else None
+            if iwp and meta is not None and meta.get("inference"):
+                # Retire the inference age BEFORE driving the resume (R2-2):
+                # the resume tail re-evaluates synchronously (exit_self_pause),
+                # and this call's wait is factually over — a ledger entry
+                # still registered there would immediately re-pause the
+                # environment the resume just brought back (the streaming
+                # collect path already retires the age first).  Unconditional
+                # and idempotent: completion is registry-keyed, and when the
+                # session already reset the ledger was cleared anyway (the
+                # call below is then a no-op).
+                iwp_tracker.complete_inference(rid)
             if frame is not None:
+                if record is not None:
+                    record.delivery_started = True
+                if iwp and meta is not None and meta.get("inference"):
+                    iwp_tracker.mark_delivered(rid)
+                    if iwp_trigger is not None and iwp_trigger.in_self_pause:
+                        # Upstream reached a terminal state while our own pause
+                        # holds the tunnel: drive the resume BEFORE the send —
+                        # send_frame blocks on the reconnect that the
+                        # suppression gate is holding back.
+                        await drive_self_resume()
                 await send_frame(frame)
+            if not iwp or meta is None:
+                return
+            # Exactly-once completion: the session-scoped marker is read
+            # AFTER the send — send_frame blocking on the reconnect is the
+            # session-state synchronization point (a WS death during the
+            # send resets the session and clears the marker).  Dropped-
+            # generation requests keep their parked entry for the harness
+            # retry to replay (the own-rid send went to a dead rid).
+            marker = request_meta.pop(rid, None)
+            if meta.get("inference"):
+                if record is None and marker is not None:
+                    if frame is not None and meta.get("fp") is not None:
+                        # Fully successful single-frame delivery on a live
+                        # session: consume the solidified entry.
+                        iwp_registry.consume(meta["fp"])
+            elif marker is not None:
+                iwp_tracker.non_inflight_decrement()
+
+        # ── inference-wait helpers ────────────────────────────────────────────
+
+        async def drive_self_resume() -> None:
+            """投递驱动 resume.
+
+            Called once an inference response reached a terminal state.
+            Waits for our own pause() to return first (EnsureRunning
+            rejects Pausing), then resumes on a worker thread and clears the
+            self-pause so the reconnect suppression ends and the harness
+            retry can arrive.
+
+            A failed resume attempt retries at the suppression-poll cadence
+            cadence: the environment may still be settling
+            an unknown-outcome pause (Pausing → Conflict) or the control
+            plane may flap.  One failed attempt used to deadlock the
+            delivery permanently; after ``_IWP_RESUME_ATTEMPTS`` failures
+            the self-pause is abandoned fail-open — the reconnect dial
+            then reconciles the environment through EnsureRunning.
+            """
+            if iwp_trigger is None:
+                return
+            async with iwp_resume_lock:
+                if not iwp_trigger.in_self_pause:
+                    return
+                while (
+                    iwp_trigger.pause_in_flight
+                    and not self._stopping.is_set()
+                ):
+                    await asyncio.sleep(0.5)
+                if self._stopping.is_set():
+                    return
+                for _ in range(_IWP_RESUME_ATTEMPTS):
+                    try:
+                        await asyncio.get_running_loop().run_in_executor(
+                            None, self._iwp_resume
+                        )
+                    except Exception:
+                        logger.debug(
+                            "iwp delivery-driven resume failed; retrying", exc_info=True
+                        )
+                        if self._stopping.is_set():
+                            return
+                        await asyncio.sleep(_IWP_POLL_INTERVAL)
+                        continue
+                    iwp_trigger.exit_self_pause()
+                    return
+                if iwp_trigger.in_self_pause:
+                    iwp_metrics.incr("resume_abandoned")
+                    logger.warning(
+                        "iwp resume abandoned after %d attempts; releasing the "
+                        "self-pause so the reconnect dial reconciles the "
+                        "environment state",
+                        _IWP_RESUME_ATTEMPTS,
+                    )
+                    iwp_trigger.exit_self_pause()
+
+        async def send_solidified(rid: str, resp, record: Optional[CallRecord] = None) -> bool:
+            """Send one solidified response for ``rid``; True when fully sent.
+
+            Uses the single-frame fast path for small bodies and the V2
+            flow-controlled streaming protocol otherwise; a status of 0
+            replays the recorded upstream error verbatim (errors are
+            delivered too).  With a v3 record the delivery links back to it
+            (settlement by call_ack; a later announce can repair a lost
+            begin through ``record.response_state``).
+            """
+            try:
+                if resp.status == 0:
+                    if record is not None:
+                        record.delivery_started = True
+                    await send_frame(
+                        {
+                            "type": "error",
+                            "id": rid,
+                            "message": resp.body.decode("utf-8", "replace"),
+                        }
+                    )
+                    iwp_tracker.mark_delivered(rid)
+                    return True
+                if len(resp.body) <= self._fast_path_body_bytes:
+                    if record is not None:
+                        record.delivery_started = True
+                    await send_frame(
+                        {
+                            "type": "http_resp",
+                            "id": rid,
+                            "status": resp.status,
+                            "headers": list(resp.headers),
+                            "body": base64.b64encode(resp.body).decode("ascii"),
+                        }
+                    )
+                    iwp_tracker.mark_delivered(rid)
+                    return True
+                credit_queue: asyncio.Queue = asyncio.Queue(
+                    maxsize=negotiated_stream_window
+                )
+                response_ready = asyncio.Event()
+                response_ready.set()
+                begin_frame = {
+                    "type": "http_resp_begin",
+                    "id": rid,
+                    "status": resp.status,
+                    "headers": list(resp.headers),
+                    "content_length": len(resp.body),
+                }
+                response_state = {
+                    "credits": credit_queue,
+                    "unacked": [],
+                    "next_offset": 0,
+                    "emitted": 0,
+                    "ready": response_ready,
+                    "changed": asyncio.Event(),
+                    "connection": self._ws or ws,
+                    "resume_task": None,
+                    "send_lock": asyncio.Lock(),
+                    "ended": False,
+                    "begin_frame": begin_frame,
+                }
+                response_credits[rid] = response_state
+                if record is not None:
+                    record.response_state = response_state
+                    record.delivery_started = True
+                try:
+                    await send_frame(begin_frame)
+                    iwp_tracker.mark_delivered(rid)
+                    await emit_response_chunk(rid, response_state, bytes(resp.body))
+                    await finish_response(rid, response_state)
+                finally:
+                    if not response_state["ended"] and response_credits.get(rid) is response_state:
+                        response_credits.pop(rid, None)
+                        _close_response_flow(response_state)
+                return True
+            except (ws_exc.ConnectionClosed, asyncio.CancelledError):
+                # Delivery not fully successful: the entry stays parked and
+                # the next matching retry replays it.
+                return False
+
+        def wake_parked_waiters(entry) -> None:
+            for waiter in entry.waiters:
+                fut = waiter
+                if isinstance(fut, asyncio.Future) and not fut.done():
+                    fut.set_result(entry.response)
+
+        async def replay_solidified(rid: str, entry, record: Optional[CallRecord] = None) -> None:
+            """Fingerprint hit on a solidified entry: replay, no upstream call.
+
+            V3 (rescue layer): the retry's own call_id settles through
+            its record — consumption waits for the per-call ACK, not the
+            send."""
+            iwp_metrics.incr("hit_solidified")
+            iwp_tracker.register_inference(rid)
+            try:
+                ok = await send_solidified(rid, entry.response, record)
+            finally:
+                iwp_tracker.complete_inference(rid)
+            if record is None:
+                if ok:
+                    iwp_registry.consume(entry.fingerprint)
+                else:
+                    iwp_metrics.incr("delivery_failed")
+
+        async def coalesce_wait(rid: str, entry, record: Optional[CallRecord] = None) -> None:
+            """Fingerprint hit on an in-progress entry: join the same upstream
+            call (merged wait: the upstream executes once, both
+            call ids deliver independently)."""
+            fut: asyncio.Future = asyncio.get_running_loop().create_future()
+            waiter_id = entry.add_waiter(fut)
+            iwp_metrics.incr("coalesce_waiter")
+            iwp_tracker.register_inference(rid)
+            # Lost-wake guard: the collection may have completed between the
+            # scheduling-time state check and this task's first step; the
+            # solidify-time wake only resolved futures registered by then.
+            _wake_if_already_settled(entry, fut)
+            try:
+                response = await fut
+            except asyncio.CancelledError:
+                entry.remove_waiter(waiter_id)
+                iwp_tracker.complete_inference(rid)
+                raise
+            entry.remove_waiter(waiter_id)
+            if response is None:
+                # The entry lost its cache mid-flight (oversize): the
+                # retry must re-execute upstream — report a retryable
+                # error instead of hanging the harness connection.
+                try:
+                    await send_frame(
+                        {
+                            "type": "error",
+                            "id": rid,
+                            "message": "parked response exceeded the memory ceiling",
+                        }
+                    )
+                except (ws_exc.ConnectionClosed, asyncio.CancelledError):
+                    iwp_metrics.incr("delivery_failed")
+                finally:
+                    iwp_tracker.complete_inference(rid)
+                    if record is not None:
+                        iwp_calls.settle(rid, False)
+                return
+            try:
+                ok = await send_solidified(rid, response, record)
+            finally:
+                iwp_tracker.complete_inference(rid)
+            if record is None:
+                if ok:
+                    iwp_registry.consume(entry.fingerprint)
+                else:
+                    iwp_metrics.incr("delivery_failed")
+
+        async def resume_delivery(call_id: str, record: CallRecord) -> None:
+            """Announce-driven delivery for one call.
+
+            ``pending_calls`` lists the calls that are still waiting on the
+            execd side after a restore (no response metadata consumed yet).
+            The delivery legs themselves already self-heal across reconnects
+            (deferred sends flush once the tunnel is back, and the session
+            rebind windows resume streamed bodies); this repair covers the
+            cases where the *begin* was lost with the dead connection — a
+            re-sent begin is idempotent on execd (a pending entry is
+            re-established, an already-consumed one is ignored) — or where a
+            solidified response never started flowing, which gets a fresh
+            full delivery.
+            """
+            if record.response_state is not None:
+                # The streaming begin may have been lost with the dead
+                # connection: re-send it.  If the stream was already
+                # established, execd ignores the duplicate begin and the
+                # rebind windows keep driving the body.
+                await send_frame(record.response_state["begin_frame"])
+                return
+            if record.delivery_started:
+                # A single-frame response is already en route; a loss is
+                # caught by execd's re-armed deadline (504) → harness retry
+                # → fingerprint replay.  Do not duplicate it here.
+                return
+            if record.entry.response is None:
+                # Still collecting upstream: the collection task sends its
+                # own begin the moment headers arrive (deferred sends
+                # self-heal); nothing to do now.
+                return
+            ok = await send_solidified(call_id, record.entry.response, record)
+            if not ok:
+                iwp_metrics.incr("delivery_failed")
+
+        async def deliver_parked(rid: str, entry) -> None:
+            """S&F completion for the request's own rid.
+
+            If the WS session dropped while the stream buffered (the self-
+            pause case), the own-rid client is gone — the harness retry
+            delivers via the fingerprint hit — so only the resume is driven.
+            """
+            if iwp_trigger is not None and iwp_trigger.in_self_pause:
+                await drive_self_resume()
+            if request_meta.get(rid) is None:
+                # Generation dropped mid-buffer: skip the own-rid send.
+                return
+            ok = await send_solidified(rid, entry.response)
+            if ok:
+                iwp_registry.consume(entry.fingerprint)
+
+        def iwp_classify_request(rid: str, frame: dict) -> Dict[str, Any]:
+            """One new request → fingerprint + classification.
+
+            Pipeline order: a fingerprint hit short-circuits detection (a hit
+            is by construction a retry of an inference call).  Under V3,
+            hits and misses both carry a call record so every delivery leg
+            settles by call_id; records exist only under continuation.
+            """
+            method = frame.get("method", "GET")
+            path = frame.get("path", "/")
+            headers = frame.get("headers") or []
+            body_b64 = frame.get("body") or ""
+            body = base64.b64decode(body_b64) if body_b64 else b""
+            fp = fingerprint(method, path, body)
+            entry = iwp_registry.lookup(fp)
+            if entry is not None:
+                meta: Dict[str, Any] = {"inference": True, "fp": fp, "entry": entry}
+                if continuation and rid:
+                    # Rescue hit: the retry rides the existing entry —
+                    # in-progress joins its wait, solidified is served from
+                    # cache; its call_id settles independently.
+                    meta["record"] = iwp_calls.register(rid, fp, entry)
+                return meta
+            info = TunnelRequestInfo.from_request(method, path, headers, body)
+            if detector.is_inference_request(info):
+                return {"inference": True, "fp": fp, "entry": None}
+            return {"inference": False, "fp": fp, "entry": None}
 
         def handle_http_req(client, frame: dict):
             rid = frame.get("id", "")
@@ -974,7 +1816,46 @@ class TunnelClient:
             if rid and rid in inflight:
                 return asyncio.ensure_future(asyncio.sleep(0))
 
-            task = asyncio.ensure_future(build_http_resp_frame(client, frame))
+            # ── fingerprint pipeline before the upstream call ────────────────
+            meta = None
+            if iwp and rid:
+                meta = iwp_classify_request(rid, frame)
+                if meta["inference"]:
+                    entry = meta["entry"]
+                    if entry is not None and entry.state == SOLIDIFIED:
+                        task = asyncio.ensure_future(
+                            replay_solidified(rid, entry, meta.get("record"))
+                        )
+                        tasks.add(task)
+                        http_tasks.add(task)
+                        task.add_done_callback(tasks.discard)
+                        task.add_done_callback(http_tasks.discard)
+                        return task
+                    if entry is not None:
+                        iwp_metrics.incr("hit_in_progress")
+                        task = asyncio.ensure_future(
+                            coalesce_wait(rid, entry, meta.get("record"))
+                        )
+                        tasks.add(task)
+                        http_tasks.add(task)
+                        task.add_done_callback(tasks.discard)
+                        task.add_done_callback(http_tasks.discard)
+                        return task
+                    # Miss: create the parking entry BEFORE the upstream call
+                    # (creation timing) and register the age.
+                    iwp_metrics.incr("hit_miss")
+                    meta["entry"] = iwp_registry.create(meta["fp"], self._environment_id or "")
+                    if continuation:
+                        meta["record"] = iwp_calls.register(rid, meta["fp"], meta["entry"])
+                    iwp_tracker.register_inference(rid)
+                    request_meta[rid] = meta  # session marker (same-generation)
+                else:
+                    request_meta[rid] = meta
+                    iwp_tracker.non_inflight_increment()
+                if iwp_calls is not None:
+                    iwp_calls.sweep()
+
+            task = asyncio.ensure_future(build_http_resp_frame(client, frame, meta))
             if rid:
                 inflight[rid] = task
 
@@ -990,7 +1871,7 @@ class TunnelClient:
                             logging.getLogger(__name__).debug("Best-effort operation failed", exc_info=True)
 
                 task.add_done_callback(done_callback)
-            return asyncio.ensure_future(await_and_send(rid, task))
+            return asyncio.ensure_future(await_and_send(rid, task, meta))
 
         async def handle_http_req_begin(client, frame: dict):
             rid = frame.get("id")
@@ -1048,6 +1929,13 @@ class TunnelClient:
                 "ended": False,
             }
             stream_requests[rid] = request_state
+            if iwp and rid not in request_meta:
+                # V2 streaming request bodies never fully arrive at the frame
+                # boundary (they stream through to the upstream), so they stay
+                # unclassified: count as non-inference for their lifetime —
+                # existence blocks triggering (fail-safe).
+                request_meta[rid] = {"inference": False, "fp": None, "entry": None}
+                iwp_tracker.non_inflight_increment()
             task = asyncio.create_task(stream_http_response(client, frame, request_state))
             request_state["task"] = task
             tasks.add(task)
@@ -1108,7 +1996,7 @@ class TunnelClient:
                 # bodies remain streaming and use negotiated_max_body_size.
                 "max_size": (
                     negotiated_max_ws_message_size
-                    if negotiated_protocol_version >= PROTOCOL_VERSION
+                    if negotiated_protocol_version >= MIN_STREAM_PROTOCOL_VERSION
                     else min(negotiated_max_body_size, MAX_V1_BODY_BYTES)
                 ),
                 "additional_headers": additional_headers or None,
@@ -1139,7 +2027,7 @@ class TunnelClient:
                                         "binary": False,
                                     }
                                 )
-                            elif negotiated_protocol_version >= PROTOCOL_VERSION:
+                            elif negotiated_protocol_version >= MIN_STREAM_PROTOCOL_VERSION:
                                 if len(upstream_message) > negotiated_max_ws_message_size:
                                     raise ProtocolError("WebSocket binary message exceeds tunnel limit")
                                 chunks = _binary_chunks(upstream_message, negotiated_stream_chunk)
@@ -1187,7 +2075,7 @@ class TunnelClient:
                                     data = base64.b64decode(data, validate=True)
                                     ws_body_limit = (
                                         negotiated_max_ws_message_size
-                                        if negotiated_protocol_version >= PROTOCOL_VERSION
+                                        if negotiated_protocol_version >= MIN_STREAM_PROTOCOL_VERSION
                                         else min(
                                             negotiated_max_body_size,
                                             MAX_V1_BODY_BYTES,
@@ -1257,6 +2145,7 @@ class TunnelClient:
         async def receive_frames(client):
             nonlocal negotiated_protocol_version, negotiated_stream_chunk, negotiated_max_inflight
             nonlocal negotiated_stream_window, negotiated_max_body_size, negotiated_max_ws_message_size
+            nonlocal continuation
             async for message in ws:
                 if self._stopping.is_set():
                     break
@@ -1366,7 +2255,7 @@ class TunnelClient:
                     continue
                 ftype = frame.get("type")
                 if ftype == "hello":
-                    if negotiated_protocol_version >= PROTOCOL_VERSION:
+                    if negotiated_protocol_version >= MIN_STREAM_PROTOCOL_VERSION:
                         logger.warning("TunnelClient ignored duplicate hello")
                         continue
                     peer_version = frame.get("protocol_version")
@@ -1376,9 +2265,9 @@ class TunnelClient:
                     peer_max_body = frame.get("max_body_size", self._max_body_size)
                     peer_max_ws_message = frame.get("max_ws_message_size", self._max_ws_message_size)
                     stream_negotiation_supported = (
-                        self._protocol_version >= PROTOCOL_VERSION
+                        self._protocol_version >= MIN_STREAM_PROTOCOL_VERSION
                         and isinstance(peer_version, int)
-                        and peer_version >= PROTOCOL_VERSION
+                        and peer_version >= MIN_STREAM_PROTOCOL_VERSION
                         and isinstance(peer_chunk, int)
                         and peer_chunk >= MIN_STREAM_CHUNK_BYTES
                         and isinstance(peer_inflight, int)
@@ -1392,7 +2281,9 @@ class TunnelClient:
                         and frame.get("resume") is True
                     )
                     if stream_negotiation_supported:
-                        negotiated_protocol_version = PROTOCOL_VERSION
+                        negotiated_protocol_version = min(
+                            self._protocol_version, peer_version
+                        )
                         negotiated_stream_chunk = min(self._max_stream_chunk, peer_chunk)
                         negotiated_max_inflight = min(self._max_inflight, peer_inflight)
                         negotiated_stream_window = min(self._stream_window_frames, peer_window)
@@ -1405,6 +2296,13 @@ class TunnelClient:
                         )
                         negotiated_max_body_size = min(self._max_body_size, peer_max_body)
                         negotiated_max_ws_message_size = min(self._max_ws_message_size, peer_max_ws_message)
+                        # V3 transparent continuation engages per session;
+                        # the flag gates record creation, the collect path
+                        # and the V3 frames below.
+                        continuation = negotiated_protocol_version >= 3
+                        self._negotiated_protocol_version = negotiated_protocol_version
+                        if continuation:
+                            logger.info("TunnelClient transparent continuation enabled")
                         logger.info(
                             "TunnelClient protocol v%d negotiated "
                             "chunk=%d inflight=%d window=%d body=%d ws_message=%d",
@@ -1433,7 +2331,7 @@ class TunnelClient:
                     t.add_done_callback(tasks.discard)
                     t.add_done_callback(http_tasks.discard)
                 elif ftype == "http_req_begin":
-                    if negotiated_protocol_version < PROTOCOL_VERSION:
+                    if negotiated_protocol_version < MIN_STREAM_PROTOCOL_VERSION:
                         raise ProtocolError("received streaming request before V2 negotiation")
                     await handle_http_req_begin(client, frame)
                 elif ftype == "http_req_end":
@@ -1513,7 +2411,19 @@ class TunnelClient:
                         continue
                     task = inflight.get(rid)
                     if task is not None:
-                        task.cancel()
+                        # A dead harness connection must not cancel a
+                        # shared inference collection: for a streaming
+                        # call this task IS the upstream collection, and
+                        # coalesced waiters plus the rescue cache depend
+                        # on it finishing (the upstream call's life
+                        # belongs to the upstream, design D7/E2).  The
+                        # per-call receipt (call_ack failed) settles the
+                        # dead call; this error frame only retires its
+                        # delivery state (popped above — which also ends
+                        # the dead rid's deliverer via the flow reset).
+                        waiter_meta = request_meta.get(rid)
+                        if not (iwp and waiter_meta is not None and waiter_meta.get("inference")):
+                            task.cancel()
                         continue
                     task = ws_tasks.pop(rid, None)
                     if task is not None:
@@ -1547,7 +2457,7 @@ class TunnelClient:
                     ) // negotiated_stream_chunk
                     channel_limit = (
                         ws_message_frames + 2
-                        if negotiated_protocol_version >= PROTOCOL_VERSION
+                        if negotiated_protocol_version >= MIN_STREAM_PROTOCOL_VERSION
                         else _WS_CHANNEL_QUEUE_LIMIT
                     )
                     channel: asyncio.Queue = asyncio.Queue(maxsize=channel_limit)
@@ -1585,6 +2495,41 @@ class TunnelClient:
                     )
                 elif ftype == "pong" and pending_ping_id is not None and frame.get("id") == pending_ping_id:
                     pong_received.set()
+                elif ftype == "pending_calls":
+                    # V3 announcement: execd lists the call ids
+                    # still waiting after a restore; deliver per the
+                    # announcement, never by guessing.
+                    if not continuation or iwp_calls is None:
+                        continue
+                    for call_id in frame.get("ids") or []:
+                        if not isinstance(call_id, str) or not call_id:
+                            continue
+                        record = iwp_calls.lookup(call_id)
+                        if record is None:
+                            # SDK restart lost the registry:
+                            # no delivery; execd's re-armed deadline 504s
+                            # the call honestly.
+                            iwp_metrics.incr("announce_miss")
+                            continue
+                        iwp_metrics.incr("announce_hit")
+                        record.announced = True
+                        if record.state == COLLECTING and record.response_state is None:
+                            continue  # headers not arrived yet: self-heals
+                        task = asyncio.create_task(resume_delivery(call_id, record))
+                        tasks.add(task)
+                        task.add_done_callback(tasks.discard)
+                    iwp_calls.sweep()
+                elif ftype == "call_ack":
+                    # V3 per-call receipt: settle by call_id.
+                    # Idempotent — execd replays receipts after
+                    # reconnects until their journal TTL expires.
+                    if not continuation or iwp_calls is None:
+                        continue
+                    call_id = frame.get("id")
+                    if isinstance(call_id, str) and call_id:
+                        iwp_calls.settle(
+                            call_id, frame.get("result") != "failed"
+                        )
 
         heartbeat_task = asyncio.create_task(heartbeat_loop())
         receiver_task = None

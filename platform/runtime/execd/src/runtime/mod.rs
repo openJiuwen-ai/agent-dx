@@ -206,6 +206,24 @@ impl control::CheckpointHooks for RuntimeHooks {
             }
             if let Some(tunnel) = &self.tunnel {
                 tunnel.validate_restored_ports(&environment)?;
+                // The inherited tunnel world belongs to the previous
+                // runtime identity.  A same-owner restore (ownership
+                // generation unchanged; the runtime id only gains a
+                // revision suffix) continues the environment — keep the
+                // world so a resumed sandbox finishes its deliveries
+                // without retries.  An ownership refresh retires the
+                // inherited connections instead: they belong to the
+                // previous owner and must not survive the handoff.
+                if restored.target.ownership_generation != previous.ownership_generation
+                    || restored.target.environment_id != previous.environment_id
+                {
+                    tunnel.retire_inherited_connections()?;
+                }
+                // Re-arm the tunnel before any other restore work: pending
+                // harness connections must have their wait budgets refreshed
+                // before their frozen timers (expired by the clock jump
+                // across the freeze) can settle.
+                tunnel.rearm().map_err(std::io::Error::other)?;
             }
             let restored_environment = environment
                 .iter()
@@ -247,9 +265,6 @@ impl control::CheckpointHooks for RuntimeHooks {
             self.http.rearm()?;
             if let Some(checkpoint) = &self.checkpoint {
                 checkpoint.rearm()?;
-            }
-            if let Some(tunnel) = &self.tunnel {
-                tunnel.rearm().map_err(std::io::Error::other)?;
             }
             Ok(restored)
         })
