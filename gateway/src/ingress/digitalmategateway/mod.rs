@@ -12,7 +12,6 @@ pub mod driver;
 pub mod entrypoint;
 pub(crate) mod experience;
 pub mod foreground_admission;
-mod frame_observation;
 pub mod frontend;
 pub mod ingestion;
 pub(crate) mod observability;
