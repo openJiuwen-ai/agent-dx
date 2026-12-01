@@ -147,6 +147,11 @@ impl DfsService {
         txn.conditions
             .push(TxnCondition::RequestAbsent(request.clone()));
         txn.conditions.push(match previous {
+            // Keeping the epoch extends the old authority, which is valid only
+            // while it has not expired when the store decides.
+            Some(current) if current.lease_epoch == lease.lease_epoch => {
+                TxnCondition::DfsWriteLeaseLive(current)
+            }
             Some(current) => TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(current)),
             None => TxnCondition::Missing(MetaKey::DfsWriteLease(lease.inode_id.clone())),
         });
@@ -512,7 +517,8 @@ impl DfsService {
             let mut txn = MetaTxn::new(request.clone(), StoreOperation::DfsRenewWriteLease);
             txn.conditions.extend([
                 TxnCondition::RequestAbsent(request),
-                TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(stored)),
+                // An expired epoch is not renewed, even one that was live when read.
+                TxnCondition::DfsWriteLeaseLive(stored),
             ]);
             txn.mutations.extend([
                 TxnMutation::Put(MetaEntity::DfsWriteLease(renewed)),

@@ -3854,3 +3854,262 @@ async fn rw_c1_delayed_named_open_preserves_the_successful_readers_gc_reference(
     .await
     .expect("reader test deadline");
 }
+
+/// Holds the next write-lease transaction inside `compare_and_commit`, after
+/// the service has built it and before the store decides its conditions, until
+/// the wall clock passes `until_unix_ms`. Nothing else changes meanwhile.
+struct LeaseClockGate {
+    inner: Arc<crate::meta::store::Store>,
+    until_unix_ms: std::sync::Mutex<Option<u64>>,
+    held: std::sync::atomic::AtomicUsize,
+}
+
+impl LeaseClockGate {
+    fn new(inner: Arc<crate::meta::store::Store>, until_unix_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            until_unix_ms: std::sync::Mutex::new(Some(until_unix_ms)),
+            held: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+impl MetaStore for LeaseClockGate {
+    fn health(&self) -> crate::meta::store::MetaFuture<'_, ()> {
+        self.inner.health()
+    }
+    fn backend_readiness(
+        &self,
+    ) -> crate::meta::store::MetaFuture<'_, crate::meta::store::BackendReadiness> {
+        self.inner.backend_readiness()
+    }
+    fn read_view(&self) -> crate::meta::store::MetaFuture<'_, MetaReadView> {
+        self.inner.read_view()
+    }
+    fn read(
+        &self,
+        read: MetaRead,
+    ) -> crate::meta::store::MetaFuture<'_, crate::meta::store::MetaSnapshot> {
+        self.inner.read(read)
+    }
+    fn compare_and_commit(&self, txn: MetaTxn) -> crate::meta::store::MetaFuture<'_, TxnOutcome> {
+        let lease_txn = matches!(
+            txn.operation,
+            StoreOperation::DfsAcquireWriteLease | StoreOperation::DfsRenewWriteLease
+        );
+        let until = lease_txn
+            .then(|| self.until_unix_ms.lock().unwrap().take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(until) = until {
+                self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Bounded by the caller's test deadline.
+                while now_unix_ms() <= until {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+            self.inner.compare_and_commit(txn).await
+        })
+    }
+    fn watch(
+        &self,
+        after_revision: crate::meta::store::StoreRevision,
+        limit: usize,
+    ) -> crate::meta::store::MetaFuture<'_, crate::meta::store::WatchBatch> {
+        self.inner.watch(after_revision, limit)
+    }
+    fn register_node_session(
+        &self,
+        request: RequestKey,
+        lease: crate::meta::store::NodeSessionLease,
+    ) -> crate::meta::store::MetaFuture<'_, TxnOutcome> {
+        self.inner.register_node_session(request, lease)
+    }
+    fn scan_roots_for_recovery<'a>(
+        &'a self,
+        home_node_id: &'a str,
+    ) -> crate::meta::store::MetaFuture<'a, crate::meta::store::RecoveryScan> {
+        self.inner.scan_roots_for_recovery(home_node_id)
+    }
+    fn scan_owner_roots_for_recovery<'a>(
+        &'a self,
+        home_node_id: &'a str,
+    ) -> crate::meta::store::MetaFuture<'a, crate::meta::store::OwnerRootScan> {
+        self.inner.scan_owner_roots_for_recovery(home_node_id)
+    }
+}
+
+/// The local lease is inside the 5 s renewal window and expires 300 ms from
+/// now; the gate holds the renewal past that point. Inode, head, dentry,
+/// Node session and lease record all stay unchanged.
+/// The raw store, the gate in front of it, a service over the gate and the
+/// expiring lease.
+type ExpiringLease = (
+    Arc<crate::meta::store::Store>,
+    Arc<LeaseClockGate>,
+    DfsService,
+    WriteLease,
+);
+
+async fn expiring_local_lease() -> ExpiringLease {
+    let previous = rw_local_lease("n", "s", now_unix_ms() + 300);
+    let mut entities = rw_versioned("v1");
+    entities.extend([rw_name("i"), MetaEntity::DfsWriteLease(previous.clone())]);
+    let (store, _) = seeded_store(entities).await;
+    let gate = LeaseClockGate::new(store.clone(), previous.expires_at_unix_ms + 20);
+    let service = DfsService::new(gate.clone());
+    report_no_readers(&service).await;
+    (store, gate, service, previous)
+}
+
+async fn assert_old_epoch_is_dead(
+    store: &crate::meta::store::Store,
+    service: &DfsService,
+    previous: &WriteLease,
+    granted: &WriteLease,
+) {
+    assert!(
+        granted.lease_epoch > previous.lease_epoch,
+        "an expired epoch {} was extended to {}",
+        previous.lease_epoch,
+        granted.expires_at_unix_ms
+    );
+    assert_eq!(
+        (
+            granted.owner_node_id.as_str(),
+            granted.owner_session_id.as_str()
+        ),
+        ("n", "s")
+    );
+    let stored = store
+        .read(MetaRead::DfsWriteLease(InodeId::new("i")))
+        .await
+        .unwrap()
+        .entity;
+    assert_eq!(stored, Some(MetaEntity::DfsWriteLease(granted.clone())));
+    // A write still carrying the old epoch is refused.
+    assert!(
+        service
+            .validate_write_lease("n", &InodeId::new("i"), previous)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn p1_combined_open_renewal_crossing_expiry_takes_a_new_epoch() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let (store, gate, service, previous) = expiring_local_lease().await;
+        let (opened, lease) = rw_named_open(&service, "cross-expiry")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.held.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(opened.registered);
+        assert_old_epoch_is_dead(&store, &service, &previous, &lease).await;
+        rw_assert_protected(&service, "v1").await;
+        let (_, replay) = rw_named_open(&service, "cross-expiry")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay, lease, "a replay must not extend again");
+    })
+    .await
+    .expect("renewal crossing expiry deadline");
+}
+
+#[tokio::test]
+async fn p1_legacy_open_write_crossing_expiry_takes_a_new_epoch() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let (store, gate, service, previous) = expiring_local_lease().await;
+        let (_, lease) = service
+            .open_write(
+                "n".into(),
+                "s".into(),
+                OperationId::new("legacy-cross-expiry"),
+                InodeId::new("i"),
+                30,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gate.held.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_old_epoch_is_dead(&store, &service, &previous, &lease).await;
+    })
+    .await
+    .expect("legacy acquire crossing expiry deadline");
+}
+
+#[tokio::test]
+async fn p1_renew_write_lease_crossing_expiry_is_refused() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let (store, gate, service, previous) = expiring_local_lease().await;
+        let renewed = service
+            .renew_write_lease(
+                "n".into(),
+                "s".into(),
+                OperationId::new("renew-cross-expiry"),
+                previous.clone(),
+                30,
+            )
+            .await;
+        assert_eq!(gate.held.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            renewed.is_err(),
+            "an expired epoch was renewed: {renewed:?}"
+        );
+        let stored = store
+            .read(MetaRead::DfsWriteLease(InodeId::new("i")))
+            .await
+            .unwrap()
+            .entity;
+        assert_eq!(stored, Some(MetaEntity::DfsWriteLease(previous)));
+    })
+    .await
+    .expect("renewal crossing expiry deadline");
+}
+
+/// Owner changes, head does not: the lease condition alone stops the renewal.
+#[tokio::test]
+async fn p1_renewal_losing_only_the_owner_returns_the_new_owner() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let previous = rw_local_lease("n", "s", now_unix_ms() + 4_500);
+        let mut entities = rw_versioned("v1");
+        entities.extend([rw_name("i"), MetaEntity::DfsWriteLease(previous)]);
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let replacement = rw_local_lease("peer", "peer-session", now_unix_ms() + 60_000);
+        service.set_rw_acquire_hook(Some(Arc::new({
+            let replacement = replacement.clone();
+            let store = store.clone();
+            move || {
+                let store = store.clone();
+                let lease = replacement.clone();
+                Box::pin(async move {
+                    put_entities(
+                        &store,
+                        "replace-owner-only",
+                        vec![MetaEntity::DfsWriteLease(lease)],
+                    )
+                    .await;
+                })
+            }
+        })));
+        let (opened, lease) = rw_named_open(&service, "owner-race")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lease, replacement,
+            "losing renewal must return the new owner"
+        );
+        assert!(opened.writer_elsewhere);
+        assert_eq!(
+            opened.inode.unwrap().head_version,
+            Some(FileVersionId::new("v1"))
+        );
+        rw_assert_protected(&service, "v1").await;
+    })
+    .await
+    .expect("owner-only replacement deadline");
+}
