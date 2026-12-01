@@ -581,18 +581,17 @@ fn startup_preserves_nonempty_replaced_preparation() {
 // 磁盘硬配额（里程碑 1）：解析、fail-closed 门禁与账面查询。
 // ---------------------------------------------------------------------------
 
-/// `resolve_quota_limit`：未启用一律 None；启用后回落默认值；请求值必须
-/// 落在 (0, max] 内，越界分别走 CLIENT_ARGUMENT_INVALID（API 400）与
-/// IO_QUOTA_UPDATE_FAILED（配置错误）。
+/// `resolve_quota_limit`：未启用且没有显式额度 → None；未启用却显式要
+/// 硬限 → IO_QUOTA_NOT_SUPPORTED（绝不静默降成无限额）；启用后回落默认
+/// 值；请求值必须落在 (0, max] 内，越界走 CLIENT_ARGUMENT_INVALID。
 #[test]
 fn quota_limits_resolve_from_request_default_and_cap() {
     let fixture = Fixture::new(0o750);
     fixture.manager.set_quota_settings(QuotaSettings::default());
     assert_eq!(fixture.manager.resolve_quota_limit(None).unwrap(), None);
-    assert_eq!(
-        fixture.manager.resolve_quota_limit(Some(123)).unwrap(),
-        None
-    );
+    // 显式要硬限而 Home 不执行配额：明确失败，不静默降成无限额。
+    let error = fixture.manager.resolve_quota_limit(Some(123)).unwrap_err();
+    assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
 
     fixture.manager.set_quota_settings(QuotaSettings {
         enforced: true,

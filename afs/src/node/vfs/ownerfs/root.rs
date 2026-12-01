@@ -1720,6 +1720,12 @@ impl RootManager {
             PrepareMode::Create(params) => self.resolve_quota_limit(params.quota_limit_bytes)?,
             PrepareMode::Adopt => self.resolve_quota_limit(None)?,
         };
+        // 卷能力必须早于任何目录创建/打标：缺 prjquota 时在这里就失败，
+        // 不会留下“整棵树已被改号、限额却没生效”的现场。`resolve_quota_limit`
+        // 保持纯解析，便于单测覆盖额度语义。
+        if quota_limit.is_some() {
+            super::quota::require_capability(self.disk.root_path())?;
+        }
         // A deleted generation's data may still be on this path, and its kept
         // catalog record would let the code below reuse it in place.
         if self.tombstone_pending(&reservation.id)? {
@@ -1917,6 +1923,8 @@ impl RootManager {
                     if let Some(limit) = quota_limit {
                         let path = self.disk.root_path().join(data_dir.as_path());
                         let projid = super::quota::projid_from_epoch(reservation.epoch)?;
+                        // 纳管先改整棵树、后设限，能力检查必须前置。
+                        super::quota::require_capability(&path)?;
                         // 大目录树的迁移是同步全量扫描，可能长时间无诊断；
                         // 记录耗时并在超过 10 秒时告警（M4 可运维性）。
                         let started = std::time::Instant::now();
@@ -1975,12 +1983,22 @@ impl RootManager {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        let requested = requested.filter(|limit| *limit > 0);
         if !quota.enforced {
+            // 显式要硬限而这个 Home 不执行配额：拒绝，绝不静默降成无限额。
+            // 普通创建（不带 quota_limit_bytes）照常返回 None。
+            if requested.is_some() {
+                return Err(Error::coded(
+                    afs_error::IO_QUOTA_NOT_SUPPORTED,
+                    "quota_limit_bytes was requested but hard quota is not enforced on \
+                     this Home (ownerfs_quota_enforced=false); omit quota_limit_bytes \
+                     or enable quota on the Home",
+                ));
+            }
             return Ok(None);
         }
-        let limit = requested
-            .filter(|limit| *limit > 0)
-            .unwrap_or(quota.default_limit_bytes);
+        let using_default = requested.is_none();
+        let limit = requested.unwrap_or(quota.default_limit_bytes);
         if limit == 0 {
             return Err(Error::coded(
                 afs_error::IO_QUOTA_UPDATE_FAILED,
@@ -1989,13 +2007,21 @@ impl RootManager {
         }
         if limit > quota.max_limit_bytes {
             // 参数越界走参数错误（API 400），与门禁/内核失败（500）区分。
-            return Err(Error::coded(
-                afs_error::CLIENT_ARGUMENT_INVALID,
+            // 默认额度越界是配置错误：不能悄悄按卷上限截断。
+            let message = if using_default {
+                format!(
+                    "ownerfs_quota_default_limit_bytes ({limit}) exceeds the volume \
+                     capacity limit ({}); lower the default, enlarge the volume, or pass \
+                     quota_limit_bytes explicitly",
+                    quota.max_limit_bytes
+                )
+            } else {
                 format!(
                     "workspace quota limit {limit} bytes exceeds the volume capacity {} bytes",
                     quota.max_limit_bytes
-                ),
-            ));
+                )
+            };
+            return Err(Error::coded(afs_error::CLIENT_ARGUMENT_INVALID, message));
         }
         Ok(Some(limit))
     }
@@ -2021,6 +2047,9 @@ impl RootManager {
         };
         let path = self.disk.root_path().join(data_dir.as_path());
         let projid = super::quota::projid_from_epoch(epoch)?;
+        // 门禁重放（启动 reconcile、删除补偿、调额持平）同样先判能力：
+        // apply_project_tree 会改整棵树的 project 号，不可回滚。
+        super::quota::require_capability(&path)?;
         let applied = if whole_tree {
             super::quota::apply_project_tree(&path, projid)?
         } else {
@@ -9446,6 +9475,74 @@ mod tests {
             "a generation that AFS tagged must still be reclaimed after the switch is off"
         );
         drop(temp);
+    }
+
+    /// P2：显式请求硬限而 Home 不执行配额时必须明确报错，不能静默降成
+    /// 无限额；普通创建（不带额度）继续成功。
+    #[test]
+    fn explicit_quota_is_rejected_when_the_home_does_not_enforce_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let manager = RootManager::open("node-a".into(), "session-a".into(), meta, disk).unwrap();
+        assert_eq!(manager.resolve_quota_limit(None).unwrap(), None);
+        let error = manager.resolve_quota_limit(Some(1 << 20)).unwrap_err();
+        assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
+        assert!(
+            error.message().contains("ownerfs_quota_enforced=false"),
+            "{}",
+            error.message()
+        );
+    }
+
+    /// P2（gated 无 prjquota 的 ext4）：能力检查必须发生在 mkdir / 打标
+    /// 之前——创建直接失败，目录、catalog 记录都不留。
+    #[test]
+    fn create_fails_before_touching_the_directory_without_prjquota() {
+        let Ok(negative) = std::env::var("AFS_QUOTA_NEGATIVE_TEST_DIR") else {
+            return;
+        };
+        let base = tempfile::tempdir_in(&negative).unwrap();
+        let disk = Arc::new(LocalFs::open(base.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let manager = RootManager::open("node-a".into(), "old-session".into(), meta, disk).unwrap();
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 1 << 30,
+            capacity_available_bytes: u64::MAX,
+        });
+        let owner = std::fs::metadata(base.path()).unwrap();
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        let error = manager
+            .prepare_owner_root(
+                "node-a",
+                &reservation,
+                &RootCreateParams {
+                    quota_limit_bytes: None,
+                    name: b"job".to_vec(),
+                    uid: owner.uid(),
+                    gid: owner.gid(),
+                    mode: 0o700,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
+        let path = base
+            .path()
+            .join(root_data_dir(OsStr::new("job"), 1).unwrap().as_path());
+        assert!(
+            !path.exists(),
+            "the volume capability must be checked before the workspace directory is created"
+        );
+        assert!(
+            manager
+                .catalog
+                .lookup_root(&reservation.id)
+                .unwrap()
+                .is_none(),
+            "a rejected create must not leave a catalog record"
+        );
     }
 }
 

@@ -1749,13 +1749,24 @@ async fn quota_fields_and_quota_endpoint_report_unenforced_workspaces() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error["error"], "invalid_request");
-    // Home 未启用配额：显式请求额度不报错。该 fixture 的 outlet 永不就绪，
-    // HTTP create 沿用现有语义返回 503，但 workspace 已激活（既有测试同型）。
-    let (status, _) = fixture
+    // Home 未启用配额：显式请求硬限必须明确失败，不能静默降成无限额。
+    // `quota_not_supported` 是永久环境信号，保持 503 且不带 Retry-After。
+    let (status, error) = fixture
         .request(
             "POST",
             "/v1/workspaces",
             json!({"owner":"quota","uid":uid,"gid":gid,"quota_limit_bytes":1073741824}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["error"], "quota_not_supported");
+    // 普通无配额创建继续成功：该 fixture 的 outlet 永不就绪，HTTP create
+    // 沿用现有语义返回 503，但 workspace 已激活（既有测试同型）。
+    let (status, _) = fixture
+        .request(
+            "POST",
+            "/v1/workspaces",
+            json!({"owner":"quota","uid":uid,"gid":gid}),
         )
         .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);

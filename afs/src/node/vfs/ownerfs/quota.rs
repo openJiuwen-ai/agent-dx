@@ -484,6 +484,18 @@ fn block_device_of(path: &Path) -> Result<PathBuf> {
     block_device_entry(path, table.covering(path))
 }
 
+/// 生命周期路径（create / adopt / 调额 / 门禁重放）的卷能力检查：
+/// **每次重读挂载表**，不复用 `block_device_of` 的热路径缓存。
+///
+/// 缓存命中只看“覆盖路径的最深挂载”，卷在运行期被重挂成不带 `prjquota`
+/// 后缓存里仍是旧结论；而这一步的全部意义是赶在任何目录打标之前发现
+/// 能力缺失——缓存会把它变成“先打标、再在 set_limit 处失败”，被改坏的
+/// 目录树无法回滚。create/adopt 不是热路径，一次 /proc 读取可以接受。
+pub(crate) fn require_capability(path: &Path) -> Result<()> {
+    let table = read_mount_table()?;
+    block_device_entry(path, table.covering(path)).map(|_| ())
+}
+
 /// 对 `path` 所在文件系统执行 quotactl(2)。special 参数必须是该文件
 /// 系统的块设备路径（真机实证：传挂载点等普通路径返回 ENOTBLK），因此
 /// 先从 /proc/self/mountinfo 解析覆盖 `path` 的最深挂载的源设备。
@@ -670,6 +682,7 @@ pub(crate) fn strip_project(dir: &Path) -> Result<()> {
 ///
 /// 诊断与测试用：删除回收的判定必须能区分“目录持有本代次派生值”“目录
 /// 未打标”和“目录带外部项目号”，只靠布尔是否成功看不出来。
+#[cfg(test)]
 pub(crate) fn project_identity(dir: &Path) -> Result<(u32, bool)> {
     let fsx = fsgetxattr(dir)?;
     Ok((fsx.projid, (fsx.xflags & FS_XFLAG_PROJINHERIT) != 0))
