@@ -1188,3 +1188,31 @@ The minimum dependency and lockfile include the upstream
 [write-recheck flush fix](https://github.com/hyperium/hyper/pull/4143).
 The HTTP/1 streaming regression checks that the terminator reaches a raw client
 before it sends the next request on the same connection.
+
+## DigitalMate performance capture
+
+Set `DIGITALMATE_PROFILING_MODE` on the process serving the DigitalMate
+application ingress. Logs use the `digitalmate.performance` target.
+
+| Value | Connection stages | WebSocket message boundaries |
+| --- | --- | --- |
+| Unset, `off` or invalid | Disabled | Disabled |
+| `connection` | Completions | Disabled |
+| `summary` | Completions | Enabled |
+| `trace` | Starts and completions | Enabled |
+
+Connection timing covers application selection, service readiness and the proxy
+handshake. These stages are shared by all messages on the connection.
+`connection` uses the original byte-forwarding path after upgrade.
+Configured capture adds the `x-digitalmate-observation-id` handshake response
+header to correlate connection logs.
+
+`summary` and `trace` also observe local reads and writes in both directions.
+A Gateway write confirms local transport acceptance only. Treat remote receipt
+as unknown until the receiving side records it. Message correlation requires
+matching IDs and leaves missing or ambiguous timings unavailable.
+
+The observer logs bounded IDs, lengths and timings. It keeps at most 64 KiB of a
+text message in memory for metadata extraction and does not log message
+contents or credentials. Binary, compressed, oversized and invalid JSON
+messages can leave gaps in the observations.
