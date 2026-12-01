@@ -33,8 +33,9 @@ impl Hixl {
             let configured = cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs);
             self.runtime = if configured {
                 let options = cfg.hixl.runtime_options_per_device();
+                let budget = cfg.hixl.group_host_budget();
                 match tokio::task::spawn_blocking(move || {
-                    afs_transport::hixl::HixlRuntimeGroup::start(options)
+                    afs_transport::hixl::HixlRuntimeGroup::start(options, budget)
                 })
                 .await?
                 {
