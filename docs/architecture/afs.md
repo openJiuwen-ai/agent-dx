@@ -1187,7 +1187,11 @@ OwnerFs workspace 可启用基于 ext4 project quota 的磁盘硬配额（`owner
 create 按请求的 `quota_limit_bytes` 或 `ownerfs_quota_default_limit_bytes` 在 Home 卷上
 apply/set/verify 内核限额，任何一步失败都拒绝创建（fail-closed），workspace 不进入可写路径。
 默认关闭是因为启用前提必须由部署侧先行满足：数据卷要用 `mkfs.ext4 -O quota,project` 制备，
-并以 `prjquota` 挂载，两者缺一都无法靠运行期修复。
+并以 `prjquota` 挂载，两者缺一都无法靠运行期修复。显式开启时节点启动先验证这些前提
+（以及默认额度不超过卷容量派生的上限），不满足即带诊断启动失败：配额是运维显式打开的，
+不允许节点带着"限额存进去了但不生效"的状态提供服务。运行期卷被重挂成不带 `prjquota` 后，
+create / 纳管 / 调额在改动任何目录之前按实时挂载表判定能力，一律 503（`quota_not_supported`）
+——不会先给整棵树打标、再在设限处失败。
 启用配额时 Meta 还做容量准入：以 Home 节点会话启动时 statvfs 的 `f_bavail` 快照为静态容量线，
 在提交事务内复检该 Home 活跃根限额之和；新建与提额超出容量线即返回
 `META_OWNER_QUOTA_CAPACITY`（503，确定性拒绝），降额与持平不受容量线约束。
@@ -1200,7 +1204,14 @@ apply/set/verify 内核限额，任何一步失败都拒绝创建（fail-closed�
 回滚不完整时保留“内核限额不高于 Meta”的欠配状态，不封闭 workspace，由重试或重启
 reconcile 按 Meta 权威值收敛。入口节点通过
 `OwnerControl.WorkspaceQuotaUpdate` 把调额请求转发给 Home，通过
-`OwnerControl.WorkspaceQuota` 查询 Home 的内核账目。
+`OwnerControl.WorkspaceQuota` 查询 Home 的内核账目。降额时 Meta 落账失败按结果确定性分流：
+确定未提交（容量准入、参数、身份/代次不符）恢复内核旧值；提交结果未知（超时、传输中断、
+内部错误）保留较严的新内核额度，再按 Meta 权威值收敛——新值即按生效，旧值恢复内核，
+出现第三个值则把内核压到它，查不到则保持较严额度交由重启 reconcile 收敛。
+
+重启 reconcile 以第一轮 `ListOwnerRoots` 的清单为权威快照：第二轮逐根查询失败时按快照
+继续复核，已声明限额却无法复核的根移出授权缓存（读写拒绝），不会因为一次查询失败就放行成
+无保护可写；同节点的普通根不受影响，缓存重建时门禁重放，环境恢复后重新准入。
 
 Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容量变小（换盘、缩容）后，
 重启 reconcile 只在日志里记 `root.reconcile.quota_limit_exceeds_volume`，不把内核限额
@@ -1208,10 +1219,17 @@ Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容�
 等于悄悄缩小运维配置的额度。需要收敛时由运维用 `PUT /v1/workspaces/{owner}/quota` 显式下调；
 收敛前的写入仍受内核 project quota 硬限，超出卷容量时由 ENOSPC 兜底。
 
-管理接口：`POST /v1/workspaces` 接受可选 `quota_limit_bytes`；
-`GET /v1/workspaces/{owner}/quota` 与 `PUT /v1/workspaces/{owner}/quota` 查询/调整单个
-workspace 的配额；lookup/list 响应内嵌 `quota` 状态块（limit、used、usage_ratio、
-near_limit、over_quota）。
+管理接口：`POST /v1/workspaces` 接受可选 `quota_limit_bytes`；Home 不执行配额时显式正数
+额度返回 503 `quota_not_supported`，同名重复创建若显式额度与已生效额度不一致返回 409，
+避免用成功响应暗示一个未落实的硬限。`GET /v1/workspaces/{owner}/quota` 与
+`PUT /v1/workspaces/{owner}/quota` 查询/调整单个 workspace 的配额；lookup/list 响应内嵌
+`quota` 状态块（limit、used、usage_ratio、near_limit、over_quota）。
+
+删除时的配额回收按"这一代是否由 AFS 设过配额"判定：Meta 该代次有 `quota_limit_bytes`，
+或目录 project id 等于 `100000 + epoch - 1`。数据根是客户卷上的普通目录，ext4 的 project
+继承会把父目录的外部 projid 带进 workspace，而配额关闭（默认部署）时 AFS 从不触碰 xattr；
+这类外部项目号在删除时原样保留——不校验、不剥离、不清零。能证明属于本代次却对不上号的
+情况仍然失败关闭。
 
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录
