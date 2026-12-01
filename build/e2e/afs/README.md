@@ -26,7 +26,8 @@
 
   配置中的 `old`、`new` 各含 `commit`（完整源码 SHA）、`package`（两个节点内均可读取的解包根绝对路径）、
   `manifest_sha256`（从冻结发布制品取得的 `manifest.json` 文件摘要）和 `target`（如 `x86_64-unknown-linux-gnu`）。
-  两个制品都须标记 `with_afs=true` 和 `dirty=false`。两端在停机前还会核对候选包的 AFS ELF。
+  两个制品都须标记 `with_afs=true` 和 `dirty=false`，且 `target` 相同。两端在停机前核对候选包 AFS ELF 的
+  摘要及架构，架构须与对应运行中的基线 ELF 一致。
   `storage.home_root` 是 A 的 OwnerFs 原生存储根绝对路径，`storage.home_nfs_source` 是 B 应使用的 A 端 NFS 导出，
   例如 `172.20.64.10:/home/agentos/.users`。
   `roles.A`、`roles.B` 是透传参数及标准输入的节点命令前缀，如 `["ssh", "root@afs-a"]`。
@@ -35,9 +36,13 @@
   站点命令负责远端操作的完成与超时取消。控制器等待超时后记录状态 `UNKNOWN`，由环境所有者确认状态后再操作。
   节点需要 Python 3、AgentOS 的 `agentos-afs-node.service`（A 还需 `agentos-afs-meta.service`）、
   `pgrep`、util-linux 和执行私有挂载的权限。需启用两端 workspace API 与原生 outlet，B 需能挂载 A 的 NFS 导出。
+  A 需要 `exportfs`。AgentOS `uninstall` 保留数据、TLS 与二进制。验收确认进程停止、两端原服务单元文件移除，
+  以及 A 端配置的 Home NFS 导出撤销。
   可用 `api` 覆盖节点内默认的 `http://127.0.0.1:18889`。
 
-  用例核对运行中的 ELF 和制品摘要，由 A 创建归属在 A 的工作区，通过 API 返回的 `access_path` 写入并同步随机文件。
+  用例核对运行中的 ELF 和制品摘要，由 A 请求创建工作区。若 Meta 将刚创建的空工作区放到 B，用例按该工作区的
+  epoch 删除并确认出口消失，然后换一个测试名重新申请。最多申请 16 次，找到归属 A 的工作区后固定其身份，
+  通过 API 返回的 `access_path` 写入并同步随机文件。
   重装后，两端节点身份必须保持，A 保留原存储根和工作区目录，两端查询到的 Home 仍是原来的 A。
   B 在访问前核对出口实际位于 A 的 NFS 导出。两端核对字节、UID/GID 和权限，
   再验证 B 的新写入对 A 可见。B 在私有挂载命名空间内用同名空目录

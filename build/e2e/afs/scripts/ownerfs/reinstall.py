@@ -4,12 +4,16 @@
 import argparse
 import base64
 import json
+import logging
 import re
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
+
+LOGGER = logging.getLogger(__name__)
+MAX_HOME_PLACEMENT_ATTEMPTS = 16
 
 
 def read_config(path):
@@ -25,6 +29,8 @@ def read_config(path):
             raise ValueError(f"{phase} requires a full commit and an absolute guest package path")
         if not re.fullmatch("[0-9a-f]{64}", spec["manifest_sha256"]) or "-linux-" not in spec["target"]:
             raise ValueError(f"{phase} requires a frozen manifest SHA-256 and a Linux target")
+    if config["old"]["target"] != config["new"]["target"]:
+        raise ValueError("old and new packages must have the same Linux target")
     storage = config["storage"]
     home_root = Path(storage["home_root"])
     host, separator, export = storage["home_nfs_source"].rpartition(":")
@@ -95,20 +101,34 @@ class Reinstall:
             raise ValueError(f"expected two distinct live Node identities: {nodes}")
         return nodes
 
+    def seed(self, expected_home, peer_home):
+        for attempt in range(1, MAX_HOME_PLACEMENT_ATTEMPTS + 1):
+            if attempt > 1:
+                self.owner = "afstest-" + uuid.uuid4().hex[:20]
+                self.report["owner"] = self.owner
+            phase = "old" if attempt == 1 else f"placement-{attempt}"
+            seeded = self.probe(phase, "A", "create", expected_home=expected_home, peer_home=peer_home)
+            if "discarded_placement" not in seeded:
+                return seeded
+        raise ValueError(f"fresh test workspaces did not land on A after {MAX_HOME_PLACEMENT_ATTEMPTS} attempts")
+
     def run(self):
         try:
             old = self.identities("old")
             old_home = old["A"]
             ownership = {"expected_home": old_home["node_id"]}
-            seeded = self.probe("old", "A", "create", **ownership)
+            seeded = self.seed(old_home["node_id"], old["B"]["node_id"])
             original = seeded["file"]
             ownership["expected_directory"] = seeded["directory"]
             self.probe("old", "B", "read", file=original, **ownership)
             for name in ("down", "uninstall", "install", "up"):
                 self.command(name, self.config["lifecycle"][name])
-                if name in ("down", "uninstall"):
+                if name == "down":
                     for role in ("A", "B"):
-                        self.probe(name, role, "stopped" if name == "down" else "uninstalled")
+                        self.probe(name, role, "stopped")
+                if name == "uninstall":
+                    for role in ("A", "B"):
+                        self.probe(name, role, "uninstalled", services=old[role]["services"])
             new = self.identities("new")
             for role in ("A", "B"):
                 if new[role]["node_id"] != old[role]["node_id"]:
@@ -143,7 +163,7 @@ def main():
     try:
         Reinstall(args.config, args.output).run()
     except (ValueError, OSError, subprocess.SubprocessError, KeyError) as error:
-        sys.stderr.write(f"{error}\n")
+        LOGGER.error("%s", error)
         return 1
     return 0
 

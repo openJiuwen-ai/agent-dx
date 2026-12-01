@@ -1,4 +1,5 @@
 import hashlib
+from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 import json
 import os
@@ -30,7 +31,7 @@ def config_file(base):
 
 def probe_result(role):
     return {"node_id": "node-" + role.lower(), "file": {"name": "test-file"}, "storage": {}, "directory": {},
-            "workspace": {"access_path": "/outlet"}}
+            "workspace": {"access_path": "/outlet"}, "services": {}}
 
 
 class TestReinstalledWorkspace(unittest.TestCase):
@@ -112,6 +113,79 @@ class TestReinstalledWorkspace(unittest.TestCase):
             for call in probes.call_args_list[:2]:
                 self.assertEqual(call.kwargs["candidate"], controller.config["new"])
             self.assertEqual(controller.report["status"], "PASS")
+
+    def test_controller_retries_only_fresh_peer_placement_with_a_new_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            controller = Reinstall(config_file(base), base / "evidence")
+            first_owner = controller.owner
+            seen = []
+
+            def probe(phase, role, action, **values):
+                seen.append((phase, role, action, controller.owner))
+                if (phase, action) == ("old", "create"):
+                    return {"discarded_placement": {"owner": controller.owner, "node_id": "node-b"}}
+                return probe_result(role)
+
+            with patch.object(controller, "probe", side_effect=probe), patch.object(controller, "command"):
+                controller.run()
+            self.assertEqual(seen[2], ("old", "A", "create", first_owner))
+            self.assertNotEqual(controller.owner, first_owner)
+            self.assertEqual(seen[3], ("placement-2", "A", "create", controller.owner))
+            self.assertEqual({call[3] for call in seen[3:]}, {controller.owner})
+            self.assertEqual(controller.report["owner"], controller.owner)
+
+    def test_fresh_peer_placement_is_discarded_only_when_safe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            owner = "afstest-" + "3" * 20
+            native = base / "peer"
+            native.mkdir()
+            outlet = base / owner
+            outlet.symlink_to(native, target_is_directory=True)
+            args = {"api": "http://example.invalid", "owner": owner, "expected_home": "node-a",
+                    "peer_home": "node-b", "role": "A", "storage": {"home_root": str(base / "home")}}
+            record = {"owner": owner, "node_id": "node-b", "epoch": 7, "access_path": str(outlet)}
+            created = dict(record, created=True)
+            url = f"http://example.invalid/v1/workspaces/{owner}"
+            receipt = {"owner": owner}
+
+            def api_call(request_url, method="GET", data=None):
+                if method == "POST":
+                    self.assertEqual(data, {"owner": owner})
+                    return 201, created
+                if method == "DELETE":
+                    self.assertEqual(request_url, f"{url}?epoch=7")
+                    if receipt == {"owner": owner}:
+                        outlet.unlink()
+                    return 200, receipt
+                if not outlet.is_symlink():
+                    raise HTTPError(url, 404, "missing", {}, BytesIO(b'{"error":"not_found"}'))
+                return 200, record
+
+            with patch.object(reinstall_probe, "api", side_effect=api_call) as api:
+                leftover = native / "unrelated"
+                leftover.touch()
+                with self.assertRaisesRegex(ValueError, "unexpected entries"):
+                    run_probe("create", args)
+                self.assertEqual(api.call_count, 2)
+                self.assertTrue(leftover.exists())
+                leftover.unlink()
+                created["epoch"] = 6
+                with self.assertRaisesRegex(ValueError, "differs between creation and lookup"):
+                    run_probe("create", args)
+                self.assertEqual(api.call_count, 4)
+                created["epoch"] = 7
+                receipt["owner"] = "unrelated"
+                with self.assertRaisesRegex(ValueError, "removal was not confirmed"):
+                    run_probe("create", args)
+                self.assertTrue(outlet.is_symlink())
+                receipt["owner"] = owner
+                result = run_probe("create", args)
+            self.assertEqual(result["discarded_placement"], record)
+            self.assertEqual(result["deletion"], {"owner": owner})
+            self.assertEqual(result["absence"]["removed"], owner)
+            self.assertFalse(outlet.is_symlink())
 
     def test_wrong_candidate_stops_before_writing_or_deleting_data(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -210,12 +284,81 @@ class TestReinstalledWorkspace(unittest.TestCase):
     def test_negative_probe_preserves_first_error_when_unmount_also_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            stderr = StringIO()
             with patch.object(reinstall_probe.os, "readlink", side_effect=("probe", "init")), \
                     patch.object(reinstall_probe, "executable", return_value="tool"), \
                     patch.object(reinstall_probe.subprocess, "check_output", return_value="private"), \
                     patch.object(reinstall_probe.subprocess, "run", side_effect=(None, OSError("umount failed"))), \
-                    patch.object(reinstall_probe.sys, "stderr", stderr):
+                    self.assertLogs(reinstall_probe.LOGGER, level="ERROR") as logs:
                 with self.assertRaisesRegex(ValueError, "injected empty directory"):
                     reinstall_probe.empty_directory_probe(root, {"name": "test"})
-            self.assertIn("umount failed", stderr.getvalue())
+            self.assertIn("umount failed", "\n".join(logs.output))
+
+    def test_distinct_linux_targets_are_rejected_at_admission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            path = config_file(base)
+            config = json.loads(path.read_text())
+            config["new"]["target"] = "aarch64-unknown-linux-gnu"
+            path.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, "same Linux target"):
+                Reinstall(path, base / "evidence")
+            self.assertFalse((base / "evidence").exists())
+
+    def test_self_consistent_candidate_with_wrong_elf_machine_never_reaches_down(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            path = config_file(base)
+            config = json.loads(path.read_text())
+            package = base / "candidate"
+            (package / "bin").mkdir(parents=True)
+            wrong_elf = b"\x7fELF\x02\x01\x01" + bytes(11) + (183).to_bytes(2, "little")
+            (package / "bin/afs-node").write_bytes(wrong_elf)
+            candidate = config["new"]
+            manifest = {"commit": candidate["commit"], "target": candidate["target"], "dirty": False,
+                        "with_afs": True, "files": {"bin/afs-node": hashlib.sha256(wrong_elf).hexdigest()}}
+            raw = json.dumps(manifest).encode()
+            (package / "manifest.json").write_bytes(raw)
+            candidate.update(package=str(package), manifest_sha256=hashlib.sha256(raw).hexdigest())
+            path.write_text(json.dumps(config))
+            controller = Reinstall(path, base / "evidence")
+            baseline = {"services": {"afs-node": {"elf": {"class": 2, "byte_order": "little", "machine": 62}}}}
+
+            def probe(_phase, role, action, **values):
+                return run_probe(action, dict(values, role=role, api="http://example.invalid", owner=controller.owner))
+
+            with patch.object(controller, "probe", side_effect=probe), patch.object(controller, "command") as command, \
+                    patch.object(reinstall_probe, "package_identity", return_value=baseline):
+                with self.assertRaisesRegex(ValueError, "ELF architecture differs"):
+                    controller.run()
+            command.assert_not_called()
+            self.assertEqual(controller.report["status"], "FAILED")
+
+    def test_uninstall_requires_unit_file_removal_even_when_systemd_reports_not_found(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit_path = Path(directory) / "agentos-afs-node.service"
+            unit_path.symlink_to(unit_path.with_name("missing"))
+            args = {"role": "B", "services": {"afs-node": {"unit_path": str(unit_path)}}}
+            stopped = subprocess.CompletedProcess([], 1)
+            absent = subprocess.CompletedProcess([], 1, "not-found\n", "")
+            with patch.object(reinstall_probe, "executable", return_value="tool"), \
+                    patch.object(reinstall_probe.subprocess, "run", side_effect=(stopped, absent, stopped, absent)):
+                with self.assertRaisesRegex(ValueError, "unit was not removed"):
+                    reinstall_probe.confirm_stopped("uninstalled", args)
+                unit_path.unlink()
+                record = reinstall_probe.confirm_stopped("uninstalled", args)
+                self.assertEqual(record["removed_units"], [str(unit_path)])
+
+    def test_home_nfs_export_probe_matches_only_the_configured_export(self):
+        storage = {"home_nfs_source": "node-a:/home-data"}
+        with patch.object(reinstall_probe, "executable", return_value="exportfs"), \
+                patch.object(reinstall_probe.subprocess, "check_output") as exports:
+            exports.return_value = "/home-data-copy *(rw)\n/home-data *(rw)\n"
+            self.assertTrue(reinstall_probe.home_export_active(storage))
+            exports.return_value = "/home-data-copy *(rw)\n"
+            self.assertFalse(reinstall_probe.home_export_active(storage))
+
+    def test_result_is_one_unprefixed_json_line(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            reinstall_probe.write_result({"node_id": "node-a"})
+        self.assertEqual(output.getvalue(), '{"node_id": "node-a"}\n')
