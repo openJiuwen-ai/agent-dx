@@ -727,12 +727,33 @@ responses use chunked framing without a fixed Content-Length. The server can
 emit a valid ending chunk after an in-place truncation. For a direct regular-file
 `files.copy_to_local()`, the SDK checks the received length against the size from
 the initial `file.stat`, even when the response uses chunked framing. A length
-mismatch raises `EnvironmentError` and preserves any existing destination.
-A transfer interrupted before the ending chunk remains eligible for Range
-resume. Copy and resume require the source length to stay stable from the
-metadata lookup through the transfer. Size checks cannot detect changes that
-preserve the file length. The stat size of a symbolic link describes the link
+mismatch never publishes the destination. A clean response that ends short
+rolls back bytes written by that attempt and retries using the existing
+`ADX_RESUME_MAX_RETRIES` limit (default 3) and remaining download budget. A
+retry can use Range from the retained partial-file offset. Exhaustion raises
+`EnvironmentError(code="INVALID_DOWNLOAD_RESPONSE")` and preserves any existing
+destination. Invalid ranges, conflicting lengths and excess response bytes
+fail without these retries. A transfer interrupted before the ending chunk
+also remains eligible for Range resume. Copy and resume require the source length
+to stay stable from the metadata lookup through the transfer. Size checks cannot
+detect changes that preserve the file length. The stat size of a symbolic link describes the link
 itself, so a copy through a link uses the response's length information.
+
+Regular-file downloads also retry HTTP 502/503/504 unless the error explicitly
+declares `retry="never"` or `outcome="terminal"`. These failures share the
+`ADX_RESUME_MAX_RETRIES` allowance with interrupted and short-body attempts;
+the SDK retains the partial-file offset and original download deadline. Gateway
+status retries use exponential backoff starting at 0.1 seconds, capped at
+30 seconds, plus 0–0.1 seconds of jitter. With a total timeout, the SDK waits at
+least the numeric `Retry-After` delay when supplied; if that delay cannot fit the
+remaining budget, it fails with `DOWNLOAD_TIMEOUT` before sleeping or sending
+another request. When a negative total timeout disables the deadline, each retry
+wait is capped at 30 seconds, including `Retry-After` and jitter. Exhausting the
+retry count preserves the final HTTP status and error metadata. Other HTTP
+errors remain immediate failures. This policy applies to regular files downloaded
+to disk; in-memory reads and directory tar downloads retain their existing policy.
+Ordinary uploads do not acquire these gateway-status retries. Resumable uploads
+retain their existing upload-ID and progress-query recovery.
 
 For a direct ordinary-file copy, `ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` defaults
 to 30 seconds of HTTP read inactivity. `ADX_DIRECT_DOWNLOAD_TIMEOUT` defaults
@@ -862,7 +883,12 @@ the running command; automatic idle checkpointing waits for client activity to e
 For watch-backed waits with a positive `timeout`, the initial registry read,
 watch intervals, subsequent reads and transport retries share the same deadline.
 For `wait_async()`, this includes waiting for a thread to run the registry read.
-If the initial read fails, its exception is preserved; an async timer expiry
+Transient failures of the initial status read get at most three read attempts,
+one second apart, within the existing 30-second read-retry ceiling and caller
+deadline. Each attempt is capped at the 10-second poll interval. These reads
+query the same command ID and do not resubmit the command; underlying transport
+retries still share each attempt's budget. The first successful read needs no
+additional RPC. Exhaustion preserves the read exception; an async timer expiry
 before the first observation reports `COMMAND_STATE_UNAVAILABLE` with an unknown
 outcome. HTTP request timeouts are enforced per network phase. Retryable failures
 in periodic reads during a checkpoint or transport interruption keep their
@@ -875,7 +901,8 @@ queued for a worker. This result ends only the local wait; it does not confirm
 the command's current state. The same handle can wait again for its authoritative
 result. Terminal and nonretryable errors, and read retries exhausted before the
 caller's wait deadline, preserve their exception metadata. `wait(0)` and
-`wait_async(0)` query the registry without opening a watch.
+`wait_async(0)` remain one-shot registry queries without opening a watch or
+adding these initial-read retries.
 A client restart also
 does not terminate the remote command. `CommandHandle.kill()` and
 `environment.commands.kill()` return `False` when the command is absent or already

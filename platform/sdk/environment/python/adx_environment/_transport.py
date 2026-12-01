@@ -75,6 +75,10 @@ class EnvironmentError(RuntimeError):
         self.first_error = first_error
 
 
+class _IncompleteDownloadResponse(EnvironmentError):
+    """A complete HTTP response ended before the expected file bytes arrived."""
+
+
 class EnvironmentNotFound(EnvironmentError):
     def __init__(self, environment_id: str, message: Optional[str] = None):
         super().__init__(
@@ -154,9 +158,9 @@ class _InvokeResult(dict):
 
 
 class _RetryableHTTPStatus(EnvironmentHTTPError):
-    """Transient gateway response whose create/delete outcome may be unknown."""
+    """Transient gateway response eligible for an operation's bounded retries."""
 
-    def __init__(self, error: EnvironmentHTTPError):
+    def __init__(self, error: EnvironmentHTTPError, *, retry_after: float = 0.0):
         super().__init__(
             error.status_code,
             error.payload,
@@ -172,6 +176,7 @@ class _RetryableHTTPStatus(EnvironmentHTTPError):
             request_forwarded=error.request_forwarded,
             first_error=error.first_error,
         )
+        self.retry_after = retry_after
 
 
 class _CreateOutcomeUnknown(EnvironmentError):
@@ -191,6 +196,7 @@ _DIRECT_UNKNOWN_OUTCOME_ERRORS = (
     httpx.WriteTimeout,
 )
 _DIRECT_RETRY_BACKOFF_SECONDS = 0.1
+_DOWNLOAD_RETRY_MAX_DELAY_SECONDS = 30.0
 _DIRECT_POOL_TIMEOUT_SECONDS = 2.0
 _RELAY_CONNECT_TIMEOUT = "RELAY_CONNECT_TIMEOUT"
 # A single missing route is commonly a transient publication race. Keep trying
@@ -1180,14 +1186,14 @@ class EnvironmentClient:
                 and detail.get("requestForwarded") is False and detail.get("requestId") == request_id)
 
     @staticmethod
-    def _resume_retry_delay(response: httpx.Response) -> float:
+    def _resume_retry_delay(response: httpx.Response, *, limit: Optional[float] = 30.0) -> float:
         try:
             seconds = float(response.headers.get("Retry-After", "1"))
         except ValueError:
             seconds = 1.0
         if not math.isfinite(seconds) or seconds < 0:
             seconds = 1.0
-        return min(seconds, 30.0)
+        return seconds if limit is None else min(seconds, limit)
 
     @contextmanager
     def _data_response(
@@ -1199,12 +1205,15 @@ class EnvironmentClient:
         stream=False,
         deadline: Optional[float] = None,
         read_idle_timeout: Optional[float] = None,
+        retry_download_status: bool = False,
         **kwargs,
     ):
         """Retry only an authoritative not-forwarded reply, with a replayable body.
 
         Generic file transport failures keep the file API's existing recovery
         behavior. An iterator cannot be replayed after HTTPX has consumed it.
+        Regular-file GETs can delegate transient statuses to their existing
+        outer retry budget, including its shared deadline and Range offset.
         """
         logical = ADX_GET_DEFAULT_TIMEOUT if timeout is None else timeout
         if isinstance(logical, bool) or not isinstance(logical, (int, float)) or not math.isfinite(logical):
@@ -1253,7 +1262,18 @@ class EnvironmentClient:
                         content = b"".join(self._download_chunks(response.iter_raw(), deadline))
                         response = httpx.Response(response.status_code, headers=response.headers, content=content)
                 error = self._http_error(response, request_id=request_id)
-                if not self._is_resuming(response, error, request_id) or not replayable or attempt + 1 == attempt_limit:
+                resuming = self._is_resuming(response, error, request_id)
+                retryable_download = retry_download_status and method == "GET" and not resuming
+                retryable_error = (
+                    response.status_code in _RETRYABLE_GATEWAY_STATUS_CODES
+                    and error.retry != "never" and error.outcome != "terminal"
+                )
+                if retryable_download and retryable_error:
+                    retry_after = (
+                        self._resume_retry_delay(response, limit=None) if "Retry-After" in response.headers else 0.0
+                    )
+                    raise _RetryableHTTPStatus(error, retry_after=retry_after)
+                if not resuming or not replayable or attempt + 1 == attempt_limit:
                     raise error
                 delay = self._resume_retry_delay(response) + random.uniform(0, 0.1)
             response.close()
@@ -1486,7 +1506,12 @@ class EnvironmentClient:
         download_type: str = "file",
         expected_size: Optional[int] = None,
     ) -> None:
-        """Download a file/tar over the required /direct binary data path."""
+        """Download a file/tar over the required /direct binary data path.
+
+        Regular files retry interrupted or short responses and transient gateway
+        statuses within the original download budget and resume limit, publishing
+        only a validated result.
+        """
         if download_type == "file":
             self._download_file_resumable(
                 environment_id, remote_path, local_path, rpc_timeout, expected_size=expected_size,
@@ -1530,6 +1555,7 @@ class EnvironmentClient:
         if parent:
             os.makedirs(parent, exist_ok=True)
         attempts = 0
+        retry_backoff = _DIRECT_RETRY_BACKOFF_SECONDS
         total_size = expected_size
         while True:
             offset = os.path.getsize(part_path) if os.path.exists(part_path) else 0
@@ -1539,6 +1565,7 @@ class EnvironmentClient:
             try:
                 with self._data_response(
                     "GET", url, total_timeout, stream=True, deadline=deadline, read_idle_timeout=idle_timeout,
+                    retry_download_status=True,
                     params={"path": remote_path, "type": "file"},
                     headers=headers,
                 ) as resp:
@@ -1556,12 +1583,25 @@ class EnvironmentClient:
                     self._download_remaining(deadline)
                 os.replace(part_path, local_path)
                 return
-            except httpx.RequestError as e:
+            except (httpx.RequestError, _IncompleteDownloadResponse, _RetryableHTTPStatus) as e:
                 if deadline is not None:
                     self._download_remaining(deadline)
                 attempts += 1
                 if attempts > self._resume_max_retries:
+                    if isinstance(e, EnvironmentError):
+                        raise e
                     raise EnvironmentError(f"direct download {environment_id} failed: {e}") from e
+                if isinstance(e, _RetryableHTTPStatus):
+                    delay = max(e.retry_after, retry_backoff)
+                    delay += random.uniform(0, 0.1)
+                    if deadline is None:
+                        delay = min(delay, _DOWNLOAD_RETRY_MAX_DELAY_SECONDS)
+                    if deadline is not None and delay >= self._download_remaining(deadline):
+                        raise EnvironmentError(
+                            "direct download budget exhausted before retry", code="DOWNLOAD_TIMEOUT",
+                        ) from e
+                    time.sleep(delay)
+                retry_backoff = min(retry_backoff * 2, _DOWNLOAD_RETRY_MAX_DELAY_SECONDS)
 
     @staticmethod
     def _download_response_size(
@@ -1622,7 +1662,7 @@ class EnvironmentClient:
                     f.write(chunk)
             if expected is not None and received != expected:
                 f.truncate(start)
-                raise EnvironmentError(
+                raise _IncompleteDownloadResponse(
                     f"download response ended at {received} bytes, expected {expected}",
                     code="INVALID_DOWNLOAD_RESPONSE",
                 )

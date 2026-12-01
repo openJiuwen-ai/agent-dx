@@ -121,6 +121,19 @@ Requests already sent are never replayed. Delayed revocations invalidate only
 older pool revisions. Planned node upgrades wait for natural stream inactivity,
 then close admission against the observed activity revision before checkpointing.
 
+The backend HTTP pool tracks the lifetime of each connection task. If that task
+exits or is canceled while a readiness check, response-header future or response
+body remains pending, the pending operation fails and its connection is discarded.
+A response already available takes precedence over the task-exit notification.
+Dead idle connections are replaced before forwarding. For an already-sent
+request, task exit before headers produces HTTP 502; after headers it terminates
+the body with an error, without reporting success or replaying the request.
+This retains the existing Tokio connection task handle, polled only when the
+HTTP operation is pending, without another task or notification channel. It adds
+no response timer and leaves slow transfers on live connections under the existing
+caller timeout policy. It does not attest
+that a frontend client has received the response.
+
 The pool defaults to 64 concurrent connections per endpoint, 64 idle
 connections per endpoint, 1024 idle connections globally, a 3 second acquire
 timeout, and a 5 second idle lifetime. An idle pooled HTTP connection is still
