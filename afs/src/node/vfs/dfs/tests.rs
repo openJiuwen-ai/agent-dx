@@ -1980,44 +1980,6 @@ mod write_semantics;
 mod write_state;
 
 #[test]
-fn t1_lookup_then_getattr_reuses_the_same_attributes() {
-    let (_temp, meta, fs) = test_fs();
-    let entry = fs
-        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
-        .unwrap();
-    let before = meta.get_inode_call_count();
-    let attr = fs.getattr(&context(), entry.inode, None).unwrap();
-    assert_eq!(attr, entry.attributes);
-    assert_eq!(
-        meta.get_inode_call_count() - before,
-        0,
-        "unexpected GetInode after Lookup"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn t2_t4_remote_head_change_visible_when_lookup_window_expires() {
-    let (_temp, meta, fs) = test_fs();
-    let entry = fs
-        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
-        .unwrap();
-    let before = meta.get_inode_call_count();
-    meta.publish_external_version(8192);
-    tokio::time::advance(Duration::from_millis(99)).await;
-    assert_eq!(
-        fs.getattr(&context(), entry.inode, None).unwrap(),
-        entry.attributes
-    );
-    assert_eq!(meta.get_inode_call_count(), before);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(
-        fs.getattr(&context(), entry.inode, None).unwrap().size,
-        8192
-    );
-    assert_eq!(meta.get_inode_call_count(), before + 1);
-}
-
-#[test]
 fn t3_local_mutations_force_the_next_getattr_to_refresh() {
     let (_temp, meta, fs) = test_fs();
     let root = fs.root_inode();
@@ -2030,8 +1992,8 @@ fn t3_local_mutations_force_the_next_getattr_to_refresh() {
         fs.getattr(&context(), inode, None).unwrap();
         assert_eq!(
             meta.get_inode_call_count(),
-            before,
-            "expected warm attribute cache"
+            before + 1,
+            "warm lookup must still refresh permissions"
         );
     };
     let refresh = || {
@@ -2090,34 +2052,6 @@ fn t3_local_mutations_force_the_next_getattr_to_refresh() {
     refresh();
 }
 
-#[tokio::test(start_paused = true)]
-async fn t6_attribute_capacity_evicts_the_least_recently_used_inode() {
-    let (_temp, meta, fs) = test_fs();
-    let lookup = |index: usize| {
-        meta.inode.lock().unwrap().inode_id = InodeId::new(format!("inode:{index}"));
-        fs.lookup(&context(), fs.root_inode(), OsStr::new("file"))
-            .unwrap()
-            .inode
-    };
-    let oldest = lookup(0);
-    let victim = lookup(1);
-    for index in 2..65_536 {
-        lookup(index);
-    }
-    let before = meta.get_inode_call_count();
-    fs.getattr(&context(), oldest, None).unwrap();
-    lookup(65_536);
-    fs.getattr(&context(), oldest, None).unwrap();
-    assert_eq!(
-        meta.get_inode_call_count(),
-        before,
-        "recently used entry was lost"
-    );
-    meta.inode.lock().unwrap().inode_id = InodeId::new("inode:1");
-    fs.getattr(&context(), victim, None).unwrap();
-    assert_eq!(meta.get_inode_call_count(), before + 1);
-}
-
 #[test]
 fn t7_disabled_attribute_window_reaches_meta_on_every_getattr() {
     let (_temp, meta, fs) = test_fs();
@@ -2131,20 +2065,6 @@ fn t7_disabled_attribute_window_reaches_meta_on_every_getattr() {
         assert_eq!(fs.getattr(&context(), entry.inode, None).unwrap().uid, uid);
     }
     assert_eq!(meta.get_inode_call_count() - before, 2);
-}
-
-#[test]
-fn t3_inflight_lookup_cannot_restore_an_invalidated_head() {
-    let (_temp, meta, fs) = test_fs();
-    let old = meta.inode.lock().unwrap().clone();
-    let delayed_lookup = fs.attr_cache.begin();
-    let id = fs.backend_inode(&old.inode_id).unwrap();
-    fs.page_cache_version_changed(id);
-    fs.attr_cache.observe(delayed_lookup, &old);
-    meta.inode.lock().unwrap().attributes.uid = 55;
-    let before = meta.get_inode_call_count();
-    assert_eq!(fs.getattr(&context(), id, None).unwrap().uid, 55);
-    assert_eq!(meta.get_inode_call_count(), before + 1);
 }
 
 #[test]
@@ -2166,104 +2086,10 @@ fn directory_permission_ttl_does_not_gain_a_second_attribute_window() {
     assert_eq!(meta.get_inode_call_count() - before, 1);
 }
 
-fn assert_stale_permission(result: Result<impl std::fmt::Debug>) {
-    let error = result.expect_err("a stale permission answer must fail the operation");
-    assert_eq!(error.code(), afs_error::NODE_DFS_STALE_NAME, "{error:?}");
-    assert_eq!(crate::error::errno(&error), libc::ESTALE);
-}
-
 fn chmod_by_peer(meta: &RecordingMeta, permission: u32) {
     let mut inode = meta.inode.lock().unwrap();
     inode.attributes.mode = inode.attributes.mode & !0o777 | permission;
     inode.revision += 1;
-}
-
-/// P1 (!347). With `default_permissions` the kernel authorizes an open with
-/// the reply to its permission GETATTR, which the Node cannot tell apart from
-/// a stat. A peer's chmod committed after the cached answer must not let the
-/// first open on this Node succeed on that answer.
-#[test]
-fn p1_first_open_after_peer_chmod_fails_stale_until_the_kernel_rechecks() {
-    let (_temp, meta, fs) = test_fs();
-    let root = fs.root_inode();
-    let entry = fs.lookup(&context(), root, OsStr::new("file")).unwrap();
-    let served = fs.getattr(&context(), entry.inode, None).unwrap();
-    assert_eq!(served.mode & 0o777, 0o640);
-    chmod_by_peer(&meta, 0o600);
-    // The kernel's permission GETATTR in the open syscall.
-    assert_eq!(
-        fs.getattr(&context(), entry.inode, None).unwrap().mode & 0o777,
-        0o640,
-        "inside the window the GETATTR is answered from the observation"
-    );
-    for flags in [libc::O_RDONLY, libc::O_RDWR] {
-        assert_stale_permission(fs.open(&context(), entry.inode, flags));
-        // The kernel's revalidating retry asks again and sees the new mode.
-        fs.lookup(&context(), root, OsStr::new("file")).unwrap();
-        assert_eq!(
-            fs.getattr(&context(), entry.inode, None).unwrap().mode & 0o777,
-            0o600
-        );
-        let handle = fs.open(&context(), entry.inode, flags).unwrap();
-        fs.release(&context(), handle).unwrap();
-        chmod_by_peer(&meta, 0o640);
-        fs.lookup(&context(), root, OsStr::new("file")).unwrap();
-        fs.getattr(&context(), entry.inode, None).unwrap();
-        chmod_by_peer(&meta, 0o600);
-    }
-}
-
-#[test]
-fn p1_open_after_peer_chown_fails_stale() {
-    let (_temp, meta, fs) = test_fs();
-    let entry = fs
-        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
-        .unwrap();
-    let served = fs.getattr(&context(), entry.inode, None).unwrap();
-    {
-        let mut inode = meta.inode.lock().unwrap();
-        inode.attributes.uid = served.uid + 1;
-        inode.revision += 1;
-    }
-    assert_stale_permission(fs.open(&context(), entry.inode, libc::O_WRONLY));
-}
-
-#[test]
-fn p1_unchanged_permission_open_keeps_the_coalesced_getattr() {
-    let (_temp, meta, fs) = test_fs();
-    let entry = fs
-        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
-        .unwrap();
-    let before = meta.get_inode_call_count();
-    // The kernel's permission GETATTR still takes the window.
-    fs.getattr(&context(), entry.inode, None).unwrap();
-    assert_eq!(
-        meta.get_inode_call_count(),
-        before,
-        "the GETATTR left the window"
-    );
-    // A peer write changes length and times, not the permission basis.
-    meta.publish_external_version(8192);
-    let handle = fs.open(&context(), entry.inode, libc::O_RDONLY).unwrap();
-    fs.release(&context(), handle).unwrap();
-}
-
-#[test]
-fn p1_truncate_and_link_by_path_after_peer_chmod_fail_stale() {
-    let (_temp, meta, fs) = test_fs();
-    let root = fs.root_inode();
-    let entry = fs.lookup(&context(), root, OsStr::new("file")).unwrap();
-    fs.getattr(&context(), entry.inode, None).unwrap();
-    chmod_by_peer(&meta, 0o444);
-    let truncate = AttributeChange {
-        size: Some(0),
-        ..Default::default()
-    };
-    assert_stale_permission(fs.setattr(&context(), entry.inode, None, &truncate));
-    fs.lookup(&context(), root, OsStr::new("file")).unwrap();
-    fs.getattr(&context(), entry.inode, None).unwrap();
-    chmod_by_peer(&meta, 0o400);
-    assert_stale_permission(fs.link(&context(), entry.inode, root, OsStr::new("alias")));
 }
 
 /// P1 (!347), `dfs_kernel_cache_ttl_ms = 0` with a positive attribute window:
@@ -2287,4 +2113,26 @@ fn p1_directory_attributes_never_take_the_window_without_a_kernel_ttl() {
         0o700
     );
     assert_eq!(meta.get_inode_call_count() - before, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn getattr_window_always_returns_the_current_authorization_fields() {
+    let (_temp, meta, fs) = test_fs();
+    let fs = fs.with_attr_coalesce_window(Duration::from_millis(1000));
+    let entry = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let before = meta.get_inode_call_count();
+    for (mode, uid, gid) in [(0o106440, 50, 60), (0o100600, 51, 61)] {
+        {
+            let mut inode = meta.inode.lock().unwrap();
+            inode.attributes.mode = mode;
+            inode.attributes.uid = uid;
+            inode.attributes.gid = gid;
+            inode.revision += 1;
+        }
+        let attr = fs.getattr(&context(), entry.inode, None).unwrap();
+        assert_eq!((attr.mode, attr.uid, attr.gid), (mode, uid, gid));
+    }
+    assert_eq!(meta.get_inode_call_count() - before, 2);
 }

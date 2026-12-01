@@ -110,7 +110,7 @@ impl DistributedFs {
             )?;
             self.fsync(ctx, created.handle, SyncMode::Full)?;
             let inode_id = self.inode_id(created.entry.inode)?;
-            let current = self.validate_inode(self.get_head(&inode_id)?)?;
+            let current = self.validate_inode(self.meta.get_inode(&inode_id)?)?;
             self.refresh_inode_record(
                 self.meta
                     .bind_lazy_source(crate::dfs::BindLazySourceRequest {
@@ -142,7 +142,7 @@ impl DistributedFs {
     }
 
     fn match_lazy_file(&self, entry: Entry, source: &LazyFileSpec) -> Result<Entry> {
-        let inode = self.get_head(&self.inode_id(entry.inode)?)?;
+        let inode = self.meta.get_inode(&self.inode_id(entry.inode)?)?;
         if descriptor(&inode)?.as_ref() != Some(source) || entry.attributes.size != source.length {
             return Err(Error::coded(
                 afs_error::IO_ALREADY_EXISTS,
@@ -204,7 +204,7 @@ impl DistributedFs {
                 Err(error) => return Err(error),
             }
         }
-        let mut inode = self.validate_inode(self.get_head(&snapshot.inode_id)?)?;
+        let mut inode = self.validate_inode(self.meta.get_inode(&snapshot.inode_id)?)?;
         if descriptor(&inode)?.as_ref() != Some(&source) {
             return Err(stale("lazy-file source changed"));
         }
@@ -332,7 +332,7 @@ impl DistributedFs {
                 return Ok(Some(data));
             }
             self.fill_lazy_owned(&inode, lease, &source, offset, count, deadline)?;
-            inode = self.validate_inode(self.get_head(&inode.inode_id)?)?;
+            inode = self.validate_inode(self.meta.get_inode(&inode.inode_id)?)?;
             break;
         }
         // Keep the fresh version live until delivery. Reading a newly
@@ -470,7 +470,7 @@ impl DistributedFs {
                 if Instant::now() >= deadline {
                     return Err(unavailable("lazy fill deadline exceeded"));
                 }
-                let fresh = self.validate_inode(self.get_head(&inode.inode_id)?)?;
+                let fresh = self.validate_inode(self.meta.get_inode(&inode.inode_id)?)?;
                 if descriptor(&fresh)?.as_ref() != Some(source) {
                     return Err(stale("lazy source changed"));
                 }

@@ -202,7 +202,6 @@ impl DistributedFs {
         reason: CommitReason,
         wait: CommitWait,
     ) -> Result<Option<u64>> {
-        let _invalidate = self.attr_cache.mutation(Some(inode_id));
         let wait_for_operation = wait.waits_for_operations();
         let commit_span = tracing::info_span!(
             "node.dfs.commit",
@@ -475,7 +474,7 @@ impl DistributedFs {
             (Err(error), InFlightCommit::Metadata(sync, _))
                 if error.code() == afs_error::META_DFS_CONFLICT =>
             {
-                Some(self.validate_inode(self.get_head(&sync.inode_id)?)?)
+                Some(self.validate_inode(self.meta.get_inode(&sync.inode_id)?)?)
             }
             _ => None,
         };

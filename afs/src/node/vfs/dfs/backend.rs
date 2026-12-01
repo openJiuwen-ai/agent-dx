@@ -8,7 +8,6 @@ impl Backend for DistributedFs {
         name: &OsStr,
         source: &super::super::lazy_fill::LazyFileSpec,
     ) -> Result<Entry> {
-        let _invalidate = self.attr_cache.mutation(None);
         self.prepare_lazy(ctx, parent, name, source)
     }
 
@@ -29,12 +28,6 @@ impl Backend for DistributedFs {
                         .lock()
                         .is_ok_and(|state| state.opened_page_identity.is_some())
             })
-    }
-
-    fn page_cache_version_changed(&self, inode: BackendInode) {
-        if let Ok(id) = self.inode_id(inode) {
-            self.attr_cache.invalidate(Some(&id));
-        }
     }
 
     fn page_cache_identity(&self, handle: FileHandle) -> Option<PageCacheIdentity> {
@@ -78,7 +71,7 @@ impl Backend for DistributedFs {
 
     fn statfs(&self, _: &RequestContext, inode: BackendInode) -> Result<FilesystemCapacity> {
         let inode_id = self.inode_id(inode)?;
-        let record = self.validate_inode(self.get_head(&inode_id)?)?;
+        let record = self.validate_inode(self.meta.get_inode(&inode_id)?)?;
         if record.inode_id != inode_id {
             return Err(invalid("Meta returned a different DFS inode for statfs"));
         }
@@ -128,7 +121,8 @@ impl Backend for DistributedFs {
     fn lookup(&self, _: &RequestContext, parent: BackendInode, name: &OsStr) -> Result<Entry> {
         let parent_id = self.inode_id(parent)?;
         let inode = self.validate_inode(
-            self.lookup_head(&parent_id, name.as_encoded_bytes())?
+            self.meta
+                .lookup(&parent_id, name.as_encoded_bytes())?
                 .ok_or_else(|| {
                     Error::coded(afs_error::NODE_VFS_NOT_FOUND, "DFS dentry not found")
                 })?,
@@ -160,7 +154,14 @@ impl Backend for DistributedFs {
             {
                 let opened = snapshot.opened_inode.as_ref();
                 let (size, blocks) = self.inode_size_and_blocks(opened)?;
-                return Ok(attributes(opened, size, blocks));
+                // The descriptor pins bytes; the kernel can also use this reply for permissions.
+                let current =
+                    self.validate_inode(self.meta.get_inode(&snapshot.inode_id).inspect_err(
+                        |error| {
+                            self.invalidate_native_inode_views_on_error(&snapshot.inode_id, error);
+                        },
+                    )?)?;
+                return Ok(attributes(&current, size, blocks));
             }
             if let Some(remote) = self.remote_provider_visible_for_reads(&snapshot.inode_id)? {
                 return self
@@ -170,9 +171,12 @@ impl Backend for DistributedFs {
                         self.invalidate_native_inode_views_on_error(&snapshot.inode_id, error);
                     });
             }
-            let observed = self.get_head(&snapshot.inode_id).inspect_err(|error| {
-                self.invalidate_native_inode_views_on_error(&snapshot.inode_id, error);
-            })?;
+            let observed = self
+                .meta
+                .get_inode(&snapshot.inode_id)
+                .inspect_err(|error| {
+                    self.invalidate_native_inode_views_on_error(&snapshot.inode_id, error);
+                })?;
             if self.read_engine.has_external_backend() {
                 let record = self.refresh_inode_record(observed, true, true)?;
                 return self.visible_attributes(&record);
@@ -189,10 +193,7 @@ impl Backend for DistributedFs {
                     self.invalidate_native_inode_views_on_error(&inode_id, error);
                 });
         }
-        if let Some(attr) = self.cached_attributes(&inode_id)? {
-            return Ok(attr);
-        }
-        let observed = self.get_head(&inode_id).inspect_err(|error| {
+        let observed = self.meta.get_inode(&inode_id).inspect_err(|error| {
             self.invalidate_native_inode_views_on_error(&inode_id, error);
         })?;
         let record = if self.read_engine.has_external_backend() {
@@ -227,20 +228,13 @@ impl Backend for DistributedFs {
             unix_ms_of(time)?;
         }
         let inode_id = self.inode_id(inode)?;
-        let _invalidate = self.attr_cache.mutation(Some(&inode_id));
         let _lease_admission = if handle.is_none() || options.kill_suidgid {
             self.lease_admission(&inode_id)?
         } else {
             None
         };
-        if let Some(head) = change.size.map(|_| self.get_head(&inode_id)).transpose()? {
-            // truncate(2) by path: the kernel checked write permission alone.
-            if handle.is_none() {
-                self.attr_cache.check_permission_basis(&head)?;
-            }
-            if lazy_fill::sealed(&head) {
-                return Err(invalid("immutable-origin file length cannot change"));
-            }
+        if change.size.is_some() && lazy_fill::sealed(&self.meta.get_inode(&inode_id)?) {
+            return Err(invalid("immutable-origin file length cannot change"));
         }
         let mut change = change.clone();
         let mut killpriv_setattr = false;
@@ -254,7 +248,7 @@ impl Backend for DistributedFs {
             None
         };
         if options.kill_suidgid {
-            let current = self.validate_inode(self.get_head(&inode_id)?)?;
+            let current = self.validate_inode(self.meta.get_inode(&inode_id)?)?;
             if current.kind == InodeKind::Regular {
                 if let Some(state) = self.local_write_state_for_killpriv(&current)? {
                     killpriv_setattr = true;
@@ -334,7 +328,7 @@ impl Backend for DistributedFs {
                         CommitWait::AfterOperations,
                     )?;
                     let updated =
-                        self.refresh_inode_record(self.get_head(&inode_id)?, true, true)?;
+                        self.refresh_inode_record(self.meta.get_inode(&inode_id)?, true, true)?;
                     return self.visible_attributes(&updated);
                 }
                 return self.visible_attributes(&updated);
@@ -441,7 +435,7 @@ impl Backend for DistributedFs {
                         &session,
                         previous_provider,
                     )?;
-                    record = self.observe_inode_record(self.get_head(&inode_id)?)?;
+                    record = self.observe_inode_record(self.meta.get_inode(&inode_id)?)?;
                 }
                 break (record, None);
             }
@@ -472,7 +466,6 @@ impl Backend for DistributedFs {
         flags: i32,
         options: OpenOptions,
     ) -> Result<CreatedFile> {
-        let _invalidate = self.attr_cache.mutation(None);
         let now = now_unix_ms();
         let mode = mode & !ctx.umask;
         let mode = if options.kill_suidgid {
@@ -611,7 +604,6 @@ impl Backend for DistributedFs {
         kind: SpecialFileKind,
         mode: u32,
     ) -> Result<Entry> {
-        let _invalidate = self.attr_cache.mutation(None);
         let now = now_unix_ms();
         let inode = self.validate_inode(self.meta.mknod(MknodRequest {
             caller_id: self.identity.node_id.clone(),
@@ -663,8 +655,6 @@ impl Backend for DistributedFs {
             None
         };
         let writable = flags & libc::O_ACCMODE != libc::O_RDONLY;
-        let _invalidate = (writable || flags & libc::O_TRUNC != 0)
-            .then(|| self.attr_cache.mutation(Some(&inode_id)));
         let name = self.recent_names.check(&inode_id, ctx.pid);
         let (opened_inode, write_session, read_pin) = if writable {
             let mut retry_handoff = self.lease_handoff.enabled;
@@ -746,8 +736,6 @@ impl Backend for DistributedFs {
             let (preflight, pin, _) =
                 self.open_preflight_for_name(&inode_id, ctx.pid, name.as_name())?;
             let preflight = self.validate_inode(preflight)?;
-            // The kernel authorized this open with its last attribute reply.
-            self.attr_cache.check_permission_basis(&preflight)?;
             rw_open::validate_open_kind(&preflight, flags)?;
             let inode = if self.read_engine.has_external_backend() {
                 self.refresh_inode_record(preflight, true, true)?
@@ -1020,7 +1008,6 @@ impl Backend for DistributedFs {
     ) -> Result<usize> {
         self.observe_handle_error(handle)?;
         let snapshot = self.handle_snapshot(handle)?;
-        let _invalidate = self.attr_cache.mutation(Some(&snapshot.inode_id));
         if lazy_fill::sealed(&snapshot.opened_inode) && !snapshot.handle.origin_fill {
             return Err(invalid(
                 "immutable-origin files cannot be written by callers",
@@ -1071,7 +1058,6 @@ impl Backend for DistributedFs {
     ) -> Result<u64> {
         let source = self.handle_snapshot(range.source)?;
         let destination = self.handle_snapshot(range.destination)?;
-        let _invalidate = self.attr_cache.mutation(Some(&destination.inode_id));
         if lazy_fill::sealed(&source.opened_inode) || lazy_fill::sealed(&destination.opened_inode) {
             return Err(Error::coded(
                 afs_error::IO_NOT_SUPPORTED,
@@ -1113,7 +1099,7 @@ impl Backend for DistributedFs {
             CommitReason::FULL_SYNC,
             CommitWait::AfterOperations,
         )?;
-        let inode = self.validate_inode(self.get_head(&source.inode_id)?)?;
+        let inode = self.validate_inode(self.meta.get_inode(&source.inode_id)?)?;
         let Some(version_id) = inode.head_version else {
             return Ok(0);
         };
@@ -1387,7 +1373,6 @@ impl Backend for DistributedFs {
         name: &OsStr,
         mode: u32,
     ) -> Result<Entry> {
-        let _invalidate = self.attr_cache.mutation(None);
         let now = now_unix_ms();
         let inode = self.validate_inode(self.meta.mkdir(
             &self.identity.operation_id("mkdir"),
@@ -1416,7 +1401,6 @@ impl Backend for DistributedFs {
     }
 
     fn unlink(&self, ctx: &RequestContext, parent: BackendInode, name: &OsStr) -> Result<()> {
-        let _invalidate = self.attr_cache.mutation(None);
         let parent_id = self.inode_id(parent)?;
         let removed = self.meta.unlink(
             &self.identity.operation_id("unlink"),
@@ -1431,7 +1415,6 @@ impl Backend for DistributedFs {
     }
 
     fn rmdir(&self, ctx: &RequestContext, parent: BackendInode, name: &OsStr) -> Result<()> {
-        let _invalidate = self.attr_cache.mutation(None);
         let parent_id = self.inode_id(parent)?;
         let removed = self.meta.rmdir(
             &self.identity.operation_id("rmdir"),
@@ -1454,7 +1437,6 @@ impl Backend for DistributedFs {
         to_name: &OsStr,
         flags: RenameFlags,
     ) -> Result<()> {
-        let _invalidate = self.attr_cache.mutation(None);
         let mode = rename_mode(flags)?;
         let operation_id = self.identity.operation_id("rename");
         let (old_parent, new_parent) = (self.inode_id(from_parent)?, self.inode_id(to_parent)?);
@@ -1504,7 +1486,6 @@ impl Backend for DistributedFs {
         name: &OsStr,
         target: &OsStr,
     ) -> Result<Entry> {
-        let _invalidate = self.attr_cache.mutation(None);
         let now = now_unix_ms();
         let inode = self.validate_inode(self.meta.symlink(SymlinkRequest {
             caller_id: self.identity.node_id.clone(),
@@ -1550,12 +1531,9 @@ impl Backend for DistributedFs {
         new_parent: BackendInode,
         new_name: &OsStr,
     ) -> Result<Entry> {
-        let _invalidate = self.attr_cache.mutation(None);
         let inode_id = self.inode_id(inode)?;
         let new_parent_id = self.inode_id(new_parent)?;
-        let current = self.validate_inode(self.get_head(&inode_id)?)?;
-        // protected_hardlinks: the kernel checked ownership or read/write access.
-        self.attr_cache.check_permission_basis(&current)?;
+        let current = self.validate_inode(self.meta.get_inode(&inode_id)?)?;
         let linked = self.refresh_inode_record(
             self.meta.link(
                 &self.identity.operation_id("link"),
@@ -1621,8 +1599,7 @@ impl Backend for DistributedFs {
         flags: i32,
     ) -> Result<()> {
         let inode_id = self.inode_id(inode)?;
-        let _invalidate = self.attr_cache.mutation(Some(&inode_id));
-        let current = self.validate_inode(self.get_head(&inode_id)?)?;
+        let current = self.validate_inode(self.meta.get_inode(&inode_id)?)?;
         self.refresh_inode_record(
             self.meta.set_xattr(SetXattrRequest {
                 caller_id: self.identity.node_id.clone(),
@@ -1642,8 +1619,7 @@ impl Backend for DistributedFs {
 
     fn removexattr(&self, ctx: &RequestContext, inode: BackendInode, name: &OsStr) -> Result<()> {
         let inode_id = self.inode_id(inode)?;
-        let _invalidate = self.attr_cache.mutation(Some(&inode_id));
-        let current = self.validate_inode(self.get_head(&inode_id)?)?;
+        let current = self.validate_inode(self.meta.get_inode(&inode_id)?)?;
         self.refresh_inode_record(
             self.meta.remove_xattr(RemoveXattrRequest {
                 caller_id: self.identity.node_id.clone(),

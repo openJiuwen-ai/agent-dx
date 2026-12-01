@@ -76,10 +76,7 @@ impl DistributedFs {
             Some(_) => {
                 let cached = self.readonly_version_for_inode(inode)?;
                 let length = cached.layout.file_length;
-                Ok((
-                    length,
-                    allocated_blocks(&cached.layout, length, None, &DirtyExtentMap::default())?,
-                ))
+                Ok((length, cached.allocated_blocks(self.attr_coalesce_window)?))
             }
             None if inode.kind == InodeKind::Symlink => Ok((
                 inode

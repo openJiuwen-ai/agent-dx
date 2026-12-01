@@ -47,7 +47,6 @@ impl DistributedFs {
     }
 
     pub(super) fn invalidate_native_inode_views_on_error(&self, inode_id: &InodeId, error: &Error) {
-        self.invalidate_attr_on_error(Some(inode_id), error);
         if matches!(
             error.kind(),
             afs_error::ErrorKind::PermissionDenied | afs_error::ErrorKind::Unauthenticated
@@ -228,7 +227,7 @@ impl DistributedFs {
                 branch = "inode",
                 cached = false,
             )
-            .in_scope(|| self.get_head(inode_id))?,
+            .in_scope(|| self.meta.get_inode(inode_id))?,
         )?;
         self.read_committed_inode(&inode, offset, out)
     }

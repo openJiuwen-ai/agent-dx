@@ -2824,7 +2824,7 @@ fn t7_attr_coalesce_window_accepts_zero_and_caps_at_one_second() {
         Config::resolve(Role::Node, cli)
     };
     let defaults = Config::resolve(Role::Node, Cli::parse_from(["afs-node"])).unwrap();
-    assert_eq!(defaults.dfs_attr_coalesce_ms, 100);
+    assert_eq!(defaults.dfs_attr_coalesce_ms, 0);
     assert_eq!(resolve("0").unwrap().dfs_attr_coalesce_ms, 0);
     assert_eq!(resolve("1000").unwrap().dfs_attr_coalesce_ms, 1000);
     assert!(resolve("1001").is_err());
