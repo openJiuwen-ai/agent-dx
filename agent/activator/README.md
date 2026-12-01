@@ -14,6 +14,8 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 
 模板发布者通过 `auto_prepare_snapshot: true` 启动 Golden 制备。独立与嵌入式 Activator 都基于不可变模板版本构造匿名制备任务，通过原生 Environment 接口提交给 API Server 和 Coordinator。版本与入队使用同一事务，后台扫描持久任务并沿原 UUID 重试，取得 Platform 制品保护后回填对应版本。新 Environment 的 Golden 选择按版本和已提交的决议执行。部署需同步更新使用 Agent 模板类型的 Gateway 和 Activator，启用嵌入式 Activator 时同步更新承载它的 API Server。业务镜像须遵守模板声明的就绪契约，并在首次认证连接后绑定真实工作区。新制备的版本 3 契约不注入 `GOLDEN_PHASE`，且 `restore_env` 必须为空；版本 2 配方不用于新分配，已有 Binding 的固定决议仍保留原配方环境。升级前在途任务完成时仍先取得制品保护。使用版本 3 Golden 需发布新模板版本。模板发布者负责可进入种子和快照的环境配置，Activator 不按变量名或内容实施 Golden 专属过滤。
 
+模板版本的 `prefer_golden_snapshot_source: false` 仅在新建 Environment 使用 Golden 时生效。共用请求构造保留 `snapshotId`，并通过现有 `scheduleAffinities` 提交 `ADX_CHECKPOINT_STORAGE Exists` 软节点亲和；共享快照的合格节点获得相同加分，Coordinator 跳过默认源节点偏好。发布含 `false` 的模板之前，先更新所有读取 Agent 模板的 Gateway 和 Activator；嵌入式部署更新承载它们的进程。
+
 内部端点统一为 POST `/internal/adx/v1/`：
 
 | 后缀 | 请求 | 行为 |

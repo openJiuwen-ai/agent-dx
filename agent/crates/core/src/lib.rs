@@ -190,6 +190,14 @@ impl Resources {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateDraft {
@@ -198,6 +206,9 @@ pub struct TemplateDraft {
     pub isolation_runtime: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_prepare_snapshot: bool,
+    /// Whether a new Environment restored from Golden prefers the snapshot's source node.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub prefer_golden_snapshot_source: bool,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub resources: Resources,
@@ -231,6 +242,8 @@ pub struct TemplateVersion {
     pub isolation_runtime: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_prepare_snapshot: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub prefer_golden_snapshot_source: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_preparation: Option<prewarm::SnapshotPreparation>,
     /// Server-generated restore recipe for this published version.
@@ -283,6 +296,7 @@ impl TemplateDraft {
             image: self.image.clone(),
             isolation_runtime: self.isolation_runtime.clone(),
             auto_prepare_snapshot: self.auto_prepare_snapshot,
+            prefer_golden_snapshot_source: self.prefer_golden_snapshot_source,
             snapshot_preparation: self
                 .auto_prepare_snapshot
                 .then_some(prewarm::SnapshotPreparation::Pending),
@@ -307,6 +321,7 @@ impl From<&TemplateVersion> for TemplateDraft {
             image: template.image.clone(),
             isolation_runtime: template.isolation_runtime.clone(),
             auto_prepare_snapshot: template.auto_prepare_snapshot,
+            prefer_golden_snapshot_source: template.prefer_golden_snapshot_source,
             env: template.env.clone(),
             resources: template.resources.clone(),
             lifecycle: template.lifecycle.clone(),

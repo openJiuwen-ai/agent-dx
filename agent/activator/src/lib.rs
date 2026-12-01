@@ -655,6 +655,7 @@ impl Activator {
                     .map_err(Error::Invalid)?;
             }
             execution.snapshot_id = Some(id.clone());
+            execution.prefer_golden_snapshot_source = template.prefer_golden_snapshot_source;
             execution.env.extend(recipe.restore_env.clone());
         }
         Ok(execution)

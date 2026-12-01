@@ -13,6 +13,12 @@ pub struct ExecutionSpec {
     pub isolation_runtime: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
+    /// Set from the published template only after selecting Golden for a new Environment.
+    #[serde(
+        default = "crate::default_true",
+        skip_serializing_if = "crate::is_true"
+    )]
+    pub prefer_golden_snapshot_source: bool,
     /// Managed Agent execution inherits the captured or image process.
     #[serde(default)]
     pub inherit_entrypoint: bool,
@@ -45,6 +51,7 @@ impl From<&TemplateVersion> for ExecutionSpec {
             image: value.image.clone(),
             isolation_runtime: value.isolation_runtime.clone(),
             snapshot_id: None,
+            prefer_golden_snapshot_source: true,
             inherit_entrypoint: true,
             entrypoint: vec![],
             working_dir: String::new(),
@@ -70,6 +77,7 @@ impl ExecutionSpec {
             isolation_runtime: self.isolation_runtime.clone(),
             prewarm_recipe: None,
             auto_prepare_snapshot: false,
+            prefer_golden_snapshot_source: true,
             snapshot_preparation: None,
             env: self.env.clone(),
             resources: self.resources.clone(),

@@ -19,6 +19,8 @@ Activator 通过 Environment 能力接口访问生命周期：独立部署使用
 
 `POST /api/agent/v2/templates` 接收不含 version 的 TemplateDraft。服务端在 tenant/template 范围内，通过同一 CAS 事务推进持久化序列并保存不可变模板快照。没有 `Idempotency-Key` 的每次成功发布都分配新版本；同租户同键同内容重放返回已有版本。启用 `auto_prepare_snapshot` 时，Activator 根据该不可变模板版本构造匿名制备任务，复用启动规格和探针并挂载专用临时目录卷。任务和结果按 tenant/template/version 隔离，获得 Platform 保护后回填独立配方。首次 Binding 和 Alias 候选均按实际版本选择可用、兼容且受保护的配方。最终决议与 Environment ID 一起提交，重试沿用保存的启动方式。制备过程不修改 Alias 或已有 Binding。
 
+初次创建和重试均使用 Binding 为该 Environment 固定的模板版本读取 `prefer_golden_snapshot_source`，即使 Alias 随后改指。该字段只影响新建 Golden Environment 的节点偏好；候选 Environment 已暂停后的恢复沿用 Platform Resume 路径。
+
 版本采用规范的正 u64 十进制字符串，拒绝 0、前导零和溢出。外部引用中的纯数字只能解释为版本，其他合法引用解释为 Alias；Alias 名不能为纯数字。不提供隐式 latest、版本查询失败后的 Alias 回退或单独的 alias-binding 类型。
 
 统一目标格式为：

@@ -44,6 +44,31 @@ fn automatic_preparation_is_opt_in_and_accepts_a_tag() {
 }
 
 #[test]
+fn golden_source_preference_defaults_to_true_and_is_fixed_at_publication() {
+    let mut input = json!({"name":"assistant", "image":"assistant:1", "isolation_runtime":"runsc",
+        "auto_prepare_snapshot":true, "resources":{"cpu_millis":1000,"memory_mib":2048}});
+    let omitted: TemplateDraft = serde_json::from_value(input.clone()).unwrap();
+    let original = omitted.with_version("1".into());
+    let persisted = serde_json::to_value(&original).unwrap();
+    assert!(persisted.get("prefer_golden_snapshot_source").is_none());
+    let reloaded: TemplateVersion = serde_json::from_value(persisted).unwrap();
+    assert!(reloaded.prefer_golden_snapshot_source);
+
+    input["prefer_golden_snapshot_source"] = json!(true);
+    let explicit: TemplateDraft = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(explicit, omitted);
+
+    input["prefer_golden_snapshot_source"] = json!(false);
+    let disabled: TemplateDraft = serde_json::from_value(input).unwrap();
+    let version = disabled.with_version("2".into());
+    let persisted = serde_json::to_value(&version).unwrap();
+    assert_eq!(persisted["prefer_golden_snapshot_source"], false);
+    let reloaded: TemplateVersion = serde_json::from_value(persisted).unwrap();
+    assert!(!reloaded.prefer_golden_snapshot_source);
+    assert_eq!(TemplateDraft::from(&reloaded), disabled);
+}
+
+#[test]
 fn persisted_version_two_recipe_is_validated_but_not_selected_for_new_allocations() {
     let hex = "a".repeat(64);
     let digest = format!("sha256:{hex}");

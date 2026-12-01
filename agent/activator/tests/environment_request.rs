@@ -148,6 +148,7 @@ fn template_snapshot_restores_the_fixed_snapshot_and_target_mounts() {
     create.execution.snapshot_id = Some("snapshot-fixed".into());
     let input = create_input(&create, Duration::from_secs(60), None).unwrap();
     assert_eq!(input["snapshotId"], "snapshot-fixed");
+    assert!(input.get("scheduleAffinities").is_none());
     assert_eq!(input["inheritEntrypoint"], false);
     assert!(input.get("image").is_none());
     assert!(input.get("runtime").is_none());
@@ -157,6 +158,26 @@ fn template_snapshot_restores_the_fixed_snapshot_and_target_mounts() {
     assert_eq!(
         create_input(&create, Duration::from_secs(60), None).unwrap(),
         input
+    );
+}
+
+#[test]
+fn disabling_golden_source_preference_only_adds_soft_affinity_to_snapshot_create() {
+    let mut wire = serde_json::to_value(request()).unwrap();
+    wire["execution"]["prefer_golden_snapshot_source"] = json!(false);
+    let mut create: CreateEnvironment = serde_json::from_value(wire).unwrap();
+    let cold = create_input(&create, Duration::from_secs(60), None).unwrap();
+    assert!(cold.get("scheduleAffinities").is_none());
+
+    create.execution.snapshot_id = Some("snapshot-fixed".into());
+    let golden = create_input(&create, Duration::from_secs(60), None).unwrap();
+    assert_eq!(golden["snapshotId"], "snapshot-fixed");
+    assert_eq!(
+        golden["scheduleAffinities"],
+        json!([{
+            "kind": 0, "affinity": 0, "weight": 1,
+            "labelOps": [{"type": 2, "labelKey": "ADX_CHECKPOINT_STORAGE"}]
+        }])
     );
 }
 
