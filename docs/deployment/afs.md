@@ -303,7 +303,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `dfs_rdma_require_server_generation` | 产品差异 | Node | `false` | DFS RDMA 强围栏。开启后拒绝旧客户端请求和旧服务端返回的空代际会话。滚动升级期间允许兼容会话时，留意服务端重启后的旧会话 ID 复用风险及 `afs_dfs_rdma_unbound_sessions`、`afs_dfs_rdma_unbound_server_replies_total` |
 | `data_dir` | 产品差异 | 两者 | `/tmp/afs-<id>/data` | 数据目录，必须是绝对路径；默认值只适合临时运行 |
 | `ownerfs_data_dir` | 产品差异 | Node | `<data_dir>/ownerfs` | OwnerFs 存储根：workspace 数据目录、catalog 与 trash 都在这一层。必须是绝对路径；纳管既有数据时指向这些目录的父目录；非 Node 或未启用 OwnerFs 时写在配置里会启动失败 |
-| `ownerfs_quota_enforced` | 产品差异 | Node | `false` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。默认关闭：数据卷必须先用 `mkfs.ext4 -O quota,project` 制备并以 `prjquota` 挂载才能启用，这属于显式部署决策，不能靠默认值替运维担保。开启时创建必须通过 apply/set/verify 门禁：卷不支持 project 配额或设置失败一律 503/500，workspace 绝不进入可写路径；Meta 还对新建与提额做容量准入（Σ 活跃根限额 ≤ 节点会话启动时 statvfs `f_bavail` 快照，超出返回 503；降额/持平不受容量线约束），存量目录纳管激活豁免该准入并只记 `ownerfs.quota.adopt_overcommitted` 观测日志；调额按方向选择顺序：提额先经 Meta `UpdateRootQuota` 容量准入/落账再改内核，降额/持平先改内核再落 Meta；内核失败时回滚，回滚不完整时保留“内核不高于 Meta”的欠配状态，不封闭 workspace，由重启 reconcile 收敛。关闭后不再为新 create/纳管设置配额；已有 workspace 的内核硬限额仍生效，删除仍会摘账；已有 workspace 的 PUT 调额返回 503（`IO_QUOTA_NOT_SUPPORTED`），启动 reconcile 跳过。`FS_IOC_FSGETXATTR` 不受支持时删除按“未打标”处理，不阻塞删除 |
+| `ownerfs_quota_enforced` | 产品差异 | Node | `false` | OwnerFs workspace 磁盘硬配额（ext4 project quota）fail-closed 开关。默认关闭：数据卷必须先用 `mkfs.ext4 -O quota,project` 制备并以 `prjquota` 挂载才能启用，这属于显式部署决策，不能靠默认值替运维担保。开启时先探测卷能否执行硬配额：不满足前提（缺 `prjquota` 挂载、默认额度超过卷容量派生上限）则启动失败；create/纳管/调额在打标之前做同一检查，失败一律 503（`quota_not_supported`），workspace 绝不进入可写路径；Meta 还对新建与提额做容量准入（Σ 活跃根限额 ≤ 节点会话启动时 statvfs `f_bavail` 快照，超出返回 503；降额/持平不受容量线约束），存量目录纳管激活豁免该准入并只记 `ownerfs.quota.adopt_overcommitted` 观测日志；调额按方向选择顺序：提额先经 Meta `UpdateRootQuota` 容量准入/落账再改内核，降额/持平先改内核再落 Meta；内核失败时回滚，回滚不完整时保留“内核不高于 Meta”的欠配状态，不封闭 workspace，由重启 reconcile 收敛。关闭后不再为新 create/纳管设置配额；已有 workspace 的内核硬限额仍生效，删除仍会摘账；已有 workspace 的 PUT 调额返回 503（`IO_QUOTA_NOT_SUPPORTED`），启动 reconcile 跳过。`FS_IOC_FSGETXATTR` 不受支持时删除按“未打标”处理，不阻塞删除 |
 | `ownerfs_quota_default_limit_bytes` | 产品差异 | Node | `21474836480` | create 请求未带 `quota_limit_bytes` 时回落到的默认硬配额（字节，默认 20 GiB）；启用配额时必须为正。请求上限还受卷容量约束：节点启动时按卷容量推导一次（statvfs 总量 − 5% 保留），运行期卷扩缩容不刷新；越界返回 400。默认额度超过推导上限时节点启动失败（`CONFIG_INVALID`），因此默认配置下数据卷总容量需大于约 21.05 GiB；较小卷请显式下调本值 |
 | `uds_path` | 产品差异 | Node | `/tmp/afs-<id>/local.sock` | Local SDK 的 Unix socket 路径 |
 | `ownerfs_mount` | 产品差异 | Node | 无 | OwnerFs FUSE 挂载点；不设则不挂载 |
@@ -1210,7 +1210,7 @@ uid/gid/mode。
    `over_quota=true`；需要先用 `PUT /v1/workspaces/<owner>/quota` 提额（受卷上限和
    容量线约束）或显式下调默认额度。
 
-   数据卷的前置改造（必须在开启开关前完成，否则 create 一律 503）：
+   数据卷的前置改造（必须在开启开关前完成，否则 afsd 启动即失败）：
 
    ```bash
    # 1) 新建卷：project 特性 + quota 元数据文件同时开启。
@@ -1229,33 +1229,57 @@ uid/gid/mode。
    mount /data
    findmnt -no OPTIONS /data | grep -q prjquota && echo "prjquota ok"
 
-   # 4) 自检：能设限额且能读回，才算卷就绪。
-   mkdir -p /data/.quota-check
-   chattr -p 100000 /data/.quota-check        # 打 project id
-   setquota -P 100000 1024 1024 0 0 /data     # 1 MiB 硬限
-   repquota -P /data                          # 应看到 100000 一行
-   rm -rf /data/.quota-check
+   # 4) 自检：用一块**隔离的测试卷**证明“写入真的被限住”。
+   #    不要在生产数据卷上借用 project id：AFS 的 projid 是
+   #    `100000 + epoch - 1`（epoch 全局单调发放），100000 正是首个代次，
+   #    而落在号段里的外部号与 AFS 自己的号无法凭数值区分。
+   #    测试卷容量要明显大于下面的限额，否则物理盘满的 ENOSPC 会掩盖 EDQUOT。
+   truncate -s 64M /tmp/quota-check.img
+   mkfs.ext4 -q -O quota,project /tmp/quota-check.img
+   mkdir -p /mnt/quota-check
+   mount -o loop,prjquota /tmp/quota-check.img /mnt/quota-check
+
+   PROJ=197431                                       # 只在这块测试卷上使用
+   mkdir -p /mnt/quota-check/ws
+   chattr -p "$PROJ" /mnt/quota-check/ws
+   chattr +P /mnt/quota-check/ws                     # 继承位：漏了它子文件不计账
+   setquota -P "$PROJ" 4096 4096 0 0 /mnt/quota-check  # 4 MiB 硬限
+   repquota -P /mnt/quota-check | grep -E "^#?${PROJ}" # 应看到该行
+
+   # 判据必须是“实际受限身份写超限额失败”。root 带 CAP_SYS_RESOURCE，不会被
+   # project quota 挡住，用 root 验证等于什么都没验证。
+   chown -R nobody:nogroup /mnt/quota-check/ws
+   su -s /bin/sh nobody -c 'dd if=/dev/zero of=/mnt/quota-check/ws/ok bs=1M count=2 status=none'
+   su -s /bin/sh nobody -c 'dd if=/dev/zero of=/mnt/quota-check/ws/overflow bs=1M count=8 status=none'
+   # 期望：dd: error writing '/mnt/quota-check/ws/overflow': Disk quota exceeded
+   #       du -m /mnt/quota-check/ws/overflow ≈ 4，而不是 8
+
+   # 清理：先清账目再删目录，最后卸载并删除镜像。漏掉 setquota -P 0 会在卷上
+   # 留下一条无归属的限额记录。
+   setquota -P "$PROJ" 0 0 0 0 /mnt/quota-check
+   rm -rf /mnt/quota-check/ws
+   umount /mnt/quota-check && rm -f /tmp/quota-check.img
    ```
 
    `ownerfs_data_dir` 必须是该卷上的目录。卷制备完成、第 4 步自检通过后再开启
    `ownerfs_quota_enforced=true`。运行中要退回无硬限状态，把它设回 `false` 并重启：
    已有 workspace 的内核限额仍然生效（不会自动解除），只是不再为新 create 打标。
 
-   **第 4 步的自检不足以证明配额在生效。** 卷有 `quota,project` 特性但挂载
-   没带 `prjquota` 时，`chattr -p` 会成功、`setquota` 会成功、`repquota` 也能
-   显示出那一行，而内核根本不记账——写 32 MiB 进一个 8 MiB 限额的目录会
-   全部落盘。afsd 只认挂载选项这一个判据：缺少 `prjquota` 时 create/纳管
-   一律 503（`quota_not_supported`），删除按"未打标"处理。要确认配额真的在
-   执行，唯一可靠的验证是第 4 步之后**实际写超限额并确认失败**：
+   **只读回账面不足以证明配额在生效。** 卷有 `quota,project` 特性但挂载没带
+   `prjquota` 时，`chattr -p` 会成功、`setquota` 会成功、`repquota` 也能显示出
+   那一行，而内核根本不记账——写 32 MiB 进一个 8 MiB 限额的目录会全部落盘。
+   afsd 只认挂载选项这一个判据：缺少 `prjquota` 时 create/纳管一律 503
+   （`quota_not_supported`），删除按“未打标”处理。所以第 4 步的通过条件只能是
+   “超限写入真的失败”，`repquota` 有行不算通过。
 
-   ```bash
-   # 走真实数据路径写超限额；应当失败（EDQUOT / No space left on device）。
-   dd if=/dev/zero of=/data/.quota-check/overflow bs=1M count=2 2>&1 | tail -1
-   ```
-
-   运行中把卷重挂成不带 `prjquota` 后，节点重启会让所有配额 workspace
-   降级（移出授权缓存、读写拒绝、日志 `root.reconcile.quota_degraded` 与
-   `quota_degraded_summary`），恢复挂载选项再重启即恢复。
+   **显式开启配额却不满足前提时，afsd 启动失败**（诊断里给出数据目录、缺失
+   条件、受影响操作和补救办法）：默认额度超过卷容量派生的上限时同样如此。
+   配额是运维显式打开的，环境不满足就应该关掉开关、修好挂载或扩容，不能让
+   节点带着“限额存进去了但不生效”的状态提供服务。运行中把卷重挂成不带
+   `prjquota` 后，已运行的进程对 create/纳管做前置检查并一律 503
+   （`quota_not_supported`）；重启会因为开关仍然打开而启动失败，诊断里写明
+   数据目录与缺失条件。先把挂载改回来再启动。删掉 `prjquota` 之前应先把
+   `ownerfs_quota_enforced` 设回 `false`，这样重启后是“无硬限的普通部署”。
 
 9. **纳管大目录的耗时**。整树打标是同步递归 ioctl，且重复准备（中断后重试）会
    再做一次；已经全部归属当前代际时走只读快速判定、不再重扫。纳管 10 万级条目
