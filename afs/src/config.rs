@@ -428,8 +428,11 @@ pub struct Cli {
     #[arg(long)]
     pub ownerfs_data_dir: Option<PathBuf>,
     /// OwnerFs workspace disk hard quota (ext4 project quota) fail-closed
-    /// switch. Default true: quota setup or verification failure keeps the
-    /// workspace out of the writable path.
+    /// switch. Default false: the volume has to be prepared for project quota
+    /// (mkfs features plus a prjquota mount) before this can be turned on, so
+    /// enabling it is an explicit deployment decision. Once enabled, quota
+    /// setup or verification failure keeps the workspace out of the writable
+    /// path.
     #[arg(long)]
     pub ownerfs_quota_enforced: Option<bool>,
     /// Default workspace disk hard quota in bytes when a create request omits
@@ -865,7 +868,7 @@ pub struct Config {
     pub dfs_rdma_require_server_generation: bool,
     pub data_dir: PathBuf,
     pub ownerfs_data_dir: PathBuf,
-    /// OwnerFs workspace disk hard quota fail-closed switch (default true).
+    /// OwnerFs workspace disk hard quota fail-closed switch (default false).
     pub ownerfs_quota_enforced: bool,
     /// Default workspace disk hard quota bytes (default 20 GiB).
     pub ownerfs_quota_default_limit_bytes: u64,
@@ -1027,7 +1030,7 @@ impl Config {
         let ownerfs_quota_enforced = cli
             .ownerfs_quota_enforced
             .or(file.ownerfs_quota_enforced)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let ownerfs_quota_default_limit_bytes = cli
             .ownerfs_quota_default_limit_bytes
             .or(file.ownerfs_quota_default_limit_bytes)
@@ -1578,6 +1581,56 @@ mod gc_grace_config_tests {
             ]),
         );
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod ownerfs_quota_default_tests {
+    use super::*;
+
+    /// 配额开关默认关闭：启用前提是数据卷已按 `mkfs.ext4 -O quota,project` 制备
+    /// 并以 `prjquota` 挂载，这属于部署侧决策，不能由默认值替运维担保。默认打开
+    /// 会让未制备卷上的每个 create 都 503。
+    #[test]
+    fn quota_is_disabled_unless_configured() {
+        let cfg =
+            Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--fs", "ownerfs"])).unwrap();
+        assert!(
+            !cfg.ownerfs_quota_enforced,
+            "workspace quota must stay off unless the operator opts in"
+        );
+    }
+
+    /// 显式开启仍然生效（CLI 与配置文件两条路径都验一遍）。
+    #[test]
+    fn quota_can_be_enabled_explicitly() {
+        let cfg = Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--ownerfs-quota-enforced",
+                "true",
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.ownerfs_quota_enforced);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "ownerfs_quota_enforced = true\n").unwrap();
+        let cfg = Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--config",
+                file.path().to_str().unwrap(),
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.ownerfs_quota_enforced);
     }
 }
 

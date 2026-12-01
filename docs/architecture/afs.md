@@ -1183,9 +1183,11 @@ root 调用者可显式指定属主，与 `chown(2)` 一致，供管理员启用
 此信任边界与其余 OwnerFiles 数据路径相同，防止该情形需要节点侧用户身份证明。
 检查失败时 Home 不创建目录，也不写 catalog 或 Meta。
 
-OwnerFs workspace 可启用基于 ext4 project quota 的磁盘硬配额（`ownerfs_quota_enforced`，默认开启）：
+OwnerFs workspace 可启用基于 ext4 project quota 的磁盘硬配额（`ownerfs_quota_enforced`，默认关闭）：
 create 按请求的 `quota_limit_bytes` 或 `ownerfs_quota_default_limit_bytes` 在 Home 卷上
 apply/set/verify 内核限额，任何一步失败都拒绝创建（fail-closed），workspace 不进入可写路径。
+默认关闭是因为启用前提必须由部署侧先行满足：数据卷要用 `mkfs.ext4 -O quota,project` 制备，
+并以 `prjquota` 挂载，两者缺一都无法靠运行期修复。
 启用配额时 Meta 还做容量准入：以 Home 节点会话启动时 statvfs 的 `f_bavail` 快照为静态容量线，
 在提交事务内复检该 Home 活跃根限额之和；新建与提额超出容量线即返回
 `META_OWNER_QUOTA_CAPACITY`（503，确定性拒绝），降额与持平不受容量线约束。
