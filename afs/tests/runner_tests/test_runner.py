@@ -82,6 +82,70 @@ class UpgradeSelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             selected_cases('unknown')
 
+    def test_dfs_in_place_rollback_selects_only_its_own_case(self):
+        from tools.version_switch import selected_cases
+
+        self.assertEqual(selected_cases('dfs.version.in_place_rollback'), (('dfs', 'in_place_rollback'),))
+
+    def test_dfs_in_place_rollback_rejects_meta_exit_before_offline_switch(self):
+        from unittest.mock import Mock, call, patch
+
+        from tools import version_switch
+
+        cluster = Mock(roles=("M", "A", "B"), meta_store_toml='meta_store = "local-file"\n')
+        cluster.cleanup.return_value = {"status": "PASS", "errors": []}
+        cluster.root.return_value = "/case"
+        states = {"M": {"returncode": 1}, "A": {"returncode": None}, "B": {"returncode": None}}
+
+        def record_value(_name, value):
+            return value
+
+        def role_directory(role):
+            return f"/case/{role}"
+
+        def resolved_config(role, _argv):
+            return {"stdout": json.dumps({"data_dir": f"{role_directory(role)}/state"})}
+
+        def worker_status(action):
+            return states.copy() if action == "status" else {"mounts": []}
+
+        def stop(role):
+            if states.pop(role)["returncode"] is not None:
+                raise RuntimeError("Meta had already exited")
+
+        def start(role):
+            states[role] = {"returncode": None}
+
+        cluster.record.side_effect = record_value
+        cluster.role_dir.side_effect = role_directory
+        cluster.command.side_effect = resolved_config
+        cluster.channel.return_value.call.side_effect = worker_status
+        cluster.stop.side_effect = stop
+        cluster.start.side_effect = start
+        selection = version_switch.selected_cases("dfs.version.in_place_rollback")
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(version_switch, "artifact_pair", return_value=({}, {})), \
+                patch.object(version_switch, "validate"), \
+                patch.object(version_switch, "Cluster", return_value=cluster), \
+                patch.object(version_switch, "running_identity"), patch.object(version_switch, "wait_read"), \
+                patch.object(version_switch, "state_identity", return_value={}), \
+                patch.object(version_switch, "config_identity", return_value={}), \
+                patch.object(version_switch, "install") as install:
+            root = Path(directory)
+            output = root / "result"
+            cases, cleanup = version_switch.exercise({}, root, root, output, selection=selection)
+            self.assertEqual(json.loads((output / "result.json").read_text())["cases"], cases)
+        self.assertEqual(cleanup, [])
+        case, = cases
+        self.assertEqual(case["status"], "failed")
+        self.assertEqual(case["phases"]["baseline"]["status"], "passed")
+        self.assertEqual(case["phases"]["upgrade"]["status"], "failed")
+        self.assertIn("M was not running before the offline switch", case["phases"]["upgrade"]["error"])
+        self.assertNotIn("rollback", case["phases"])
+        self.assertEqual(cluster.stop.call_args_list, [call("B"), call("A")])
+        install.assert_not_called()
+        cluster.cleanup.assert_called_once()
+
 
 class WorkerProtocolTests(unittest.TestCase):
     def test_child_exit_status_is_retained_and_not_inferred_from_pid(self):

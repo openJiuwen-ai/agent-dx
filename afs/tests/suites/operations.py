@@ -245,7 +245,7 @@ def wait_read(c, role, name, expected):
         if "errno" not in result:
             assert result["bytes"] == len(expected) and result["sha256"] == hashlib.sha256(expected).hexdigest(), result
             c.record("recovery_convergence." + role, {"transient_errors": attempts, "final": result})
-            return
+            return result
         attempts.append(result)
         time.sleep(0.1)
     c.record("recovery_convergence_timeout." + role, attempts)
