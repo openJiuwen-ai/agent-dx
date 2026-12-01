@@ -353,19 +353,20 @@ async fn healthcheck(
                 let threshold_reached = failures >= probe.failure_threshold;
                 let mut result = attempt.failure;
                 // The failure message may contain command output. Log only diagnostic fields.
-                execd_warn!(
-                    "[execd-probes] healthcheck_failed environment_id={} runtime_id={} stage={} elapsed_ms={} stage_elapsed_ms={} timed_out={} consecutive_failures={} failure_threshold={} threshold_reached={} http_status={:?} exit_code={:?}",
-                    identity.environment_id,
-                    identity.runtime_id,
-                    attempt.stage,
-                    attempt.elapsed.as_millis(),
-                    attempt.stage_elapsed.as_millis(),
-                    attempt.timed_out,
-                    failures,
-                    probe.failure_threshold,
+                adx_observability::warn!(
+                    event = "healthcheck_failed",
+                    environment_id = %identity.environment_id,
+                    runtime_id = %identity.runtime_id,
+                    stage = attempt.stage,
+                    elapsed_ms = attempt.elapsed.as_secs_f64() * 1_000.0,
+                    stage_elapsed_ms = attempt.stage_elapsed.as_secs_f64() * 1_000.0,
+                    timed_out = attempt.timed_out,
+                    consecutive_failures = failures,
+                    failure_threshold = probe.failure_threshold,
                     threshold_reached,
-                    result.http_status,
-                    result.exit_code,
+                    http_status = result.http_status,
+                    exit_code = result.exit_code,
+                    "workload healthcheck failed"
                 );
                 if threshold_reached {
                     result.consecutive_failures = failures;
