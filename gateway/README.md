@@ -1193,11 +1193,13 @@ before it sends the next request on the same connection.
 
 Set `DIGITALMATE_PROFILING_MODE=connection` on the process serving the
 DigitalMate application ingress. Unset, `off` and invalid values disable it.
-Existing `summary` and `trace` settings select the same connection capture.
+Existing `summary` and `trace` settings select the same connection capture and
+emit a warning once per Gateway process when the legacy setting is used.
 
 The `digitalmate.performance` target records completion timings for connection
 setup, application selection, service readiness and the proxy handshake. These
 stages share one connection ID, which is also returned in the
 `x-digitalmate-observation-id` response header. The timings apply to the
 connection as a whole. Upgraded WebSocket I/O uses the shared byte-forwarding
-path without per-message observation.
+path without per-message observation. Version 1 events retain
+`frame_observation=disabled_by_mode` for existing report consumers.

@@ -1,5 +1,8 @@
 //! Connection setup observations on the DigitalMate application entry.
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::Once,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -11,7 +14,19 @@ enum Mode {
 impl Mode {
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
-            Some("connection" | "summary" | "trace") => Self::Connection,
+            Some("connection") => Self::Connection,
+            Some(mode @ ("summary" | "trace")) => {
+                static LEGACY_MODE_WARNING: Once = Once::new();
+                LEGACY_MODE_WARNING.call_once(|| {
+                    tracing::warn!(
+                        event = "digitalmate_profiling_legacy_mode",
+                        configured_mode = mode,
+                        effective_mode = "connection",
+                        "DIGITALMATE_PROFILING_MODE legacy value selects connection profiling"
+                    );
+                });
+                Self::Connection
+            }
             _ => Self::Off,
         }
     }
@@ -155,19 +170,35 @@ mod tests {
 
     #[test]
     fn enabled_values_only_record_connection_completions() {
-        for value in ["connection", "summary", "trace"] {
-            let mode = Mode::parse(Some(value));
-            assert!(
-                mode == Mode::Connection,
-                "expected {value} to select connection capture"
-            );
-            let output = captured(mode, true);
-            assert_eq!(output.lines().count(), 1);
-            assert!(output.contains("gateway.selection"));
-            assert!(output.contains("disabled_by_mode"));
-            assert!(!output.contains("ended_without_observed_result"));
-        }
+        let mode = Mode::parse(Some("connection"));
+        assert!(mode == Mode::Connection);
+        let output = captured(mode, true);
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.contains("gateway.selection"));
+        assert!(output.contains("disabled_by_mode"));
+        assert!(!output.contains("ended_without_observed_result"));
         assert!(captured(Mode::Off, true).is_empty());
+    }
+
+    #[test]
+    fn legacy_modes_select_connection_and_warn_once() {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = Writer(buffer.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for value in ["connection", "summary", "summary", "trace"] {
+                assert!(Mode::parse(Some(value)) == Mode::Connection);
+            }
+        });
+        let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.contains("WARN"));
+        assert!(output.contains("configured_mode=\"summary\""));
+        assert!(output.contains("effective_mode=\"connection\""));
     }
 
     #[test]
