@@ -321,6 +321,48 @@ fn spec(class: &str) -> EnvironmentSpec {
 }
 
 #[tokio::test]
+async fn image_process_can_inherit_runtime_identity_and_workdir() {
+    for explicit_empty in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut raw = serde_json::to_value(&fixture.config).unwrap();
+        let process = raw["classes"]["supervisor"]["images"]["agent:v1"]["process"]
+            .as_object_mut()
+            .unwrap();
+        for field in ["user", "cwd"] {
+            if explicit_empty {
+                process.insert(field.into(), json!(""));
+            } else {
+                process.remove(field);
+            }
+        }
+        fixture.config = serde_json::from_value(raw).unwrap();
+        let driver = fixture.driver().await;
+        driver
+            .start_with_deadline(
+                &spec("supervisor"),
+                "tenant-agent-1",
+                1,
+                &[],
+                Instant::now() + CREATE_BUDGET,
+            )
+            .await
+            .unwrap();
+        let process_file = std::fs::read_dir(fixture.config.state_dir.join("launch"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("process.json");
+        let process: Value = serde_json::from_slice(&std::fs::read(process_file).unwrap()).unwrap();
+        assert_eq!(process["user"], "");
+        assert_eq!(process["cwd"], "");
+        assert_eq!(process["args"][0], "agent-server");
+        driver.remove("tenant-agent-1").await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn supervisor_runtime_logs_use_creation_stdio_paths() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
