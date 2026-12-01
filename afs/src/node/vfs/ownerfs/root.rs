@@ -763,6 +763,11 @@ pub struct RootManager {
     quota: RwLock<QuotaSettings>,
     control_valid: AtomicBool,
     roots: RwLock<HashMap<RootId, Arc<LocalRoot>>>,
+    /// 启动第一轮 `list_owner_roots` 拿到的权威快照（含各根的
+    /// `quota_limit_bytes`）。第二轮逐根 `lookup_root` 失败时用它复核：
+    /// Meta 的清单已经证明这一代要硬限，就不能因为一次查询失败把根留在
+    /// 可写路径上。
+    startup_locations: RwLock<HashMap<RootId, RootLocation>>,
     quarantined_legacy_roots: RwLock<HashSet<(RootId, u64)>>,
     pending_legacy_cleanup: Mutex<HashSet<(RootId, u64)>>,
     workspace_locks: Mutex<HashMap<RootId, Weak<Mutex<()>>>>,
@@ -1310,6 +1315,7 @@ impl RootManager {
             quota: RwLock::new(QuotaSettings::default()),
             control_valid: AtomicBool::new(true),
             roots: RwLock::new(HashMap::new()),
+            startup_locations: RwLock::new(HashMap::new()),
             quarantined_legacy_roots: RwLock::new(HashSet::new()),
             pending_legacy_cleanup: Mutex::new(HashSet::new()),
             workspace_locks: Mutex::new(HashMap::new()),
@@ -2138,14 +2144,33 @@ impl RootManager {
             let location = match self.meta.lookup_root(&id) {
                 Ok(location) => location,
                 Err(error) => {
-                    unverified += 1;
+                    // 查询失败不等于“没有配额要求”：首轮清单里这一代若已
+                    // 带限额，就按那份权威快照继续复核，复核不过照样降级。
+                    // 只有清单里也没有记录的根才真正无事可做。
+                    let snapshot = self
+                        .startup_locations
+                        .read()
+                        .map_err(|_| invalid_grant("startup quota snapshot lock poisoned"))?
+                        .get(&id)
+                        .cloned();
+                    let Some(location) = snapshot.filter(|location| location.epoch == epoch) else {
+                        unverified += 1;
+                        afs_logging::warn!(
+                            "root.reconcile.quota_unverified";
+                            "root_id" => ?id,
+                            "epoch" => epoch,
+                            "error" => error.to_string()
+                        );
+                        continue;
+                    };
                     afs_logging::warn!(
-                        "root.reconcile.quota_unverified";
+                        "root.reconcile.quota_lookup_failed_using_startup_snapshot";
                         "root_id" => ?id,
                         "epoch" => epoch,
+                        "quota_limit_bytes" => location.quota_limit_bytes,
                         "error" => error.to_string()
                     );
-                    continue;
+                    Some(location)
                 }
             };
             match self.reconcile_root_quota(&id, epoch, &data_dir, location.as_ref()) {
@@ -3773,6 +3798,13 @@ impl RootManager {
                 return Err(invalid_grant("Meta returned a duplicate active root"));
             }
         }
+        // 第一轮清单就是这一代配额要求的权威证据：第二轮逐根 `lookup_root`
+        // 可能因为 Meta 抖动失败，那份清单必须留给配额复核用，否则一次
+        // 查询失败就会把“要硬限的根”当成“没有配额要求”放行。
+        *self
+            .startup_locations
+            .write()
+            .map_err(|_| invalid_grant("startup quota snapshot lock poisoned"))? = active.clone();
         // A local catalog record can be lost independently of the data it
         // describes — a wiped `.ownerfs-roots` directory, a restored `.users`
         // tree, a node re-provisioned under the same identity. Meta still holds
@@ -5337,6 +5369,9 @@ mod tests {
         reported_capacity: Option<u64>,
         /// 注入 `lookup_root` 失败（M3：reconcile 隔离回归）。
         fail_lookup: Option<RootId>,
+        /// 同一 Home 上的额外活跃根：`active` 只有一个，组合用例需要
+        /// “有额度的根 + 普通根”并存才能断言两者被区别对待。
+        extra_active: Vec<RootLocation>,
     }
 
     #[derive(Default)]
@@ -5518,7 +5553,17 @@ mod tests {
             if state.fail_lookup.as_ref() == Some(id) {
                 return Err(unavailable_grant("injected lookup failure"));
             }
-            Ok(state.active.clone().filter(|root| &root.id == id))
+            Ok(state
+                .active
+                .clone()
+                .filter(|root| &root.id == id)
+                .or_else(|| {
+                    state
+                        .extra_active
+                        .iter()
+                        .find(|root| &root.id == id)
+                        .cloned()
+                }))
         }
 
         fn lookup_root_state(&self, id: &RootId) -> Result<RootLookupState> {
@@ -5543,6 +5588,13 @@ mod tests {
                     .clone()
                     .filter(|root| root.home_node_id == home)
                     .into_iter()
+                    .chain(
+                        state
+                            .extra_active
+                            .iter()
+                            .filter(|root| root.home_node_id == home)
+                            .cloned(),
+                    )
                     .collect(),
                 tombstones: state.tombstones.clone(),
                 // These mocks model Meta without a durable prepare identity, so
@@ -5611,13 +5663,16 @@ mod tests {
             if state.active_prepare_id.as_deref() != Some(record.local_prepare_id.as_str()) {
                 return Err(invalid_grant("local prepare identity mismatch"));
             }
-            let active = state
-                .active
-                .as_mut()
-                .ok_or_else(|| invalid_grant("no active root"))?;
-            if active.id != record.id || active.epoch != record.epoch {
-                return Err(invalid_grant("local prepare identity mismatch"));
-            }
+            let matches = |root: &RootLocation| root.id == record.id && root.epoch == record.epoch;
+            let active = if state.active.as_ref().is_some_and(matches) {
+                state.active.as_mut().expect("checked above")
+            } else {
+                state
+                    .extra_active
+                    .iter_mut()
+                    .find(|root| matches(root))
+                    .ok_or_else(|| invalid_grant("local prepare identity mismatch"))?
+            };
             active.home_session_id = session.into();
             let mut grant = recovery_grant(record.id.clone(), session);
             grant.epoch = record.epoch;
@@ -6811,64 +6866,106 @@ mod tests {
         assert!(manager.enter_root(&id, RootRight::Read).is_ok());
     }
 
-    /// Meta `lookup_root` 暂时失败（瞬时 RPC 故障）不代表配额损坏：这条
-    /// root 的归属已由 `reconcile_on_startup` 按 Meta 权威快照准入，启动期
-    /// 的配额校验失败在"查不到"这一侧必须保持现状。否则一次 Meta 抖动就会
-    /// 把本节点上的一批 workspace 移出热路径，而环境本身完全正常。
+    /// P3 回归：重启复核分两轮——首轮 `list_owner_roots` 的清单已经带上
+    /// 各根的限额，第二轮逐根 `lookup_root` 可能失败。失败时若把这根当成
+    /// “没有配额要求”放行，而卷同时失去配额能力，就会留下一个**无保护
+    /// 可写**的根。这里让有额度的 job 查询失败、无额度的 plain 正常，断言
+    /// 两者被区别对待。
     #[test]
-    fn startup_quota_reconcile_keeps_workspace_when_meta_lookup_fails() {
+    fn startup_quota_reconcile_degrades_a_limited_root_when_lookup_fails() {
         let temp = tempfile::tempdir().unwrap();
         let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
         let meta = Arc::new(RecoveryMeta::default());
-
-        let id = root_id_from_name(OsStr::new("job")).unwrap();
-        std::fs::create_dir(temp.path().join("job")).unwrap();
-        LocalFsRootCatalog::new(disk.clone())
-            .lock_and_open()
-            .unwrap()
-            .persist_prepared_root(&LocalRootRecord {
-                id: id.clone(),
-                name: OsString::from_vec(b"job".to_vec()),
-                epoch: 1,
-                data_dir: root_data_dir(OsStr::new("job"), 1).unwrap(),
-                local_prepare_id: "prepare-1:old-session".into(),
-                adopted: false,
-            })
-            .unwrap();
+        let job = seed_startup_root(&disk, "job");
+        let plain = seed_startup_root(&disk, "plain");
         {
             let mut state = meta.0.lock().unwrap();
             state.active = Some(RootLocation {
-                id: id.clone(),
+                quota_limit_bytes: Some(1 << 20),
+                id: job.clone(),
                 epoch: 1,
                 home_node_id: "node-a".into(),
                 home_session_id: "old-session".into(),
-                quota_limit_bytes: Some(1 << 20),
+            });
+            state.extra_active.push(RootLocation {
+                quota_limit_bytes: None,
+                id: plain.clone(),
+                epoch: 1,
+                home_node_id: "node-a".into(),
+                home_session_id: "old-session".into(),
             });
             state.active_prepare_id = Some("prepare-1:old-session".into());
+            state.fail_lookup = Some(job.clone());
         }
-
         let manager =
             RootManager::open("node-a".into(), "old-session".into(), meta.clone(), disk).unwrap();
-        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
-        // 打开注入开关：reconcile 期间的 lookup 一律失败。
-        meta.0.lock().unwrap().fail_lookup = Some(id.clone());
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 2);
         manager.set_quota_settings(QuotaSettings {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
             capacity_available_bytes: u64::MAX,
         });
-        // 契约：查不到 Meta 不等于配额损坏，root 保持准入。
         manager.reconcile_quota_on_startup().unwrap();
 
-        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+        // 有额度 + 卷不能执行硬限：降级，读写都进不去。
         assert!(
-            meta.0.lock().unwrap().active.is_some(),
-            "a transient Meta failure must not consume the Meta record"
+            manager.enter_root(&job, RootRight::Read).is_err(),
+            "a root the startup snapshot says is limited must not stay writable unverified"
         );
+        assert_eq!(manager.cached_local_roots().unwrap().len(), 1);
+        // 同节点普通根没有配额要求，照常服务。
+        assert!(manager.enter_root(&plain, RootRight::Read).is_ok());
+        // 降级不吞 Meta 记录：环境修好后重新准入仍有依据。
+        meta.0.lock().unwrap().fail_lookup = None;
+        assert!(meta.lookup_root(&job).unwrap().is_some());
+        // 条件仍不满足时，重建缓存也不能把它放行成无配额可写。
+        assert!(manager.recover_local_root(&job, 1).is_err());
+    }
+
+    /// P3（gated prjquota 卷）：同样的“第二轮查询失败”，但卷能真正执行
+    /// 硬限、首轮快照里的限额也已在内核生效。此时必须保留根——一次 Meta
+    /// 抖动不能把一批 workspace 从热路径上摘掉。
+    #[test]
+    fn startup_quota_reconcile_keeps_a_limited_root_when_lookup_fails_on_a_capable_volume() {
+        let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let base = tempfile::tempdir_in(quota_dir).unwrap();
+        let temp = base.path();
+        let disk = Arc::new(LocalFs::open(temp).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let job = seed_startup_root(&disk, "job");
+        {
+            let mut state = meta.0.lock().unwrap();
+            state.active = Some(RootLocation {
+                quota_limit_bytes: Some(1 << 20),
+                id: job.clone(),
+                epoch: 1,
+                home_node_id: "node-a".into(),
+                home_session_id: "old-session".into(),
+            });
+            state.active_prepare_id = Some("prepare-1:old-session".into());
+        }
+        let path = temp.join(root_data_dir(OsStr::new("job"), 1).unwrap().as_path());
+        let projid = quota::projid_from_epoch(1).unwrap();
+        quota::apply_project(&path, projid).unwrap();
+        quota::set_limit(temp, projid, 1 << 20).unwrap();
+
+        let manager =
+            RootManager::open("node-a".into(), "old-session".into(), meta.clone(), disk).unwrap();
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 1 << 20,
+            max_limit_bytes: 2 << 20,
+            capacity_available_bytes: u64::MAX,
+        });
+        meta.0.lock().unwrap().fail_lookup = Some(job.clone());
+        manager.reconcile_quota_on_startup().unwrap();
+
         assert!(
-            manager.enter_root(&id, RootRight::Read).is_ok(),
-            "a transient Meta failure must not take the workspace offline"
+            manager.enter_root(&job, RootRight::Read).is_ok(),
+            "a verified limited root must stay available when only Meta's lookup failed"
         );
     }
 
@@ -9543,6 +9640,29 @@ mod tests {
                 .is_none(),
             "a rejected create must not leave a catalog record"
         );
+    }
+
+    /// 为一个启动前就已激活的 workspace 造出目录与 catalog 记录（epoch 1）。
+    fn seed_startup_root(disk: &Arc<LocalFs>, name: &str) -> RootId {
+        let name = OsStr::new(name);
+        let id = root_id_from_name(name).unwrap();
+        let data_dir = root_data_dir(name, 1).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        let catalog = LocalFsRootCatalog::new(disk.clone());
+        let locked = catalog.lock_and_open().unwrap();
+        locked
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: name.into(),
+                epoch: 1,
+                data_dir,
+                local_prepare_id: "prepare-1:old-session".into(),
+                adopted: false,
+            })
+            .unwrap();
+        drop(locked);
+        id
     }
 }
 
