@@ -6963,8 +6963,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
         let meta = Arc::new(RecoveryMeta::default());
-        let job = seed_startup_root(&disk, "job");
-        let plain = seed_startup_root(&disk, "plain");
+        let job = seed_startup_root(&disk, "job", 1);
+        let plain = seed_startup_root(&disk, "plain", 1);
         {
             let mut state = meta.0.lock().unwrap();
             state.active = Some(RootLocation {
@@ -7022,20 +7022,20 @@ mod tests {
         let temp = base.path();
         let disk = Arc::new(LocalFs::open(temp).unwrap());
         let meta = Arc::new(RecoveryMeta::default());
-        let job = seed_startup_root(&disk, "job");
+        let job = seed_startup_root(&disk, "job", 901);
         {
             let mut state = meta.0.lock().unwrap();
             state.active = Some(RootLocation {
                 quota_limit_bytes: Some(1 << 20),
                 id: job.clone(),
-                epoch: 1,
+                epoch: 901,
                 home_node_id: "node-a".into(),
                 home_session_id: "old-session".into(),
             });
-            state.active_prepare_id = Some("prepare-1:old-session".into());
+            state.active_prepare_id = Some("prepare-901:old-session".into());
         }
-        let path = temp.join(root_data_dir(OsStr::new("job"), 1).unwrap().as_path());
-        let projid = quota::projid_from_epoch(1).unwrap();
+        let path = temp.join(root_data_dir(OsStr::new("job"), 901).unwrap().as_path());
+        let projid = quota::projid_from_epoch(901).unwrap();
         quota::apply_project(&path, projid).unwrap();
         quota::set_limit(temp, projid, 1 << 20).unwrap();
 
@@ -9498,7 +9498,7 @@ mod tests {
             // 普通 tempdir 没有 project 特性，构造不出外部项目号。
             return;
         };
-        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, None);
+        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, None, 1);
         let foreign = 197_431u32;
         quota::apply_project(&path, foreign).unwrap();
         assert_eq!(quota::project_identity(&path).unwrap(), (foreign, true));
@@ -9526,7 +9526,7 @@ mod tests {
         let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
             return;
         };
-        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, None);
+        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, None, 1);
         let foreign = 197_431u32;
         quota::apply_project(&path, foreign).unwrap();
         std::fs::write(path.join("payload"), b"x").unwrap();
@@ -9595,6 +9595,7 @@ mod tests {
     fn foreign_project_workspace(
         quota_dir: &str,
         quota_limit: Option<u64>,
+        epoch: u64,
     ) -> (
         Arc<RootManager>,
         RootId,
@@ -9606,26 +9607,26 @@ mod tests {
         let meta = Arc::new(RecoveryMeta::default());
         let name = OsStr::new("job");
         let id = root_id_from_name(name).unwrap();
-        let data_dir = root_data_dir(name, 1).unwrap();
+        let data_dir = root_data_dir(name, epoch).unwrap();
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         meta.0.lock().unwrap().active = Some(RootLocation {
             quota_limit_bytes: quota_limit,
             id: id.clone(),
-            epoch: 1,
+            epoch,
             home_node_id: "node-a".into(),
             home_session_id: "session-a".into(),
         });
-        meta.0.lock().unwrap().active_prepare_id = Some("prepare-1:session-a".into());
+        meta.0.lock().unwrap().active_prepare_id = Some(format!("prepare-{epoch}:session-a"));
         let catalog = LocalFsRootCatalog::new(disk.clone());
         let locked = catalog.lock_and_open().unwrap();
         locked
             .persist_prepared_root(&LocalRootRecord {
                 id: id.clone(),
                 name: name.into(),
-                epoch: 1,
+                epoch,
                 data_dir: data_dir.clone(),
-                local_prepare_id: "prepare-1:session-a".into(),
+                local_prepare_id: format!("prepare-{epoch}:session-a"),
                 adopted: false,
             })
             .unwrap();
@@ -9644,8 +9645,8 @@ mod tests {
         let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
             return;
         };
-        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, Some(1 << 20));
-        let projid = quota::projid_from_epoch(1).unwrap();
+        let (manager, id, path, temp) = foreign_project_workspace(&quota_dir, Some(1 << 20), 900);
+        let projid = quota::projid_from_epoch(900).unwrap();
         // 模拟“开启期间创建”：目录打标本代次派生值 + 内核设额。
         quota::apply_project(&path, projid).unwrap();
         quota::set_limit(&temp.path(), projid, 1 << 20).unwrap();
@@ -9730,10 +9731,10 @@ mod tests {
     }
 
     /// 为一个启动前就已激活的 workspace 造出目录与 catalog 记录（epoch 1）。
-    fn seed_startup_root(disk: &Arc<LocalFs>, name: &str) -> RootId {
+    fn seed_startup_root(disk: &Arc<LocalFs>, name: &str, epoch: u64) -> RootId {
         let name = OsStr::new(name);
         let id = root_id_from_name(name).unwrap();
-        let data_dir = root_data_dir(name, 1).unwrap();
+        let data_dir = root_data_dir(name, epoch).unwrap();
         disk.mkdir(&data_dir, 0o700).unwrap();
         disk.sync_root().unwrap();
         let catalog = LocalFsRootCatalog::new(disk.clone());
@@ -9742,9 +9743,9 @@ mod tests {
             .persist_prepared_root(&LocalRootRecord {
                 id: id.clone(),
                 name: name.into(),
-                epoch: 1,
+                epoch,
                 data_dir,
-                local_prepare_id: "prepare-1:old-session".into(),
+                local_prepare_id: format!("prepare-{epoch}:old-session"),
                 adopted: false,
             })
             .unwrap();
@@ -9781,13 +9782,13 @@ mod tests {
         let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
             return;
         };
-        let (manager, location, _path, base, meta) = seeded_quota_update_workspace(&quota_dir, 2);
+        let (manager, location, _path, base, meta) = seeded_quota_update_workspace(&quota_dir, 902);
         meta.0.lock().unwrap().fail_update_meta = true;
         let error = manager
             .update_workspace_quota(&location, 4 << 20)
             .unwrap_err();
         assert_eq!(error.kind(), afs_error::ErrorKind::FailedPrecondition);
-        let projid = quota::projid_from_epoch(2).unwrap();
+        let projid = quota::projid_from_epoch(902).unwrap();
         assert_eq!(
             quota::read_state(base.path(), projid).unwrap().limit_bytes,
             8 << 20,
@@ -9811,14 +9812,14 @@ mod tests {
         let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
             return;
         };
-        let (manager, location, _path, base, meta) = seeded_quota_update_workspace(&quota_dir, 3);
+        let (manager, location, _path, base, meta) = seeded_quota_update_workspace(&quota_dir, 903);
         meta.0.lock().unwrap().lose_update_reply = true;
         // 回复丢失但提交成功：收敛后按生效返回，而不是报错。
         let state = manager
             .update_workspace_quota(&location, 4 << 20)
             .expect("a committed decrease must converge instead of failing");
         assert_eq!(state.unwrap().limit_bytes, 4 << 20);
-        let projid = quota::projid_from_epoch(3).unwrap();
+        let projid = quota::projid_from_epoch(903).unwrap();
         assert_eq!(
             quota::read_state(base.path(), projid).unwrap().limit_bytes,
             4 << 20,
