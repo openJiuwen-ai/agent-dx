@@ -16,6 +16,44 @@ sys.path.insert(0, str(TESTS))
 from fixtures import common
 
 
+class WipedReplicaTests(unittest.TestCase):
+    def test_meta_health_and_physical_replica_must_both_match(self):
+        from unittest.mock import patch
+
+        from faults import repair_wipe
+
+        def copy(node, role="DurableReplica"):
+            record = {"role": role, "state": "Ready", "location": {"Node": {"node_id": node}}}
+            return {"available": True, "record": record}
+
+        copies = [copy("node-a"), copy("node-b")]
+        response = {"chunk_id": "expected", "health": "Satisfied", "copies": copies}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            disk = root / "node-b/state/dfs/chunks/expected"
+            disk.parent.mkdir(parents=True)
+            disk.write_bytes(b"original")
+            chunks = {"expected": repair_wipe.digest(b"original")}
+
+            def verify(reply):
+                with patch.object(repair_wipe, "urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
+                    repair_wipe.verify_copies(root, chunks)
+
+            verify(response)
+            for bad in ({}, dict(response, health=None), dict(response, chunk_id="other"),
+                        dict(response, copies=copies[:1]),
+                        dict(response, copies=[copies[0], copy("node-b", "VerifiedCache")]),
+                        dict(response, copies=[copies[0], dict(copies[1], available=False)])):
+                with self.subTest(bad=bad), self.assertRaises((ValueError, KeyError)):
+                    verify(bad)
+            disk.write_bytes(b"damaged!")
+            with self.assertRaisesRegex(ValueError, "B disk contents differ"):
+                verify(response)
+            disk.unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify(response)
+
+
 class ProfileTests(unittest.TestCase):
     def test_supported_dfs_profile_is_explicit(self):
         self.assertTrue(hasattr(common, "DfsProfile"), "special cases need an explicit validated DFS profile")
