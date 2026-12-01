@@ -236,7 +236,7 @@ impl RelayConfig {
 
 impl IngressConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let etcd_endpoints = Vec::new();
+        let etcd_endpoints = Self::etcd_endpoints_from_env()?;
         let tls_bind = parse_env("ADX_DATA_PLANE_INGRESS_TLS_BIND", "0.0.0.0:8443")?;
         let plain_bind = parse_env("ADX_DATA_PLANE_INGRESS_PLAIN_BIND", "0.0.0.0:8080")?;
         let health_bind = parse_env("ADX_DATA_PLANE_INGRESS_HEALTH_BIND", "127.0.0.1:18080")?;
@@ -540,7 +540,14 @@ impl IngressConfig {
         })
     }
 
-    #[cfg(test)]
+    fn etcd_endpoints_from_env() -> Result<Vec<String>, ConfigError> {
+        match env::var(INGRESS_ETCD_ENDPOINTS_ENV) {
+            Ok(value) => Self::parse_etcd_endpoints(&value),
+            Err(env::VarError::NotPresent) => Ok(Vec::new()),
+            Err(_) => Err(ConfigError::InvalidEtcdEndpoints),
+        }
+    }
+
     fn parse_etcd_endpoints(value: &str) -> Result<Vec<String>, ConfigError> {
         let etcd_endpoints = value
             .split(',')
@@ -790,6 +797,9 @@ fn parse_control_plane_upstream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::sync::{Mutex, MutexGuard};
 
     #[test]
     fn control_plane_address_trims_only_surrounding_whitespace() {
@@ -921,6 +931,80 @@ mod tests {
             IngressConfig::parse_etcd_endpoints(" , ").unwrap_err(),
             ConfigError::EmptyEtcdEndpoints
         );
+    }
+
+    #[test]
+    fn etcd_endpoints_from_env_reads_the_configured_list() {
+        let _guard = EtcdEndpointsEnv::replace(Some(" http://etcd-1:2379, ,https://etcd-2:2379 "));
+        assert_eq!(
+            IngressConfig::etcd_endpoints_from_env().unwrap(),
+            vec![
+                "http://etcd-1:2379".to_string(),
+                "https://etcd-2:2379".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn etcd_endpoints_from_env_stays_empty_when_unset() {
+        let _guard = EtcdEndpointsEnv::replace(None);
+        assert_eq!(
+            IngressConfig::etcd_endpoints_from_env().unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn etcd_endpoints_from_env_rejects_an_empty_value() {
+        let _guard = EtcdEndpointsEnv::replace(Some(" , "));
+        assert_eq!(
+            IngressConfig::etcd_endpoints_from_env().unwrap_err(),
+            ConfigError::EmptyEtcdEndpoints
+        );
+    }
+
+    #[test]
+    fn etcd_endpoints_from_env_rejects_non_unicode_values() {
+        let _guard = EtcdEndpointsEnv::replace_os(Some(OsString::from_vec(vec![0xff])));
+        assert_eq!(
+            IngressConfig::etcd_endpoints_from_env().unwrap_err(),
+            ConfigError::InvalidEtcdEndpoints
+        );
+    }
+
+    static ETCD_ENDPOINTS_ENV: Mutex<()> = Mutex::new(());
+
+    struct EtcdEndpointsEnv {
+        _serial: MutexGuard<'static, ()>,
+        previous: Option<OsString>,
+    }
+
+    impl EtcdEndpointsEnv {
+        fn replace(value: Option<&str>) -> Self {
+            Self::replace_os(value.map(OsString::from))
+        }
+
+        fn replace_os(value: Option<OsString>) -> Self {
+            let serial = ETCD_ENDPOINTS_ENV.lock().expect("etcd endpoints env lock");
+            let previous = env::var_os(INGRESS_ETCD_ENDPOINTS_ENV);
+            match value {
+                Some(value) => env::set_var(INGRESS_ETCD_ENDPOINTS_ENV, value),
+                None => env::remove_var(INGRESS_ETCD_ENDPOINTS_ENV),
+            }
+            Self {
+                _serial: serial,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for EtcdEndpointsEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => env::set_var(INGRESS_ETCD_ENDPOINTS_ENV, value),
+                None => env::remove_var(INGRESS_ETCD_ENDPOINTS_ENV),
+            }
+        }
     }
 
     #[test]
