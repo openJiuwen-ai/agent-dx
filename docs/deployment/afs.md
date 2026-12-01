@@ -1238,6 +1238,22 @@ uid/gid/mode。
    `ownerfs_data_dir` 必须是该卷上的目录。卷不支持配额时保持
    `ownerfs_quota_enforced=false` 可正常读写（无硬限），这也是回退开关。
 
+   **第 4 步的自检不足以证明配额在生效。** 卷有 `quota,project` 特性但挂载
+   没带 `prjquota` 时，`chattr -p` 会成功、`setquota` 会成功、`repquota` 也能
+   显示出那一行，而内核根本不记账——写 32 MiB 进一个 8 MiB 限额的目录会
+   全部落盘。afsd 只认挂载选项这一个判据：缺少 `prjquota` 时 create/纳管
+   一律 503（`quota_not_supported`），删除按"未打标"处理。要确认配额真的在
+   执行，唯一可靠的验证是第 4 步之后**实际写超限额并确认失败**：
+
+   ```bash
+   # 走真实数据路径写超限额；应当失败（EDQUOT / No space left on device）。
+   dd if=/dev/zero of=/data/.quota-check/overflow bs=1M count=2 2>&1 | tail -1
+   ```
+
+   运行中把卷重挂成不带 `prjquota` 后，节点重启会让所有配额 workspace
+   降级（移出授权缓存、读写拒绝、日志 `root.reconcile.quota_degraded` 与
+   `quota_degraded_summary`），恢复挂载选项再重启即恢复。
+
 9. **纳管大目录的耗时**。整树打标是同步递归 ioctl，且重复准备（中断后重试）会
    再做一次；已经全部归属当前代际时走只读快速判定、不再重扫。纳管 10 万级条目
    的目录按每个 ioctl 约 10–50 µs 估算需要数秒到数十秒，期间该节点的启动纳管按

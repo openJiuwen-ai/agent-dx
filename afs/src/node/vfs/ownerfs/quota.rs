@@ -46,17 +46,6 @@ pub struct QuotaState {
     pub used_bytes: u64,
 }
 
-/// `list_records` 返回的一条账目。
-///
-/// 目前没有生产消费方：泄漏对账任务尚未实现，只有 gated 内核测试读取它。
-/// 这是一条预留的内核原语（枚举卷上全部 project 账目），不是已接线的功能。
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct QuotaRecord {
-    pub projid: u32,
-    pub state: QuotaState,
-}
-
 /// `struct fsxattr`（uapi/linux/fs.h），布局不得改动。
 #[repr(C)]
 struct Fsxattr {
@@ -114,51 +103,6 @@ impl IfDqblk {
     }
 }
 
-/// `struct if_nextdqblk`（uapi/linux/quota.h）：8 个 u64 账面字段 +
-/// `dqb_valid` + `dqb_id`，uapi sizeof = 72（无尾部填充）。仅
-/// `list_records`（Q_GETNEXTQUOTA）使用。
-#[repr(C)]
-#[allow(dead_code)]
-struct IfNextDqblk {
-    bhardlimit: u64,
-    bsoftlimit: u64,
-    curspace: u64,
-    ihardlimit: u64,
-    isoftlimit: u64,
-    curinodes: u64,
-    btime: u64,
-    itime: u64,
-    valid: u32,
-    id: u32,
-}
-
-impl IfNextDqblk {
-    fn zeroed() -> Self {
-        Self {
-            bhardlimit: 0,
-            bsoftlimit: 0,
-            curspace: 0,
-            ihardlimit: 0,
-            isoftlimit: 0,
-            curinodes: 0,
-            btime: 0,
-            itime: 0,
-            valid: 0,
-            id: 0,
-        }
-    }
-
-    fn state(&self) -> QuotaRecord {
-        QuotaRecord {
-            projid: self.id,
-            state: QuotaState {
-                limit_bytes: self.bhardlimit,
-                used_bytes: self.curspace,
-            },
-        }
-    }
-}
-
 /// `_IOR('X', 31, struct fsxattr)`，`struct fsxattr` 为 28 字节。
 const FS_IOC_FSGETXATTR: libc::c_ulong = 0x801C_581F;
 /// `_IOW('X', 32, struct fsxattr)`。
@@ -192,9 +136,6 @@ fn blocks_to_limit_bytes(blocks: u64) -> Result<u64> {
 
 /// PRJQUOTA 命名空间编号（uapi linux/quota.h）。
 const PRJQUOTA: libc::c_int = 2;
-/// Q_GETNEXTQUOTA 命令基值；libc 未导出，此处按 uapi 定义补齐。
-#[allow(dead_code)]
-const Q_GETNEXTQUOTA: libc::c_int = 0x800009;
 /// `QCMD(cmd, type) = (cmd << 8) | type`（uapi linux/quota.h）。
 const fn qcmd(cmd: libc::c_int, quota_type: libc::c_int) -> libc::c_int {
     (cmd << 8) | (quota_type & 0xFF)
@@ -367,12 +308,14 @@ fn decode_mountinfo_escape(field: &str) -> String {
     decoded
 }
 
-/// 解析 mountinfo 中的挂载点与源设备，供 [`MountTable`] 缓存。
+/// 解析 mountinfo 中的挂载点、源设备与挂载选项，供 [`MountTable`] 缓存。
 ///
 /// mountinfo 行格式：`id parent maj:min root mountpoint opts [可选字段]
-/// - fstype source super_opts`，`-` 之后固定三段。行格式不完整的条目直接
-/// 跳过；覆盖性与 `/dev` 校验由调用方按需做。
-fn parse_mountinfo(mountinfo: &str) -> Vec<(PathBuf, PathBuf)> {
+/// - fstype source super_opts`，`-` 之后固定三段。挂载选项取 `opts` 与
+/// `super_opts` 的并集：`prjquota` 出现在 superblock 选项里（`fields[sep+3]`），
+/// 而 `rw`/`relatime` 之类在 `opts`（`fields[5]`）里，只看一处会漏。行格式
+/// 不完整的条目直接跳过；覆盖性与 `/dev` 校验由调用方按需做。
+fn parse_mountinfo(mountinfo: &str) -> Vec<MountEntry> {
     let mut entries = Vec::new();
     for line in mountinfo.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
@@ -383,37 +326,67 @@ fn parse_mountinfo(mountinfo: &str) -> Vec<(PathBuf, PathBuf)> {
         if sep < 5 || fields.len() < sep + 3 {
             continue;
         }
-        entries.push((
-            PathBuf::from(decode_mountinfo_escape(fields[4])),
-            PathBuf::from(decode_mountinfo_escape(fields[sep + 2])),
-        ));
+        let mut options: Vec<String> = vec![fields[5].to_string()];
+        if let Some(super_options) = fields.get(sep + 3) {
+            options.push((*super_options).to_string());
+        }
+        entries.push(MountEntry {
+            mount_point: PathBuf::from(decode_mountinfo_escape(fields[4])),
+            device: PathBuf::from(decode_mountinfo_escape(fields[sep + 2])),
+            options,
+        });
     }
     entries
 }
 
-/// 已解析的挂载表：`(挂载点, 源设备)`，按挂载点深度无关地全部保留。
+/// 一条挂载记录：挂载点、源设备、以及 `opts` 与 `super_opts` 的原文。
+///
+/// 选项保留原文而不是解析成标志位：这里只需要回答"这个挂载有没有启用
+/// 某个特性"，按子串匹配即可，且新增选项（别名、透传参数）不会让解析器
+/// 出错。逗号分隔的匹配由 [`has_option`] 负责，避免 `noprjquota` 被
+/// 误判成 `prjquota`。
+struct MountEntry {
+    mount_point: PathBuf,
+    device: PathBuf,
+    options: Vec<String>,
+}
+
+impl MountEntry {
+    /// 该挂载是否显式声明了 `option`（逗号分隔的完整字段匹配）。
+    ///
+    /// 必须整字段比较：ext4 的 `noprjquota` 含 `prjquota` 子串，子串匹配
+    /// 会把关掉配额的挂载判成已启用——这正是本检查要拦的情况。
+    fn has_option(&self, option: &str) -> bool {
+        self.options
+            .iter()
+            .flat_map(|group| group.split(','))
+            .any(|field| field == option)
+    }
+}
+
+/// 已解析的挂载表：按挂载点深度无关地全部保留。
 ///
 /// 挂载布局在进程生命周期内不变化（卷改挂需要重启 afs-node），因此解析一次
 /// 即可复用；`list` 与启动 reconcile 会按 workspace 逐个查块设备，逐个重读
 /// 并逐行解析 `/proc/self/mountinfo` 是纯浪费。
 struct MountTable {
-    entries: Vec<(PathBuf, PathBuf)>,
+    entries: Vec<MountEntry>,
 }
 
 impl MountTable {
-    /// 覆盖 `path` 的最深挂载点及其源设备。`None` 表示没有任何挂载覆盖该路径。
-    fn covering(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
-        let mut best: Option<(usize, (PathBuf, PathBuf))> = None;
-        for (mount_point, device) in &self.entries {
-            if !path.starts_with(mount_point) {
+    /// 覆盖 `path` 的最深挂载。`None` 表示没有任何挂载覆盖该路径。
+    fn covering(&self, path: &Path) -> Option<&MountEntry> {
+        let mut best: Option<(usize, &MountEntry)> = None;
+        for entry in &self.entries {
+            if !path.starts_with(&entry.mount_point) {
                 continue;
             }
-            let depth = mount_point.components().count();
+            let depth = entry.mount_point.components().count();
             if best
                 .as_ref()
                 .is_none_or(|(best_depth, _)| depth > *best_depth)
             {
-                best = Some((depth, (mount_point.clone(), device.clone())));
+                best = Some((depth, entry));
             }
         }
         best.map(|(_, entry)| entry)
@@ -434,28 +407,53 @@ fn read_mount_table() -> Result<MountTable> {
 
 /// 把一次挂载表查询结果转成可用作 quotactl `special` 的块设备路径。
 ///
-/// 校验与查询解耦，缓存命中路径与首次加载路径共用同一判定：tmpfs、proc、
-/// overlay 等伪文件系统的挂载源不是 `/dev/` 下的块设备，传给 quotactl 只会
-/// 得到 ENOTBLK/ENODEV 并被错分类成 500；这里统一升级为 `NOT_SUPPORTED`
-/// （503），与"卷不支持 project quota"是同一类环境信号。
-fn block_device_entry(path: &Path, covering: Option<(PathBuf, PathBuf)>) -> Result<PathBuf> {
-    let (mount_point, device) = covering.ok_or_else(|| {
+/// 校验与查询解耦，缓存命中路径与首次加载路径共用同一判定：
+///
+/// - 覆盖 `path` 的挂载必须存在、挂载点绝对、源设备在 `/dev` 下。tmpfs、
+///   proc、overlay 等伪文件系统的挂载源不是块设备，传给 quotactl 只会得到
+///   ENOTBLK/ENODEV 并被错分类成 500。
+/// - 该挂载必须显式带 `prjquota`。这条是**唯一能挡住"卷有 project 特性但
+///   没启用 project quota"的检查**（真机实证）：此时 `FS_IOC_FSSETXATTR`
+///   打标成功、`Q_SETQUOTA` 返回 0、`Q_GETQUOTA` 也能读回请求的限额，
+///   门禁的"set + 读回自证"全通过，而内核根本不记账——写入完全不受限。
+///   在没有 prjquota 的挂载上，任何自证都只能证明"值被存下来了"，不能证明
+///   "值被执行了"，所以判据必须回到挂载选项本身。
+///
+/// 两者都归 `NOT_SUPPORTED`（503）：都是重建挂载才能消除的环境前提，不是
+/// 本进程可修复的状态，重试也没有意义。
+fn block_device_entry(path: &Path, covering: Option<&MountEntry>) -> Result<PathBuf> {
+    let entry = covering.ok_or_else(|| {
         Error::coded(
             afs_error::IO_QUOTA_NOT_SUPPORTED,
             format!("no mount covers {path:?}; cannot resolve a quota block device"),
         )
     })?;
-    if !mount_point.is_absolute() || !device.starts_with("/dev/") {
+    if !entry.mount_point.is_absolute() || !entry.device.starts_with("/dev/") {
         return Err(Error::coded(
             afs_error::IO_QUOTA_NOT_SUPPORTED,
             format!(
                 "filesystem backing {path:?} is not on a block device \
-                 ({device:?}); project quota requires an ext4 volume",
+                 ({:?}); project quota requires an ext4 volume",
+                entry.device,
             ),
         ));
     }
-    Ok(device)
+    if !entry.has_option(MOUNT_OPTION_PROJECT_QUOTA) {
+        return Err(Error::coded(
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            format!(
+                "filesystem backing {path:?} ({:?}) is not mounted with {MOUNT_OPTION_PROJECT_QUOTA}; \
+                 project quota limits are stored but not enforced without it",
+                entry.device,
+            ),
+        ));
+    }
+    Ok(entry.device.clone())
 }
+
+/// project quota 的挂载选项名。ext4 只接受这一种拼写（真机实证：`project`
+/// 与 `prjquota` 之外的写法 mount(2) 直接 EINVAL），因此不维护别名表。
+const MOUNT_OPTION_PROJECT_QUOTA: &str = "prjquota";
 
 /// `path` 所在文件系统的块设备路径（/proc/self/mountinfo 的挂载源）。
 ///
@@ -468,18 +466,18 @@ fn block_device_of(path: &Path) -> Result<PathBuf> {
             entries: Vec::new(),
         })
     });
-    let lookup = |table: &MountTable| table.covering(path);
     if let Ok(mut table) = table.lock() {
-        // 空表表示尚未加载；命中缓存时同样必须过块设备校验——否则首次
-        // 查询落在 /dev 卷上之后，同一进程内对 tmpfs/proc 的查询会直接
-        // 返回 `tmpfs` 当 special，把环境信号错分类成 500。
+        // 命中缓存：直接用缓存里的结论（含块设备与 prjquota 校验）。校验
+        // 不通过时**不重载**——同一份挂载表重读一遍只会得到同样的答案，而
+        // 热路径上每次 quotactl 都重读会把一次文件解析摊到每次配额操作上。
         if !table.entries.is_empty()
-            && let Some(entry) = lookup(&table)
+            && let Some(entry) = table.covering(path)
         {
             return block_device_entry(path, Some(entry));
         }
+        // 空表（尚未加载）或未命中（进程启动后才挂上的）：解析一次再判。
         *table = read_mount_table()?;
-        return block_device_entry(path, lookup(&table));
+        return block_device_entry(path, table.covering(path));
     }
     // 锁中毒（其他线程 panic 过）时不缓存，直接走一次解析，保证功能可用。
     let table = read_mount_table()?;
@@ -752,7 +750,7 @@ pub(crate) fn release_quota(dir: &Path, projid: u32) -> Result<()> {
     // 的半状态。strip 失败 ⇒ 账目原样保留，调用方按"未摘账"回滚即可；
     // strip 成功后的 zero 失败只残留一条无归属的 limit 记录，不影响
     // 生效中的配额（目录已无 projid，不再记账）。这条残留没有自动回收
-    // 路径（`list_records` 无生产调用者），只记录告警供人工清零。
+    // 路径，只记录告警供人工清零。
     strip_project(dir)?;
     if let Err(error) = zero_limit(dir, projid) {
         afs_logging::warn!("ownerfs.quota.release.zero_limit_failed";
@@ -819,56 +817,6 @@ pub(crate) fn verify(dir: &Path, projid: u32, limit_bytes: u64) -> Result<()> {
     Ok(())
 }
 
-/// 枚举卷上全部 project quota 记录（`Q_GETNEXTQUOTA`），含 projid 0
-/// （未打标文件的默认账户）。`Q_GETNEXTQUOTA` 返回 **id ≥ 查询值**的
-/// 下一条记录（uapi/man 2 语义），因此迭代用 `dqb_id + 1` 推进；
-/// `ESRCH`（PRJQUOTA 未激活）与 `ENOENT`（qtree 无更大 id）都表示
-/// 枚举结束（真机实证）。
-// 目前没有生产调用者：泄漏对账尚未实现，本函数只由 gated 内核测试覆盖，
-// 故定向 allow。接入对账时删除这行注解。
-#[allow(dead_code)]
-pub(crate) fn list_records(volume_path: &Path) -> Result<Vec<QuotaRecord>> {
-    let special = quotactl_path(&block_device_of(volume_path)?)?;
-    let mut records = Vec::new();
-    // 下一个待查询的 projid；结果 id 不前进（内核数据异常）时防御性
-    // 终止，避免死循环。
-    let mut next: u32 = 0;
-    loop {
-        let mut dqblk = IfNextDqblk::zeroed();
-        // SAFETY: `dqblk` 是栈上 `IfNextDqblk`（repr(C)），`special` 为
-        // 无 NUL 的 CString；qcmd 编码与 uapi 一致。
-        let rc = unsafe {
-            libc::quotactl(
-                qcmd(Q_GETNEXTQUOTA, PRJQUOTA),
-                special.as_ptr(),
-                next as libc::c_int,
-                &mut dqblk as *mut IfNextDqblk as *mut libc::c_char,
-            )
-        };
-        if rc != 0 {
-            let errno = io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            if matches!(errno, libc::ESRCH | libc::ENOENT) {
-                break;
-            }
-            return Err(quota_error("quotactl Q_GETNEXTQUOTA", errno));
-        }
-        let record = dqblk.state();
-        if record.projid < next {
-            break;
-        }
-        records.push(record);
-        // ≥ 语义：必须 +1 推进；projid 到达上界（< 2^31，超出 c_int 后
-        // 无法传递给下一轮查询）时枚举终止。
-        next = match record.projid.checked_add(1) {
-            Some(id) if (id as u64) < PROJECT_ID_CEILING => id,
-            _ => break,
-        };
-    }
-    Ok(records)
-}
-
 /// 卷总容量（`statvfs(2)` 的 `f_blocks * f_frsize`），作为
 /// `quota_max_limit` 的派生来源。
 ///
@@ -921,9 +869,30 @@ pub(crate) fn volume_available_bytes(volume_path: &Path) -> Result<u64> {
         })
 }
 
+/// `volume` 所在挂载是否显式带 `prjquota`。
+///
+/// 与 [`project_quota_supported`] 的区别：后者靠"打标 + 设限额都成功"探测，
+/// 而这两个动作在**未挂 prjquota** 的卷上同样成功（真机实证），所以它无法
+/// 区分"能设值"与"能执行"。本函数只读挂载文件，回答的是"限额会不会被执行"，
+/// 用于诊断与测试分流。
+#[cfg(test)]
+pub(crate) fn mounted_with_project_quota(volume: &Path) -> bool {
+    read_mount_table()
+        .ok()
+        .and_then(|table| {
+            table
+                .covering(volume)
+                .map(|entry| entry.has_option(MOUNT_OPTION_PROJECT_QUOTA))
+        })
+        .unwrap_or(false)
+}
+
 /// 仅测试：探测 `volume` 所在卷是否实际支持 project quota（apply + set
 /// 都成功才算支持）。fail-closed 断言类测试用它显式声明"本卷无
 /// prjquota"前提；宿主真有 prjquota 时跳过而不是反向断言失败（M17）。
+///
+/// **注意**：本函数证明的是"值能设进去"，不是"值会被执行"。未挂 `prjquota`
+/// 的卷上它同样返回 true；要判执行效果必须看 [`mounted_with_project_quota`]。
 #[cfg(test)]
 pub(crate) fn project_quota_supported(volume: &Path) -> bool {
     // 探测专用高位 projid，避开生产与 gated 用例的派生区间。
@@ -1159,29 +1128,6 @@ mod tests {
         let _ = zero_limit(temp.path(), projid);
     }
 
-    /// 真机内核语义：`Q_GETNEXTQUOTA` 枚举卷上 project 配额记录。目前没有
-    /// 生产调用者（泄漏对账未实现），本用例只固定内核枚举语义。同样需要
-    /// `AFS_QUOTA_TEST_DIR`。
-    #[test]
-    #[ignore = "requires AFS_QUOTA_TEST_DIR on an ext4 volume mounted with prjquota"]
-    fn kernel_list_records_enumerates_the_created_project() {
-        let Ok(_) = std::env::var("AFS_QUOTA_TEST_DIR") else {
-            return;
-        };
-        let guard = GatedWorkspace::new("list", 1);
-        let volume = guard.volume().to_path_buf();
-        let ws = guard.ws().to_path_buf();
-        let projid = guard.projid;
-        apply_project(&ws, projid).unwrap();
-        set_limit(&volume, projid, 64 * 1024 * 1024).unwrap();
-        let records = list_records(&volume).unwrap();
-        assert!(
-            records.iter().any(|record| record.projid == projid),
-            "created project must be enumerable: {records:?}"
-        );
-        guard.cleanup();
-    }
-
     /// 真机内核语义：`verify` 同时比对 soft 与 hard。`set_limit` 写的是
     /// soft == hard 的纯硬语义，但外部（运维手工 `setquota`、旧记录）可能
     /// 留下 soft < hard 的宽限期配置——用户在宽限期内可以超出硬限继续写，
@@ -1349,22 +1295,46 @@ mod tests {
     #[test]
     fn mount_table_prefers_the_deepest_mount() {
         let mountinfo = "\
-36 35 0:23 / / rw - ext4 /dev/vda1 rw\n\
-40 36 8:1 /quota /root/quota-mnt rw - ext4 /dev/loop1 rw\n\
+36 35 0:23 / / rw - ext4 /dev/vda1 rw,prjquota\n\
+40 36 8:1 /quota /root/quota-mnt rw - ext4 /dev/loop1 rw,prjquota\n\
 41 36 0:24 / /proc rw - proc proc rw\n";
         let table = MountTable {
             entries: parse_mountinfo(mountinfo),
         };
         // 深挂载下的子路径取最深挂载的源设备。
-        let (mount_point, device) = table.covering(Path::new("/root/quota-mnt/ws")).unwrap();
-        assert_eq!(mount_point, PathBuf::from("/root/quota-mnt"));
-        assert_eq!(device, PathBuf::from("/dev/loop1"));
+        let entry = table.covering(Path::new("/root/quota-mnt/ws")).unwrap();
+        assert_eq!(entry.mount_point, PathBuf::from("/root/quota-mnt"));
+        assert_eq!(entry.device, PathBuf::from("/dev/loop1"));
         // 未被深挂载覆盖的路径落回根文件系统的设备。
-        let (mount_point, device) = table.covering(Path::new("/root/other")).unwrap();
-        assert_eq!(mount_point, PathBuf::from("/"));
-        assert_eq!(device, PathBuf::from("/dev/vda1"));
+        let entry = table.covering(Path::new("/root/other")).unwrap();
+        assert_eq!(entry.mount_point, PathBuf::from("/"));
+        assert_eq!(entry.device, PathBuf::from("/dev/vda1"));
         // 相对路径不被任何挂载覆盖。
         assert!(table.covering(Path::new("relative/path")).is_none());
+    }
+
+    /// 挂载选项必须同时读 `opts` 与 `super_opts`：`prjquota` 只出现在后者，
+    /// 只解析 `opts` 会让每个正常挂载都被判成"未启用配额"。
+    #[test]
+    fn mount_entry_reads_project_quota_from_superblock_options() {
+        let with = parse_mountinfo("40 36 8:1 / /data rw,relatime - ext4 /dev/loop1 rw,prjquota\n");
+        assert!(with[0].has_option("prjquota"));
+        assert!(with[0].has_option("relatime"));
+
+        let without = parse_mountinfo("40 36 8:1 / /data rw,relatime - ext4 /dev/loop1 rw\n");
+        assert!(!without[0].has_option("prjquota"));
+        assert!(without[0].has_option("rw"));
+    }
+
+    /// `noprjquota` 含 `prjquota` 子串。子串匹配会把显式关掉配额的挂载判成
+    /// 已启用，正是本检查要拦的情形；必须整字段比较。
+    #[test]
+    fn mount_entry_does_not_match_noprjquota() {
+        let entries = parse_mountinfo("40 36 8:1 / /data rw - ext4 /dev/loop1 rw,noprjquota\n");
+        assert!(!entries[0].has_option("prjquota"));
+
+        let entries = parse_mountinfo("40 36 8:1 / /data rw,noprjquota - ext4 /dev/loop1 rw\n");
+        assert!(!entries[0].has_option("prjquota"));
     }
 
     /// 缓存必须对同一卷上的不同路径命中同一条记录。
@@ -1374,16 +1344,16 @@ mod tests {
     #[test]
     fn mount_table_shares_one_entry_per_volume() {
         let mountinfo = "\
-36 35 0:23 / / rw - ext4 /dev/vda1 rw\n\
-40 36 8:1 /quota /root/quota-mnt rw - ext4 /dev/loop1 rw\n";
+36 35 0:23 / / rw - ext4 /dev/vda1 rw,prjquota\n\
+40 36 8:1 /quota /root/quota-mnt rw - ext4 /dev/loop1 rw,prjquota\n";
         let table = MountTable {
             entries: parse_mountinfo(mountinfo),
         };
         // 同卷的两个不同 workspace 目录解析到同一挂载点与同一设备。
         let first = table.covering(Path::new("/root/quota-mnt/alpha")).unwrap();
         let second = table.covering(Path::new("/root/quota-mnt/beta")).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(first.0, PathBuf::from("/root/quota-mnt"));
+        assert_eq!(first.device, second.device);
+        assert_eq!(first.mount_point, PathBuf::from("/root/quota-mnt"));
     }
 
     #[test]
@@ -1396,10 +1366,11 @@ mod tests {
             entries: parse_mountinfo(mountinfo),
         };
         for path in ["/dev/shm/ws", "/proc/self"] {
-            let (_, device) = table.covering(Path::new(path)).unwrap();
+            let entry = table.covering(Path::new(path)).unwrap();
             assert!(
-                !device.starts_with("/dev/"),
-                "{path} must not resolve to a block device: {device:?}"
+                !entry.device.starts_with("/dev/"),
+                "{path} must not resolve to a block device: {:?}",
+                entry.device
             );
         }
     }
@@ -1407,13 +1378,13 @@ mod tests {
     #[test]
     fn block_device_resolution_decodes_mountinfo_escapes() {
         // 挂载点名含空格（\040）：转义还原后才能覆盖该路径。
-        let mountinfo = "60 36 8:2 /quota /root/own\\040erfs rw - ext4 /dev/loop2 rw\n";
+        let mountinfo = "60 36 8:2 /quota /root/own\\040erfs rw - ext4 /dev/loop2 rw,prjquota\n";
         let table = MountTable {
             entries: parse_mountinfo(mountinfo),
         };
-        let (mount_point, device) = table.covering(Path::new("/root/own erfs/ws")).unwrap();
-        assert_eq!(mount_point, PathBuf::from("/root/own erfs"));
-        assert_eq!(device, PathBuf::from("/dev/loop2"));
+        let entry = table.covering(Path::new("/root/own erfs/ws")).unwrap();
+        assert_eq!(entry.mount_point, PathBuf::from("/root/own erfs"));
+        assert_eq!(entry.device, PathBuf::from("/dev/loop2"));
     }
 
     #[test]
@@ -1473,7 +1444,6 @@ mod tests {
     fn qcmd_encodes_type_into_the_low_byte() {
         assert_eq!(qcmd(libc::Q_GETQUOTA, PRJQUOTA) as u32, 0x8000_0702);
         assert_eq!(qcmd(libc::Q_SETQUOTA, PRJQUOTA) as u32, 0x8000_0802);
-        assert_eq!(qcmd(Q_GETNEXTQUOTA, PRJQUOTA) as u32, 0x8000_0902);
     }
 
     #[test]
@@ -1508,35 +1478,67 @@ mod tests {
         assert_eq!(error.code(), afs_error::IO_QUOTA_UPDATE_FAILED);
     }
 
-    /// 缓存命中路径必须与首次加载路径过同一块设备校验：伪文件系统的挂载源
-    /// （tmpfs/proc）不是 `/dev` 下的块设备，不能当 quotactl 的 special。
+    /// 缓存命中路径必须与首次加载路径过同一套校验：伪文件系统的挂载源
+    /// （tmpfs/proc）不是 `/dev` 下的块设备，不能当 quotactl 的 special；
+    /// 块设备还必须带 `prjquota` 挂载选项。
     #[test]
     fn block_device_entry_rejects_pseudo_filesystems_on_the_cached_path() {
-        let error = block_device_entry(
-            Path::new("/proc/sys"),
-            Some((PathBuf::from("/proc"), PathBuf::from("proc"))),
-        )
-        .unwrap_err();
+        let pseudo = MountEntry {
+            mount_point: PathBuf::from("/proc"),
+            device: PathBuf::from("proc"),
+            options: vec!["rw".into()],
+        };
+        let error = block_device_entry(Path::new("/proc/sys"), Some(&pseudo)).unwrap_err();
         assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
 
-        let error = block_device_entry(
-            Path::new("/run/shm"),
-            Some((PathBuf::from("/run/shm"), PathBuf::from("tmpfs"))),
-        )
-        .unwrap_err();
+        let shm = MountEntry {
+            mount_point: PathBuf::from("/run/shm"),
+            device: PathBuf::from("tmpfs"),
+            options: vec!["rw".into()],
+        };
+        let error = block_device_entry(Path::new("/run/shm"), Some(&shm)).unwrap_err();
         assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
 
+        let backed = MountEntry {
+            mount_point: PathBuf::from("/data"),
+            device: PathBuf::from("/dev/vda1"),
+            options: vec!["rw,relatime".into(), "rw,prjquota".into()],
+        };
         assert_eq!(
-            block_device_entry(
-                Path::new("/data/ownerfs"),
-                Some((PathBuf::from("/data"), PathBuf::from("/dev/vda1"))),
-            )
-            .unwrap(),
+            block_device_entry(Path::new("/data/ownerfs"), Some(&backed)).unwrap(),
             PathBuf::from("/dev/vda1")
         );
 
         // 没有任何挂载覆盖该路径：同样按环境不支持拒绝。
         let error = block_device_entry(Path::new("/nowhere"), None).unwrap_err();
         assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
+    }
+
+    /// 本次修复的核心判据：卷有 `quota,project` 特性、但挂载没带 `prjquota`
+    /// 时必须 fail-closed。
+    ///
+    /// 这种卷上 `FS_IOC_FSSETXATTR` 打标成功、`Q_SETQUOTA` 返回 0、
+    /// `Q_GETQUOTA` 还能读回请求的限额（真机实证），所以门禁的"set + 读回
+    /// 自证"全通过而内核根本不记账——写入完全不受限。唯一可用的判据是挂载
+    /// 选项，因此这里必须给出 NOT_SUPPORTED，而不是放行。
+    #[test]
+    fn block_device_entry_requires_the_prjquota_mount_option() {
+        let unmounted_quota = MountEntry {
+            mount_point: PathBuf::from("/data"),
+            device: PathBuf::from("/dev/vdb1"),
+            // /proc/mounts 在未启用配额时只有 rw,relatime。
+            options: vec!["rw,relatime".into(), "rw".into()],
+        };
+        let error =
+            block_device_entry(Path::new("/data/ownerfs"), Some(&unmounted_quota)).unwrap_err();
+        assert_eq!(
+            error.code(),
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            "a volume with the quota feature but without prjquota must fail closed: {error}"
+        );
+        assert!(
+            error.to_string().contains("prjquota"),
+            "the error must name the missing mount option: {error}"
+        );
     }
 }

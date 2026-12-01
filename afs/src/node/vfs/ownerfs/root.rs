@@ -2274,8 +2274,7 @@ impl RootManager {
     /// 保留等待重试/纳管），防止孤儿空目录被启动扫描纳管成幽灵
     /// workspace。补偿步失败只告警不吞并原始错误：残留的限额账目不会影响
     /// 任何 workspace 的写入（目录已无 projid，不再记账），但也**没有自动
-    /// 回收机制**——`list_records` 目前只在测试里使用，没有对账任务。需要
-    /// 收敛时由运维在该卷上手工枚举 project quota 并清零。
+    /// 回收机制**。需要收敛时由运维在该卷上手工枚举 project quota 并清零。
     fn compensate_activation_capacity_rejection(&self, prepared: &PreparedRoot, name: &OsStr) {
         let reservation = prepared.reservation();
         if let Err(release_error) =
@@ -6866,6 +6865,79 @@ mod tests {
         }
         .validate()
         .unwrap();
+    }
+
+    /// 卷**有** `quota,project` 特性、但挂载没带 `prjquota` 时，创建必须
+    /// fail-closed。
+    ///
+    /// 与"卷连 quota 特性都没有"不同：那种卷在 `FS_IOC_FSSETXATTR` 上直接
+    /// `EOPNOTSUPP`，门禁靠错误码就能发现。而这种卷上打标成功、
+    /// `Q_SETQUOTA` 返回 0、`Q_GETQUOTA` 也能读回请求的限额——"set + 读回
+    /// 自证"全通过，只有挂载选项能区分"值被存下来了"与"值会被执行"。
+    /// 若放行，8 MiB 限额可以写进 32 MiB 且 `over_quota` 还报 true。
+    ///
+    /// 需要一个"有 quota 特性、但未挂 prjquota"的卷，通过
+    /// `AFS_QUOTA_TEST_DIR_UNMOUNTED=<该卷挂载点>` 提供。
+    #[test]
+    fn create_fails_closed_when_the_volume_is_not_mounted_with_prjquota() {
+        let Ok(dir) = std::env::var("AFS_QUOTA_TEST_DIR_UNMOUNTED") else {
+            return;
+        };
+        if quota::mounted_with_project_quota(std::path::Path::new(&dir)) {
+            eprintln!("skipping: {dir} is mounted with prjquota, not the case under test");
+            return;
+        }
+        let base = tempfile::tempdir_in(&dir).unwrap();
+        let temp = base.path();
+        let disk = Arc::new(LocalFs::open(temp).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let manager = RootManager::open(
+            "node-a".into(),
+            "old-session".into(),
+            meta.clone(),
+            disk.clone(),
+        )
+        .unwrap();
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 8 * 1024 * 1024,
+            max_limit_bytes: 16 * 1024 * 1024,
+            capacity_available_bytes: u64::MAX,
+        });
+        let owner = std::fs::metadata(temp).unwrap();
+        let reservation = manager.reserve_workspace(OsStr::new("job")).unwrap();
+        let error = manager
+            .prepare_owner_root(
+                "node-a",
+                &reservation,
+                &RootCreateParams {
+                    name: b"job".to_vec(),
+                    uid: owner.uid(),
+                    gid: owner.gid(),
+                    mode: 0o700,
+                    quota_limit_bytes: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            afs_error::IO_QUOTA_NOT_SUPPORTED,
+            "a quota-capable volume without the prjquota mount option must fail closed, \
+             otherwise the limit is stored but never enforced: {error}"
+        );
+        // 失败关闭必须伴随回滚：目录不残留、catalog 无记录、预留被撤销。
+        let id = root_id_from_name(OsStr::new("job")).unwrap();
+        let data_dir = root_data_dir(OsStr::new("job"), 1).unwrap();
+        assert!(manager.catalog.lookup_root(&id).unwrap().is_none());
+        assert!(
+            disk.metadata(&data_dir).is_err(),
+            "the created directory must be rolled back"
+        );
+        let state = meta.0.lock().unwrap();
+        assert!(state.pending.is_none(), "the reservation must be aborted");
+        assert!(state.active.is_none());
+        drop(state);
+        assert!(manager.enter_root(&id, RootRight::Write).is_err());
     }
 
     /// Must-fix：Meta 容量准入拒绝必须发生在内核 set 之前。否则 API 返回
