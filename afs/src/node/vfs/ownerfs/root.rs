@@ -2450,6 +2450,41 @@ impl RootManager {
         Ok(())
     }
 
+    /// 把内核限额恢复成 Meta 的旧值（调额失败且确定未提交时）。恢复失败
+    /// 只告警：内核比 Meta 低是欠配的安全方向，由重启 reconcile 收敛。
+    fn restore_kernel_quota(
+        &self,
+        path: &std::path::Path,
+        projid: u32,
+        limit: u64,
+        location: &RootLocation,
+    ) {
+        if let Err(restore) = self.apply_quota_limit(path, projid, limit) {
+            afs_logging::warn!(
+                "ownerfs.quota.update_kernel_restore_failed";
+                "root_id" => ?location.id,
+                "epoch" => location.epoch,
+                "limit_bytes" => limit,
+                "error" => restore.to_string()
+            );
+        }
+    }
+
+    /// Meta 调额失败是否**可能已经提交**。容量准入拒绝、参数错误、身份/
+    /// 代次不符都在事务提交前返回；超时、传输不可用、取消与内部错误可能
+    /// 发生在提交之后（回复丢失），必须按“结果未知”处理，不能据此把内核
+    /// 放宽回旧额度。
+    fn quota_update_outcome_unknown(error: &Error) -> bool {
+        matches!(
+            error.kind(),
+            afs_error::ErrorKind::DeadlineExceeded
+                | afs_error::ErrorKind::Unavailable
+                | afs_error::ErrorKind::Cancelled
+                | afs_error::ErrorKind::Internal
+                | afs_error::ErrorKind::Unknown
+        )
+    }
+
     /// 查询 workspace 的配额账面（Home 侧执行）。`None` 表示该
     /// workspace 未启用配额；limit 以 Meta 记录为准，used 来自内核账目。
     pub fn workspace_quota(
@@ -2640,15 +2675,7 @@ impl RootManager {
             if let Err(error) = super::quota::verify(&path, projid, limit) {
                 // 内核可能已降到新值，Meta 仍是旧值（内核更低，欠配）。
                 // 尝试恢复旧内核限额；恢复失败也保持可用。
-                if let Err(restore) = self.apply_quota_limit(&path, projid, old_limit) {
-                    afs_logging::warn!(
-                        "ownerfs.quota.update_kernel_restore_failed";
-                        "root_id" => ?location.id,
-                        "epoch" => location.epoch,
-                        "limit_bytes" => old_limit,
-                        "error" => restore.to_string()
-                    );
-                }
+                self.restore_kernel_quota(&path, projid, old_limit, location);
                 return Err(error);
             }
             if let Err(error) = self.meta.update_root_quota(
@@ -2657,18 +2684,69 @@ impl RootManager {
                 limit,
                 capacity_available_bytes,
             ) {
-                // Meta 仍是旧值，内核已降（内核更低，欠配）；尝试恢复旧
-                // 内核限额，恢复失败也保持可用。
-                if let Err(restore) = self.apply_quota_limit(&path, projid, old_limit) {
-                    afs_logging::warn!(
-                        "ownerfs.quota.update_kernel_restore_failed";
-                        "root_id" => ?location.id,
-                        "epoch" => location.epoch,
-                        "limit_bytes" => old_limit,
-                        "error" => restore.to_string()
-                    );
+                // 失败分两种：确定未提交（容量准入、参数、身份/代次不符）
+                // 与提交结果未知（超时、连接中断、内部错误）。后者可能已经
+                // 落账，把内核恢复成旧值会让实际可写超过 Meta 的承诺，所以
+                // 先保住较严的新额度，再查权威结果收敛。
+                if !Self::quota_update_outcome_unknown(&error) {
+                    // 确定未提交：恢复旧内核限额，回到调额前状态。
+                    self.restore_kernel_quota(&path, projid, old_limit, location);
+                    return Err(error);
                 }
-                return Err(error);
+                match self.meta.lookup_root(&location.id) {
+                    Ok(Some(current))
+                        if current.epoch == location.epoch
+                            && current.quota_limit_bytes == Some(limit) =>
+                    {
+                        // Meta 已提交：两边都在较严的新额度上，按生效继续。
+                        afs_logging::warn!(
+                            "ownerfs.quota.update_reply_lost";
+                            "root_id" => ?location.id,
+                            "epoch" => location.epoch,
+                            "limit_bytes" => limit,
+                            "action" => "kept: Meta already holds the new limit",
+                            "error" => error.to_string()
+                        );
+                    }
+                    Ok(Some(current))
+                        if current.epoch == location.epoch
+                            && current.quota_limit_bytes == Some(old_limit) =>
+                    {
+                        // Meta 明确仍是旧值：确实没提交，恢复旧内核额度。
+                        self.restore_kernel_quota(&path, projid, old_limit, location);
+                        return Err(error);
+                    }
+                    Ok(Some(current)) if current.epoch == location.epoch => {
+                        // 并发改成了第三个值：内核不得高于新的权威值。
+                        if let Some(authoritative) = current.quota_limit_bytes
+                            && authoritative < limit
+                        {
+                            super::quota::set_limit(&path, projid, authoritative)?;
+                        }
+                        afs_logging::warn!(
+                            "ownerfs.quota.update_reply_lost_concurrent";
+                            "root_id" => ?location.id,
+                            "epoch" => location.epoch,
+                            "limit_bytes" => limit,
+                            "authoritative_limit_bytes" => current.quota_limit_bytes,
+                            "action" => "kept: kernel stays at or below the authoritative limit"
+                        );
+                        return Err(error);
+                    }
+                    _ => {
+                        // 权威值也查不到：内核保持较严的新额度（欠配是安全
+                        // 方向），由重启 reconcile 收敛。
+                        afs_logging::warn!(
+                            "ownerfs.quota.update_reply_lost_unverified";
+                            "root_id" => ?location.id,
+                            "epoch" => location.epoch,
+                            "limit_bytes" => limit,
+                            "action" => "kept stricter kernel limit; reconcile will converge",
+                            "error" => error.to_string()
+                        );
+                        return Err(error);
+                    }
+                }
             }
         } else {
             // 值不变：Meta 无需写入，只读回校验内核账面。这里不能调
@@ -5369,6 +5447,8 @@ mod tests {
         reported_capacity: Option<u64>,
         /// 注入 `lookup_root` 失败（M3：reconcile 隔离回归）。
         fail_lookup: Option<RootId>,
+        /// 注入“调额已提交、回复丢失”：事务生效后返回超时。
+        lose_update_reply: bool,
         /// 同一 Home 上的额外活跃根：`active` 只有一个，组合用例需要
         /// “有额度的根 + 普通根”并存才能断言两者被区别对待。
         extra_active: Vec<RootLocation>,
@@ -5492,6 +5572,13 @@ mod tests {
             state.reported_capacity = Some(capacity_available_bytes);
             state.active_limit = Some(limit);
             state.active.as_mut().unwrap().quota_limit_bytes = Some(limit);
+            if std::mem::take(&mut state.lose_update_reply) {
+                // 事务已提交，但回复在网络上丢失。
+                return Err(Error::coded(
+                    afs_error::CLIENT_DEADLINE_EXCEEDED,
+                    "injected lost quota update reply",
+                ));
+            }
             Ok(())
         }
 
@@ -9663,6 +9750,148 @@ mod tests {
             .unwrap();
         drop(locked);
         id
+    }
+
+    /// P4：调额失败的分类必须把“可能已提交”的错误算进来，否则会据此把
+    /// 内核放宽回旧额度。
+    #[test]
+    fn quota_update_outcome_classification() {
+        assert!(!RootManager::quota_update_outcome_unknown(&Error::coded(
+            afs_error::META_OWNER_QUOTA_CAPACITY,
+            "capacity"
+        )));
+        assert!(!RootManager::quota_update_outcome_unknown(&Error::coded(
+            afs_error::CLIENT_ARGUMENT_INVALID,
+            "argument"
+        )));
+        assert!(RootManager::quota_update_outcome_unknown(&Error::coded(
+            afs_error::CLIENT_DEADLINE_EXCEEDED,
+            "timeout"
+        )));
+        assert!(RootManager::quota_update_outcome_unknown(&Error::coded(
+            afs_error::CLIENT_CONNECTION_UNAVAILABLE,
+            "transport"
+        )));
+    }
+
+    /// P4 回归（gated）：8 MiB → 4 MiB 降额，Meta 在**提交前**失败。内核必须
+    /// 回到 8 MiB，Meta 与内核都保持原值。
+    #[test]
+    fn decrease_restores_the_kernel_limit_when_meta_rejects_before_commit() {
+        let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let (manager, location, _path, base, meta) = seeded_quota_update_workspace(&quota_dir, 2);
+        meta.0.lock().unwrap().fail_update_meta = true;
+        let error = manager
+            .update_workspace_quota(&location, 4 << 20)
+            .unwrap_err();
+        assert_eq!(error.kind(), afs_error::ErrorKind::FailedPrecondition);
+        let projid = quota::projid_from_epoch(2).unwrap();
+        assert_eq!(
+            quota::read_state(base.path(), projid).unwrap().limit_bytes,
+            8 << 20,
+            "a definite pre-commit rejection must leave the kernel limit untouched"
+        );
+        assert_eq!(
+            meta.lookup_root(&location.id)
+                .unwrap()
+                .unwrap()
+                .quota_limit_bytes,
+            Some(8 << 20)
+        );
+        drop(base);
+    }
+
+    /// P4 回归（gated）：8 MiB → 4 MiB 降额，Meta **已提交 4 MiB 但回复
+    /// 丢失**。内核必须保留较严的 4 MiB，不能让实际可写超过 Meta 的承诺；
+    /// 只有查到 Meta 也停在新值，才按生效返回。
+    #[test]
+    fn decrease_keeps_the_stricter_kernel_limit_when_the_reply_is_lost() {
+        let Ok(quota_dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let (manager, location, _path, base, meta) = seeded_quota_update_workspace(&quota_dir, 3);
+        meta.0.lock().unwrap().lose_update_reply = true;
+        // 回复丢失但提交成功：收敛后按生效返回，而不是报错。
+        let state = manager
+            .update_workspace_quota(&location, 4 << 20)
+            .expect("a committed decrease must converge instead of failing");
+        assert_eq!(state.unwrap().limit_bytes, 4 << 20);
+        let projid = quota::projid_from_epoch(3).unwrap();
+        assert_eq!(
+            quota::read_state(base.path(), projid).unwrap().limit_bytes,
+            4 << 20,
+            "the kernel must keep the stricter limit when Meta's reply was lost"
+        );
+        assert_eq!(
+            meta.lookup_root(&location.id)
+                .unwrap()
+                .unwrap()
+                .quota_limit_bytes,
+            Some(4 << 20)
+        );
+        drop(base);
+    }
+
+    /// 已纳管（目录打标 + 内核 8 MiB）且 Meta 记录一致的 workspace。
+    fn seeded_quota_update_workspace(
+        quota_dir: &str,
+        epoch: u64,
+    ) -> (
+        Arc<RootManager>,
+        RootLocation,
+        std::path::PathBuf,
+        tempfile::TempDir,
+        Arc<RecoveryMeta>,
+    ) {
+        let base = tempfile::tempdir_in(quota_dir).unwrap();
+        let disk = Arc::new(LocalFs::open(base.path()).unwrap());
+        let meta = Arc::new(RecoveryMeta::default());
+        let name = OsStr::new("job");
+        let id = root_id_from_name(name).unwrap();
+        let data_dir = root_data_dir(name, epoch).unwrap();
+        disk.mkdir(&data_dir, 0o700).unwrap();
+        disk.sync_root().unwrap();
+        let prepare_id = format!("prepare-{epoch}:old-session");
+        let location = RootLocation {
+            id: id.clone(),
+            epoch,
+            home_node_id: "node-a".into(),
+            home_session_id: "old-session".into(),
+            quota_limit_bytes: Some(8 << 20),
+        };
+        {
+            let mut state = meta.0.lock().unwrap();
+            state.active = Some(location.clone());
+            state.active_prepare_id = Some(prepare_id.clone());
+        }
+        let catalog = LocalFsRootCatalog::new(disk.clone());
+        let locked = catalog.lock_and_open().unwrap();
+        locked
+            .persist_prepared_root(&LocalRootRecord {
+                id: id.clone(),
+                name: name.into(),
+                epoch,
+                data_dir: data_dir.clone(),
+                local_prepare_id: prepare_id,
+                adopted: false,
+            })
+            .unwrap();
+        drop(locked);
+        let path = base.path().join(data_dir.as_path());
+        let projid = quota::projid_from_epoch(epoch).unwrap();
+        quota::apply_project(&path, projid).unwrap();
+        quota::set_limit(base.path(), projid, 8 << 20).unwrap();
+        let manager =
+            RootManager::open("node-a".into(), "old-session".into(), meta.clone(), disk).unwrap();
+        manager.set_quota_settings(QuotaSettings {
+            enforced: true,
+            default_limit_bytes: 4 << 20,
+            max_limit_bytes: 64 << 20,
+            capacity_available_bytes: u64::MAX,
+        });
+        (Arc::new(manager), location, path, base, meta)
     }
 }
 
