@@ -4,7 +4,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::pin::Pin;
@@ -14,6 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,9 +109,56 @@ struct EndpointPool {
 
 struct IdleConnection {
     sender: SendRequest<super::server::ProxyBody>,
+    driver: DriverWatch,
     idle_since: Instant,
     opened_at: Instant,
     observation: Option<Arc<crate::common::transfer::H2Observation>>,
+}
+
+struct DriverWatch {
+    task: JoinHandle<()>,
+    finished: bool,
+}
+
+impl DriverWatch {
+    fn new(task: JoinHandle<()>) -> Self {
+        Self {
+            task,
+            finished: false,
+        }
+    }
+
+    fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.finished || Pin::new(&mut self.task).poll(cx).is_ready() {
+            self.finished = true;
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    async fn while_alive<F, T>(&mut self, future: F) -> Result<T, BackendHttpPoolError>
+    where
+        F: Future<Output = Result<T, hyper::Error>>,
+    {
+        tokio::pin!(future);
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = future.as_mut().poll(cx) {
+                return Poll::Ready(result.map_err(BackendHttpPoolError::Request));
+            }
+            if self.poll_ended(cx).is_pending() {
+                return Poll::Pending;
+            }
+            // A reply may have arrived between the first poll and task exit.
+            // Recheck once without a cooperative yield masking a queued reply.
+            // This is only reached after the connection task has stopped.
+            match Pin::new(&mut tokio::task::unconstrained(future.as_mut())).poll(cx) {
+                Poll::Ready(result) => Poll::Ready(result.map_err(BackendHttpPoolError::Request)),
+                Poll::Pending => Poll::Ready(Err(BackendHttpPoolError::DriverStopped)),
+            }
+        })
+        .await
+    }
 }
 
 impl BackendHttpPool {
@@ -238,7 +286,7 @@ impl BackendHttpPool {
                 return Err(BackendHttpPoolError::Closed);
             }
 
-            let (sender, opened_at, reused, observation) = loop {
+            let (sender, driver, opened_at, reused, observation) = loop {
                 let Some(mut idle) = self.inner.take_idle(&endpoint) else {
                     let (stream, observation) =
                         open().await.map_err(BackendHttpPoolError::Connect)?;
@@ -247,21 +295,28 @@ impl BackendHttpPool {
                             .await
                             .map_err(BackendHttpPoolError::Handshake)?;
                     self.inner.opened_total.fetch_add(1, Ordering::Relaxed);
-                    tokio::spawn(adx_observability::trace::with_current_context(async move {
+                    let task = tokio::spawn(adx_observability::trace::with_current_context(async move {
                         if let Err(error) = connection.await {
                             tracing::debug!(%error, "pooled environment HTTP connection closed");
                         }
                     }));
-                    break (sender, Instant::now(), false, observation);
+                    break (sender, DriverWatch::new(task), Instant::now(), false, observation);
                 };
-                if idle.sender.ready().await.is_ok() {
-                    break (idle.sender, idle.opened_at, true, idle.observation);
+                if idle.driver.while_alive(idle.sender.ready()).await.is_ok() {
+                    break (
+                        idle.sender,
+                        idle.driver,
+                        idle.opened_at,
+                        true,
+                        idle.observation,
+                    );
                 }
                 self.inner.discarded_total.fetch_add(1, Ordering::Relaxed);
             };
 
             Ok::<_, BackendHttpPoolError>((
                 sender,
+                driver,
                 opened_at,
                 endpoint,
                 permit,
@@ -270,10 +325,11 @@ impl BackendHttpPool {
             ))
         }
         .await;
-        let (mut sender, opened_at, endpoint, permit, reused, observation) = match prepared {
-            Ok(value) => value,
-            Err(error) => return Err((error, Some(request))),
-        };
+        let (mut sender, mut driver, opened_at, endpoint, permit, reused, observation) =
+            match prepared {
+                Ok(value) => value,
+                Err(error) => return Err((error, Some(request))),
+            };
         if !endpoint.valid.load(Ordering::Acquire) {
             return Err((BackendHttpPoolError::Closed, Some(request)));
         }
@@ -297,14 +353,15 @@ impl BackendHttpPool {
         {
             processing.forwarded();
         }
-        let response = sender
-            .send_request(super::processing::forwarding_request(request))
+        let response = driver
+            .while_alive(sender.send_request(super::processing::forwarding_request(request)))
             .await
-            .map_err(|error| (BackendHttpPoolError::Request(error), None))?;
+            .map_err(|error| (error, None))?;
         let response_allows_reuse = !has_connection_close(response.headers());
         let reusable = request_allows_reuse && response_allows_reuse;
         let lease = ConnectionLease {
             sender: Some(sender),
+            driver,
             opened_at,
             endpoint,
             pool: Arc::downgrade(&self.inner),
@@ -366,6 +423,7 @@ impl PoolInner {
         &self,
         endpoint: &EndpointPool,
         sender: SendRequest<super::server::ProxyBody>,
+        driver: DriverWatch,
         opened_at: Instant,
         observation: Option<Arc<crate::common::transfer::H2Observation>>,
     ) {
@@ -373,6 +431,7 @@ impl PoolInner {
         let mut idle = endpoint.idle.lock().unwrap();
         if !endpoint.valid.load(Ordering::Acquire)
             || sender.is_closed()
+            || driver.finished
             || opened_at.elapsed() >= self.config.max_connection_lifetime
         {
             self.discarded_total.fetch_add(1, Ordering::Relaxed);
@@ -391,6 +450,7 @@ impl PoolInner {
         }
         idle.push_back(IdleConnection {
             sender,
+            driver,
             idle_since: Instant::now(),
             opened_at,
             observation,
@@ -449,6 +509,7 @@ impl PoolInner {
 
 struct ConnectionLease {
     sender: Option<SendRequest<super::server::ProxyBody>>,
+    driver: DriverWatch,
     opened_at: Instant,
     endpoint: Arc<EndpointPool>,
     pool: std::sync::Weak<PoolInner>,
@@ -470,6 +531,7 @@ impl ConnectionLease {
                 pool.return_idle(
                     &self.endpoint,
                     sender,
+                    self.driver,
                     self.opened_at,
                     self.observation.take(),
                 );
@@ -503,13 +565,34 @@ impl Drop for PooledResponseBody {
 
 impl Body for PooledResponseBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = BackendHttpPoolError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match Pin::new(&mut self.inner).poll_frame(context) {
+        if self.lease.is_none() {
+            return Poll::Ready(None);
+        }
+        let mut result = Pin::new(&mut self.inner).poll_frame(context);
+        if result.is_pending()
+            && self
+                .lease
+                .as_mut()
+                .is_some_and(|lease| lease.driver.poll_ended(context).is_ready())
+        {
+            // Preserve data/EOF published immediately before task exit. The
+            // second poll must not mistake cooperative yielding for lost data.
+            result = Pin::new(&mut tokio::task::unconstrained(poll_fn(|cx| {
+                Pin::new(&mut self.inner).poll_frame(cx)
+            })))
+            .poll(context);
+            if result.is_pending() {
+                self.release();
+                return Poll::Ready(Some(Err(BackendHttpPoolError::DriverStopped)));
+            }
+        }
+        match result {
             Poll::Ready(None) => {
                 self.complete = true;
                 self.release();
@@ -517,7 +600,7 @@ impl Body for PooledResponseBody {
             }
             Poll::Ready(Some(Err(error))) => {
                 self.release();
-                Poll::Ready(Some(Err(error)))
+                Poll::Ready(Some(Err(BackendHttpPoolError::Request(error))))
             }
             Poll::Ready(Some(Ok(frame))) => {
                 if self.inner.is_end_stream() {
@@ -526,12 +609,12 @@ impl Body for PooledResponseBody {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            other => other,
+            Poll::Pending => Poll::Pending,
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.lease.is_none() || self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -551,6 +634,166 @@ pub enum BackendHttpPoolError {
     Handshake(hyper::Error),
     #[error("environment HTTP request: {0}")]
     Request(hyper::Error),
+    #[error("environment HTTP connection task stopped before its pending operation completed")]
+    DriverStopped,
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use http_body_util::{BodyExt, Empty};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn ended_driver() -> DriverWatch {
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        DriverWatch::new(task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ended_driver_releases_a_request_with_a_missing_callback() {
+        let mut driver = ended_driver().await;
+        let result = timeout(
+            Duration::from_secs(1),
+            driver.while_alive(std::future::pending::<Result<(), hyper::Error>>()),
+        )
+        .await
+        .expect("a stopped connection must not leave the request waiting");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn aborted_driver_releases_a_request_with_a_missing_callback() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let mut driver = DriverWatch::new(task);
+        let result = timeout(
+            Duration::from_secs(1),
+            driver.while_alive(std::future::pending::<Result<(), hyper::Error>>()),
+        )
+        .await
+        .expect("canceling a connection task must release its request");
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn completed_reply_wins_over_connection_shutdown() {
+        let mut driver = ended_driver().await;
+        assert_eq!(
+            driver
+                .while_alive(std::future::ready(Ok(200)))
+                .await
+                .unwrap(),
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn reply_published_during_shutdown_wins_over_the_missing_callback_error() {
+        let mut driver = ended_driver().await;
+        let mut first_poll = true;
+        let reply = poll_fn(move |_cx| {
+            if first_poll {
+                first_poll = false;
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok::<_, hyper::Error>(200))
+            }
+        });
+        assert_eq!(driver.while_alive(reply).await.unwrap(), 200);
+    }
+
+    #[tokio::test]
+    async fn missing_body_callback_after_driver_exit_releases_the_connection_lease() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake::<
+            _,
+            super::super::server::ProxyBody,
+        >(TokioIo::new(client))
+        .await
+        .unwrap();
+        let task = tokio::spawn(connection);
+        let response = sender.send_request(Request::new(
+            Empty::<Bytes>::new()
+                .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
+                .boxed_unsync(),
+        ));
+        timeout(Duration::from_secs(1), async {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(peer.read_u8().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+            .await
+            .unwrap();
+        let incoming = timeout(Duration::from_secs(1), response)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_body();
+        // Keep the real transport open but observe a stopped task independently:
+        // this models a broken dependency that never completes its body callback.
+        let driver = ended_driver().await;
+        let pool = BackendHttpPool::new(BackendHttpPoolConfig {
+            max_connections_per_endpoint: 1,
+            ..Default::default()
+        });
+        let endpoint = pool.inner.endpoint(&BackendHttpPoolKey {
+            route_revision: 1,
+            relay_address: "local".into(),
+            instance_id: "instance".into(),
+            workload_id: "workload".into(),
+            target_ip: "127.0.0.1".parse().unwrap(),
+            target_port: 80,
+        });
+        let permit = endpoint.permits.clone().acquire_owned().await.unwrap();
+        let mut body = PooledResponseBody {
+            inner: incoming,
+            complete: false,
+            lease: Some(ConnectionLease {
+                sender: Some(sender),
+                driver,
+                opened_at: Instant::now(),
+                endpoint: endpoint.clone(),
+                pool: Arc::downgrade(&pool.inner),
+                permit: Some(permit),
+                reusable: true,
+                observation: None,
+                progress: None,
+            }),
+        };
+        let result = timeout(Duration::from_secs(1), body.frame()).await;
+        task.abort();
+        let _ = task.await;
+        assert!(matches!(
+            result.expect("a stopped driver must release a pending body"),
+            Some(Err(BackendHttpPoolError::DriverStopped))
+        ));
+        assert_eq!(endpoint.permits.available_permits(), 1);
+        assert_eq!(pool.metrics().idle_connections, 0);
+        assert_eq!(pool.metrics().discarded_total, 1);
+        assert!(body.is_end_stream());
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_driver_does_not_impose_a_new_response_timeout() {
+        let mut driver = DriverWatch::new(tokio::spawn(std::future::pending::<()>()));
+        let result = driver
+            .while_alive(async {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                Ok::<_, hyper::Error>(200)
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, 200);
+        driver.task.abort();
+    }
 }
 
 fn has_connection_close(headers: &http::HeaderMap) -> bool {

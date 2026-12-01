@@ -3371,6 +3371,9 @@ fn backend_pool_error_response(error: BackendHttpPoolError) -> Response<ProxyBod
         BackendHttpPoolError::Handshake(error) | BackendHttpPoolError::Request(error) => {
             plain(StatusCode::BAD_GATEWAY, &error.to_string())
         }
+        error @ BackendHttpPoolError::DriverStopped => {
+            plain(StatusCode::BAD_GATEWAY, &error.to_string())
+        }
     }
 }
 
