@@ -24,6 +24,7 @@ use crate::node::chunk::StagedChunk;
 struct RecordingStore {
     inner: Arc<Store>,
     txns: Mutex<Vec<MetaTxn>>,
+    delay_until_expiry: Mutex<Option<u64>>,
     /// A heartbeat landing between a decision and its commit.
     heartbeat_before_next_commit: Mutex<Option<(RequestKey, NodeSessionLease)>>,
     /// This node's CurrentNodeSession read fails like a storage error.
@@ -61,8 +62,14 @@ impl MetaStore for RecordingStore {
     }
     fn compare_and_commit(&self, txn: MetaTxn) -> crate::meta::store::MetaFuture<'_, TxnOutcome> {
         self.txns.lock().unwrap().push(txn.clone());
+        let expiry = self.delay_until_expiry.lock().unwrap().take();
         let heartbeat = self.heartbeat_before_next_commit.lock().unwrap().take();
         Box::pin(async move {
+            if let Some(expiry) = expiry {
+                while now_unix_ms() <= expiry {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
             if let Some((request, lease)) = heartbeat {
                 self.inner.register_node_session(request, lease).await?;
             }
@@ -243,6 +250,7 @@ impl RepairFixture {
         let recording = Arc::new(RecordingStore {
             inner: store.clone(),
             txns: Mutex::new(Vec::new()),
+            delay_until_expiry: Mutex::new(None),
             heartbeat_before_next_commit: Mutex::new(None),
             fail_session_read_of: Mutex::new(None),
         });
@@ -610,6 +618,10 @@ struct CommitFixture {
 
 impl CommitFixture {
     async fn new(replication: ReplicationConfig) -> Self {
+        Self::with_lease_seconds(replication, 60).await
+    }
+
+    async fn with_lease_seconds(replication: ReplicationConfig, lease_seconds: u64) -> Self {
         let store = Arc::new(
             Store::open_log(Arc::new(MemoryLog::new(Default::default()).unwrap()))
                 .await
@@ -618,6 +630,7 @@ impl CommitFixture {
         let recording = Arc::new(RecordingStore {
             inner: store.clone(),
             txns: Mutex::new(Vec::new()),
+            delay_until_expiry: Mutex::new(None),
             heartbeat_before_next_commit: Mutex::new(None),
             fail_session_read_of: Mutex::new(None),
         });
@@ -645,7 +658,7 @@ impl CommitFixture {
                     supplementary_gids: Vec::new(),
                 },
                 attributes,
-                lease_seconds: 60,
+                lease_seconds,
                 first_generation: None,
             })
             .await
@@ -1114,3 +1127,61 @@ snapshot_cases!(
     commit_with_write_generation,
     commit_registers_underreplication,
 );
+
+#[tokio::test]
+async fn file_commit_requires_live_lease_at_writer_decision() {
+    assert_expired_commit_refused(false).await;
+}
+
+#[tokio::test]
+async fn metadata_commit_requires_live_lease_at_writer_decision() {
+    assert_expired_commit_refused(true).await;
+}
+
+async fn assert_expired_commit_refused(metadata: bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let f = CommitFixture::with_lease_seconds(single_copy(), 1).await;
+        let before = f
+            .service
+            .get_inode(f.commit.inode_id.clone())
+            .await
+            .unwrap();
+        *f.recording.delay_until_expiry.lock().unwrap() =
+            Some(f.commit.write_lease.expires_at_unix_ms);
+        let result = if metadata {
+            f.service
+                .sync_inode_metadata(
+                    "writer".into(),
+                    SyncInodeMetadata {
+                        operation_id: OperationId::new("sync-after-expiry"),
+                        inode_id: before.inode_id.clone(),
+                        expected_inode_revision: before.revision,
+                        expected_head_version: before.head_version.clone(),
+                        write_lease: f.commit.write_lease.clone(),
+                        metadata_delta: CommitMetadataDelta {
+                            mode: CommitMetadataMode::Full,
+                            mtime_unix_ms: Some(42),
+                            ctime_unix_ms: Some(42),
+                            kill_suidgid: false,
+                        },
+                    },
+                )
+                .await
+        } else {
+            f.service
+                .commit_file_version("writer".into(), f.commit.clone())
+                .await
+        };
+        assert!(f.recording.delay_until_expiry.lock().unwrap().is_none());
+        assert!(
+            result.is_err(),
+            "expired request published inode {result:?}"
+        );
+        assert_eq!(
+            f.service.get_inode(before.inode_id.clone()).await.unwrap(),
+            before
+        );
+    })
+    .await
+    .expect("bounded lease decision test");
+}

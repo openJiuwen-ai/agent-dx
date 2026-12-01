@@ -1341,19 +1341,15 @@ impl DfsService {
             None if source.length == 0 => {}
             None => return Err(conflict("lazy source requires committed length")),
         }
-        let Some(MetaEntity::DfsWriteLease(lease)) = self
-            .store
-            .read(MetaRead::DfsWriteLease(inode_id))
-            .await?
-            .entity
-        else {
+        let (snapshot, now) = self.store.read_lease(&inode_id).await?;
+        let Some(MetaEntity::DfsWriteLease(lease)) = snapshot.entity else {
             return Err(conflict(
                 "lazy source binding requires the current write owner",
             ));
         };
         if lease.owner_node_id != caller_id
             || lease.owner_session_id != caller_session_id
-            || lease.expires_at_unix_ms <= now_unix_ms()
+            || lease.expires_at_unix_ms <= now
         {
             return Err(conflict(
                 "lazy source binding requires the current write owner",
@@ -1369,7 +1365,7 @@ impl DfsService {
         txn.conditions.extend([
             TxnCondition::RequestAbsent(key.clone()),
             TxnCondition::EntityEquals(MetaEntity::DfsInode(current)),
-            TxnCondition::EntityEquals(MetaEntity::DfsWriteLease(lease)),
+            TxnCondition::DfsWriteLeaseLive(lease),
             TxnCondition::NodeSessionCurrent {
                 node_id: caller_id,
                 session_id: caller_session_id,

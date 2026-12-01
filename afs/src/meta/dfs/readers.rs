@@ -644,7 +644,7 @@ impl DfsService {
                 )
             };
             let check = || async {
-                let view = self.store.read_view().await?;
+                let (view, observed_at) = self.store.lease_view(&request.inode_id).await?;
                 let caller = view
                     .lookup(&MetaKey::CurrentNodeSession {
                         node_id: request.node_id.clone(),
@@ -657,7 +657,7 @@ impl DfsService {
                     .entity
                 {
                     Some(MetaEntity::DfsWriteLease(lease)) => {
-                        lease.expires_at_unix_ms > now_unix_ms()
+                        lease.expires_at_unix_ms > observed_at
                             && (lease.owner_node_id != request.node_id
                                 || lease.owner_session_id != request.session_id)
                     }
