@@ -246,9 +246,6 @@ impl ApplicationWsConfig {
             ended.send_replace(true);
         });
         *request.uri_mut() = destination;
-        if let Some(upgrade) = observation.upgrade_observation() {
-            request.extensions_mut().insert(upgrade);
-        }
         let names: Vec<_> = request
             .headers()
             .keys()
