@@ -131,10 +131,12 @@ class TestReinstalledWorkspace(unittest.TestCase):
 
             with patch.object(controller, "probe", side_effect=probe), patch.object(controller, "command"):
                 controller.run()
-            self.assertEqual(seen[2:6], [(phase, role, action, first_owner) for phase, role, action in (
-                ("old", "A", "create"), ("old", "B", "peer-location"), ("old", "A", "discard"),
-                ("old", "B", "absent"),
-            )])
+            self.assertEqual(seen[2:6], [
+                ("old", "A", "create", first_owner),
+                ("old", "B", "peer-location", first_owner),
+                ("old", "A", "discard", first_owner),
+                ("old", "B", "absent", first_owner),
+            ])
             self.assertNotEqual(controller.owner, first_owner)
             self.assertEqual(seen[6], ("placement-2", "A", "create", controller.owner))
             self.assertEqual({call[3] for call in seen[6:]}, {controller.owner})
