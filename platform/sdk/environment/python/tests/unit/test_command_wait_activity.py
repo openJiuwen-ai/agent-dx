@@ -144,15 +144,25 @@ def test_initial_read_recovers_transient_failure_without_resubmitting_command(se
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_initial_read_failure_has_bounded_attempts_and_preserves_unknown_state(service, monkeypatch, asynchronous):
+@pytest.mark.parametrize(("timeout", "consume_budget", "deadlines", "elapsed"), [
+    pytest.param(300, False, [10, 11, 12], 2, id="attempt-limit"),
+    pytest.param(12, True, [10, 12], 12, id="caller-deadline"),
+    pytest.param(0, False, [10], 0, id="zero-wait"),
+])
+def test_initial_read_failure_respects_retry_limits(
+    service, monkeypatch, asynchronous, timeout, consume_budget, deadlines, elapsed,
+):
     attempts = []
     failure = httpx.ReadTimeout("response head did not arrive")
 
     async def sleep(seconds):
         service.now += seconds
 
-    def invoke(_environment, action, _args, **kwargs):
-        attempts.append((action, kwargs.get("_deadline")))
+    def invoke(_environment, action, args, **kwargs):
+        assert (action, args) == ("process.get", {"command_id": "cmd-active"})
+        attempts.append(kwargs["_deadline"])
+        if consume_budget:
+            service.now = kwargs["_deadline"]
         raise failure
 
     service.invoke = invoke
@@ -160,63 +170,14 @@ def test_initial_read_failure_has_bounded_attempts_and_preserves_unknown_state(s
     handle = CommandHandle("cmd-active", service, "environment")
     with pytest.raises(httpx.ReadTimeout) as error:
         if asynchronous:
-            asyncio.run(handle.wait_async(300))
+            asyncio.run(handle.wait_async(timeout))
         else:
-            handle.wait(300)
+            handle.wait(timeout)
 
     assert error.value is failure
-    assert attempts == [("process.get", 10), ("process.get", 11), ("process.get", 12)]
-    assert service.now == 2
+    assert attempts == deadlines
+    assert service.now == elapsed
     assert service.waits == []
-
-
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_initial_read_retries_cannot_extend_caller_deadline(service, monkeypatch, asynchronous):
-    deadlines = []
-    failure = httpx.ReadTimeout("response head did not arrive")
-
-    async def sleep(seconds):
-        service.now += seconds
-
-    def invoke(_environment, action, _args, **kwargs):
-        assert action == "process.get"
-        deadlines.append(kwargs["_deadline"])
-        service.now = kwargs["_deadline"]
-        raise failure
-
-    service.invoke = invoke
-    monkeypatch.setattr(commands.asyncio, "sleep", sleep)
-    handle = CommandHandle("cmd-active", service, "environment")
-    with pytest.raises(httpx.ReadTimeout) as error:
-        if asynchronous:
-            asyncio.run(handle.wait_async(12))
-        else:
-            handle.wait(12)
-
-    assert error.value is failure
-    assert deadlines == [10, 12]
-    assert service.now == 12
-    assert service.waits == []
-
-
-@pytest.mark.parametrize("asynchronous", [False, True])
-def test_zero_wait_keeps_one_shot_read_on_transport_failure(service, asynchronous):
-    attempts = []
-
-    def invoke(_environment, action, _args, **_kwargs):
-        attempts.append(action)
-        raise httpx.ReadTimeout("response head did not arrive")
-
-    service.invoke = invoke
-    handle = CommandHandle("cmd-active", service, "environment")
-    with pytest.raises(httpx.ReadTimeout):
-        if asynchronous:
-            asyncio.run(handle.wait_async(0))
-        else:
-            handle.wait(0)
-
-    assert attempts == ["process.get"]
-    assert service.now == 0
 
 
 def test_registry_read_retries_share_the_wait_deadline(service, monkeypatch):

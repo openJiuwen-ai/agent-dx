@@ -653,56 +653,38 @@ mod driver_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ended_driver_releases_a_request_with_a_missing_callback() {
-        let mut driver = ended_driver().await;
-        let result = timeout(
-            Duration::from_secs(1),
-            driver.while_alive(std::future::pending::<Result<(), hyper::Error>>()),
-        )
-        .await
-        .expect("a stopped connection must not leave the request waiting");
-        assert!(result.is_err());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn aborted_driver_releases_a_request_with_a_missing_callback() {
-        let task = tokio::spawn(std::future::pending::<()>());
-        task.abort();
-        let mut driver = DriverWatch::new(task);
-        let result = timeout(
-            Duration::from_secs(1),
-            driver.while_alive(std::future::pending::<Result<(), hyper::Error>>()),
-        )
-        .await
-        .expect("canceling a connection task must release its request");
-        assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn completed_reply_wins_over_connection_shutdown() {
-        let mut driver = ended_driver().await;
-        assert_eq!(
-            driver
-                .while_alive(std::future::ready(Ok(200)))
-                .await
-                .unwrap(),
-            200
-        );
-    }
-
-    #[tokio::test]
-    async fn reply_published_during_shutdown_wins_over_the_missing_callback_error() {
-        let mut driver = ended_driver().await;
-        let mut first_poll = true;
-        let reply = poll_fn(move |_cx| {
-            if first_poll {
-                first_poll = false;
-                Poll::Pending
+    async fn stopped_driver_releases_a_request_with_a_missing_callback() {
+        for aborted in [false, true] {
+            let mut driver = if aborted {
+                let task = tokio::spawn(std::future::pending::<()>());
+                task.abort();
+                DriverWatch::new(task)
             } else {
-                Poll::Ready(Ok::<_, hyper::Error>(200))
-            }
-        });
-        assert_eq!(driver.while_alive(reply).await.unwrap(), 200);
+                ended_driver().await
+            };
+            let result = timeout(
+                Duration::from_secs(1),
+                driver.while_alive(std::future::pending::<Result<(), hyper::Error>>()),
+            )
+            .await
+            .expect("a stopped connection must not leave the request waiting");
+            assert!(matches!(result, Err(BackendHttpPoolError::DriverStopped)));
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_reply_wins_before_or_during_connection_shutdown() {
+        for mut yield_first in [false, true] {
+            let mut driver = ended_driver().await;
+            let reply = poll_fn(move |_cx| {
+                if std::mem::take(&mut yield_first) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok::<_, hyper::Error>(200))
+                }
+            });
+            assert_eq!(driver.while_alive(reply).await.unwrap(), 200);
+        }
     }
 
     #[tokio::test]
