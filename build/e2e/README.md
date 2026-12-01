@@ -167,6 +167,33 @@ run that scenario alone. The phase uses isolated local-file Meta state and
 switches binaries after stopping the processes. Rollback restores the
 pre-upgrade Meta and Node data with the baseline binaries.
 
+For a DFS version pair that supports reopening the same on-disk format in both
+directions, such as protocol 11 to 12 and back, use the same target with
+`AFS_E2E_UPGRADE_CASE=dfs.version.in_place_rollback` and the baseline and candidate
+artifact settings above. The case stops all roles for each switch and verifies
+that Meta and the Nodes reopen their original directories. After rollback it
+reads files synced by both builds, then syncs a new file on the baseline and
+reads it from a different Node. Use a pair that accepts the same test configuration.
+
+To run the same selected case directly on Linux, use an existing AFS fixture
+configuration, two binary directories containing `afs-meta`, `afs-node` and
+`artifact-identity.json`, and a new result directory. Run from the repository root.
+
+```sh
+PYTHONPATH=afs/tests python3 -B - fixture.json baseline-binaries candidate-binaries new-result-dir <<'PY'
+import json
+from pathlib import Path
+import sys
+
+from tools.version_switch import exercise, selected_cases
+
+config, baseline, candidate, output = map(Path, sys.argv[1:])
+selection = selected_cases('dfs.version.in_place_rollback')
+cases, cleanup_errors = exercise(json.loads(config.read_text()), baseline, candidate, output, selection=selection)
+sys.exit(0 if all(case['status'] == 'passed' for case in cases) and not cleanup_errors else 1)
+PY
+```
+
 `ADX_E2E_TARGET_CASE=afs-component-mixed-protocols` uses the same baseline
 and candidate artifact parameters. To check rejection of an incompatible Node,
 choose `AFS_E2E_PROTOCOL_ADMISSION=old-meta` or `new-meta` and supply
