@@ -20,12 +20,19 @@ static PROCESS_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(())
 async fn connect_tunnel(
     port: u16,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    connect_tunnel_as(port, "i").await
+}
+
+async fn connect_tunnel_as(
+    port: u16,
+    environment_id: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     let mut request = format!("ws://127.0.0.1:{port}")
         .into_client_request()
         .unwrap();
     request
         .headers_mut()
-        .insert("X-Environment-ID", "i".parse().unwrap());
+        .insert("X-Environment-ID", environment_id.parse().unwrap());
     tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
@@ -49,6 +56,17 @@ impl Drop for Runtime {
     }
 }
 fn record(generation: u64) -> EnvironmentRecord {
+    record_as("i", generation)
+}
+
+fn record_as(environment_id: &str, generation: u64) -> EnvironmentRecord {
+    let mut env = record_raw(generation);
+    env.spec.id = environment_id.into();
+    env.runtime.id = format!("{environment_id}-{generation}");
+    env
+}
+
+fn record_raw(generation: u64) -> EnvironmentRecord {
     EnvironmentRecord {
         observation: None,
         execution_artifacts: vec![],
@@ -285,6 +303,72 @@ async fn real_http_client_prepares_retries_aborts_and_refreshes_restored_identit
         .raw("/invoke", "after", r#"{"action":"ping"}"#)
         .await
         .starts_with("HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn snapshot_cross_environment_restore_accepts_new_identity_handshake() {
+    // A snapshot restore lands the runtime under a NEW environment id
+    // through the legitimate channel: the restore environment file
+    // carries ADX_RESTORE_ORIGIN naming the source identity, which
+    // RuntimeRestore::validate accepts for cloning (the embedded origin
+    // must match the source).  The inherited tunnel state still expects
+    // the SOURCE environment: without a refresh, the new environment's
+    // SDK gets a 409 identity-mismatch on the X-Environment-ID
+    // handshake.  The restore hook must re-point the gate.
+    let mut runtime = Runtime::start().await;
+    let client = runtime.client("before");
+    let initial = client.status(&record(1)).await.unwrap();
+    // The control-plane prepare opens the backend handoff (FIFO consumer).
+    client
+        .prepare(&record(1), "snapshot", initial.revision)
+        .await
+        .unwrap();
+    // Snapshot-clone restore: target environment "j", origin = the source
+    // identity (the legitimate cloning contract).
+    runtime.handoff(
+        "ADX_ENVIRONMENT_ID=j\nADX_RUNTIME_ID=j-1\nADX_OWNERSHIP_GENERATION=1\n\
+         ADX_RESTORE_ORIGIN={\"environment_id\":\"i\",\"runtime_id\":\"i-1\",\"ownership_generation\":1}\n\
+         EXECD_HTTP_TOKEN=after\n",
+        "restore",
+    );
+    // After the restore the runtime runs under environment "j".  First
+    // verify readiness through the control plane: a dial that lands
+    // inside the checkpoint transition is legally rejected (the
+    // connection is dropped before the phase returns to Running), so the
+    // test waits for the restored identity to report Running before it
+    // asserts anything about handshakes.
+    let restored_client = runtime.client("after");
+    let restored = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(status) = restored_client.status(&record_as("j", 1)).await {
+                if status.phase == RuntimePhase::Running {
+                    break status;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("restored runtime never reached Running");
+    assert_eq!(restored.phase, RuntimePhase::Running);
+
+    // Readiness confirmed: the FIRST handshake with the new identity must
+    // succeed outright (409 identity mismatch without the gate refresh).
+    let _new_tunnel = connect_tunnel_as(runtime.ws_port, "j").await;
+
+    // The old identity must be rejected: the gate now expects "j".
+    let mut stale_request = format!("ws://127.0.0.1:{}", runtime.ws_port)
+        .into_client_request()
+        .unwrap();
+    stale_request
+        .headers_mut()
+        .insert("X-Environment-ID", "i".parse().unwrap());
+    match tokio_tungstenite::connect_async(stale_request).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 409);
+        }
+        other => panic!("source identity must be 409-rejected, got {other:?}"),
+    }
 }
 
 #[tokio::test]

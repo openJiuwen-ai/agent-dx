@@ -20,6 +20,9 @@ from adx_environment.tunnel_protocol import BinaryEnvelope, BinaryKind, hello_fr
 from websockets.asyncio.server import serve
 from websockets.protocol import State
 
+# Protocol tests assert on the client's negotiated internals directly.
+# pylint: disable=protected-access
+
 
 class RecordingUpstream:
     requests: ClassVar[list] = []
@@ -996,9 +999,13 @@ class TunnelClientReconnectTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertTrue(await asyncio.to_thread(client.start, url, 2))
                 first = await asyncio.wait_for(connected.get(), 2)
+                state, saved_http = client._resume_state, client._http_client
                 client.reconnect()
                 second = await asyncio.wait_for(connected.get(), 4)
                 self.assertEqual(second["session_id"], first["session_id"])
+                self.assertIs(client._resume_state, state)
+                self.assertIs(client._http_client, saved_http)
+                self.assertFalse(client._stopping.is_set())
                 self.assertEqual(pool.call_count, 1)
             finally:
                 for ws in peers:
@@ -1095,7 +1102,7 @@ class TunnelClientConfigurationTests(unittest.TestCase):
             clear=False,
         ):
             client = ProtocolClientFixture(upstream="127.0.0.1:1")
-        self.assertEqual(client._protocol_version, 2)
+        self.assertEqual(client._protocol_version, 3)
         self.assertEqual(client._max_body_size, 1024 * 1024 * 1024)
         self.assertEqual(client._max_ws_message_size, 8 * 1024 * 1024)
         self.assertEqual(client._max_stream_chunk, 64 * 1024)
@@ -1293,7 +1300,8 @@ class TunnelClientTlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             captured["additional_headers"],
             {
-                "Authorization": "Bearer environment-token", "X-Auth": "environment-token",
+                "Authorization": "Bearer environment-token",
+                "X-Auth": "environment-token",
                 "X-Environment-ID": "environment-1",
             },
         )
