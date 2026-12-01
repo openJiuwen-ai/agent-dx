@@ -50,10 +50,10 @@ impl DfsService {
                             open.share_read_cache,
                         )
                     },
-                    || self.store.read_view(),
+                    || self.store.lease_view(&open.inode_id),
                 )
                 .await;
-            let view = view?;
+            let (view, now) = view?;
             let Some(attempt) = attempt else {
                 return Ok(None);
             };
@@ -141,7 +141,6 @@ impl DfsService {
                     "write acquire operation id belongs to another operation",
                 ));
             }
-            let now = now_unix_ms();
             let live = previous
                 .as_ref()
                 .filter(|lease| lease.expires_at_unix_ms > now);
