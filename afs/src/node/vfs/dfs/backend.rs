@@ -233,8 +233,14 @@ impl Backend for DistributedFs {
         } else {
             None
         };
-        if change.size.is_some() && lazy_fill::sealed(&self.get_head(&inode_id)?) {
-            return Err(invalid("immutable-origin file length cannot change"));
+        if let Some(head) = change.size.map(|_| self.get_head(&inode_id)).transpose()? {
+            // truncate(2) by path: the kernel checked write permission alone.
+            if handle.is_none() {
+                self.attr_cache.check_permission_basis(&head)?;
+            }
+            if lazy_fill::sealed(&head) {
+                return Err(invalid("immutable-origin file length cannot change"));
+            }
         }
         let mut change = change.clone();
         let mut killpriv_setattr = false;
@@ -670,6 +676,8 @@ impl Backend for DistributedFs {
         let (preflight, read_pin, _writer_elsewhere) =
             self.open_preflight_for_read(&inode_id, ctx.pid)?;
         let preflight = self.validate_inode(preflight)?;
+        // The kernel authorized this open with its last attribute reply.
+        self.attr_cache.check_permission_basis(&preflight)?;
         if matches!(preflight.kind, InodeKind::Special(_)) {
             return Err(Error::coded(
                 afs_error::IO_NOT_SUPPORTED,
@@ -1556,6 +1564,8 @@ impl Backend for DistributedFs {
         let inode_id = self.inode_id(inode)?;
         let new_parent_id = self.inode_id(new_parent)?;
         let current = self.validate_inode(self.get_head(&inode_id)?)?;
+        // protected_hardlinks: the kernel checked ownership or read/write access.
+        self.attr_cache.check_permission_basis(&current)?;
         let linked = self.refresh_inode_record(
             self.meta.link(
                 &self.identity.operation_id("link"),

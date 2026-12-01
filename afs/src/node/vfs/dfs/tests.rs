@@ -2119,3 +2119,126 @@ fn directory_permission_ttl_does_not_gain_a_second_attribute_window() {
     );
     assert_eq!(meta.get_inode_call_count() - before, 1);
 }
+
+fn assert_stale_permission(result: Result<impl std::fmt::Debug>) {
+    let error = result.expect_err("a stale permission answer must fail the operation");
+    assert_eq!(error.code(), afs_error::NODE_DFS_STALE_NAME, "{error:?}");
+    assert_eq!(crate::error::errno(&error), libc::ESTALE);
+}
+
+fn chmod_by_peer(meta: &RecordingMeta, permission: u32) {
+    let mut inode = meta.inode.lock().unwrap();
+    inode.attributes.mode = inode.attributes.mode & !0o777 | permission;
+    inode.revision += 1;
+}
+
+/// P1 (!347). With `default_permissions` the kernel authorizes an open with
+/// the reply to its permission GETATTR, which the Node cannot tell apart from
+/// a stat. A peer's chmod committed after the cached answer must not let the
+/// first open on this Node succeed on that answer.
+#[test]
+fn p1_first_open_after_peer_chmod_fails_stale_until_the_kernel_rechecks() {
+    let (_temp, meta, fs) = test_fs();
+    let root = fs.root_inode();
+    let entry = fs.lookup(&context(), root, OsStr::new("file")).unwrap();
+    let served = fs.getattr(&context(), entry.inode, None).unwrap();
+    assert_eq!(served.mode & 0o777, 0o640);
+    chmod_by_peer(&meta, 0o600);
+    // The kernel's permission GETATTR in the open syscall.
+    assert_eq!(
+        fs.getattr(&context(), entry.inode, None).unwrap().mode & 0o777,
+        0o640,
+        "inside the window the GETATTR is answered from the observation"
+    );
+    for flags in [libc::O_RDONLY, libc::O_RDWR] {
+        assert_stale_permission(fs.open(&context(), entry.inode, flags));
+        // The kernel's revalidating retry asks again and sees the new mode.
+        fs.lookup(&context(), root, OsStr::new("file")).unwrap();
+        assert_eq!(
+            fs.getattr(&context(), entry.inode, None).unwrap().mode & 0o777,
+            0o600
+        );
+        let handle = fs.open(&context(), entry.inode, flags).unwrap();
+        fs.release(&context(), handle).unwrap();
+        chmod_by_peer(&meta, 0o640);
+        fs.lookup(&context(), root, OsStr::new("file")).unwrap();
+        fs.getattr(&context(), entry.inode, None).unwrap();
+        chmod_by_peer(&meta, 0o600);
+    }
+}
+
+#[test]
+fn p1_open_after_peer_chown_fails_stale() {
+    let (_temp, meta, fs) = test_fs();
+    let entry = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let served = fs.getattr(&context(), entry.inode, None).unwrap();
+    {
+        let mut inode = meta.inode.lock().unwrap();
+        inode.attributes.uid = served.uid + 1;
+        inode.revision += 1;
+    }
+    assert_stale_permission(fs.open(&context(), entry.inode, libc::O_WRONLY));
+}
+
+#[test]
+fn p1_unchanged_permission_open_keeps_the_coalesced_getattr() {
+    let (_temp, meta, fs) = test_fs();
+    let entry = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let before = meta.get_inode_call_count();
+    // The kernel's permission GETATTR still takes the window.
+    fs.getattr(&context(), entry.inode, None).unwrap();
+    assert_eq!(
+        meta.get_inode_call_count(),
+        before,
+        "the GETATTR left the window"
+    );
+    // A peer write changes length and times, not the permission basis.
+    meta.publish_external_version(8192);
+    let handle = fs.open(&context(), entry.inode, libc::O_RDONLY).unwrap();
+    fs.release(&context(), handle).unwrap();
+}
+
+#[test]
+fn p1_truncate_and_link_by_path_after_peer_chmod_fail_stale() {
+    let (_temp, meta, fs) = test_fs();
+    let root = fs.root_inode();
+    let entry = fs.lookup(&context(), root, OsStr::new("file")).unwrap();
+    fs.getattr(&context(), entry.inode, None).unwrap();
+    chmod_by_peer(&meta, 0o444);
+    let truncate = AttributeChange {
+        size: Some(0),
+        ..Default::default()
+    };
+    assert_stale_permission(fs.setattr(&context(), entry.inode, None, &truncate));
+    fs.lookup(&context(), root, OsStr::new("file")).unwrap();
+    fs.getattr(&context(), entry.inode, None).unwrap();
+    chmod_by_peer(&meta, 0o400);
+    assert_stale_permission(fs.link(&context(), entry.inode, root, OsStr::new("alias")));
+}
+
+/// P1 (!347), `dfs_kernel_cache_ttl_ms = 0` with a positive attribute window:
+/// the kernel asks for a directory's attributes on each search permission
+/// check, and nothing after the check returns to the Node to re-verify it.
+#[test]
+fn p1_directory_attributes_never_take_the_window_without_a_kernel_ttl() {
+    let (_temp, meta, fs) = test_fs();
+    {
+        let mut inode = meta.inode.lock().unwrap();
+        inode.kind = InodeKind::Directory;
+        inode.attributes.mode = libc::S_IFDIR | 0o755;
+    }
+    let dir = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("dir"))
+        .unwrap();
+    chmod_by_peer(&meta, 0o700);
+    let before = meta.get_inode_call_count();
+    assert_eq!(
+        fs.getattr(&context(), dir.inode, None).unwrap().mode & 0o777,
+        0o700
+    );
+    assert_eq!(meta.get_inode_call_count() - before, 1);
+}

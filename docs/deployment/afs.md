@@ -364,7 +364,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `dfs_scrub_bytes_per_second` | 调优 | Node | `33554432` | 后台巡检限速（字节/秒），0 关闭，否则 1MiB..=1GiB；见[后台巡检](#dfs-后台巡检) |
 | `dfs_scrub_start_delay_seconds` | 调优 | Node | `300` | Node 启动后首轮巡检的延迟，0..=86400 |
 | `dfs_scrub_round_interval_seconds` | 调优 | Node | `86400` | 两轮巡检开始时间的最短间隔，1..=2592000；一轮更长时下一轮紧接开始 |
-| `dfs_attr_coalesce_ms` | 调优 | Node | `100` | 无句柄 getattr 可复用本 Node 最近从 Meta 观察到的 head 属性，取值 0..=1000 毫秒。0 恢复逐次查询。其他节点更改的文件属性最多晚一个窗口可见。本地修改、版本切换会失效；已有原生只读句柄需要撤权核验时继续查询 Meta。 |
+| `dfs_attr_coalesce_ms` | 调优 | Node | `100` | 普通文件的无句柄 getattr 可复用本 Node 最近从 Meta 观察到的 head 属性，取值 0..=1000 毫秒。0 恢复逐次查询。其他节点更改的文件属性在 stat 中最多晚一个窗口可见；收紧的权限在本节点的 open、按路径 truncate 和 link 时仍以 Meta 当前属性为准（必要时内核重查一次），`access(2)` 例外。本地修改、版本切换会失效；已有原生只读句柄需要撤权核验时继续查询 Meta。目录、符号链接和特殊文件不复用。 |
 | `dfs_kernel_cache_ttl_ms` | 调优 | Node | `1000` | DFS 挂载的内核目录项与目录属性缓存时长（毫秒），0..=60000；0 表示不缓存（每次路径解析都问 Node）。普通文件、符号链接与特殊文件的内核属性 TTL 始终为 0。他节点的改名、删除、改目录权限在本机最多晚这么久可见（`open`／`opendir` 经名字校验不会打开到已被替换的旧文件，按路径 setattr 不校验，见[已知限制](../architecture/afs-support-boundary.md#已知限制)第 19 项）；负查找从不缓存 |
 | `dfs_read_max_ops_per_batch` | 调优 | Node | `128` | native 单批读操作数上限。S3 读仍受读取字节和 RPC 消息大小约束，缺失的版本授权通过一次请求取得 |
 | `dfs_read_max_inflight_bytes` | 调优 | Node | `8388608` | 读在途字节上限；也决定 Peer 缓存走流式填充还是整块填充 |
