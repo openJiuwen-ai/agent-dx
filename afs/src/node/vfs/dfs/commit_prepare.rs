@@ -515,7 +515,6 @@ impl DistributedFs {
         kill_suidgid: bool,
         proxied_writer: Option<&DfsWriteSessionId>,
     ) -> Result<u64> {
-        let _invalidate = self.attr_cache.mutation(Some(inode_id));
         let state = self
             .write_state(inode_id)?
             .ok_or_else(|| stale("DFS write state is no longer open"))?;

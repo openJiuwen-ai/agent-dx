@@ -75,6 +75,25 @@ fn remote_owner_pair(name: &str, mode: u32, body: &[u8]) -> RemoteOwnerPair {
     }
 }
 
+#[test]
+fn proxy_getattr_uses_current_permissions_and_the_owners_dirty_length() {
+    let pair = remote_owner_pair("proxy-attr.bin", 0o640, b"old");
+    let writer = pair
+        .fs_b
+        .open(&context(), pair.inode_b, libc::O_RDWR)
+        .unwrap();
+    pair.fs_b.write(&context(), writer, 3, b"data").unwrap();
+    {
+        let mut inode = pair.meta.inode.lock().unwrap();
+        inode.attributes.mode = 0o600;
+        inode.attributes.uid = 77;
+        inode.revision += 1;
+    }
+    let attr = pair.fs_b.getattr(&context(), pair.inode_b, None).unwrap();
+    assert_eq!((attr.mode, attr.uid, attr.size), (0o600, 77, 7));
+    pair.fs_b.release(&context(), writer).unwrap();
+}
+
 /// R19: a remote writer's sync receipt carries the owner's committed head and sequence.
 #[test]
 fn remote_writer_sync_receipt_reports_the_owner_head() {

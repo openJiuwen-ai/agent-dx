@@ -135,7 +135,7 @@ impl DistributedFs {
                 // Only genuinely uncommitted ranges use the legacy owner fill.
                 // Committed data goes directly into the acknowledged Chunk path.
                 self.lazy_read(snapshot, offset, count, deadline)?;
-                let inode = self.validate_inode(self.get_head(&snapshot.inode_id)?)?;
+                let inode = self.validate_inode(self.meta.get_inode(&snapshot.inode_id)?)?;
                 if lazy_fill::descriptor(&inode)? != source {
                     return Err(stale("lazy file source changed during prefetch"));
                 }

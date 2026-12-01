@@ -653,7 +653,7 @@ impl DistributedFs {
                 .retirement_cursor
                 .fetch_add(1, Ordering::Relaxed);
             let observed = crate::node::call_deadline::within(deadline, || {
-                self.get_head(&inode_id).and_then(|inode| {
+                self.meta.get_inode(&inode_id).and_then(|inode| {
                     let inode = self.validate_inode(inode)?;
                     if inode.inode_id != inode_id {
                         return Err(unavailable(
@@ -1180,7 +1180,7 @@ impl DistributedFs {
                 .max(unix_ms(state.inode.attributes.ctime_unix_ms));
         }
         if state.kill_suidgid_dirty {
-            attr.mode = state.inode.attributes.mode;
+            attr.mode = Self::clear_kernel_write_privileges(attr.mode);
         }
         Ok(attr)
     }
@@ -1326,7 +1326,7 @@ impl DistributedFs {
                     .max(state.inode.attributes.ctime_unix_ms);
             }
             if state.kill_suidgid_dirty {
-                inode.attributes.mode = state.inode.attributes.mode;
+                inode.attributes.mode = Self::clear_kernel_write_privileges(inode.attributes.mode);
             }
             state.inode = inode.clone();
         }

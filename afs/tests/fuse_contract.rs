@@ -3038,18 +3038,31 @@ mod real_dfs_permission_contract {
     type Revoke = Box<dyn Fn(&Path)>;
 
     const CHILD: &str = r#"
-import os, sys
+import os, signal, sys, threading
+from concurrent.futures import ThreadPoolExecutor
+signal.alarm(10)
 os.chdir(sys.argv[1])
 for _ in range(2):
     os.stat(sys.argv[2])
-print("ready", flush=True)
-sys.stdin.readline()
-flags = os.O_WRONLY if sys.argv[3] == "w" else os.O_RDONLY
-try:
-    os.close(os.open(sys.argv[2], flags))
-    print("opened", flush=True)
-except OSError as error:
-    print("errno", error.errno, flush=True)
+flags = {"w": os.O_WRONLY, "r": os.O_RDONLY, "rw": os.O_RDWR}[sys.argv[3]]
+ready = threading.Barrier(3, timeout=5)
+start = threading.Event()
+def open_once():
+    ready.wait()
+    if not start.wait(5):
+        raise TimeoutError("permission test release")
+    try:
+        os.close(os.open(sys.argv[2], flags))
+        return "opened"
+    except OSError as error:
+        return f"errno {error.errno}"
+with ThreadPoolExecutor(2) as pool:
+    opens = [pool.submit(open_once) for _ in range(2)]
+    ready.wait()
+    print("ready", flush=True)
+    sys.stdin.readline()
+    start.set()
+    print(", ".join(job.result(timeout=5) for job in opens), flush=True)
 "#;
 
     fn env_path(name: &str) -> Option<PathBuf> {
@@ -3083,7 +3096,7 @@ except OSError as error:
         }
     }
 
-    /// Runs the caller's stat, stat, (revoke), open; returns the open result.
+    /// Releases two caller threads together after the peer has acknowledged the change.
     fn open_after_revoke(dir: &Path, name: &str, access: &str, revoke: impl FnOnce()) -> String {
         let (uid, gid) = caller();
         // setpriv also drops root's supplementary groups.
@@ -3127,12 +3140,19 @@ except OSError as error:
         let peer = env_path("AFS_REAL_DFS_PEER_MOUNT").expect("AFS_REAL_DFS_PEER_MOUNT");
         let (uid, gid) = caller();
         let dir = fresh_dir(&peer, "file");
-        let cases: [(&str, &str, Revoke); 3] = [
+        let cases: [(&str, &str, Revoke); 4] = [
             (
                 "chmod-read",
                 "r",
                 Box::new(|path: &Path| {
                     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap()
+                }),
+            ),
+            (
+                "chmod-rdwr",
+                "rw",
+                Box::new(|path: &Path| {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap()
                 }),
             ),
             (
@@ -3162,7 +3182,7 @@ except OSError as error:
             let result = open_after_revoke(&reader.join(&dir), name, access, || revoke(&path));
             assert_eq!(
                 result,
-                format!("errno {}", libc::EACCES),
+                format!("errno {0}, errno {0}", libc::EACCES),
                 "{name}: the first open after a peer's revocation used a stale permission"
             );
         }
@@ -3192,7 +3212,7 @@ except OSError as error:
         });
         assert_eq!(
             result,
-            format!("errno {}", libc::EACCES),
+            format!("errno {0}, errno {0}", libc::EACCES),
             "search permission on a revoked directory came from a stale answer"
         );
     }

@@ -15,8 +15,8 @@ use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
 pub const DEFAULT_DFS_KERNEL_CACHE_TTL_MS: u64 = 1_000;
 /// Largest accepted `dfs_kernel_cache_ttl_ms`.
 pub const MAX_DFS_KERNEL_CACHE_TTL_MS: u64 = 60_000;
-/// Node-side freshness window for handle-less DFS attributes.
-pub const DEFAULT_DFS_ATTR_COALESCE_MS: u64 = 100;
+/// Reuse window for allocated block counts on immutable DFS layouts.
+pub const DEFAULT_DFS_ATTR_COALESCE_MS: u64 = 0;
 
 mod common;
 mod cross;
@@ -557,7 +557,7 @@ pub struct Cli {
     /// 1000; 0 disables kernel caching of names and attributes).
     #[arg(long)]
     pub dfs_kernel_cache_ttl_ms: Option<u64>,
-    /// Reuse observed head attributes for handle-less getattr (0..=1000 ms; 0 disables).
+    /// Reuse allocated block counts for immutable DFS layouts (0..=1000 ms; default 0).
     #[arg(long)]
     pub dfs_attr_coalesce_ms: Option<u64>,
     /// Filesystem-wide immutable DFS replica target count. Applied by Meta at initialization.

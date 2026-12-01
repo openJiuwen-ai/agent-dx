@@ -1779,9 +1779,12 @@ fn t5_getattr_with_handle_keeps_the_opened_size_after_head_shrinks() {
     meta.publish_external_version(64);
     fs.lookup(&context(), fs.root_inode(), OsStr::new("file"))
         .unwrap();
+    meta.inode.lock().unwrap().attributes.uid = 72;
+    let pinned_attr = fs.getattr(&context(), inode, Some(pinned)).unwrap();
+    assert_eq!((pinned_attr.uid, pinned_attr.size), (72, 8192));
     let before = meta.get_inode_call_count();
     assert_eq!(fs.getattr(&context(), inode, None).unwrap().size, 64);
-    assert_eq!(meta.get_inode_call_count(), before);
+    assert_eq!(meta.get_inode_call_count(), before + 1);
     assert_eq!(
         fs.getattr(&context(), inode, Some(pinned)).unwrap().size,
         8192

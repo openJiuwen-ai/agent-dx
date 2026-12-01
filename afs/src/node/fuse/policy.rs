@@ -63,14 +63,6 @@ pub(crate) trait FuseMountPolicy: Send + Sync + 'static {
     /// admission. Runs before the OPEN reply; it must not block on the network.
     fn page_cache_version_changed(&self, _ino: u64) {}
 
-    /// An OPEN, SETATTR or LINK on `_ino` is about to fail with ESTALE, which
-    /// the kernel answers by walking the path once more. A policy whose Node
-    /// may have answered a permission refresh from recent attributes must
-    /// make that walk ask again even where it looks up no name (`/proc` fd
-    /// links, a dentry the kernel does not revalidate) or within the same
-    /// jiffy. Runs before the reply; it must not block on the network.
-    fn attributes_stale(&self, _ino: u64) {}
-
     /// Attribute TTL for a reply about an inode of this kind, given the
     /// policy's entry/attribute `ttl`. The default caches every kind alike.
     fn attr_ttl(&self, _directory: bool, ttl: Duration) -> Duration {
@@ -173,18 +165,6 @@ impl FuseMountPolicy for DfsFusePolicy {
     /// and is safe before the OPEN reply. Requests after it reach the Node
     /// after the view was admitted and are capped to the view's length.
     fn page_cache_version_changed(&self, ino: u64) {
-        self.invalidate_attributes(ino);
-    }
-
-    /// `inval_inode(ino, -1, 0)` also sets the inode's invalid attribute mask,
-    /// so the next permission check sends GETATTR whatever its TTL says.
-    fn attributes_stale(&self, ino: u64) {
-        self.invalidate_attributes(ino);
-    }
-}
-
-impl DfsFusePolicy {
-    fn invalidate_attributes(&self, ino: u64) {
         let slot = self
             .notifier
             .lock()
