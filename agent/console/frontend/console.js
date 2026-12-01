@@ -24,17 +24,28 @@ function configurationFields(value,parent){
   visit(value,'');table(parent,['Key','Value'],rows);
 }
 let editorInputSequence=0;
-function editValues(value,parent,field=''){
+function readonlyConfiguration(value,parent){
+  const area=node('div',undefined,{className:'readonly-configuration'});editValues(value,area,'',true);
+  for(const action of area.querySelectorAll('button'))action.remove();
+  for(const input of area.querySelectorAll('input')){input.readOnly=true;if(input.type==='checkbox')input.disabled=true;}
+  for(const group of area.querySelectorAll('div'))if(group.className==='editor-add')group.remove();parent.append(area);
+}
+function editValues(value,parent,field='',scalarsFirst=false){
   if(value&&typeof value==='object'){
     const grid=node('div',undefined,{className:'editor-group'}),readers=new Map(),array=Array.isArray(value),dictionary=['env','labels','annotations'].includes(field);let sequence=0;
     const add=(key,val)=>{
       if(readers.has(key))throw new Error('键已存在');
       const nested=val!==null&&typeof val==='object',cell=node('div',undefined,{className:nested?'editor-row editor-nested':'editor-row'}),label=node('label',key),control=node('div',undefined,{className:'editor-control'});
-      cell.append(label,control);const read=editValues(val,control,key);readers.set(key,read);
+      cell.append(label,control);const read=editValues(val,control,key,scalarsFirst);readers.set(key,read);
       const input=control.querySelector('input');if(!nested&&input){input.id='editor-'+(++editorInputSequence);label.htmlFor=input.id;}
       if(array||dictionary)cell.append(button(`删除 ${key}`,()=>{readers.delete(key);cell.remove();}));grid.append(cell);
     };
-    for(const [key,val]of Object.entries(value)){add(key,val);sequence++;}
+    const entries=Object.entries(value);
+    if(scalarsFirst&&!array){
+      const isGroup=val=>val!==null&&typeof val==='object';
+      entries.sort(([,left],[,right])=>Number(isGroup(left))-Number(isGroup(right)));
+    }
+    for(const [key,val]of entries){add(key,val);sequence++;}
     if(array)grid.append(button('添加行',()=>{const defaults={service:{port:8080,protocol:'http'},mounts:{type:'bind',volume_id:'',target:'',options:[]},volumes:{},versions:{version:'1',weight:100}};add(String(sequence++),structuredClone(value[0]??defaults[field]??''));}));
     if(dictionary){const actions=node('div',undefined,{className:'editor-add'}),key=node('input',undefined,{placeholder:'新键'}),text=node('input',undefined,{placeholder:'新值'});actions.append(key,text,button('添加条目',()=>{if(!key.value||['__proto__','constructor','prototype'].includes(key.value))throw new Error('键无效');add(key.value,text.value);key.value='';text.value='';}));grid.append(actions);}
     parent.append(grid);return ()=>{if(array)return [...readers.values()].map(read=>read());const result={};for(const [key,read]of readers)Object.defineProperty(result,key,{value:read(),enumerable:true,writable:true});return result;};
@@ -48,7 +59,10 @@ function publishEditor(t,name,snapshot){
   const dismiss=()=>dialog.close();dialog.onclose=()=>dialog.remove();
   header.append(node('h2','创建新版本'),button('关闭',dismiss));
   area.append(node('p',`模板 ${name}${snapshot.version?` · 基于版本 ${snapshot.version}`:''}`,{className:'workspace-description'}));
-  const draft=structuredClone(snapshot);delete draft.version;const source=snapshot.version,read=editValues(draft,area);
+  const {version:source,snapshot_preparation,prewarm_recipe,...draft}=structuredClone(snapshot);
+  draft.auto_prepare_snapshot=snapshot.auto_prepare_snapshot===true;
+  area.append(node('p','启用 Golden 时，image 必须包含镜像摘要（@sha256:…）。',{className:'workspace-description'}));
+  const read=editValues(draft,area);
   const submit=button('发布不可变版本',async()=>{if(submit.disabled)return;submit.disabled=true;status.replaceChildren();try{const result=await api(`/tenants/${enc(t)}/templates/${enc(name)}/versions`,{method:'POST',body:JSON.stringify({template:read(),source_version:source})});dialog.close();location.hash=`/tenants/${enc(t)}/templates/${enc(name)}?kind=versions&ref=${enc(result.template.version)}`;}catch(error){failure(status,error);}finally{submit.disabled=false;}});
   submit.className='version-publish';footer.append(status,button('取消',dismiss),submit);dialog.append(header,area,footer);app.append(dialog);dialog.showModal();
 }
@@ -64,7 +78,7 @@ function aliasEditor(t,name,snapshot){
   const submit=button('保存权重',async()=>{if(submit.disabled)return;submit.disabled=true;status.replaceChildren();try{await api(`/tenants/${enc(t)}/templates/${enc(name)}/aliases/${enc(alias.value)}`,{method:'PUT',body:JSON.stringify({seed:config.seed,expected_revision:snapshot?.revision||null,versions:entries.map(row=>({version:row.version.value,weight:Number(row.weight.value)}))})});dialog.close();const destination=`/tenants/${enc(t)}/templates/${enc(name)}?kind=aliases&ref=${enc(alias.value)}`;if(location.hash.replace(/^#/,'')===destination)await route();else location.hash=destination;}catch(error){failure(status,error);}finally{submit.disabled=false;}});
   submit.className='version-publish';footer.append(status,button('取消',dismiss),submit);dialog.append(header,area,footer);app.append(dialog);dialog.showModal();
 }
-function table(parent,columns,rows){const t=node('table'),head=node('tr');columns.forEach(c=>head.append(node('th',c)));t.append(head);for(const row of rows){const tr=node('tr');for(const cell of row){const td=node('td');td.append(cell instanceof Node?cell:document.createTextNode(cell??'未知'));tr.append(td);}t.append(tr);}parent.append(t);if(!rows.length&&columns[0]==='Binding'){const empty=node('div',undefined,{className:'template-empty'});empty.append(node('span','◇'),node('h3','暂无 Binding'),node('p','当前引用下没有匹配的绑定，可调整查询条件。'));parent.append(empty);}}
+function table(parent,columns,rows){const t=node('table'),head=node('tr');columns.forEach(c=>{const th=node('th',c instanceof Node?undefined:c);if(c instanceof Node)th.append(c);head.append(th);});t.append(head);for(const row of rows){const tr=node('tr');for(const cell of row){const td=node('td');td.append(cell instanceof Node?cell:document.createTextNode(cell??'未知'));tr.append(td);}t.append(tr);}parent.append(t);if(!rows.length&&columns[0]==='Binding'){const empty=node('div',undefined,{className:'template-empty'});empty.append(node('span','◇'),node('h3','暂无 Binding'),node('p','当前引用下没有匹配的绑定，可调整查询条件。'));parent.append(empty);}}
 async function guarded(parent,fn){try{await fn();}catch(error){failure(parent,error);}}
 function filters(parent,names,load){const form=node('form'),inputs={};for(const name of names){const input=node('input',undefined,{placeholder:name,name});inputs[name]=input;form.append(input);}form.append(node('button','查询',{type:'submit'}));form.onsubmit=e=>{e.preventDefault();const q=new URLSearchParams();for(const [key,input]of Object.entries(inputs))if(input.value)q.set(key,input.value);return load(q);};parent.append(form);return new URLSearchParams();}
 function bindingStateQueue(isCurrent){
@@ -76,7 +90,7 @@ function bindingStateQueue(isCurrent){
   })();}};
   return (path,cell)=>{jobs.push({path,cell});drain();};
 }
-function bindingListRow(value,t,name,kind,ref,returnPath,enqueue){
+function bindingListRow(value,t,name,kind,ref,returnPath,enqueue,reload){
   const b=value.binding||value,s=b.scope,detail=link('查看详情 →',`/tenants/${enc(t)}/bindings/${enc(name)}/${kind}/${enc(ref)}/${enc(s.binding_id)}?return=${enc(returnPath)}`);detail.className='tenant-enter';
   const binding=node('div',undefined,{className:'binding-list-identity'});
   binding.append(node('code',s.binding_id,{className:'binding-primary',title:s.binding_id}),node('span',`generation · ${b.generation??'未知'}`,{className:'binding-generation',title:String(b.generation??'未知')}));
@@ -89,7 +103,19 @@ function bindingListRow(value,t,name,kind,ref,returnPath,enqueue){
     }else {identity.textContent='未配置';identity.className+=' is-empty';}
     cells.push(identity);
   }
-  return [binding,node('span',b.phase??'未知',{className:'tenant-badge'+(b.phase==='active'?' is-business':'')}),...cells,detail];
+  let actions=detail;if(reload){actions=node('div',undefined,{className:'binding-row-actions'});actions.append(button('查看详情',()=>bindingModal(t,name,kind,ref,s.binding_id)),button('强制删除',()=>bindingDeleteModal(t,name,kind,ref,b,reload)));}
+  return [binding,node('span',b.phase??'未知',{className:'tenant-badge'+(b.phase==='active'?' is-business':'')}),...cells,actions];
+}
+async function bindingModal(t,name,kind,ref,id){
+  for(const previous of app.querySelectorAll('dialog'))previous.close();
+  const dialog=node('dialog',undefined,{className:'version-dialog binding-modal',ariaLabel:'Binding 详情'}),header=node('div',undefined,{className:'version-dialog-header'}),body=node('div',undefined,{className:'version-dialog-body tenant-page template-detail binding-detail'});let closed=false;const previousTerminal=terminal;
+  dialog.onclose=()=>{closed=true;if(terminal!==previousTerminal)terminal?.close();dialog.remove();};header.append(node('h2','Binding 详情'),button('关闭',()=>dialog.close()));dialog.append(header,body);app.append(dialog);dialog.showModal();await guarded(body,()=>binding(t,name,kind,ref,id,body,()=>closed));
+}
+function bindingDeleteModal(t,name,kind,ref,b,reload){
+  for(const previous of app.querySelectorAll('dialog'))previous.close();
+  const id=b.scope.binding_id,dialog=node('dialog',undefined,{className:'version-dialog binding-delete-modal',ariaLabel:'强制删除 Binding'}),header=node('div',undefined,{className:'version-dialog-header'}),body=node('div',undefined,{className:'version-dialog-body'}),footer=node('div',undefined,{className:'version-dialog-footer'}),status=node('div',undefined,{role:'status'}),input=node('input',undefined,{ariaLabel:'确认 Binding ID',placeholder:'输入完整 Binding ID'}),label=node('label','确认 Binding ID');let busy=false;
+  dialog.onclose=()=>dialog.remove();header.append(node('h2','强制删除 Binding'),button('关闭',()=>dialog.close()));body.append(node('p',id,{className:'binding-primary'}),node('p','请输入完整 Binding ID 确认删除。共享工作区数据不随 Binding 删除。',{className:'binding-env-notice'}));label.append(input);body.append(label);
+  const submit=button('确认强制删除',async()=>{if(busy||input.value!==id)return;busy=true;submit.disabled=true;status.replaceChildren();try{await api(`/tenants/${enc(t)}/bindings/${enc(name)}/${kind}/${enc(ref)}/${enc(id)}`,{method:'DELETE',body:JSON.stringify({expected_generation:b.generation})});dialog.close();await reload();}catch(error){failure(status,error);}finally{busy=false;submit.disabled=input.value!==id;}});submit.disabled=true;submit.className='binding-danger';input.oninput=()=>{submit.disabled=busy||input.value!==id;};footer.append(status,button('取消',()=>dialog.close()),submit);dialog.append(header,body,footer);app.append(dialog);dialog.showModal();
 }
 async function list(parent,path,key,columns,row,query=new URLSearchParams(),history=[]){const current=epoch,sequence=(listRequests.get(parent)?.sequence||0)+1,previous=listRequests.get(parent);listRequests.set(parent,{sequence,area:previous?.area});const value=await api(path+'?'+query);if(current!==epoch||listRequests.get(parent)?.sequence!==sequence)return;previous?.area?.remove();const area=node('div');listRequests.set(parent,{sequence,area});parent.append(area);table(area,columns,value[key].map(row));for(const anchor of area.querySelectorAll('a')){if(!anchor.href?.startsWith('#'))continue;const [target,raw]=anchor.href.slice(1).split('?'),params=new URLSearchParams(raw);if(key==='bindings'&&params.has('return')){const [back,backRaw]=params.get('return').split('?'),backQuery=new URLSearchParams(backRaw);if(query.has('page_token'))backQuery.set('binding_page_token',query.get('page_token'));else backQuery.delete('binding_page_token');params.set('return',back+'?'+backQuery);}else if(key==='versions'||key==='aliases'){if(query.has('page_token'))params.set('page_token',query.get('page_token'));else params.delete('page_token');}anchor.href='#'+target+'?'+params;}area.append(node('p',`总数 ${value.total}`));if(history.length)area.append(button('上一页',async()=>{const previous=history.at(-1);await guarded(parent,()=>list(parent,path,key,columns,row,new URLSearchParams(previous),history.slice(0,-1)));}));if(value.next_page_token)area.append(button('下一页',async()=>{const next=new URLSearchParams(query);next.set('page_token',value.next_page_token);await guarded(parent,()=>list(parent,path,key,columns,row,next,[...history,query.toString()]));}));}
 function login(){
@@ -134,21 +160,27 @@ async function userList(t,parent=app){
   const area=section('业务用户',parent),path=`/tenants/${enc(t)}/users`,status=node('div',undefined,{role:'status',className:'tenant-status'});
   area.className='tenant-panel';
   area.append(node('p','按用户 ID、显示名称、登录来源或账号状态筛选，查看额度与 Agent 关联。',{className:'workspace-description'}));
-  const load=async query=>{if(submit.disabled)return;submit.disabled=true;submit.textContent='正在查询…';status.replaceChildren();try{await list(area,path,'users',['用户','来源','状态','模型 Key','Agent 关联','操作'],u=>{
+  const columnFilters=[];
+  for(const [name,title,options]of [['provider','来源',[['','全部来源'],['huawei','华为'],['agc','AGC']]],['status','状态',[['','全部状态'],['active','正常'],['disabled','已禁用'],['deleted','已删除']]]]){
+    const select=node('select',undefined,{name,value:'',ariaLabel:title,className:'user-column-filter'});
+    for(const [value,text]of options)select.append(node('option',text,{value}));
+    select.onchange=()=>search();columnFilters.push(select);
+  }
+  const load=async query=>{if(submit.disabled)return;submit.disabled=true;columnFilters.forEach(input=>input.disabled=true);submit.textContent='正在查询…';status.replaceChildren();try{await list(area,path,'users',['用户',...columnFilters,'模型 Key','Agent 关联','操作'],u=>{
     const identity=node('div',undefined,{className:'tenant-name'}),text=node('div'),target=`/tenants/${enc(t)}/users/${enc(u.user_id)}`;
     text.append(link(u.display_name||u.user_id,target),node('p',u.user_id,{className:'user-directory-id'}));identity.append(node('span',(u.display_name||u.user_id).slice(0,1).toUpperCase(),{className:'tenant-avatar'}),text);
     const badge=(value,ok=false)=>node('span',value,{className:ok?'tenant-badge is-business':'tenant-badge'}),enter=link('查看详情 →',target);enter.className='tenant-enter';
     return [identity,u.provider_label||u.provider||'未知',badge(({active:'正常',disabled:'已禁用',deleted:'已删除'})[u.status]||'未知',u.status==='active'),badge(({ready:'已就绪',pending:'待就绪',absent:'未配置',unknown:'未知'})[u.key_state]||'未知',u.key_state==='ready'),badge(({exists:'已关联',not_created:'未关联',uncertain:'待确认',unknown:'未知'})[u.binding_state]||'未知'),enter];
-  },query);const result=listRequests.get(area)?.area;if(result&&!result.querySelectorAll('td').length){const empty=node('div',undefined,{className:'template-empty'});empty.append(node('span','◎'),node('h3','当前没有匹配的用户'),node('p','请调整筛选条件，或确认业务用户已完成登录建档。'));result.append(empty);}}catch(error){failure(status,error);}finally{submit.disabled=false;submit.textContent='查询用户';}};
+  },query);const result=listRequests.get(area)?.area;if(result&&!result.querySelectorAll('td').length){const empty=node('div',undefined,{className:'template-empty'});empty.append(node('span','◎'),node('h3','当前没有匹配的用户'),node('p','请调整筛选条件，或确认业务用户已完成登录建档。'));result.append(empty);}}catch(error){failure(status,error);}finally{submit.disabled=false;columnFilters.forEach(input=>input.disabled=false);submit.textContent='查询用户';}};
   const form=node('form',undefined,{className:'tenant-filters user-filters'}),inputs=[];
-  for(const [name,title,options]of [['user_id','用户 ID'],['display_name','显示名称'],['provider','登录来源',[['','全部来源'],['huawei','华为'],['agc','AGC']]],['status','账号状态',[['','全部状态'],['active','正常'],['disabled','已禁用'],['deleted','已删除']]]]){
-    const input=node(options?'select':'input',undefined,{name,value:'',placeholder:title}),label=node('label',title);
-    if(options)for(const [value,text]of options)input.append(node('option',text,{value}));
+  for(const [name,title]of [['user_id','用户 ID'],['display_name','显示名称']]){
+    const input=node('input',undefined,{name,value:'',placeholder:title}),label=node('label',title);
     inputs.push(input);label.append(input);form.append(label);
   }
-  const submit=node('button','查询用户',{type:'submit',className:'tenant-search'});form.append(submit);area.append(form,status);
-  form.onsubmit=event=>{event.preventDefault();const query=new URLSearchParams();for(const input of inputs)if(input.value)query.set(input.name,input.value);return load(query);};
-  const reset=button('重置',()=>{for(const input of inputs)input.value='';return load(new URLSearchParams());});reset.type='button';form.append(reset);await load(new URLSearchParams());
+  const actions=node('div',undefined,{className:'user-query-actions'}),submit=node('button','查询用户',{type:'submit',className:'tenant-search'});actions.append(submit);form.append(actions);area.append(form,status);
+  const search=()=>{const query=new URLSearchParams();for(const input of [...inputs,...columnFilters])if(input.value)query.set(input.name,input.value);return load(query);};
+  form.onsubmit=event=>{event.preventDefault();return search();};
+  const reset=button('重置',()=>{if(submit.disabled)return;for(const input of [...inputs,...columnFilters])input.value='';return load(new URLSearchParams());});reset.type='button';actions.append(reset);await load(new URLSearchParams());
 }
 function workspaceTabs(t,active,business){
   const tabs=node('div',undefined,{className:'workspace-tabs',role:'navigation',ariaLabel:'租户工作空间'});
@@ -237,59 +269,154 @@ async function templates(t){
   context.textContent=tenant.display_name||t;await load(new URLSearchParams());
 }
 async function template(t,name,query){
-  app.className='tenant-page template-page template-detail';document.title=`/${t}/模板${name}`;
-  const tenant=await api(`/tenants/${enc(t)}`);workspaceTabs(t,'templates',tenant.modules?.business);
-  const path=`/tenants/${enc(t)}/templates/${enc(name)}`,view=path,kind=query.get('kind')==='aliases'?'aliases':'versions';let ref=query.get('ref'),latest;
-  if(kind==='versions'&&!ref&&!query.has('version')&&!query.has('page_token')){
-    try{latest=await api(path);}catch(error){if(error.kind!=='template_not_found')throw error;}
-    if(latest?.template?.version){ref=latest.template.version;query=new URLSearchParams(query);query.set('kind',kind);query.set('ref',ref);history.replaceState(null,'','#'+view+'?'+query);}
-  }
-  const back=link('← 返回模板目录',`/tenants/${enc(t)}/templates`);back.className='template-back';app.append(back);
-  const heading=node('div',undefined,{className:'tenant-heading'}),intro=node('div');
-  intro.append(node('p','TEMPLATE WORKSPACE',{className:'workspace-eyebrow'}),node('h1',name),node('p','管理模板版本与别名，查看引用下的 Binding 和配置详情。',{className:'workspace-description'}));
-  heading.append(intro,node('span',t,{className:'workspace-context'}));app.append(heading);
-  const area=section('版本与别名');area.className='tenant-panel';
-  area.append(node('p','发布不可变版本，通过别名管理版本权重与引用。',{className:'workspace-description'}));
-  const tabs=node('div',undefined,{className:'template-tabs',role:'tablist'});
-  for(const [value,title]of [['versions','版本'],['aliases','别名']]){const tab=link(title,view+'?kind='+value);tab.className=value===kind?'template-tab is-active':'template-tab';tab.setAttribute?.('aria-current',value===kind?'page':'false');tabs.append(tab);}area.append(tabs);
-  const filter=kind==='versions'?'version':'alias',q=new URLSearchParams();for(const key of [filter,'page_size','page_token'])if(query.has(key))q.set(key,query.get(key));
-  filters(area,[filter],values=>{values.set('kind',kind);location.hash=view+'?'+values;});
-  const form=area.querySelector('form');form.className='tenant-filters detail-filters';const input=form.querySelector('input');input.placeholder=kind==='versions'?'输入版本号':'输入别名';input.value=query.get(filter)||'';
-  const create=button(kind==='versions'?'创建版本':'创建别名',()=>kind==='aliases'?aliasEditor(t,name):publishEditor(t,name,{name,image:'',isolation_runtime:'runc',env:{},resources:{cpu_millis:1000,memory_mib:512},mounts:[],volumes:[],service:[]}));create.type='button';create.className='tenant-search';form.append(create);
-   await list(area,`${path}/${kind}`,kind,[kind==='versions'?'版本':'别名','操作'],v=>{const reference=kind==='versions'?v.version:v.config.alias;if(kind==='aliases'&&!ref){ref=reference;query=new URLSearchParams(query);query.set('kind',kind);query.set('ref',ref);history.replaceState(null,'','#'+view+'?'+query);}const next=new URLSearchParams(query);next.set('kind',kind);next.set('ref',reference);const badge=node('span',reference,{className:'tenant-badge is-business'}),select=link(ref===reference?'当前选择':'查看详情 →',view+'?'+next);select.className='tenant-enter';return [badge,select];},q);
-  if(!ref)return;
-  const config=latest||await api(`${path}/${kind}/${enc(ref)}`),summary=node('div',undefined,{className:'template-summary'});
-  summary.append(node('p',kind==='versions'?'SELECTED VERSION':'SELECTED ALIAS',{className:'workspace-eyebrow'}),node('strong',ref),button(kind==='versions'?'根据本版本创建':'编辑别名权重',()=>kind==='versions'?publishEditor(t,name,config.template):aliasEditor(t,name,config.alias)));area.append(summary);
-  const bindings=section('引用下 Binding');bindings.className='tenant-panel binding-list-panel';bindings.append(node('p','查看当前引用关联的绑定及运行环境。',{className:'workspace-description'}));
-  const returnPath=view+'?'+new URLSearchParams({...Object.fromEntries(query),kind,ref}),bindingQuery=new URLSearchParams({template:name,ref_kind:kind,ref});
-  for(const key of ['binding_id','page_size'])if(query.has(key))bindingQuery.set(key,query.get(key));if(query.has('binding_page_token'))bindingQuery.set('page_token',query.get('binding_page_token'));
-  filters(bindings,['binding_id'],values=>{const next=new URLSearchParams(query);next.delete('binding_page_token');if(values.has('binding_id'))next.set('binding_id',values.get('binding_id'));else next.delete('binding_id');location.hash=view+'?'+next;});
-  const bindingForm=bindings.querySelector('form');bindingForm.className='tenant-filters detail-filters';bindingForm.querySelector('input').placeholder='输入完整 Binding ID';bindingForm.querySelector('input').value=query.get('binding_id')||'';
-  const stateEpoch=epoch;let stateSequence,enqueue;
-  await list(bindings,`/tenants/${enc(t)}/bindings`,'bindings',['Binding','阶段','当前环境 current','次要环境 secondary','操作'],v=>{
-    const sequence=listRequests.get(bindings)?.sequence;
-    if(sequence!==stateSequence){stateSequence=sequence;enqueue=bindingStateQueue(()=>epoch===stateEpoch&&listRequests.get(bindings)?.sequence===sequence);}
-    return bindingListRow(v,t,name,kind,ref,returnPath,enqueue);
-  },bindingQuery);
-  const configuration=section('Key / Value 配置');configuration.className='tenant-panel template-config';configurationFields(config,configuration);
-  if(kind==='aliases')for(const target of config.alias.config.versions){const targetArea=section(`目标版本 ${target.version}`);targetArea.className='tenant-panel template-config';await guarded(targetArea,async()=>configurationFields(await api(`${path}/versions/${enc(target.version)}`),targetArea));}
-  if(kind==='versions'){
-    try{
-      const catalog=await api(`${path}/aliases?page_size=1`),first=catalog.aliases?.[0]?.config?.alias;
-      if(first){const tab=[...tabs.querySelectorAll('a')].find(anchor=>anchor.textContent==='别名');if(tab)tab.href='#'+view+'?'+new URLSearchParams({kind:'aliases',ref:first});}
-    }catch(error){if(error.name==='AbortError')throw error;}
-  }
+  return templateWorkspace(t,name,query);
 }
-async function binding(t,name,kind,ref,id){
+async function templateWorkspace(t,name,query){
+  app.className='tenant-page template-page template-detail';
+  const path=`/tenants/${enc(t)}/templates/${enc(name)}`,kind=query.get('kind')==='aliases'?'aliases':'versions';
+  const tenant=await api(`/tenants/${enc(t)}`);workspaceTabs(t,'templates',tenant.modules?.business);
+  let ref=query.get('ref')||(kind==='versions'?query.get('version'):null),config,version=query.get('version_ref'),snapshot;
+  if(ref&&!query.has('ref')){query=new URLSearchParams(query);query.set('kind',kind);query.set('ref',ref);}
+  if(kind==='versions'&&!ref&&!query.has('version')){
+    try{config=await api(path);ref=config.template?.version;}catch(error){if(error.kind!=='template_not_found')throw error;}
+    if(ref){query=new URLSearchParams(query);query.set('kind',kind);query.set('ref',ref);history.replaceState(null,'','#'+path+'?'+query);}
+  }
+  const versions=[];let token;const seen=new Set();
+  do{
+    const q=new URLSearchParams({page_size:'100'});if(token)q.set('page_token',token);
+    const page=await api(`${path}/versions?${q}`);versions.push(...(page.versions||[]));token=page.next_page_token;
+    if(token&&seen.has(token))throw new Error('版本分页游标重复，请重试');if(token)seen.add(token);
+  }while(token);
+  if(kind==='versions'&&ref){config=config||await api(`${path}/versions/${enc(ref)}`);snapshot=config.template;version=ref;}
+  if(kind==='aliases'){
+    if(!ref){const catalog=await api(`${path}/aliases?page_size=1`);ref=catalog.aliases?.[0]?.config?.alias;
+      if(ref){query=new URLSearchParams(query);query.set('kind',kind);query.set('ref',ref);history.replaceState(null,'','#'+path+'?'+query);}}
+    if(ref)config=await api(`${path}/aliases/${enc(ref)}`);
+    version=version||config?.alias?.config?.versions?.[0]?.version;
+    if(version)snapshot=(await api(`${path}/versions/${enc(version)}`)).template;
+  }
+  document.title=`/${t}/模板${name}${version?' · '+version:''}`;
+  const heading=node('div',undefined,{className:'tenant-heading version-workspace-heading'}),intro=node('div'),back=link('← 返回模板目录',`/tenants/${enc(t)}/templates`);back.className='template-back';
+  intro.append(back,node('h1',version?`${name} · ${version}`:name));
+  const controls=node('div',undefined,{className:'version-workspace-controls'}),label=node('label','选中的版本'),select=node('select',undefined,{ariaLabel:'选中的版本'});
+  const choices=[...new Set(versions.map(v=>v.version))];if(version&&!choices.includes(version))choices.push(version);
+  for(const value of choices)select.append(node('option',value,{value}));select.value=version||'';select.disabled=!choices.length;
+  select.onchange=()=>{location.hash=path+'?'+new URLSearchParams({kind:'versions',ref:select.value,tab:'config'});};label.append(select);controls.append(label);
+  const publishedGolden=snapshot?.auto_prepare_snapshot===true;
+  let draftGolden=publishedGolden;
+  const create=button('根据本版本创建',()=>publishEditor(t,name,{...snapshot,auto_prepare_snapshot:draftGolden}));create.className='tenant-search';create.disabled=!snapshot;controls.append(create);heading.append(intro,controls);app.append(heading);
+  if(snapshot){
+    const overview=section('版本概览');overview.className='tenant-panel version-overview';const grid=node('dl',undefined,{className:'version-overview-grid'});
+    const golden=node('dt',undefined,{className:'golden-state'});
+    const toggle=node('input',undefined,{type:'checkbox',role:'switch',ariaLabel:'Golden 新版本设置',checked:draftGolden});
+    const detail=node('span',undefined,{className:'golden-preparation'});
+    const hint=node('span','发布新版本后生效',{className:'golden-preparation'});
+    const preparation=snapshot.snapshot_preparation;
+    const status=preparation?.status;
+    const statusLabel=({pending:'准备中',ready:'已就绪',failed:'准备失败'})[status]||status||'未提供';
+    detail.append(node('span','snapshot_preparation'),node('span',' · '),node('span',statusLabel));
+    if(preparation?.reason)detail.append(node('span',' · '),node('span',preparation.reason));
+    const metadata=node('dd');
+    golden.append(node('span','Golden'),toggle);
+    const renderGolden=()=>{
+      metadata.replaceChildren(...(draftGolden?[detail]:[]),...(draftGolden!==publishedGolden?[hint]:[]));
+    };
+    toggle.onchange=()=>{draftGolden=toggle.checked;renderGolden();};
+    renderGolden();
+    grid.append(node('dt','模板名'),node('dd',snapshot.name||name),golden,metadata);
+    overview.append(grid);
+  }else if(kind==='versions'){const empty=section('暂无版本');empty.className='tenant-panel';return;}
+  const active=['config','aliases','bindings'].includes(query.get('tab'))?query.get('tab'):kind==='aliases'?'aliases':'config';
+  const tabs=node('div',undefined,{className:'template-tabs version-workspace-tabs',role:'navigation',ariaLabel:'模板版本内容'});app.append(tabs);
+  const panels=new Map(),loaders=new Map(),loaded=new Set(),pending=new Map();
+  const show=async value=>{
+    for(const [key,{panel,tab}]of panels){panel.hidden=key!==value;tab.className=key===value?'template-tab is-active':'template-tab';tab.ariaCurrent=key===value?'page':'false';}
+    if(loaded.has(value))return;
+    if(pending.has(value))return pending.get(value);
+    const panel=panels.get(value).panel;panel.replaceChildren();
+    const work=(async()=>{try{await loaders.get(value)(panel);loaded.add(value);}catch(error){failure(panel,error);if(error.name!=='AbortError')panel.append(button('重试',()=>show(value)));}finally{pending.delete(value);}})();pending.set(value,work);return work;
+  };
+  for(const [value,title]of [['config','配置'],['aliases','别名'],['bindings','AgentBinding']]){
+    const tab=button(title,async()=>{const next=new URLSearchParams(query);next.set('tab',value);history.replaceState(null,'','#'+path+'?'+next);query=next;await show(value);}),panel=node('section',undefined,{className:'tenant-panel template-config',role:'tabpanel',ariaLabel:title,hidden:value!==active});
+    tabs.append(tab);app.append(panel);panels.set(value,{panel,tab});
+  }
+  loaders.set('config',async panel=>{
+    if(kind==='aliases')panel.append(node('h2','Key / Value 配置'));
+    const displayConfig=kind==='versions'&&snapshot
+      ? {...config,template:{...snapshot,snapshot_preparation:snapshot.snapshot_preparation??'未提供'}}
+      : config||{};
+    readonlyConfiguration(displayConfig,panel);
+    if(kind==='aliases')for(const target of config?.alias?.config?.versions||[]){const area=section(`目标版本 ${target.version}`,panel);readonlyConfiguration(await api(`${path}/versions/${enc(target.version)}`),area);}
+  });
+  loaders.set('aliases',async panel=>{
+    panel.className='tenant-panel alias-panel';
+    const header=node('div',undefined,{className:'alias-panel-heading'}),intro=node('div');intro.append(node('h2','别名'),node('p','通过别名管理版本权重，查看对应的 AgentBinding。',{className:'workspace-description'}));
+    const create=button('创建别名',()=>aliasEditor(t,name));create.className='tenant-search';header.append(intro,create);panel.append(header);
+    const q=new URLSearchParams();for(const key of ['alias','page_size','page_token'])if(query.has(key))q.set(key,query.get(key));
+    filters(panel,['alias'],values=>{values.set('kind',kind);if(ref)values.set('ref',ref);if(version)values.set('version_ref',version);values.set('tab','aliases');location.hash=path+'?'+values;});
+    const form=panel.querySelector('form');form.className='tenant-filters alias-filters';const input=form.querySelector('input'),submit=form.querySelector('button');input.placeholder='输入别名名称';input.value=query.get('alias')||'';const label=node('label','别名名称');label.append(input);submit.textContent='查询别名';submit.className='tenant-search';form.replaceChildren(label,submit);
+    const detail=node('div',undefined,{className:'alias-detail-card'});let selection=0;
+    const weights=snapshot=>{const group=node('div',undefined,{className:'alias-weight-badges'});for(const target of snapshot.config.versions||[])group.append(node('span',`v${target.version} · 权重 ${target.weight}`,{className:'tenant-badge is-business'}));if(!group.children.length)group.append(node('span','未提供',{className:'muted'}));return group;};
+    const renderDetail=async selected=>{
+      const current=++selection;detail.replaceChildren(node('p','正在加载别名…',{className:'workspace-description'}));
+      const value=kind==='aliases'&&ref===selected.config.alias?config.alias:(await api(`${path}/aliases/${enc(selected.config.alias)}`)).alias;
+      if(current!==selection)return;detail.replaceChildren();
+      const title=node('div',undefined,{className:'alias-panel-heading'}),identity=node('div');identity.append(node('p','SELECTED ALIAS',{className:'workspace-eyebrow'}),node('h3',`当前别名 · ${value.config.alias}`));
+      const actions=node('div',undefined,{className:'binding-actions'});actions.append(button('编辑别名权重',()=>aliasEditor(t,name,value)),button('查看别名 AgentBinding',async()=>{
+        const next=new URLSearchParams({kind:'aliases',ref:value.config.alias,tab:'bindings'});if(version)next.set('version_ref',version);
+        if(kind!=='aliases'||ref!==value.config.alias){location.hash=path+'?'+next;return;}query=next;history.replaceState(null,'','#'+path+'?'+next);await show('bindings');
+      }));title.append(identity,actions);detail.append(title,weights(value));
+      const meta=node('dl',undefined,{className:'alias-metadata'});for(const [key,val]of [['Revision',value.revision],['Seed',value.config.seed]])meta.append(node('dt',key),node('dd',val||'未提供'));detail.append(meta);
+    };
+    let first,selected;
+    await list(panel,`${path}/aliases`,'aliases',['别名','版本权重','操作'],v=>{
+      if(!first)first=v;if(kind==='aliases'&&ref===v.config.alias)selected=v;
+      const next=new URLSearchParams({kind:'aliases',ref:v.config.alias,tab:'aliases'});if(version)next.set('version_ref',version);
+      const identity=node('div',undefined,{className:'tenant-name'});identity.append(node('span','A',{className:'tenant-avatar'}),node('strong',v.config.alias));
+      const view=link((kind==='aliases'?ref===v.config.alias:first===v)?'当前选择':'查看详情',path+'?'+next);view.className='tenant-enter';return [identity,weights(v),view];
+    },q);
+    panel.append(detail);if(kind==='aliases'&&ref)await renderDetail(selected||{config:{alias:ref}});else if(first)await renderDetail(first);else{detail.className='template-empty';detail.append(node('span','◇'),node('h3','暂无别名'),node('p','创建别名后，即可配置版本权重并查看关联的 AgentBinding。'));}
+  });
+  loaders.set('bindings',async panel=>{
+    const bindingKind=['versions','aliases'].includes(query.get('binding_ref_kind'))?query.get('binding_ref_kind'):kind,bindingRef=query.get('binding_ref')??ref;
+    panel.className='tenant-panel binding-list-panel';panel.append(node('h2','引用下 Binding'));
+    const returnQuery=new URLSearchParams(query);returnQuery.set('tab','bindings');const returnPath=path+'?'+returnQuery,bindingQuery=new URLSearchParams({template:name,ref_kind:bindingKind,ref:bindingRef||''});
+    for(const key of ['binding_id','page_size'])if(query.has(key))bindingQuery.set(key,query.get(key));if(query.has('binding_page_token'))bindingQuery.set('page_token',query.get('binding_page_token'));
+    const form=node('form',undefined,{className:'tenant-filters binding-reference-filters'}),type=node('select',undefined,{name:'ref_kind'}),reference=node('input',undefined,{name:'ref',value:bindingRef||'',required:true,placeholder:'输入版本或别名名称'}),id=node('input',undefined,{name:'binding_id',value:query.get('binding_id')||'',placeholder:'可选：完整 Binding ID'});
+    for(const [value,title]of [['versions','版本'],['aliases','别名']])type.append(node('option',title,{value}));type.value=bindingKind;
+    for(const [title,input]of [['引用类型',type],['引用名称',reference],['Binding ID（可选）',id]]){const label=node('label',title);label.append(input);form.append(label);}form.append(node('button','查询',{type:'submit',className:'tenant-search'}));panel.append(form);
+    form.onsubmit=event=>{event.preventDefault();if(!reference.value.trim())return;const next=new URLSearchParams(query);next.set('tab','bindings');next.set('binding_ref_kind',type.value);next.set('binding_ref',reference.value.trim());next.delete('binding_page_token');if(id.value)next.set('binding_id',id.value);else next.delete('binding_id');location.hash=path+'?'+next;};if(!bindingRef)return;
+    const stateEpoch=epoch;let sequence,enqueue;
+    const reload=async()=>{if(epoch!==stateEpoch)return;loaded.delete('bindings');await show('bindings');};
+    await list(panel,`/tenants/${enc(t)}/bindings`,'bindings',['Binding','阶段','当前环境 current','次要环境 secondary','操作'],v=>{const current=listRequests.get(panel)?.sequence;if(current!==sequence){sequence=current;enqueue=bindingStateQueue(()=>epoch===stateEpoch&&listRequests.get(panel)?.sequence===current);}return bindingListRow(v,t,name,bindingKind,bindingRef,returnPath,enqueue,reload);},bindingQuery);
+  });
+  await show(active);
+}
+async function binding(t,name,kind,ref,id,parent=app,isClosed=()=>false){
+  const modal=parent!==app;
+  const section=title=>{const el=node('section');el.append(node('h2',title));parent.append(el);return el;};
+  if(!modal){
   app.className='tenant-page template-page template-detail binding-detail';document.title=`/${t}/模板${name}/Binding ${id}`;
   const back=link('返回模板详情',bindingReturn(t,name,kind,ref));back.className='template-back';app.append(back);
   const heading=node('div',undefined,{className:'tenant-heading'}),intro=node('div');
   intro.append(node('p','AGENT BINDING',{className:'workspace-eyebrow'}),node('h1',id),node('p',`模板 ${name} · ${kind==='aliases'?'别名':'版本'} ${ref}`,{className:'workspace-description'}));heading.append(intro,node('span',t,{className:'workspace-context'}));app.append(heading);
-  const path=`/tenants/${enc(t)}/bindings/${enc(name)}/${kind}/${enc(ref)}/${enc(id)}`,data=await api(path),b=data.binding;
-  const identity=section('Binding 摘要');identity.className='tenant-panel template-config';configurationFields({scope:b.scope,phase:b.phase,generation:b.generation},identity);
+  }
+  const path=`/tenants/${enc(t)}/bindings/${enc(name)}/${kind}/${enc(ref)}/${enc(id)}`,data=await api(path),b=data.binding;if(isClosed())return;
+  const identity=section('Binding 摘要');identity.className='tenant-panel';const summary=node('dl',undefined,{className:'binding-summary-grid'});for(const [title,value]of [['Binding ID',b.scope?.binding_id||id],['Template',b.scope?.template||name],['Phase',b.phase]])summary.append(node('dt',title),node('dd',value||'未知'));identity.append(summary);
   const environments=section('环境');environments.className='tenant-panel';const grid=node('div',undefined,{className:'binding-env-grid'});environments.append(grid);
-  const storage=section('文件（只读）');storage.className='tenant-panel';storage.append(node('p','按环境选择授权目录，浏览、预览和下载文件。所有路径均相对授权根目录。',{className:'workspace-description'}));
-  for(const slot of ['current','secondary']){
+  const storage=section('文件（只读）');storage.className='tenant-panel';
+  const storageTitle=node('div',undefined,{className:'binding-storage-title'}),fileLoads=[];
+  const refreshFiles=button('刷新',async()=>{
+    if(refreshFiles.disabled||isClosed())return;
+    refreshFiles.disabled=true;
+    try{await Promise.all(fileLoads.map(load=>load()));}
+    finally{refreshFiles.disabled=false;}
+  });
+  refreshFiles.disabled=true;
+  storageTitle.append(node('h2','文件（只读）'),refreshFiles);
+  storage.replaceChildren(storageTitle,node('p','按环境选择授权目录，浏览、预览和下载文件。所有路径均相对授权根目录。',{className:'workspace-description'}));
+  for(const slot of (modal?['current']:['current','secondary'])){
+    if(isClosed())return;
     const env=slot==='current'?b.current:b.secondary?.environment,area=node('div',undefined,{className:'binding-env-card'});grid.append(area);
     const title=node('div',undefined,{className:'binding-env-title'}),badge=node('span',env?'查询中':'—',{className:'tenant-badge'});title.append(node('h3',slot),badge);area.append(title);
     if(!env){area.append(node('p',slot==='secondary'?'未配置次要环境':'未配置当前环境',{className:'workspace-description'}));continue;}
@@ -305,8 +432,18 @@ async function binding(t,name,kind,ref,id){
       notice.textContent=status==='running'?'已运行，可连接 Execd PTY；无需恢复。':status==='paused'?'先显式恢复此环境，再连接终端。':status==='absent'?'环境不存在，不提供恢复或重建入口。':'状态未知或环境尚未就绪，请重新查询。';
     }catch(error){if(error.name==='AbortError')return;badge.textContent=error.kind==='environment_absent'?'absent':'unknown';notice.textContent=badge.textContent==='absent'?'环境不存在，不提供恢复或重建入口。':'环境状态查询失败，不代表环境不存在，请重新查询。';failure(errors,error);}finally{retry.disabled=false;}};
     await load();
-    const fileArea=node('div',undefined,{className:'binding-storage'});fileArea.append(node('h3',`${slot} · ${env.environment_id}`));storage.append(fileArea);await guarded(fileArea,()=>files(fileArea,path,context));
+    if(isClosed())return;
+    const fileArea=node('div',undefined,{className:'binding-storage'}),fileContent=node('div');
+    fileArea.append(node('h3',`${slot} · ${env.environment_id}`),fileContent);storage.append(fileArea);
+    const loadFiles=async()=>{
+      fileContent.replaceChildren();
+      await guarded(fileContent,()=>files(fileContent,path,context));
+    };
+    fileLoads.push(loadFiles);
+    await loadFiles();
   }
+  refreshFiles.disabled=fileLoads.length===0;
+  if(modal||isClosed())return;
   const main=section('危险操作');main.className='tenant-panel binding-danger-panel';main.append(node('p','需输入完整 Binding ID，提交当前 expected_generation。共享工作区数据不随 Binding 删除。',{className:'binding-env-notice'}));
   const remove=button('强制删除',()=>{if(confirmBindingDelete(id))return guarded(main,async()=>{await api(path,{method:'DELETE',body:JSON.stringify({expected_generation:b.generation})});location.hash=bindingReturn(t,name,kind,ref);});});remove.className='binding-danger';main.append(remove);
 }

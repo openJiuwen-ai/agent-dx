@@ -25,12 +25,65 @@ function harness(fetch){const nodes=new Map();const context=vm.createContext({No
   document:{querySelector(id){if(!nodes.has(id))nodes.set(id,new Element('div'));return nodes.get(id);},createElement(tag){return new Element(tag);},createTextNode(text){return text;}},
 });vm.runInContext(source(),context);return {context,app:nodes.get('#app'),run:code=>vm.runInContext(code,context)};}
 const response=value=>({ok:true,status:200,json:async()=>value});
+test('readonly configuration shows scalar fields before nested groups without reordering arrays',()=>{
+  const h=harness();h.app.replaceChildren();
+  h.run("readonlyConfiguration({template:{resources:{cpu:1},image:'img',mounts:[{target:'/first'},{target:'/second'}],init_timeout_seconds:30,version:'3',name:'demo'}},app)");
+  const labels=descendants(h.app).filter(n=>n.tagName==='label').map(n=>n.textContent);
+  assert.deepEqual(labels,['template','image','init_timeout_seconds','version','name','resources','cpu','mounts','0','target','1','target']);
+  assert.deepEqual(descendants(h.app).filter(n=>n.tagName==='input').map(n=>n.value),['img','30','3','demo','1','/first','/second']);
+});
+test('binding file refresh reloads the mount and replaces the file list',async()=>{
+  let loads=0;
+  const h=harness(async path=>{
+    if(path.includes('/files/mounts?'))return response({mounts:[{mount_id:`mount-${++loads}`,target:'/data',availability:'available'}]});
+    if(path.includes('/files?'))return response({entries:[{name:path.includes('mount-2')?'new.txt':'old.txt',kind:'file'}]});
+    if(path.includes('/environment/'))return response({environment:{status:'running'}});
+    return response({binding:{generation:'g',current:{version:'1',environment_id:'env'}}});
+  });
+  await h.run("bindingModal('wld','demo','aliases','production','id')");
+  const refresh=descendants(h.app).find(n=>n.tagName==='button'&&n.textContent==='刷新');
+  assert.ok(refresh);
+  await refresh.onclick();
+  assert.ok(descendants(h.app).some(n=>n.children.includes('new.txt')));
+  assert.ok(!descendants(h.app).some(n=>n.children.includes('old.txt')));
+});
+test('configuration uses readonly editor controls without editing actions',()=>{
+ const h=harness();h.app.replaceChildren();h.run("readonlyConfiguration({name:'demo',env:{KEY:'masked'},resources:{cpu:1000},enabled:true},app)");
+ const all=descendants(h.app);assert.ok(all.some(n=>n.tagName==='input'&&n.value==='demo'&&n.readOnly));assert.ok(all.some(n=>n.type==='checkbox'&&n.disabled));assert.equal(all.filter(n=>n.tagName==='button'||n.tagName==='table').length,0);
+});
+test('binding modal summary is concise and only current environment is rendered',async()=>{
+ const calls=[];const h=harness(async path=>{calls.push(path);return response(path.includes('/environment/')?{environment:{status:'running'}}:path.includes('/files/mounts')?{mounts:[]}:{binding:{scope:{binding_id:'id',template:'demo'},generation:'g',phase:'active',current:{version:'3',environment_id:'current-id'},secondary:{environment:{version:'2',environment_id:'secondary-id'}}}});});
+ await h.run("bindingModal('wld','demo','aliases','prod','id')");const all=descendants(h.app);assert.ok(all.some(n=>n.className==='binding-summary-grid'));assert.ok(!calls.some(p=>p.includes('/secondary')));assert.ok(!all.some(n=>n.textContent==='secondary'));assert.ok(!descendants(all.find(n=>n.className==='binding-summary-grid')).some(n=>n.tagName==='table'));
+});
+test('binding query submits explicit reference independently of workspace version',async()=>{
+ const calls=[];const h=harness(async path=>{calls.push(path);return response(path.includes('/versions?')?{versions:[{version:'3'}]}:path.includes('/bindings?')?{bindings:[],total:0}:{modules:{},template:{name:'demo',version:'3'}});});
+ await h.run("template('wld','demo',new URLSearchParams('kind=versions&ref=3&tab=bindings'))");
+ const all=descendants(h.app),kind=all.find(n=>n.name==='ref_kind'),ref=all.find(n=>n.name==='ref');assert.equal(kind.value,'versions');assert.equal(ref.value,'3');
+ kind.value='aliases';ref.value='production';const form=all.find(n=>n.className==='tenant-filters binding-reference-filters');await form.onsubmit({preventDefault(){}});
+ const q=new URLSearchParams(h.context.location.hash.split('?')[1]);assert.equal(q.get('binding_ref_kind'),'aliases');assert.equal(q.get('binding_ref'),'production');assert.equal(q.get('ref'),'3');
+});
+test('binding modal excludes danger operations and deletion requires exact identity and generation',async()=>{
+ let deleted;const h=harness(async(path,options)=>{if(options?.method==='DELETE'){deleted=JSON.parse(options.body);return response({});}return response({binding:{scope:{binding_id:'id'},generation:'g',phase:'active'}});});
+ await h.run("bindingModal('wld','demo','aliases','prod','id')");
+ const dialog=descendants(h.app).find(n=>n.tagName==='dialog');assert.ok(dialog.open);assert.ok(descendants(dialog).some(n=>n.textContent==='Binding 摘要'));assert.ok(!descendants(dialog).some(n=>n.textContent==='危险操作'));dialog.close();
+ await h.run("bindingDeleteModal('wld','demo','aliases','prod',{scope:{binding_id:'id'},generation:'g'},async()=>{})");
+ const remove=descendants(h.app).find(n=>n.textContent==='确认强制删除'),input=descendants(h.app).find(n=>n.ariaLabel==='确认 Binding ID');assert.equal(remove.disabled,true);input.value='wrong';input.oninput();assert.equal(remove.disabled,true);input.value='id';input.oninput();await remove.onclick();assert.equal(deleted.expected_generation,'g');
+});
 test('display name search submits the exact name with default dropdowns omitted',async()=>{
   const calls=[];const h=harness(async path=>{calls.push(path);return response({users:[],total:0,degraded:[]});});
   await h.run("userList('wld')");
   descendants(h.app).find(n=>n.name==='display_name').value='mock-digitalmate-01';
   await descendants(h.app).find(n=>n.className==='tenant-filters user-filters').onsubmit({preventDefault(){}});
   assert.equal(calls.at(-1),'/api/console/v1/tenants/wld/users?display_name=mock-digitalmate-01');
+  const form=descendants(h.app).find(n=>n.className==='tenant-filters user-filters');
+  assert.equal(descendants(form).filter(n=>n.tagName==='select').length,0);
+  const headers=descendants(h.app).filter(n=>n.tagName==='th').flatMap(descendants);
+  const provider=headers.find(n=>n.name==='provider'),status=headers.find(n=>n.name==='status');
+  provider.value='huawei';await provider.onchange();
+  status.value='active';await status.onchange();
+  assert.equal(calls.at(-1),'/api/console/v1/tenants/wld/users?display_name=mock-digitalmate-01&provider=huawei&status=active');
+  await descendants(form).find(n=>n.textContent==='重置').onclick();
+  assert.equal(calls.at(-1),'/api/console/v1/tenants/wld/users?');
 });
 test('user directory shows verified bindings as associated despite independent model degradation',async()=>{
   const h=harness(async path=>response(path.includes('/users?')?{users:[{user_id:'9b3074be-2fd9-49c3-a6af-9ea2bcad0b77',display_name:'mock-digitalmate-01',binding_state:'exists',has_binding:true,status:'active',key_state:'ready'}],total:1,degraded:['litellm']}:{modules:{business:true}}));
@@ -47,7 +100,7 @@ test('binding rows show identities and pin asynchronous status requests for both
       if(path.includes('/aliases?'))return response({aliases:[{config:{alias:'alias1'}}],total:1});
       return response({modules:{},template:{},alias:{config:{versions:[]}}});
     });
-    await h.run(`template('wld','digitalmate',new URLSearchParams('kind=${kind}&ref=${kind==='versions'?'3':'alias1'}'))`);
+    await h.run(`template('wld','digitalmate',new URLSearchParams('kind=${kind}&ref=${kind==='versions'?'3':'alias1'}&tab=bindings'))`);
     await new Promise(resolve=>setImmediate(resolve));
     const text=descendants(h.app).map(n=>n.textContent);
     for(const value of ['Binding','阶段','当前环境 current','次要环境 secondary','generation · 7','active','env-a','env-b','replace','running','paused'])assert.ok(text.includes(value),value);
@@ -81,15 +134,32 @@ test('template directory displays latest configuration summary and explicit unav
   assert.ok(all.some(n=>n.textContent==='jiuwen:1 · CPU 1000m · 内存 512 MiB · 服务 2 个'));
   assert.ok(all.some(n=>n.textContent==='摘要暂不可用'));
 });
-test('version detail alias tab links directly to the first alias detail',async()=>{
+test('version detail alias tab opens alias management with direct detail links',async()=>{
   const h=harness(async path=>{
     if(path.includes('/aliases?'))return response({aliases:[{config:{alias:'alias1'}}],total:1,next_page_token:null});
     if(path.includes('/versions?'))return response({versions:[{version:'3'}],total:1,next_page_token:null});
+    if(path.endsWith('/aliases/alias1'))return response({alias:{config:{alias:'alias1',versions:[]},revision:'r1'}});
     if(path.includes('/bindings?'))return response({bindings:[],total:0,next_page_token:null});
     return response({modules:{},template:{name:'digitalmate',version:'3'}});
   });
   await h.run("template('wld','digitalmate',new URLSearchParams('kind=versions&ref=3'))");
-  assert.equal(descendants(h.app).find(n=>n.tagName==='a'&&n.textContent==='别名').href,'#/tenants/wld/templates/digitalmate?kind=aliases&ref=alias1');
+  await descendants(h.app).find(n=>n.tagName==='button'&&n.textContent==='别名').onclick();
+  const target=descendants(h.app).find(n=>n.tagName==='a'&&n.textContent==='当前选择');
+  assert.equal(target.href,'#/tenants/wld/templates/digitalmate?kind=aliases&ref=alias1&tab=aliases&version_ref=3');
+});
+test('alias panel defaults to first alias while preserving selected version and binding context',async()=>{
+  const calls=[];const h=harness(async path=>{calls.push(path);return response(path.includes('/versions?')?{versions:[{version:'3'}]}:path.includes('/aliases?')?{aliases:[{config:{alias:'prod',versions:[{version:'1',weight:80},{version:'2',weight:20}]},revision:'r1'},{config:{alias:'stable',versions:[]},revision:'r2'}],total:2}:path.endsWith('/aliases/prod')?{alias:{config:{alias:'prod',seed:'seed',versions:[{version:'1',weight:80},{version:'2',weight:20}]},revision:'r1'}}:path.includes('/bindings?')?{bindings:[],total:0}:{modules:{},template:{name:'demo',version:'3'}});});
+  await h.run("template('wld','demo',new URLSearchParams('kind=versions&ref=3&tab=aliases'))");
+  const all=descendants(h.app);assert.ok(all.some(n=>n.textContent==='当前别名 · prod'));
+  assert.ok(all.some(n=>n.tagName==='h1'&&n.textContent==='demo · 3'));
+  assert.ok(all.some(n=>n.textContent==='v1 · 权重 80'));assert.ok(all.some(n=>n.textContent==='v2 · 权重 20'));
+  assert.ok(all.some(n=>n.className==='tenant-filters alias-filters'));
+  const details=all.find(n=>n.className==='alias-detail-card');assert.ok(details);assert.equal(descendants(details).filter(n=>n.tagName==='table').length,0);
+  await all.find(n=>n.textContent==='查看别名 AgentBinding').onclick();
+  assert.equal(h.context.location.hash,'/tenants/wld/templates/demo?kind=aliases&ref=prod&tab=bindings&version_ref=3');
+  await h.run("template('wld','demo',new URLSearchParams('kind=aliases&ref=prod&tab=bindings&version_ref=3'))");
+  assert.ok(calls.some(p=>p.includes('/bindings?')&&p.includes('ref_kind=aliases')&&p.includes('ref=prod')));
+  assert.ok(!calls.some(p=>p.endsWith('/versions/1')));
 });
 test('alias entry selects the first catalog alias and shows its binding and configuration',async()=>{
   const calls=[],replacements=[];
@@ -98,8 +168,10 @@ test('alias entry selects the first catalog alias and shows its binding and conf
   await h.run("template('wld','demo',new URLSearchParams('kind=aliases'))");
   assert.deepEqual(replacements,['#/tenants/wld/templates/demo?kind=aliases&ref=alias1']);
   assert.ok(calls.some(path=>path.endsWith('/aliases/alias1')));
+  await descendants(h.app).find(n=>n.textContent==='查看别名 AgentBinding').onclick();
   assert.ok(calls.some(path=>path.includes('/bindings?')&&path.includes('ref=alias1')));
   assert.ok(descendants(h.app).some(n=>n.textContent==='当前选择'));
+  await descendants(h.app).find(n=>n.tagName==='button'&&n.textContent==='配置').onclick();
   assert.ok(descendants(h.app).some(n=>n.textContent==='Key / Value 配置'));
 });
 test('empty alias catalog retains creation without selecting an alias',async()=>{
@@ -114,8 +186,9 @@ test('template entry selects the published latest version rather than the first 
   h.context.history={replaceState:(_state,_title,url)=>replacements.push(url)};
   await h.run("template('wld','demo',new URLSearchParams('kind=versions'))");
   assert.deepEqual(replacements,['#/tenants/wld/templates/demo?kind=versions&ref=12']);
+  await descendants(h.app).find(n=>n.tagName==='button'&&n.textContent==='AgentBinding').onclick();
   assert.ok(calls.some(path=>path.includes('/bindings?')&&path.includes('ref=12')));
-  assert.ok(descendants(h.app).some(n=>n.textContent==='Key / Value 配置'));
+  assert.ok(!descendants(h.app).some(n=>n.textContent==='Key / Value 配置'));
   assert.ok(!calls.some(path=>path.endsWith('/versions/1')));
 });
 test('explicit template version is preserved without querying the default latest version',async()=>{
@@ -124,6 +197,70 @@ test('explicit template version is preserved without querying the default latest
   await h.run("template('wld','demo',new URLSearchParams('kind=versions&ref=1'))");
   assert.ok(!calls.some(path=>path.endsWith('/templates/demo')));
   assert.ok(calls.some(path=>path.endsWith('/versions/1')));
+});
+test('version workspace defaults to configuration and offers all paginated versions',async()=>{
+  const calls=[];const h=harness(async path=>{calls.push(path);
+    if(path.endsWith('/templates/demo'))return response({template:{name:'demo',version:'12',auto_prepare_snapshot:true,snapshot_preparation:{status:'pending'}}});
+    if(path.includes('/versions?'))return response(path.includes('page_token=next')?{versions:[{version:'12'}],next_page_token:null}:{versions:[{version:'1'}],next_page_token:'next'});
+    if(path.includes('/aliases?'))return response({aliases:[],total:0});
+    if(path.includes('/bindings?'))return response({bindings:[],total:0});
+    return response({modules:{}});
+  });
+  await h.run("template('wld','demo',new URLSearchParams())");
+  const all=descendants(h.app),select=all.find(n=>n.tagName==='select'&&n.ariaLabel==='选中的版本');
+  assert.ok(select);assert.equal(select.value,'12');assert.deepEqual(select.children.map(n=>n.value),['1','12']);
+  assert.ok(all.some(n=>n.tagName==='h1'&&n.textContent==='demo · 12'));
+  assert.ok(all.some(n=>n.textContent==='版本概览'));
+  const golden=all.find(n=>n.type==='checkbox'&&n.role==='switch');assert.ok(golden);assert.equal(golden.checked,true);assert.ok(!golden.disabled);
+   assert.ok(all.some(n=>n.textContent==='准备中'));
+   const overview=all.find(n=>n.className==='version-overview-grid');
+   assert.equal(overview.children[0].textContent,'模板名');assert.equal(overview.children[1].textContent,'demo');
+   assert.equal(overview.children.length,4);
+  const panels=all.filter(n=>n.role==='tabpanel');assert.deepEqual(panels.map(n=>n.hidden),[false,true,true]);
+  assert.equal(calls.filter(p=>p.includes('/bindings?')).length,0);
+  const bindingTab=all.find(n=>n.tagName==='button'&&n.textContent==='AgentBinding');await bindingTab.onclick();
+  assert.deepEqual(panels.map(n=>n.hidden),[true,true,false]);assert.ok(calls.some(p=>p.includes('ref=12')));
+  select.value='1';select.onchange();assert.equal(h.context.location.hash,'/tenants/wld/templates/demo?kind=versions&ref=1&tab=config');
+});
+test('version switch clears binding filters and golden status never implies readiness',async()=>{
+   for(const [enabled,status,label]of [[false,undefined,null],[true,'ready','已就绪'],[true,'failed','准备失败']]){
+    const h=harness(async path=>response(path.includes('/versions?')?{versions:[{version:'3'},{version:'2'}]}:path.includes('/aliases?')?{aliases:[],total:0}:path.includes('/bindings?')?{bindings:[],total:0}:{modules:{},template:{name:'demo',version:'3',auto_prepare_snapshot:enabled,snapshot_preparation:status?{status}:undefined}}));
+    await h.run("template('wld','demo',new URLSearchParams('kind=versions&ref=3&tab=bindings&binding_id=old&binding_page_token=stale'))");
+     const all=descendants(h.app);assert.equal(all.find(n=>n.role==='switch').checked,enabled);if(label)assert.ok(all.some(n=>n.textContent===label));
+    const select=all.find(n=>n.ariaLabel==='选中的版本');select.value='2';select.onchange();
+    assert.equal(h.context.location.hash,'/tenants/wld/templates/demo?kind=versions&ref=2&tab=config');
+  }
+});
+test('version workspace surfaces empty catalogs and failed version pagination separately',async()=>{
+  const empty=harness(async()=>response({modules:{},versions:[]}));
+  await empty.run("template('wld','demo',new URLSearchParams('kind=versions&version=none'))");
+  assert.ok(descendants(empty.app).some(n=>n.textContent==='暂无版本'));
+  const broken=harness(async path=>path.includes('/versions?')?{ok:false,status:503,json:async()=>({error:{kind:'unavailable',message:'版本查询失败'}})}:response({modules:{},template:{name:'demo',version:'3'}}));
+  await assert.rejects(broken.run("template('wld','demo',new URLSearchParams())"),/版本查询失败/);
+});
+test('legacy version filter selects its version without reporting an empty catalog',async()=>{
+  const h=harness(async path=>response(path.includes('/versions?')?{versions:[{version:'2'}]}:{modules:{},template:{name:'demo',version:'2'}}));
+  await h.run("template('wld','demo',new URLSearchParams('kind=versions&version=2'))");
+  assert.ok(descendants(h.app).some(n=>n.tagName==='h1'&&n.textContent==='demo · 2'));
+  assert.ok(!descendants(h.app).some(n=>n.textContent==='暂无版本'));
+});
+test('alias filters preserve selected workspace version',async()=>{
+  const h=harness(async path=>response(path.includes('/versions?')?{versions:[{version:'3'}]}:path.includes('/aliases?')?{aliases:[],total:0}:path.endsWith('/aliases/prod')?{alias:{config:{alias:'prod',versions:[{version:'1',weight:100}]}}}:{modules:{},template:{name:'demo',version:'3'}}));
+  await h.run("template('wld','demo',new URLSearchParams('kind=aliases&ref=prod&version_ref=3'))");
+  const form=descendants(h.app).find(n=>n.tagName==='form'&&descendants(n).some(i=>i.name==='alias'));form.querySelector('input').value='prod';await form.onsubmit({preventDefault(){}});
+  assert.equal(new URLSearchParams(h.context.location.hash.split('?')[1]).get('version_ref'),'3');
+});
+test('repeated configuration activation shares an in-flight alias target load',async()=>{
+  const releases=[];let targetCalls=0;
+  const h=harness(path=>{
+    if(path.endsWith('/versions/2')){targetCalls++;return new Promise(resolve=>{releases.push(()=>resolve(response({template:{version:'2'}})));});}
+    return Promise.resolve(response(path.includes('/versions?')?{versions:[{version:'1'},{version:'2'}]}:path.includes('/aliases?')?{aliases:[],total:0}:path.endsWith('/aliases/prod')?{alias:{config:{alias:'prod',versions:[{version:'1'},{version:'2'}]}}}:{modules:{},template:{version:'1'}}));
+  });
+  await h.run("template('wld','demo',new URLSearchParams('kind=aliases&ref=prod'))");
+  const tab=descendants(h.app).find(n=>n.tagName==='button'&&n.textContent==='配置');
+  const first=tab.onclick();await new Promise(resolve=>setImmediate(resolve));const second=tab.onclick();
+  await new Promise(resolve=>setImmediate(resolve));releases.forEach(release=>release());await Promise.all([first,second]);assert.equal(targetCalls,1);
+  assert.equal(descendants(h.app).filter(n=>n.textContent==='目标版本 2').length,1);
 });
 test('user directory translates persisted model credential readiness',async()=>{
   const h=harness(async()=>response({users:['ready','pending','absent'].map((key_state,i)=>({user_id:'u'+i,key_state})),total:3,next_page_token:null}));h.app.replaceChildren();await h.run("userList('wld')");
@@ -236,7 +373,7 @@ test('binding detail uses workspace cards and two-column identity fields',async(
   h.app.replaceChildren();await h.run("binding('wld','digitalmate','versions','2','demo-v2')");
   assert.ok(h.app.className.includes('tenant-page'));
   assert.ok(descendants(h.app).some(n=>n.tagName==='h1'&&n.textContent==='demo-v2'));
-  assert.ok(descendants(h.app).some(n=>n.tagName==='table'));
+  assert.ok(descendants(h.app).some(n=>n.className==='binding-summary-grid'));
   assert.ok(descendants(h.app).filter(n=>n.tagName==='section').every(n=>n.className.includes('tenant-panel')));
 });
 test('alias creation and weight editing use one modal with cancel controls',()=>{
@@ -356,12 +493,11 @@ test('reference pages paginate server filters and restore binding return context
     if(url.pathname.endsWith('/bindings'))return response({bindings:[{scope:{binding_id:'full-id'}}],total:1,next_page_token:null});
     return response({template:{name:'app',version:'2',image:'image'}});
   });
-  await h.run("template('t','app',new URLSearchParams('kind=versions&ref=2&version=2&page_size=1'))");
-  const next=descendants(h.app).find(n=>n.tagName==='button'&&n.textContent==='下一页');assert.ok(next);
-  await next.onclick();
-  assert.ok(calls.some(path=>path.includes('/versions?')&&path.includes('page_token=cursor-2')&&path.includes('version=2')));
-  const detail=descendants(h.app).find(n=>n.tagName==='a'&&n.textContent==='查看详情 →'&&n.href.includes('/bindings/'));assert.ok(detail.href.includes('return='));
-  const back=new URLSearchParams(detail.href.split('?')[1]).get('return');assert.ok(back.includes('kind=versions'));assert.ok(back.includes('ref=2'));assert.ok(back.includes('version=2'));
+  await h.run("template('t','app',new URLSearchParams('kind=versions&ref=2&version=2&page_size=1&tab=bindings'))");
+  assert.deepEqual(descendants(h.app).find(n=>n.ariaLabel==='选中的版本').children.map(n=>n.value),['2','1']);
+  assert.ok(calls.some(path=>path.includes('/versions?')&&path.includes('page_token=cursor-2')));
+  const detail=descendants(h.app).find(n=>n.tagName==='button'&&n.textContent==='查看详情');assert.ok(detail);
+  const hash=h.context.location.hash;await detail.onclick();assert.equal(h.context.location.hash,hash);assert.ok(descendants(h.app).some(n=>n.tagName==='dialog'&&n.open));assert.ok(calls.some(path=>path.endsWith('/bindings/app/versions/2/full-id')));
 });
 test('configuration editor can add and remove array rows and dictionary entries',()=>{
   const h=harness();h.context.parent=new Element('section');
@@ -388,12 +524,81 @@ test('alias save carries original revision and seed while preserving multiple we
   await all.find(n=>n.tagName==='button'&&n.textContent==='保存权重').onclick();
   assert.equal(submitted.expected_revision,'r1');assert.equal(submitted.seed,'immutable');assert.deepEqual(submitted.versions,[{version:'1',weight:25},{version:'2',weight:75}]);
 });
-test('reference configuration follows bindings and creation action follows selected tab',async()=>{
+test('workspace shows overview before configuration and creation is based on selected version',async()=>{
   const h=harness(async path=>response(path.includes('/bindings?')?{bindings:[],total:0}:path.includes('/versions?')?{versions:[{version:'1'}],total:1}:{template:{name:'app',version:'1'}}));
   await h.run("template('t','app',new URLSearchParams('kind=versions&ref=1'))");
   const titles=descendants(h.app).filter(n=>n.tagName==='h2').map(n=>n.textContent);
-  assert.ok(titles.indexOf('引用下 Binding')<titles.indexOf('Key / Value 配置'));
-  assert.ok(descendants(h.app).some(n=>n.textContent==='创建版本'));assert.equal(descendants(h.app).some(n=>n.textContent==='创建别名'),false);
+  assert.equal(titles.at(-1),'版本概览');
+  assert.ok(descendants(h.app).some(n=>n.tagName==='input'&&n.readOnly&&n.value==='app'));
+  await descendants(h.app).find(n=>n.textContent==='根据本版本创建').onclick();
+  assert.ok(descendants(h.app).some(n=>n.textContent==='模板 app · 基于版本 1'));
+  assert.equal(descendants(h.app).some(n=>n.textContent==='创建别名'),false);
+});
+test('Golden toggles in place and uses the selected setting in a new version draft',async()=>{
+  const requests=[];
+  const template={name:'app',version:'3',image:`app@sha256:${'a'.repeat(64)}`};
+  const h=harness(async(path,options)=>{
+    if(options.method==='POST'){
+      requests.push(JSON.parse(options.body));
+      return response({template:{...template,version:'4'}});
+    }
+    return response(path.includes('/versions?')?{versions:[{version:'3'}],total:1}:{template});
+  });
+  await h.run("template('t','app',new URLSearchParams('kind=versions&ref=3'))");
+  const golden=descendants(h.app).find(n=>n.className==='golden-state');
+  const toggle=descendants(golden).find(n=>n.role==='switch');
+  const overview=descendants(h.app).find(n=>n.className==='version-overview-grid');
+  const [createdLabel,createdValue,goldenLabel,goldenValue]=overview.children;
+  const hash=h.context.location.hash;
+  assert.deepEqual([createdLabel.tagName,createdValue.tagName,goldenLabel.tagName,goldenValue.tagName],['dt','dd','dt','dd']);
+  assert.ok(descendants(goldenLabel).includes(toggle));
+  assert.ok(descendants(goldenLabel).some(n=>n.textContent==='Golden'));
+  assert.ok(!descendants(overview).some(n=>n.textContent==='已关闭'));
+  assert.ok(!toggle.disabled);
+  toggle.checked=true;toggle.onchange();
+  assert.ok(!descendants(overview).some(n=>n.textContent==='已开启'));
+  assert.ok(descendants(goldenValue).some(n=>n.textContent==='snapshot_preparation'));
+  assert.ok(descendants(goldenValue).some(n=>n.textContent==='未提供'));
+  assert.equal(h.context.location.hash,hash);
+  assert.ok(!descendants(h.app).some(n=>n.tagName==='dialog'));
+  toggle.checked=false;toggle.onchange();
+  assert.ok(!descendants(goldenValue).some(n=>n.textContent==='snapshot_preparation'));
+  toggle.checked=true;toggle.onchange();
+  descendants(h.app).find(n=>n.textContent==='根据本版本创建').onclick();
+  const dialog=descendants(h.app).find(n=>n.tagName==='dialog'&&n.open);
+  assert.ok(dialog);
+  assert.deepEqual(requests,[]);
+  assert.ok(descendants(dialog).some(n=>n.type==='checkbox'&&n.checked));
+  await descendants(dialog).find(n=>n.textContent==='发布不可变版本').onclick();
+  const {version,...draft}=template;
+  assert.deepEqual(requests,[{template:{...draft,auto_prepare_snapshot:true},source_version:version}]);
+});
+test('Golden shows snapshot preparation beside the switch only when enabled',async()=>{
+  for(const [enabled,preparation,expected] of [[false,undefined,null],[true,{status:'ready'},'已就绪'],[true,{status:'failed',reason:'snapshot unavailable'},'准备失败'],[true,undefined,'未提供']]){
+    const template={name:'app',version:'3',auto_prepare_snapshot:enabled,snapshot_preparation:preparation};
+    const h=harness(async path=>response(path.includes('/versions?')?{versions:[{version:'3'}],total:1}:{template}));
+    await h.run("template('t','app',new URLSearchParams('kind=versions&ref=3'))");
+    const overview=descendants(h.app).find(n=>n.className==='tenant-panel version-overview');
+    const golden=descendants(overview).find(n=>n.className==='version-overview-grid').children[3];
+    assert.equal(descendants(golden).some(n=>n.textContent==='snapshot_preparation'),enabled);
+    if(enabled)assert.ok(descendants(golden).some(n=>n.textContent===expected));
+    if(preparation?.reason)assert.ok(descendants(golden).some(n=>n.textContent===preparation.reason));
+    assert.ok(!descendants(overview).some(n=>n.textContent==='准备状态'));
+  }
+});
+test('version configuration displays snapshot preparation even when the API omits it',async()=>{
+  for(const preparation of [undefined,{status:'failed',reason:'snapshot unavailable'}]){
+    const template={name:'app',version:'3'};
+    if(preparation)template.snapshot_preparation=preparation;
+    const h=harness(async path=>response(path.includes('/versions?')?{versions:[{version:'3'}],total:1}:{template}));
+    await h.run("template('t','app',new URLSearchParams('kind=versions&ref=3&tab=config'))");
+    const panel=descendants(h.app).find(n=>n.role==='tabpanel'&&n.ariaLabel==='配置');
+    const label=descendants(panel).find(n=>n.tagName==='label'&&n.textContent==='snapshot_preparation');
+    assert.ok(label);
+    const fields=descendants(label.parent).filter(n=>n.tagName==='input');
+    assert.deepEqual(fields.map(n=>n.value),preparation?['failed','snapshot unavailable']:['未提供']);
+    assert.ok(fields.every(n=>n.readOnly));
+  }
 });
 test('binding back navigation restores only same tenant template workspace',async()=>{
   const h=harness(async()=>response({binding:{scope:{tenant:'t'},generation:'7'}}));
@@ -519,7 +724,7 @@ test('alias catalog links use the real nested AliasSnapshot config',async()=>{
   vm.runInContext(source(),context);
   await vm.runInContext("template('t','app',new URLSearchParams('kind=aliases'))",context);
   const all=[];const visit=node=>{if(node instanceof Element){all.push(node);node.children.forEach(visit);}};visit(nodes.get('#app'));
-  assert.ok(all.some(node=>node.tagName==='a'&&node.href.endsWith('ref=production')));
+  assert.ok(all.some(node=>node.tagName==='a'&&new URLSearchParams(node.href.split('?')[1]).get('ref')==='production'));
 });
 function terminalHarness(){
   const h=harness(),sockets=[],displays=[];
