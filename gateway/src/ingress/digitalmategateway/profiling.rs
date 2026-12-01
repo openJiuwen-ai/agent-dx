@@ -12,6 +12,7 @@ fn epoch_millis() -> u64 {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Off,
+    Connection,
     Summary,
     Trace,
 }
@@ -19,6 +20,7 @@ enum Mode {
 impl Mode {
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
+            Some("connection") => Self::Connection,
             Some("summary") => Self::Summary,
             Some("trace") => Self::Trace,
             _ => Self::Off,
@@ -28,9 +30,14 @@ impl Mode {
     fn label(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Connection => "connection",
             Self::Summary => "summary",
             Self::Trace => "trace",
         }
+    }
+
+    fn observes_frames(self) -> bool {
+        matches!(self, Self::Summary | Self::Trace)
     }
 }
 
@@ -72,7 +79,7 @@ impl ConnectionObservation {
     ) -> Option<crate::ingress::upgrade_observation::UpgradeObservation> {
         use crate::ingress::upgrade_observation::{ByteObserver, UpgradeObservation};
         use std::sync::{Arc, Mutex};
-        if self.mode == Mode::Off {
+        if !self.mode.observes_frames() {
             return None;
         }
         let connection_id = self.connection_id;
@@ -163,7 +170,11 @@ impl Stage<'_> {
             duration_ms = self.started.elapsed().as_secs_f64() * 1000.0,
             connection_elapsed_ms = self.observation.started.elapsed().as_secs_f64() * 1000.0,
             evidence_scope = "authorized_application_connection",
-            frame_observation = "passive_bounded_metadata",
+            frame_observation = if self.observation.mode.observes_frames() {
+                "passive_bounded_metadata"
+            } else {
+                "disabled_by_mode"
+            },
             "DigitalMate connection timing"
         );
     }
@@ -234,6 +245,36 @@ mod tests {
         assert_eq!(output.lines().count(), 1);
         assert!(output.contains("ended_without_observed_result"));
         assert!(output.contains("passive_bounded_metadata"));
+    }
+
+    #[test]
+    fn connection_mode_observes_handshake_without_wrapping_upgraded_io() {
+        let mode = Mode::parse(Some("connection"));
+        let output = captured(mode, true);
+        assert_eq!(output.lines().count(), 1);
+        assert!(output.contains("gateway.selection"));
+        assert!(output.contains("disabled_by_mode"));
+        let observation = ConnectionObservation {
+            mode,
+            connection_id: Uuid::new_v4(),
+            started: Instant::now(),
+        };
+        assert!(observation.upgrade_observation().is_none());
+        let mut response = http::Response::new(());
+        observation.annotate_response(&mut response);
+        assert_eq!(
+            response.headers()["x-digitalmate-observation-id"],
+            observation.connection_id.to_string()
+        );
+        for detailed in [Mode::Summary, Mode::Trace] {
+            assert!(ConnectionObservation {
+                mode: detailed,
+                connection_id: Uuid::new_v4(),
+                started: Instant::now(),
+            }
+            .upgrade_observation()
+            .is_some());
+        }
     }
 
     #[test]

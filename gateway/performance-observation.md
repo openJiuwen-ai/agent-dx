@@ -4,9 +4,19 @@ Integration partner: DigitalMate PR #3058 / RFC #2921, HTR-C9.
 Source baseline: agent-dx master d4a9cdc258105831a24cc0aa3e893aa50c723506.
 This is an opt-in performance capture, not a new execution or authentication path.
 
-Set DIGITALMATE_PROFILING_MODE to summary or trace on adx-ingress to enable it.
-Unset, off and invalid values disable it. Summary emits completed connection
-stages and per-message metadata; trace additionally emits stage starts.
+Set `DIGITALMATE_PROFILING_MODE` on the process serving the application ingress.
+
+| Mode | Connection stages | Per-message Gateway boundaries |
+| --- | --- | --- |
+| Unset, `off`, invalid | Disabled | Disabled |
+| `connection` | Completions | Disabled |
+| `summary` | Completions | Enabled |
+| `trace` | Starts and completions | Enabled |
+
+The `connection` mode includes the correlation header and emits timings once
+per connection. Upgraded I/O uses the original forwarding path without byte
+callbacks, frame decoders or per-message log writes. Modes are selected
+independently of the DigitalMate server and client settings.
 Non-DigitalMate application upgrades retain their original forwarding path.
 
 The authorized application entry places callbacks in local Request extensions,
