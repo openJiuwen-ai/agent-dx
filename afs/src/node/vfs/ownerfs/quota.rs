@@ -1,28 +1,28 @@
 //! OwnerFS workspace 磁盘硬配额内核封装（ext4 project quota）。
 //!
 //! 所有内核交互直接走 `ioctl(2)` / `quotactl(2)`（libc），不 shell 外部
-//! 命令。运行语义以穿刺实测报告为准
-//! （docs/development/ownerfs-workspace-disk-quota-spike-report.md）：
+//! 命令。运行语义：
 //!
 //! * 配额是硬限制：超过 limit 的写入先发生短写（write 返回部分字节），
 //!   再写入返回 `EDQUOT`。持有 `CAP_SYS_RESOURCE` 的进程（root 默认
-//!   持有）被内核 `ignore_hardlimit` 直接放行超限写入（穿刺 T0-1）。
+//!   持有）被内核 `ignore_hardlimit` 直接放行超限写入。
 //! * 目录必须携带 `FS_XFLAG_PROJINHERIT`，子文件/子目录才继承 projid。
-//! * 卷必须以 `prjquota` 挂载且 mkfs 启用 project 特性，否则
-//!   ioctl/quotactl 返回 `ENOTSUP` / `ESRCH` / `ENOTTY` —— 统一映射为
-//!   `IO_QUOTA_NOT_SUPPORTED`，其余 errno 映射为
-//!   `IO_QUOTA_UPDATE_FAILED`。
+//! * 卷必须以 `prjquota` 挂载且 mkfs 启用 project 特性。两者缺一的表现不同：
+//!   缺特性时 ioctl 直接 `ENOTSUP`；特性在但未挂 `prjquota` 时打标、设限额、
+//!   读回全部成功而内核不执行限制，只能靠挂载选项识别（见
+//!   `block_device_entry`）。这类环境错误统一映射为
+//!   `IO_QUOTA_NOT_SUPPORTED`，其余 errno 映射为 `IO_QUOTA_UPDATE_FAILED`。
 //! * quotactl(2) 的 special 参数必须是块设备路径（真机实证：传挂载点
 //!   等普通路径返回 `ENOTBLK`），因此统一先从 /proc/self/mountinfo
-//!   解析挂载源设备。
+//!   解析挂载源设备与挂载选项。
 //! * `if_dqblk` 限额字段以 1 KiB 块计（uapi `QIF_DQBLKSIZE`），须取整
 //!   转换；`Q_SETQUOTA` 只应用 `dqb_valid`（`QIF_BLIMITS`）标记的字段。
 //!
 //! projid 分配：`projid = PROJECT_ID_BASE + root_epoch - 1`。root_epoch
 //! 由 Meta 全局单调发放并持久化，因此每个 workspace 代际天然获得
 //! `[100000, 2^31)` 内唯一且单调的 projid；Meta 是 workspace →
-//! {projid, limit} 的 source of truth。projid 复用与回收属于里程碑 2 的
-//! 删除/对账流程，本模块只提供 `zero_limit` / `strip_project` 原语。
+//! {projid, limit} 的 source of truth。projid 永不复用，本模块只提供
+//! `zero_limit` / `strip_project` 原语。
 
 use afs_error::{Error, Result};
 use std::ffi::CString;
