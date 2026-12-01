@@ -19,6 +19,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         let deadline = std::time::Instant::now() + timeout;
         crate::node::call_deadline::within(deadline, || {
             self.run(
+                "afs.meta.v1.DfsMeta/RestoreFileChunk",
                 self.client()
                     .restore_file_chunk(afs_tracing::request_with_current_context(
                         afs_protocol::meta::RestoreDfsFileChunkRequest {
@@ -44,11 +45,14 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
             crate::node::metrics::read_timing::ReadDiagnosticStage::MetaLookup,
             || {
                 let reply = self
-                    .run(self.client().lookup(afs_protocol::meta::DfsLookupRequest {
-                        namespace_id: self.namespace_id.0.clone(),
-                        parent_inode_id: parent.0.clone(),
-                        name: name.to_vec(),
-                    }))?
+                    .run(
+                        "afs.meta.v1.DfsMeta/Lookup",
+                        self.client().lookup(afs_protocol::meta::DfsLookupRequest {
+                            namespace_id: self.namespace_id.0.clone(),
+                            parent_inode_id: parent.0.clone(),
+                            name: name.to_vec(),
+                        }),
+                    )?
                     .into_inner();
                 if !reply.found {
                     return Ok(None);
@@ -95,20 +99,23 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
             crate::node::metrics::read_timing::ReadDiagnosticStage::MetaCreate,
             || {
                 let reply = self
-                    .run(self.client().create(afs_protocol::meta::DfsCreateRequest {
-                        caller_id: self.node_id.clone(),
-                        operation_id: operation_id.0.clone(),
-                        namespace_id: self.namespace_id.0.clone(),
-                        parent_inode_id: parent.0.clone(),
-                        name: name.to_vec(),
-                        attributes: Some(wire_dfs_attributes(attributes)),
-                        owner_session_id: self.session_id.clone(),
-                        lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
-                        first_generation_operation_id:
-                            first_generation.map(|generation| generation.0.clone()),
-                        reader,
-                        caller: Some(wire_dfs_caller_context(caller)),
-                    }))?
+                    .run(
+                        "afs.meta.v1.DfsMeta/Create",
+                        self.client().create(afs_protocol::meta::DfsCreateRequest {
+                            caller_id: self.node_id.clone(),
+                            operation_id: operation_id.0.clone(),
+                            namespace_id: self.namespace_id.0.clone(),
+                            parent_inode_id: parent.0.clone(),
+                            name: name.to_vec(),
+                            attributes: Some(wire_dfs_attributes(attributes)),
+                            owner_session_id: self.session_id.clone(),
+                            lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
+                            first_generation_operation_id: first_generation
+                                .map(|generation| generation.0.clone()),
+                            reader,
+                            caller: Some(wire_dfs_caller_context(caller)),
+                        }),
+                    )?
                     .into_inner();
                 Ok((
                     domain_dfs_inode(required(reply.inode, "DfsCreate.inode")?)?,
@@ -128,15 +135,18 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         caller: crate::dfs::CallerContext,
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
-            .run(self.client().mkdir(afs_protocol::meta::DfsMkdirRequest {
-                caller_id: self.node_id.clone(),
-                operation_id: operation_id.0.clone(),
-                namespace_id: self.namespace_id.0.clone(),
-                parent_inode_id: parent.0.clone(),
-                name: name.to_vec(),
-                attributes: Some(wire_dfs_attributes(attributes)),
-                caller: Some(wire_dfs_caller_context(caller)),
-            }))?
+            .run(
+                "afs.meta.v1.DfsMeta/Mkdir",
+                self.client().mkdir(afs_protocol::meta::DfsMkdirRequest {
+                    caller_id: self.node_id.clone(),
+                    operation_id: operation_id.0.clone(),
+                    namespace_id: self.namespace_id.0.clone(),
+                    parent_inode_id: parent.0.clone(),
+                    name: name.to_vec(),
+                    attributes: Some(wire_dfs_attributes(attributes)),
+                    caller: Some(wire_dfs_caller_context(caller)),
+                }),
+            )?
             .into_inner();
         required(reply.inode, "DfsMkdir.inode").and_then(domain_dfs_inode)
     }
@@ -149,6 +159,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     ) -> afs_error::Result<crate::dfs::DirPage> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/ReadDir",
                 self.client()
                     .read_dir(afs_protocol::meta::DfsReadDirRequest {
                         namespace_id: self.namespace_id.0.clone(),
@@ -176,14 +187,17 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         caller: crate::dfs::CallerContext,
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
-            .run(self.client().unlink(afs_protocol::meta::DfsUnlinkRequest {
-                caller_id: self.node_id.clone(),
-                operation_id: operation_id.0.clone(),
-                namespace_id: self.namespace_id.0.clone(),
-                parent_inode_id: parent.0.clone(),
-                name: name.to_vec(),
-                caller: Some(wire_dfs_caller_context(caller)),
-            }))?
+            .run(
+                "afs.meta.v1.DfsMeta/Unlink",
+                self.client().unlink(afs_protocol::meta::DfsUnlinkRequest {
+                    caller_id: self.node_id.clone(),
+                    operation_id: operation_id.0.clone(),
+                    namespace_id: self.namespace_id.0.clone(),
+                    parent_inode_id: parent.0.clone(),
+                    name: name.to_vec(),
+                    caller: Some(wire_dfs_caller_context(caller)),
+                }),
+            )?
             .into_inner();
         required(reply.inode, "DfsUnlink.inode").and_then(domain_dfs_inode)
     }
@@ -196,14 +210,17 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         caller: crate::dfs::CallerContext,
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
-            .run(self.client().rmdir(afs_protocol::meta::DfsRmdirRequest {
-                caller_id: self.node_id.clone(),
-                operation_id: operation_id.0.clone(),
-                namespace_id: self.namespace_id.0.clone(),
-                parent_inode_id: parent.0.clone(),
-                name: name.to_vec(),
-                caller: Some(wire_dfs_caller_context(caller)),
-            }))?
+            .run(
+                "afs.meta.v1.DfsMeta/Rmdir",
+                self.client().rmdir(afs_protocol::meta::DfsRmdirRequest {
+                    caller_id: self.node_id.clone(),
+                    operation_id: operation_id.0.clone(),
+                    namespace_id: self.namespace_id.0.clone(),
+                    parent_inode_id: parent.0.clone(),
+                    name: name.to_vec(),
+                    caller: Some(wire_dfs_caller_context(caller)),
+                }),
+            )?
             .into_inner();
         required(reply.inode, "DfsRmdir.inode").and_then(domain_dfs_inode)
     }
@@ -223,17 +240,20 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
             crate::dfs::RenameMode::Replace => afs_protocol::meta::DfsRenameMode::Replace,
         };
         let reply = self
-            .run(self.client().rename(afs_protocol::meta::DfsRenameRequest {
-                caller_id: self.node_id.clone(),
-                operation_id: operation_id.0.clone(),
-                namespace_id: self.namespace_id.0.clone(),
-                old_parent_inode_id: old_parent.0.clone(),
-                old_name: old_name.to_vec(),
-                new_parent_inode_id: new_parent.0.clone(),
-                new_name: new_name.to_vec(),
-                mode: mode as i32,
-                caller: Some(wire_dfs_caller_context(caller)),
-            }))?
+            .run(
+                "afs.meta.v1.DfsMeta/Rename",
+                self.client().rename(afs_protocol::meta::DfsRenameRequest {
+                    caller_id: self.node_id.clone(),
+                    operation_id: operation_id.0.clone(),
+                    namespace_id: self.namespace_id.0.clone(),
+                    old_parent_inode_id: old_parent.0.clone(),
+                    old_name: old_name.to_vec(),
+                    new_parent_inode_id: new_parent.0.clone(),
+                    new_name: new_name.to_vec(),
+                    mode: mode as i32,
+                    caller: Some(wire_dfs_caller_context(caller)),
+                }),
+            )?
             .into_inner();
         Ok(crate::dfs::RenameOutcome {
             inode: domain_dfs_inode(required(reply.inode, "DfsRename.inode")?)?,
@@ -251,16 +271,19 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         caller: crate::dfs::CallerContext,
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
-            .run(self.client().link(afs_protocol::meta::DfsLinkRequest {
-                caller_id: self.node_id.clone(),
-                operation_id: operation_id.0.clone(),
-                namespace_id: self.namespace_id.0.clone(),
-                existing_inode_id: inode_id.0.clone(),
-                expected_inode_revision,
-                parent_inode_id: parent.0.clone(),
-                name: name.to_vec(),
-                caller: Some(wire_dfs_caller_context(caller)),
-            }))?
+            .run(
+                "afs.meta.v1.DfsMeta/Link",
+                self.client().link(afs_protocol::meta::DfsLinkRequest {
+                    caller_id: self.node_id.clone(),
+                    operation_id: operation_id.0.clone(),
+                    namespace_id: self.namespace_id.0.clone(),
+                    existing_inode_id: inode_id.0.clone(),
+                    expected_inode_revision,
+                    parent_inode_id: parent.0.clone(),
+                    name: name.to_vec(),
+                    caller: Some(wire_dfs_caller_context(caller)),
+                }),
+            )?
             .into_inner();
         required(reply.inode, "DfsLink.inode").and_then(domain_dfs_inode)
     }
@@ -271,6 +294,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/Symlink",
                 self.client()
                     .symlink(afs_protocol::meta::DfsSymlinkRequest {
                         caller_id: request.caller_id,
@@ -292,16 +316,19 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         request: crate::dfs::MknodRequest,
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
-            .run(self.client().mknod(afs_protocol::meta::DfsMknodRequest {
-                caller_id: request.caller_id,
-                operation_id: request.operation_id.0,
-                namespace_id: request.namespace_id.0,
-                parent_inode_id: request.parent_inode_id.0,
-                name: request.name,
-                special_node: Some(wire_dfs_special_node(request.kind)),
-                attributes: Some(wire_dfs_attributes(request.attributes)),
-                caller: Some(wire_dfs_caller_context(request.caller)),
-            }))?
+            .run(
+                "afs.meta.v1.DfsMeta/Mknod",
+                self.client().mknod(afs_protocol::meta::DfsMknodRequest {
+                    caller_id: request.caller_id,
+                    operation_id: request.operation_id.0,
+                    namespace_id: request.namespace_id.0,
+                    parent_inode_id: request.parent_inode_id.0,
+                    name: request.name,
+                    special_node: Some(wire_dfs_special_node(request.kind)),
+                    attributes: Some(wire_dfs_attributes(request.attributes)),
+                    caller: Some(wire_dfs_caller_context(request.caller)),
+                }),
+            )?
             .into_inner();
         required(reply.inode, "DfsMknod.inode").and_then(domain_dfs_inode)
     }
@@ -309,6 +336,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     fn read_link(&self, request: crate::dfs::ReadLinkRequest) -> afs_error::Result<Vec<u8>> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/ReadLink",
                 self.client()
                     .read_link(afs_protocol::meta::DfsReadLinkRequest {
                         namespace_id: request.namespace_id.0,
@@ -328,6 +356,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
             || {
                 let reply = self
                     .run(
+                        "afs.meta.v1.DfsMeta/OpenWrite",
                         self.client()
                             .open_write(afs_protocol::meta::OpenDfsWriteRequest {
                                 caller_id: self.node_id.clone(),
@@ -351,15 +380,18 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         inode_id: &crate::dfs::InodeId,
     ) -> afs_error::Result<(crate::dfs::InodeRecord, crate::dfs::WriteLease)> {
         let reply = self
-            .run(self.client().resolve_lock_authority(
-                afs_protocol::meta::ResolveDfsLockAuthorityRequest {
-                    caller_id: self.node_id.clone(),
-                    owner_session_id: self.session_id.clone(),
-                    operation_id: self.request_id(),
-                    inode_id: inode_id.0.clone(),
-                    lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
-                },
-            ))?
+            .run(
+                "afs.meta.v1.DfsMeta/ResolveLockAuthority",
+                self.client().resolve_lock_authority(
+                    afs_protocol::meta::ResolveDfsLockAuthorityRequest {
+                        caller_id: self.node_id.clone(),
+                        owner_session_id: self.session_id.clone(),
+                        operation_id: self.request_id(),
+                        inode_id: inode_id.0.clone(),
+                        lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
+                    },
+                ),
+            )?
             .into_inner();
         Ok((
             domain_dfs_inode(required(reply.inode, "ResolveLockAuthority.inode")?)?,
@@ -390,6 +422,60 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         self.resolve_dfs_write_authority(inode_id, crate::dfs::DFS_WRITE_LEASE_SECONDS)
     }
 
+    fn write_reader_capability(&self) -> Option<u64> {
+        self.registration
+            .get()?
+            .upgrade()?
+            .write_reader_capability()
+    }
+
+    fn resolve_write_with_reader(
+        &self,
+        reader: u64,
+        inode_id: &crate::dfs::InodeId,
+        name: Option<(&crate::dfs::InodeId, &[u8])>,
+        shared: bool,
+    ) -> afs_error::Result<Option<(crate::node::vfs::dfs::OpenedForRead, crate::dfs::WriteLease)>>
+    {
+        let attempt_id = self.request_id();
+        let reply = self.run(
+            "afs.meta.v1.DfsMeta/ResolveWriteAuthority",
+            self.client().resolve_write_authority(
+                afs_protocol::meta::ResolveDfsWriteAuthorityRequest {
+                    caller_id: self.node_id.clone(),
+                    owner_session_id: self.session_id.clone(),
+                    operation_id: attempt_id.clone(),
+                    inode_id: inode_id.0.clone(),
+                    lease_seconds: 0,
+                    reader: Some(afs_protocol::meta::DfsWriteReaderRequest {
+                        reader,
+                        name_check: name.is_some(),
+                        namespace_id: self.namespace_id.0.clone(),
+                        parent_inode_id: name.map(|(p, _)| p.0.clone()).unwrap_or_default(),
+                        name: name.map(|(_, n)| n.to_vec()).unwrap_or_default(),
+                        share_read_cache: shared,
+                        attempt_id: attempt_id.clone(),
+                        acquire_lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
+                    }),
+                },
+            ),
+        );
+        match reply {
+            Ok(reply) => decode_write_reader(reply.into_inner(), inode_id, reader, &attempt_id),
+            // An old Meta interpreted the zero duration as observe-only. Without
+            // a live lease it returns unavailable, with no side effect.
+            Err(error)
+                if matches!(
+                    error.code(),
+                    afs_error::NODE_VFS_UNAVAILABLE | afs_error::NODE_VFS_UNIMPLEMENTED
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn observe_write_authority(
         &self,
         inode_id: &crate::dfs::InodeId,
@@ -408,15 +494,18 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
             crate::node::metrics::read_timing::ReadDiagnosticStage::MetaRenewWriteLease,
             || {
                 let reply = self
-                    .run(self.client().renew_write_lease(
-                        afs_protocol::meta::RenewDfsWriteLeaseRequest {
-                            caller_id: self.node_id.clone(),
-                            owner_session_id: self.session_id.clone(),
-                            operation_id: self.request_id(),
-                            current_lease: Some(wire_dfs_write_lease(lease)),
-                            lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
-                        },
-                    ))?
+                    .run(
+                        "afs.meta.v1.DfsMeta/RenewWriteLease",
+                        self.client().renew_write_lease(
+                            afs_protocol::meta::RenewDfsWriteLeaseRequest {
+                                caller_id: self.node_id.clone(),
+                                owner_session_id: self.session_id.clone(),
+                                operation_id: self.request_id(),
+                                current_lease: Some(wire_dfs_write_lease(lease)),
+                                lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
+                            },
+                        ),
+                    )?
                     .into_inner();
                 Ok(domain_dfs_write_lease(required(
                     reply.write_lease,
@@ -432,14 +521,17 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         leases: &[crate::dfs::WriteLease],
     ) -> afs_error::Result<u64> {
         let reply = self
-            .run(self.client().release_write_leases(
-                afs_protocol::meta::ReleaseDfsWriteLeasesRequest {
-                    caller_id: self.node_id.clone(),
-                    owner_session_id: self.session_id.clone(),
-                    operation_id: operation.0.clone(),
-                    leases: leases.iter().cloned().map(wire_dfs_write_lease).collect(),
-                },
-            ))?
+            .run(
+                "afs.meta.v1.DfsMeta/ReleaseWriteLeases",
+                self.client().release_write_leases(
+                    afs_protocol::meta::ReleaseDfsWriteLeasesRequest {
+                        caller_id: self.node_id.clone(),
+                        owner_session_id: self.session_id.clone(),
+                        operation_id: operation.0.clone(),
+                        leases: leases.iter().cloned().map(wire_dfs_write_lease).collect(),
+                    },
+                ),
+            )?
             .into_inner();
         Ok(reply.released)
     }
@@ -454,6 +546,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
                 self.record_read_rpc("get_inode");
                 let reply = self
                     .run(
+                        "afs.meta.v1.DfsMeta/GetInode",
                         self.client()
                             .get_inode(afs_tracing::request_with_current_context(
                                 afs_protocol::meta::GetDfsInodeRequest {
@@ -478,23 +571,26 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
             crate::node::metrics::read_timing::ReadDiagnosticStage::MetaGetInode,
             || {
                 self.record_read_rpc("open_file_read");
-                let reply =
-                    self.run(self.client().open_file_read(
-                        afs_tracing::request_with_current_context(
-                            afs_protocol::meta::DfsOpenFileReadRequest {
-                                node_id: self.node_id.clone(),
-                                session_id: self.session_id.clone(),
-                                reader,
-                                inode_id: inode_id.0.clone(),
-                                name_check: name.is_some(),
-                                namespace_id: self.namespace_id.0.clone(),
-                                parent_inode_id:
-                                    name.map(|(parent, _)| parent.0.clone()).unwrap_or_default(),
-                                name: name.map(|(_, name)| name.to_vec()).unwrap_or_default(),
-                                share_read_cache,
-                            },
-                        ),
-                    ))?
+                let reply = self
+                    .run(
+                        "afs.meta.v1.DfsMeta/OpenFileRead",
+                        self.client()
+                            .open_file_read(afs_tracing::request_with_current_context(
+                                afs_protocol::meta::DfsOpenFileReadRequest {
+                                    node_id: self.node_id.clone(),
+                                    session_id: self.session_id.clone(),
+                                    reader,
+                                    inode_id: inode_id.0.clone(),
+                                    name_check: name.is_some(),
+                                    namespace_id: self.namespace_id.0.clone(),
+                                    parent_inode_id: name
+                                        .map(|(parent, _)| parent.0.clone())
+                                        .unwrap_or_default(),
+                                    name: name.map(|(_, name)| name.to_vec()).unwrap_or_default(),
+                                    share_read_cache,
+                                },
+                            )),
+                    )?
                     .into_inner();
                 Ok(crate::node::vfs::dfs::OpenedForRead {
                     inode: reply.inode.map(domain_dfs_inode).transpose()?,
@@ -515,6 +611,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     > {
         Box::pin(async move {
             self.record_read_rpc("get_file_version");
+            let _duration = self.call_timer("afs.meta.v1.DfsMeta/GetFileVersion");
             let mut client = self.client();
             let reply = tokio::time::timeout(
                 self.timeout,
@@ -549,13 +646,15 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
             || {
                 self.record_read_rpc("get_file_version");
                 let reply = self
-                    .run(self.client().get_file_version(
-                        afs_tracing::request_with_current_context(
-                            afs_protocol::meta::GetFileVersionRequest {
-                                version_id: version_id.0.clone(),
-                            },
-                        ),
-                    ))?
+                    .run(
+                        "afs.meta.v1.DfsMeta/GetFileVersion",
+                        self.client()
+                            .get_file_version(afs_tracing::request_with_current_context(
+                                afs_protocol::meta::GetFileVersionRequest {
+                                    version_id: version_id.0.clone(),
+                                },
+                            )),
+                    )?
                     .into_inner();
                 Ok((
                     domain_dfs_version(required(reply.version, "GetFileVersion.version")?),
@@ -574,6 +673,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
             || {
                 let reply = self
                     .run(
+                        "afs.meta.v1.DfsMeta/SyncInodeMetadata",
                         self.client().sync_inode_metadata(
                             afs_protocol::meta::SyncDfsInodeMetadataRequest {
                                 caller_id: self.node_id.clone(),
@@ -599,16 +699,19 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         request: crate::dfs::SetInodeAttrRequest,
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
-            .run(self.client().set_inode_attributes(
-                afs_protocol::meta::DfsSetInodeAttributesRequest {
-                    caller_id: request.caller_id,
-                    operation_id: request.operation_id.0,
-                    caller: Some(wire_dfs_caller_context(request.caller)),
-                    inode_id: request.inode_id.0,
-                    expected_inode_revision: request.expected_inode_revision,
-                    update: Some(wire_dfs_attr_update(request.update)),
-                },
-            ))?
+            .run(
+                "afs.meta.v1.DfsMeta/SetInodeAttributes",
+                self.client().set_inode_attributes(
+                    afs_protocol::meta::DfsSetInodeAttributesRequest {
+                        caller_id: request.caller_id,
+                        operation_id: request.operation_id.0,
+                        caller: Some(wire_dfs_caller_context(request.caller)),
+                        inode_id: request.inode_id.0,
+                        expected_inode_revision: request.expected_inode_revision,
+                        update: Some(wire_dfs_attr_update(request.update)),
+                    },
+                ),
+            )?
             .into_inner();
         required(reply.inode, "SetInodeAttributes.inode").and_then(domain_dfs_inode)
     }
@@ -616,6 +719,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     fn get_xattr(&self, request: crate::dfs::GetXattrRequest) -> afs_error::Result<Vec<u8>> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/GetXattr",
                 self.client()
                     .get_xattr(afs_protocol::meta::DfsGetXattrRequest {
                         caller: Some(wire_dfs_caller_context(request.caller)),
@@ -630,6 +734,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     fn list_xattr(&self, request: crate::dfs::ListXattrRequest) -> afs_error::Result<Vec<Vec<u8>>> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/ListXattr",
                 self.client()
                     .list_xattr(afs_protocol::meta::DfsListXattrRequest {
                         caller: Some(wire_dfs_caller_context(request.caller)),
@@ -644,19 +749,21 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         &self,
         request: crate::dfs::BindLazySourceRequest,
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
-        let reply =
-            self.run(self.client().bind_lazy_source(
-                afs_protocol::meta::DfsBindLazySourceRequest {
-                    caller_id: request.caller_id,
-                    caller_session_id: request.caller_session_id,
-                    operation_id: request.operation_id.0,
-                    inode_id: request.inode_id.0,
-                    expected_inode_revision: request.expected_inode_revision,
-                    length: request.source.length,
-                    kind: request.source.binding.kind,
-                    binding: request.source.binding.payload,
-                },
-            ))?
+        let reply = self
+            .run(
+                "afs.meta.v1.DfsMeta/BindLazySource",
+                self.client()
+                    .bind_lazy_source(afs_protocol::meta::DfsBindLazySourceRequest {
+                        caller_id: request.caller_id,
+                        caller_session_id: request.caller_session_id,
+                        operation_id: request.operation_id.0,
+                        inode_id: request.inode_id.0,
+                        expected_inode_revision: request.expected_inode_revision,
+                        length: request.source.length,
+                        kind: request.source.binding.kind,
+                        binding: request.source.binding.payload,
+                    }),
+            )?
             .into_inner();
         required(reply.inode, "BindLazySource.inode").and_then(domain_dfs_inode)
     }
@@ -672,6 +779,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         };
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/SetXattr",
                 self.client()
                     .set_xattr(afs_protocol::meta::DfsSetXattrRequest {
                         caller_id: request.caller_id,
@@ -694,6 +802,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/RemoveXattr",
                 self.client()
                     .remove_xattr(afs_protocol::meta::DfsRemoveXattrRequest {
                         caller_id: request.caller_id,
@@ -715,13 +824,15 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         self.read_diagnostic(
             crate::node::metrics::read_timing::ReadDiagnosticStage::MetaLookupNodeLocation,
             || {
-                let reply =
-                    self.run(self.root_client().lookup_node(
-                        afs_protocol::meta::LookupNodeRequest {
-                            request_id: self.request_id(),
-                            node_id: node_id.to_owned(),
-                        },
-                    ))?
+                let reply = self
+                    .run(
+                        "afs.meta.v1.Meta/LookupNode",
+                        self.root_client()
+                            .lookup_node(afs_protocol::meta::LookupNodeRequest {
+                                request_id: self.request_id(),
+                                node_id: node_id.to_owned(),
+                            }),
+                    )?
                     .into_inner();
                 if !reply.found {
                     return Ok(None);
@@ -749,13 +860,15 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
         node_id: String,
     ) -> crate::node::read::admission::ReadFuture<'_, Option<String>> {
         Box::pin(async move {
-            let reply =
-                self.run_async(self.root_client().lookup_node(
-                    afs_protocol::meta::LookupNodeRequest {
-                        request_id: self.request_id(),
-                        node_id,
-                    },
-                ))
+            let reply = self
+                .run_async(
+                    "afs.meta.v1.Meta/LookupNode",
+                    self.root_client()
+                        .lookup_node(afs_protocol::meta::LookupNodeRequest {
+                            request_id: self.request_id(),
+                            node_id,
+                        }),
+                )
                 .await?
                 .into_inner();
             if !reply.found {
@@ -778,6 +891,7 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     ) -> afs_error::Result<crate::dfs::InodeRecord> {
         let reply = self
             .run(
+                "afs.meta.v1.DfsMeta/CommitFileVersion",
                 self.client()
                     .commit_file_version(afs_tracing::request_with_current_context(
                         afs_protocol::meta::CommitFileVersionRequest {
@@ -815,6 +929,41 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
 }
 
 #[cfg(feature = "dfs")]
+fn decode_write_reader(
+    reply: afs_protocol::meta::ResolveDfsWriteAuthorityReply,
+    inode_id: &crate::dfs::InodeId,
+    reader: u64,
+    attempt_id: &str,
+) -> afs_error::Result<Option<(crate::node::vfs::dfs::OpenedForRead, crate::dfs::WriteLease)>> {
+    let Some(proof) = reply.reader.filter(|p| {
+        p.registered && p.reader == reader && p.attempt_id == attempt_id && p.inode_id == inode_id.0
+    }) else {
+        return Ok(None);
+    };
+    let (Some(term), Some(inode), Some(lease)) = (proof.meta_term, reply.inode, reply.write_lease)
+    else {
+        return Ok(None);
+    };
+    if inode.inode_id != inode_id.0
+        || lease.inode_id != inode_id.0
+        || inode.head_version_id != proof.head_version_id
+    {
+        return Ok(None);
+    }
+    let inode = domain_dfs_inode(inode)?;
+    let lease = domain_dfs_write_lease(lease);
+    Ok(Some((
+        crate::node::vfs::dfs::OpenedForRead {
+            inode: Some(inode),
+            registered: true,
+            meta_term: term,
+            writer_elsewhere: false,
+        },
+        lease,
+    )))
+}
+
+#[cfg(feature = "dfs")]
 impl GrpcDfsMeta {
     fn resolve_dfs_write_authority(
         &self,
@@ -830,15 +979,19 @@ impl GrpcDfsMeta {
             );
             let result = async {
                 let reply = self
-                    .run_async(self.client().resolve_write_authority(
-                        afs_protocol::meta::ResolveDfsWriteAuthorityRequest {
-                            caller_id: self.node_id.clone(),
-                            owner_session_id: self.session_id.clone(),
-                            operation_id: self.request_id(),
-                            inode_id: inode_id.0,
-                            lease_seconds,
-                        },
-                    ))
+                    .run_async(
+                        "afs.meta.v1.DfsMeta/ResolveWriteAuthority",
+                        self.client().resolve_write_authority(
+                            afs_protocol::meta::ResolveDfsWriteAuthorityRequest {
+                                reader: None,
+                                caller_id: self.node_id.clone(),
+                                owner_session_id: self.session_id.clone(),
+                                operation_id: self.request_id(),
+                                inode_id: inode_id.0,
+                                lease_seconds,
+                            },
+                        ),
+                    )
                     .await?
                     .into_inner();
                 Ok((
@@ -855,5 +1008,101 @@ impl GrpcDfsMeta {
             }
             result
         })
+    }
+}
+
+#[cfg(all(test, feature = "dfs"))]
+mod write_reader_reply_tests {
+    use super::decode_write_reader;
+    use afs_protocol::meta as wire;
+    use prost::Message;
+
+    // Exactly the two fields generated for an old Meta. Its valid write
+    // authority alone cannot be evidence of a read registration.
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyReply {
+        #[prost(message, optional, tag = "1")]
+        inode: Option<wire::DfsInodeRecord>,
+        #[prost(message, optional, tag = "2")]
+        write_lease: Option<wire::DfsWriteLease>,
+    }
+
+    #[test]
+    fn rw_open_wire_missing_reader_must_fall_back() {
+        let inode = crate::dfs::InodeId::new("file");
+        let old = LegacyReply {
+            inode: Some(wire::DfsInodeRecord {
+                namespace_id: "default".into(),
+                inode_id: inode.0.clone(),
+                head_version_id: "v7".into(),
+                kind: wire::DfsInodeKind::Regular as i32,
+                attributes: Some(wire::DfsInodeAttributes {
+                    nlink: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            write_lease: Some(wire::DfsWriteLease {
+                inode_id: inode.0.clone(),
+                owner_node_id: "node-a".into(),
+                owner_session_id: "session-a".into(),
+                lease_epoch: 1,
+                expires_at_unix_ms: u64::MAX,
+            }),
+        };
+        let legacy =
+            wire::ResolveDfsWriteAuthorityReply::decode(old.encode_to_vec().as_slice()).unwrap();
+        let decode = |reply| decode_write_reader(reply, &inode, 42, "try-1");
+        assert!(decode(legacy.clone()).unwrap().is_none());
+        let registered = wire::DfsWriteReaderResult {
+            registered: true,
+            meta_term: Some(7),
+            inode_id: inode.0.clone(),
+            head_version_id: "v7".into(),
+            reader: 42,
+            attempt_id: "try-1".into(),
+        };
+        let with_reader = |reader| wire::ResolveDfsWriteAuthorityReply {
+            reader: Some(reader),
+            ..legacy.clone()
+        };
+        let (pin, _) = decode(with_reader(registered.clone())).unwrap().unwrap();
+        assert!(pin.registered && pin.meta_term == 7);
+        assert_eq!(
+            pin.inode.unwrap().head_version,
+            Some(crate::dfs::FileVersionId::new("v7"))
+        );
+        for invalid in [
+            wire::DfsWriteReaderResult {
+                registered: false,
+                ..registered.clone()
+            },
+            wire::DfsWriteReaderResult {
+                meta_term: None,
+                ..registered.clone()
+            },
+        ] {
+            assert!(decode(with_reader(invalid)).unwrap().is_none());
+        }
+        for mismatch in [
+            wire::DfsWriteReaderResult {
+                reader: 41,
+                ..registered.clone()
+            },
+            wire::DfsWriteReaderResult {
+                attempt_id: "old".into(),
+                ..registered.clone()
+            },
+            wire::DfsWriteReaderResult {
+                inode_id: "other".into(),
+                ..registered.clone()
+            },
+            wire::DfsWriteReaderResult {
+                head_version_id: "v6".into(),
+                ..registered
+            },
+        ] {
+            assert!(!matches!(decode(with_reader(mismatch)), Ok(Some(_))));
+        }
     }
 }

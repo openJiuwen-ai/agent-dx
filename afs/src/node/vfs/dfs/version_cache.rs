@@ -6,6 +6,7 @@ pub(super) struct ReadOnlyVersion {
     pub(super) version: Option<FileVersion>,
     pub(super) layout: LayoutRoot,
     pub(super) index: LayoutReadIndex,
+    block_count: Mutex<Option<(tokio::time::Instant, u64)>>,
 }
 
 pub(super) struct CachedReadOnlyVersion {
@@ -105,6 +106,34 @@ impl ReadOnlyVersionCache {
 }
 
 impl ReadOnlyVersion {
+    /// Only the allocation of this immutable layout can be reused by getattr.
+    pub(super) fn allocated_blocks(&self, window: Duration) -> Result<u64> {
+        let compute = || {
+            allocated_blocks(
+                &self.layout,
+                self.layout.file_length,
+                None,
+                &DirtyExtentMap::default(),
+            )
+        };
+        if window.is_zero() {
+            return compute();
+        }
+        let mut cached = self
+            .block_count
+            .lock()
+            .map_err(|_| unavailable("DFS layout block count is poisoned"))?;
+        if let Some((at, blocks)) = *cached
+            && at.elapsed() < window
+        {
+            return Ok(blocks);
+        }
+        let at = tokio::time::Instant::now();
+        let blocks = compute()?;
+        *cached = Some((at, blocks));
+        Ok(blocks)
+    }
+
     pub(super) fn fixed_retained_bytes() -> usize {
         std::mem::size_of::<Self>().saturating_add(2 * std::mem::size_of::<usize>())
     }
@@ -157,6 +186,7 @@ impl ReadOnlyVersion {
 
     pub(super) fn empty() -> Self {
         Self {
+            block_count: Mutex::default(),
             version: None,
             layout: LayoutRoot {
                 id: LayoutRootId::new("empty"),
@@ -185,6 +215,7 @@ impl ReadOnlyVersion {
         }
         let index = LayoutReadIndex::new(&layout)?;
         Ok(Self {
+            block_count: Mutex::default(),
             version: Some(version),
             layout,
             index,

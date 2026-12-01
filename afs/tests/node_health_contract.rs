@@ -66,6 +66,7 @@ fn registration(
     detail: &str,
 ) -> NodeRegistrationReadiness {
     NodeRegistrationReadiness {
+        write_reader_term: None,
         lease_epoch: 7,
         expires_at_unix_ms: 123,
         session_deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),

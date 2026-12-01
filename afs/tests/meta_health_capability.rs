@@ -361,6 +361,7 @@ fn client_normalizes_contradictory_register_readiness_fail_closed() {
             meta_backend_healthy: healthy,
             meta_persistence_ready: ready,
             meta_persistence_detail: "test".into(),
+            ..Default::default()
         })
     };
 

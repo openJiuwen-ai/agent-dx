@@ -2478,7 +2478,7 @@ async fn p3_incremental_write_does_not_reencode_untouched_authority() {
 }
 
 struct GatedLog {
-    inner: Arc<journal::MemoryLog>,
+    inner: Arc<dyn journal::MetaLog>,
     started: Notify,
     release: Notify,
     fail: bool,
@@ -2486,7 +2486,7 @@ struct GatedLog {
 }
 impl journal::MetaLog for GatedLog {
     fn persistence(&self) -> BackendPersistence {
-        BackendPersistence::Volatile
+        self.inner.persistence()
     }
     fn limits(&self) -> journal::AppendLimits {
         self.inner.limits()
@@ -2532,6 +2532,105 @@ impl journal::MetaLog for GatedLog {
         })
     }
 }
+#[tokio::test]
+async fn lease_read_overlapping_renewal_observes_the_published_decision() {
+    assert_renewal_publication(Arc::new(
+        journal::MemoryLog::new(Default::default()).unwrap(),
+    ))
+    .await;
+}
+
+pub(super) async fn assert_renewal_publication(inner: Arc<dyn journal::MetaLog>) {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let log = Arc::new(GatedLog {
+            inner,
+            started: Notify::new(),
+            release: Notify::new(),
+            fail: false,
+            persist_before_error: false,
+        });
+        let store = Arc::new(Store::open_log(log.clone()).await.unwrap());
+        let lease = WriteLease {
+            inode_id: InodeId::new("lease-read"),
+            owner_node_id: "node".into(),
+            owner_session_id: "session".into(),
+            lease_epoch: 1,
+            expires_at_unix_ms: now_unix_ms() + 1000,
+        };
+        let txn = |id: &str, value: WriteLease| {
+            let key = RequestKey::new("node", id);
+            let op = StoreOperation::DfsRenewWriteLease;
+            let mut txn = MetaTxn::new(key.clone(), op);
+            txn.conditions
+                .push(TxnCondition::RequestAbsent(key.clone()));
+            txn.mutations.extend([
+                TxnMutation::Put(MetaEntity::DfsWriteLease(value.clone())),
+                TxnMutation::RecordRequestOutcome(RequestOutcome {
+                    request: key,
+                    operation: op,
+                    result: OperationResult::DfsWriteLease(value),
+                }),
+            ]);
+            txn
+        };
+        log.release.notify_one();
+        store
+            .compare_and_commit(txn("seed", lease.clone()))
+            .await
+            .unwrap();
+        log.started.notified().await;
+        let renewed = WriteLease {
+            expires_at_unix_ms: lease.expires_at_unix_ms + 30_000,
+            ..lease.clone()
+        };
+        let mut renewal = txn("renew", renewed.clone());
+        renewal
+            .conditions
+            .push(TxnCondition::DfsWriteLeaseLive(lease.clone()));
+        let writer = store.clone();
+        let job = tokio::spawn(async move { writer.compare_and_commit(renewal).await });
+        log.started.notified().await;
+        while now_unix_ms() <= lease.expires_at_unix_ms {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut reading = store.read(MetaRead::DfsWriteLease(lease.inode_id.clone()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut reading)
+                .await
+                .is_err(),
+            "lease read observed the expired snapshot while its renewal was in the WAL"
+        );
+        let mut compound = store.lease_view(&lease.inode_id);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut compound)
+                .await
+                .is_err()
+        );
+        // Unrelated metadata reads remain available while this lease awaits WAL.
+        assert!(store.read_view().await.is_ok());
+        log.release.notify_one();
+        let (view, observed_at) = compound.await.unwrap();
+        assert!(observed_at > lease.expires_at_unix_ms);
+        assert_eq!(
+            view.lookup(&MetaKey::DfsWriteLease(lease.inode_id.clone()))
+                .unwrap()
+                .entity,
+            Some(MetaEntity::DfsWriteLease(renewed.clone()))
+        );
+
+        assert_eq!(
+            reading.await.unwrap().entity,
+            Some(MetaEntity::DfsWriteLease(renewed))
+        );
+        assert!(matches!(
+            job.await.unwrap().unwrap(),
+            TxnOutcome::Committed { .. }
+        ));
+    })
+    .await
+    .expect("bounded WAL publication test");
+}
+
 #[tokio::test]
 async fn p3_log_holds_visibility_and_reply_until_durable_ack() {
     let log = Arc::new(GatedLog {

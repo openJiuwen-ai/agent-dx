@@ -64,6 +64,9 @@ message RegisterNodeReply {
   // expires_at_unix_ms is diagnostic and must not use the client's wall clock.
   // Missing/zero lifetime cannot authorize a new or renewed Node session.
   uint64 lease_remaining_ms = 8;
+  // Both fields must be present/usable for a combined ordinary read-write open.
+  bool supports_write_reader = 9;
+  optional uint64 write_reader_meta_term = 10;
 }
 
 enum MetaBackendPersistence {
@@ -1166,11 +1169,36 @@ message ResolveDfsWriteAuthorityRequest {
   string inode_id = 4;
   // Zero observes an existing unexpired lease without acquiring or rebinding it.
   uint64 lease_seconds = 5;
+  // When present, the outer lease_seconds must be zero: an older server can
+  // only observe a lease. Only a server validating this reader may acquire.
+  DfsWriteReaderRequest reader = 6;
+}
+
+message DfsWriteReaderRequest {
+  uint64 reader = 1;
+  bool name_check = 2;
+  string namespace_id = 3;
+  string parent_inode_id = 4;
+  bytes name = 5;
+  bool share_read_cache = 6;
+  string attempt_id = 7;
+  uint64 acquire_lease_seconds = 8;
 }
 
 message ResolveDfsWriteAuthorityReply {
   DfsInodeRecord inode = 1;
   DfsWriteLease write_lease = 2;
+  DfsWriteReaderResult reader = 3;
+}
+
+message DfsWriteReaderResult {
+  bool registered = 1;
+  optional uint64 meta_term = 2;
+  string inode_id = 3;
+  // An empty head is a valid newly created file.
+  string head_version_id = 4;
+  uint64 reader = 5;
+  string attempt_id = 6;
 }
 
 message DfsWriteLeaseReply {

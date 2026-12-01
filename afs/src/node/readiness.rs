@@ -106,6 +106,7 @@ pub struct NodeReadiness {
     meta_persistent_ready: AtomicBool,
     meta_backend_healthy: AtomicBool,
     meta_backend_persistence: Mutex<MetaPersistenceCapability>,
+    write_reader_term: Mutex<Option<u64>>,
     meta_persistence_error: Mutex<Option<String>>,
     ownerfs_mount: Option<AfsMountIdentity>,
     dfs_mount: Option<AfsMountIdentity>,
@@ -320,6 +321,7 @@ impl NodeReadiness {
             meta_persistence_usable: AtomicBool::new(!meta_required),
             meta_persistent_ready: AtomicBool::new(!meta_required),
             meta_backend_healthy: AtomicBool::new(!meta_required),
+            write_reader_term: Mutex::new(None),
             meta_backend_persistence: Mutex::new(if meta_required {
                 MetaPersistenceCapability::Unknown
             } else {
@@ -398,7 +400,12 @@ impl NodeReadiness {
         self.note_registration_meta_capability(registration);
     }
 
+    pub fn write_reader_capability(&self) -> Option<u64> {
+        *self.write_reader_term.lock().unwrap()
+    }
+
     fn note_registration_meta_capability(&self, registration: &NodeRegistrationReadiness) {
+        *self.write_reader_term.lock().unwrap() = registration.write_reader_term;
         *self.meta_backend_persistence.lock().unwrap() = registration.meta_backend_persistence;
         self.meta_backend_healthy
             .store(registration.meta_backend_healthy, Ordering::Release);

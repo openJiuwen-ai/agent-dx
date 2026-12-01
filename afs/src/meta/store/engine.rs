@@ -144,6 +144,7 @@ impl Store {
         committed.log_cursor = recovered_tip;
         metrics.publish(&committed);
         let visible = Arc::new(Visible {
+            lease_publication: LeasePublication::default(),
             metrics,
             committed: ArcSwap::from_pointee(committed),
             checkpoint_active: AtomicBool::new(false),
@@ -765,6 +766,7 @@ async fn run_log_commit_loop(
                 Err(_) => break,
             }
         }
+        let _lease_publication = visible.lease_publication.publishing(&batch).await;
         let mut retirements = Vec::new();
         let mut input_holds = Vec::new();
         let mut staged = visible.committed.load_full().as_ref().clone();
@@ -919,8 +921,31 @@ impl MetaStore for Store {
         })
     }
 
+    fn lease_view<'a>(&'a self, inode: &'a InodeId) -> MetaFuture<'a, (MetaReadView, u64)> {
+        Box::pin(async move {
+            let _guard = self.visible.lease_publication.reading(inode).await;
+            Ok((self.read_view().await?, now_unix_ms()))
+        })
+    }
+
+    fn read_lease<'a>(&'a self, inode: &'a InodeId) -> MetaFuture<'a, (MetaSnapshot, u64)> {
+        Box::pin(async move {
+            let _guard = self.visible.lease_publication.reading(inode).await;
+            let snapshot = self
+                .committed()
+                .await?
+                .read(MetaRead::DfsWriteLease(inode.clone()))?;
+            Ok((snapshot, now_unix_ms()))
+        })
+    }
+
     fn read(&self, read: MetaRead) -> MetaFuture<'_, MetaSnapshot> {
-        Box::pin(async move { self.committed().await?.read(read) })
+        Box::pin(async move {
+            if let MetaRead::DfsWriteLease(inode) = read {
+                return Ok(self.read_lease(&inode).await?.0);
+            }
+            self.committed().await?.read(read)
+        })
     }
 
     fn compare_and_commit(&self, txn: MetaTxn) -> MetaFuture<'_, TxnOutcome> {

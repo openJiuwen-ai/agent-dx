@@ -1754,7 +1754,8 @@ impl OwnerLocalFiles for DistributedFs {
 
     fn owner_visible_attributes(&self, file: FileHandle) -> Result<FileAttributes> {
         let snapshot = self.handle_snapshot(file)?;
-        self.visible_attributes(&snapshot.opened_inode)
+        let current = self.validate_inode(self.meta.get_inode(&snapshot.inode_id)?)?;
+        self.visible_attributes(&current)
     }
 
     fn owner_read(

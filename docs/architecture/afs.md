@@ -366,6 +366,8 @@ Meta 的 `GET /v1/store` 给出实体计数、历史水位与 GC 摘要（含 `g
 | 阶段 | 指标 | 进程 | 含义 |
 | --- | --- | --- | --- |
 | S1 | `afs_meta_rpc_requests_total{method}` | Meta | 按 gRPC 方法计数（结构成本） |
+| S1 | `afs_meta_rpc_duration_seconds{method}` | Meta | 从接收请求到响应体结束或取消的耗时 |
+| S1 | `afs_dfs_meta_call_seconds{method}` | DFS Node | 一次 Meta 调用的经过时间，包含通道等待与回复解码。两端的桶均覆盖 10 µs 至 1 s，失败与取消也计入 |
 | S1 | `afs_dfs_inode_lock_contended_total`、`afs_dfs_inode_lock_wait_nanoseconds_total` | Node | inode 写状态锁的等待次数与累计时长 |
 | S2（R55） | `afs_meta_dfs_gc_generation`、`_waiting_nodes`、`_pending_chunks`、`_generation_age_seconds`、`_dropped_nodes_total`、`_retired_references_total`（前缀 `afs_meta_dfs_gc`） | Meta | 当前代、等待节点、待删 chunk、等待时长、剔除节点与退休引用 |
 | S2（R59） | `afs_dfs_peer_read_events_total` 的 `suspect_copy_invalid`、`suspect_copy_not_confirmed` | Node | 持有方复核确认坏副本／未确认（后者持续增长说明链路有问题） |
@@ -1124,9 +1126,11 @@ flush、fsync及release仍为排他屏障，后续READ不能越过。OwnerFs、S
 官方fuser默认协商buffered异步READ；本次没有额外启用ASYNC_DIO，不能将并发单测
 外推为O_DIRECT单流或整体E2E提速。
 
+DFS 挂载启用 `default_permissions`。Linux 用同一种 GETATTR 查询文件状态和检查权限，每次查询都从 Meta 获取当前 inode 的权限位、所有者和组。已打开的只读句柄继续从钉住的版本计算长度和块数。`dfs_attr_coalesce_ms` 默认 0，可配置为 1 至 1000 毫秒以复用同一不可变布局的已分配块数。新版本使用自己的布局，本地脏写仍按当前写状态计算。
+
 DFS普通I/O沿用cached write-through，不启用writeback。内核目录项TTL（所有类型）与目录属性TTL由
 `dfs_kernel_cache_ttl_ms`决定（默认1000毫秒，0为不缓存），负查找不缓存；**普通文件、符号链接与特殊文件的
-属性不缓存**：不带文件句柄的stat只能按head版本回答，而每个打开的句柄读它打开时固定的版本，内核却按inode
+内核属性 TTL 为 0**：不带文件句柄的stat只能按head版本回答，而每个打开的句柄读它打开时固定的版本，内核却按inode
 共享一个`i_size`——缓存head长度会让固定版本句柄的READ短读、页缓存补零；属性不缓存时读路径会带句柄刷新
 长度（与不缓存时相同）。同一inode同一时间只有一个固定版本进入页缓存（`ActiveCachedViews`，版本不同的
 后来者走direct_io）；该版本有句柄打开期间，LOOKUP、GETATTR（带或不带句柄）、LINK与不改长度的SETATTR回复里的
@@ -1511,6 +1515,8 @@ Coordinator 挂载同一 namespace，统一管理共享文件的回收；节点�
   仍是 inode 的 head 且 nlink 大于 0，登记才保留。否则回 `META_DFS_READER_NOT_HEAD`，Node 改用持久的
   `UpdateGcReference`，例如已 unlink 的 inode 经 `/proc/self/fd` 重开、或 head 已前移的版本。
   读打开与目录打开把解析、名字校验和这次登记合成一次 `OpenFileRead`。
+- **普通文件读写打开**：支持该能力的 Meta 在 Node 注册时返回能力位和本届 term。Node 在 `ResolveWriteAuthority` 里同时请求登记读者和解析写权。Meta 先保护候选 head，再用同一个视图核对会话、名字、链接数和版本。取得新租约，或将本机会话的有效租约在前台续租窗口内延长时，把这些条件和旧租约状态一起交给存储事务。同一持有者续期沿用原 epoch，但存储在判定事务条件的那一刻还要求旧租约未到期；读视图时有效、提交前已过期的租约不再延长，重新取权得到新 epoch，持旧 epoch 的写请求仍被拒绝。存储从同 epoch 续租的条件判定到 WAL 发布期间，串行化涉及同一 inode 的权威租约读取。读取使用同一时点的已发布状态和 Meta 墙钟。显式续租、发布文件版本、同步 inode 元数据、绑定延迟加载源和恢复其数据块也要求租约在事务判定时仍有效。每个在途尝试单独结束，失败的重放不能撤销已经确认的登记。
+- Node 只有收到与本次尝试、读者号、inode、head 和注册 term 一致的确认，才把登记交给句柄。缺少确认时，Node 重新执行 `OpenFileRead` 和写权解析。名字已解绑或版本已移动、需要持久保护时，必须先取得相应的持久引用。写者交接重试期间，Node 持有原版本的保护，直到取得替代保护。
 - **GC**：GC 把表里的条目当作活引用；提交前在提交循环里复核，有规划之后登记、落在整个计划受保护 inode 上的条目时，
   计划作废。离开的会话的条目保留到 `max(deadline, now) + dfs_gc_grace_ms`。
 - **Meta 重启**：表随进程丢失。Meta 不是日志的第一个写者（writer term 大于 1）时，GC 先不删任何 inode 与版本，

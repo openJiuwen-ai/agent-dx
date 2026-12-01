@@ -1184,6 +1184,14 @@ fn dfs_pinned_handle_fstat_matches_the_bytes_it_reads() {
         bytes.len() as u64,
         "fstat and pinned reads disagree"
     );
+
+    // A newer, shorter head must not truncate this open view, even after a path stat.
+    backend.publish("fstat-short-head", vec![b's'; 8]);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), old.len() as u64);
+    assert_eq!(file.metadata().unwrap().len(), old.len() as u64);
+    let mut last = [0];
+    file.read_exact_at(&mut last, old.len() as u64 - 1).unwrap();
+    assert_eq!(last, [b'o']);
 }
 
 #[test]
@@ -3005,6 +3013,207 @@ mod capability_probe {
         assert!(
             all.iter().all(|thread| !thread.starts_with("afs-fuse-")),
             "a fixed local capability reply was handed to a FUSE worker: {all:?}"
+        );
+    }
+}
+
+/// P1 (!347): permission revocation by another Node must reach the first open
+/// on this Node. Runs as root against real DFS mounts of one Meta:
+/// `AFS_REAL_DFS_PEER_MOUNT` (writer Node), `AFS_REAL_DFS_MOUNT` (reader Node,
+/// default kernel TTL), optionally `AFS_REAL_DFS_UNCACHED_MOUNT` (reader Node
+/// with `dfs_kernel_cache_ttl_ms = 0`), and the unprivileged caller
+/// `AFS_REAL_DFS_CALLER_UID`/`AFS_REAL_DFS_CALLER_GID`. The caller warms the
+/// reader's attributes with stat, the peer revokes, and within the attribute
+/// window the caller's open must fail with EACCES.
+mod real_dfs_permission_contract {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    /// A revocation the peer Node applies to the file at the given path.
+    type Revoke = Box<dyn Fn(&Path)>;
+
+    const CHILD: &str = r#"
+import os, signal, sys, threading
+from concurrent.futures import ThreadPoolExecutor
+signal.alarm(10)
+os.chdir(sys.argv[1])
+for _ in range(2):
+    os.stat(sys.argv[2])
+flags = {"w": os.O_WRONLY, "r": os.O_RDONLY, "rw": os.O_RDWR}[sys.argv[3]]
+ready = threading.Barrier(3, timeout=5)
+start = threading.Event()
+def open_once():
+    ready.wait()
+    if not start.wait(5):
+        raise TimeoutError("permission test release")
+    try:
+        os.close(os.open(sys.argv[2], flags))
+        return "opened"
+    except OSError as error:
+        return f"errno {error.errno}"
+with ThreadPoolExecutor(2) as pool:
+    opens = [pool.submit(open_once) for _ in range(2)]
+    ready.wait()
+    print("ready", flush=True)
+    sys.stdin.readline()
+    start.set()
+    print(", ".join(job.result(timeout=5) for job in opens), flush=True)
+"#;
+
+    fn env_path(name: &str) -> Option<PathBuf> {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn caller() -> (u32, u32) {
+        let id = |name| {
+            std::env::var(name)
+                .unwrap_or_else(|_| panic!("{name} is required"))
+                .parse()
+                .unwrap()
+        };
+        (id("AFS_REAL_DFS_CALLER_UID"), id("AFS_REAL_DFS_CALLER_GID"))
+    }
+
+    fn wait_visible(path: &Path, mode: u32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o777 == mode) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{} never showed mode {mode:o}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Releases two caller threads together after the peer has acknowledged the change.
+    fn open_after_revoke(dir: &Path, name: &str, access: &str, revoke: impl FnOnce()) -> String {
+        let (uid, gid) = caller();
+        // setpriv also drops root's supplementary groups.
+        let mut child = Command::new("setpriv")
+            .arg(format!("--reuid={uid}"))
+            .arg(format!("--regid={gid}"))
+            .args(["--clear-groups", "python3", "-c", CHILD])
+            .arg(dir)
+            .arg(name)
+            .arg(access)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        let started = Instant::now();
+        revoke();
+        // Past a jiffy, so the kernel asks again, well inside a 100 ms window.
+        std::thread::sleep(Duration::from_millis(20));
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        let elapsed = started.elapsed();
+        assert!(child.wait().unwrap().success());
+        eprintln!("{name} {access}: {} after {elapsed:?}", line.trim());
+        line.trim().to_owned()
+    }
+
+    fn fresh_dir(peer: &Path, label: &str) -> String {
+        let name = format!("p1-{label}-{}", std::process::id());
+        let dir = peer.join(&name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        name
+    }
+
+    fn file_revocations(reader: &Path) {
+        let peer = env_path("AFS_REAL_DFS_PEER_MOUNT").expect("AFS_REAL_DFS_PEER_MOUNT");
+        let (uid, gid) = caller();
+        let dir = fresh_dir(&peer, "file");
+        let cases: [(&str, &str, Revoke); 4] = [
+            (
+                "chmod-read",
+                "r",
+                Box::new(|path: &Path| {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap()
+                }),
+            ),
+            (
+                "chmod-rdwr",
+                "rw",
+                Box::new(|path: &Path| {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap()
+                }),
+            ),
+            (
+                "chmod-write",
+                "w",
+                Box::new(|path: &Path| {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap()
+                }),
+            ),
+            (
+                "chown",
+                "r",
+                Box::new(|path: &Path| std::os::unix::fs::chown(path, Some(0), Some(0)).unwrap()),
+            ),
+        ];
+        for (name, access, revoke) in cases {
+            let path = peer.join(&dir).join(name);
+            std::fs::write(&path, b"secret").unwrap();
+            let (owner, mode) = if name == "chmod-read" {
+                (0, 0o644)
+            } else {
+                (uid, 0o640)
+            };
+            std::os::unix::fs::chown(&path, Some(owner), Some(gid)).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            wait_visible(&reader.join(&dir).join(name), mode);
+            let result = open_after_revoke(&reader.join(&dir), name, access, || revoke(&path));
+            assert_eq!(
+                result,
+                format!("errno {0}, errno {0}", libc::EACCES),
+                "{name}: the first open after a peer's revocation used a stale permission"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root and real DFS mounts of one Meta (see module docs)"]
+    fn dfs_first_open_after_peer_file_revocation_is_denied() {
+        file_revocations(&env_path("AFS_REAL_DFS_MOUNT").expect("AFS_REAL_DFS_MOUNT"));
+    }
+
+    #[test]
+    #[ignore = "requires root and real DFS mounts of one Meta (see module docs)"]
+    fn dfs_uncached_mount_denies_after_peer_file_and_directory_revocation() {
+        let reader = env_path("AFS_REAL_DFS_UNCACHED_MOUNT").expect("AFS_REAL_DFS_UNCACHED_MOUNT");
+        file_revocations(&reader);
+        let peer = env_path("AFS_REAL_DFS_PEER_MOUNT").expect("AFS_REAL_DFS_PEER_MOUNT");
+        let dir = fresh_dir(&peer, "dir");
+        let file = peer.join(&dir).join("file");
+        std::fs::write(&file, b"secret").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        wait_visible(&reader.join(&dir).join("file"), 0o644);
+        // The caller's cwd is the directory: no lookup revalidates it.
+        let result = open_after_revoke(&reader.join(&dir), "file", "r", || {
+            std::fs::set_permissions(peer.join(&dir), std::fs::Permissions::from_mode(0o700))
+                .unwrap()
+        });
+        assert_eq!(
+            result,
+            format!("errno {0}, errno {0}", libc::EACCES),
+            "search permission on a revoked directory came from a stale answer"
         );
     }
 }
