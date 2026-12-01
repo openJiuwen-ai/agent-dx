@@ -196,6 +196,7 @@ _DIRECT_UNKNOWN_OUTCOME_ERRORS = (
     httpx.WriteTimeout,
 )
 _DIRECT_RETRY_BACKOFF_SECONDS = 0.1
+_DOWNLOAD_RETRY_MAX_DELAY_SECONDS = 30.0
 _DIRECT_POOL_TIMEOUT_SECONDS = 2.0
 _RELAY_CONNECT_TIMEOUT = "RELAY_CONNECT_TIMEOUT"
 # A single missing route is commonly a transient publication race. Keep trying
@@ -1262,11 +1263,12 @@ class EnvironmentClient:
                         response = httpx.Response(response.status_code, headers=response.headers, content=content)
                 error = self._http_error(response, request_id=request_id)
                 resuming = self._is_resuming(response, error, request_id)
-                if (
-                    retry_download_status and method == "GET" and not resuming
-                    and response.status_code in _RETRYABLE_GATEWAY_STATUS_CODES
+                retryable_download = retry_download_status and method == "GET" and not resuming
+                retryable_error = (
+                    response.status_code in _RETRYABLE_GATEWAY_STATUS_CODES
                     and error.retry != "never" and error.outcome != "terminal"
-                ):
+                )
+                if retryable_download and retryable_error:
                     retry_after = (
                         self._resume_retry_delay(response, limit=None) if "Retry-After" in response.headers else 0.0
                     )
@@ -1553,6 +1555,7 @@ class EnvironmentClient:
         if parent:
             os.makedirs(parent, exist_ok=True)
         attempts = 0
+        retry_backoff = _DIRECT_RETRY_BACKOFF_SECONDS
         total_size = expected_size
         while True:
             offset = os.path.getsize(part_path) if os.path.exists(part_path) else 0
@@ -1586,16 +1589,19 @@ class EnvironmentClient:
                 attempts += 1
                 if attempts > self._resume_max_retries:
                     if isinstance(e, EnvironmentError):
-                        raise
+                        raise e
                     raise EnvironmentError(f"direct download {environment_id} failed: {e}") from e
                 if isinstance(e, _RetryableHTTPStatus):
-                    delay = max(e.retry_after, _DIRECT_RETRY_BACKOFF_SECONDS * (2 ** (attempts - 1)))
+                    delay = max(e.retry_after, retry_backoff)
                     delay += random.uniform(0, 0.1)
+                    if deadline is None:
+                        delay = min(delay, _DOWNLOAD_RETRY_MAX_DELAY_SECONDS)
                     if deadline is not None and delay >= self._download_remaining(deadline):
                         raise EnvironmentError(
                             "direct download budget exhausted before retry", code="DOWNLOAD_TIMEOUT",
                         ) from e
                     time.sleep(delay)
+                retry_backoff = min(retry_backoff * 2, _DOWNLOAD_RETRY_MAX_DELAY_SECONDS)
 
     @staticmethod
     def _download_response_size(

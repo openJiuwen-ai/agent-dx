@@ -323,6 +323,35 @@ def test_gateway_status_retry_after_and_backoff_share_download_budget(client_for
     assert target.read_bytes() == b"finished"
 
 
+@pytest.mark.parametrize("retry_after", [None, "86400"])
+def test_download_without_total_timeout_caps_retry_waits(client_for, clock, monkeypatch, tmp_path, retry_after):
+    monkeypatch.setenv("ADX_RESUME_MAX_RETRIES", "20")
+    monkeypatch.setattr(_transport.random, "uniform", lambda *_: 0.1)
+    waits = []
+    calls = []
+
+    def sleep(seconds):
+        assert seconds <= 30
+        waits.append(seconds)
+        clock.advance(seconds)
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) <= 20:
+            headers = {"Retry-After": retry_after} if retry_after is not None else {}
+            return httpx.Response(503, headers=headers, text="temporarily unavailable")
+        return httpx.Response(200, content=b"finished")
+
+    monkeypatch.setattr(_transport.time, "sleep", sleep)
+    target = tmp_path / "out.bin"
+    client_for(handler).download_file_direct("environment", "/tmp/out.bin", str(target), rpc_timeout=-1)
+
+    assert len(waits) == 20
+    assert waits[-1] == 30
+    assert len(calls) == 21
+    assert target.read_bytes() == b"finished"
+
+
 @pytest.mark.parametrize("first_failure", ["gateway", "short_body", "transport"])
 def test_gateway_status_shares_resume_retry_limit_and_preserves_error(
     client_for, clock, monkeypatch, tmp_path, first_failure,

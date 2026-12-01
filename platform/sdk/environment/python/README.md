@@ -743,10 +743,12 @@ Regular-file downloads also retry HTTP 502/503/504 unless the error explicitly
 declares `retry="never"` or `outcome="terminal"`. These failures share the
 `ADX_RESUME_MAX_RETRIES` allowance with interrupted and short-body attempts;
 the SDK retains the partial-file offset and original download deadline. Gateway
-status retries use exponential backoff starting at 0.1 seconds plus 0–0.1 seconds
-of jitter, waiting at least the numeric `Retry-After` delay when supplied. If
-the delay cannot fit the remaining budget, the download fails with
-`DOWNLOAD_TIMEOUT` before sleeping or sending another request. Exhausting the
+status retries use exponential backoff starting at 0.1 seconds, capped at
+30 seconds, plus 0–0.1 seconds of jitter. With a total timeout, the SDK waits at
+least the numeric `Retry-After` delay when supplied; if that delay cannot fit the
+remaining budget, it fails with `DOWNLOAD_TIMEOUT` before sleeping or sending
+another request. When a negative total timeout disables the deadline, each retry
+wait is capped at 30 seconds, including `Retry-After` and jitter. Exhausting the
 retry count preserves the final HTTP status and error metadata. Other HTTP
 errors remain immediate failures. This policy applies to regular files downloaded
 to disk; in-memory reads and directory tar downloads retain their existing policy.
