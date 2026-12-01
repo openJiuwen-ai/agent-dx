@@ -682,6 +682,22 @@ impl WorkspaceApi {
                 "workspace uid/gid/mode differ from request",
             ));
         }
+        // 同名重复请求也要核对显式额度：以 200/201 回答一个与既有硬限
+        // 不符的额度，等于用成功响应暗示一个没有落实的限额。Home 不执行
+        // 配额、或该 workspace 创建于配额关闭期间时，已有额度是 `None`，
+        // 同样按冲突处理。
+        if let Some(requested) = request.quota_limit_bytes
+            && location.quota_limit_bytes != Some(requested)
+        {
+            return Err(ApiError::conflict(format!(
+                "workspace quota differs from request: requested {requested} bytes, \
+                 current {}",
+                match location.quota_limit_bytes {
+                    Some(current) => format!("{current} bytes"),
+                    None => "no hard quota".to_owned(),
+                }
+            )));
+        }
         // 配额状态块在等待 outlet 之前读取：`wait_outlet` 可能吃掉整个请求
         // 预算，之后再读账就会一律失败并回填 used=0。复用同一预留的幂等
         // create 可能已经有数据，此时把 usage_ratio 报成 0 会让调用方误读成

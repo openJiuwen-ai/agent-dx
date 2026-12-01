@@ -1775,6 +1775,17 @@ async fn quota_fields_and_quota_endpoint_report_unenforced_workspaces() {
         .await;
     assert_eq!(status, StatusCode::OK, "lookup={lookup:?}");
     assert_eq!(lookup["quota"], Value::Null);
+    // 同名重复请求带显式额度：既有 workspace 没有硬限，必须冲突而不是
+    // 用成功响应暗示一个没落实的额度。
+    let (status, error) = fixture
+        .request(
+            "POST",
+            "/v1/workspaces",
+            json!({"owner":"quota","uid":uid,"gid":gid,"quota_limit_bytes":1073741824}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "owner_conflict");
     let (status, list) = fixture.request("GET", "/v1/workspaces", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["total"], 1);
