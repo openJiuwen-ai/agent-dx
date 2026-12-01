@@ -193,6 +193,11 @@ impl control::CheckpointHooks for RuntimeHooks {
             }
             if let Some(tunnel) = &self.tunnel {
                 tunnel.validate_restored_ports(&environment)?;
+                // Re-arm the tunnel before any other restore work: pending
+                // harness connections must have their wait budgets refreshed
+                // before their frozen timers (expired by the clock jump
+                // across the freeze) can settle.
+                tunnel.rearm().map_err(std::io::Error::other)?;
             }
             let restored_environment = environment
                 .iter()
@@ -234,9 +239,6 @@ impl control::CheckpointHooks for RuntimeHooks {
             self.http.rearm()?;
             if let Some(checkpoint) = &self.checkpoint {
                 checkpoint.rearm()?;
-            }
-            if let Some(tunnel) = &self.tunnel {
-                tunnel.rearm().map_err(std::io::Error::other)?;
             }
             Ok(restored)
         })

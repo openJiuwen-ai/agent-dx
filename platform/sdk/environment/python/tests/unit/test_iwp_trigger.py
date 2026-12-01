@@ -1,0 +1,208 @@
+"""Unit tests for the trigger (M4, design §5.2(b)/D2-D3; review P2-1; v2 E8).
+
+Event-driven evaluation means register/unblock events schedule an evaluation
+by themselves; tests here rely on that instead of calling evaluate() twice.
+With threshold 0.0 the age condition never blocks, so the remaining
+condition order is: precondition -> budget -> age -> purity -> ws (v2 E8
+deleted the delivery-quiet and throughput conditions).
+"""
+
+import asyncio
+import threading
+import unittest
+
+from adx_environment.inflight import EnvInflightState
+from adx_environment.parking import ParkingRegistry
+from adx_environment.inference_trigger import (
+    InferenceWaitPolicy,
+    InferenceWaitTrigger,
+)
+
+
+class TriggerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.loop = asyncio.get_running_loop()
+        self.tracker = EnvInflightState()
+        self.registry = ParkingRegistry()
+        self.pauses = []
+        self.trigger = None
+
+    def _make_trigger(self, threshold, pause=None, **policy_kwargs):
+        def default_pause():
+            self.pauses.append(threading.current_thread().name)
+
+        self.trigger = InferenceWaitTrigger(
+            env_id="test",
+            inflight=self.tracker,
+            parking=self.registry,
+            pause_callable=pause or default_pause,
+            loop=self.loop,
+            policy=InferenceWaitPolicy(threshold_seconds=threshold, **policy_kwargs),
+        )
+        self.tracker._on_event = self.trigger.on_inflight_event
+        return self.trigger
+
+    async def test_age_short_of_threshold_blocks_without_firing(self):
+        self._make_trigger(threshold=5.0)
+        self.tracker.register_inference("r1")  # event -> one evaluation
+        self.assertEqual(self.pauses, [])
+        await asyncio.sleep(0.05)  # the 5s age timer does not fire
+        self.assertEqual(self.pauses, [])
+        snap = self.trigger.metrics.snapshot()
+        self.assertEqual(snap["evaluations"], 1)
+        self.assertEqual(snap["blocked_age"], 1)
+
+    async def test_each_condition_blocks_and_reasons_are_recorded(self):
+        self._make_trigger(threshold=0.0)
+        self.tracker.ws_opened()
+        self.tracker.non_inflight_increment()
+        # Registration evaluates with purity blocked (age 0 >= 0 passes).
+        self.tracker.register_inference("r1")
+        self.assertEqual(self.pauses, [])
+        self.assertEqual(self.trigger.metrics.snapshot()["blocked_purity"], 1)
+        # Purity zero-crossing re-evaluates; ws still open.
+        self.tracker.non_inflight_decrement()
+        self.assertEqual(self.pauses, [])
+        self.assertEqual(self.trigger.metrics.snapshot()["blocked_ws"], 1)
+        # v2 (E8): delivery no longer blocks — a mid-delivery inference
+        # stream is exactly what the freeze covers; verify it fires.
+        self.tracker.mark_delivered("r1")
+        self.assertEqual(self.pauses, [])
+        self.tracker.ws_closed()  # last condition clears -> fires
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.pauses), 1)
+        snap = self.trigger.metrics.snapshot()
+        self.assertEqual(snap["blocked_purity"], 1)
+        self.assertEqual(snap["blocked_ws"], 1)
+        self.assertNotIn("blocked_delivery", snap)  # condition deleted (E8)
+        self.assertNotIn("blocked_throughput", snap)  # condition disabled (E8)
+
+    async def test_fire_on_last_unblock(self):
+        self._make_trigger(threshold=0.0)
+        self.tracker.ws_opened()
+        self.tracker.register_inference("r1")  # blocked on ws
+        self.assertEqual(self.pauses, [])
+        self.tracker.ws_closed()  # zero-crossing evaluates and fires
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.pauses), 1)
+        self.assertNotEqual(self.pauses[0], threading.main_thread().name)
+        snap = self.trigger.metrics.snapshot()
+        self.assertEqual(snap["pause_attempt"], 1)
+        self.assertEqual(snap["pause_success"], 1)
+
+    async def test_self_pause_suspends_until_resume_completes(self):
+        self._make_trigger(threshold=0.0)
+        self.tracker.register_inference("r1")
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.pauses), 1)
+        self.assertTrue(self.trigger.in_self_pause)
+        # A second eligible wait exists but evaluation is suspended.
+        self.tracker.register_inference("r2")
+        await asyncio.sleep(0.1)
+        self.assertEqual(len(self.pauses), 1)
+        self.assertGreaterEqual(
+            self.trigger.metrics.snapshot()["blocked_precondition"], 1
+        )
+        self.trigger.exit_self_pause()  # re-evaluates -> fires for r2
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.pauses), 2)
+        snap = self.trigger.metrics.snapshot()
+        self.assertEqual(snap["pause_success"], 2)
+        self.assertGreaterEqual(snap["self_pause_count"], 2)
+
+    async def test_conflict_is_recorded_silently(self):
+        def conflict_pause():
+            raise RuntimeError("HTTP 409 Conflict: environment state")
+
+        self._make_trigger(threshold=0.0, pause=conflict_pause)
+        self.tracker.register_inference("r1")
+        await asyncio.sleep(0.05)
+        snap = self.trigger.metrics.snapshot()
+        # Contract: every attempt results in a Conflict record (the pending
+        # age timer may re-evaluate once after the conflict clears the
+        # self-pause), no attempt ever succeeds and none spins further.
+        self.assertGreaterEqual(snap["pause_conflict"], 1)
+        self.assertEqual(snap["pause_conflict"], snap["pause_attempt"])
+        self.assertEqual(snap["pause_failure"], 0)
+        self.assertFalse(self.trigger.in_self_pause)
+        self.assertEqual(self.pauses, [])
+        await asyncio.sleep(0.1)  # settle: no further attempts appear
+        self.assertEqual(
+            self.trigger.metrics.snapshot()["pause_attempt"],
+            snap["pause_attempt"],
+        )
+
+    async def test_budget_blocks_when_registry_over_limit(self):
+        self._make_trigger(threshold=0.0)
+        # An empty registry always passes the budget gate (0 <= limit), so
+        # the test must hold real bytes before tightening the limit.
+        entry = self.registry.create(b"", "test")
+        entry.open_buffer().extend(b"x" * 10)
+        self.trigger._parking.total_bytes_limit = 5
+        self.tracker.register_inference("r1")
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.pauses, [])
+        self.assertGreaterEqual(self.trigger.metrics.snapshot()["blocked_budget"], 1)
+
+    async def test_session_reset_clears_the_age_basis(self):
+        self._make_trigger(threshold=5.0)
+        self.tracker.register_inference("r1")  # blocked_age (age < 5)
+        self.tracker.reset_session()  # SESSION_RESET cancels the timer
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.pauses, [])
+        self.assertEqual(self.trigger.metrics.snapshot()["blocked_age"], 2)
+
+    async def test_unknown_outcome_keeps_suppression_then_reconciles(self):
+        # Review P2-1: the pause RPC timed out mid-checkpoint; the server
+        # may still settle it.  The trigger must NOT clear the self-pause
+        # (that would re-fire with a new operation identity); the status
+        # poll reconciles — Running means the pause never landed.
+        class UnknownOutcome(RuntimeError):
+            code = "OUTCOME_UNKNOWN"
+            outcome = "unknown"
+
+        calls = []
+
+        def unknown_then_success():
+            calls.append(1)
+            if len(calls) == 1:
+                raise UnknownOutcome(
+                    "environment pause failed after 3 attempts "
+                    "(requestId=abc): HTTP 504 Gateway Timeout"
+                )
+            self.pauses.append(threading.current_thread().name)
+
+        self._make_trigger(threshold=0.0, pause=unknown_then_success)
+        self.tracker.register_inference("r1")
+        await asyncio.sleep(0.05)
+        snap = self.trigger.metrics.snapshot()
+        self.assertGreaterEqual(snap["pause_unknown"], 1)
+        self.assertEqual(snap["pause_conflict"], 0)
+        self.assertEqual(snap["pause_failure"], 0)
+        self.assertEqual(self.pauses, [])
+        # The suppression holds: the outcome is unobservable.
+        self.assertTrue(self.trigger.in_self_pause)
+        # Reconciliation: the poll observes Running (pause never landed)
+        # and adopts the external-resume exit; evaluation re-fires.
+        self.trigger.exit_self_pause()
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.pauses), 1)
+        snap = self.trigger.metrics.snapshot()
+        self.assertEqual(snap["pause_unknown"], 1)
+        self.assertEqual(snap["pause_success"], 1)
+
+    async def test_throughput_condition_removed_fires_even_with_high_rate(self):
+        # v2 (E8): the throughput condition is disabled — freezing through
+        # the generation period means healthily flowing streams freeze too.
+        # A trigger with the v2 default policy fires regardless of any rate
+        # an observer could report (the knobs no longer exist).
+        self._make_trigger(threshold=0.0)
+        self.tracker.register_inference("r1")
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.pauses), 1)
+        snap = self.trigger.metrics.snapshot()
+        self.assertNotIn("blocked_throughput", snap)
+
+
+if __name__ == "__main__":
+    unittest.main()

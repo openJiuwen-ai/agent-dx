@@ -952,7 +952,7 @@ class TunnelClientConfigurationTests(unittest.TestCase):
             clear=False,
         ):
             client = TunnelClient(upstream="127.0.0.1:1")
-        self.assertEqual(client._protocol_version, 2)
+        self.assertEqual(client._protocol_version, 3)
         self.assertEqual(client._max_body_size, 1024 * 1024 * 1024)
         self.assertEqual(client._max_ws_message_size, 8 * 1024 * 1024)
         self.assertEqual(client._max_stream_chunk, 64 * 1024)

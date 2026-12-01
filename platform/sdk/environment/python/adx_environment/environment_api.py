@@ -16,6 +16,8 @@ from urllib.parse import urlparse
 from ._transport import EnvironmentClient, EnvironmentError
 from .commands import Commands
 from .filesystem import Filesystem
+from .inference_trigger import InferenceWaitPolicy
+from .inference_wait import InferenceRequestDetector
 from .pty import Pty
 from .scheduling import encode_affinities, instance_labels
 from .shell import Shells
@@ -411,6 +413,8 @@ class Environment:
         extra_config: Optional[Dict[str, Any]] = None,
         user: Optional[str] = None,
         group: Optional[str] = None,
+        inference_wait_pause: Optional["InferenceWaitPolicy"] = None,
+        inference_detector: Optional["InferenceRequestDetector"] = None,
         _snapshot_resource_fields: Optional[frozenset[str]] = None,
     ):
         """Create a new environment.
@@ -814,9 +818,27 @@ class Environment:
                 from .tunnel_client import TunnelClient
 
                 tunnel_token = self._client.token or None
-                timeout_options = {} if confirmed_timeout is None else {"http_timeout_seconds": confirmed_timeout}
+                timeout_options = (
+                    {} if confirmed_timeout is None else {"http_timeout_seconds": confirmed_timeout}
+                )
+                iwp_kwargs: Dict[str, Any] = {}
+                if inference_wait_pause is not None:
+                    # Inference-wait pause wiring (design proposal §5.3): the
+                    # SDK owns detection/trigger/parking; the callables are
+                    # late-bound so the client is fully constructed first.
+                    iwp_kwargs = {
+                        "inference_wait_policy": inference_wait_pause,
+                        "inference_pause": self.pause,
+                        "inference_resume": self.resume,
+                        "inference_status": self._probe_environment_state,
+                        "inference_detector": inference_detector,
+                    }
                 self._tunnel_client = TunnelClient(
-                    upstream, token=tunnel_token, environment_id=self._sid, **timeout_options,
+                    upstream,
+                    token=tunnel_token,
+                    environment_id=self._sid,
+                    **timeout_options,
+                    **iwp_kwargs,
                 )
                 logger.info(
                     "Starting TunnelClient: environment_id=%s name=%s url=%s timeout=%.1fs",
@@ -1126,6 +1148,21 @@ class Environment:
                     timeout_seconds=timeout_seconds,
                 )
             )
+
+    def _probe_environment_state(self) -> str:
+        """Control-plane state probe for the inference-wait wiring.
+
+        Used by the TunnelClient's reconnect-suppression poll (design §5.2(d)):
+        must be a cheap, blocking control-plane query returning the lowercase
+        lifecycle state; errors yield "" (unknown — never treated as Running).
+        """
+        try:
+            info = self._client.environment_info(self._sid)
+        except Exception:
+            return ""
+        if isinstance(info, Mapping):
+            return str(info.get("state", "")).lower()
+        return ""
 
     def pause(
         self,
