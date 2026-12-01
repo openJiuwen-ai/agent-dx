@@ -47,8 +47,8 @@ class Reinstall:
         self.cwd = config_path.resolve().parent
         self.output = output
         self.worker = Path(__file__).with_name("reinstall_probe.py").read_bytes()
-        self.owner = "afstest-" + uuid.uuid4().hex[:20]
-        self.report = {"status": "RUNNING", "owner": self.owner, "old": self.config["old"],
+        self.report = {"status": "RUNNING", "owner": "afstest-" + uuid.uuid4().hex[:20],
+                       "sibling": "afstest-" + uuid.uuid4().hex[:20], "old": self.config["old"],
                        "new": self.config["new"], "steps": []}
         output.mkdir(parents=True, exist_ok=False)
         self.save()
@@ -83,8 +83,8 @@ class Reinstall:
             self.save()
         return step.get("result")
 
-    def probe(self, phase, role, action, **values):
-        params = dict(values, owner=self.owner, role=role, storage=self.config["storage"],
+    def probe(self, phase, role, action, *, owner=None, **values):
+        params = dict(values, owner=owner or self.report["owner"], role=role, storage=self.config["storage"],
                       api=self.config.get("api", "http://127.0.0.1:18889"))
         encoded = base64.urlsafe_b64encode(json.dumps(params).encode()).decode()
         command = list(self.config["roles"][role])
@@ -101,30 +101,47 @@ class Reinstall:
             raise ValueError(f"expected two distinct live Node identities: {nodes}")
         return nodes
 
-    def seed(self, expected_home, peer_home):
+    def seed(self, expected_home, peer_home, *, key="owner"):
+        prefix = "sibling-" if key == "sibling" else ""
         for attempt in range(1, MAX_HOME_PLACEMENT_ATTEMPTS + 1):
             if attempt > 1:
-                self.owner = "afstest-" + uuid.uuid4().hex[:20]
-                self.report["owner"] = self.owner
-            phase = "old" if attempt == 1 else f"placement-{attempt}"
-            seeded = self.probe(phase, "A", "create", expected_home=expected_home, peer_home=peer_home)
+                self.report[key] = "afstest-" + uuid.uuid4().hex[:20]
+            owner = self.report[key]
+            phase = prefix + ("old" if attempt == 1 else f"placement-{attempt}")
+            seeded = self.probe(phase, "A", "create", owner=owner, expected_home=expected_home, peer_home=peer_home)
             if "peer_placement" not in seeded:
                 return seeded
-            placement = {"expected_home": peer_home, "expected_epoch": seeded["peer_placement"]["epoch"]}
+            placement = {"owner": owner, "expected_home": peer_home,
+                         "expected_epoch": seeded["peer_placement"]["epoch"]}
             peer_paths = self.probe(phase, "B", "peer-location", **placement)
             self.probe(phase, "A", "discard", **placement)
-            self.probe(phase, "B", "absent", **peer_paths)
+            self.probe(phase, "B", "absent", owner=owner, old_placement=True, **peer_paths)
         raise ValueError(f"fresh test workspaces did not land on A after {MAX_HOME_PLACEMENT_ATTEMPTS} attempts")
+
+    def remove_workspace(self, phase, ownership, outlets, files):
+        self.probe(phase, "A", "remove", files=files, **ownership)
+        for role in ("A", "B"):
+            self.probe(phase, role, "absent", owner=ownership["owner"],
+                       access_path=outlets[role]["workspace"]["access_path"])
 
     def run(self):
         try:
             old = self.identities("old")
             old_home = old["A"]
-            ownership = {"expected_home": old_home["node_id"]}
             seeded = self.seed(old_home["node_id"], old["B"]["node_id"])
             original = seeded["file"]
-            ownership["expected_directory"] = seeded["directory"]
+            ownership = {"owner": self.report["owner"], "expected_home": old_home["node_id"],
+                         "expected_directory": seeded["directory"]}
             self.probe("old", "B", "read", file=original, **ownership)
+            other = self.seed(old_home["node_id"], old["B"]["node_id"], key="sibling")
+            sibling = {"owner": self.report["sibling"], "expected_home": old_home["node_id"],
+                       "expected_directory": other["directory"]}
+            if (other["directory"]["device"], other["directory"]["inode"]) == (
+                    seeded["directory"]["device"], seeded["directory"]["inode"]):
+                raise ValueError("both workspaces resolve to the same native directory")
+            if original["sha256"] == other["file"]["sha256"]:
+                raise ValueError("the two workspace payloads must be distinguishable")
+            self.probe("sibling-old", "B", "read", file=other["file"], **sibling)
             for name in ("down", "uninstall", "install", "up"):
                 self.command(name, self.config["lifecycle"][name])
                 if name == "down":
@@ -144,9 +161,14 @@ class Reinstall:
             self.probe("restored", "B", "read", file=original, **ownership)
             fresh = self.probe("new", "B", "publish", **ownership)["file"]
             self.probe("new", "A", "read", file=fresh, **ownership)
-            self.probe("cleanup", "A", "remove", files=[original, fresh], **ownership)
+            sibling_outlets = {role: self.probe("sibling-adopted", role, "read", file=other["file"], **sibling)
+                               for role in ("A", "B")}
+            self.remove_workspace("cleanup", ownership, adopted, [original, fresh])
             for role in ("A", "B"):
-                self.probe("cleanup", role, "absent", access_path=adopted[role]["workspace"]["access_path"])
+                self.probe("sibling-survived", role, "read", file=other["file"], **sibling)
+            sibling_write = self.probe("sibling-survived", "B", "publish", **sibling)["file"]
+            self.probe("sibling-survived-write", "A", "read", file=sibling_write, **sibling)
+            self.remove_workspace("sibling-cleanup", sibling, sibling_outlets, [other["file"], sibling_write])
             self.report["status"] = "PASS"
         except subprocess.TimeoutExpired as error:
             status = "UNKNOWN" if self.report["steps"][-1]["status"] == "UNKNOWN" else "FAILED"
