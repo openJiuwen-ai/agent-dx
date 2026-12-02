@@ -668,7 +668,7 @@ def pod_booting(pod):
     return False
 
 
-def running_version(plan, name, pod, *, require_ready=True):
+def running_version(plan, name, pod):
     expected = digest(plan["target_image"])
     declared = container(pod["spec"]["containers"])["image"]
     statuses = pod.get("status", {}).get("containerStatuses", [])
@@ -678,8 +678,7 @@ def running_version(plan, name, pod, *, require_ready=True):
     target_matches = (declared == plan["target_image"] and revision == plan["update_revision"]
                       and expected in actual.lower())
     running = pod.get("status", {}).get("phase") == "Running" and "running" in runtime.get("state", {})
-    ready = not require_ready or runtime.get("ready") is True
-    if not target_matches or not running or not ready:
+    if not target_matches or not running:
         raise RolloutError(f"{name}: target={plan['target_image']} actual={actual} not ready/mismatched")
     return actual
 
@@ -815,7 +814,7 @@ def observe_replacement_artifacts(plan, path, name, pod):
                          context=plan["context"], namespace=plan["namespace"], timeout=timeout)
     except (RolloutError, OSError, subprocess.TimeoutExpired):
         state["artifacts_status_error"] = "adxctl status unavailable"
-        check_replacement_deadline(plan, state, name)
+        check_replacement_deadline(plan, state, name, identity_pending=True)
         return False
     state.pop("artifacts_status_error", None)
     return replacement_artifacts_ready(plan, path, name, pod, status)
@@ -888,7 +887,7 @@ def upgrade_node(plan, path, name):
             if pod_booting(pod):
                 wait(plan, path, name, [])
                 continue
-            actual = running_version(plan, name, pod, require_ready=False)
+            actual = running_version(plan, name, pod)
             if external and not observe_replacement_artifacts(plan, path, name, pod):
                 wait(plan, path, name, [])
                 continue
@@ -966,14 +965,16 @@ def upgrade_node(plan, path, name):
             continue
         if view["node_session_id"] != state["binding"]["node_session_id"]:
             raise RolloutError(f"{name}: verified binding changed")
-        running_version(plan, name, pod, require_ready=False)
-        if container(pod["status"]["containerStatuses"]).get("ready") is True:
+        actual = running_version(plan, name, pod)
+        pod_ready = any(condition.get("type") == "Ready" and condition.get("status") == "True"
+                        for condition in pod["status"].get("conditions", []))
+        if pod_ready and container(pod["status"]["containerStatuses"]).get("ready") is True:
             check_replacement_deadline(plan, state, name)
             if external and "replacement_ready_at" not in state:
                 state["replacement_ready_at"] = time.time()
             journal["waiting"] = None
             save(path, plan)
-            return running_version(plan, name, pod), True
+            return actual, True
         wait(plan, path, name, [])
 
 
