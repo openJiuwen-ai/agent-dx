@@ -162,6 +162,10 @@ enum Stage {
         next: Option<Box<Stage>>,
     },
     Validate(JoinHandle<Result<Validated>>),
+    DrainStart {
+        socket: PathBuf,
+        timeout: u64,
+    },
     Drain(JoinHandle<bool>),
     Reap {
         rollback: Option<bool>,
@@ -503,6 +507,9 @@ impl Engine {
         self.stage = match stage {
             Stage::Commit { job, next } if job.is_finished() => {
                 if let Err(error) = job.await.map_err(|e| e.into()).and_then(|r| r) {
+                    if matches!(next.as_deref(), Some(Stage::DrainStart { .. })) {
+                        self.view()?["drain_started"] = json!(false);
+                    }
                     self.persistence_failed = true;
                     return Err(error);
                 }
@@ -516,6 +523,8 @@ impl Engine {
                 {
                     return Err("old Relay exited or changed during validation".into());
                 }
+                let timeout = self.args()?.drain_timeout_secs;
+                let socket = route(relay)?;
                 let view = self.view()?;
                 view["old_binary"] = json!(valid.old_binary);
                 view["old_sha256"] = json!(valid.old_sha256);
@@ -523,25 +532,24 @@ impl Engine {
                 view["running_binary"] = json!(valid.artifact);
                 view["drain_started"] = json!(true);
                 relay.restart_suppressed = true;
-                let timeout = self.args()?.drain_timeout_secs;
-                let socket = route(relay)?;
-                Some(self.commit(Some(Stage::Drain(tokio::spawn(async move {
-                    matches!(
-                        tokio::time::timeout(Duration::from_millis(750), async {
-                            relay_client(socket)
-                                .await?
-                                .begin_relay_drain(pb::BeginRelayDrainRequest {
-                                    drain_timeout_seconds: timeout,
-                                    immediate: timeout == 0,
-                                })
-                                .await?;
-                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-                        })
-                        .await,
-                        Ok(Ok(()))
-                    )
-                }))))?)
+                Some(self.commit(Some(Stage::DrainStart { socket, timeout }))?)
             }
+            Stage::DrainStart { socket, timeout } => Some(Stage::Drain(tokio::spawn(async move {
+                matches!(
+                    tokio::time::timeout(Duration::from_millis(750), async {
+                        relay_client(socket)
+                            .await?
+                            .begin_relay_drain(pb::BeginRelayDrainRequest {
+                                drain_timeout_seconds: timeout,
+                                immediate: timeout == 0,
+                            })
+                            .await?;
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                    })
+                    .await,
+                    Ok(Ok(()))
+                )
+            }))),
             Stage::Drain(job) if job.is_finished() => {
                 if !job.await.unwrap_or(false) {
                     relay.signal(libc::SIGTERM)?;

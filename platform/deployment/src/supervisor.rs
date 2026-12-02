@@ -754,7 +754,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                         if boot.busy() || upgrade.gc_busy() || relay_upgrade.gc_busy() || store.busy() || gc_job.is_some() {
                             json!({"ok":false,"error":{"code":"Busy","message":"boot, upgrade, or artifact writer active"}})
                         } else {
-                            let roots = retention_roots(&boot, &children);
+                            let roots = retention_roots(&boot, &children, &deployment.state_dir);
                             let gc_store = store.clone();
                             gc_job = Some((tokio::task::spawn_blocking(move || gc_store.gc(roots, dry_run)), Some(stream)));
                             continue;
@@ -895,7 +895,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 store.references(cache_references(&children, &deployment.state_dir));
                 if auto_gc && !boot.busy() && !upgrade.gc_busy() && !relay_upgrade.gc_busy() && !store.busy() && children.iter().all(|s| s.child.is_none() || s.actual_sha().is_some()) {
                     auto_gc = false;
-                    let roots = retention_roots(&boot, &children); let gc_store = store.clone();
+                    let roots = retention_roots(&boot, &children, &deployment.state_dir); let gc_store = store.clone();
                     gc_job = Some((tokio::task::spawn_blocking(move || gc_store.gc(roots, false)), None));
                 }
             }
@@ -913,8 +913,10 @@ fn live_roots(children: &[ManagedService]) -> Option<std::collections::BTreeSet<
 fn retention_roots(
     boot: &artifact_boot::Boot,
     children: &[ManagedService],
+    state: &Path,
 ) -> Option<std::collections::BTreeSet<String>> {
     let mut roots = boot.roots()?;
+    roots.extend(cache_references(children, state)?);
     roots.extend(live_roots(children)?);
     Some(roots)
 }
@@ -925,15 +927,19 @@ fn cache_references(
 ) -> Option<std::collections::BTreeSet<String>> {
     let root = state.join("artifacts");
     let mut references = std::collections::BTreeSet::new();
-    for service in children.iter().filter(|s| s.child.is_some()) {
-        service.actual_sha()?;
-        let pid = service.child.as_ref()?.id();
-        let running = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        for path in [&service.config.binary, &running] {
-            if let Ok(relative) = path.strip_prefix(&root) {
-                let digest = relative.components().next()?.as_os_str().to_str()?;
-                references.insert(crate::artifacts::normalize_sha256(digest).ok()?);
-            }
+    let mut protect = |path: &Path| {
+        if let Ok(relative) = path.strip_prefix(&root) {
+            let digest = relative.components().next()?.as_os_str().to_str()?;
+            references.insert(crate::artifacts::normalize_sha256(digest).ok()?);
+        }
+        Some(())
+    };
+    for service in children {
+        protect(&service.config.binary)?;
+        if let Some(child) = &service.child {
+            service.actual_sha()?;
+            let running = fs::read_link(format!("/proc/{}/exe", child.id())).ok()?;
+            protect(&running)?;
         }
     }
     Some(references)

@@ -249,6 +249,15 @@ fn executable(path: &Path, script: &str) {
 
 impl Fixture {
     async fn new(mode: u8, fail_candidate: bool, relay: bool) -> Self {
+        Self::with_restart_delay(mode, fail_candidate, relay, 20).await
+    }
+
+    async fn with_restart_delay(
+        mode: u8,
+        fail_candidate: bool,
+        relay: bool,
+        restart_delay_ms: u64,
+    ) -> Self {
         let root = tempfile::Builder::new()
             .prefix("adx-upg-")
             .tempdir_in("/tmp")
@@ -319,7 +328,7 @@ impl Fixture {
         }
         let deployment: Deployment = serde_json::from_value(json!({"schema_version":1,
             "package_dir":root.path(),"state_dir":root.path().join("state"),
-            "redis_url":"redis://localhost:6379/","namespace":"test","restart_delay_ms":20,
+            "redis_url":"redis://localhost:6379/","namespace":"test","restart_delay_ms":restart_delay_ms,
             "stop_timeout_seconds":1,"shutdown_mode":"preserve","services":services}))
         .unwrap();
         let deployment_json = serde_json::to_value(&deployment).unwrap();
@@ -401,6 +410,98 @@ impl Fixture {
         self.supervisor.await.unwrap().unwrap();
         self.server.abort();
     }
+}
+
+async fn wait_for_new_pid(marker: &Path, previous: i32) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fs::read_to_string(marker)
+                .ok()
+                .and_then(|s| s.parse::<i32>().ok())
+                .is_some_and(|pid| pid != previous)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn invalid_candidate_keeps_old_adxlet_supervised() {
+    let mut fixture = Fixture::new(0, false, true).await;
+    fixture.args.sha256 = "0".repeat(64);
+    fixture.apply().await;
+    let view = fixture.terminal().await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert_eq!(fixture.exits.load(Ordering::SeqCst), 0);
+    let pid = i32::try_from(view["old_pid"].as_u64().unwrap()).unwrap();
+    let marker = fixture.root.path().join("old.ready");
+    // A fresh ordinary start uses the fixture's original startup path.
+    fs::remove_file(&marker).unwrap();
+    // SAFETY: the fixture owns this old adxlet.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    wait_for_new_pid(&marker, pid).await;
+    assert_eq!(fixture.query().await["old_reaped"], false);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn gc_keeps_upgraded_binary_while_adxlet_waits_for_restart() {
+    let fixture = Fixture::with_restart_delay(0, false, true, 2000).await;
+    let canary = crate::artifacts::tests::gc_canary(&fixture.state());
+    fixture.apply().await;
+    let view = fixture.terminal().await;
+    assert_eq!(view["status"], "succeeded", "{view}");
+    crate::artifacts::tests::assert_collected(canary).await;
+    let cached = Path::new(view["running_binary"].as_str().unwrap());
+    assert!(cached.starts_with(fixture.state().join("artifacts")));
+    let pid = i32::try_from(view["candidate_pid"].as_u64().unwrap()).unwrap();
+    // SAFETY: the fixture owns this live replacement.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let status = supervisor::request(
+                &fixture.state(),
+                supervisor::Request::Status,
+                Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+            let node = status["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == "node")
+                .unwrap();
+            if node["pid"].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let gc = supervisor::request(
+        &fixture.state(),
+        supervisor::Request::ArtifactsGc { dry_run: false },
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gc["skipped"], false, "{gc}");
+    assert!(
+        gc["kept_sha256"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(fixture.args.sha256)),
+        "{gc}"
+    );
+    assert!(cached.is_file());
+    wait_for_new_pid(&fixture.root.path().join("candidate.ready"), pid).await;
+    fixture.stop().await;
 }
 
 #[tokio::test]
