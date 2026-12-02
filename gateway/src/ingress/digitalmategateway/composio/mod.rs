@@ -18,6 +18,8 @@ mod startup;
 mod subscription_tests;
 mod subscriptions;
 mod types;
+#[cfg(test)]
+mod upstream_tests;
 mod webhook;
 
 pub use budget::{PostgresBudget, RequestBudgetLimits};
