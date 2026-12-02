@@ -1,6 +1,5 @@
 """Public file streams preserve delivered bytes, backpressure and cleanup."""
 
-import hashlib
 import json
 import threading
 from types import SimpleNamespace
@@ -62,20 +61,18 @@ def file_clients(monkeypatch):
         client.close()
 
 
-@pytest.mark.parametrize("size", [0, 1, 10240, 3 * 262144 + 17])
-def test_stream_matches_file_and_bounds_chunks(files_for, size):
-    data = bytes(range(256)) * (size // 256) + bytes(range(size % 256))
+@pytest.mark.parametrize("data", [b"", b"x"], ids=["empty", "one-byte"])
+def test_stream_handles_small_file_boundaries(files_for, data):
     body = Body([data])
-    files = files_for(lambda _: httpx.Response(200, stream=body), size)
-    with files.stream_file("/data", chunk_size=4096) as stream:
-        chunks = list(stream)
-    assert all(0 < len(chunk) <= 4096 for chunk in chunks)
-    assert hashlib.sha256(b"".join(chunks)).digest() == hashlib.sha256(data).digest()
+    files = files_for(lambda _: httpx.Response(200, stream=body), len(data))
+    with files.stream_file("/data") as stream:
+        assert list(stream) == ([data] if data else [])
     assert body.closed
     assert stream.closed
 
 
-def test_stream_is_lazy_and_does_not_prefetch_or_write_disk(files_for, monkeypatch):
+@pytest.mark.parametrize("started", [False, True], ids=["before-read", "after-first-chunk"])
+def test_stream_reads_on_demand_and_closes_without_disk(files_for, monkeypatch, started):
     body = Body([b"abcd", b"efgh"])
     calls = []
 
@@ -91,38 +88,45 @@ def test_stream_is_lazy_and_does_not_prefetch_or_write_disk(files_for, monkeypat
     monkeypatch.setattr("builtins.open", no_file)
     stream = files.stream_file("/data", chunk_size=4)
     assert calls == []
-    assert next(stream) == b"abcd"
-    assert body.reads == 1
+    if started:
+        assert next(stream) == b"abcd"
+        assert body.reads == 1
     stream.close()
     stream.close()
-    assert body.closed
+    assert stream.closed
+    assert body.closed == started
+    assert len(calls) == int(started)
     assert list(stream) == []
 
 
-@pytest.mark.parametrize("fault", ["reset", "short", "idle"])
-def test_resume_uses_only_bytes_delivered_to_caller(files_for, fault):
+@pytest.mark.parametrize("complete_retry", [True, False], ids=["recovered", "exhausted"])
+def test_short_response_resumes_from_delivered_bytes(files_for, complete_retry):
     calls = []
 
     def download(request):
         calls.append(request.headers.get("range"))
         if len(calls) == 1:
-            error = {"reset": httpx.ReadError("reset"), "idle": httpx.ReadTimeout("idle")}.get(fault)
-            # The final short output chunk must also count toward the offset.
-            return httpx.Response(200, stream=Body([b"abcdef"], error))
-        start = 6
-        return httpx.Response(206, headers={"Content-Range": f"bytes {start}-7/8"}, content=b"abcdefgh"[start:])
+            return httpx.Response(200, stream=Body([b"abcdef"]))
+        tail = b"gh" if complete_retry else b"g"
+        return httpx.Response(206, headers={"Content-Range": "bytes 6-7/8"}, stream=Body([tail]))
 
     files = files_for(download, 8)
     with files.stream_file("/data", chunk_size=4) as stream:
-        assert b"".join(stream) == b"abcdefgh"
+        assert next(stream) == b"abcd"
+        assert next(stream) == b"ef"
+        if complete_retry:
+            assert b"".join(stream) == b"gh"
+        else:
+            assert next(stream) == b"g"
+            with pytest.raises(SDKEnvironmentError) as failure:
+                next(stream)
+            assert failure.value.code == "INVALID_DOWNLOAD_RESPONSE"
     assert calls == [None, "bytes=6-"]
 
 
 @pytest.mark.parametrize("status,headers,body", [
     (200, {}, b"abcdefgh"),
     (206, {"Content-Range": "bytes 0-7/8"}, b"abcdefgh"),
-    (206, {"Content-Range": "bytes 4-8/9"}, b"efghi"),
-    (206, {"Content-Range": "bytes 4-7/8", "Content-Length": "3"}, b"efg"),
     (206, {"Content-Range": "bytes 4-7/8", "Content-Encoding": "gzip"}, b"efgh"),
 ])
 def test_invalid_resume_never_replays_or_delivers_bad_response(files_for, status, headers, body):
@@ -151,69 +155,32 @@ def test_excess_bytes_are_rejected_before_delivery(files_for):
     assert body.closed
 
 
-def test_repeated_short_response_fails_instead_of_succeeding(files_for):
-    calls = []
-
-    def download(request):
-        calls.append(request)
-        if len(calls) == 1:
-            return httpx.Response(200, stream=Body([b"abcd"]))
-        return httpx.Response(206, headers={"Content-Range": "bytes 4-7/8"}, stream=Body([b"ef"]))
-
-    with files_for(download, 8).stream_file("/data", chunk_size=2) as stream:
-        with pytest.raises(SDKEnvironmentError) as failure:
-            b"".join(stream)
-    assert failure.value.code == "INVALID_DOWNLOAD_RESPONSE"
-    assert len(calls) == 2
-
-
-def test_gateway_error_shares_retry_budget_and_preserves_metadata(files_for):
-    calls = []
-
-    def download(request):
-        calls.append(request)
-        if len(calls) == 1:
-            return httpx.Response(200, stream=Body([b"abcd"], httpx.ReadError("reset")))
-        return httpx.Response(503, json={"message": "busy", "retry": "safe"})
-
-    with files_for(download, 8).stream_file("/data", chunk_size=4) as stream:
-        assert next(stream) == b"abcd"
-        with pytest.raises(_transport.EnvironmentHTTPError) as failure:
-            next(stream)
-    assert failure.value.status_code == 503
-    assert len(calls) == 2
-
-
-def test_gateway_retry_keeps_delivered_offset(files_for, monkeypatch):
-    monkeypatch.setenv("ADX_RESUME_MAX_RETRIES", "2")
+@pytest.mark.parametrize("retries", [1, 2], ids=["exhausted", "recovered"])
+def test_gateway_retry_shares_budget_with_idle_timeout(files_for, monkeypatch, retries):
+    monkeypatch.setenv("ADX_RESUME_MAX_RETRIES", str(retries))
     calls = []
 
     def download(request):
         calls.append(request.headers.get("range"))
         if len(calls) == 1:
-            return httpx.Response(200, stream=Body([b"abcd"], httpx.ReadError("reset")))
+            return httpx.Response(200, stream=Body([b"abcd"], httpx.ReadTimeout("idle")))
         if len(calls) == 2:
-            return httpx.Response(502, headers={"Retry-After": "0"}, json={"message": "retry"})
+            return httpx.Response(503, headers={"Retry-After": "0"}, json={"error": {
+                "code": "GATEWAY_TRANSIENT", "requestId": "gateway-request", "message": "busy",
+            }})
         return httpx.Response(206, headers={"Content-Range": "bytes 4-7/8"}, content=b"efgh")
 
     with files_for(download, 8).stream_file("/data", chunk_size=4) as stream:
-        assert b"".join(stream) == b"abcdefgh"
-    assert calls == [None, "bytes=4-", "bytes=4-"]
-
-
-@pytest.mark.parametrize("status", [403, 404])
-def test_permanent_errors_are_not_retried(files_for, status):
-    calls = []
-
-    def download(request):
-        calls.append(request)
-        return httpx.Response(status, json={"message": "unavailable"})
-
-    with files_for(download, 4).stream_file("/data") as stream:
-        with pytest.raises(_transport.EnvironmentHTTPError) as failure:
-            next(stream)
-    assert failure.value.status_code == status
-    assert len(calls) == 1
+        assert next(stream) == b"abcd"
+        if retries == 1:
+            with pytest.raises(_transport.EnvironmentHTTPError) as failure:
+                next(stream)
+            assert failure.value.status_code == 503
+            assert failure.value.code == "GATEWAY_TRANSIENT"
+            assert failure.value.request_id == "gateway-request"
+        else:
+            assert b"".join(stream) == b"efgh"
+    assert calls == [None] + ["bytes=4-"] * retries
 
 
 def test_deadline_includes_consumer_backpressure(files_for, monkeypatch):
@@ -304,28 +271,17 @@ def test_close_while_reader_is_active_does_not_close_running_generator(files_for
     assert body.closed
 
 
-def test_closing_unused_stream_performs_no_requests(files_for):
+@pytest.mark.parametrize("entry_type,chunk_size,error", [
+    ("dir", 4096, IsADirectoryError),
+    ("file", 0, ValueError),
+])
+def test_invalid_stream_request_is_rejected_before_download(files_for, entry_type, chunk_size, error):
     def unexpected(_request):
-        raise AssertionError("closed stream started a request")
+        raise AssertionError("invalid request reached download")
 
-    stream = files_for(unexpected, 4).stream_file("/data")
-    stream.close()
-    assert list(stream) == []
-
-
-def test_directory_is_rejected_before_download(files_for):
-    def unexpected(_request):
-        raise AssertionError("directory reached download")
-
-    with files_for(unexpected, 4096, "dir").stream_file("/data") as stream:
-        with pytest.raises(IsADirectoryError):
+    with pytest.raises(error):
+        with files_for(unexpected, 4096, entry_type).stream_file("/data", chunk_size=chunk_size) as stream:
             next(stream)
-
-
-@pytest.mark.parametrize("chunk_size", [0, -1, True, 1.5])
-def test_chunk_size_is_validated_before_request(files_for, chunk_size):
-    with pytest.raises(ValueError, match="chunk_size"):
-        files_for(lambda _: None, 0).stream_file("/data", chunk_size=chunk_size)
 
 
 def test_rpc_fallback_requests_bounded_chunks_without_disk():

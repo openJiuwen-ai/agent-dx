@@ -112,7 +112,9 @@ def test_real_http_disconnect_resumes_exact_bytes(file_server):
     files, state = file_server
     state.interrupt = True
     with files.stream_file("/data", chunk_size=4096) as stream:
-        data = b"".join(stream)
+        chunks = list(stream)
+    assert all(0 < len(chunk) <= 4096 for chunk in chunks)
+    data = b"".join(chunks)
     assert hashlib.sha256(data).digest() == expected_digest(state.size)
     assert len(data) == state.size
     assert state.requests == [None, f"bytes={len(BLOCK) + 117}-"]
