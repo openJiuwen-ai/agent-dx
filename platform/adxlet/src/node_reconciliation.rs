@@ -58,6 +58,8 @@ pub async fn pause_lifecycle_reporting(
     drain_reporting(manager.pause_lifecycle(), async {
         loop {
             heartbeat.tick().await;
+            // A fenced session must report as reconciling even while accepted work drains.
+            registration.reconciling |= *handshake_required;
             if let Err(error) = report(
                 manager,
                 coordinator,
