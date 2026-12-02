@@ -3,6 +3,7 @@ use crate::{
     contract,
     environment_service::EnvironmentService,
     errors::ErrorDetail,
+    host_path_lookup::Lookup,
     operations::{snapshot_value, Kind},
 };
 use adx_observability::trace;
@@ -478,6 +479,7 @@ impl Api {
                     "workload-probes-v1",
                     "tunnel-http-timeout-v1",
                     "host-path-denylist-v1",
+                    "host-path-lookup-v1",
                 ]}),
             );
         }
@@ -549,10 +551,26 @@ impl Api {
             };
         }
         if method == "GET" && path == "/api/instances" {
+            let lookup = match Lookup::from_query(
+                query.get("host_path").map(String::as_str),
+                query.get("match").map(String::as_str),
+            ) {
+                Ok(lookup) => lookup,
+                Err(error) => return error_response(error, &request_id, None, None, false),
+            };
             if let Some(instance_id) = query
                 .get("instance_id")
                 .filter(|value| !value.trim().is_empty())
             {
+                if lookup.is_some() {
+                    return error_response(
+                        Status::invalid_argument("host_path cannot be combined with instance_id"),
+                        &request_id,
+                        None,
+                        None,
+                        false,
+                    );
+                }
                 let owner = match Box::pin(self.clients.owner(instance_id, &caller, false)).await {
                     Err(error) if matches!(error.code(), Code::NotFound | Code::Unavailable) => {
                         Box::pin(self.clients.owner(instance_id, &caller, true)).await
@@ -582,22 +600,31 @@ impl Api {
                     return error_response(error, &request_id, None, None, false);
                 }
             };
-            let after =
-                match instance_page_after(query.get("pageToken").map(String::as_str), &caller) {
-                    Ok(after) => after,
-                    Err(error) => {
-                        return error_response(error, &request_id, None, None, false);
-                    }
-                };
+            let after = match instance_page_after(
+                query.get("pageToken").map(String::as_str),
+                &caller,
+                lookup.as_ref(),
+            ) {
+                Ok(after) => after,
+                Err(error) => {
+                    return error_response(error, &request_id, None, None, false);
+                }
+            };
             return match self
                 .clients
-                .visible_environments(&caller, after.as_deref(), page_size)
+                .filtered_environments(&caller, after.as_deref(), page_size, |record| {
+                    // Deleted records are dropped here instead of by the view:
+                    // a page must never be filled by entries it then omits, or
+                    // a filtered query would answer an empty page with a token.
+                    Ok(record.state != pb::EnvironmentState::Deleted as i32
+                        && lookup.as_ref().is_none_or(|lookup| lookup.matches(record)))
+                })
                 .await
             {
                 Ok(page) => {
                     let mut views = Vec::new();
                     for owner in page.entries {
-                        match instance_view(owner, false) {
+                        match instance_lookup_view(owner, lookup.as_ref(), caller.administrator) {
                             Ok(view) => views.push(view),
                             Err(error) if error.code() == Code::NotFound => (),
                             Err(error) => {
@@ -606,12 +633,14 @@ impl Api {
                         }
                     }
                     let next_page_token = match page.next_after {
-                        Some(after) => match instance_page_token(&after, &caller) {
-                            Ok(token) => token,
-                            Err(error) => {
-                                return error_response(error, &request_id, None, None, false);
+                        Some(after) => {
+                            match instance_page_token(&after, &caller, lookup.as_ref()) {
+                                Ok(token) => token,
+                                Err(error) => {
+                                    return error_response(error, &request_id, None, None, false);
+                                }
                             }
-                        },
+                        }
                         None => String::new(),
                     };
                     plain(200, json!({"items":views,"nextPageToken":next_page_token}))
@@ -1233,6 +1262,12 @@ struct InstancePageCursor {
     after: String,
     tenant_id: String,
     administrator: bool,
+    // Absent in cursors minted before host path lookup existed; both sides
+    // compare as `None` for an unfiltered list.
+    #[serde(default)]
+    host_path: Option<String>,
+    #[serde(default)]
+    match_mode: Option<String>,
 }
 
 fn instance_page_size(query: &HashMap<String, String>) -> Result<NonZeroUsize, Status> {
@@ -1247,11 +1282,17 @@ fn instance_page_size(query: &HashMap<String, String>) -> Result<NonZeroUsize, S
         .ok_or_else(|| Status::invalid_argument("invalid instance page size"))
 }
 
-fn instance_page_token(after: &str, caller: &pb::CallerContext) -> Result<String, Status> {
+fn instance_page_token(
+    after: &str,
+    caller: &pb::CallerContext,
+    lookup: Option<&Lookup>,
+) -> Result<String, Status> {
     let cursor = InstancePageCursor {
         after: after.to_owned(),
         tenant_id: caller.tenant_id.clone(),
         administrator: caller.administrator,
+        host_path: lookup.map(|lookup| lookup.host_path.clone()),
+        match_mode: lookup.map(|lookup| lookup.mode.as_str().to_owned()),
     };
     serde_json::to_vec(&cursor)
         .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
@@ -1261,6 +1302,7 @@ fn instance_page_token(after: &str, caller: &pb::CallerContext) -> Result<String
 fn instance_page_after(
     token: Option<&str>,
     caller: &pb::CallerContext,
+    lookup: Option<&Lookup>,
 ) -> Result<Option<String>, Status> {
     let Some(token) = token else {
         return Ok(None);
@@ -1273,9 +1315,13 @@ fn instance_page_after(
         .map_err(|_| Status::invalid_argument("invalid instance page token"))?;
     let cursor: InstancePageCursor = serde_json::from_slice(&bytes)
         .map_err(|_| Status::invalid_argument("invalid instance page token"))?;
+    // A cursor names a position inside one result set. Resuming it under a
+    // different filter would skip matches without any sign to the caller.
     if cursor.after.is_empty()
         || cursor.tenant_id != caller.tenant_id
         || cursor.administrator != caller.administrator
+        || cursor.host_path.as_deref() != lookup.map(|lookup| lookup.host_path.as_str())
+        || cursor.match_mode.as_deref() != lookup.map(|lookup| lookup.mode.as_str())
     {
         return Err(Status::invalid_argument("invalid instance page token"));
     }
@@ -1513,6 +1559,25 @@ pub(crate) fn instance_view(
             "process": execution.process,
         });
         view["env_vars"] = json!(spec.env);
+    }
+    Ok(view)
+}
+
+/// One host path lookup result: the ordinary list view plus the mounts that
+/// satisfied the query. `matching_mounts` names host-local directories, so it
+/// follows the same boundary as the administrator-only `execution.mounts`: a
+/// tenant learns which of its instances matched, not where they are mounted.
+fn instance_lookup_view(
+    owner: pb::GetEnvironmentResponse,
+    lookup: Option<&Lookup>,
+    administrator: bool,
+) -> Result<Value, Status> {
+    let matching = lookup
+        .filter(|_| administrator)
+        .and_then(|lookup| owner.record.as_ref().map(|record| lookup.view(record)));
+    let mut view = instance_view(owner, false)?;
+    if let Some(matching) = matching {
+        view["matching_mounts"] = matching;
     }
     Ok(view)
 }
@@ -1884,9 +1949,9 @@ mod error_contract_tests {
             tenant_id: "tenant-a".into(),
             ..Default::default()
         };
-        let token = instance_page_token("environment-00100", &tenant).unwrap();
+        let token = instance_page_token("environment-00100", &tenant, None).unwrap();
         assert_eq!(
-            instance_page_after(Some(&token), &tenant)
+            instance_page_after(Some(&token), &tenant, None)
                 .unwrap()
                 .as_deref(),
             Some("environment-00100")
@@ -1897,7 +1962,8 @@ mod error_contract_tests {
                 &pb::CallerContext {
                     tenant_id: "tenant-b".into(),
                     ..Default::default()
-                }
+                },
+                None
             )
             .unwrap_err()
             .code(),
@@ -1905,11 +1971,32 @@ mod error_contract_tests {
         );
         let invalid = "not-base64".to_owned();
         assert_eq!(
-            instance_page_after(Some(&invalid), &tenant)
+            instance_page_after(Some(&invalid), &tenant, None)
                 .unwrap_err()
                 .code(),
             Code::InvalidArgument
         );
+    }
+
+    #[test]
+    fn instance_page_token_is_bound_to_the_filter_it_was_minted_for() {
+        let tenant = pb::CallerContext {
+            tenant_id: "tenant-a".into(),
+            ..Default::default()
+        };
+        let prefix = Lookup::from_query(Some("/mnt/w"), None).unwrap();
+        let exact = Lookup::from_query(Some("/mnt/w"), Some("exact")).unwrap();
+        let other = Lookup::from_query(Some("/mnt/w/a"), None).unwrap();
+        let token = instance_page_token("environment-00100", &tenant, prefix.as_ref()).unwrap();
+        assert!(instance_page_after(Some(&token), &tenant, prefix.as_ref()).is_ok());
+        for reused in [None, exact.as_ref(), other.as_ref()] {
+            assert_eq!(
+                instance_page_after(Some(&token), &tenant, reused)
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+        }
     }
 
     #[test]

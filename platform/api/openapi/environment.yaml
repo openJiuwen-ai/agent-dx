@@ -270,7 +270,7 @@ paths:
                   capabilities:
                     type: array
                     items: {type: string}
-              example: {capabilities: [workload-probes-v1, host-path-denylist-v1]}
+              example: {capabilities: [workload-probes-v1, host-path-denylist-v1, host-path-lookup-v1]}
         default: {$ref: "#/components/responses/Error"}
   /global-scheduler/resources:
     get:
@@ -421,6 +421,14 @@ paths:
         With instance_id, returns one view in an array and falls back to a read-only
         Coordinator lookup when the API directory has no entry or is not synchronized.
         Tenant authorization applies to both cached and Coordinator results.
+        With host_path, returns the same paged list restricted to instances whose
+        bind mount uses a Local source at or beneath that directory (match=prefix,
+        the default) or exactly that directory (match=exact). Mount sources follow
+        the component boundary, so /mnt/w covers /mnt/w/a but not /mnt/w2. Failed
+        instances, including quota terminations, stay listed; deleted entries are
+        omitted. Administrator results add matching_mounts; tenant results omit
+        mount sources. An unsynchronized directory returns 503 instead of an empty
+        page, and host_path cannot be combined with instance_id.
         Every view includes placement, runtime class, revision and restart evidence.
         Administrator queries by ID additionally include execution configuration
         (mounts, probes and process) and env_vars, which can contain credentials.
@@ -434,6 +442,24 @@ paths:
           schema:
             type: string
             minLength: 1
+        - name: host_path
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Canonical absolute directory to match against Local mount sources.
+            Mutually exclusive with instance_id; malformed values return 400.
+        - name: match
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [prefix, exact]
+            default: prefix
+          description: >-
+            How host_path relates to a mount source. Requires host_path; an
+            unknown value returns 400 rather than falling back to prefix.
         - name: pageSize
           in: query
           schema: {type: integer, minimum: 1, maximum: 1000, default: 100}
@@ -441,7 +467,10 @@ paths:
         - name: pageToken
           in: query
           schema: {type: string}
-          description: Opaque cursor from the previous page, bound to the caller scope.
+          description: >-
+            Opaque cursor from the previous page, bound to the caller scope and to
+            the host_path/match filter it was minted for. Reusing it under another
+            filter returns 400.
       responses:
         "200":
           description: Paged Environment views, or a one-element array with instance_id.
@@ -1631,6 +1660,23 @@ components:
           oneOf:
             - type: "null"
             - $ref: "#/components/schemas/EnvironmentFailure"
+        matching_mounts:
+          type: array
+          description: >-
+            Administrator host_path lookup results only: the mounts of this
+            Environment that satisfied the query. Omitted for tenants, like
+            execution.mounts.
+          items:
+            $ref: "#/components/schemas/InstanceMatchingMount"
+    InstanceMatchingMount:
+      type: object
+      additionalProperties: false
+      required: [host_path, target, options, create_if_missing]
+      properties:
+        host_path: {type: string, description: Local mount source directory}
+        target: {type: string}
+        options: {type: array, items: {type: string}}
+        create_if_missing: {type: boolean}
     InstanceExecutionView:
       type: object
       additionalProperties: false

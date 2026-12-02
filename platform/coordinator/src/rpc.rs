@@ -894,7 +894,9 @@ impl CoordinatorRpc {
         // The policy set is not persisted: the monitor replays every denial it
         // still observes, so a restart starts empty under a new epoch instead of
         // reconciling a second copy of the truth.
-        let host_path_policy = Arc::new(crate::host_path_policy::HostPathPolicy::new(session.epoch()));
+        let host_path_policy = Arc::new(crate::host_path_policy::HostPathPolicy::new(
+            session.epoch(),
+        ));
         let service = Self(Arc::new(Inner {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),

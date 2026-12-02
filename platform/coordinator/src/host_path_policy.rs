@@ -309,7 +309,14 @@ mod tests {
     #[test]
     fn invalid_paths_and_oversized_text_are_refused() {
         let policy = HostPathPolicy::new(7);
-        for path in ["relative", "/", "/mnt/*", "/mnt/../etc", "/mnt//a", "/mnt/a\n"] {
+        for path in [
+            "relative",
+            "/",
+            "/mnt/*",
+            "/mnt/../etc",
+            "/mnt//a",
+            "/mnt/a\n",
+        ] {
             assert!(
                 matches!(policy.add(input(path)), Err(Error::Invalid(_))),
                 "{path}"
@@ -323,10 +330,7 @@ mod tests {
             }),
             Err(Error::Invalid(_))
         ));
-        assert!(matches!(
-            policy.remove("relative"),
-            Err(Error::Invalid(_))
-        ));
+        assert!(matches!(policy.remove("relative"), Err(Error::Invalid(_))));
         assert_eq!(policy.list(), (Vec::new(), 1));
     }
 

@@ -892,15 +892,6 @@ impl Clients {
         .await
     }
 
-    pub(crate) async fn visible_environments(
-        &self,
-        caller: &pb::CallerContext,
-        after: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> Result<EnvironmentPage, Status> {
-        self.filtered_environments(caller, after, limit, |_| Ok(true))
-            .await
-    }
     /// Apply entrypoint filters before the common directory counts a page.
     pub(crate) async fn filtered_environments<F>(
         &self,
@@ -1372,7 +1363,7 @@ mod tests {
             assert_eq!(cached.0.unwrap().record, Some(record.clone()));
             assert!(cached.1.is_none());
             let page = clients
-                .visible_environments(&caller, None, NonZeroUsize::new(8).unwrap())
+                .filtered_environments(&caller, None, NonZeroUsize::new(8).unwrap(), |_| Ok(true))
                 .await
                 .unwrap();
             assert_eq!(page.entries.len(), 1);
