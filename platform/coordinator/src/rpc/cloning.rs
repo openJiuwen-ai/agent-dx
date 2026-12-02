@@ -923,9 +923,15 @@ mod tests {
                 state.drive().await.unwrap(),
                 "a transfer must wake the next shard without waiting for a heartbeat"
             );
-            assert!(state.environments.is_empty());
+            assert!(state.lifecycle.environments.is_empty());
             assert!(state.drive().await.unwrap());
-            let assignment = state.environments[&spec.id].assignment.clone();
+            let assignment = state
+                .lifecycle
+                .environments
+                .get(&spec.id)
+                .unwrap()
+                .assignment
+                .clone();
             assert_eq!(assignment.node_id, "other-node");
             assert!(!state.drive().await.unwrap());
         }

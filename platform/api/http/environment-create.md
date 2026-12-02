@@ -59,6 +59,15 @@ Error objects and the SSE `accepted` event still identify the incoming request.
 A Running result with no creation request ID is malformed and returns an internal
 data error instead of a successful response with an empty ID.
 
+The tenant and incoming Request ID identify the retry, not an argument digest.
+While its receipt or API cache entry remains valid, changing a valid retry's name
+or image does not create a second Environment or change the associated one. A
+new request ID for an already Running name also returns that current Environment;
+its existing image and execution configuration remain intact. Input validation,
+tenant isolation, and ownership checks still apply. A conflicting in-flight
+configuration is not permission to mutate a pending creation. These CREATE rules
+are separate from argument matching for explicit lifecycle operations.
+
 `newlyCreated` comes from the node's creation result. It is true only when that
 logical create confirms a new instance, and false when reusing an existing Env.
 A cached response retains its original ownership bit while returning the same

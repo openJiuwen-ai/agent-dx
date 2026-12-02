@@ -25,6 +25,9 @@ struct Gate {
     // 1 stalls responses after Redis has executed; 2 stalls outgoing commands.
     mode: AtomicU8,
     mutation_seen: AtomicBool,
+    // Hide an upstream close until the next command reaches the old socket.
+    hold_disconnect: AtomicBool,
+    commands: Mutex<Vec<Vec<u8>>>,
     reached: Notify,
 }
 struct Proxy {
@@ -42,7 +45,12 @@ async fn forward<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let mut buffer = [0; 8192];
     loop {
         let size = match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => {
+                while gate.hold_disconnect.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                break;
+            }
             Ok(size) => size,
         };
         if gate.mode.load(Ordering::Acquire) == direction
@@ -85,10 +93,12 @@ async fn forward_commands<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
             if index == 0 {
                 eval = &bytes[..size] == b"EVAL";
+                gate.commands.lock().unwrap().push(bytes[..size].to_vec());
             }
             frame.extend_from_slice(header.as_bytes());
             frame.extend_from_slice(&bytes);
         }
+        gate.hold_disconnect.store(false, Ordering::Release);
         if eval && gate.mode.load(Ordering::Acquire) != 0 {
             gate.mutation_seen.store(true, Ordering::Release);
             if gate.mode.load(Ordering::Acquire) == 2 {
@@ -152,6 +162,7 @@ impl Proxy {
         self.gate.mode.store(direction, Ordering::Release);
     }
     fn release(&self) {
+        self.gate.hold_disconnect.store(false, Ordering::Release);
         self.gate.mode.store(0, Ordering::Release);
     }
 }
@@ -371,5 +382,227 @@ async fn transport_recovery_fences_a_cancelled_write_without_waiting_for_its_tim
             .await
             .unwrap(),
         record
+    );
+}
+
+fn deleted(mut record: EnvironmentRecord) -> EnvironmentRecord {
+    record.revision += 1;
+    record.state = EnvironmentState::Deleted;
+    record.resources_held = false;
+    record.runtime.ip = None;
+    record
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn cached_lifecycle_commit_recovers_after_redis_restart() {
+    let (mut redis, proxy, session, publisher) = fixture().await;
+    let running = record("cached-before-restart");
+    // Publication supplies the lifecycle CAS facts; refresh must also finish
+    // catalog catch-up before those facts can actually be reused.
+    session
+        .publish_initial(running.clone(), "cached-request", "")
+        .await
+        .unwrap();
+    publisher.refresh().await.unwrap();
+    assert_eq!(directory(&publisher).await.upserts.len(), 1);
+    let counters = session.business_counters().await.unwrap();
+
+    // Keep the old downstream socket apparently healthy across the restart.
+    // Otherwise an eagerly delivered EOF can invalidate the transport before
+    // commit_releasing, bypassing the cached-CAS error/repair branch entirely.
+    // Release the EOF only once the first command has reached that old socket.
+    proxy.gate.commands.lock().unwrap().clear();
+    proxy.gate.hold_disconnect.store(true, Ordering::Release);
+    redis.crash();
+    redis.start().await;
+
+    let deleted = deleted(running);
+    let result = session
+        .commit_releasing(deleted.clone(), "node-session", &[])
+        .await;
+    assert_eq!(
+        proxy
+            .gate
+            .commands
+            .lock()
+            .unwrap()
+            .first()
+            .map(Vec::as_slice),
+        Some(b"EVAL".as_slice()),
+        "the first delete must attempt cached CAS, without a facts HMGET"
+    );
+    // This first lifecycle call, with no intervening read or publisher refresh,
+    // must repair the broken transport and resolve deletion itself.
+    assert_eq!(result.unwrap(), deleted);
+    assert!(matches!(
+        session.get(&deleted.spec.id).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(session.business_counters().await.unwrap(), counters);
+    assert_eq!(
+        session
+            .commit_releasing(deleted.clone(), "node-session", &[])
+            .await
+            .unwrap(),
+        deleted
+    );
+    assert_eq!(session.business_counters().await.unwrap(), counters);
+    publisher.refresh().await.unwrap();
+    assert!(directory(&publisher).await.upserts.is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn cached_initial_publication_resolves_lost_response_without_duplicate_creation() {
+    let (_redis, proxy, session, publisher) = fixture().await;
+    // Warm the header from an authoritative read after node registration; this
+    // next absent identity must use the same live catalog and transport.
+    session
+        .publish_initial(record("warm-header"), "warm-request", "")
+        .await
+        .unwrap();
+    publisher.refresh().await.unwrap();
+    let before = session.business_counters().await.unwrap();
+    let original = record("cached-initial-lost-response");
+    proxy.stall_mutation(1);
+    assert_eq!(
+        session
+            .publish_initial(original.clone(), "lost-initial", "")
+            .await
+            .unwrap(),
+        original
+    );
+    assert!(proxy.gate.mutation_seen.load(Ordering::Acquire));
+    proxy.release();
+    publisher.refresh().await.unwrap();
+    assert_eq!(directory(&publisher).await.upserts.len(), 2);
+    let after = session.business_counters().await.unwrap();
+    assert_ne!(after, before);
+    let mut loser = record("cached-initial-replay-loser");
+    loser.assignment.generation = 2;
+    loser.runtime.id = "cached-initial-replay-loser-2".into();
+    assert_eq!(
+        session
+            .publish_initial(loser.clone(), "lost-initial", "")
+            .await
+            .unwrap(),
+        original
+    );
+    assert!(matches!(
+        session.get(&loser.spec.id).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(session.business_counters().await.unwrap(), after);
+}
+
+async fn cached_commit_with_lost_response(retire: bool) {
+    let (_redis, proxy, session, publisher) = fixture().await;
+    let mut next = record("cached-before-lost-response");
+    session
+        .publish_initial(next.clone(), "cached-request", "")
+        .await
+        .unwrap();
+    let counters = session.business_counters().await.unwrap();
+    if retire {
+        next = deleted(next);
+    } else {
+        next.revision += 1;
+    }
+    proxy.stall_mutation(1);
+    // The first EVAL applies, but its response never reaches the caller. The
+    // same call must fence that client and resolve next_result/the receipt.
+    assert_eq!(
+        session
+            .commit_releasing(next.clone(), "node-session", &[])
+            .await
+            .unwrap(),
+        next
+    );
+    assert!(proxy.gate.mutation_seen.load(Ordering::Acquire));
+    proxy.release();
+    publisher.refresh().await.unwrap();
+    let frame = directory(&publisher).await;
+    if retire {
+        assert!(frame.upserts.is_empty());
+        assert!(matches!(
+            session.get(&next.spec.id).await,
+            Err(Error::NotFound)
+        ));
+    } else {
+        assert_eq!(frame.upserts.len(), 1);
+        assert_eq!(
+            session.get(&next.spec.id).await.unwrap().result,
+            Some(next.clone())
+        );
+    }
+    assert_eq!(session.business_counters().await.unwrap(), counters);
+    // An explicit replay must also avoid a second counter update.
+    assert_eq!(
+        session
+            .commit_releasing(next.clone(), "node-session", &[])
+            .await
+            .unwrap(),
+        next
+    );
+    assert_eq!(session.business_counters().await.unwrap(), counters);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn cached_running_commit_resolves_an_applied_write_with_lost_response() {
+    cached_commit_with_lost_response(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn cached_deleted_commit_resolves_an_applied_write_with_lost_response() {
+    cached_commit_with_lost_response(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn cached_lifecycle_commit_does_not_retry_a_healthy_command_rejection() {
+    let (redis, _proxy, session, _publisher) = fixture().await;
+    let running = record("cached-before-command-rejection");
+    session
+        .publish_initial(running.clone(), "cached-request", "")
+        .await
+        .unwrap();
+    let client = redis::Client::open(redis.url.as_str()).unwrap();
+    let mut control = client.get_multiplexed_async_connection().await.unwrap();
+    // Wrong-type data rejects EVAL before its mutation. Cached facts still
+    // contain the valid previous counter; a retry must not mask this error.
+    let _: () = redis::cmd("SET")
+        .arg("adx:{test}:control:v1:business")
+        .arg("wrong-type")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    assert!(matches!(
+        session
+            .commit_releasing(deleted(running), "node-session", &[])
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    assert!(
+        stats
+            .lines()
+            .any(|line| line.starts_with("cmdstat_eval:calls=1,")),
+        "{stats}"
+    );
+    assert!(
+        !stats.lines().any(|line| line.starts_with("cmdstat_hmget:")),
+        "a healthy rejection must not start publication repair: {stats}"
     );
 }

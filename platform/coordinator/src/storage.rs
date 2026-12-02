@@ -5,12 +5,14 @@ pub(crate) use catalog::{PublicationReset, PublicationValue};
 mod checkpoint_cleanup;
 mod claims;
 mod publication;
+pub(crate) use publication::{CreateIdentity, CreateInspection};
 mod transport;
 pub use claims::{ClaimOutcome, LocalClaim};
 mod artifacts;
 pub use artifacts::ArtifactDeletionGuard;
 pub(crate) use artifacts::{artifact_key, record_artifacts};
 mod collection;
+mod create_receipts;
 mod credentials;
 mod failure;
 mod inspection;
@@ -701,7 +703,8 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
 
 struct Connection {
     client: redis::Client,
-    current: Mutex<Option<Arc<transport::Lease>>>,
+    current: std::sync::RwLock<Option<Arc<transport::Lease>>>,
+    replacement: Mutex<()>,
     transport_generation: Arc<AtomicU64>,
     timeout: Duration,
     committed_changes: broadcast::Sender<ControlChange>,
@@ -709,6 +712,8 @@ struct Connection {
     active_epoch: AtomicU64,
     live_nodes: std::sync::RwLock<BTreeMap<String, StoredNode>>,
     catalog: std::sync::Mutex<catalog::Catalog>,
+    #[cfg(test)]
+    publication_recovery_pause: std::sync::Mutex<Option<Arc<catalog::RecoveryPause>>>,
     publication_locks:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
     artifact_locks: std::sync::Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>,
@@ -754,18 +759,24 @@ impl RedisStore {
             return Err(Error::Invalid("invalid Redis namespace or timeout".into()));
         }
         // Do not include connection strings or payloads in errors (may contain secrets).
-        let client = redis::Client::open(url)
+        let info = redis::IntoConnectionInfo::into_connection_info(url)
+            .map_err(|_| Error::Invalid("invalid Redis endpoint".into()))?;
+        let settings = info.tcp_settings().clone().set_nodelay(true);
+        let client = redis::Client::open(info.set_tcp_settings(settings))
             .map_err(|_| Error::Invalid("invalid Redis endpoint".into()))?;
         let (committed_changes, _) = broadcast::channel(1024);
         let store = Self {
             connection: Arc::new(Connection {
                 client,
-                current: Mutex::new(None),
+                current: Default::default(),
+                replacement: Default::default(),
                 transport_generation: Arc::new(AtomicU64::new(0)),
                 timeout: duration,
                 committed_changes,
                 artifact_locks: Default::default(),
                 catalog: Default::default(),
+                #[cfg(test)]
+                publication_recovery_pause: Default::default(),
                 publication_locks: Default::default(),
                 publication_sequence: AtomicU64::new(0),
                 active_epoch: AtomicU64::new(0),
@@ -876,6 +887,23 @@ impl RedisStore {
     ) -> Result<bool> {
         let (name, old, next) = field.ok_or(Error::Conflict)?;
         let values = Self::publication_values([(name, Some(next.as_str()))])?;
+        let facts = if checks.is_empty()
+            && matches!(values.as_slice(), [PublicationValue::Environment(_, Some(env))]
+                if env.result.as_ref().is_some_and(ordinary_lifecycle_record))
+        {
+            counters
+                .map(|counters| -> Result<_> {
+                    Ok(catalog::LifecycleFacts {
+                        header: encode(header)?,
+                        environment: Some(next.clone()),
+                        counter: Some(encode(&counters.value)?),
+                        transport: self.connection.transport_generation.load(Ordering::Acquire),
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let references = if name.starts_with("environment:") {
             decode::<StoredEnvironment>(&next)?
                 .result
@@ -953,11 +981,16 @@ impl RedisStore {
             cmd.arg(artifacts::artifact_key(&artifact))
                 .arg(encode(&artifact)?);
         }
-        let write = self
-            .publication_write(header.epoch, vec![name.into()])
+        let mut write = self
+            .publication_prepare(header.epoch, vec![name.into()])
             .await;
+        if guarded_header.is_some() {
+            write.begin_write();
+        } else {
+            write.begin_object_write();
+        }
         let applied = self.query::<u8>(cmd).await? == 1;
-        write.finish(applied, values);
+        write.finish_with_facts(applied, values, vec![], facts);
         Ok(applied)
     }
     fn deleted_receipt_key(&self, id: &str) -> String {
@@ -1031,9 +1064,16 @@ impl RedisStore {
             cmd.arg("").arg("");
         }
         let values = Self::publication_values([(field.as_str(), None)])?;
-        let write = self
-            .publication_write(header.epoch, vec![field.clone()])
+        let mut write = self
+            .publication_prepare(header.epoch, vec![field.clone()])
             .await;
+        if catalog.is_some() || cleanup.is_some() {
+            write.begin_write();
+        } else {
+            // This script compares the exact header bytes and writes the same
+            // validated header back; it cannot change another object's header.
+            write.begin_object_write();
+        }
         let applied: u8 = self.query(cmd).await?;
         if applied == 2 {
             return Err(Error::Conflict);
@@ -1138,6 +1178,10 @@ impl RedisStore {
                 let session = Session {
                     store: self.clone(),
                     epoch: h.epoch,
+                    create_receipts: Arc::new(create_receipts::ReceiptHints::new(
+                        self.connection.transport_generation.load(Ordering::Acquire),
+                        raw.is_empty(),
+                    )),
                     inspection: Arc::new(inspection::InspectionCache::new(
                         self.connection.transport_generation.clone(),
                     )),
@@ -1152,8 +1196,17 @@ impl RedisStore {
                 // exposed and all old-epoch Redis writes are now rejected.
                 let active = self.raw().await?;
                 session.header(&active.get(HEADER).cloned())?;
-                self.seed_publication(h.epoch, snapshot(&active)?);
+                self.seed_publication(h.epoch, snapshot(&active)?, active.get(HEADER).cloned());
                 session.compact_retired_counters(&active).await?;
+                if !raw.is_empty() && session.seed_create_receipts().await.is_err() {
+                    // Request inspection remains authoritative when this optional
+                    // membership inventory cannot be established at startup.
+                    session.create_receipts.invalidate();
+                    adx_observability::debug!(
+                        event = "create_receipt_inventory_unavailable",
+                        "Central creates retain authoritative request inspection"
+                    );
+                }
                 return Ok(session);
             }
         }
@@ -1272,6 +1325,7 @@ fn snapshot(raw: &BTreeMap<String, String>) -> Result<StoredSnapshot> {
 pub struct Session {
     store: RedisStore,
     epoch: u64,
+    create_receipts: Arc<create_receipts::ReceiptHints>,
     inspection: Arc<inspection::InspectionCache>,
     generations: Arc<AtomicU64>,
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
@@ -2395,10 +2449,30 @@ impl Session {
             }
         }
         let field = format!("environment:{}", result.spec.id);
-        for _ in 0..ATTEMPTS {
-            let [header_value, environment_value] =
-                self.store.fields([HEADER.into(), field.clone()]).await?;
-            let mut counters = CounterUpdate::load(&self.store, field.clone()).await?;
+        let eligible = !session.is_empty()
+            && stopped.is_empty()
+            && cleanup_artifacts.is_empty()
+            && ordinary_lifecycle_record(&result);
+        // One speculative comparison in addition to the existing Redis retry
+        // budget. A replay or mismatch must still be read authoritatively.
+        let mut cached = if eligible {
+            self.cached_lifecycle_facts(&result.spec.id, false)
+        } else {
+            None
+        };
+        let attempts = ATTEMPTS + usize::from(cached.is_some());
+        for _ in 0..attempts {
+            let facts = cached.take();
+            let from_cache = facts.is_some();
+            let cached_transport = facts.as_ref().map(|facts| facts.transport);
+            let ([header_value, environment_value], counter) = match facts {
+                Some(facts) => (
+                    [Some(facts.header.clone()), facts.environment.clone()],
+                    facts.counter.clone(),
+                ),
+                None => self.lifecycle_commit_facts(&field).await?,
+            };
+            let mut counters = CounterUpdate::new(field.clone(), counter)?;
             let mut header = self.header(&header_value)?;
             let Some(environment_value) = environment_value.as_deref() else {
                 if result.state == EnvironmentState::Deleted {
@@ -2416,7 +2490,11 @@ impl Session {
                 return Err(Error::NotFound);
             };
             let mut stored_environment: StoredEnvironment = decode(environment_value)?;
-            if !(next_result(&stored_environment, &result)?
+            let next = next_result(&stored_environment, &result);
+            if from_cache && !matches!(next, Ok(true)) {
+                continue;
+            }
+            if !(next?
                 || result.state == EnvironmentState::Running && stored_environment.resume.is_some())
                 && stopped.is_empty()
             {
@@ -2476,7 +2554,19 @@ impl Session {
             stored_environment.track_failure(collection::now()?);
             stored_environment.validate()?;
             let applied = if result.state == EnvironmentState::Deleted {
-                counters.prepare_retirement(&self.store).await?;
+                // A node-reported ordinary deletion can publish its receipt
+                // independently of the shared historical statistics bucket.
+                if !session.is_empty()
+                    && catalog.is_none()
+                    && cleanup.is_none()
+                    && result.spec.snapshot_id.is_none()
+                    && result.checkpoint.is_none()
+                    && stopped.is_empty()
+                {
+                    counters.defer_retirement(result.assignment.generation);
+                } else {
+                    counters.prepare_retirement(&self.store).await?;
+                }
                 self.store
                     .retire_environment_with_cleanup(
                         (
@@ -2489,7 +2579,7 @@ impl Session {
                         catalog.as_ref(),
                         cleanup,
                     )
-                    .await?
+                    .await
             } else {
                 self.assignment_cas(
                     &header,
@@ -2498,7 +2588,21 @@ impl Session {
                     catalog.as_ref(),
                     Some(&counters),
                 )
-                .await?
+                .await
+            };
+            let applied = match applied {
+                Ok(applied) => applied,
+                Err(_)
+                    if cached_transport
+                        .is_some_and(|generation| self.store.transport_invalidated(generation)) =>
+                {
+                    // Fence the failed client and repair ambiguous publication
+                    // before re-reading the result or deletion receipt. Never
+                    // replay a speculative EVAL with its old comparison facts.
+                    self.repair_publication().await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             if applied {
                 stored_environment.log_observation_change(previous_observation.as_ref());
@@ -2511,6 +2615,17 @@ impl Session {
             "concurrent environment commit; retry request".into(),
         ))
     }
+}
+
+fn ordinary_lifecycle_record(record: &EnvironmentRecord) -> bool {
+    matches!(
+        record.state,
+        EnvironmentState::Running | EnvironmentState::Deleted
+    ) && !has_volumes(&record.spec)
+        && record.spec.snapshot_id.is_none()
+        && record.checkpoint.is_none()
+        && record.snapshot_source.is_none()
+        && record.execution_artifacts.is_empty()
 }
 
 #[cfg(test)]
@@ -2532,16 +2647,49 @@ mod transport_tests {
         let redis = transport_test_redis::Redis::new().await;
         let store = redis.store().await;
         let before = client_id(&store).await;
+        let generation = store.healthy_transport_generation().unwrap();
         let mut command = redis::cmd("EVAL");
         command
             .arg("return redis.error_reply('validation rejected')")
             .arg(0);
         assert!(store.query::<u8>(command).await.is_err());
+        assert!(!store.transport_invalidated(generation));
         assert_eq!(
             client_id(&store).await,
             before,
             "a command rejection must preserve the transport ordering of other pending writes"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn transport_invalidation_requires_failure_or_replacement() {
+        let redis = transport_test_redis::Redis::new().await;
+        let store = redis.store().await;
+        let generation = store.healthy_transport_generation().unwrap();
+        let lease = store.connection.current.read().unwrap().clone().unwrap();
+        {
+            let _current = store.connection.current.write().unwrap();
+            assert_eq!(store.healthy_transport_generation(), None);
+            assert!(!store.transport_invalidated(generation));
+        }
+        store.discard_connection(&lease).await;
+        assert!(store.transport_invalidated(generation));
+        let _: String = store.query(redis::cmd("PING")).await.unwrap();
+        assert!(store.transport_invalidated(generation));
+        let replacement = store.healthy_transport_generation().unwrap();
+        assert_ne!(generation, replacement);
+        assert!(!store.transport_invalidated(replacement));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn healthy_redis_commands_do_not_wait_for_replacement_lock() {
+        let redis = transport_test_redis::Redis::new().await;
+        let store = redis.store().await;
+        let before = client_id(&store).await;
+        let _replacement = store.connection.replacement.lock().await;
+        assert_eq!(client_id(&store).await, before);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2550,7 +2698,7 @@ mod transport_tests {
         let redis = transport_test_redis::Redis::new().await;
         let store = redis.store().await;
         let before = client_id(&store).await;
-        let old = store.connection.current.lock().await.clone().unwrap();
+        let old = store.connection.current.read().unwrap().clone().unwrap();
         let control = RedisStore::connect(&redis.url, "control", Duration::from_secs(2))
             .await
             .unwrap();

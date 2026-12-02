@@ -108,6 +108,7 @@ dependencies = [
  "opentelemetry 0.31.0",
  "opentelemetry_sdk 0.31.0",
  "percent-encoding",
+ "prost 0.13.5",
  "reqwest 0.13.5",
  "rustls",
  "rustls-pemfile",
@@ -182,6 +183,7 @@ dependencies = [
  "object_store",
  "opentelemetry 0.31.0",
  "opentelemetry_sdk 0.31.0",
+ "prost 0.13.5",
  "redis",
  "rustls",
  "rustls-pemfile",
@@ -353,6 +355,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
  "tonic 0.12.3",
  "uuid",
 ]

@@ -1212,6 +1212,7 @@ impl CoordinatorRpc {
         }
         state.scheduler.register(node.node.clone())?;
         state.nodes.insert(id.into(), node);
+        state.observe_metric_node(id);
         self.0.changed.notify_waiters();
         Ok(())
     }
@@ -2004,6 +2005,11 @@ impl CoordinatorRpc {
                     &stored,
                 )
                 .await?;
+                op = task
+                    .operations
+                    .get(&r.operation_id)
+                    .ok_or(Error::Conflict)?
+                    .clone();
                 let mut no_capacity = false;
                 let candidate = if op.automatic_target {
                     match self.migration_target(&task, &stored, None, "").await {
@@ -2023,11 +2029,47 @@ impl CoordinatorRpc {
                     self.migration_target_node(&op).await?;
                     None
                 };
-                let mut state = self.0.state.lock().await;
-                state.recover_authoritative_state().await?;
-                // The queued old choice may already have won while its replacement
-                // was being checked. Only change the target before ownership moves.
+                let mut publication = Some(
+                    self.create_guard(format!("publication:{}", r.environment_id))
+                        .await,
+                );
+                let (coordinator_epoch, recovery_generation, previous) = {
+                    let state = self.0.state.lock().await;
+                    state.healthy()?;
+                    (
+                        state.session.epoch(),
+                        state.recovery_generation,
+                        state
+                            .lifecycle
+                            .environments
+                            .get(&r.environment_id)
+                            .ok_or(Error::Conflict)?,
+                    )
+                };
+                let unchanged = |state: &State, previous: &Arc<StoredEnvironment>| {
+                    !state.needs_recovery
+                        && state.session.epoch() == coordinator_epoch
+                        && state.recovery_generation == recovery_generation
+                        && state
+                            .lifecycle
+                            .environments
+                            .get(&r.environment_id)
+                            .is_some_and(|current| Arc::ptr_eq(previous, &current))
+                };
+                let creation_generation = stored.creation_generation;
+                // A queued old choice may have won while its replacement was
+                // checked. Read authority without blocking unrelated heartbeats.
                 stored = session.get(&r.environment_id).await?;
+                if session.epoch() != coordinator_epoch
+                    || stored.creation_generation != creation_generation
+                    || session.upgrade_task().await?.as_ref() != Some(&task)
+                {
+                    return Err(Error::Conflict);
+                }
+                let mut state = self.0.state.lock().await;
+                if !unchanged(&state, &previous) || previous.as_ref() != &stored {
+                    return Err(Error::Conflict);
+                }
                 if !no_capacity && stored.assignment.node_id == op.source_node_id {
                     if op.phase != "Prepared"
                         || stored.assignment.generation != op.source_generation
@@ -2044,9 +2086,14 @@ impl CoordinatorRpc {
                         operation.target_node_id = target;
                         operation.target_session_id = target_session;
                         op = operation.clone();
+                        drop(state);
                         task = session
                             .save_upgrade(task.clone(), Some(task.revision))
                             .await?;
+                        state = self.0.state.lock().await;
+                        if !unchanged(&state, &previous) {
+                            return Err(Error::Conflict);
+                        }
                     }
                     let point = stored
                         .result
@@ -2074,10 +2121,43 @@ impl CoordinatorRpc {
                         state.scheduler.retire_claim(&stored.spec.id)?;
                         state.scheduler.submit_recovery(spec)?;
                     }
-                    for _ in 0..state.scheduler.shards.len() {
-                        state.drive().await?;
+                    let rounds = state.scheduler.shards.len();
+                    drop(state);
+                    // Publication completion takes this same per-Environment
+                    // guard. Do not wait for the driver while retaining it.
+                    drop(publication.take());
+                    for _ in 0..rounds {
+                        self.drive_scheduling().await?;
                     }
+                    publication = Some(
+                        self.create_guard(format!("publication:{}", r.environment_id))
+                            .await,
+                    );
+                    let current = {
+                        let state = self.0.state.lock().await;
+                        state.healthy()?;
+                        state
+                            .lifecycle
+                            .environments
+                            .get(&r.environment_id)
+                            .ok_or(Error::Conflict)?
+                    };
                     stored = session.get(&r.environment_id).await?;
+                    let current_task = session.upgrade_task().await?.ok_or(Error::Conflict)?;
+                    state = self.0.state.lock().await;
+                    if !unchanged(&state, &current)
+                        || current.as_ref() != &stored
+                        || stored.creation_generation != creation_generation
+                        || current_task != task
+                        || current_task.operations.get(&r.operation_id) != Some(&op)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    // The fresh catalog and durable read agree; no owner is
+                    // reconstructed from the old migration operation.
+                    drop(state);
+                } else {
+                    drop(state);
                 }
                 if stored.assignment.node_id == op.source_node_id {
                     if !defer_on_capacity {
@@ -2090,7 +2170,7 @@ impl CoordinatorRpc {
                     task = session
                         .save_upgrade(task.clone(), Some(task.revision))
                         .await?;
-                    drop(state);
+                    drop(publication);
                     return self
                         .finish_migration_deferral(&mut task, &r.operation_id, &op, None)
                         .await;

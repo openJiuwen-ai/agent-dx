@@ -263,6 +263,8 @@ sudo adxctl run
 
 `listen` 是 Coordinator 本机监听地址；`advertised_address` 必须是 adxlet、API Server 和 Ingress 可访问的地址（默认 mTLS 使用 `https://`，network 模式使用 `http://`）。Coordinator 会将该地址带 TTL 写入共享 Redis。mTLS 模式的 `tls.peers` 必须登记实际 API Server、Ingress 和所有 `node:<node_id>` 的叶证书 DER。
 
+Coordinator 的 Tokio 运行时默认使用 12 个工作线程。独立部署可在 Coordinator 进程环境中将 `ADX_COORDINATOR_WORKER_THREADS` 设为正整数，按 Pod CPU 配额调整。Worker 节点目录在变化时按 100 ms 的最小间隔合并发布，低流量时仍定期刷新。
+
 若 Redis 也由控制节点托管，可在该文件的 `services` 开头增加 `redis` 角色。多机访问时 Redis 不能只绑定回环地址；非回环监听必须配置绝对路径 `password_file`，并将带 URL 编码凭证的同一个 `redis_url` 配置到所有主机。
 
 ### 2. Worker 节点

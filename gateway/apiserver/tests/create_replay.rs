@@ -1329,6 +1329,74 @@ async fn registered_family_cannot_create_for_a_different_tenant() {
 }
 
 #[tokio::test]
+async fn native_create_identity_replay_preserves_the_original_environment_and_configuration() {
+    let fixture = Fixture::new().await;
+    let mut original = spec("identity-owner");
+    original.image = "original-image".into();
+    let first = fixture
+        .service
+        .create(
+            original.clone(),
+            json!({"name":"identity-owner", "image":"original-image"}),
+            "identity-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    let mut changed = spec("different-name");
+    changed.image = "different-image".into();
+    let replay = fixture
+        .service
+        .create(
+            changed.clone(),
+            json!({"name":"different-name", "image":"different-image"}),
+            "identity-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["environmentId"], first["environmentId"]);
+    assert_eq!(replay["requestId"], "identity-request");
+    assert_eq!(replay["newlyCreated"], true);
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 1);
+    assert!(!fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .contains_key("different-name"));
+
+    // A distinct request for the already-running name reuses the current Env.
+    // It does not rewrite its image or claim ownership of initialization.
+    changed.id = original.id.clone();
+    let reused = fixture
+        .service
+        .create(
+            changed,
+            json!({"name":"identity-owner", "image":"different-image"}),
+            "another-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused["environmentId"], first["environmentId"]);
+    assert_eq!(reused["requestId"], "identity-request");
+    assert_eq!(reused["newlyCreated"], false);
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.state.owners.lock().unwrap()["identity-owner"]
+            .record
+            .as_ref()
+            .unwrap()
+            .spec
+            .as_ref()
+            .unwrap()
+            .image,
+        "original-image"
+    );
+}
+
+#[tokio::test]
 async fn create_replay_keeps_labels_and_native_name_reuse() {
     let fixture = Fixture::new().await;
     let mut original = spec("metadata-replay");

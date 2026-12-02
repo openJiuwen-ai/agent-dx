@@ -1110,6 +1110,10 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
     let creator = Rig::request("directory-case", 0).create.unwrap().request_id;
     assert_eq!(created.creation_request_id, creator);
     assert_eq!(upsert.record.as_ref().unwrap().creation_request_id, creator);
+    assert_eq!(
+        upsert.record.as_ref().unwrap().creation_generation,
+        created.creation_generation
+    );
     let mut reuse = Rig::request("directory-case", 0);
     reuse.create.as_mut().unwrap().request_id = "directory-reuse".into();
     let reused = rig.nodes[0]
@@ -1955,6 +1959,10 @@ async fn local_first_https_directory_round_robin_and_concurrent_creation() {
         "b"
     );
     // Check placement while the records exist, then release the executions.
+    assert_eq!(
+        rig.session.get("lf-race").await.unwrap().spec.image,
+        "image"
+    );
     // A successful delete retires each record from the authoritative catalog.
     for id in ["lf-first", "lf-second", "lf-race"] {
         let record = rig.session.get(id).await.unwrap().result.unwrap();
@@ -2007,11 +2015,11 @@ async fn cancelled_local_rpc_finishes_once_and_retry_reuses_the_owner() {
         .create_local_environment(request)
         .await
         .is_err());
-    let record = tokio::time::timeout(Duration::from_secs(3), async {
+    let stored = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Ok(stored) = rig.session.get("cancelled").await {
-                if let Some(record) = stored.result {
-                    break record;
+                if stored.result.is_some() {
+                    break stored;
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2026,7 +2034,7 @@ async fn cancelled_local_rpc_finishes_once_and_retry_reuses_the_owner() {
         .into_inner()
         .record
         .unwrap();
-    let original: pb::EnvironmentRecord = record.try_into().unwrap();
+    let original: pb::EnvironmentRecord = (&stored).try_into().unwrap();
     assert_eq!(retry, original);
     assert_eq!(
         rig.backends
@@ -2059,24 +2067,136 @@ async fn existing_terminal_claim_reconciles_a_late_commit_into_scheduler_account
         .observation
         .get_or_insert_with(Default::default)
         .intent = Some(adx_core::observation::OperationIntent::User);
-    // Pause only the final result write, after the intent was acknowledged and
-    // the old runtime was removed.
+    // A cached lifecycle commit has one 300ms write budget, followed by a
+    // fenced publication repair and a fresh 300ms write budget. Pause long
+    // enough to keep the final write unknown after both attempts, while the
+    // intent (published before Backend::remove) remains acknowledged.
+    const PAUSE_MILLIS: u64 = 1500;
     *rig.backends[0].pause_writes_after_remove.lock().unwrap() =
-        Some((rig._redis.url.clone(), 500));
-    assert!(rig.nodes[0]
-        .delete_environment(pb::DeleteEnvironmentRequest {
-            expected_revision: None,
-
-            failed_revision: None,
-            node_session_id: String::new(),
-            assignment: running.assignment,
-            caller: caller(),
-            coordinator_epoch: 0,
-        })
+        Some((rig._redis.url.clone(), PAUSE_MILLIS));
+    let control_config = redis::AsyncConnectionConfig::new()
+        .set_response_timeout(Some(Duration::from_millis(PAUSE_MILLIS + 500)));
+    let mut control = redis::Client::open(rig._redis.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection_with_config(&control_config)
         .await
-        .is_err());
+        .unwrap();
+    let delete_started = std::time::Instant::now();
+    let mut deleting = tokio::spawn({
+        let mut node = rig.nodes[0].clone();
+        let assignment = running.assignment.clone();
+        async move {
+            node.delete_environment(pb::DeleteEnvironmentRequest {
+                expected_revision: None,
+                failed_revision: None,
+                node_session_id: String::new(),
+                assignment,
+                caller: caller(),
+                coordinator_epoch: 0,
+            })
+            .await
+        }
+    });
+    let blocked_after = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            if deleting.is_finished() {
+                panic!(
+                    "delete completed before the final-write delay witness: {:?}",
+                    (&mut deleting).await.unwrap()
+                );
+            }
+            let clients: String = redis::cmd("CLIENT")
+                .arg("LIST")
+                .query_async(&mut control)
+                .await
+                .unwrap();
+            let blocked = clients.lines().any(|line| {
+                line.split_whitespace().any(|field| {
+                    field
+                        .strip_prefix("flags=")
+                        .is_some_and(|flags| flags.contains('b'))
+                }) && line.split_whitespace().any(|field| field == "cmd=eval")
+            });
+            if rig.backends[0].removed.load(Ordering::SeqCst) == 1 && blocked {
+                break delete_started.elapsed();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("final Deleted Lua must reach Redis after runtime removal");
+    // Never queue this witness behind the blocked business connection.
+    let raw: String = redis::cmd("HGET")
+        .arg("adx:{test}:control:v1")
+        .arg("environment:late-delete")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    let before: adx_coordinator::storage::StoredEnvironment = serde_json::from_str(&raw).unwrap();
+    let intent = before.result.as_ref().unwrap();
+    assert_eq!(intent.state, adx_core::EnvironmentState::Running);
+    assert_eq!(intent.revision, terminal.revision - 2);
+    assert_eq!(
+        intent.observation.as_ref().unwrap().intent,
+        Some(adx_core::observation::OperationIntent::User)
+    );
+    assert!(intent.resources_held);
+    let error = deleting
+        .await
+        .unwrap()
+        .expect_err("unconfirmed Deleted publication must not report success");
+    let error_after = delete_started.elapsed();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
     assert_eq!(rig.backends[0].removed.load(Ordering::SeqCst), 1);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let raw: String = redis::cmd("HGET")
+        .arg("adx:{test}:control:v1")
+        .arg("environment:late-delete")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    let unconfirmed: adx_coordinator::storage::StoredEnvironment =
+        serde_json::from_str(&raw).unwrap();
+    assert_eq!(unconfirmed.result.as_ref().unwrap(), intent);
+    let receipt: Option<String> = redis::cmd("GET")
+        .arg("adx:{test}:control:v1:deleted:late-delete")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    assert!(
+        receipt.is_none(),
+        "Deleted must still be unconfirmed at the failed reply"
+    );
+    assert_eq!(rig.managers[0].used(), Resources::default());
+    let metrics = rig.rpc.metrics().await.unwrap();
+    assert!(
+        metrics
+            .contains("adx_coordinator_node_reserved_cpu_millis{shard_id=\"0\",node_id=\"a\"} 100"),
+        "{metrics}"
+    );
+    // An independent sentinel write acknowledges natural expiry. It does not
+    // unpause Redis or share the connection carrying the terminal mutation.
+    let _: String = redis::cmd("SET")
+        .arg("test:fixture:late-delete:pause-ended")
+        .arg("1")
+        .arg("PX")
+        .arg(5000)
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    eprintln!(
+        "late_delete_fault_evidence={}",
+        serde_json::json!({
+            "pause_ms": PAUSE_MILLIS, "store_command_timeout_ms": 300,
+            "budget_model": "cached write; fenced repair; at most one fresh retry",
+            "blocked_final_write_after_ms": blocked_after.as_secs_f64() * 1000.0,
+            "delete_error_after_ms": error_after.as_secs_f64() * 1000.0,
+            "delete_error_code": format!("{:?}", error.code()),
+            "acknowledged_intent_revision": intent.revision,
+            "runtime_removed": 1, "deleted_receipt_at_error": false,
+            "local_reserved_cpu_at_error": 0, "coordinator_reserved_cpu_at_error": 100,
+            "natural_expiry_ack_after_ms": delete_started.elapsed().as_secs_f64() * 1000.0,
+        })
+    );
     // Fault injection: complete the already-cleaned result directly in storage,
     // without the coordinator observing it. CLIENT PAUSE alone may discard a
     // command when its connection closes, so it does not prove late application.
@@ -2187,6 +2307,70 @@ async fn central_create_has_no_durable_pending_and_one_success_publication() {
     assert_eq!(
         stored.result.unwrap().runtime.id,
         created.runtime.unwrap().id
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis and mTLS; run control-rpc suite"]
+async fn ordinary_central_create_does_not_read_redis_before_dispatch() {
+    let mut rig = Rig::new().await;
+    let before_get = redis_command_calls(&rig._redis, "get").await;
+    let before_hmget = redis_command_calls(&rig._redis, "hmget").await;
+    let mut client = rig.coordinator.clone();
+    let task = tokio::spawn(async move {
+        let mut request = create("unpublished-central");
+        request.request_id = "ordinary-fresh-request".into();
+        client.create_environment(request).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while rig
+            .backends
+            .iter()
+            .map(|backend| backend.started.load(Ordering::SeqCst))
+            .sum::<usize>()
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // This fixture performs exactly one real Session::get at the execution
+    // boundary, then pauses before Running publication. Admission itself must
+    // neither inspect the request receipt nor read the Environment from Redis.
+    assert_eq!(
+        redis_command_calls(&rig._redis, "get").await - before_get,
+        0
+    );
+    assert_eq!(
+        redis_command_calls(&rig._redis, "hmget").await - before_hmget,
+        1
+    );
+    let created = task.await.unwrap().unwrap().into_inner().record.unwrap();
+    rig.delete(&created).await;
+
+    // The successful request receipt outlives its Environment. A fresh name
+    // with the same public Request ID must replay without a second runtime.
+    let mut replay = create("fresh-name-for-retired-request");
+    replay.request_id = "ordinary-fresh-request".into();
+    let replayed = rig
+        .coordinator
+        .clone()
+        .create_environment(replay)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!replayed.newly_created);
+    assert_eq!(
+        replayed.record.unwrap().state,
+        pb::EnvironmentState::Deleted as i32
+    );
+    assert_eq!(
+        rig.backends
+            .iter()
+            .map(|backend| backend.started.load(Ordering::SeqCst))
+            .sum::<usize>(),
+        1
     );
 }
 
@@ -2559,6 +2743,30 @@ async fn default_local_create_persists_only_success() {
             .spec
             .id,
         "unpublished-central"
+    );
+    let deadline = adx_transport::deadline::Deadline::after(Duration::from_secs(2)).unwrap();
+    let replay = rig.claimants[0]
+        .reserve_local_environment(pb::ClaimEnvironmentRequest {
+            spec: Some(spec("fresh-name-with-existing-receipt").into()),
+            caller: caller(),
+            node_session_id: "boot-a".into(),
+            devices: vec![],
+            request_id: "local-memory-request".into(),
+            create_deadline_unix_millis: deadline.unix_millis(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        replay.outcome,
+        Some(pb::claim_environment_response::Outcome::Fallback(true))
+    ));
+    assert_eq!(
+        rig.session
+            .get("fresh-name-with-existing-receipt")
+            .await
+            .unwrap_err(),
+        adx_core::Error::NotFound
     );
     rig.delete(&record).await;
 }

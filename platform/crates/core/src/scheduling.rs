@@ -382,14 +382,16 @@ pub fn validate_device_assignment(
 pub struct DeviceLedger {
     inventory: Vec<Device>,
     held: BTreeMap<String, Vec<DeviceAllocation>>,
-    busy: BTreeSet<(DeviceKind, u32)>,
+    busy: BTreeMap<(DeviceKind, u32), DeviceAllocation>,
 }
 impl DeviceLedger {
     pub fn inventory(&self) -> &[Device] {
         &self.inventory
     }
+    /// Iterate occupied devices, including removed inventory, without visiting
+    /// per-Environment records (which may contain no device allocations).
     pub fn allocated(&self) -> impl Iterator<Item = &DeviceAllocation> {
-        self.held.values().flatten()
+        self.busy.values()
     }
 
     pub fn update(&mut self, devices: Vec<Device>) -> Result<()> {
@@ -400,7 +402,7 @@ impl DeviceLedger {
     pub fn available(&self) -> Vec<Device> {
         self.inventory
             .iter()
-            .filter(|d| d.healthy && !self.busy.contains(&(d.kind, d.id)))
+            .filter(|d| d.healthy && !self.busy.contains_key(&(d.kind, d.id)))
             .cloned()
             .collect()
     }
@@ -430,7 +432,8 @@ impl DeviceLedger {
         }) {
             return Err(Error::NoCapacity);
         }
-        self.busy.extend(allocated.iter().map(|d| (d.kind, d.id)));
+        self.busy
+            .extend(allocated.iter().map(|d| ((d.kind, d.id), d.clone())));
         self.held.insert(id.into(), allocated.to_vec());
         Ok(())
     }
@@ -454,11 +457,12 @@ impl DeviceLedger {
         }
         if allocated
             .iter()
-            .any(|d| self.busy.contains(&(d.kind, d.id)))
+            .any(|d| self.busy.contains_key(&(d.kind, d.id)))
         {
             return Err(Error::Conflict);
         }
-        self.busy.extend(allocated.iter().map(|d| (d.kind, d.id)));
+        self.busy
+            .extend(allocated.iter().map(|d| ((d.kind, d.id), d.clone())));
         self.held.insert(id.into(), allocated.to_vec());
         Ok(())
     }
@@ -530,4 +534,49 @@ pub struct SchedulingFailure {
     pub max_capacity: Resources,
     pub max_available: Resources,
     pub rejections: BTreeMap<String, u64>,
+}
+
+#[cfg(test)]
+mod device_metrics_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn allocated_device_iteration_is_bounded_by_devices_not_empty_environment_records() {
+        let mut ledger = DeviceLedger::default();
+        for index in 0..20_000 {
+            ledger
+                .reserve(&format!("ordinary-{index}"), &[], &[])
+                .unwrap();
+        }
+        let allocation = DeviceAllocation {
+            id: 7,
+            kind: DeviceKind::Gpu,
+            model: "removed".into(),
+        };
+        ledger
+            .restore("gpu", std::slice::from_ref(&allocation))
+            .unwrap();
+        ledger
+            .restore("gpu", std::slice::from_ref(&allocation))
+            .unwrap();
+        assert!(matches!(
+            ledger.restore("other", std::slice::from_ref(&allocation)),
+            Err(Error::Conflict)
+        ));
+        ledger.release("ordinary-0").unwrap();
+        assert_eq!(ledger.held.len(), 20_000);
+        assert_eq!(ledger.allocated().size_hint(), (1, Some(1)));
+        assert_eq!(
+            ledger.allocated().cloned().collect::<Vec<_>>(),
+            vec![allocation]
+        );
+        ledger.update(vec![]).unwrap();
+        assert_eq!(
+            ledger.allocated().count(),
+            1,
+            "removed inventory still has a reservation"
+        );
+        ledger.release("gpu").unwrap();
+        assert_eq!(ledger.allocated().size_hint(), (0, Some(0)));
+    }
 }

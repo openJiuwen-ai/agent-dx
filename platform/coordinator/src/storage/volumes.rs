@@ -1041,7 +1041,12 @@ impl Session {
                 command.arg("").arg("").arg(0);
             }
         }
+        let write = self
+            .store
+            .publication_write(self.epoch, vec![HEADER.into()])
+            .await;
         let result = self.store.query::<u8>(command).await?;
+        write.finish(false, vec![]);
         if result == 2 {
             return Err(Error::Conflict);
         }
@@ -1432,7 +1437,12 @@ impl Session {
             remove
                 .arg(header.ok_or(Error::Conflict)?)
                 .arg(encode(&next_header)?);
+            let write = self
+                .store
+                .publication_write(self.epoch, vec![HEADER.into()])
+                .await;
             let _: u8 = self.store.query(remove).await?;
+            write.finish(false, vec![]);
         }
         Ok(next)
     }

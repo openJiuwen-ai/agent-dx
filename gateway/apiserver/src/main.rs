@@ -136,6 +136,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             accepted = listener.accept() => {
                 let (socket, _peer_address) = accepted?;
+                if let Err(error) = socket.set_nodelay(true) {
+                    adx_observability::warn!(%error, "API TCP_NODELAY configuration failed");
+                    continue;
+                }
                 let api = api.clone();
                 let acceptor = acceptor.clone();
                 let stop = receiver.clone();

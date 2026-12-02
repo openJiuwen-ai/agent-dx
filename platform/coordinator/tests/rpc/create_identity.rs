@@ -85,9 +85,12 @@ async fn central_create_handles_old_node_identity_and_recovers_rejected_results(
         if identity.is_empty() {
             let response = result.unwrap().into_inner();
             assert!(response.newly_created);
+            let record = response.record.unwrap();
+            assert_eq!(record.creation_request_id, request.request_id);
             assert_eq!(
-                response.record.unwrap().creation_request_id,
-                request.request_id
+                record.creation_generation,
+                record.assignment.as_ref().unwrap().generation,
+                "central dispatch must supply the authoritative creation generation"
             );
         } else {
             let error = result.unwrap_err();
@@ -105,6 +108,7 @@ async fn central_create_handles_old_node_identity_and_recovers_rejected_results(
         assert!(!retry.newly_created);
         let record = retry.record.unwrap();
         assert_eq!(record.creation_request_id, "original-request");
+        assert_eq!(record.creation_generation, stored.creation_generation);
         assert_eq!(
             record.assignment.unwrap().generation,
             running.assignment.generation

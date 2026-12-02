@@ -97,6 +97,13 @@ async fn publication_reset_preserves_delete_and_recreate_generation_without_redi
     assert_eq!(frame.upserts.len(), 1);
     let current = frame.upserts[0].record.as_ref().unwrap();
     assert_eq!(current.assignment.as_ref().unwrap().generation, 2);
+    assert_eq!(
+        (
+            current.creation_request_id.as_str(),
+            current.creation_generation
+        ),
+        ("new", 2)
+    );
     assert_eq!(current.runtime.as_ref().unwrap().id, next.runtime.id);
 }
 

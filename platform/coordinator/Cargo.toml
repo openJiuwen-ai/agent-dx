@@ -20,6 +20,7 @@ http-body-util = "0.1"
 bytes = "1"
 uuid = { version = "1", features = ["v4"] }
 futures-util = "0.3"
+prost = "0.13"
 adx-discovery = { path = "../crates/discovery" }
 tokio-stream = { version = "0.1", features = ["net"] }
 sha2 = "0.10"
