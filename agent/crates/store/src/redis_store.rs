@@ -2,6 +2,43 @@ use crate::*;
 use redis::aio::MultiplexedConnection;
 use std::time::Duration;
 
+/// `rediss://` uses the AgentOS CA injected via ADX_REDIS_TLS_CA.
+fn redis_client(url: &str) -> redis::RedisResult<redis::Client> {
+    if url.starts_with("rediss://") {
+        let ca_path = std::env::var("ADX_REDIS_TLS_CA").map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "ADX_REDIS_TLS_CA is required for rediss://",
+            ))
+        })?;
+        let root_cert = std::fs::read(&ca_path).map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "cannot read ADX_REDIS_TLS_CA",
+            ))
+        })?;
+        // Do not surface the third-party error here: redis-rs may echo the
+        // connection string (which can carry a password) in its Display.
+        redis::Client::build_with_tls(
+            url,
+            redis::TlsCertificates {
+                client_tls: None,
+                root_cert: Some(root_cert),
+            },
+        )
+        .map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "invalid Redis TLS configuration for rediss://",
+            ))
+        })
+    } else {
+        redis::Client::open(url).map_err(|_| {
+            redis::RedisError::from((redis::ErrorKind::InvalidClientConfig, "invalid Redis URL"))
+        })
+    }
+}
+
 // Validate all preconditions before mutation. Values remain opaque JSON strings;
 // only the revision string is decoded, so application u64 fields never pass through Lua numbers.
 const CAS: &str = r#"
@@ -95,8 +132,8 @@ impl RedisRepository {
                 "invalid namespace, timeout or Redis concurrency budget".into(),
             ));
         }
-        let client =
-            redis::Client::open(url).map_err(|_| Error::Invalid("invalid Redis URL".into()))?;
+        let client = redis_client(url)
+            .map_err(|error| Error::Invalid(format!("invalid Redis URL: {error}")))?;
         Ok(Self {
             client,
             connection: std::sync::Arc::new(tokio::sync::Mutex::new(ConnectionState {

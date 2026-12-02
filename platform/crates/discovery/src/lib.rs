@@ -10,6 +10,46 @@ use std::{
 };
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+
+/// Build a Redis client. `rediss://` uses the CA injected by deployment
+/// (`ADX_REDIS_TLS_CA`, pointing at the AgentOS common CA); plaintext URLs
+/// keep the existing behavior.
+pub fn redis_client(url: &str) -> redis::RedisResult<redis::Client> {
+    if url.starts_with("rediss://") {
+        let ca_path = std::env::var("ADX_REDIS_TLS_CA").map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "ADX_REDIS_TLS_CA is required for rediss://",
+            ))
+        })?;
+        let root_cert = std::fs::read(&ca_path).map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "cannot read ADX_REDIS_TLS_CA",
+            ))
+        })?;
+        // Do not surface the third-party error here: redis-rs may echo the
+        // connection string (which can carry a password) in its Display.
+        redis::Client::build_with_tls(
+            url,
+            redis::TlsCertificates {
+                client_tls: None,
+                root_cert: Some(root_cert),
+            },
+        )
+        .map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "invalid Redis TLS configuration for rediss://",
+            ))
+        })
+    } else {
+        redis::Client::open(url).map_err(|_| {
+            redis::RedisError::from((redis::ErrorKind::InvalidClientConfig, "invalid Redis URL"))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinatorEndpoint {
@@ -108,8 +148,9 @@ impl RedisDiscovery {
             return Err(Error::Invalid("discovery timeout must be positive".into()));
         }
         Ok(Self {
-            client: redis::Client::open(url)
-                .map_err(|_| Error::Invalid("invalid discovery Redis endpoint".into()))?,
+            client: redis_client(url).map_err(|error| {
+                Error::Invalid(format!("invalid discovery Redis endpoint: {error}"))
+            })?,
             connection: Arc::default(),
             namespace: namespace.into(),
             timeout,

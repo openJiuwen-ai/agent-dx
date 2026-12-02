@@ -1225,3 +1225,124 @@ fn example_creation_metrics_scrape_matches_the_private_api_listener() {
         json!(["127.0.0.1:19093"])
     );
 }
+
+#[test]
+fn rediss_requires_readable_redis_tls_ca_and_injects_it_into_service_env() {
+    let root = tempfile::tempdir().unwrap();
+    let ca = root.path().join("ca.crt");
+    std::fs::write(&ca, b"test-ca").unwrap();
+
+    let mut deployment = test_deployment(root.path());
+    deployment.redis_url = "rediss://127.0.0.1:6379/".to_owned();
+    deployment.redis_tls_ca = None;
+    let error = deployment
+        .validate_redis_tls_material()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("redis_tls_ca"), "{error}");
+    // status/stop load the deployment through validate(); a missing CA path must
+    // not block them either.
+    deployment.validate().unwrap();
+
+    // CA readability is a filesystem concern and must not make plain config
+    // loading fail: adxctl status/stop still need to reach a running deployment
+    // while the CA is temporarily missing (e.g. during certificate rotation).
+    deployment.redis_tls_ca = Some(root.path().join("missing-ca.crt"));
+    deployment.validate().unwrap();
+    let error = deployment
+        .validate_redis_tls_material()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not readable"), "{error}");
+
+    deployment.redis_tls_ca = Some(ca.clone());
+    deployment.validate_redis_tls_material().unwrap();
+    let processes = deployment.render(&root.path().join("rediss-render")).unwrap();
+    assert!(processes.iter().all(|process| {
+        process.env.get("ADX_REDIS_TLS_CA") == Some(&ca.display().to_string())
+    }));
+}
+
+#[test]
+fn rediss_rejects_a_managed_redis_service() {
+    let root = tempfile::tempdir().unwrap();
+    let ca = root.path().join("ca.crt");
+    std::fs::write(&ca, b"test-ca").unwrap();
+    let path = root.path().join("managed-redis.yaml");
+    let ca_path = ca.display().to_string().replace('\\', "/");
+    let package = root.path().display().to_string().replace('\\', "/");
+    let data = root.path().join("redis").display().to_string().replace('\\', "/");
+    std::fs::write(
+        &path,
+        format!(
+            r#"schema_version: 1
+package_dir: "{package}"
+state_dir: "{package}/state"
+redis_url: rediss://127.0.0.1:6379/
+redis_tls_ca: "{ca_path}"
+namespace: test
+restart_delay_ms: 1000
+stop_timeout_seconds: 30
+services:
+  - id: redis
+    role: redis
+    config:
+      bind: 127.0.0.1
+      port: 6379
+      data_dir: "{data}"
+      appendfsync: everysec
+  - id: coordinator
+    role: coordinator
+    config: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let error = Deployment::load(&path).err().unwrap().to_string();
+    assert!(error.contains("managed Redis"), "{error}");
+}
+
+#[test]
+fn rediss_load_does_not_require_a_readable_ca_for_status_and_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("missing-ca.yaml");
+    let package = root
+        .path()
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let ca_path = root
+        .path()
+        .join("does-not-exist.pem")
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    std::fs::write(
+        &path,
+        format!(
+            r#"schema_version: 1
+package_dir: "{package}"
+state_dir: "{package}/state"
+redis_url: rediss://127.0.0.1:6379/
+redis_tls_ca: "{ca_path}"
+namespace: test
+restart_delay_ms: 1000
+stop_timeout_seconds: 30
+services:
+  - id: coordinator
+    role: coordinator
+    config: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    // adxctl status/stop load the deployment through validate(); they must keep
+    // working while the CA is temporarily unavailable (certificate rotation,
+    // unmounted secret, mistyped path). Only start/render paths check the file.
+    let deployment = Deployment::load(&path).unwrap();
+    let error = deployment
+        .validate_redis_tls_material()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not readable"), "{error}");
+}

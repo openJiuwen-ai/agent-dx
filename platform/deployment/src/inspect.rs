@@ -3,10 +3,56 @@ use adx_deployment::config::Deployment;
 use clap::{Parser, Subcommand};
 use redis::{aio::MultiplexedConnection, FromRedisValue};
 use serde_json::{json, Value};
-use std::{error::Error, path::PathBuf, time::Duration};
+use std::{error::Error, path::{Path, PathBuf}, time::Duration};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `rediss://` uses the AgentOS CA injected via ADX_REDIS_TLS_CA.
+fn redis_client(url: &str, tls_ca: Option<&Path>) -> redis::RedisResult<redis::Client> {
+    if url.starts_with("rediss://") {
+        let ca_path = tls_ca
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                std::env::var_os("ADX_REDIS_TLS_CA")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from)
+            })
+            .ok_or_else(|| {
+                redis::RedisError::from((
+                    redis::ErrorKind::InvalidClientConfig,
+                    "ADX_REDIS_TLS_CA is required for rediss://",
+                ))
+            })?;
+        let root_cert = std::fs::read(&ca_path).map_err(|error| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "cannot read ADX_REDIS_TLS_CA",
+                format!("{}: {error}", ca_path.display()),
+            ))
+        })?;
+        // Do not surface the third-party error here: redis-rs may echo the
+        // connection string (which can carry a password) in its Display.
+        redis::Client::build_with_tls(
+            url,
+            redis::TlsCertificates {
+                client_tls: None,
+                root_cert: Some(root_cert),
+            },
+        )
+        .map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "invalid Redis TLS configuration for rediss://",
+            ))
+        })
+    } else {
+        redis::Client::open(url).map_err(|_| {
+            redis::RedisError::from((redis::ErrorKind::InvalidClientConfig, "invalid Redis URL"))
+        })
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -93,10 +139,14 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let deployment =
-        Deployment::load(&cli.config).map_err(|_| "cannot load ADX deployment configuration")?;
-    let client = redis::Client::open(deployment.redis_url)
-        .map_err(|_| "invalid configured Redis endpoint")?;
+    let deployment = Deployment::load(&cli.config).map_err(|error| {
+        format!(
+            "cannot load ADX deployment configuration {}: {error}",
+            cli.config.display()
+        )
+    })?;
+    let client = redis_client(&deployment.redis_url, deployment.redis_tls_ca.as_deref())
+        .map_err(|error| format!("invalid configured Redis endpoint: {error}"))?;
     let mut connection = match tokio::time::timeout(
         QUERY_TIMEOUT,
         // QUERY_TIMEOUT is the inspection command's authoritative response budget.

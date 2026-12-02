@@ -172,6 +172,8 @@ pub struct Deployment {
     pub package_dir: PathBuf,
     pub state_dir: PathBuf,
     pub redis_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis_tls_ca: Option<PathBuf>,
     pub namespace: String,
     pub restart_delay_ms: u64,
     pub stop_timeout_seconds: u64,
@@ -260,6 +262,8 @@ struct ProfileDeployment {
     state_dir: Option<PathBuf>,
     #[serde(default)]
     redis_url: Option<String>,
+    #[serde(default)]
+    redis_tls_ca: Option<PathBuf>,
     #[serde(default)]
     namespace: Option<String>,
     #[serde(default)]
@@ -427,7 +431,7 @@ impl Deployment {
         let mut value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
         expand_environment(&mut value)?;
-        let deployment = if value.get("profile").is_some() {
+        let mut deployment = if value.get("profile").is_some() {
             let profile: ProfileDeployment = serde_json::from_value(value)
                 .map_err(|error| format!("invalid profile configuration: {error}"))?;
             resolve_profile(profile)?
@@ -435,6 +439,16 @@ impl Deployment {
             serde_json::from_value(value)
                 .map_err(|error| format!("invalid deployment configuration: {error}"))?
         };
+        // Profile templates do not carry a TLS CA field. The deployment wrapper
+        // exports ADX_REDIS_TLS_CA; fold it into the deployment so validation and
+        // per-service env injection have one authoritative value.
+        if deployment.redis_tls_ca.is_none() && deployment.redis_url.starts_with("rediss://") {
+            if let Some(value) = std::env::var_os("ADX_REDIS_TLS_CA") {
+                if !value.is_empty() {
+                    deployment.redis_tls_ca = Some(PathBuf::from(value));
+                }
+            }
+        }
         deployment.validate()?;
         Ok(deployment)
     }
@@ -443,6 +457,28 @@ impl Deployment {
         serde_saphyr::to_string(self)
             .map_err(|error| format!("cannot serialize effective deployment: {error}").into())
     }
+
+    /// Filesystem-dependent half of Redis TLS validation.
+    ///
+    /// Deliberately kept out of [`Self::validate`]: `adxctl status`/`stop` load
+    /// the deployment through `validate`, and those must keep working while the
+    /// CA file is temporarily unavailable (certificate rotation, unmounted
+    /// secret, mistyped path). Only commands that start or render services call
+    /// this.
+    pub fn validate_redis_tls_material(&self) -> Result<()> {
+        if !self.redis_url.starts_with("rediss://") {
+            return Ok(());
+        }
+        let ca = self
+            .redis_tls_ca
+            .as_ref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or("rediss:// requires redis_tls_ca")?;
+        std::fs::File::open(ca)
+            .map_err(|error| format!("redis_tls_ca is not readable: {}: {error}", ca.display()))?;
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.logging.validate()?;
         self.tracing.validate()?;
@@ -465,9 +501,20 @@ impl Deployment {
             || self.restart_delay_ms > 60_000
             || self.stop_timeout_seconds == 0
             || self.stop_timeout_seconds > 86_400
-            || !self.redis_url.starts_with("redis://")
+            || !(self.redis_url.starts_with("redis://")
+                || self.redis_url.starts_with("rediss://"))
         {
             return Err("invalid deployment version, paths, Redis URL or limits".into());
+        }
+        if self.redis_url.starts_with("rediss://") {
+            // CA 是否存在/可读属于运行期材料检查，放在
+            // validate_redis_tls_material()；这里只保留与外部状态无关的结构约束。
+            if self.services.iter().any(|service| service.role == Role::Redis) {
+                return Err(
+                    "rediss:// cannot be used with the managed Redis service; configure an external TLS Redis or use redis://"
+                        .into(),
+                );
+            }
         }
         let mut ids = BTreeSet::new();
         let mut sockets = BTreeSet::new();
@@ -680,6 +727,7 @@ impl Deployment {
 
     pub fn render(&self, output_directory: &Path) -> Result<Vec<Process>> {
         self.validate()?;
+        self.validate_redis_tls_material()?;
         fs::create_dir(output_directory)?;
         fs::set_permissions(output_directory, fs::Permissions::from_mode(0o700))?;
         let mut processes = Vec::new();
@@ -704,6 +752,13 @@ impl Deployment {
                 service.config.clone()
             };
             let mut environment = service.env.clone();
+            if self.redis_url.starts_with("rediss://") {
+                if let Some(ca) = self.redis_tls_ca.as_ref().filter(|path| !path.as_os_str().is_empty()) {
+                    environment
+                        .entry("ADX_REDIS_TLS_CA".into())
+                        .or_insert_with(|| ca.display().to_string());
+                }
+            }
             let mut admin_socket = None;
             let mut health_url = None;
             let config_path = output_directory.join(format!(
@@ -873,6 +928,9 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
     }
     if let Some(value) = input.redis_url {
         deployment.redis_url = value;
+    }
+    if let Some(value) = input.redis_tls_ca {
+        deployment.redis_tls_ca = Some(value);
     }
     if let Some(value) = input.namespace {
         deployment.namespace = value;
