@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import ssl
+import sys
 import tempfile
 import threading
 import time
@@ -141,6 +142,8 @@ def run(connection, image, output, ca_path, *, runtime='runc', node_ids=('node1'
         resources,
     )
 
+    case_log = logging.Logger(__name__, level=logging.INFO)
+    case_log.addHandler(logging.StreamHandler(sys.stdout))
     checks = {}
     cases = []
     environment = None
@@ -154,10 +157,10 @@ def run(connection, image, output, ca_path, *, runtime='runc', node_ids=('node1'
     def passed(case_id, started):
         seconds = round(time.monotonic() - started, 3)
         cases.append({'id': case_id, 'status': 'passed', 'seconds': seconds})
-        print(f'[SDK CASE PASS] {case_id} ({seconds:.3f}s)', flush=True)
+        case_log.info('[SDK CASE PASS] %s (%.3fs)', case_id, seconds)
 
     def begin(case_id):
-        print(f'[SDK CASE RUN] {case_id}', flush=True)
+        case_log.info('[SDK CASE RUN] %s', case_id)
         return time.monotonic()
 
     try:
@@ -374,6 +377,9 @@ def run(connection, image, output, ca_path, *, runtime='runc', node_ids=('node1'
             raise AssertionError(written)
         if not (environment.files.read('/tmp/adx-functional/binary.bin', format='bytes') == binary):
             raise AssertionError()
+        with environment.files.stream_file('/tmp/adx-functional/binary.bin', chunk_size=4096) as stream:
+            if b''.join(stream) != binary or not stream.completed:
+                raise AssertionError('stream_file did not deliver the complete binary payload')
         passed('filesystem.binary-read-write', started)
 
         started = begin('filesystem.directory-copy-and-depth')
@@ -533,7 +539,7 @@ def run(connection, image, output, ca_path, *, runtime='runc', node_ids=('node1'
             'cases': cases,
         }
         Path(output).write_text(json.dumps(result, indent=2) + '\n')
-        print(json.dumps(result), flush=True)
+        case_log.info('%s', json.dumps(result))
     finally:
         if server is not None:
             try:
