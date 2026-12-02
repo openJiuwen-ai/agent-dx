@@ -1220,11 +1220,10 @@ async fn list_returns_snapshot_when_node_details_fail_or_exhaust_budget() {
             assert_eq!(list["total"], if filter { 0 } else { 2 });
             if !filter {
                 assert!(
-                    list["items"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .all(|record| record["node_ip"].is_null())
+                    list["items"].as_array().unwrap().iter().all(|record| {
+                        record["node_ip"].is_null() && record["state"] == "unavailable"
+                    }),
+                    "a Home without a session must not be listed as ready: {list}"
                 );
             }
         }
@@ -1728,6 +1727,137 @@ async fn ip_filtered_list_is_incomplete_when_home_session_expired() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["total"], 0);
     assert_eq!(list["complete"], false);
+}
+
+fn lookup_status_count(api: &WorkspaceApi, status: &str) -> u64 {
+    api.requests.with_label_values(&["lookup", status]).get()
+}
+
+/// Home 会话过期后，点查询必须与调额一样返回 503，不能把登记的 `node_id`
+/// 包装成 `state=ready`。列表仍给出快照，但用 `unavailable` 标出故障。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lookup_does_not_report_ready_when_home_has_no_meta_session() {
+    use crate::meta::store::{
+        MetaEntity, MetaRead, MetaTxn, OperationResult, RequestOutcome, StoreOperation,
+        TxnCondition, TxnMutation,
+    };
+    let fixture = Fixture::new().await;
+    let reservation = fixture.prepare_workspace("offline").await;
+    let (status, ready) = fixture
+        .request("GET", "/v1/workspaces/offline", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["state"], "ready");
+    assert_eq!(ready["node_id"], "entry");
+    assert_eq!(ready["node_ip"], "127.0.0.1");
+    let ready_lookups = lookup_status_count(&fixture.api, "200");
+    assert!(ready_lookups >= 1);
+
+    let state = fixture
+        .store
+        .read(MetaRead::Root {
+            root_id: reservation.id.0,
+        })
+        .await
+        .unwrap();
+    let Some(MetaEntity::Root(mut root)) = state.entity else {
+        panic!("missing root");
+    };
+    let original = root.clone();
+    root.home_node_id = "expired-home".into();
+    fixture
+        .store
+        .register_node_session(
+            RequestKey::new("expired-home", "register-lookup"),
+            NodeSessionLease {
+                node_id: "expired-home".into(),
+                session_id: "old".into(),
+                grpc_addr: "127.0.0.2:1".into(),
+                data_addr: String::new(),
+                rest_addr: String::new(),
+                nfs_addr: "127.0.0.2".into(),
+                ownerfs_enabled: true,
+                storage_devices: Vec::new(),
+                lease_ttl: Duration::from_millis(1),
+            },
+        )
+        .await
+        .unwrap();
+    let mut txn = MetaTxn::new(
+        RequestKey::new("test", "move-home-lookup"),
+        StoreOperation::RecoverRoot,
+    );
+    txn.conditions
+        .push(TxnCondition::RequestAbsent(txn.request.clone()));
+    txn.conditions
+        .push(TxnCondition::EntityEquals(MetaEntity::Root(original)));
+    txn.mutations.push(TxnMutation::Put(MetaEntity::Root(root)));
+    txn.mutations
+        .push(TxnMutation::RecordRequestOutcome(RequestOutcome {
+            request: txn.request.clone(),
+            operation: txn.operation,
+            result: OperationResult::Empty,
+        }));
+    assert!(matches!(
+        fixture.store.compare_and_commit(txn).await.unwrap(),
+        crate::meta::store::TxnOutcome::Committed { .. }
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let response = fixture
+        .api
+        .clone()
+        .router()
+        .oneshot(
+            Request::get("/v1/workspaces/offline")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[RETRY_AFTER], "1");
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["error"], "owner_node_unavailable");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("Home has no current Meta session")),
+        "{body}"
+    );
+    assert!(body.get("state").is_none(), "{body}");
+    assert!(body.get("node_id").is_none(), "{body}");
+    assert!(body.get("node_ip").is_none(), "{body}");
+    assert_eq!(lookup_status_count(&fixture.api, "200"), ready_lookups);
+    assert!(lookup_status_count(&fixture.api, "503") >= 1);
+
+    let (status, list) = fixture.request("GET", "/v1/workspaces", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let item = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["owner"] == "offline")
+        .unwrap();
+    assert_eq!(item["node_id"], "expired-home");
+    assert!(item["node_ip"].is_null());
+    assert_eq!(item["state"], "unavailable");
+
+    // 会话仍在时，属性读失败只留空 uid/gid/mode，不把活着的 Home 报成无会话。
+    let live = Fixture::new().await;
+    live.prepare_workspace("stat-failed").await;
+    std::fs::remove_dir(live.directory.path().join("ownerfs/stat-failed")).unwrap();
+    let (status, record) = live
+        .request("GET", "/v1/workspaces/stat-failed", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["state"], "ready");
+    assert_eq!(record["node_id"], "entry");
+    assert_eq!(record["node_ip"], "127.0.0.1");
+    assert!(record["uid"].is_null(), "{record}");
+    assert!(record["gid"].is_null(), "{record}");
+    assert!(record["mode"].is_null(), "{record}");
 }
 
 /// 配额 API（7.2/7.3/7.5，配额未启用的 Home）：`quota_limit_bytes=0`

@@ -448,7 +448,7 @@ fn required_placement_groups_are_checked_for_conflicts() {
 async fn ready_workspace_returns_its_node() {
     let endpoint = serve(response(
         "200 OK",
-        r#"{"owner":"alice","node_id":"node-a","state":"ready"}"#,
+        r#"{"owner":"alice","node_id":"node-a","node_ip":"10.0.0.8","state":"ready"}"#,
     ));
     assert_eq!(
         resolver(vec![endpoint]).node_id("alice").await.unwrap(),
@@ -500,7 +500,7 @@ async fn rejected_credentials_are_unavailable_without_failover() {
 
 #[tokio::test]
 async fn malformed_or_nodeless_responses_are_internal() {
-    for body in [r#"not-json"#, r#"{"state":"ready"}"#] {
+    for body in [r#"not-json"#, r#"{"state":"ready","node_ip":"10.0.0.8"}"#] {
         let endpoint = serve(response("200 OK", body));
         assert_eq!(
             resolver(vec![endpoint])
@@ -514,11 +514,40 @@ async fn malformed_or_nodeless_responses_are_internal() {
 }
 
 #[tokio::test]
+async fn ready_record_without_home_address_is_not_a_placement_target() {
+    for body in [
+        r#"{"node_id":"dead-home","state":"ready"}"#,
+        r#"{"node_id":"dead-home","node_ip":null,"state":"ready"}"#,
+        r#"{"node_id":"dead-home","node_ip":"  ","state":"ready"}"#,
+        r#"{"node_id":"dead-home","node_ip":"10.0.0.9","state":"unavailable"}"#,
+    ] {
+        let endpoint = serve(response("200 OK", body));
+        let error = resolver(vec![endpoint]).node_id("alice").await.unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition, "{body}: {error}");
+        assert!(
+            !error.message().contains("dead-home"),
+            "affinity must not adopt the dead node id: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unavailable_lookup_does_not_adopt_a_node_id_from_the_error_body() {
+    let down = serve(response(
+        "503 Service Unavailable",
+        r#"{"node_id":"dead-home","node_ip":"10.0.0.9","state":"ready"}"#,
+    ));
+    let error = resolver(vec![down]).node_id("alice").await.unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert!(!error.message().contains("dead-home"), "{error}");
+}
+
+#[tokio::test]
 async fn transport_and_server_errors_fail_over() {
     let failing = serve(response("500 Internal Server Error", "{}"));
     let ready = serve(response(
         "200 OK",
-        r#"{"node_id":"node-b","state":"ready"}"#,
+        r#"{"node_id":"node-b","node_ip":"10.0.0.9","state":"ready"}"#,
     ));
     assert_eq!(
         resolver(vec![unreachable(), failing, ready])
@@ -577,6 +606,20 @@ async fn fail_open_downgrades_every_ownership_failure() {
     );
     let error = malformed.node_id("alice").await.unwrap_err();
     assert!(malformed.may_fall_back(&error));
+
+    let unreachable_home = resolver_with(
+        WorkspaceAffinityErrorPolicy::FailOpen,
+        vec![serve(response(
+            "200 OK",
+            r#"{"node_id":"dead-home","node_ip":null,"state":"ready"}"#,
+        ))],
+    );
+    let error = unreachable_home.node_id("alice").await.unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(
+        unreachable_home.may_fall_back(&error),
+        "a Home without an address must not block creation under fail_open"
+    );
 }
 
 #[tokio::test]
