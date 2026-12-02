@@ -777,22 +777,31 @@ enum ReleasePlan {
     Conflict,
 }
 
-/// 判定矩阵：唯一正向证据是“目录 projid == 本代次派生值”。
+/// 判定矩阵：先看有没有权威记录，再看目录上的号。
 ///
-/// - 相等：无论 `claim` 都回收（派生值卷内唯一，命中即这棵树的账）。
-/// - 目录 projid 0 且有继承位：`+P` 没有 project id 对任何外部记账都是
-///   空操作，这种组合只来自本实现的半打标（内核留下继承位却没存下
-///   projid），`Ours` 时连继承位一起剥掉；`Maybe` 仍原样不动。
-/// - 目录 projid 0 且无继承位：`Ours` 说明归属已被剥过、账目可能还在，
-///   只补清账目；`Maybe` 无事可做。
-/// - 其它非 0 值：`Ours` 说明是我们的号被人改了，失败关闭；`Maybe`
-///   视为外部项目号，原样不动。
+/// `Maybe`（没有 Meta 记录、也不是本进程刚打标）**一律不动**：配额账目
+/// 按 project id 在卷上共享，不按目录，而关闭配额时目录上的号必然是外部
+/// 打上去的（继承或人工），它可能恰好等于本代次派生值。此时清零会取消
+/// 别人的限额。
+///
+/// `Ours`（Meta 记录该代次有 `quota_limit_bytes`，或本进程刚完成打标）：
+/// - 号相等：回收；
+/// - 号 0 且有继承位：本实现的半打标状态，连继承位一起剥掉；
+/// - 号 0 且无继承位：归属已剥、账目可能还在，只补清账目；
+/// - 其它非 0 值：我们的号被人改了，失败关闭。
 fn plan_release(
     held_projid: u32,
     held_inherit: bool,
     projid: u32,
     claim: ReleaseClaim,
 ) -> ReleasePlan {
+    // 没有权威记录时**一个字节都不碰**。配额账目按 project id 在卷上共享，
+    // 不按目录：外部业务可以在同一个号上记账并设自己的限额，AFS 关闭配额
+    // 时创建的 workspace 会从父目录继承这个号，而它恰好可能等于本代次的
+    // 派生值。此时清零就是取消别人的限制。
+    if claim == ReleaseClaim::Maybe {
+        return ReleasePlan::Leave;
+    }
     if held_projid == projid {
         return ReleasePlan::Release;
     }
@@ -800,21 +809,14 @@ fn plan_release(
         if held_inherit {
             // `+P` 而没有 project id 对任何外部记账都是空操作：这种组合
             // 只会来自本实现自己的半打标（内核留下了继承位、却没存下
-            // projid 的文件系统），所以 `Ours` 时连继承位一起剥掉。
-            return match claim {
-                ReleaseClaim::Ours => ReleasePlan::Release,
-                ReleaseClaim::Maybe => ReleasePlan::Leave,
-            };
+            // projid 的文件系统），确认是我们的就把继承位一起剥掉。
+            return ReleasePlan::Release;
         }
-        return match claim {
-            ReleaseClaim::Ours => ReleasePlan::ClearLimit,
-            ReleaseClaim::Maybe => ReleasePlan::Leave,
-        };
+        // 归属已剥、账目可能还在：只补清账目。
+        return ReleasePlan::ClearLimit;
     }
-    match claim {
-        ReleaseClaim::Ours => ReleasePlan::Conflict,
-        ReleaseClaim::Maybe => ReleasePlan::Leave,
-    }
+    // 有权威记录却对不上号：我们的号被人改过，失败关闭。
+    ReleasePlan::Conflict
 }
 
 /// 删除回收（5.4）的摘账原语：只有确认这一代由 AFS 打标时才清空账目并
@@ -1668,30 +1670,30 @@ mod tests {
         );
     }
 
-    /// 摘账判定矩阵：唯一正向证据是目录号等于本代次派生值；有权威记录
-    /// （Ours）时外部号说明归属被人改过，必须失败关闭；无记录（Maybe）
-    /// 时外部号原样不动，删除继续。
+    /// 摘账判定矩阵：先看有没有权威记录。没有记录时——哪怕目录号恰好
+    /// 等于本代次派生值——一律不动，因为号是共享的，清零会取消外部业务
+    /// 在同一号上的限额。有记录时按号处理，对不上号则失败关闭。
     #[test]
-    fn release_plan_separates_foreign_ids_from_tampered_ones() {
+    fn release_plan_needs_evidence_before_touching_an_account() {
         use ReleaseClaim::{Maybe, Ours};
         let ours = 100_313u32;
         let foreign = 197_431u32;
-        // 目录号就是本代次派生值：有没有记录都回收。
-        assert_eq!(plan_release(ours, true, ours, Ours), ReleasePlan::Release);
-        assert_eq!(plan_release(ours, true, ours, Maybe), ReleasePlan::Release);
-        // 外部号：无记录 → 原样不动；有记录 → 我们的号被改了，失败关闭。
+        // 没有权威记录：号相同也不动（评审场景：外部业务的 48 MiB 限额）。
+        assert_eq!(plan_release(ours, true, ours, Maybe), ReleasePlan::Leave);
         assert_eq!(plan_release(foreign, true, ours, Maybe), ReleasePlan::Leave);
+        assert_eq!(plan_release(0, false, ours, Maybe), ReleasePlan::Leave);
+        assert_eq!(plan_release(0, true, ours, Maybe), ReleasePlan::Leave);
+        // 有记录且号相等：回收。
+        assert_eq!(plan_release(ours, true, ours, Ours), ReleasePlan::Release);
+        // 有记录但号是外部的：我们的号被人改过，失败关闭。
         assert_eq!(
             plan_release(foreign, true, ours, Ours),
             ReleasePlan::Conflict
         );
-        // 未打标：有记录说明归属剥过、账目可能还在 → 只清账。
+        // 有记录且未打标：归属剥过、账目可能还在 → 只清账。
         assert_eq!(plan_release(0, false, ours, Ours), ReleasePlan::ClearLimit);
-        assert_eq!(plan_release(0, false, ours, Maybe), ReleasePlan::Leave);
-        // 只有继承位、没有号：本实现的半打标状态，有记录时连位一起剥；
-        // 没有记录则不动外部目录。
+        // 有记录、只有继承位：本实现的半打标状态，连位一起剥。
         assert_eq!(plan_release(0, true, ours, Ours), ReleasePlan::Release);
-        assert_eq!(plan_release(0, true, ours, Maybe), ReleasePlan::Leave);
     }
 
     /// 普通临时目录没有 project 打标：无记录时摘账什么都不做，也不能失败

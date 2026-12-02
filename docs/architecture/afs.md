@@ -1225,11 +1225,12 @@ Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容�
 `PUT /v1/workspaces/{owner}/quota` 查询/调整单个 workspace 的配额；lookup/list 响应内嵌
 `quota` 状态块（limit、used、usage_ratio、near_limit、over_quota）。
 
-删除时的配额回收按"这一代是否由 AFS 设过配额"判定：Meta 该代次有 `quota_limit_bytes`，
-或目录 project id 等于 `100000 + epoch - 1`。数据根是客户卷上的普通目录，ext4 的 project
-继承会把父目录的外部 projid 带进 workspace，而配额关闭（默认部署）时 AFS 从不触碰 xattr；
-这类外部项目号在删除时原样保留——不校验、不剥离、不清零。能证明属于本代次却对不上号的
-情况仍然失败关闭。
+删除时的配额回收只认**权威记录**：Meta 该代次有 `quota_limit_bytes`，或本进程刚完成打标
+（容量拒绝补偿）。没有记录时一个字节都不碰——配额账目按 project id 在卷上共享、不按目录，
+而配额关闭（默认部署）时 AFS 从不触碰 xattr，目录上的号必然是外部打上去的（继承或人工），
+它可能恰好等于本代次派生值；此时清零会取消外部业务在同一号上的限额。有记录却对不上号
+说明我们的号被人改过，失败关闭。代价是 Meta 记录已注销的 tombstone 不再清账，残留由运维
+`setquota -P <projid> 0 0` 清零。
 
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录
