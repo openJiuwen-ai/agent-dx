@@ -90,7 +90,8 @@ class Cluster:
                          "labels": {"controller-revision-hash": "revision-new" if new else "old"}},
             "spec": {"nodeName": "different-host" if new else "original-host",
                      "containers": [{"name": "runtime", "image": image}]},
-            "status": {"phase": "Running", "containerStatuses": [{"name": "runtime",
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                       "containerStatuses": [{"name": "runtime",
                        "ready": True, "state": {"running": {}}, "imageID": image}]},
         }
 
@@ -1480,6 +1481,64 @@ class RolloutTests(unittest.TestCase):
                 patch.object(rollout.time, "time", side_effect=lambda: clock[0]):
             self.assertEqual(self.resume(), 0)
         self.assertEqual(self.journal()["nodes"]["adx-node-2"]["replacement_ready_at"], 1001)
+
+    def test_pod_ready_condition_gates_first_ready_and_batch_recheck(self):
+        self.external_manifest()
+        original = self.cluster.kubectl
+
+        def gated_pod(args, **kwargs):
+            result = original(args, **kwargs)
+            if args[:2] == ["get", "pod"]:
+                result["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
+            return result
+
+        with patch.object(rollout.time, "time", return_value=1000), \
+                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
+            with patch.object(rollout, "kubectl", gated_pod):
+                self.assertEqual(self.create(), 130)
+            state = self.journal()["nodes"]["adx-node-2"]
+            self.assertEqual(state["phase"], "verified")
+            self.assertNotIn("replacement_ready_at", state)
+            self.assertEqual(len(self.actions("prepare-node")), 1)
+
+            def gated_after_first_ready(args, **kwargs):
+                if "replacement_ready_at" in self.journal()["nodes"]["adx-node-2"]:
+                    return gated_pod(args, **kwargs)
+                return original(args, **kwargs)
+
+            with patch.object(rollout, "kubectl", gated_after_first_ready):
+                self.assertEqual(self.resume(), 130)
+        self.assertIn("replacement_ready_at", self.journal()["nodes"]["adx-node-2"])
+        self.assertEqual(len(self.actions("prepare-node")), 1)
+
+    def test_batch_unreadable_status_expires_with_original_startup_budget(self):
+        self.external_manifest()
+        original = self.cluster.kubectl
+        clock = [1000]
+        failures = []
+
+        def unreadable_on_recheck(args, **kwargs):
+            if args[0] == "exec" and self.cluster.task["nodes"][args[1]]["phase"] == "verified":
+                clock[0] = max(clock[0], 1001)
+                if "replacement_ready_at" in self.journal()["nodes"][args[1]]:
+                    failures.append(clock[0])
+                    raise OSError("status unavailable")
+            return original(args, **kwargs)
+
+        def expire(_):
+            if clock[0] == 3000:
+                raise AssertionError("retried unreadable artifacts after deadline")
+            clock[0] = 3000
+
+        with patch.object(rollout, "kubectl", unreadable_on_recheck), \
+                patch.object(rollout.time, "time", side_effect=lambda: clock[0]), \
+                patch.object(rollout.time, "sleep", side_effect=expire):
+            self.assertEqual(self.create(), 1)
+        state = self.journal()["nodes"]["adx-node-2"]
+        self.assertEqual((state["replacement_started_at"], state["replacement_ready_at"]), (1000, 1001))
+        self.assertEqual(failures, [1001, 3000])
+        self.assertIn("900s budget", self.journal()["last_error"])
+        self.assertEqual(len(self.actions("prepare-node")), 1)
 
     def test_batch_pending_identity_waits_only_within_original_startup_budget(self):
         self.external_manifest()
