@@ -143,10 +143,12 @@ fn creation_error(handle: &crate::EnvironmentHandle, error: Error) -> Status {
 fn create_response(
     result: crate::OperationResult,
     creation_request_id: String,
+    creation_generation: u64,
 ) -> Result<Response<pb::EnvironmentResult>> {
     let mut response = response(result)?;
     if let Some(record) = response.get_mut().record.as_mut() {
         record.creation_request_id = creation_request_id;
+        record.creation_generation = creation_generation;
     }
     Ok(response)
 }
@@ -693,6 +695,8 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 create_response(
                     result.map_err(|error| creation_error(&handle, error))?,
                     r.creation_request_id,
+                    // The central Coordinator fills its authoritative value on return.
+                    0,
                 )
                 .map_err(status)
             })

@@ -16,6 +16,11 @@ struct State {
     owner: pb::GetEnvironmentResponse,
     lookups: usize,
     reloads: usize,
+    deletes: Vec<u64>,
+    replace_at_dispatch: bool,
+    worker_missing: bool,
+    worker_holds_resources: bool,
+    worker_reply: Option<pb::EnvironmentResult>,
     resumes: usize,
     executions: usize,
     lookup_unavailable: bool,
@@ -114,10 +119,22 @@ service_impl!(pb::node_service_server::NodeService, {
         }
         Ok(Response::new(result))
     }
-    async fn delete_environment(&self, _: Request<pb::DeleteEnvironmentRequest>) -> Result<Response<pb::EnvironmentResult>, Status> {
-        let mut record = self.0.lock().unwrap().owner.record.clone().unwrap();
+    async fn delete_environment(&self, request: Request<pb::DeleteEnvironmentRequest>) -> Result<Response<pb::EnvironmentResult>, Status> {
+        let mut state = self.0.lock().unwrap();
+        let assignment = request.into_inner().assignment.unwrap();
+        state.deletes.push(assignment.generation);
+        if state.replace_at_dispatch {
+            state.owner.record.as_mut().unwrap().assignment.as_mut().unwrap().generation += 1;
+        }
+        let mut record = state.owner.record.clone().unwrap();
+        if state.worker_missing || record.assignment.as_ref() != Some(&assignment) {
+            return Err(Status::not_found("assignment is no longer on this worker"));
+        }
+        if let Some(reply) = &state.worker_reply {
+            return Ok(Response::new(reply.clone()));
+        }
         record.state = pb::EnvironmentState::Deleted as i32;
-        record.resources_held = false;
+        record.resources_held = state.worker_holds_resources;
         Ok(Response::new(pb::EnvironmentResult {
             newly_created: false,
             record: Some(record),
@@ -189,6 +206,11 @@ impl Fixture {
             owner: owner.clone(),
             lookups: 0,
             reloads: 0,
+            deletes: Vec::new(),
+            replace_at_dispatch: false,
+            worker_missing: false,
+            worker_holds_resources: false,
+            worker_reply: None,
             resumes: 0,
             executions: 0,
             lookup_unavailable: false,
@@ -386,4 +408,138 @@ async fn coordinator_resume_failure_does_not_fall_back_to_direct_node_resume() {
         tonic::Code::Unavailable
     );
     assert_eq!(fixture.state.lock().unwrap().resumes, 1);
+}
+
+#[tokio::test]
+async fn conditional_stop_fences_name_reuse_and_requires_a_published_worker_result() {
+    let f = Fixture::new().await;
+    let caller = pb::CallerContext {
+        tenant_id: "tenant".into(),
+        administrator: false,
+    };
+    let stop = |generation| {
+        f.operations.execute(
+            Kind::Stop,
+            "environment",
+            "delete-strict",
+            json!({"generation": generation}),
+            &caller,
+        )
+    };
+    assert_eq!(
+        stop(0).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    f.state
+        .lock()
+        .unwrap()
+        .owner
+        .record
+        .as_mut()
+        .unwrap()
+        .assignment
+        .as_mut()
+        .unwrap()
+        .generation = 2;
+    assert_eq!(
+        stop(1).await.unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert!(f.state.lock().unwrap().deletes.is_empty());
+    {
+        let mut state = f.state.lock().unwrap();
+        state.owner.record.as_mut().unwrap().state = pb::EnvironmentState::Paused as i32;
+        state.worker_missing = true;
+    }
+    assert!(stop(2).await.is_err());
+    {
+        let mut state = f.state.lock().unwrap();
+        state.worker_missing = false;
+        state.owner.record.as_mut().unwrap().state = pb::EnvironmentState::Failed as i32;
+        state.worker_holds_resources = true;
+    }
+    assert!(stop(2).await.is_err());
+    f.state.lock().unwrap().worker_holds_resources = false;
+    assert_eq!(
+        stop(2).await.unwrap(),
+        json!({"environmentId":"environment", "generation":2,
+        "requestId":"delete-strict", "state":"deleted", "resourcesHeld":false})
+    );
+    assert!(f
+        .state
+        .lock()
+        .unwrap()
+        .deletes
+        .iter()
+        .all(|&generation| generation == 2));
+}
+
+#[tokio::test]
+async fn conditional_stop_rejects_incomplete_worker_evidence() {
+    use pb::{Durability, EnvironmentState};
+
+    let f = Fixture::new().await;
+    let caller = pb::CallerContext {
+        tenant_id: "tenant".into(),
+        administrator: false,
+    };
+    let stop = || {
+        f.operations.execute(
+            Kind::Stop,
+            "environment",
+            "delete-evidence",
+            json!({"generation":1}),
+            &caller,
+        )
+    };
+    for (durability, state, generation) in [
+        (Durability::Journaled, EnvironmentState::Deleted, 1),
+        (Durability::Published, EnvironmentState::Deleting, 1),
+        (Durability::Published, EnvironmentState::Deleted, 2),
+    ] {
+        {
+            let mut fixture = f.state.lock().unwrap();
+            let mut record = fixture.owner.record.clone().unwrap();
+            record.state = state as i32;
+            record.resources_held = false;
+            record.assignment.as_mut().unwrap().generation = generation;
+            fixture.worker_reply = Some(pb::EnvironmentResult {
+                record: Some(record),
+                durability: durability as i32,
+                ..Default::default()
+            });
+        }
+        let failure = stop().await.unwrap_err();
+        assert_eq!(failure.code(), tonic::Code::Unavailable);
+        assert_eq!(failure.message(), "operation is not durably confirmed");
+    }
+    f.state.lock().unwrap().worker_reply = None;
+    assert_eq!(stop().await.unwrap()["state"], "deleted");
+}
+
+#[tokio::test]
+async fn conditional_stop_keeps_the_worker_rpc_fenced_if_the_owner_changes_during_dispatch() {
+    let f = Fixture::new().await;
+    f.state.lock().unwrap().replace_at_dispatch = true;
+    let caller = pb::CallerContext {
+        tenant_id: "tenant".into(),
+        administrator: false,
+    };
+    let error = f
+        .operations
+        .execute(
+            Kind::Stop,
+            "environment",
+            "delete-race",
+            json!({"generation":1}),
+            &caller,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::NotFound);
+    let state = f.state.lock().unwrap();
+    assert_eq!(state.deletes, vec![1]);
+    let current = state.owner.record.as_ref().unwrap();
+    assert_eq!(current.assignment.as_ref().unwrap().generation, 2);
+    assert_eq!(current.state, pb::EnvironmentState::Running as i32);
 }

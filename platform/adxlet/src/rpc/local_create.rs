@@ -224,6 +224,7 @@ impl NodeRpc {
                 // epoch without rejecting the caller's in-flight operation.
                 self.manager
                     .observe_coordinator_epoch(owned.coordinator_epoch);
+                let first_generation = owner.generation;
                 let handle = self.manager.environment(spec, owner).map_err(status)?;
                 let result = match owned.snapshot {
                     Some(snapshot) => {
@@ -239,6 +240,7 @@ impl NodeRpc {
                 create_response(
                     result.map_err(|error| creation_error(&handle, error))?,
                     owned.creation_request_id,
+                    first_generation,
                 )
                 .map_err(status)
             }
@@ -247,6 +249,7 @@ impl NodeRpc {
                     .record
                     .ok_or_else(|| Status::data_loss("existing record missing"))?;
                 let creation_request_id = record.creation_request_id.clone();
+                let first_generation = record.creation_generation;
                 let record: EnvironmentRecord = record.try_into().map_err(status)?;
                 if record.spec.tenant_id != spec.tenant_id {
                     self.manager
@@ -269,6 +272,7 @@ impl NodeRpc {
                             durability: Durability::Published,
                         },
                         creation_request_id,
+                        first_generation,
                     )
                     .map_err(status)
                 } else {

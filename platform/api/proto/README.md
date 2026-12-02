@@ -199,6 +199,7 @@ request, from Coordinator-owned CreationSummary. CREATE, GetEnvironment and the
 existing directory stream carry it with the current record. StartAssignedEnvironmentRequest
 passes the same identity to adxlet so central and local-first CREATE return it
 without an additional lookup. Node lifecycle commits cannot replace this metadata.
+The Coordinator also supplies `EnvironmentRecord.creation_generation` from its stored first assignment. Directory consumers may use a nonzero value to identify the logical lifetime across assignment transfers. Older producers leave it zero.
 Successful receipts bind incoming request IDs to Env names; replay resolves the
 current tenant-owned record, including same-name recreation. Assignment generation
 continues to fence execution, not to classify CREATE replay as terminal.

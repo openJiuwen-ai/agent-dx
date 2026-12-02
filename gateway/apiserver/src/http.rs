@@ -671,6 +671,7 @@ impl Api {
             let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
             let kind = match (method.as_str(), action) {
                 ("DELETE", "") => Some(Kind::Delete),
+                ("POST", "stop") => Some(Kind::Stop),
                 ("POST", "pause") => Some(Kind::Pause),
                 ("POST", "resume") => Some(Kind::Resume),
                 ("POST", "snapshots") => Some(Kind::Snapshot),
@@ -679,12 +680,12 @@ impl Api {
                 _ => None,
             };
             if let Some(kind) = kind {
-                let op_id = if kind == Kind::Delete {
+                let op_id = if matches!(kind, Kind::Delete | Kind::Stop) {
                     &request_id
                 } else {
                     &lifecycle_id
                 };
-                if kind != Kind::Delete {
+                if !matches!(kind, Kind::Delete | Kind::Stop) {
                     let prefix = if kind == Kind::Snapshot {
                         "snapshot"
                     } else {
@@ -1341,6 +1342,7 @@ pub(crate) fn instance_view(
         "sandbox_ip": runtime.ip,
         "node_id": assignment.node_id,
         "generation": assignment.generation,
+        "creation_generation": (record.creation_generation != 0).then_some(record.creation_generation),
         "node_ip": node_ip,
     });
     if include_configuration {
@@ -1638,6 +1640,7 @@ mod error_contract_tests {
         let view = instance_view(
             pb::GetEnvironmentResponse {
                 record: Some(pb::EnvironmentRecord {
+                    creation_generation: 2,
                     observation: None,
                     execution_artifacts: vec![],
                     snapshot_source: None,
@@ -1672,6 +1675,7 @@ mod error_contract_tests {
         assert_eq!(view["node_ip"], "172.30.58.2");
         assert_eq!(view["node_id"], "node-1");
         assert_eq!(view["generation"], 7);
+        assert_eq!(view["creation_generation"], 2);
         assert!(view.get("env").is_none());
         assert!(!view.to_string().contains("private"));
     }

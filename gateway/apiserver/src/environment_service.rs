@@ -747,6 +747,8 @@ fn existing_running_response(
         "environmentId": confirmed_spec.id,
         "status": "running",
         "requestId": record.creation_request_id,
+        "generation": record.assignment.as_ref().map(|a| a.generation),
+        "creationGeneration": (record.creation_generation != 0).then_some(record.creation_generation),
         "newlyCreated": false,
     });
     if input.pointer("/tunnel/enabled").and_then(Value::as_bool) == Some(true) {
@@ -1072,12 +1074,19 @@ mod tests {
             failure: None,
             spec: Some(spec.clone()),
             creation_request_id: "create-a".into(),
+            creation_generation: 1,
+            assignment: Some(pb::Assignment {
+                generation: 3,
+                ..Default::default()
+            }),
             state: pb::EnvironmentState::Running as i32,
             ..Default::default()
         };
         let response = existing_running_response(&json!({}), &record).unwrap();
         assert_eq!(response["environmentId"], "tenant-worker");
         assert_eq!(response["requestId"], "create-a");
+        assert_eq!(response["generation"], 3);
+        assert_eq!(response["creationGeneration"], 1);
 
         let mut pending = record;
         pending.state = pb::EnvironmentState::Starting as i32;
