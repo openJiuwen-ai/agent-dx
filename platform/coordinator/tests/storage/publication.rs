@@ -6,12 +6,7 @@ use std::sync::Arc;
 async fn concurrent_initial_publications_with_artifacts_preserve_every_result() {
     const COUNT: usize = 512;
     let rig = common::Redis::new().await;
-    // Keep the fixture's 300ms default from masking CAS contention with Redis
-    // transport timeouts during this debug-build burst. Production is unchanged.
-    let store =
-        adx_coordinator::storage::RedisStore::connect(&rig.url, "test", Duration::from_secs(5))
-            .await
-            .unwrap();
+    let store = state_store(&rig).await;
     let session = store.begin(1).await.unwrap();
     register(&session, "node").await;
     let barrier = Arc::new(tokio::sync::Barrier::new(COUNT));

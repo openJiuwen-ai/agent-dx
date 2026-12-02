@@ -1,9 +1,12 @@
 use super::*;
 
-fn wait_for_s3_puts(store: &FakeS3Store, fs: &DistributedFs, puts: usize) {
+fn wait_for_s3_objects(store: &FakeS3Store, fs: &DistributedFs, objects: usize) {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while store.puts.load(Ordering::SeqCst) < puts {
-        assert!(Instant::now() < deadline, "S3 uploads did not start");
+    while store.objects() < objects {
+        assert!(
+            Instant::now() < deadline,
+            "S3 objects did not reach the store"
+        );
         fs.progress_writeback().unwrap();
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -83,39 +86,60 @@ fn s1a5_s3_write_reads_own_data_without_commit_and_fsync_publishes_external_rece
 #[test]
 fn s3_overwrite_after_upload_leaves_an_unreferenced_object_for_gc() {
     let (_temp, meta, fs, store) = test_fs_on_fake_s3();
-    let created = fs
-        .create(
-            &context(),
-            fs.root_inode(),
-            OsStr::new("overwrite.bin"),
-            0o640,
-            libc::O_RDWR,
-        )
-        .unwrap();
-    fs.write(&context(), created.handle, 0, &vec![1; 4 * 1024 * 1024])
-        .unwrap();
-    wait_for_s3_puts(&store, &fs, 1);
-    fs.write(&context(), created.handle, 0, &vec![2; 4 * 1024 * 1024])
-        .unwrap();
+    let created = s3_create(&fs, "overwrite.bin", libc::O_RDWR);
+    let size = COMMIT_CHUNK_BYTES as usize;
+    let replacement = vec![2; size];
+    assert_eq!(
+        fs.write(&context(), created.handle, 0, &vec![1; size])
+            .unwrap(),
+        size
+    );
+    wait_for_s3_objects(&store, &fs, 1);
+    let uploaded = store
+        .fixture
+        .chunks
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        fs.write(&context(), created.handle, 0, &replacement)
+            .unwrap(),
+        size
+    );
     fs.fsync(&context(), created.handle, SyncMode::Full)
         .unwrap();
     let commits = meta.commits.lock().unwrap();
-    let referenced: std::collections::BTreeSet<_> = commits[0]
+    let referenced: std::collections::BTreeSet<_> = commits
+        .last()
+        .unwrap()
         .layout_root
         .inline_extents
         .iter()
         .map(|extent| extent.chunk_id.clone())
         .collect();
     let objects = store.fixture.chunks.lock().unwrap();
-    let orphans = objects
+    let orphans: Vec<_> = objects
         .keys()
         .filter(|id| !referenced.contains(*id))
-        .count();
-    assert_eq!(orphans, 1, "the fully overwritten upload is GC input");
-    assert_eq!(objects.len(), referenced.len() + orphans);
+        .collect();
+    assert_eq!(
+        orphans,
+        [&uploaded],
+        "the fully overwritten upload is GC input"
+    );
+    assert_eq!(objects.len(), referenced.len() + orphans.len());
     drop(objects);
     drop(commits);
     fs.release(&context(), created.handle).unwrap();
+
+    let reader = fs
+        .open(&context(), created.entry.inode, libc::O_RDONLY)
+        .unwrap();
+    assert!(fs.read_owned(&context(), reader, 0, size).unwrap() == replacement);
+    fs.release(&context(), reader).unwrap();
 }
 
 /// S1a-5: an S3 PUT failure is reported to the writer, nothing is committed,
@@ -259,7 +283,7 @@ fn s1a5_s3_same_length_resize_keeps_uploaded_data() {
     let created = s3_create(&fs, "resize.bin", libc::O_RDWR);
     let payload = s3_payload(2);
     fs.write(&context(), created.handle, 0, &payload).unwrap();
-    wait_for_s3_puts(&store, &fs, 1);
+    wait_for_s3_objects(&store, &fs, 1);
     fs.setattr(
         &context(),
         created.entry.inode,

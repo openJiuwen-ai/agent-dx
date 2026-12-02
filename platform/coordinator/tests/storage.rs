@@ -41,6 +41,15 @@ use adx_core::{
 };
 use std::time::Duration;
 
+// State and lease tests allow synchronous AOF writes to complete under CI load.
+const STATE_TEST_REDIS_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn state_store(redis: &common::Redis) -> adx_coordinator::storage::RedisStore {
+    adx_coordinator::storage::RedisStore::connect(&redis.url, "test", STATE_TEST_REDIS_TIMEOUT)
+        .await
+        .unwrap()
+}
+
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
         envd: None,
