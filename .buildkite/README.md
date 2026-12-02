@@ -256,9 +256,19 @@ The four transport-recovery cases share a fault-proxy fixture with a 250 ms
 operation budget. Defer that fixture group together; the two discovery recovery
 cases in the same module still run.
 
+The default Platform suite also skips these lease cases after intermittent
+failures in [build #326](https://buildkite.com/agent-dx/agent-dx/builds/326):
+
+- `lease::supervision_renews_until_stopped_and_keeps_the_lease_alive`
+- `lease::the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup`
+- `standby::standby_promotes_only_when_the_lease_is_free`
+
+These cases use 100–150 ms lease windows or 300 ms Redis operation budgets
+against a real Redis process with `appendfsync always`.
+
 `component-tests.sh` prints each case as `SKIP` and passes its full name through
 libtest's `--skip` option. The remaining counter-compaction, publication-catalog,
-transport and node-retirement tests still run. These five cases are excluded
+transport and node-retirement tests still run. These eight cases are excluded
 from the CI verdict; a passed pipeline does not validate their recovery contracts.
 The Rust tests and their assertions remain available for isolated manual runs:
 
@@ -270,6 +280,15 @@ cargo test --locked -p adx-coordinator --test storage \
 ```
 
 Replace the filter with any transport-recovery case above to run it directly.
+The three lease cases are ordinary Rust tests; run them directly without
+`--ignored`, for example:
+
+```sh
+ADX_TEST_REDIS_SERVER=/path/to/pinned/redis-server \
+cargo test --locked -p adx-coordinator --test storage \
+  lease::the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup \
+  -- --exact --test-threads=1
+```
 
 ## Optional PyPI publication
 

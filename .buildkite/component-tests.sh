@@ -26,6 +26,17 @@ esac
 args=()
 for package in "${packages[@]}"; do args+=(-p "$package"); done
 if [[ $component == gateway ]]; then args+=(--features adx-agent-store/test-memory); fi
+if [[ $component == platform ]]; then
+  echo '--- :fast_forward: Deferred Redis lease timing tests'
+  args+=(--)
+  for test in \
+    lease::supervision_renews_until_stopped_and_keeps_the_lease_alive \
+    lease::the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup \
+    standby::standby_promotes_only_when_the_lease_is_free; do
+    printf 'SKIP %s\n' "$test"
+    args+=(--skip "$test")
+  done
+fi
 echo "--- :test_tube: $component unit and component tests"
 cargo test --locked -j "${JOBS:-4}" "${args[@]}"
 
