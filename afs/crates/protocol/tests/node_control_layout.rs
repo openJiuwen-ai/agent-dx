@@ -41,6 +41,8 @@ fn node_control_rpcs_are_split_by_backend() {
             "WorkspaceDefaults",
             "DeleteWorkspace",
             "WorkspaceAttributes",
+            "WorkspaceQuota",
+            "WorkspaceQuotaUpdate",
             "WorkspaceOutletLayouts",
             "OwnerGetLock",
             "OwnerSetLock",
@@ -91,7 +93,10 @@ fn service_paths_keep_the_package() {
 /// `OwnerControl.WorkspaceOutletLayouts`, which joined the layout without a bump.
 /// Generation 12 adds DFS version holders (H2 step 2): shared reader
 /// registrations, holder grants and the holder form of `ReadRanges`.
+/// Generation 13 adds the OwnerFs workspace disk-quota RPCs
+/// (`WorkspaceQuota` accounting lookup and `WorkspaceQuotaUpdate` limit
+/// adjustment), so mixed-version nodes must not interact.
 #[test]
 fn cluster_protocol_generation_includes_the_split_layout() {
-    assert_eq!(CLUSTER_PROTOCOL_VERSION, 12);
+    assert_eq!(CLUSTER_PROTOCOL_VERSION, 13);
 }

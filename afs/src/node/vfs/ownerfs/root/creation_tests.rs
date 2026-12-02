@@ -10,6 +10,8 @@ struct State {
     fail_before_activate: bool,
     lose_activate_reply: bool,
     fail_abort: bool,
+    /// 最近一次 activate 随请求上报的容量（statvfs 现取值）。
+    reported_capacity: Option<u64>,
 }
 
 #[derive(Default)]
@@ -20,15 +22,21 @@ impl RootMeta for Meta {
         Err(invalid_grant("not used by Home preparation tests"))
     }
 
-    fn activate_root(&self, prepared: &PreparedRoot) -> Result<RootGrant> {
+    fn activate_root(
+        &self,
+        prepared: &PreparedRoot,
+        capacity_available_bytes: u64,
+    ) -> Result<RootGrant> {
         let mut state = self.0.lock().unwrap();
         assert_eq!(state.pending.as_ref(), Some(prepared.reservation()));
         state.activations += 1;
+        state.reported_capacity = Some(capacity_available_bytes);
         if state.fail_before_activate {
             return Err(unavailable_grant("activation unavailable"));
         }
         let reservation = state.pending.take().unwrap();
         state.active = Some(RootLocation {
+            quota_limit_bytes: None,
             id: reservation.id.clone(),
             epoch: reservation.epoch,
             home_node_id: reservation.home_node_id.clone(),
@@ -228,6 +236,7 @@ impl Fixture {
         };
         meta.0.lock().unwrap().pending = Some(reservation.clone());
         let params = RootCreateParams {
+            quota_limit_bytes: None,
             name: b"agent-a".to_vec(),
             uid: owner.uid(),
             gid: owner.gid(),
@@ -271,6 +280,8 @@ fn prepared_directory_reuse_and_duplicate_preserve_original_permissions() {
             (fixture.params.uid, fixture.params.gid)
         );
         assert_eq!(fixture.meta.0.lock().unwrap().activations, 2);
+        // 配额未启用：容量上报为 0（Meta 随之跳过容量准入）。
+        assert_eq!(fixture.meta.0.lock().unwrap().reported_capacity, Some(0));
         assert!(
             fixture
                 .manager
@@ -564,4 +575,121 @@ fn startup_preserves_nonempty_replaced_preparation() {
     .expect("fenced nonempty preparation must not block startup");
     assert_eq!(std::fs::read(payload).unwrap(), b"keep");
     assert!(manager.catalog.scan_roots().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 磁盘硬配额（里程碑 1）：解析、fail-closed 门禁与账面查询。
+// ---------------------------------------------------------------------------
+
+/// `resolve_quota_limit`：未启用且没有显式额度 → None；未启用却显式要
+/// 硬限 → IO_QUOTA_NOT_SUPPORTED（绝不静默降成无限额）；启用后回落默认
+/// 值；请求值必须落在 (0, max] 内，越界走 CLIENT_ARGUMENT_INVALID。
+#[test]
+fn quota_limits_resolve_from_request_default_and_cap() {
+    let fixture = Fixture::new(0o750);
+    fixture.manager.set_quota_settings(QuotaSettings::default());
+    assert_eq!(fixture.manager.resolve_quota_limit(None).unwrap(), None);
+    // 显式要硬限而 Home 不执行配额：明确失败，不静默降成无限额。
+    let error = fixture.manager.resolve_quota_limit(Some(123)).unwrap_err();
+    assert_eq!(error.code(), afs_error::IO_QUOTA_NOT_SUPPORTED);
+
+    fixture.manager.set_quota_settings(QuotaSettings {
+        enforced: true,
+        default_limit_bytes: 64 * 1024 * 1024,
+        max_limit_bytes: 128 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
+    });
+    assert_eq!(
+        fixture.manager.resolve_quota_limit(None).unwrap().unwrap(),
+        64 * 1024 * 1024
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .resolve_quota_limit(Some(1))
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .resolve_quota_limit(Some(128 * 1024 * 1024))
+            .unwrap()
+            .unwrap(),
+        128 * 1024 * 1024
+    );
+    let error = fixture
+        .manager
+        .resolve_quota_limit(Some(128 * 1024 * 1024 + 1))
+        .unwrap_err();
+    assert_eq!(error.code(), afs_error::CLIENT_ARGUMENT_INVALID);
+    assert!(error.to_string().contains("exceeds the volume capacity"));
+
+    fixture.manager.set_quota_settings(QuotaSettings {
+        enforced: true,
+        default_limit_bytes: 0,
+        max_limit_bytes: 128 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
+    });
+    let error = fixture.manager.resolve_quota_limit(None).unwrap_err();
+    assert_eq!(error.code(), afs_error::IO_QUOTA_UPDATE_FAILED);
+}
+
+/// 配额门禁 fail-closed（UC13）：在不支持 project quota 的文件系统上，
+/// Create 准备必须失败、目录回滚、无本地记录、Meta 预留被 abort ——
+/// workspace 绝不进入可写路径。
+#[test]
+fn quota_gate_fails_closed_without_project_support() {
+    // M17：显式声明"本卷无 prjquota"前提。若宿主临时目录所在卷真支持
+    // project quota（如开启 prjquota 的 CI），"失败关闭"断言不成立，跳过
+    // ——成功语义由 gated 真机用例覆盖，不再反向断言失败。
+    if super::super::quota::project_quota_supported(&std::env::temp_dir()) {
+        eprintln!("skipping: the test volume supports project quota");
+        return;
+    }
+    let fixture = Fixture::new(0o750);
+    fixture.manager.set_quota_settings(QuotaSettings {
+        enforced: true,
+        default_limit_bytes: 64 * 1024 * 1024,
+        max_limit_bytes: 2 * 64 * 1024 * 1024,
+        capacity_available_bytes: u64::MAX,
+    });
+    let error = fixture.prepare().unwrap_err();
+    assert_eq!(
+        error.code(),
+        afs_error::IO_QUOTA_NOT_SUPPORTED,
+        "prjquota 缺失的卷上必须分类为 NOT_SUPPORTED：{error}"
+    );
+    // 回滚：目录删除、catalog 空、Meta 预留 abort、根不可进入。
+    assert!(!fixture.path().exists());
+    assert!(fixture.manager.catalog.scan_roots().unwrap().is_empty());
+    let state = fixture.meta.0.lock().unwrap();
+    assert_eq!(state.aborts, 1);
+    assert_eq!(state.activations, 0);
+    assert!(state.pending.is_none());
+    assert!(state.active.is_none());
+    drop(state);
+    assert!(
+        fixture
+            .manager
+            .enter_root(&fixture.reservation.id, RootRight::Write)
+            .is_err()
+    );
+}
+
+/// 未启用配额的 workspace：账面查询返回 `None`（quota: null）。
+#[test]
+fn quota_query_reports_none_for_unenforced_roots() {
+    let fixture = Fixture::new(0o750);
+    fixture.prepare().unwrap();
+    let location = fixture
+        .meta
+        .0
+        .lock()
+        .unwrap()
+        .active
+        .clone()
+        .expect("workspace activated");
+    assert_eq!(fixture.manager.workspace_quota(&location).unwrap(), None);
 }

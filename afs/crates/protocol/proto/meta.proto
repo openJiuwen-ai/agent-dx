@@ -118,6 +118,10 @@ service OwnerRoots {
   rpc PollRootCommandBatch(PollRootCommandBatchRequest) returns (RootCommandBatchReply);
   rpc AckRevocation(AckRevocationRequest) returns (AckRevocationReply);
   rpc RecoverRoot(RecoverRootRequest) returns (RecoverRootReply);
+  // Home 调整一个 active root 的磁盘硬配额上限：Home 先在内核生效并读回
+  // 校验（set + verify），再经本调用持久化新 limit。只有该 root 的当前
+  // Home 会话可调用；失败则 RootRecord 保持原值。
+  rpc UpdateRootQuota(UpdateRootQuotaRequest) returns (UpdateRootQuotaReply);
 }
 
 enum RootRight {
@@ -180,6 +184,11 @@ message RootLocation {
   // LookupRoot 与 outlet 快照等任意节点可读的回复一律为空。
   // 为空表示该 root 的记录早于本字段或调用方不是 home，调用方不得据此重建。
   string local_prepare_id = 7;
+  // 该 workspace 代际的磁盘硬配额上限（字节），0 表示未启用配额。
+  // projid 由 root_epoch 派生（PROJECT_ID_BASE + root_epoch - 1），
+  // 因此 RootLocation 连同 RootRecord 即 Meta 持久化的
+  // workspace → {projid, limit} 映射。位置不携带权利，本字段同样不是授权。
+  uint64 quota_limit_bytes = 8;
 }
 
 // RootReservation 是 reserve 阶段的准备记录。Node 拿到它后只能本地 mkdir、
@@ -221,11 +230,44 @@ message ActivateRootRequest {
   string local_prepare_id = 3;
   uint64 parent_fsync_generation = 4;
   bool parent_fsync_complete = 5;
+  // Home 门禁已生效的磁盘硬配额上限（字节），随激活写入 RootRecord。
+  // 0 表示配额未启用。仅 create/activate 路径使用；recover 不带配额。
+  uint64 quota_limit_bytes = 6;
+  // Home 节点会话启动时对数据卷 statvfs 取一次的 f_bavail 可用字节
+  // （静态容量线，随请求复述给 Meta；运行期不刷新，重启重取）。配额
+  // 启用（quota_limit_bytes > 0）时 Meta 做容量准入：同一 home 全部
+  // 活跃根限额之和 + 新根限额不得超过该线，超出即确定性拒绝
+  // （META_OWNER_QUOTA_CAPACITY）。0 表示未上报/未启用：配额启用时按
+  // 容量不足拒绝（fail-closed）；配额未启用时忽略。
+  uint64 capacity_available_bytes = 7;
+  // 该激活是否来自存量目录纳管（Adopt）。true 时跳过容量准入：存量业务
+  // 已占用空间，拒绝纳管会让它直接不可用；限额仍按默认额度写入，Meta
+  // 只记录 overcommit 观测日志。新建 workspace 恒为 false，仍受容量线
+  // 约束。
+  bool adopted = 8;
 }
 
 message ActivateRootReply {
   RootAccess access = 1;
 }
+
+// 5.5 动态调额的 Meta 持久化步骤。quota_limit_bytes 必须为正。
+message UpdateRootQuotaRequest {
+  string request_id = 1;
+  string root_id = 2;
+  uint64 root_epoch = 3;
+  string home_node_id = 4;
+  string home_session_id = 5;
+  // 新的硬配额上限（字节）；0 非法。
+  uint64 quota_limit_bytes = 6;
+  // Home 节点会话启动时对数据卷 statvfs 取一次的 f_bavail 可用字节
+  // （静态容量线，随请求复述；语义同 ActivateRootRequest）。
+  // 提额必须通过同一容量准入（Σ 其余活跃根限额 + 新限额 ≤ 该线），
+  // 防止调额旁路超卖；0 表示未上报，按容量不足拒绝（fail-closed）。
+  uint64 capacity_available_bytes = 7;
+}
+
+message UpdateRootQuotaReply {}
 
 message AbortRootRequest {
   string request_id = 1;

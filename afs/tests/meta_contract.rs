@@ -1334,11 +1334,14 @@ async fn owner_authority_reserve_activate_acquire_validate_and_recover() {
 
     let home_access = owner_rpc
         .activate_root(Request::new(ActivateRootRequest {
+            quota_limit_bytes: 0,
+            capacity_available_bytes: 0,
             request_id: "activate-a".into(),
             reservation: Some(reservation.clone()),
             local_prepare_id: "local-prepare-a".into(),
             parent_fsync_generation: 1,
             parent_fsync_complete: true,
+            adopted: false,
         }))
         .await
         .unwrap()
@@ -1688,6 +1691,7 @@ async fn owner_authority_stale_abort_cannot_delete_new_pending_reservation() {
 #[test]
 fn owner_root_messages_keep_location_reservation_and_access_separate() {
     let location = RootLocation {
+        quota_limit_bytes: 0,
         root_id: "workspace-a".into(),
         root_epoch: 7,
         home_node_id: "node-a".into(),

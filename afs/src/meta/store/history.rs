@@ -230,6 +230,17 @@ impl Heap for super::TxnCondition {
                 c.value(root_id)?;
                 c.value(root_epoch)
             }
+            Self::RootQuotaCapacity {
+                home_node_id,
+                root_id,
+                new_limit_bytes,
+                capacity_available_bytes,
+            } => {
+                c.value(home_node_id)?;
+                c.value(root_id)?;
+                c.value(new_limit_bytes)?;
+                c.value(capacity_available_bytes)
+            }
             Self::RootCommandAcked {
                 command_id,
                 node_id,
@@ -343,6 +354,7 @@ fields_heap!(super::RootRecord {
     home_node_id,
     home_session_id,
     local_prepare_id,
+    quota_limit_bytes,
     created_at_revision,
     updated_at_revision,
     nfs_addr
@@ -1521,6 +1533,7 @@ mod tests {
             home_node_id: "node".into(),
             home_session_id: "session".into(),
             local_prepare_id: payload,
+            quota_limit_bytes: None,
             created_at_revision: StoreRevision(1),
             updated_at_revision: StoreRevision(1),
             nfs_addr: String::new(),

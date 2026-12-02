@@ -241,7 +241,11 @@ impl RootMeta for ContractMeta {
         Ok(reservation)
     }
 
-    fn activate_root(&self, prepared: &PreparedRoot) -> afs_error::Result<RootGrant> {
+    fn activate_root(
+        &self,
+        prepared: &PreparedRoot,
+        _capacity_available_bytes: u64,
+    ) -> afs_error::Result<RootGrant> {
         let reservation = prepared.reservation();
         let pending = self.pending.lock().unwrap().take();
         if pending.as_ref() != Some(reservation) {
@@ -293,6 +297,7 @@ impl RootMeta for ContractMeta {
             .as_ref()
             .filter(|grant| &grant.id == id)
             .map(|grant| RootLocation {
+                quota_limit_bytes: None,
                 id: grant.id.clone(),
                 epoch: grant.epoch,
                 home_node_id: grant.home_node_id.clone(),
@@ -308,6 +313,7 @@ impl RootMeta for ContractMeta {
                 .as_ref()
                 .filter(|grant| &grant.id == id)
                 .map(|grant| RootLocation {
+                    quota_limit_bytes: None,
                     id: grant.id.clone(),
                     epoch: grant.epoch,
                     home_node_id: grant.home_node_id.clone(),
@@ -329,6 +335,7 @@ impl RootMeta for ContractMeta {
                 .as_ref()
                 .filter(|grant| grant.home_node_id == home_node_id)
                 .map(|grant| RootLocation {
+                    quota_limit_bytes: None,
                     id: grant.id.clone(),
                     epoch: grant.epoch,
                     home_node_id: grant.home_node_id.clone(),
