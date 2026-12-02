@@ -3,7 +3,7 @@ use super::*;
 fn wait_for_s3_puts(store: &FakeS3Store, fs: &DistributedFs, puts: usize) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while store.puts.load(Ordering::SeqCst) < puts {
-        assert!(Instant::now() < deadline, "S3 uploads did not start");
+        assert!(Instant::now() < deadline, "S3 uploads did not complete");
         fs.progress_writeback().unwrap();
         std::thread::sleep(Duration::from_millis(1));
     }

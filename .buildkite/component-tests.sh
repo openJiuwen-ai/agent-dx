@@ -10,6 +10,7 @@ case "$component" in
               adx-error adx-observability adx-process adx-transport)
     export RUST_TEST_THREADS=1
     export ADX_TEST_REDIS_SERVER="${ADX_TEST_REDIS_SERVER:-${ADX_REDIS_SERVER:-redis-server}}"
+    export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/redis-component"
     ;;
   gateway)
     packages=(adx-apiserver data-plane-gateway adx-agent-core adx-agent-store adx-agent-api adx-activator adx-cli)

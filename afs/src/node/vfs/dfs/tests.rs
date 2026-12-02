@@ -1323,9 +1323,9 @@ impl ChunkSink for FakeS3Store {
         Ok(staged
             .into_iter()
             .map(|chunk| {
-                self.puts.fetch_add(1, Ordering::SeqCst);
                 self.fixture
                     .insert_chunk(chunk.chunk.clone(), chunk.bytes().to_vec());
+                self.puts.fetch_add(1, Ordering::SeqCst);
                 StoredChunk::unreleased(ChunkReceipt {
                     operation_id: chunk.operation_id.clone(),
                     external_commit: Some(crate::dfs::ExternalCommitReceipt {
