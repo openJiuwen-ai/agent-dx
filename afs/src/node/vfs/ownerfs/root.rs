@@ -9665,13 +9665,13 @@ mod tests {
         let projid = quota::projid_from_epoch(900).unwrap();
         // 模拟“开启期间创建”：目录打标本代次派生值 + 内核设额。
         quota::apply_project(&path, projid).unwrap();
-        quota::set_limit(&temp.path(), projid, 1 << 20).unwrap();
+        quota::set_limit(temp.path(), projid, 1 << 20).unwrap();
         quota::verify(&path, projid, 1 << 20).unwrap();
 
         manager.delete_root(&id, None).unwrap();
         assert!(!path.exists());
         assert_eq!(
-            quota::read_state(&temp.path(), projid).unwrap().limit_bytes,
+            quota::read_state(temp.path(), projid).unwrap().limit_bytes,
             0,
             "a generation that AFS tagged must still be reclaimed after the switch is off"
         );

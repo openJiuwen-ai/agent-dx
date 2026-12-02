@@ -372,6 +372,47 @@ paths:
           $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
+  /api/environment/v1/environments/{environmentId}/stop:
+    post:
+      tags: [Environments]
+      operationId: stopEnvironment
+      summary: Stop a specific worker assignment and return its teardown receipt
+      description: |
+        Use the current assignment generation and a stable X-Request-Id. A successful
+        response confirms that the worker published a deleted record for that assignment
+        and released its resources. A stale generation or an unavailable worker leaves
+        the stop unconfirmed.
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentId"
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation]
+              properties:
+                generation: {$ref: "#/components/schemas/AssignmentGeneration"}
+      responses:
+        "200":
+          description: The decoded receipt identifies the stopped assignment and the request.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: string
+                        contentEncoding: base64
+                        contentMediaType: application/json
+                        contentSchema: {$ref: "#/components/schemas/StopReceipt"}
+        "409":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
   /api/environment/v1/environments/{environmentId}/pause:
     post:
       tags: [Environments]
@@ -1444,6 +1485,8 @@ components:
         environmentId: {type: string}
         status: {type: string, const: running}
         requestId: {type: string}
+        generation: {type: [integer, "null"], description: Current assignment generation when known}
+        creationGeneration: {type: [integer, "null"], description: First assignment generation of this lifetime when known}
         tunnel: {type: object, additionalProperties: true}
     InstanceView:
       type: object
@@ -1469,6 +1512,7 @@ components:
         sandbox_ip: {type: string, description: Observed runtime IP; empty before startup}
         node_id: {type: string, description: Assigned node identity}
         generation: {type: integer, format: int64, description: Current assignment generation}
+        creation_generation: {type: [integer, "null"], description: First assignment generation of this lifetime when known}
         node_ip: {type: [string, "null"], description: IP parsed from the assigned node RPC address}
         failure:
           oneOf:
@@ -1548,6 +1592,21 @@ components:
           maximum: 3600
           default: 300
           description: Capture RPC budget and per-attempt caller wait with transport allowance; not a total pause deadline.
+    AssignmentGeneration:
+      type: integer
+      minimum: 1
+      maximum: 18446744073709551615
+    StopReceipt:
+      type: object
+      required: [environmentId, generation, requestId, state, resourcesHeld]
+      properties:
+        environmentId: {type: string}
+        generation: {$ref: "#/components/schemas/AssignmentGeneration"}
+        requestId: {type: string}
+        state: {type: string, const: deleted}
+        resourcesHeld: {type: boolean, const: false}
+      examples:
+        - {environmentId: env-a, generation: 7, requestId: stop-a, state: deleted, resourcesHeld: false}
     PauseResult:
       type: object
       required: [environmentId, snapshotId, size, state, expiresAt]

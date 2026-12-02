@@ -12,6 +12,7 @@ _FILESYSTEM_OPERATIONS = (
     'get_info',
     'copy_from_local',
     'copy_to_local',
+    'stream_file',
 )
 SURFACE = {
     'Environment': {
@@ -114,6 +115,7 @@ OPERATION_CASES = {
     'Commands.kill': ('command.collection-kill',),
     'Commands.send_stdin': ('command.collection-stdin-async-wait',),
     'Commands.close_stdin': ('command.collection-stdin-async-wait',),
+    'Filesystem.stream_file': ('filesystem.binary-read-write',),
     'Filesystem.read': ('filesystem.binary-read-write',),
     'Filesystem.write': ('filesystem.binary-read-write',),
     'Filesystem.list': ('filesystem.directory-copy-and-depth',),
