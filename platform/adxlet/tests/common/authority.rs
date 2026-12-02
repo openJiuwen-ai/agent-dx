@@ -101,6 +101,31 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
     ) -> Result<Response<pb::GetSchedulingQueueResponse>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
+    async fn add_denied_host_path(
+        &self,
+        _: Request<pb::AddDeniedHostPathRequest>,
+    ) -> Result<Response<pb::AddDeniedHostPathResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    async fn remove_denied_host_path(
+        &self,
+        _: Request<pb::RemoveDeniedHostPathRequest>,
+    ) -> Result<Response<pb::RemoveDeniedHostPathResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    async fn list_denied_host_paths(
+        &self,
+        _: Request<pb::ListDeniedHostPathsRequest>,
+    ) -> Result<Response<pb::ListDeniedHostPathsResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    type WatchHostPathPolicyStream = tokio_stream::Empty<Result<pb::HostPathPolicyFrame, Status>>;
+    async fn watch_host_path_policy(
+        &self,
+        _: Request<pb::WatchHostPathPolicyRequest>,
+    ) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     async fn set_node_scheduling(
         &self,
         _: Request<pb::SetNodeSchedulingRequest>,

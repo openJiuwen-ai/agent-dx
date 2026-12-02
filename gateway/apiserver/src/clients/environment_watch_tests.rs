@@ -304,6 +304,7 @@ async fn list_filters_and_owner_authorization_run_after_bounded_read_unlock() {
         environment_directory_lock_handoff_timing: false,
         reconnect_directory_on_history_gap: false,
         seed_create_owner: true,
+        host_path_policy: Arc::new(crate::host_path_policy::HostPathPolicy::default()),
         nodes_synced: AtomicBool::new(false),
     };
     let mut reset = frame(1, 0, true);

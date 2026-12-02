@@ -11,6 +11,8 @@ mod common;
 mod counter_compaction;
 #[path = "storage/dormancy.rs"]
 mod dormancy;
+#[path = "storage/host_path_policy.rs"]
+mod host_path_policy;
 #[path = "storage/lease.rs"]
 mod lease;
 #[path = "storage/master_upgrade.rs"]

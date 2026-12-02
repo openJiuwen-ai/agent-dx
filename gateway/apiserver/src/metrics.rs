@@ -39,6 +39,7 @@ pub(crate) struct CreationMetrics {
     http: AtomicU64,
     embedded: AtomicU64,
     in_flight: AtomicU64,
+    host_path_denied: AtomicU64,
     completed: Mutex<Completed>,
 }
 #[derive(Default)]
@@ -203,6 +204,11 @@ impl CreationMetrics {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .workspace_affinity_fallbacks += 1;
     }
+    /// A create was refused because a Local mount source is on the Coordinator's
+    /// denied host path policy.
+    pub fn host_path_denied(&self) {
+        self.host_path_denied.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn http_request(&self) {
         self.http.fetch_add(1, Ordering::Relaxed);
     }
@@ -277,6 +283,10 @@ impl CreationMetrics {
         output.push_str(&format!(
             "# TYPE adx_environment_create_workspace_affinity_fallbacks_total counter\nadx_environment_create_workspace_affinity_fallbacks_total {}\n",
             completed.workspace_affinity_fallbacks
+        ));
+        output.push_str(&format!(
+            "# TYPE adx_apiserver_host_path_denied_total counter\nadx_apiserver_host_path_denied_total {}\n",
+            self.host_path_denied.load(Ordering::Relaxed)
         ));
         output
     }

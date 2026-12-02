@@ -56,7 +56,7 @@ SSE 创建的 `final` 事件保留 `errorCode` 数值字段，并携带同一个
 |---|---|---:|---|---|---|
 | `INVALID_ARGUMENT` | `InvalidArgument`、`OutOfRange` | 400、413 | `never` | `not_started` | 请求格式、范围或不支持的字段组合无效 |
 | `UNAUTHENTICATED` | `Unauthenticated` | 401 | `never` | `not_started` | 凭据缺失、无效或过期 |
-| `PERMISSION_DENIED` | `PermissionDenied` | 403 | `never` | `not_started` | 已认证身份没有权限，包括创建请求的 host_path 不匹配 API Server 的 allowed_host_paths；实例接口可以为租户隔离映射成 404 |
+| `PERMISSION_DENIED` | `PermissionDenied` | 403 | `never` | `not_started` | 已认证身份没有权限，包括创建请求的 host_path 不匹配 API Server 的 `allowed_host_paths` 或命中 `denied_host_paths`；实例接口可以为租户隔离映射成 404 |
 | `NOT_FOUND` | `NotFound` | 404 | `never` | `terminal` | 权威状态确认资源不存在；删除接口可以将其视为幂等成功 |
 | `CONFLICT` | `AlreadyExists`、`FailedPrecondition`、`Aborted` | 409 | `never` | `not_started` | 身份、规格、代次、状态或操作参数冲突 |
 | `RESOURCE_EXHAUSTED` | `ResourceExhausted` | 429 | `after_backoff` / `never` | `not_started` / `terminal` | 准入、队列或资源暂时不足可退避；后端明确返回的创建限流失败为 terminal/never |
@@ -287,6 +287,22 @@ Volume 管理沿用上述错误结构。ensure 与删除应答未知时用相同
 Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点名额时，节点返回 `Unavailable`，保留已运行的执行和路由。Checkpoint 已落盘而 Paused 提交暂不可用时，节点在同一操作内有界重试提交。即使本地已保存制品，公开调用仍需以同一操作身份重试或查询，直到权威状态确认 Paused。
 
 恢复在节点明确返回容量不足或找不到本地执行时可换节点。自动跨节点恢复在后端 restore 之前的执行准入阶段对临时 `Unavailable`、`VolumeBusy`、`NoCapacity` 保留重试。相同错误若来自 checkpoint 读取或后端 restore/初始化/readiness/路由阶段，确认清理后进入 Failed。执行准入控制 RPC 的明确 `Unauthenticated`、`PermissionDenied` 保留认证/权限错误码及原因，清理确认后进入 Failed，不自动重试；`Internal` 保留诊断原因并沿用阶段重试策略。准入失败清理确认后保留 Paused、checkpoint 与待恢复计划；清理或结果发布未知时保留实际进度和必要占用。公开恢复请求等待超时仍使用原 `same_operation / unknown` 契约，不能从内部授权暂不可用推断 `never / not_started`，也不能换 Environment ID 重建。
+
+### Host path 黑名单准入
+
+创建请求的 Local 挂载源（包括 `create_if_missing` 触发的目录创建）在进入调度前按固定顺序判定：
+
+1. canonical 校验失败返回 `INVALID_ARGUMENT`；
+2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`，message 为 `host_path is denied by denied_host_paths`；
+3. 不匹配 `allowed_host_paths` 返回 403 `PERMISSION_DENIED / never / not_started`。
+
+黑名单优先于白名单，包括 `allowed_host_paths: ["*"]`；administrator 身份不豁免。判定作用于构建后的 `spec.execution.mounts`，因此覆盖 HTTP 原生创建、E2B `/v2/sandboxes`、Agent Activator 的共同创建路径，以及快照恢复继承和模板渲染产生的挂载。它只作用于创建准入：已运行沙箱不受影响，由运行中盘点与带原因终止处理。
+
+黑名单的唯一权威是 Coordinator，API Server 只缓存其推送的完整帧并通过管理员接口转发写入（`/api/admin/v1/host-path-denylist`，见 [Environment OpenAPI](../openapi/environment.yaml)）：
+
+- 首帧未到（Coordinator 刚启动或 watch 不可达）时 **fail-open**：视为空集合放行，`adx_apiserver_host_path_policy_revision` 为 0，创建拒绝日志携带判定所用帧 revision，运维据此识别该窗口。窗口内新增条目不生效，由监控服务的"盘点 + 带原因终止"兜底。
+- 首帧到达后断流沿用最后已知帧；帧损坏或同 epoch 的 revision 回退时丢弃缓存，等待重连重发全量。
+- 每次变更写入审计日志（动作、path、reason、操作者租户、revision），不含凭据。
 
 ### E2B HTTP admission
 

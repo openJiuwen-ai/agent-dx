@@ -11,6 +11,7 @@ pub mod contract;
 pub mod e2b;
 pub mod environment_service;
 pub mod errors;
+pub mod host_path_policy;
 pub mod http;
 pub mod ingress;
 pub mod metrics;

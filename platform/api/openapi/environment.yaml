@@ -33,6 +33,8 @@ tags:
     description: Administrator compatibility surface for established scheduler operations.
   - name: API Keys
     description: Administrator-only tenant key creation, listing and revocation.
+  - name: Host path policy
+    description: Administrator-only maintenance of host paths that may not be mounted by new Environments.
   - name: Snapshots
     description: Tenant-scoped reusable checkpoint catalog.
 paths:
@@ -140,6 +142,126 @@ paths:
           $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
+  /api/admin/v1/host-path-denylist:
+    post:
+      tags:
+      - Host path policy
+      operationId: addDeniedHostPath
+      summary: Deny one host path for new Environments (administrator only)
+      description: |
+        The entry denies its own path and every component-level descendant; a
+        sibling that only shares a name prefix is unaffected. Creating a new
+        entry returns 201, overwriting an existing one returns 200 and keeps the
+        original createdAtUnixMillis. The response revision is the global policy
+        revision after this change and can be used to reconcile with
+        `adx_apiserver_host_path_policy_revision`. Entries are bounded; adding a
+        new path beyond the bound returns 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeniedHostPathInput'
+      responses:
+        '201':
+          description: Entry created; plain body without a lifecycle envelope.
+          headers:
+            Cache-Control:
+              description: Administrator responses must not be cached.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeniedHostPathEntry'
+        '200':
+          description: Existing entry overwritten; plain body without a lifecycle envelope.
+          headers:
+            Cache-Control:
+              description: Administrator responses must not be cached.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeniedHostPathEntry'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+    get:
+      tags:
+      - Host path policy
+      operationId: listDeniedHostPaths
+      summary: List denied host paths (administrator only)
+      description: Ordered by path. The response carries the global policy revision even when the page is empty.
+      parameters:
+      - name: pageSize
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+      - name: pageToken
+        in: query
+        schema:
+          type: string
+        description: Opaque cursor from nextPageToken.
+      responses:
+        '200':
+          description: Paginated entries; no lifecycle envelope.
+          headers:
+            Cache-Control:
+              description: Administrator responses must not be cached.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeniedHostPathList'
+        '403':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      tags:
+      - Host path policy
+      operationId: removeDeniedHostPath
+      summary: Lift one denied host path (administrator only)
+      description: |
+        Idempotent: an absent path also returns 204 and does not change the
+        revision. `path` travels as a query parameter because it contains `/`.
+      parameters:
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: '^/[^*/[:cntrl:]]+$'
+        description: Canonical absolute directory exactly as recorded.
+      responses:
+        '204':
+          description: Lifted or already absent; empty response body.
+          headers:
+            Cache-Control:
+              description: Administrator responses must not be cached.
+              schema:
+                type: string
+                const: no-store
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
   /api/environment/v1/capabilities:
     get:
       tags: [Environments]
@@ -157,7 +279,7 @@ paths:
                   capabilities:
                     type: array
                     items: {type: string}
-              example: {capabilities: [workload-probes-v1]}
+              example: {capabilities: [workload-probes-v1, host-path-denylist-v1]}
         default: {$ref: "#/components/responses/Error"}
   /global-scheduler/resources:
     get:
@@ -1845,6 +1967,84 @@ components:
       - key
       - apiKey
       additionalProperties: false
+    DeniedHostPathInput:
+      type: object
+      properties:
+        path:
+          type: string
+          description: Canonical absolute directory; wildcards, `/`, traversal and control characters are rejected.
+          pattern: '^/[^*/[:cntrl:]]+$'
+          maxLength: 4096
+        reason:
+          type: string
+          maxLength: 256
+        comment:
+          type: string
+          maxLength: 256
+      required:
+      - path
+      additionalProperties: false
+    DeniedHostPath:
+      type: object
+      properties:
+        path:
+          type: string
+        reason:
+          type: string
+        comment:
+          type: string
+        createdAtUnixMillis:
+          type: integer
+          format: int64
+          minimum: 0
+          description: When the path first became denied; an overwrite keeps this value.
+      required:
+      - path
+      - reason
+      - comment
+      - createdAtUnixMillis
+      additionalProperties: false
+    DeniedHostPathEntry:
+      type: object
+      properties:
+        entry:
+          $ref: '#/components/schemas/DeniedHostPath'
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Global policy revision after this change.
+      required:
+      - entry
+      - revision
+      additionalProperties: false
+    DeniedHostPathList:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeniedHostPath'
+        nextPageToken:
+          type: string
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Global policy revision; 0 before any entry was added.
+      required:
+      - items
+      - nextPageToken
+      - revision
+      additionalProperties: false
+      examples:
+      - items:
+        - path: /mnt/sfs/workspaces/tenant-a
+          reason: workspace quota exceeded
+          comment: ops ticket-123
+          createdAtUnixMillis: 1767168000000
+        nextPageToken: ''
+        revision: 8
     TenantKeyList:
       type: object
       properties:

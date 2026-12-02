@@ -1,5 +1,6 @@
 use crate::{
     clients::Clients,
+    contract,
     environment_service::EnvironmentService,
     errors::ErrorDetail,
     operations::{snapshot_value, Kind},
@@ -322,6 +323,32 @@ impl Api {
             .unwrap_or("")
             .trim()
             .to_string();
+        if path == "/api/admin/v1/host-path-denylist" {
+            if !caller.administrator {
+                return error_response(
+                    Status::permission_denied("administrator required"),
+                    &request_id,
+                    None,
+                    None,
+                    false,
+                );
+            }
+            let body = match body(request.into_body(), 8192).await {
+                Ok(v) => v,
+                Err(error) => return error_response(error, &request_id, None, None, false),
+            };
+            return match Box::pin(self.host_path_denylist(&method, &query, body, &caller)).await {
+                Ok((status, data)) => {
+                    let mut response = plain(status, data);
+                    response.headers_mut().insert(
+                        "cache-control",
+                        hyper::header::HeaderValue::from_static("no-store"),
+                    );
+                    response
+                }
+                Err(error) => error_response(error, &request_id, None, None, method != "GET"),
+            };
+        }
         if path.starts_with("/api/admin/v1/keys") {
             if !caller.administrator {
                 return error_response(
@@ -447,7 +474,11 @@ impl Api {
         if method == "GET" && path == "/api/environment/v1/capabilities" {
             return plain(
                 200,
-                json!({"capabilities": ["workload-probes-v1", "tunnel-http-timeout-v1"]}),
+                json!({"capabilities": [
+                    "workload-probes-v1",
+                    "tunnel-http-timeout-v1",
+                    "host-path-denylist-v1",
+                ]}),
             );
         }
         if method == "GET" && path == "/api/environment/v1/resources" {
@@ -961,6 +992,122 @@ impl Api {
         };
         Ok((200, value))
     }
+    /// Administrator management of the Coordinator-owned denied host path set.
+    /// `path` travels as a query parameter because it contains `/`, and the
+    /// management API answers in the same plain shape as `/api/admin/v1/keys`.
+    async fn host_path_denylist(
+        &self,
+        method: &str,
+        query: &HashMap<String, String>,
+        body: Value,
+        caller: &pb::CallerContext,
+    ) -> Result<(u16, Value), Status> {
+        let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+            self.clients.coordinator().await?,
+        );
+        match method {
+            "POST" => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct Input {
+                    path: String,
+                    #[serde(default)]
+                    reason: String,
+                    #[serde(default)]
+                    comment: String,
+                }
+                let input: Input = serde_json::from_value(body)
+                    .map_err(|_| Status::invalid_argument("invalid denied host path request"))?;
+                contract::validate_denied_host_path(&input.path)?;
+                let result = self
+                    .clients
+                    .rpc(
+                        "apiserver.add_denied_host_path",
+                        client.add_denied_host_path(trace::inject(pb::AddDeniedHostPathRequest {
+                            caller: Some(caller.clone()),
+                            path: input.path.clone(),
+                            reason: input.reason.clone(),
+                            comment: input.comment.clone(),
+                        })),
+                    )
+                    .await?;
+                let entry = result
+                    .entry
+                    .filter(|entry| entry.path == input.path)
+                    .ok_or_else(|| Status::data_loss("invalid denied host path response"))?;
+                adx_observability::info!(
+                    action = "add_denied_host_path",
+                    host_path = %entry.path,
+                    reason = %entry.reason,
+                    comment = %entry.comment,
+                    tenant_id = %caller.tenant_id,
+                    revision = result.revision,
+                    created = result.created,
+                    "denied host path changed"
+                );
+                let status = if result.created { 201 } else { 200 };
+                Ok((
+                    status,
+                    json!({"entry": denied_host_path_value(&entry), "revision": result.revision}),
+                ))
+            }
+            "GET" => {
+                let page = self
+                    .clients
+                    .rpc(
+                        "apiserver.list_denied_host_paths",
+                        client.list_denied_host_paths(trace::inject(
+                            pb::ListDeniedHostPathsRequest {
+                                caller: Some(caller.clone()),
+                                page_token: query.get("pageToken").cloned().unwrap_or_default(),
+                                page_size: page_size(query)?,
+                            },
+                        )),
+                    )
+                    .await?;
+                if page.entries.iter().any(|entry| entry.path.is_empty()) {
+                    return Err(Status::data_loss("invalid denied host path page"));
+                }
+                Ok((
+                    200,
+                    json!({
+                        "items": page.entries.iter().map(denied_host_path_value).collect::<Vec<_>>(),
+                        "nextPageToken": page.next_page_token,
+                        "revision": page.revision,
+                    }),
+                ))
+            }
+            "DELETE" => {
+                let path = query
+                    .get("path")
+                    .filter(|path| !path.trim().is_empty())
+                    .ok_or_else(|| Status::invalid_argument("path is required"))?;
+                contract::validate_denied_host_path(path)?;
+                let result = self
+                    .clients
+                    .rpc(
+                        "apiserver.remove_denied_host_path",
+                        client.remove_denied_host_path(trace::inject(
+                            pb::RemoveDeniedHostPathRequest {
+                                caller: Some(caller.clone()),
+                                path: path.clone(),
+                            },
+                        )),
+                    )
+                    .await?;
+                adx_observability::info!(
+                    action = "remove_denied_host_path",
+                    host_path = %path,
+                    tenant_id = %caller.tenant_id,
+                    revision = result.revision,
+                    removed = result.removed,
+                    "denied host path changed"
+                );
+                Ok((204, Value::Null))
+            }
+            _ => Err(Status::not_found("unknown host path denylist endpoint")),
+        }
+    }
     async fn agent(
         &self,
         request: Request<Incoming>,
@@ -1050,6 +1197,14 @@ fn key_value(key: &pb::TenantKey) -> Value {
         "id": key.id,
         "tenantId": key.tenant_id,
         "expiresAtUnixSeconds": key.expires_at_unix_seconds,
+    })
+}
+fn denied_host_path_value(entry: &pb::DeniedHostPath) -> Value {
+    json!({
+        "path": entry.path,
+        "reason": entry.reason,
+        "comment": entry.comment,
+        "createdAtUnixMillis": entry.created_at_unix_millis,
     })
 }
 fn snapshot_kind(query: &HashMap<String, String>) -> Result<Option<pb::SnapshotKind>, Status> {
