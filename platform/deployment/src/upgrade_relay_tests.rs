@@ -21,6 +21,58 @@ async fn http_relay_upgrade_uses_the_shared_artifact_store() {
     fixture.stop().await;
 }
 
+#[tokio::test]
+async fn failed_drain_intent_write_sends_no_relay_drain() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut fixture = Fixture::new(0).await;
+    let content = fs::read(fixture.args.binary.take().unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture.args.binary_url = Some(format!(
+        "http://{}/candidate",
+        listener.local_addr().unwrap()
+    ));
+    fixture.apply().await;
+    let (mut download, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut request = [0; 4096];
+    let count = download.read(&mut request).await.unwrap();
+    assert!(count > 0);
+
+    let journal = fixture.state().join("upgrade-relay/state.json");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !journal.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let previous = journal.with_extension("previous");
+    fs::rename(&journal, &previous).unwrap();
+    // A directory at the destination reliably rejects atomic rename, even as root.
+    fs::create_dir(&journal).unwrap();
+    download
+        .write_all(&crate::artifacts::tests::response("200 OK", &content))
+        .await
+        .unwrap();
+    drop(download);
+    let view = fixture.terminal().await;
+    assert_eq!(view["status"], "failed", "{view}");
+    assert!(
+        view["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("directory"),
+        "{view}"
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(previous).unwrap()).unwrap();
+    assert_eq!(saved["attempts"][0]["view"]["drain_started"], false);
+    assert!(fixture.drains.lock().unwrap().is_empty());
+    assert_eq!(fixture.query().await["relay"]["running"], true);
+    fixture.stop().await;
+}
+
 #[test]
 fn relay_cli_contract() {
     use crate::cli::{Cli, Command};

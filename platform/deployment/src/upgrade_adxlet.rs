@@ -486,7 +486,6 @@ impl Engine {
                 view: view.clone(),
             },
         );
-        node.restart_suppressed = true;
         self.node_index = Some(index);
         self.stage = Some(self.commit(Some(Stage::Validating(tokio::spawn(async move {
             let inspected = inspect(socket).await?;
@@ -588,7 +587,7 @@ impl Engine {
                 .current()
                 .is_some_and(|entry| entry.view["status"] == "failed")
         {
-            if let Some(index) = self.node_index {
+            if let Some(index) = self.node_index.filter(|&i| children[i].restart_suppressed) {
                 let node = &mut children[index];
                 if let Some(exit) = node
                     .child
@@ -616,9 +615,6 @@ impl Engine {
         }
         if let Err(error) = self.advance(children, logs, policy).await {
             self.stage = None;
-            if let Some(index) = self.node_index {
-                children[index].restart_suppressed = true;
-            }
             let failure = json!({"code":"UpgradeFailed", "message":error.to_string()});
             let persistence_failed = self.persistence_failed;
             let entry = self.current_mut()?;
@@ -748,6 +744,13 @@ impl Engine {
                     .admin_socket
                     .clone()
                     .ok_or("admin socket missing")?;
+                let old_pid = self.current_mut()?.view["old_pid"].as_u64();
+                if node.child.as_mut().is_none_or(|child| {
+                    Some(u64::from(child.id())) != old_pid || !matches!(child.try_wait(), Ok(None))
+                }) {
+                    return Err("old adxlet exited or changed during validation".into());
+                }
+                node.restart_suppressed = true;
                 // Subsequent teardown must never signal the retained descendants.
                 node.signal_target = SignalTarget::Process;
                 Some(Stage::BeginExit(tokio::spawn(async move {
