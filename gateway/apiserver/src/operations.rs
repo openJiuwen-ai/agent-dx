@@ -10,6 +10,7 @@ use tonic::{Code, Status};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Delete,
+    Stop,
     Pause,
     Resume,
     Snapshot,
@@ -24,12 +25,12 @@ impl Kind {
             Self::Snapshot => pb::LifecycleKind::Snapshot,
             Self::Network => pb::LifecycleKind::Network,
             Self::Reload => pb::LifecycleKind::Reload,
-            Self::Delete => pb::LifecycleKind::Unspecified,
+            Self::Delete | Self::Stop => pb::LifecycleKind::Unspecified,
         }) as i32
     }
     fn state(self) -> i32 {
         (match self {
-            Self::Delete => pb::EnvironmentState::Deleted,
+            Self::Delete | Self::Stop => pb::EnvironmentState::Deleted,
             Self::Pause => pb::EnvironmentState::Paused,
             _ => pb::EnvironmentState::Running,
         }) as i32
@@ -46,7 +47,7 @@ struct OperationInput {
     body: Value,
     network: Option<pb::NetworkPolicy>,
 }
-type OperationKey = (String, String, String);
+type OperationKey = (String, String, String, Option<u64>);
 type PendingOperations = HashMap<OperationKey, Arc<Mutex<Operation>>>;
 pub struct Operations {
     clients: Arc<Clients>,
@@ -215,6 +216,18 @@ impl Operations {
         } else {
             pb::SnapshotKind::Regular
         };
+        let expected_generation = if kind == Kind::Stop {
+            Some(
+                body.get("generation")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        Status::invalid_argument("a positive assignment generation is required")
+                    })?,
+            )
+        } else {
+            None
+        };
         let clients = &self.clients;
         // Workload checkpoint acknowledges publication before the directory watch
         // necessarily catches up. Reload must start from the committed revision.
@@ -222,7 +235,7 @@ impl Operations {
             .owner(
                 id,
                 caller,
-                kind == Kind::Reload || required_revision.is_some(),
+                matches!(kind, Kind::Stop | Kind::Reload) || required_revision.is_some(),
             )
             .await?;
         if kind == Kind::Delete
@@ -260,6 +273,16 @@ impl Operations {
             .record
             .as_ref()
             .ok_or_else(|| Status::unavailable("environment directory returned no record"))?;
+        if expected_generation.is_some_and(|generation| {
+            record
+                .assignment
+                .as_ref()
+                .is_none_or(|a| a.generation != generation || a.environment_id != id)
+        }) {
+            return Err(Status::failed_precondition(
+                "environment assignment changed before stop",
+            ));
+        }
         let default_retention = record
             .spec
             .as_ref()
@@ -288,7 +311,12 @@ impl Operations {
         {
             return Ok(Value::Null);
         }
-        let key = (caller.tenant_id.clone(), id.into(), request_id.into());
+        let key = (
+            caller.tenant_id.clone(),
+            id.into(),
+            request_id.into(),
+            expected_generation,
+        );
         let operation = {
             let mut pending = self.pending.lock().await;
             if let Some(operation) = pending.get(&key) {
@@ -310,7 +338,11 @@ impl Operations {
                     body: body.clone(),
                     network: network.clone(),
                 }));
-                pending.insert(key.clone(), operation.clone());
+                // A conditional stop is fenced by its caller-supplied generation
+                // on every attempt. No gateway-side replay state is needed.
+                if kind != Kind::Stop {
+                    pending.insert(key.clone(), operation.clone());
+                }
                 operation
             }
         };
@@ -336,7 +368,7 @@ impl Operations {
             let caller_context = Some(caller.clone());
             let mut snapshot = None;
             let result = match kind {
-                Kind::Delete => {
+                Kind::Delete | Kind::Stop => {
                     clients
                         .rpc(
                             "apiserver.delete",
@@ -446,7 +478,7 @@ impl Operations {
                     {
                         return Err(Status::unavailable("operation is not durably confirmed"));
                     }
-                    if kind == Kind::Delete {
+                    if matches!(kind, Kind::Delete | Kind::Stop) {
                         if record.resources_held {
                             return Err(Status::unavailable(
                                 "deleted instance still holds resources",
@@ -461,6 +493,13 @@ impl Operations {
                     }
                     let value = match kind {
                         Kind::Delete => Value::Null,
+                        Kind::Stop => json!({
+                            "environmentId": operation.assignment.environment_id,
+                            "generation": operation.assignment.generation,
+                            "requestId": request_id,
+                            "state": "deleted",
+                            "resourcesHeld": false,
+                        }),
                         Kind::Pause => {
                             let checkpoint = record
                                 .checkpoint
@@ -514,14 +553,14 @@ impl Operations {
                     };
                     // The node owns execution state; creation identity remains
                     // Coordinator-owned metadata for this verified Assignment.
-                    let creation_request_id = owner
-                        .record
-                        .as_ref()
-                        .map(|record| record.creation_request_id.clone())
-                        .unwrap_or_default();
                     let mut record = result.record;
-                    if let Some(record) = record.as_mut() {
-                        record.creation_request_id = creation_request_id;
+                    if let (Some(updated), Some(previous)) =
+                        (record.as_mut(), owner.record.as_ref())
+                    {
+                        updated
+                            .creation_request_id
+                            .clone_from(&previous.creation_request_id);
+                        updated.creation_generation = previous.creation_generation;
                     }
                     owner.record = record;
                     clients.put_owner(owner).await?;

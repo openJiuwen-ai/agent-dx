@@ -44,6 +44,7 @@ impl TryFrom<&StoredEnvironment> for pb::EnvironmentRecord {
 
     fn try_from(stored: &StoredEnvironment) -> Result<Self> {
         let mut record: Self = stored.effective_record().try_into()?;
+        record.creation_generation = stored.creation_generation;
         record.creation_request_id = stored
             .creation
             .as_ref()
@@ -1745,6 +1746,7 @@ impl CoordinatorRpc {
                 // Older nodes omit this response metadata. The Coordinator owns
                 // its value; spec, assignment, state and durability remain checked.
                 observed.creation_request_id = creation_request_id.to_owned();
+                observed.creation_generation = stored.creation_generation;
                 return Ok(result);
             }
             drop(state);

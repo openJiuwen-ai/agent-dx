@@ -98,6 +98,7 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
 | List reusable snapshots | `GET /api/environment/v1/snapshots?name=&environmentId=&pageToken=&pageSize=` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService; a non-empty `environmentId` keeps only snapshots captured from that source Environment |
 | Delete reusable snapshot | `DELETE /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
+| Confirm worker stop | `POST /api/environment/v1/environments/{environmentID}/stop` | `{"generation":7}` | `{"environmentId":"...","generation":7,"requestId":"...","state":"deleted","resourcesHeld":false}` |
 | Pause | `POST /api/environment/v1/environments/{environmentID}/pause` | `{"retention":{"kind":"ttl","ttlSeconds":90000},"timeoutSeconds":300}` | `{"environmentId":"...","snapshotId":"...","size":8192,"state":"paused","expiresAt":...}` |
 | Resume | `POST /api/environment/v1/environments/{environmentID}/resume` | none | `{"environmentId":"...","state":"running","routeAddress":"host:port","functionProxyId":"...","nodeId":"...","portMappings":{}}` |
 | Reload latest recovery point | `POST /api/environment/v1/environments/{environmentID}/reload` | none | `{"success":true}` after a new backend execution reaches Running and is published |
@@ -109,7 +110,20 @@ directory triggers a read-only Coordinator lookup; both paths enforce tenant
 ownership, while administrator keys can read all tenants. The query does not
 acquire a lifecycle operation lock or invoke the workload. Deleted or absent IDs
 return 404. Views include runtime identity, assignment generation, runtime class,
-revision, failure and restart evidence.
+revision, failure and restart evidence. `creation_generation` identifies the first
+assignment of this lifetime. It remains stable across cross-node resume and changes
+on same-name recreation. CREATE also returns the confirmed assignment as `generation`
+and its known first assignment as `creationGeneration`, so an owning handle can
+fence a later stop from its original create response. A missing or null value means continuity is unknown.
+
+For exclusive handoff or resource release, send the observed positive assignment
+generation to `/stop` with a stable `X-Request-Id`. The gateway checks the fresh
+Coordinator assignment and sends that exact assignment to the worker. Only a
+published worker result for that assignment with no resources held yields the
+receipt above, encoded in the usual success envelope. A stale assignment, missing
+worker or unknown outcome leaves teardown unconfirmed, including for a paused
+environment. A client requiring proof must validate the receipt before releasing
+resources. The idempotent DELETE endpoint remains available for ordinary deletion.
 
 Administrator queries by ID additionally return `execution` (native mounts,
 readiness/healthcheck probes and workload process) and `env_vars`. These selected

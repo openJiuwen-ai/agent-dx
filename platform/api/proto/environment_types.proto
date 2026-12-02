@@ -252,6 +252,9 @@ message EnvironmentRecord {
   // Coordinator-owned response metadata: the request that created this lifetime.
   // Node lifecycle commits do not set or replace it.
   string creation_request_id = 16;
+  // First assignment of this logical lifetime, retained across recovery.
+  // Zero means the producer does not provide Coordinator-owned identity.
+  uint64 creation_generation = 17;
   ExecutionObservation observation = 15;
   EnvironmentSpec spec = 1;
   Assignment assignment = 2;

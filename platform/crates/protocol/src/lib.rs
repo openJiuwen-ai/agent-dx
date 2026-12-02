@@ -376,6 +376,7 @@ impl TryFrom<adx_core::EnvironmentRecord> for control::EnvironmentRecord {
         Ok(Self {
             // Filled from Coordinator-owned creation metadata on public reads/CREATE.
             creation_request_id: String::new(),
+            creation_generation: 0,
             spec: Some(v.spec.into()),
             assignment: Some(v.assignment.try_into()?),
             state: state as i32,
