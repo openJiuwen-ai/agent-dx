@@ -20,6 +20,7 @@ struct State {
     replace_at_dispatch: bool,
     worker_missing: bool,
     worker_holds_resources: bool,
+    worker_reply: Option<pb::EnvironmentResult>,
     resumes: usize,
     executions: usize,
     lookup_unavailable: bool,
@@ -129,6 +130,9 @@ service_impl!(pb::node_service_server::NodeService, {
         if state.worker_missing || record.assignment.as_ref() != Some(&assignment) {
             return Err(Status::not_found("assignment is no longer on this worker"));
         }
+        if let Some(reply) = &state.worker_reply {
+            return Ok(Response::new(reply.clone()));
+        }
         record.state = pb::EnvironmentState::Deleted as i32;
         record.resources_held = state.worker_holds_resources;
         Ok(Response::new(pb::EnvironmentResult {
@@ -206,6 +210,7 @@ impl Fixture {
             replace_at_dispatch: false,
             worker_missing: false,
             worker_holds_resources: false,
+            worker_reply: None,
             resumes: 0,
             executions: 0,
             lookup_unavailable: false,
@@ -467,6 +472,49 @@ async fn conditional_stop_fences_name_reuse_and_requires_a_published_worker_resu
         .deletes
         .iter()
         .all(|&generation| generation == 2));
+}
+
+#[tokio::test]
+async fn conditional_stop_rejects_incomplete_worker_evidence() {
+    use pb::{Durability, EnvironmentState};
+
+    let f = Fixture::new().await;
+    let caller = pb::CallerContext {
+        tenant_id: "tenant".into(),
+        administrator: false,
+    };
+    let stop = || {
+        f.operations.execute(
+            Kind::Stop,
+            "environment",
+            "delete-evidence",
+            json!({"generation":1}),
+            &caller,
+        )
+    };
+    for (durability, state, generation) in [
+        (Durability::Journaled, EnvironmentState::Deleted, 1),
+        (Durability::Published, EnvironmentState::Deleting, 1),
+        (Durability::Published, EnvironmentState::Deleted, 2),
+    ] {
+        {
+            let mut fixture = f.state.lock().unwrap();
+            let mut record = fixture.owner.record.clone().unwrap();
+            record.state = state as i32;
+            record.resources_held = false;
+            record.assignment.as_mut().unwrap().generation = generation;
+            fixture.worker_reply = Some(pb::EnvironmentResult {
+                record: Some(record),
+                durability: durability as i32,
+                ..Default::default()
+            });
+        }
+        let failure = stop().await.unwrap_err();
+        assert_eq!(failure.code(), tonic::Code::Unavailable);
+        assert_eq!(failure.message(), "operation is not durably confirmed");
+    }
+    f.state.lock().unwrap().worker_reply = None;
+    assert_eq!(stop().await.unwrap()["state"], "deleted");
 }
 
 #[tokio::test]

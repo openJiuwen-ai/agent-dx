@@ -47,7 +47,7 @@ struct OperationInput {
     body: Value,
     network: Option<pb::NetworkPolicy>,
 }
-type OperationKey = (String, String, String, Option<u64>);
+type OperationKey = (String, String, String);
 type PendingOperations = HashMap<OperationKey, Arc<Mutex<Operation>>>;
 pub struct Operations {
     clients: Arc<Clients>,
@@ -60,6 +60,12 @@ impl Operations {
             pending: Mutex::new(HashMap::new()),
         }
     }
+    async fn forget_pending(&self, key: Option<&OperationKey>) {
+        if let Some(key) = key {
+            self.pending.lock().await.remove(key);
+        }
+    }
+
     /// Supply a one-run duration through the same native owner recovery path.
     pub async fn resume_with_run_timeout(
         &self,
@@ -311,40 +317,34 @@ impl Operations {
         {
             return Ok(Value::Null);
         }
-        let key = (
-            caller.tenant_id.clone(),
-            id.into(),
-            request_id.into(),
-            expected_generation,
-        );
-        let operation = {
-            let mut pending = self.pending.lock().await;
-            if let Some(operation) = pending.get(&key) {
-                operation.clone()
-            } else {
-                // Retained retry identities are not admission slots. Completed
-                // cache capacity must not reject an independent lifecycle request.
-                let expected = record
-                    .last_operation
-                    .as_ref()
-                    .filter(|operation| operation.id == request_id && operation.kind == kind.code())
-                    .map_or(record.revision, |operation| operation.expected_revision);
-                let operation = Arc::new(Mutex::new(Operation {
-                    assignment: record.assignment.clone().ok_or_else(|| {
-                        Status::unavailable("environment record returned no assignment")
-                    })?,
-                    expected,
-                    kind,
-                    body: body.clone(),
-                    network: network.clone(),
-                }));
-                // A conditional stop is fenced by its caller-supplied generation
-                // on every attempt. No gateway-side replay state is needed.
-                if kind != Kind::Stop {
-                    pending.insert(key.clone(), operation.clone());
-                }
-                operation
+        // The caller fences every strict stop with the worker generation. Only
+        // other lifecycle commands use the gateway's request replay cache.
+        let key =
+            (kind != Kind::Stop).then(|| (caller.tenant_id.clone(), id.into(), request_id.into()));
+        let make_operation = || -> Result<_, Status> {
+            let expected = record
+                .last_operation
+                .as_ref()
+                .filter(|last| last.id == request_id && last.kind == kind.code())
+                .map_or(record.revision, |last| last.expected_revision);
+            Ok(Arc::new(Mutex::new(Operation {
+                assignment: record.assignment.clone().ok_or_else(|| {
+                    Status::unavailable("environment record returned no assignment")
+                })?,
+                expected,
+                kind,
+                body: body.clone(),
+                network: network.clone(),
+            })))
+        };
+        let operation = if let Some(key) = &key {
+            use std::collections::hash_map::Entry;
+            match self.pending.lock().await.entry(key.clone()) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => entry.insert(make_operation()?).clone(),
             }
+        } else {
+            make_operation()?
         };
         let operation = operation.lock().await;
         if operation.kind != kind
@@ -564,7 +564,7 @@ impl Operations {
                     }
                     owner.record = record;
                     clients.put_owner(owner).await?;
-                    self.pending.lock().await.remove(&key);
+                    self.forget_pending(key.as_ref()).await;
                     return Ok(value);
                 }
                 Err(error) => {
@@ -576,7 +576,7 @@ impl Operations {
                                     Code::NotFound | Code::FailedPrecondition
                                 ));
                     if !retryable {
-                        self.pending.lock().await.remove(&key);
+                        self.forget_pending(key.as_ref()).await;
                         return Err(error);
                     }
                     if attempt == 1 {
@@ -589,7 +589,7 @@ impl Operations {
                         .and_then(|record| record.assignment.as_ref())
                         != Some(&operation.assignment)
                     {
-                        self.pending.lock().await.remove(&key);
+                        self.forget_pending(key.as_ref()).await;
                         return Err(Status::failed_precondition(
                             "ownership changed; original operation cannot be replayed",
                         ));
