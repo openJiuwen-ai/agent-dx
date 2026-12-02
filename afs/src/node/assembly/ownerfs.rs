@@ -188,6 +188,16 @@ pub(super) async fn assemble(
             hixl_trusted_peers: cfg.hixl.trusted_peers.iter().cloned().collect(),
         });
         let recovery_root_meta = root_meta.clone();
+        // Workspace 磁盘硬配额（fail-closed）：显式开启时先证明这个卷能
+        // 真的执行 project quota，再动任何数据目录。配额是运维显式打开的，
+        // 环境不满足就启动失败——要么关掉开关（回到无硬限的默认部署），
+        // 要么把卷制备成 ext4 + prjquota 并按需扩容。半开状态只有坏结果：
+        // 创建/纳管在整棵树打标之后才失败，或者限额存进去了却不生效。
+        let quota_settings = if cfg.ownerfs_quota_enforced {
+            Some(quota_settings(cfg)?)
+        } else {
+            None
+        };
         let roots = Arc::new(
             crate::node::bridge::spawn_blocking(move || {
                 vfs::ownerfs::root::RootManager::open(
@@ -199,6 +209,17 @@ pub(super) async fn assemble(
             })
             .await??,
         );
+        if let Some(settings) = quota_settings {
+            roots.set_quota_settings(settings);
+            // 5.3 重启配额 reconcile：settings 注入后、挂载前对每个已恢复
+            // workspace 校验/修复内核账面；修复失败的 workspace degraded
+            // （不进入可写路径），不阻塞其余 workspace 启动。
+            let reconcile_roots = roots.clone();
+            crate::node::bridge::spawn_blocking(move || {
+                reconcile_roots.reconcile_quota_on_startup()
+            })
+            .await??;
+        }
         if cfg.ownerfs_adopt_on_startup {
             let adopt_roots = roots.clone();
             match crate::node::bridge::spawn_blocking(move || {
@@ -1159,5 +1180,122 @@ mod workspace_bind_root_command_tests {
         .expect("an untrusted control result must terminate the loop");
         assert!(result.is_err());
         assert_eq!(poller.calls(), 1);
+    }
+}
+
+/// 从数据卷的实时状态派生配额设置；任何一项不满足都让启动失败。
+///
+/// 显式打开配额说明运维要求硬限，因此这里不做“尽力而为”的降级：卷不
+/// 具备执行条件（缺 `prjquota` 挂载 / 不是块设备）或默认额度超过卷容量
+/// 派生的上限时，进程带明确诊断退出，由运维关掉开关、修卷或扩容。运行期
+/// 卷被重挂成不带 `prjquota` 的情况由 create/adopt 的能力前置检查兜住。
+fn quota_settings(cfg: &Config) -> afs_error::Result<vfs::ownerfs::root::QuotaSettings> {
+    let data_dir = &cfg.ownerfs_data_dir;
+    vfs::ownerfs::quota::require_capability(data_dir).map_err(|error| {
+        afs_error::Error::coded(
+            afs_error::CONFIG_INVALID,
+            format!(
+                "ownerfs_quota_enforced is set but the workspace data volume {} cannot \
+                 enforce hard quota: {}. Affected operations: workspace create, adoption \
+                 and quota updates (all fail closed). Mount the volume with prjquota on an \
+                 ext4 filesystem prepared with the project feature, or set \
+                 ownerfs_quota_enforced=false.",
+                data_dir.display(),
+                error.message()
+            ),
+        )
+    })?;
+    let capacity = vfs::ownerfs::quota::volume_total_bytes(data_dir).map_err(|error| {
+        afs_error::Error::coded(
+            afs_error::CONFIG_INVALID,
+            format!(
+                "cannot derive the quota capacity of the workspace data volume {}: {}",
+                data_dir.display(),
+                error.message()
+            ),
+        )
+    })?;
+    let capacity_available_bytes =
+        vfs::ownerfs::quota::volume_available_bytes(data_dir).map_err(|error| {
+            afs_error::Error::coded(
+                afs_error::CONFIG_INVALID,
+                format!(
+                    "cannot read the free space of the workspace data volume {}: {}",
+                    data_dir.display(),
+                    error.message()
+                ),
+            )
+        })?;
+    let settings = vfs::ownerfs::root::QuotaSettings {
+        enforced: true,
+        default_limit_bytes: cfg.ownerfs_quota_default_limit_bytes,
+        max_limit_bytes: capacity.saturating_sub(capacity / 20),
+        capacity_available_bytes,
+    };
+    // B4：默认额度超过卷容量派生的上限时启动即失败，不再等到运行期逐条
+    // 把缺省 create/adopt 全部 400。
+    settings.validate().map_err(|error| {
+        afs_error::Error::coded(
+            afs_error::CONFIG_INVALID,
+            format!(
+                "{} (workspace data volume {})",
+                error.message(),
+                data_dir.display()
+            ),
+        )
+    })?;
+    Ok(settings)
+}
+
+#[cfg(all(test, feature = "ownerfs"))]
+mod tests {
+    use super::*;
+    use crate::config::{Cli, Role};
+    use clap::Parser;
+
+    fn quota_cfg(dir: &std::path::Path) -> Config {
+        let mut cfg = Config::resolve(Role::Node, Cli::parse_from(["afs-node"])).unwrap();
+        cfg.ownerfs = true;
+        cfg.ownerfs_data_dir = dir.to_path_buf();
+        cfg.ownerfs_quota_enforced = true;
+        cfg
+    }
+
+    /// 显式开启配额但卷不能执行硬限：启动失败，且诊断点名数据目录、
+    /// 缺失条件、受影响操作和补救办法——不能等到第一次 create/adopt 把
+    /// 整棵树打标之后才失败。
+    #[test]
+    fn explicit_quota_on_a_volume_without_prjquota_fails_startup_with_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = quota_cfg(temp.path());
+        let error = quota_settings(&cfg).unwrap_err();
+        assert_eq!(error.code(), afs_error::CONFIG_INVALID);
+        let message = error.message();
+        assert!(message.contains("prjquota"), "{message}");
+        assert!(
+            message.contains(&temp.path().display().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("Affected operations"), "{message}");
+        assert!(
+            message.contains("ownerfs_quota_enforced=false"),
+            "{message}"
+        );
+    }
+
+    /// 小卷 + 默认 20 GiB：默认额度超过卷容量派生上限时同样启动失败，
+    /// 而不是让缺省 create 与纳管在运行期逐条失败。
+    #[test]
+    fn explicit_quota_refuses_to_start_when_the_default_exceeds_the_volume() {
+        let Ok(dir) = std::env::var("AFS_QUOTA_TEST_DIR") else {
+            return;
+        };
+        let mut cfg = quota_cfg(std::path::Path::new(&dir));
+        cfg.ownerfs_quota_default_limit_bytes = 20 << 30;
+        let error = quota_settings(&cfg).unwrap_err();
+        assert_eq!(error.code(), afs_error::CONFIG_INVALID);
+        let message = error.message();
+        assert!(message.contains("exceeds the volume capacity"), "{message}");
+        assert!(message.contains(&dir), "{message}");
     }
 }

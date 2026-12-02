@@ -14,6 +14,33 @@ impl State {
         self.root_epochs.get_max().map_or(0, |(epoch, _)| *epoch)
     }
 
+    /// `home_node_id` 上全部活跃根的 quota_limit_bytes 之和（字节），
+    /// 不计 `exclude_root_id` 自身（activate 时它尚不存在，update 时旧值
+    /// 被新值替换）。未启用配额（None）的根不占预算。溢出饱和为 u64::MAX，
+    /// 由容量准入按超卖拒绝。供 `TxnCondition::RootQuotaCapacity` 在
+    /// 提交锁内评估。
+    pub(in crate::meta::store) fn root_quota_limits(
+        &self,
+        home_node_id: &str,
+        exclude_root_id: &str,
+    ) -> u64 {
+        self.entities
+            .starting_at(MetaKey::Root {
+                root_id: String::new(),
+            })
+            .take_while(|(key, _)| matches!(key, MetaKey::Root { .. }))
+            .filter_map(|(_, versioned)| match &versioned.entity {
+                MetaEntity::Root(root) if root.home_node_id == home_node_id => {
+                    Some((root.root_id.clone(), root.quota_limit_bytes))
+                }
+                _ => None,
+            })
+            .filter(|(root_id, _)| root_id != exclude_root_id)
+            .fold(0u64, |sum, (_, limit)| {
+                sum.saturating_add(limit.unwrap_or(0))
+            })
+    }
+
     pub(in crate::meta::store) fn read(&self, read: MetaRead) -> Result<MetaSnapshot> {
         #[cfg(test)]
         if let Some(pause) = &self.read_pause {

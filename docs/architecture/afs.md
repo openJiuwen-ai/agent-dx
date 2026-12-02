@@ -560,7 +560,7 @@ Bao sidecar、Peer cache 条目与目录标记、外部对象 key 前缀、Owner
   停机升级后所有 Node 都是新 session，旧记录不会再被重放比对。
 - **未上线不做兼容**：旧格式直接拒绝，不提供迁移或旧版本识别分支。
 - **协议**：`RegisterNodeRequest.protocol_version` 是集群线协议代际（Node↔Meta 注册、Node↔Node service
-  布局），当前为 12（5 为 `ReadDir` 分页，6 为降级写策略，7 为代理同步回执携带代理句柄的已提交版本，8 为元数据复合操作：setattr 可不带客户端 revision、create 并入首个写代引用、复合打开，9 为 OwnerFs Workspace API RPCs，10 为 workspace 准备携带调用者身份、请求内 `uid`/`gid` 仅 root 可作为不同属主，11 为 workspace 删除 tombstone：`ListOwnerRoots` 返回 tombstone、新增 `MarkRootTombstonesIsolated` 与 `ClearRootTombstones`，同时覆盖 Node 间新增的 `OwnerControl.WorkspaceOutletLayouts`，12 为 DFS 版本持有者：共享读者登记、持有者授权与 `ReadRanges` 的持有者形态），定义在 `afs_protocol::CLUSTER_PROTOCOL_VERSION`；由 Node 填当前版本，Meta 在读写任何状态前校验，
+  布局），当前为 13（5 为 `ReadDir` 分页，6 为降级写策略，7 为代理同步回执携带代理句柄的已提交版本，8 为元数据复合操作：setattr 可不带客户端 revision、create 并入首个写代引用、复合打开，9 为 OwnerFs Workspace API RPCs，10 为 workspace 准备携带调用者身份、请求内 `uid`/`gid` 仅 root 可作为不同属主，11 为 workspace 删除 tombstone：`ListOwnerRoots` 返回 tombstone、新增 `MarkRootTombstonesIsolated` 与 `ClearRootTombstones`，同时覆盖 Node 间新增的 `OwnerControl.WorkspaceOutletLayouts`，12 为 DFS 版本持有者：共享读者登记、持有者授权与 `ReadRanges` 的持有者形态，13 为 OwnerFS workspace 磁盘硬配额：Node 间新增 `OwnerControl.WorkspaceQuota` 配额查询与 `OwnerControl.WorkspaceQuotaUpdate` 动态调额转发，Meta 侧新增 `OwnerRoots.UpdateRootQuota` 调额持久化），定义在 `afs_protocol::CLUSTER_PROTOCOL_VERSION`；由 Node 填当前版本，Meta 在读写任何状态前校验，
   不符（含缺省 0）返回 `META_NODE_PROTOCOL_VERSION`（`0x03050001`，FailedPrecondition）且不登记会话，
   Node 初始注册不重试该错误。DFS 与 OwnerFs Node 走同一注册路径。Node↔Node 通道本身不握手，
   依赖经 Meta 准入的同版本部署，service 布局或节点间消息语义变化必须升代际；RDMA 握手版本沿用 `NODE_RDMA_HANDSHAKE_VERSION`。
@@ -1186,6 +1186,55 @@ root 调用者可显式指定属主，与 `chown(2)` 一致，供管理员启用
 节点间 mTLS 只认证发起请求的节点，调用者身份由入口节点转述；被攻陷的节点可以谎报本机用户，
 此信任边界与其余 OwnerFiles 数据路径相同，防止该情形需要节点侧用户身份证明。
 检查失败时 Home 不创建目录，也不写 catalog 或 Meta。
+
+OwnerFs workspace 可启用基于 ext4 project quota 的磁盘硬配额（`ownerfs_quota_enforced`，默认关闭）：
+create 按请求的 `quota_limit_bytes` 或 `ownerfs_quota_default_limit_bytes` 在 Home 卷上
+apply/set/verify 内核限额，任何一步失败都拒绝创建（fail-closed），workspace 不进入可写路径。
+默认关闭是因为启用前提必须由部署侧先行满足：数据卷要用 `mkfs.ext4 -O quota,project` 制备，
+并以 `prjquota` 挂载，两者缺一都无法靠运行期修复。显式开启时节点启动先验证这些前提
+（以及默认额度不超过卷容量派生的上限），不满足即带诊断启动失败：配额是运维显式打开的，
+不允许节点带着"限额存进去了但不生效"的状态提供服务。运行期卷被重挂成不带 `prjquota` 后，
+create / 纳管 / 调额在改动任何目录之前按实时挂载表判定能力，一律 503（`quota_not_supported`）
+——不会先给整棵树打标、再在设限处失败。
+启用配额时 Meta 还做容量准入：以 Home 节点会话启动时 statvfs 的 `f_bavail` 快照为静态容量线，
+在提交事务内复检该 Home 活跃根限额之和；新建与提额超出容量线即返回
+`META_OWNER_QUOTA_CAPACITY`（503，确定性拒绝），降额与持平不受容量线约束。
+存量目录纳管（adopt）豁免该准入——目录里的数据已占用物理空间，拒绝只会让存量业务不可用；
+限额仍按默认额度写入，Meta 超线时只记 `ownerfs.quota.adopt_overcommitted` 观测日志。
+因此容量线是新建/提额准入线而非物理预留：单根仍受内核 project quota 硬限，多根争抢到物理满时
+以 ENOSPC 兜底。已落盘 workspace 的限额由内核执行；调额按方向选择顺序：提额由 Home
+先经 Meta `OwnerRoots.UpdateRootQuota` 做容量准入并持久化，再在本地卷上 set+verify；
+降额/持平先本地 set+verify，再落 Meta（不校验容量）。内核步骤失败时 Home 回滚；
+回滚不完整时保留“内核限额不高于 Meta”的欠配状态，不封闭 workspace，由重试或重启
+reconcile 按 Meta 权威值收敛。入口节点通过
+`OwnerControl.WorkspaceQuotaUpdate` 把调额请求转发给 Home，通过
+`OwnerControl.WorkspaceQuota` 查询 Home 的内核账目。降额时 Meta 落账失败按结果确定性分流：
+确定未提交（容量准入、参数、身份/代次不符）恢复内核旧值；提交结果未知（超时、传输中断、
+内部错误）保留较严的新内核额度，再按 Meta 权威值收敛——新值即按生效，旧值恢复内核，
+出现第三个值则把内核压到它，查不到则保持较严额度交由重启 reconcile 收敛。
+
+重启 reconcile 以第一轮 `ListOwnerRoots` 的清单为权威快照：第二轮逐根查询失败时按快照
+继续复核，已声明限额却无法复核的根移出授权缓存（读写拒绝），不会因为一次查询失败就放行成
+无保护可写；同节点的普通根不受影响，缓存重建时门禁重放，环境恢复后重新准入。
+
+Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容量变小（换盘、缩容）后，
+重启 reconcile 只在日志里记 `root.reconcile.quota_limit_exceeds_volume`，不把内核限额
+改成卷上限——截断会让 `GET /quota` 报一个内核并不执行的额度，且每次重启都再截一次，
+等于悄悄缩小运维配置的额度。需要收敛时由运维用 `PUT /v1/workspaces/{owner}/quota` 显式下调；
+收敛前的写入仍受内核 project quota 硬限，超出卷容量时由 ENOSPC 兜底。
+
+管理接口：`POST /v1/workspaces` 接受可选 `quota_limit_bytes`；Home 不执行配额时显式正数
+额度返回 503 `quota_not_supported`，同名重复创建若显式额度与已生效额度不一致返回 409，
+避免用成功响应暗示一个未落实的硬限。`GET /v1/workspaces/{owner}/quota` 与
+`PUT /v1/workspaces/{owner}/quota` 查询/调整单个 workspace 的配额；lookup/list 响应内嵌
+`quota` 状态块（limit、used、usage_ratio、near_limit、over_quota）。
+
+删除时的配额回收只认**权威记录**：Meta 该代次有 `quota_limit_bytes`，或本进程刚完成打标
+（容量拒绝补偿）。没有记录时一个字节都不碰——配额账目按 project id 在卷上共享、不按目录，
+而配额关闭（默认部署）时 AFS 从不触碰 xattr，目录上的号必然是外部打上去的（继承或人工），
+它可能恰好等于本代次派生值；此时清零会取消外部业务在同一号上的限额。有记录却对不上号
+说明我们的号被人改过，失败关闭。代价是 Meta 记录已注销的 tombstone 不再清账，残留由运维
+`setquota -P <projid> 0 0` 清零。
 
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录

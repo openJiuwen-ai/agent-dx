@@ -28,6 +28,13 @@ service OwnerControl {
   rpc DeleteWorkspace(DeleteWorkspaceRequest) returns (DeleteWorkspaceReply);
   // Read a workspace root's owner and mode on its Home without peer admission.
   rpc WorkspaceAttributes(WorkspaceAttributesRequest) returns (WorkspaceAttributesReply);
+  // Read a workspace's disk hard-quota accounting on its Home: the limit is
+  // authoritative in Meta, the used bytes come from kernel accounting.
+  rpc WorkspaceQuota(WorkspaceQuotaRequest) returns (WorkspaceQuotaReply);
+  // Update a workspace's disk hard-quota limit on its Home: the Home applies
+  // the kernel limit first (set + verify) and then persists it in Meta; a
+  // failure leaves Meta unchanged. Same authority as WorkspaceQuota.
+  rpc WorkspaceQuotaUpdate(WorkspaceQuotaUpdateRequest) returns (WorkspaceQuotaUpdateReply);
   // Report the layout of the given roots that this Home session can serve.
   rpc WorkspaceOutletLayouts(WorkspaceOutletLayoutsRequest) returns (WorkspaceOutletLayoutsReply);
   // Home owns advisory lock authority; no file payload travels here.
@@ -70,6 +77,10 @@ message PrepareOwnerRootRequest {
   // closed. The entry node is trusted to report its local caller: mTLS
   // authenticates the node, not the user.
   afs.node.data.v1.OwnerCaller caller = 6;
+  // Requested disk hard quota in bytes; 0 means "not requested" and the Home
+  // gate falls back to its configured default limit. Quota disabled on the
+  // Home keeps the workspace unenforced.
+  uint64 quota_limit_bytes = 7;
 }
 
 message PrepareOwnerRootReply {}
@@ -86,6 +97,25 @@ message WorkspaceAttributesReply {
   uint32 gid = 2;
   uint32 mode = 3;
   bool legacy_layout = 4;
+}
+
+message WorkspaceQuotaRequest { string root_id = 1; uint64 epoch = 2; }
+message WorkspaceQuotaReply {
+  // 0 表示该 workspace 未启用磁盘硬配额。
+  uint64 limit_bytes = 1;
+  uint64 used_bytes = 2;
+}
+
+message WorkspaceQuotaUpdateRequest {
+  string root_id = 1;
+  uint64 epoch = 2;
+  // 新的硬配额上限（字节）；0 非法。
+  uint64 limit_bytes = 3;
+}
+message WorkspaceQuotaUpdateReply {
+  // 更新后的账面（7.1 状态块来源）；limit 为 0 表示该 workspace 未启用配额。
+  uint64 limit_bytes = 1;
+  uint64 used_bytes = 2;
 }
 
 message WorkspaceOutletLayoutsRequest {

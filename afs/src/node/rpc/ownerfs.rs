@@ -67,6 +67,8 @@ pub async fn prepare_root(
             caller: Some(super::peer::owner_caller(caller)),
             uid: Some(params.uid),
             gid: Some(params.gid),
+            // 0 表示未请求配额；启用配额的 Home 回落默认额度。
+            quota_limit_bytes: params.quota_limit_bytes.unwrap_or(0),
         })
         .await
         .map_err(afs_transport::grpc::error_status::status_to_error)?;

@@ -100,6 +100,10 @@ catalog! {
     META_OWNER_ROOT_EXISTS = 0x03040001 => AlreadyExists;
     META_OWNER_ROOT_BUSY = 0x03040002 => FailedPrecondition;
     META_OWNER_HOME_UNAVAILABLE = 0x03040003 => Unavailable;
+    // Capacity admission (no oversell): the sum of committed quota limits on
+    // one home's volume plus the new limit would exceed the available bytes
+    // the home reported with the request. Deterministic rejection.
+    META_OWNER_QUOTA_CAPACITY = 0x03040004 => ResourceExhausted;
     META_STORE_UNIMPLEMENTED = 0x03020001 => Unimplemented;
     META_LOG_FENCED = 0x03020002 => FailedPrecondition;
     META_STORE_BUSY = 0x03020003 => ResourceExhausted;
@@ -135,4 +139,10 @@ catalog! {
     IO_NO_LOCKS = 0x04030018 => ResourceExhausted;
     IO_QUOTA_EXCEEDED = 0x04030019 => ResourceExhausted;
     IO_BAD_ADDRESS = 0x0403001a => InvalidArgument;
+    // The volume lacks project-quota support (no prjquota mount or feature):
+    // the workspace must fail closed, never proceed onto a writable path.
+    IO_QUOTA_NOT_SUPPORTED = 0x0403001b => FailedPrecondition;
+    // A project-quota update (apply/set/verify/zero) failed on a volume that
+    // should support it; the kernel-side outcome is unknown.
+    IO_QUOTA_UPDATE_FAILED = 0x0403001c => Internal;
 }

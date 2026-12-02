@@ -307,6 +307,7 @@ mod tests {
             root_epoch: epoch,
             home_node_id: home.to_owned(),
             home_nfs_addr: String::new(),
+            quota_limit_bytes: None,
         }
     }
 
@@ -697,6 +698,7 @@ mod tests {
                 root_epoch: epoch,
                 home_node_id: "node-a".into(),
                 home_nfs_addr: String::new(),
+                quota_limit_bytes: None,
             };
             assert_eq!(
                 target_path("/imports", &node.home_node_id, name),
@@ -731,6 +733,7 @@ mod tests {
                 root_epoch: 1,
                 home_node_id: "node-a".to_owned(),
                 home_nfs_addr: String::new(),
+                quota_limit_bytes: None,
             })
             .collect();
 
@@ -753,6 +756,7 @@ mod tests {
             root_epoch: 4,
             home_node_id: "node-a".to_owned(),
             home_nfs_addr: String::new(),
+            quota_limit_bytes: None,
         }];
         let mut disk = BTreeMap::new();
         disk.insert(

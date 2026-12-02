@@ -1100,6 +1100,9 @@ fn read_mounts() -> Vec<super::topology::Mount> {
 /// - 导出路径必须等于 `users_root`。这条对主机名场景同样有效，是"同一台
 ///   机器但挂错目录"的唯一检测手段。源整条解析不出来时放弃比对，与旧行为
 ///   一致——宁可放过，也不自激。
+/// - 本机 bind 先比 `root` 字段、再比 `(ino, dev)`。前者是文件系统内路径，
+///   数据根落在挂载点之下时与 `users_root` 字面不等，必须由后者定案。
+///   只留前者会让每个配额卷（独立设备）的节点每 250ms 拆一次挂载。
 fn mount_check<'a>(
     mounts: &'a [super::topology::Mount],
     point: &Path,
@@ -1125,7 +1128,16 @@ fn mount_check<'a>(
         // bind 的源在 mountinfo 的 `root` 字段（第 4 列），不是 `source`——
         // 后者是设备名（实测 `/dev/vda1`）。比 `source` 会让每条正常挂载
         // 都判成"挂错了"，然后每 250ms 拆一次重挂（真机上立刻暴露）。
-        return if same_export(&entry.root, users_root) {
+        //
+        // `root` 是**文件系统内路径**，`users_root` 是整机路径。两者只有在
+        // 数据根位于根文件系统的普通目录时才字面相等；数据根落在某个挂载点
+        // 之下时（配额卷是独立设备，数据根是它的子目录），`root` 会省掉挂载
+        // 点前缀，字面永不相等。因此字面比对只是快路径，不等时必须以
+        // `(ino, dev)` 判定——那才是"同一个目录"的权威判据。
+        if same_export(&entry.root, users_root) {
+            return MountCheck::Matches;
+        }
+        return if bind_still_mounted(point, users_root) {
             MountCheck::Matches
         } else {
             MountCheck::Mismatched(entry)
@@ -1166,7 +1178,11 @@ fn same_export(actual: &[u8], expected: &Path) -> bool {
     trim(actual) == trim(expected.as_os_str().as_bytes())
 }
 
-/// 本地 bind 的二次确认：挂载点的 `(st_ino, st_dev)` 是否等于挂载源。
+/// 本地 bind 是否指向同一个目录：挂载点与源的 `(st_ino, st_dev)` 是否相等。
+///
+/// 两个场景共用这一判据：mountinfo 里找不到挂载点时确认"其实已挂载"；
+/// 找到时确认"挂的是同一个目录"——后者不能靠比路径字符串，因为挂载点的
+/// `root` 字段是文件系统内路径，数据根落在挂载点之下时字面并不相等。
 ///
 /// 必要性：某个路径被反复 mount/umount 上万次之后，它的 dentry 会退化——
 /// 实测某节点上该路径在 `/proc/self/mountinfo` 里只有约 30% 的时间可见，
@@ -1571,6 +1587,102 @@ mod tests {
         ));
     }
 
+    /// 数据根落在某个挂载点之下时，bind 的 `root` 字段是文件系统内路径
+    /// （如 `/ownerfs`），与配置里的 `users_root`（如
+    /// `/mnt/adxquota/ownerfs`）字面不等，但两者是同一个目录。
+    ///
+    /// 这类配置的典型来源：配额要求独立设备（prjquota），数据根是该设备的
+    /// 子目录。字面比对会把每条正常挂载判成挂错，然后每 250ms 拆一次重挂。
+    #[test]
+    fn a_local_bind_under_a_mount_point_is_matched_by_identity() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = tempfile::tempdir().unwrap();
+        let users_root = base.path().join("ownerfs");
+        std::fs::create_dir_all(&users_root).unwrap();
+        let point = base.path().join("imports/node-a/users");
+        std::fs::create_dir_all(&point).unwrap();
+
+        // 只有能真的 bind 才能构造"root 字段被改写"的现场。
+        let bound = std::process::Command::new("mount")
+            .arg("--bind")
+            .arg(&users_root)
+            .arg(&point)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !bound {
+            // 无挂载权限的环境（CI 容器常见）交给真机验证。
+            return;
+        }
+
+        // `root` 填一个与 `users_root` 字面不同的值，模拟"数据根在挂载点之下"
+        // 时内核给出的文件系统内路径。
+        let entry = super::super::topology::Mount {
+            root: b"/ownerfs".to_vec(),
+            mount_point: point.as_os_str().as_bytes().to_vec(),
+            fs_type: "ext4".to_owned(),
+            source: "/dev/loop1".to_owned(),
+            shared: false,
+        };
+        let matched = matches!(
+            super::mount_check(
+                std::slice::from_ref(&entry),
+                &point,
+                super::super::imports::MountKind::Local,
+                None,
+                &users_root
+            ),
+            super::MountCheck::Matches
+        );
+        let _ = std::process::Command::new("umount").arg(&point).status();
+        assert!(matched, "字面不等但指向同一目录的 bind 必须判为已挂载");
+    }
+
+    /// 回归：源真的挂错时必须仍然检出，不能被上一用例的身份比对放过。
+    #[test]
+    fn a_local_bind_pointing_elsewhere_stays_mismatched_by_identity() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = tempfile::tempdir().unwrap();
+        let users_root = base.path().join("ownerfs");
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir_all(&users_root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let point = base.path().join("imports/node-a/users");
+        std::fs::create_dir_all(&point).unwrap();
+
+        let bound = std::process::Command::new("mount")
+            .arg("--bind")
+            .arg(&elsewhere)
+            .arg(&point)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !bound {
+            return;
+        }
+
+        // root 字段同样伪装成字面不等，确保判定只能靠身份比对得出。
+        let entry = super::super::topology::Mount {
+            root: b"/ownerfs".to_vec(),
+            mount_point: point.as_os_str().as_bytes().to_vec(),
+            fs_type: "ext4".to_owned(),
+            source: "/dev/loop1".to_owned(),
+            shared: false,
+        };
+        let matched = matches!(
+            super::mount_check(
+                std::slice::from_ref(&entry),
+                &point,
+                super::super::imports::MountKind::Local,
+                None,
+                &users_root
+            ),
+            super::MountCheck::Matches
+        );
+        let _ = std::process::Command::new("umount").arg(&point).status();
+        assert!(!matched, "挂到别处的 bind 必须判为挂错（身份不同）");
+    }
+
     /// 挂载点空着：Absent，不是"挂错了"。
     #[test]
     fn an_empty_import_point_is_absent() {
@@ -1754,6 +1866,7 @@ mod tests {
             root_epoch: 1,
             home_node_id: home.to_owned(),
             home_nfs_addr: addr.to_owned(),
+            quota_limit_bytes: None,
         }
     }
 
@@ -2080,6 +2193,7 @@ mod tests {
         fn activate_root(
             &self,
             _prepared: &crate::node::vfs::ownerfs::root::PreparedRoot,
+            _capacity_available_bytes: u64,
         ) -> Result<crate::node::vfs::ownerfs::root::RootGrant> {
             unreachable!("not exercised by mirror tests")
         }
@@ -2160,6 +2274,7 @@ mod tests {
             // 远程挂载又需要地址（没有地址会走 no_nfs_addr 分支直接跳过）。
             // 这些用例测的是发布语义，给个假地址让 FakeMounter 正常返回即可。
             home_nfs_addr: format!("{home}.test"),
+            quota_limit_bytes: None,
         }
     }
 
