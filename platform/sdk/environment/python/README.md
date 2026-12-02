@@ -711,6 +711,54 @@ See [`TODO.md`](TODO.md) for remaining SDK work.
 
 ## File listing and concurrent transfers
 
+`files.stream_file(path, *, chunk_size=262144, timeout=None)` returns a synchronous
+byte iterator with `close()`, `closed`, and context-manager support. It reads on
+demand, yields nonempty `bytes` no larger than `chunk_size`, and neither writes
+local files nor starts a background reader. Chunks may be shorter than requested:
+
+```python
+import hashlib
+
+digest = hashlib.sha256()
+with environment.files.stream_file("/workspace/output.zip", timeout=1800) as chunks:
+    for chunk in chunks:
+        digest.update(chunk)
+artifact_sha256 = digest.hexdigest()
+```
+
+The source must remain unchanged from metadata lookup until iteration completes;
+rotate active logs or finish writing artifacts before streaming them. Direct
+streams use the authenticated `/direct` download route and the same gateway-error
+and retry budgets as file copies. Interrupted or short responses resume at the
+number of bytes already delivered to the caller. After bytes have been delivered,
+an ignored Range (HTTP 200), conflicting Content-Range, changed size, non-identity
+encoding, or excess data fails with `EnvironmentError(code="INVALID_DOWNLOAD_RESPONSE")`;
+bytes are never replayed. Normal EOF succeeds only when the known length matches.
+Symlinks follow the download endpoint and use response length information instead
+of the link's own stat size. Length checks cannot detect same-size modifications.
+Explicit non-direct clients use bounded `file.read_chunk` RPC requests instead.
+
+The total timeout defaults to `ADX_DIRECT_DOWNLOAD_TIMEOUT` (300 seconds), starts
+on first iteration, and includes metadata, retries, and consumer waits. A negative
+timeout disables that deadline. Direct body reads retain
+`ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` (30 seconds). Deadlines are checked between
+network reads and delivered chunks; an already running network operation remains
+subject to its transport timeout. Expiry raises `EnvironmentError(code="DOWNLOAD_TIMEOUT")`.
+
+Use `with` or `close()` when stopping early; `break` alone does not close a retained
+stream. One thread may iterate while another closes it. Close releases the active
+download response without closing the shared HTTP client, prevents subsequent
+reads/retries, and lets an in-progress reader clean up when its network call
+returns. Metadata and RPC calls already in progress also finish within their
+transport budgets. There is no watchdog while a consumer is idle, so explicit
+close is required on cancellation. An incomplete HTTP connection may be discarded.
+
+SDK buffering is independent of file size; total process memory also includes
+transport buffers and queues or multipart bodies retained by the consumer. For
+multipart uploads, complete the object only after successful iterator exhaustion,
+and abort unfinished uploads on failure or cancellation. The SDK does not manage
+the destination object. See [`examples/stream_file.py`](examples/stream_file.py).
+
 `files.list()` raises `FileNotFoundError`, `NotADirectoryError`, or `PermissionError`
 when Execd returns the corresponding typed filesystem error. The exception includes
 both the requested path and the original HTTP error. Other failures remain SDK errors.
@@ -750,8 +798,8 @@ remaining budget, it fails with `DOWNLOAD_TIMEOUT` before sleeping or sending
 another request. When a negative total timeout disables the deadline, each retry
 wait is capped at 30 seconds, including `Retry-After` and jitter. Exhausting the
 retry count preserves the final HTTP status and error metadata. Other HTTP
-errors remain immediate failures. This policy applies to regular files downloaded
-to disk; in-memory reads and directory tar downloads retain their existing policy.
+errors remain immediate failures. This policy applies to regular-file copies and
+`stream_file()`; complete in-memory reads and directory tar downloads retain their existing policy.
 Ordinary uploads do not acquire these gateway-status retries. Resumable uploads
 retain their existing upload-ID and progress-query recovery.
 
