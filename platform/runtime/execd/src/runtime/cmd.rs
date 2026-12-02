@@ -176,12 +176,12 @@ struct BoundedBuffer {
 impl BoundedBuffer {
     fn append(&mut self, bytes: &[u8]) {
         let stream_take = self.limit.saturating_sub(self.data.len()).min(bytes.len());
-        let global_limit = env_usize(
-            "EXECD_COMMAND_REGISTRY_MAX_BYTES",
-            DEFAULT_REGISTRY_MAX_BYTES,
-        );
         let mut take = 0;
         if stream_take > 0 {
+            let global_limit = env_usize(
+                "EXECD_COMMAND_REGISTRY_MAX_BYTES",
+                DEFAULT_REGISTRY_MAX_BYTES,
+            );
             let _ =
                 RETAINED_OUTPUT_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     take = stream_take.min(global_limit.saturating_sub(used));
@@ -429,8 +429,8 @@ fn registry_retained_bytes(records: &HashMap<String, CommandRecord>) -> usize {
             record.command_id.len()
                 + record.request_fingerprint.len()
                 + record.cmd.len()
-                + record.stdout.buf.lock().unwrap().buffer.data.len()
-                + record.stderr.buf.lock().unwrap().buffer.data.len()
+                + record.stdout.retained_bytes()
+                + record.stderr.retained_bytes()
                 + std::mem::size_of::<CommandRecord>()
         })
         .sum()
@@ -753,15 +753,12 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
             ),
         ]);
     }
-    if !make_room(&mut records) || !output::has_capacity() {
+    if !make_room(&mut records) {
         return map_value(vec![
             ("command_id", Value::from(command_id)),
             ("pid", Value::from(-1i64)),
             ("error_code", Value::from("RESOURCE_EXHAUSTED")),
-            (
-                "error",
-                Value::from("command registry or output pipe capacity is full"),
-            ),
+            ("error", Value::from("command registry capacity is full")),
         ]);
     }
     let command_activity = super::activity::enter_command();
@@ -821,14 +818,8 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
         }
     }
     let spawned = (|| -> std::io::Result<_> {
-        let (stdout, stdout_writer) = output::capture_pipe(
-            "EXECD_COMMAND_STDOUT_LIMIT_BYTES",
-            Arc::clone(&exit.output_deadline),
-        )?;
-        let (stderr, stderr_writer) = output::capture_pipe(
-            "EXECD_COMMAND_STDERR_LIMIT_BYTES",
-            Arc::clone(&exit.output_deadline),
-        )?;
+        let (stdout, stderr, stdout_writer, stderr_writer) =
+            output::capture_pipes(Arc::clone(&exit.output_deadline))?;
         process.stdout(stdout_writer).stderr(stderr_writer);
         let child = process.spawn()?;
         Ok((child, stdout, stderr))

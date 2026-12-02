@@ -48,13 +48,29 @@ also become true when a stream ends capture without EOF, so older clients can
 recognize possibly incomplete output without changing their wait calls. Byte
 counts describe capture up to its end, not later discarded descendant output.
 
-A shared nonblocking collector continues draining inherited pipes after capture
-or result expiry, without retaining expired output buffers or closing a live
-writer's read end. Pipes close at EOF or a read error, and at Execd shutdown.
-At most twice `EXECD_COMMAND_REGISTRY_MAX_RECORDS` pipes may remain active;
-new commands return `RESOURCE_EXHAUSTED` when that budget is full. `/metrics`
-reports `command_output_pipes`, `command_output_drain_timeout_total`, and
-`command_output_read_error_total`; both counters count streams, not requests.
+A fixed pool of two to eight nonblocking collectors (sized from available CPUs)
+owns the capture buffers. Commands are distributed across collectors, and new
+pipes wake their collector immediately. Completed results are immutable;
+conversion and copying for result queries do not acquire a collector lock.
+
+Collectors continue draining inherited pipes after capture or result expiry,
+discarding later bytes without closing a live writer's read end. Expired buffers
+are released on the next collector maintenance pass (normally within 20 ms).
+Pipes close at EOF or a read error, and at Execd shutdown.
+`EXECD_COMMAND_REGISTRY_MAX_RECORDS` limits command records only; expired records
+do not block new commands because their descendants retain pipes. Long-lived
+writers still consume file descriptors, subject to the process's OS limits.
+`/metrics` reports `command_output_pipes`, `command_output_drain_timeout_total`,
+and `command_output_read_error_total`; both counters count streams, not requests.
+
+The drain deadline does not kill background descendants. `process.kill` still
+returns `ALREADY_EXITED` after the tracked shell exits; it does not signal a
+possibly reused process group. Pipe resources are reclaimed when the remaining
+writers exit or close/redirect stdout and stderr. Callers that need to capture
+background output beyond five seconds should keep the tracked shell alive with
+`wait`, or write that output to a file and retrieve it separately. A server
+upgrade preserves existing SDK parsing and result-limit configuration, but late
+output no longer appears in subsequent result reads.
 
 `/commands/watch` replays the current state immediately for each subscription,
 including a repeated subscription to an already completed command. Later state

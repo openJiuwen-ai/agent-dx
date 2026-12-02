@@ -154,7 +154,7 @@ fn output_eviction_releases_buffers_while_descendant_keeps_pipe_open() {
     command.exited();
     let buffer = {
         let records = commands().lock().unwrap();
-        Arc::downgrade(&records.get(&command.id).unwrap().stdout.buf)
+        Arc::downgrade(&records.get(&command.id).unwrap().stdout.state)
     };
     commands().lock().unwrap().remove(&command.id);
     let deadline = Instant::now() + Duration::from_secs(1);

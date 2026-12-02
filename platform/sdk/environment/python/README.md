@@ -908,6 +908,11 @@ open do not turn a successful command into a wait/transport error. A stream
 that has not reached EOF at the deadline is marked truncated; its process exit
 code and signal are preserved.
 
+Output written after that deadline is discarded from the command result. If a
+caller needs a background child's later output, keep the tracked shell alive
+with `wait`, or redirect the output to a file and download it. The deadline does
+not terminate the background child.
+
 `CommandResult.output_complete` reports whether both streams reached EOF;
 output size limits can still make `truncated=True` when `output_complete=True`.
 `stdout_end_reason` and `stderr_end_reason` identify `eof`, `deadline`,
