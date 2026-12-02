@@ -1059,20 +1059,17 @@ impl Api {
                         client.list_denied_host_paths(trace::inject(
                             pb::ListDeniedHostPathsRequest {
                                 caller: Some(caller.clone()),
-                                page_token: query.get("pageToken").cloned().unwrap_or_default(),
-                                page_size: page_size(query)?,
                             },
                         )),
                     )
                     .await?;
                 if page.entries.iter().any(|entry| entry.path.is_empty()) {
-                    return Err(Status::data_loss("invalid denied host path page"));
+                    return Err(Status::data_loss("invalid denied host path listing"));
                 }
                 Ok((
                     200,
                     json!({
                         "items": page.entries.iter().map(denied_host_path_value).collect::<Vec<_>>(),
-                        "nextPageToken": page.next_page_token,
                         "revision": page.revision,
                     }),
                 ))

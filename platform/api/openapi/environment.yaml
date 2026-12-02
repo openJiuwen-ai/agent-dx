@@ -200,23 +200,14 @@ paths:
       - Host path policy
       operationId: listDeniedHostPaths
       summary: List denied host paths (administrator only)
-      description: Ordered by path. The response carries the global policy revision even when the page is empty.
-      parameters:
-      - name: pageSize
-        in: query
-        schema:
-          type: integer
-          minimum: 1
-          maximum: 1000
-          default: 100
-      - name: pageToken
-        in: query
-        schema:
-          type: string
-        description: Opaque cursor from nextPageToken.
+      description: |
+        Ordered by path and returned in one response: the set is bounded, so
+        there is no cursor. The response carries the global policy revision even
+        when the set is empty; revision 1 is the empty set of a freshly started
+        Coordinator, which does not persist the policy.
       responses:
         '200':
-          description: Paginated entries; no lifecycle envelope.
+          description: Complete entry set; no lifecycle envelope.
           headers:
             Cache-Control:
               description: Administrator responses must not be cached.
@@ -2025,16 +2016,13 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DeniedHostPath'
-        nextPageToken:
-          type: string
         revision:
           type: integer
           format: int64
-          minimum: 0
-          description: Global policy revision; 0 before any entry was added.
+          minimum: 1
+          description: Global policy revision; 1 is the empty set of a freshly started Coordinator.
       required:
       - items
-      - nextPageToken
       - revision
       additionalProperties: false
       examples:

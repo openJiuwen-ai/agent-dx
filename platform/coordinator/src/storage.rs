@@ -23,8 +23,6 @@ mod recovery;
 pub use observability::{
     BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
 };
-mod host_path_policy;
-pub use host_path_policy::{DeniedHostPath, DeniedHostPathInput, DENIED_HOST_PATH_LIMIT};
 pub(crate) use recovery::validate_checkpoint_target;
 pub(crate) use recovery::{checkpoint_requirements, recovery_profile_requirements};
 pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};

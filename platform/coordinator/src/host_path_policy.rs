@@ -1,19 +1,61 @@
-//! Denied host path policy: the Coordinator owns the authoritative entry set and
-//! publishes complete frames, so any API Server can replace its cache atomically
-//! instead of applying incremental deltas. Admission itself runs in the API
-//! Server, which is why matching semantics live there.
-use crate::storage::{DeniedHostPath, DeniedHostPathInput, Session, DENIED_HOST_PATH_LIMIT};
+//! Denied host path policy: the Coordinator owns the authoritative entry set in
+//! process memory and publishes complete frames, so any API Server can replace
+//! its cache atomically instead of applying incremental deltas.
+//!
+//! The set is deliberately not persisted. The monitor replays every denial it
+//! still observes on its next scan, so a Coordinator restart costs one scan
+//! interval of empty policy instead of a second source of truth to reconcile.
+//! Each process starts a new primary term, so the published epoch changes and
+//! subscribers accept the restarted (smaller) revision.
 use adx_core::{Error, Result};
 use adx_protocol::control as pb;
-use std::collections::BTreeMap;
-use tokio::sync::{broadcast, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::broadcast;
 
-const DEFAULT_PAGE_SIZE: usize = 100;
-const MAX_PAGE_SIZE: usize = 1000;
+/// Entries are bounded because every change is published as one complete frame.
+const ENTRY_LIMIT: usize = 4096;
 /// Subscribers are API Servers that apply only complete frames, so recovering
 /// from a lag costs one resubscribe; a small buffer keeps a stalled subscriber
 /// from pinning memory.
 const FRAME_BUFFER: usize = 64;
+/// Canonical absolute paths are bounded by mount validation; the bound here keeps
+/// one entry far below the size of a published frame.
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_TEXT_BYTES: usize = 256;
+
+/// One denied host path. `path` denies itself and every component-level
+/// descendant at create admission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedHostPath {
+    pub path: String,
+    pub reason: String,
+    pub comment: String,
+    pub created_at_unix_millis: u64,
+}
+
+/// Administrator input for one entry. The creation time is assigned here, so a
+/// caller cannot backdate an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeniedHostPathInput {
+    pub path: String,
+    pub reason: String,
+    pub comment: String,
+}
+
+impl DeniedHostPathInput {
+    /// Defensive re-validation of the API Server checks: a stored entry must be a
+    /// path a mount could match, and one whose prefix comparison cannot be
+    /// mistaken for a wildcard.
+    fn validate(&self) -> Result<()> {
+        validate_path(&self.path)?;
+        validate_text(&self.reason)?;
+        validate_text(&self.comment)
+    }
+}
 
 impl From<&DeniedHostPath> for pb::DeniedHostPath {
     fn from(entry: &DeniedHostPath) -> Self {
@@ -26,58 +68,35 @@ impl From<&DeniedHostPath> for pb::DeniedHostPath {
     }
 }
 
-/// In-memory mirror of the stored policy. Kept separate from the RPC layer so the
-/// bounded, monotonic behaviour is testable without Redis.
-struct PolicyEntries {
+fn validate_path(path: &str) -> Result<()> {
+    let components_valid = path
+        .split('/')
+        .skip(1)
+        .all(|component| !component.is_empty() && component != "." && component != "..");
+    if !path.starts_with('/')
+        || path.len() > MAX_PATH_BYTES
+        || path.chars().any(char::is_control)
+        || path.contains('*')
+        || !components_valid
+    {
+        return Err(Error::Invalid("invalid denied host path".into()));
+    }
+    Ok(())
+}
+
+fn validate_text(value: &str) -> Result<()> {
+    if value.len() > MAX_TEXT_BYTES {
+        return Err(Error::Invalid("denied host path text is too long".into()));
+    }
+    Ok(())
+}
+
+struct State {
     revision: u64,
     entries: BTreeMap<String, DeniedHostPath>,
 }
 
-impl PolicyEntries {
-    fn new(revision: u64, entries: Vec<DeniedHostPath>) -> Self {
-        Self {
-            revision,
-            entries: entries
-                .into_iter()
-                .map(|entry| (entry.path.clone(), entry))
-                .collect(),
-        }
-    }
-
-    /// Refuse a new path once the bounded set is full. Overwrites stay allowed
-    /// because they do not grow the frame.
-    fn admit(&self, path: &str) -> Result<()> {
-        if !self.entries.contains_key(path) && self.entries.len() >= DENIED_HOST_PATH_LIMIT {
-            return Err(Error::Conflict);
-        }
-        Ok(())
-    }
-
-    /// Apply one stored entry and return whether the path was previously absent.
-    /// Revisions never regress: a frame must not advertise state older than one
-    /// already published to subscribers.
-    fn upsert(&mut self, mut entry: DeniedHostPath, revision: u64) -> bool {
-        let created = !self.entries.contains_key(&entry.path);
-        // The creation time is history rather than part of the update, so an
-        // overwrite keeps the moment the path first became denied.
-        if let Some(existing) = self.entries.get(&entry.path) {
-            entry.created_at_unix_millis = existing.created_at_unix_millis;
-        }
-        self.revision = self.revision.max(revision);
-        self.entries.insert(entry.path.clone(), entry);
-        created
-    }
-
-    /// Remove one path and return whether anything changed. An absent path changes
-    /// nothing, including the revision, so a retried delete wakes no subscriber.
-    fn remove(&mut self, path: &str, revision: u64) -> bool {
-        if self.entries.remove(path).is_none() {
-            return false;
-        }
-        self.revision = self.revision.max(revision);
-        true
-    }
-
+impl State {
     fn frame(&self, epoch: u64) -> pb::HostPathPolicyFrame {
         pb::HostPathPolicyFrame {
             epoch,
@@ -86,41 +105,63 @@ impl PolicyEntries {
         }
     }
 
-    /// Page by path rather than by offset, so inserting an earlier path does not
-    /// shift an in-flight listing: the token is the first path of the next page.
-    fn page(&self, page_token: &str, page_size: u32) -> (Vec<DeniedHostPath>, String) {
-        let size = match page_size as usize {
-            0 => DEFAULT_PAGE_SIZE,
-            size => size.min(MAX_PAGE_SIZE),
-        };
-        let mut page = Vec::new();
-        for (path, entry) in self
-            .entries
-            .iter()
-            .filter(|(path, _)| path.as_str() >= page_token)
-        {
-            if page.len() == size {
-                return (page, path.clone());
-            }
-            page.push(entry.clone());
+    /// Refuse a new path once the bounded set is full. Overwrites stay allowed
+    /// because they do not grow the frame.
+    fn admit(&self, path: &str) -> Result<()> {
+        if !self.entries.contains_key(path) && self.entries.len() >= ENTRY_LIMIT {
+            return Err(Error::Conflict);
         }
-        (page, String::new())
+        Ok(())
+    }
+
+    /// Apply one entry and return the stored value plus whether the path was
+    /// previously absent. The creation time is history rather than part of the
+    /// update, so an overwrite keeps the moment the path first became denied.
+    fn upsert(&mut self, mut entry: DeniedHostPath) -> (DeniedHostPath, bool) {
+        let created = match self.entries.get(&entry.path) {
+            Some(existing) => {
+                entry.created_at_unix_millis = existing.created_at_unix_millis;
+                false
+            }
+            None => true,
+        };
+        self.revision += 1;
+        self.entries.insert(entry.path.clone(), entry.clone());
+        (entry, created)
+    }
+
+    /// Remove one path and return whether anything changed. An absent path
+    /// changes nothing, including the revision, so a retried delete wakes no
+    /// subscriber.
+    fn remove(&mut self, path: &str) -> bool {
+        if self.entries.remove(path).is_none() {
+            return false;
+        }
+        self.revision += 1;
+        true
     }
 }
 
 /// Authoritative policy state plus the frame publisher every API Server follows.
 pub(crate) struct HostPathPolicy {
-    session: Session,
-    state: Mutex<PolicyEntries>,
+    epoch: u64,
+    state: Mutex<State>,
     changes: broadcast::Sender<pb::HostPathPolicyFrame>,
 }
 
 impl HostPathPolicy {
-    pub fn new(session: Session, revision: u64, entries: Vec<DeniedHostPath>) -> Self {
+    /// A fresh process publishes an empty set as revision 1 rather than 0: the
+    /// empty view is a decided state, and subscribers refuse a frame whose
+    /// revision is 0 so that an unsynchronized policy stays distinguishable from
+    /// a published empty one.
+    pub fn new(epoch: u64) -> Self {
         let (changes, _) = broadcast::channel(FRAME_BUFFER);
         Self {
-            session,
-            state: Mutex::new(PolicyEntries::new(revision, entries)),
+            epoch,
+            state: Mutex::new(State {
+                revision: 1,
+                entries: BTreeMap::new(),
+            }),
             changes,
         }
     }
@@ -128,53 +169,67 @@ impl HostPathPolicy {
     /// Current frame and the stream of later frames, taken under one lock: a
     /// subscriber cannot miss a change published between the snapshot and the
     /// subscription.
-    pub async fn subscribe(
+    pub fn subscribe(
         &self,
     ) -> (
         pb::HostPathPolicyFrame,
         broadcast::Receiver<pb::HostPathPolicyFrame>,
     ) {
-        let state = self.state.lock().await;
+        let state = self.lock();
         let updates = self.changes.subscribe();
-        (state.frame(self.session.epoch()), updates)
+        (state.frame(self.epoch), updates)
     }
 
-    /// Store, then apply, then publish — all under the state lock, so the frames
-    /// subscribers observe carry strictly increasing revisions.
-    pub async fn add(&self, input: DeniedHostPathInput) -> Result<(DeniedHostPath, u64, bool)> {
-        let mut state = self.state.lock().await;
-        // The cap is decided under the lock that publishes the frame, so a rejected
-        // add cannot leave storage and published state disagreeing.
+    /// Insert or overwrite one entry and publish the resulting frame. The
+    /// revision bump and the publish happen under the same lock, so subscribers
+    /// observe strictly increasing revisions.
+    pub fn add(&self, input: DeniedHostPathInput) -> Result<(DeniedHostPath, u64, bool)> {
+        input.validate()?;
+        let created_at_unix_millis = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| Error::Unavailable("clock unavailable".into()))?
+                .as_millis(),
+        )
+        .map_err(|_| Error::Unavailable("clock unavailable".into()))?;
+        let mut state = self.lock();
         state.admit(&input.path)?;
-        let (entry, revision, created) = self.session.add_denied_host_path(input).await?;
-        state.upsert(entry.clone(), revision);
+        let (entry, created) = state.upsert(DeniedHostPath {
+            path: input.path,
+            reason: input.reason,
+            comment: input.comment,
+            created_at_unix_millis,
+        });
         self.publish(&state);
-        Ok((entry, revision, created))
+        Ok((entry, state.revision, created))
     }
 
-    pub async fn remove(&self, path: &str) -> Result<(u64, bool)> {
-        let mut state = self.state.lock().await;
-        let (revision, removed) = self.session.remove_denied_host_path(path).await?;
-        if state.remove(path, revision) {
+    /// Remove one entry and publish the resulting frame when something changed.
+    pub fn remove(&self, path: &str) -> Result<(u64, bool)> {
+        validate_path(path)?;
+        let mut state = self.lock();
+        let removed = state.remove(path);
+        if removed {
             self.publish(&state);
         }
-        Ok((revision, removed))
+        Ok((state.revision, removed))
     }
 
-    pub async fn list(
-        &self,
-        page_token: &str,
-        page_size: u32,
-    ) -> (Vec<DeniedHostPath>, String, u64) {
-        let state = self.state.lock().await;
-        let (entries, next_page_token) = state.page(page_token, page_size);
-        (entries, next_page_token, state.revision)
+    /// The complete set, in path order. Bounded by `ENTRY_LIMIT`, so callers get
+    /// one page instead of a cursor to follow.
+    pub fn list(&self) -> (Vec<DeniedHostPath>, u64) {
+        let state = self.lock();
+        (state.entries.values().cloned().collect(), state.revision)
     }
 
-    fn publish(&self, state: &PolicyEntries) {
+    fn publish(&self, state: &State) {
         // Subscribers may be absent (an API Server restarting); they resubscribe
         // for the current frame, so a send error carries no work to retry.
-        let _ = self.changes.send(state.frame(self.session.epoch()));
+        let _ = self.changes.send(state.frame(self.epoch));
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -182,71 +237,105 @@ impl HostPathPolicy {
 mod tests {
     use super::*;
 
-    fn entry(path: &str, created_at_unix_millis: u64) -> DeniedHostPath {
-        DeniedHostPath {
+    fn input(path: &str) -> DeniedHostPathInput {
+        DeniedHostPathInput {
             path: path.into(),
             reason: "workspace quota exceeded".into(),
             comment: String::new(),
-            created_at_unix_millis,
         }
     }
 
     #[test]
-    fn overwrite_keeps_creation_time_and_reports_not_created() {
-        let mut policy = PolicyEntries::new(1, vec![entry("/mnt/w", 10)]);
-        let created = policy.upsert(entry("/mnt/w", 20), 2);
+    fn a_fresh_process_publishes_an_empty_set_at_revision_one() {
+        let policy = HostPathPolicy::new(7);
+        let (frame, _) = policy.subscribe();
+        assert_eq!(frame.epoch, 7);
+        assert_eq!(frame.revision, 1);
+        assert!(frame.entries.is_empty());
+        assert_eq!(policy.list(), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn add_bumps_the_revision_and_publishes_the_complete_set() {
+        let policy = HostPathPolicy::new(7);
+        let (_, mut updates) = policy.subscribe();
+        let (entry, revision, created) = policy.add(input("/mnt/w")).unwrap();
+        assert_eq!(entry.path, "/mnt/w");
+        assert_eq!(revision, 2);
+        assert!(created);
+        let frame = updates.try_recv().unwrap();
+        assert_eq!(frame.revision, 2);
+        assert_eq!(frame.entries.len(), 1);
+        assert_eq!(policy.list().1, 2);
+    }
+
+    #[test]
+    fn overwrite_keeps_the_creation_time_and_the_history_stays_readable() {
+        let policy = HostPathPolicy::new(7);
+        let (first, _, created) = policy.add(input("/mnt/w")).unwrap();
+        assert!(created);
+        let (second, revision, created) = policy.add(input("/mnt/w")).unwrap();
         assert!(!created);
-        assert_eq!(policy.revision, 2);
-        assert_eq!(policy.entries["/mnt/w"].created_at_unix_millis, 10);
-        assert_eq!(policy.entries["/mnt/w"].reason, "workspace quota exceeded");
+        assert_eq!(revision, 3);
+        assert_eq!(second.created_at_unix_millis, first.created_at_unix_millis);
+        assert_eq!(policy.list().0.len(), 1);
     }
 
     #[test]
-    fn new_path_reports_created() {
-        let mut policy = PolicyEntries::new(0, vec![]);
-        assert!(policy.upsert(entry("/mnt/w", 10), 1));
-        assert_eq!(policy.entries.len(), 1);
-        assert_eq!(policy.revision, 1);
+    fn removing_an_absent_path_is_idempotent_and_does_not_bump_the_revision() {
+        let policy = HostPathPolicy::new(7);
+        policy.add(input("/mnt/w")).unwrap();
+        assert_eq!(policy.remove("/mnt/other").unwrap(), (2, false));
+        assert_eq!(policy.remove("/mnt/other").unwrap(), (2, false));
+        assert_eq!(policy.remove("/mnt/w").unwrap(), (3, true));
+        assert_eq!(policy.remove("/mnt/w").unwrap(), (3, false));
+        assert_eq!(policy.list(), (Vec::new(), 3));
     }
 
     #[test]
-    fn removing_an_absent_path_is_idempotent_and_does_not_bump_revision() {
-        let mut policy = PolicyEntries::new(7, vec![entry("/mnt/w", 10)]);
-        assert!(!policy.remove("/mnt/other", 7));
-        assert!(!policy.remove("/mnt/other", 7));
-        assert_eq!(policy.revision, 7);
-        assert!(policy.remove("/mnt/w", 8));
-        assert_eq!(policy.revision, 8);
-        assert!(!policy.remove("/mnt/w", 8));
-        assert_eq!(policy.revision, 8);
-    }
-
-    #[test]
-    fn revisions_never_regress() {
-        let mut policy = PolicyEntries::new(9, vec![entry("/mnt/w", 10)]);
-        policy.upsert(entry("/mnt/x", 10), 4);
-        assert_eq!(policy.revision, 9);
-    }
-
-    #[test]
-    fn cap_rejects_new_paths_but_accepts_overwrites() {
-        let entries: Vec<_> = (0..DENIED_HOST_PATH_LIMIT)
-            .map(|index| entry(&format!("/mnt/path-{index}"), 1))
-            .collect();
-        let mut policy = PolicyEntries::new(0, entries);
-        assert_eq!(policy.entries.len(), DENIED_HOST_PATH_LIMIT);
+    fn the_bounded_set_rejects_new_paths_but_still_accepts_overwrites() {
+        let policy = HostPathPolicy::new(7);
+        for index in 0..ENTRY_LIMIT {
+            policy.add(input(&format!("/mnt/path-{index}"))).unwrap();
+        }
         assert!(matches!(
-            policy.admit("/mnt/overflow"),
+            policy.add(input("/mnt/overflow")),
             Err(Error::Conflict)
         ));
-        assert_eq!(policy.entries.len(), DENIED_HOST_PATH_LIMIT);
-        assert!(!policy.upsert(entry("/mnt/path-0", 1), DENIED_HOST_PATH_LIMIT as u64));
+        assert_eq!(policy.list().0.len(), ENTRY_LIMIT);
+        assert!(!policy.add(input("/mnt/path-0")).unwrap().2);
     }
 
     #[test]
-    fn frame_is_ordered_by_path_and_carries_the_epoch() {
-        let policy = PolicyEntries::new(3, vec![entry("/mnt/b", 2), entry("/mnt/a", 1)]);
-        let frame = policy.frame(42);
+    fn invalid_paths_and_oversized_text_are_refused() {
+        let policy = HostPathPolicy::new(7);
+        for path in ["relative", "/", "/mnt/*", "/mnt/../etc", "/mnt//a", "/mnt/a\n"] {
+            assert!(
+                matches!(policy.add(input(path)), Err(Error::Invalid(_))),
+                "{path}"
+            );
+        }
+        assert!(matches!(
+            policy.add(DeniedHostPathInput {
+                path: "/mnt/w".into(),
+                reason: "x".repeat(MAX_TEXT_BYTES + 1),
+                comment: String::new(),
+            }),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            policy.remove("relative"),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(policy.list(), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn frames_carry_the_epoch_and_are_ordered_by_path() {
+        let policy = HostPathPolicy::new(42);
+        policy.add(input("/mnt/b")).unwrap();
+        policy.add(input("/mnt/a")).unwrap();
+        let (frame, _) = policy.subscribe();
         assert_eq!(frame.epoch, 42);
         assert_eq!(frame.revision, 3);
         let paths: Vec<_> = frame
@@ -255,24 +344,5 @@ mod tests {
             .map(|entry| entry.path.as_str())
             .collect();
         assert_eq!(paths, ["/mnt/a", "/mnt/b"]);
-        assert_eq!(frame.entries[0].created_at_unix_millis, 1);
-    }
-
-    #[test]
-    fn pages_are_bounded_and_tokened_by_path() {
-        let entries: Vec<_> = (0..5)
-            .map(|index| entry(&format!("/mnt/path-{index}"), 1))
-            .collect();
-        let policy = PolicyEntries::new(0, entries);
-        let (page, token) = policy.page("", 2);
-        assert_eq!(page.len(), 2);
-        assert_eq!(token, "/mnt/path-2");
-        let (page, token) = policy.page(&token, 2);
-        assert_eq!(page.len(), 2);
-        assert_eq!(token, "/mnt/path-4");
-        let (page, token) = policy.page(&token, 2);
-        assert_eq!(page.len(), 1);
-        assert!(token.is_empty());
-        assert_eq!(policy.page("", 0).0.len(), 5);
     }
 }

@@ -359,17 +359,11 @@ message RemoveDeniedHostPathResponse {
   // Removing an absent path changes nothing, including the revision.
   bool removed = 2;
 }
-message ListDeniedHostPathsRequest {
-  CallerContext caller = 1;
-  // The first path of the next page: a listing in flight is unaffected by a
-  // concurrent insert of an earlier path.
-  string page_token = 2;
-  uint32 page_size = 3;
-}
+// The set is bounded, so a listing is one message rather than a cursor walk.
+message ListDeniedHostPathsRequest { CallerContext caller = 1; }
 message ListDeniedHostPathsResponse {
   repeated DeniedHostPath entries = 1;
-  string next_page_token = 2;
-  uint64 revision = 3;
+  uint64 revision = 2;
 }
 message GetSchedulingQueueRequest {}
 message PendingEnvironment { EnvironmentSpec spec = 1; uint64 enqueue_time_millis = 2; }

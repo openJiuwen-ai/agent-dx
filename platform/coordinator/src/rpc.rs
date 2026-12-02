@@ -891,15 +891,10 @@ impl CoordinatorRpc {
             published_metrics.observe_node(id, node, None, recovering.get(id));
         }
         let lifecycle = Arc::new(lifecycle::Lifecycle::default());
-        // A corrupt policy fails startup rather than silently starting empty: an
-        // empty set admits every create, and the create gate must not fail open on
-        // the authority side too.
-        let (policy_revision, policy_entries) = session.denied_host_paths().await?;
-        let host_path_policy = Arc::new(crate::host_path_policy::HostPathPolicy::new(
-            session.clone(),
-            policy_revision,
-            policy_entries,
-        ));
+        // The policy set is not persisted: the monitor replays every denial it
+        // still observes, so a restart starts empty under a new epoch instead of
+        // reconciling a second copy of the truth.
+        let host_path_policy = Arc::new(crate::host_path_policy::HostPathPolicy::new(session.epoch()));
         let service = Self(Arc::new(Inner {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
@@ -2202,13 +2197,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         self.admission()?;
         self.host_path_admin(&request, request.get_ref().caller.as_ref())?;
         let request = request.into_inner();
-        let input = crate::storage::DeniedHostPathInput {
+        let input = crate::host_path_policy::DeniedHostPathInput {
             path: request.path,
             reason: request.reason,
             comment: request.comment,
         };
-        let (entry, revision, created) =
-            self.0.host_path_policy.add(input).await.map_err(status)?;
+        let (entry, revision, created) = self.0.host_path_policy.add(input).map_err(status)?;
         Ok(Response::new(pb::AddDeniedHostPathResponse {
             entry: Some((&entry).into()),
             revision,
@@ -2225,7 +2219,6 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             .0
             .host_path_policy
             .remove(&request.into_inner().path)
-            .await
             .map_err(status)?;
         Ok(Response::new(pb::RemoveDeniedHostPathResponse {
             revision,
@@ -2237,15 +2230,9 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         request: Request<pb::ListDeniedHostPathsRequest>,
     ) -> std::result::Result<Response<pb::ListDeniedHostPathsResponse>, Status> {
         self.host_path_admin(&request, request.get_ref().caller.as_ref())?;
-        let request = request.into_inner();
-        let (entries, next_page_token, revision) = self
-            .0
-            .host_path_policy
-            .list(&request.page_token, request.page_size)
-            .await;
+        let (entries, revision) = self.0.host_path_policy.list();
         Ok(Response::new(pb::ListDeniedHostPathsResponse {
             entries: entries.iter().map(Into::into).collect(),
-            next_page_token,
             revision,
         }))
     }
@@ -2265,7 +2252,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         }
         // The current frame and the subscription are taken together, so a change
         // published while this stream starts is delivered exactly once.
-        let (current, mut updates) = self.0.host_path_policy.subscribe().await;
+        let (current, mut updates) = self.0.host_path_policy.subscribe();
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
             let forward = async {
