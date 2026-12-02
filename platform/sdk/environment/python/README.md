@@ -901,6 +901,20 @@ Environment variables. `CommandResult.truncated`, `stdout_truncated`, and
 redirect it to a file and download that file. Increasing the stream limits retains
 the independent command-registry memory budget.
 
+After a recoverable command exits, Execd drains stdout/stderr together for at
+most five seconds, completing earlier at EOF. Repeated reads return the same
+captured result and do not restart this interval. Descendants keeping a pipe
+open do not turn a successful command into a wait/transport error. A stream
+that has not reached EOF at the deadline is marked truncated; its process exit
+code and signal are preserved.
+
+`CommandResult.output_complete` reports whether both streams reached EOF;
+output size limits can still make `truncated=True` when `output_complete=True`.
+`stdout_end_reason` and `stderr_end_reason` identify `eof`, `deadline`,
+`read_error`, or `reading`. These three optional fields are `None` when the
+server does not provide capture metadata. Existing `run()` and `wait()` calls
+require no additional retries or exception handling for incomplete capture.
+
 The SDK process does not persist command handles. Generate a command ID and
 persist the `(environment_id, command_id)` pair in the caller's own database before
 submission, then bind fresh handles after a restart:
