@@ -39,40 +39,29 @@ fn read_error_is_not_reported_as_eof() {
 }
 
 #[test]
-fn query_lock_does_not_block_other_streams_on_the_same_collector() {
+fn queries_do_not_block_collection_or_completed_results() {
     let collector = Collector::new(0).unwrap();
-    let (a, writer_a) = collector
+    let (a, _writer_a) = collector
         .capture_pipe(1 << 20, Arc::new(OnceLock::new()))
         .unwrap();
     let (b, mut writer_b) = collector
         .capture_pipe(1 << 20, Arc::new(OnceLock::new()))
         .unwrap();
     let held = a.state.ready.lock().unwrap();
-    let writer = std::thread::spawn(move || writer_b.write_all(&vec![b'x'; 1 << 20]).unwrap());
+    let writer = std::thread::spawn(move || writer_b.write_all(&vec![0xff; 1 << 20]).unwrap());
     std::thread::sleep(Duration::from_millis(250));
     let progress = b.snapshot(false, false).unwrap().total_bytes;
     drop(held);
     writer.join().unwrap();
-    drop(writer_a);
     assert_eq!(
         progress,
         1 << 20,
-        "an unrelated query must not stall collection"
+        "another stream's query must not stall collection"
     );
-}
+    b.snapshot(true, false).unwrap();
 
-#[test]
-fn completed_result_conversion_does_not_acquire_the_query_lock() {
-    let collector = Collector::new(0).unwrap();
-    let (reader, mut writer) = collector
-        .capture_pipe(1 << 20, Arc::new(OnceLock::new()))
-        .unwrap();
-    let writer = std::thread::spawn(move || writer.write_all(&vec![0xff; 1 << 20]).unwrap());
-    let initial = reader.snapshot(true, false).unwrap();
-    assert_eq!(initial.total_bytes, 1 << 20);
-    writer.join().unwrap();
-    let held = reader.state.ready.lock().unwrap();
-    let other = reader.clone();
+    let held = b.state.ready.lock().unwrap();
+    let other = b.clone();
     let (sender, receiver) = mpsc::channel();
     let query = std::thread::spawn(move || {
         sender
@@ -86,27 +75,22 @@ fn completed_result_conversion_does_not_acquire_the_query_lock() {
 }
 
 #[test]
-fn registration_wakes_collector_with_idle_inherited_pipe() {
-    let collector = Collector::new(0).unwrap();
-    let (_idle, _writer) = collector
+fn registration_makes_the_collector_wakeup_readable() {
+    let (wake, listener) = UnixDatagram::pair().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let collector = Collector { sender, wake };
+    let (_reader, _writer) = collector
         .capture_pipe(32, Arc::new(OnceLock::new()))
         .unwrap();
-    std::thread::sleep(Duration::from_millis(50));
-    let mut samples = Vec::new();
-    for _ in 0..25 {
-        let start = Instant::now();
-        let (reader, mut writer) = collector
-            .capture_pipe(32, Arc::new(OnceLock::new()))
-            .unwrap();
-        writer.write_all(b"ready").unwrap();
-        drop(writer);
-        assert_eq!(reader.snapshot(true, true).unwrap().text, "ready");
-        samples.push(start.elapsed());
-    }
-    samples.sort();
-    assert!(
-        samples[12] < Duration::from_millis(10),
-        "registration median: {:?}",
-        samples[12]
-    );
+    let mut descriptor = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: descriptor is initialized and listener owns its FD throughout poll.
+    assert_eq!(unsafe { libc::poll(&mut descriptor, 1, 0) }, 1);
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        Registration::Pipe(_)
+    ));
 }

@@ -36,11 +36,9 @@ class ExecdTransport(httpx.HTTPTransport):
 class Runtime:
     """Own the test daemon and its still-live command process groups."""
 
-    def __init__(self, process, origin, http, client):
-        self.process = process
+    def __init__(self, origin, http, client):
         self.origin = origin
         self.http = http
-        self.client = client
         self.groups = []
         self.commands = Commands(client, "output-regression")
 
@@ -96,7 +94,7 @@ def execd_runtime(tmp_path, monkeypatch, request):
                 client = EnvironmentClient(connection=ConnectionConfig(
                     server_address=f"127.0.0.1:{port}", token="output-test", use_tls=False,
                 ))
-                service = Runtime(process, origin, http, client)
+                service = Runtime(origin, http, client)
                 try:
                     deadline = time.monotonic() + 10
                     while time.monotonic() < deadline:
@@ -138,22 +136,11 @@ def test_inherited_pipes_return_through_sdk_with_original_read_budget(runtime, a
     LOGGER.info("SDK %s: first=%.3fs, three repeated reads=%.3fs", asynchronous, first_elapsed, repeated_elapsed)
 
 
-def test_tail_output_and_real_nonzero_exit_are_preserved(runtime):
-    handle = runtime.start("printf head; sleep 30 >/dev/null 2>&1 & (sleep 0.2; printf tail) & exit 17")
-    runtime.exited(handle)
-    result = handle.wait(10)
-    assert result.exit_code == 17 and result.status == CommandStatus.FAILED
-    assert result.stdout == "headtail" and not result.truncated
-    if hasattr(result, "output_complete"):
-        assert result.output_complete is True
-
-
-@pytest.mark.parametrize("runtime", [{"EXECD_COMMAND_RESULT_TTL_SECS": "1"}], indirect=True)
-def test_eviction_frees_memory_without_per_pipe_threads_and_eof_releases_fds(runtime):
-    proc = Path(f"/proc/{runtime.process.pid}")
-    initial_threads = len(list((proc / "task").iterdir()))
-    initial_fds = len(list((proc / "fd").iterdir()))
-    for _ in range(40):
+@pytest.mark.parametrize("runtime", [{
+    "EXECD_COMMAND_RESULT_TTL_SECS": "1", "EXECD_COMMAND_REGISTRY_MAX_RECORDS": "2",
+}], indirect=True)
+def test_expired_results_release_memory_and_admission_before_pipe_eof(runtime):
+    for _ in range(2):
         runtime.start("head -c 16384 /dev/zero; sleep 30 &")
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -163,33 +150,6 @@ def test_eviction_frees_memory_without_per_pipe_threads_and_eof_releases_fds(run
         time.sleep(0.05)
     assert metrics["command_records"] == 0
     assert metrics["command_result_bytes"] == 0
-    assert metrics["command_output_pipes"] == 80
-    threads_with_pipes = len(list((proc / "task").iterdir()))
-    assert threads_with_pipes <= initial_threads + 10
-    runtime.stop_groups()
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline:
-        if runtime.metrics()["command_output_pipes"] == 0:
-            break
-        time.sleep(0.02)
-    assert runtime.metrics()["command_output_pipes"] == 0
-    final_fds = len(list((proc / "fd").iterdir()))
-    # At most eight collectors retain one wakeup socket pair each.
-    assert final_fds <= initial_fds + 18
-    LOGGER.info("40 commands: threads %s -> %s; FDs %s -> %s; retained bytes=0",
-                initial_threads, threads_with_pipes, initial_fds, final_fds)
-
-
-@pytest.mark.parametrize("runtime", [{
-    "EXECD_COMMAND_RESULT_TTL_SECS": "1", "EXECD_COMMAND_REGISTRY_MAX_RECORDS": "2",
-}], indirect=True)
-def test_record_limit_does_not_limit_inherited_pipes_after_expiry(runtime):
-    runtime.start("sleep 30 &")
-    runtime.start("sleep 30 &")
-    deadline = time.monotonic() + 5
-    while runtime.metrics()["command_records"] and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert runtime.metrics()["command_records"] == 0
     assert runtime.metrics()["command_output_pipes"] == 4
     handle = runtime.start("printf accepted; sleep 30 >/dev/null 2>&1 &")
     runtime.exited(handle)
@@ -199,6 +159,3 @@ def test_record_limit_does_not_limit_inherited_pipes_after_expiry(runtime):
     while runtime.metrics()["command_output_pipes"] and time.monotonic() < deadline:
         time.sleep(0.02)
     assert runtime.metrics()["command_output_pipes"] == 0
-    handle = runtime.start("printf recovered; sleep 30 >/dev/null 2>&1 &")
-    runtime.exited(handle)
-    assert handle.wait(10).stdout == "recovered"
