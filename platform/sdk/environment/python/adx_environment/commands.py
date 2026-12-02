@@ -228,6 +228,9 @@ def _result(snapshot: dict) -> CommandResult:
         stdout_truncated=stdout_truncated,
         stderr_truncated=stderr_truncated,
         exit_signal=snapshot.get("exit_signal"),
+        output_complete=snapshot.get("output_complete"),
+        stdout_end_reason=snapshot.get("stdout_end_reason"),
+        stderr_end_reason=snapshot.get("stderr_end_reason"),
     )
 
 

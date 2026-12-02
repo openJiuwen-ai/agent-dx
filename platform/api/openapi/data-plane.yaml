@@ -993,10 +993,21 @@ components:
           format: int64
         stdout_truncated:
           type: boolean
+          description: Retained stdout may be incomplete because of a size limit, drain deadline or read error.
         stderr_truncated:
           type: boolean
+          description: Retained stderr may be incomplete because of a size limit, drain deadline or read error.
         truncated:
           type: boolean
+        output_complete:
+          type: boolean
+          description: Both output streams reached normal EOF; retained prefixes may still be size-limited.
+        stdout_end_reason:
+          type: string
+          enum: [reading, eof, deadline, read_error]
+        stderr_end_reason:
+          type: string
+          enum: [reading, eof, deadline, read_error]
         stdout_total_bytes:
           type: integer
           format: int64

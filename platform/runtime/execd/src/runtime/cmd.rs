@@ -3,11 +3,17 @@
 //! `command_id` is generated before submission and is the authoritative
 //! identity. Legacy callers may omit it and continue using the OS pid.
 
+#[cfg(test)]
+mod output_tests;
+
+mod output;
+
 use super::codec::{kw_str, map_value};
+use output::{empty_reader, EndReason, Reader};
 use rmpv::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -51,6 +57,7 @@ struct ExitState {
     code: Mutex<Option<i64>>,
     signal: Mutex<Option<i32>>,
     finished_at_ms: Mutex<Option<u64>>,
+    output_deadline: Arc<OnceLock<Instant>>,
     killed: AtomicBool,
     timed_out: AtomicBool,
     spawn_error: Mutex<Option<String>>,
@@ -169,12 +176,12 @@ struct BoundedBuffer {
 impl BoundedBuffer {
     fn append(&mut self, bytes: &[u8]) {
         let stream_take = self.limit.saturating_sub(self.data.len()).min(bytes.len());
-        let global_limit = env_usize(
-            "EXECD_COMMAND_REGISTRY_MAX_BYTES",
-            DEFAULT_REGISTRY_MAX_BYTES,
-        );
         let mut take = 0;
         if stream_take > 0 {
+            let global_limit = env_usize(
+                "EXECD_COMMAND_REGISTRY_MAX_BYTES",
+                DEFAULT_REGISTRY_MAX_BYTES,
+            );
             let _ =
                 RETAINED_OUTPUT_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     take = stream_take.min(global_limit.saturating_sub(used));
@@ -194,12 +201,6 @@ impl Drop for BoundedBuffer {
     fn drop(&mut self) {
         RETAINED_OUTPUT_BYTES.fetch_sub(self.data.len(), Ordering::AcqRel);
     }
-}
-
-#[derive(Clone)]
-struct Reader {
-    buf: Arc<Mutex<BoundedBuffer>>,
-    finished: Arc<AtomicBool>,
 }
 
 struct CommandRecord {
@@ -366,53 +367,13 @@ fn output_limit(name: &str) -> usize {
         })
 }
 
-fn spawn_reader(stream: Option<impl Read + Send + 'static>, limit_name: &str) -> Reader {
-    let limit = output_limit(limit_name);
-    let buf = Arc::new(Mutex::new(BoundedBuffer {
-        data: Vec::new(),
-        total_bytes: 0,
-        truncated: false,
-        limit,
-    }));
-    let finished = Arc::new(AtomicBool::new(false));
-    if let Some(mut stream) = stream {
-        let output = Arc::clone(&buf);
-        let done = Arc::clone(&finished);
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(size) => output.lock().unwrap().append(&chunk[..size]),
-                }
-            }
-            done.store(true, Ordering::Release);
-        });
-    } else {
-        finished.store(true, Ordering::Release);
-    }
-    Reader { buf, finished }
-}
-
-fn empty_reader(limit_name: &str) -> Reader {
-    let limit = output_limit(limit_name);
-    Reader {
-        buf: Arc::new(Mutex::new(BoundedBuffer {
-            data: Vec::new(),
-            total_bytes: 0,
-            truncated: false,
-            limit,
-        })),
-        finished: Arc::new(AtomicBool::new(true)),
-    }
-}
-
 fn make_exit_state() -> Arc<ExitState> {
     Arc::new(ExitState {
         signal_guard: Mutex::new(()),
         code: Mutex::new(None),
         signal: Mutex::new(None),
         finished_at_ms: Mutex::new(None),
+        output_deadline: Arc::new(OnceLock::new()),
         killed: AtomicBool::new(false),
         timed_out: AtomicBool::new(false),
         spawn_error: Mutex::new(None),
@@ -468,8 +429,8 @@ fn registry_retained_bytes(records: &HashMap<String, CommandRecord>) -> usize {
             record.command_id.len()
                 + record.request_fingerprint.len()
                 + record.cmd.len()
-                + record.stdout.buf.lock().unwrap().data.len()
-                + record.stderr.buf.lock().unwrap().data.len()
+                + record.stdout.retained_bytes()
+                + record.stderr.retained_bytes()
                 + std::mem::size_of::<CommandRecord>()
         })
         .sum()
@@ -567,18 +528,6 @@ fn wait_exit(exit: &ExitState, timeout: Option<Duration>) -> Option<i64> {
     }
 }
 
-fn collect_reader(reader: &Reader) -> (String, bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && !reader.finished.load(Ordering::Acquire) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let output = reader.buf.lock().unwrap();
-    (
-        String::from_utf8_lossy(&output.data).into_owned(),
-        output.truncated,
-    )
-}
-
 fn command_status(pid: i64, exit: &ExitState) -> &'static str {
     if exit.spawn_error.lock().unwrap().is_some() {
         "FAILED"
@@ -623,21 +572,17 @@ fn record_value_observed(
     let finished_at = exit.finished_at_ms;
     let status = exit.status(record.pid);
     let terminal = !matches!(status, "PENDING" | "RUNNING");
-    let (stdout, stdout_truncated, stderr, stderr_truncated) = if include_output && terminal {
-        let (stdout, stdout_truncated) = collect_reader(&record.stdout);
-        let (stderr, stderr_truncated) = collect_reader(&record.stderr);
-        (stdout, stdout_truncated, stderr, stderr_truncated)
-    } else {
-        (String::new(), false, String::new(), false)
+    // Both readers use the deadline established by the exit observer. Waiting
+    // for either stream cannot renew the other stream's budget.
+    let capture = include_output && terminal;
+    let stdout = match record.stdout.snapshot(capture, capture) {
+        Ok(snapshot) => snapshot,
+        Err(message) => return observation_error(record, message, false),
     };
-    let stdout_buf = record.stdout.buf.lock().unwrap();
-    let stdout_total_bytes = stdout_buf.total_bytes;
-    let stdout_retained_bytes = stdout_buf.data.len() as u64;
-    drop(stdout_buf);
-    let stderr_buf = record.stderr.buf.lock().unwrap();
-    let stderr_total_bytes = stderr_buf.total_bytes;
-    let stderr_retained_bytes = stderr_buf.data.len() as u64;
-    drop(stderr_buf);
+    let stderr = match record.stderr.snapshot(capture, capture) {
+        Ok(snapshot) => snapshot,
+        Err(message) => return observation_error(record, message, false),
+    };
     map_value(vec![
         ("command_id", Value::from(record.command_id.clone())),
         ("pid", Value::from(record.pid)),
@@ -645,8 +590,8 @@ fn record_value_observed(
         ("status", Value::from(status)),
         ("running", Value::from(!terminal)),
         ("state_version", Value::from(exit.state_version)),
-        ("stdout", Value::from(stdout)),
-        ("stderr", Value::from(stderr)),
+        ("stdout", Value::from(stdout.text)),
+        ("stderr", Value::from(stderr.text)),
         ("exit_code", code.map(Value::from).unwrap_or(Value::Nil)),
         (
             "exit_signal",
@@ -661,16 +606,22 @@ fn record_value_observed(
             "finished_at_ms",
             finished_at.map(Value::from).unwrap_or(Value::Nil),
         ),
-        ("stdout_truncated", Value::from(stdout_truncated)),
-        ("stderr_truncated", Value::from(stderr_truncated)),
+        ("stdout_truncated", Value::from(stdout.truncated)),
+        ("stderr_truncated", Value::from(stderr.truncated)),
         (
             "truncated",
-            Value::from(stdout_truncated || stderr_truncated),
+            Value::from(stdout.truncated || stderr.truncated),
         ),
-        ("stdout_total_bytes", Value::from(stdout_total_bytes)),
-        ("stdout_retained_bytes", Value::from(stdout_retained_bytes)),
-        ("stderr_total_bytes", Value::from(stderr_total_bytes)),
-        ("stderr_retained_bytes", Value::from(stderr_retained_bytes)),
+        (
+            "output_complete",
+            Value::from(stdout.end == EndReason::Eof && stderr.end == EndReason::Eof),
+        ),
+        ("stdout_end_reason", Value::from(stdout.end.as_str())),
+        ("stderr_end_reason", Value::from(stderr.end.as_str())),
+        ("stdout_total_bytes", Value::from(stdout.total_bytes)),
+        ("stdout_retained_bytes", Value::from(stdout.retained_bytes)),
+        ("stderr_total_bytes", Value::from(stderr.total_bytes)),
+        ("stderr_retained_bytes", Value::from(stderr.retained_bytes)),
         (
             "error_code",
             spawn_error
@@ -696,6 +647,16 @@ fn legacy_record_value(record: &CommandSnapshot, include_output: bool) -> Value 
     let Value::Map(items) = &mut value else {
         unreachable!("command result is a map");
     };
+    if items.iter().any(|(key, value)| {
+        key.as_str() == Some("error_code") && value.as_str() == Some("COMMAND_STATE_UNAVAILABLE")
+    }) {
+        for (key, value) in items.iter_mut() {
+            if key.as_str() == Some("status") {
+                *value = Value::from("error");
+            }
+        }
+        return value;
+    }
     for (key, value) in items.iter_mut() {
         match key.as_str() {
             Some("status") => {
@@ -797,7 +758,7 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
             ("command_id", Value::from(command_id)),
             ("pid", Value::from(-1i64)),
             ("error_code", Value::from("RESOURCE_EXHAUSTED")),
-            ("error", Value::from("command registry is full")),
+            ("error", Value::from("command registry capacity is full")),
         ]);
     }
     let command_activity = super::activity::enter_command();
@@ -830,11 +791,7 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
     // One command owns one process group. Timeout/kill therefore terminates
     // the shell and descendants instead of leaving detached workloads alive.
     process.process_group(0);
-    process
-        .arg("-c")
-        .arg(&cmd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    process.arg("-c").arg(&cmd);
     process.stdin(if want_stdin {
         Stdio::piped()
     } else {
@@ -860,8 +817,18 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
             }
         }
     }
-    let mut child = match process.spawn() {
-        Ok(child) => child,
+    let spawned = (|| -> std::io::Result<_> {
+        let (stdout, stderr, stdout_writer, stderr_writer) =
+            output::capture_pipes(Arc::clone(&exit.output_deadline))?;
+        process.stdout(stdout_writer).stderr(stderr_writer);
+        let child = process.spawn()?;
+        Ok((child, stdout, stderr))
+    })();
+    // Command owns the parent's writer descriptors until dropped. Close those
+    // copies before observing EOF; descendants may keep their own copies alive.
+    drop(process);
+    let (mut child, stdout, stderr) = match spawned {
+        Ok(started) => started,
         Err(error) => {
             *exit.spawn_error.lock().unwrap() = Some(error.to_string());
             *exit.finished_at_ms.lock().unwrap() = Some(now_ms());
@@ -881,8 +848,6 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
     };
     let pid = child.id() as i64;
     let stdin = child.stdin.take();
-    let stdout = spawn_reader(child.stdout.take(), "EXECD_COMMAND_STDOUT_LIMIT_BYTES");
-    let stderr = spawn_reader(child.stderr.take(), "EXECD_COMMAND_STDERR_LIMIT_BYTES");
     let waiter_exit = Arc::clone(&exit);
     let command_timeout = kw_f64(kw, "timeout")
         .filter(|value| *value > 0.0)
@@ -897,6 +862,9 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
                     *waiter_exit.signal.lock().unwrap() = result.signal();
                     *waiter_exit.code.lock().unwrap() = Some(result.code().unwrap_or(-1) as i64);
                     *waiter_exit.finished_at_ms.lock().unwrap() = Some(now_ms());
+                    let _ = waiter_exit
+                        .output_deadline
+                        .set(Instant::now() + output::DRAIN_TIMEOUT);
                     waiter_exit.state_version.fetch_add(1, Ordering::AcqRel);
                     COMMAND_COMPLETED.fetch_add(1, Ordering::Relaxed);
                     notify_state_change(&waiter_exit);
@@ -914,6 +882,9 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
                     let code = result.and_then(|result| result.code()).unwrap_or(-1) as i64;
                     *waiter_exit.code.lock().unwrap() = Some(code);
                     *waiter_exit.finished_at_ms.lock().unwrap() = Some(now_ms());
+                    let _ = waiter_exit
+                        .output_deadline
+                        .set(Instant::now() + output::DRAIN_TIMEOUT);
                     waiter_exit.state_version.fetch_add(1, Ordering::AcqRel);
                     COMMAND_COMPLETED.fetch_add(1, Ordering::Relaxed);
                     notify_state_change(&waiter_exit);
@@ -927,6 +898,9 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
                     *waiter_exit.spawn_error.lock().unwrap() = Some(error.to_string());
                     *waiter_exit.code.lock().unwrap() = Some(-1);
                     *waiter_exit.finished_at_ms.lock().unwrap() = Some(now_ms());
+                    let _ = waiter_exit
+                        .output_deadline
+                        .set(Instant::now() + output::DRAIN_TIMEOUT);
                     waiter_exit.state_version.fetch_add(1, Ordering::AcqRel);
                     COMMAND_COMPLETED.fetch_add(1, Ordering::Relaxed);
                     notify_state_change(&waiter_exit);
@@ -1054,11 +1028,15 @@ pub struct CommandMetricSnapshot {
     pub result_truncated_total: u64,
     pub record_expired_total: u64,
     pub id_conflict_total: u64,
+    pub output_pipes: usize,
+    pub output_drain_timeout_total: u64,
+    pub output_read_error_total: u64,
 }
 
 pub fn command_metrics() -> CommandMetricSnapshot {
     let mut records = commands().lock().unwrap();
     cleanup_expired(&mut records);
+    let (output_pipes, output_drain_timeout_total, output_read_error_total) = output::metrics();
     CommandMetricSnapshot {
         records: records.len(),
         running: records
@@ -1070,6 +1048,9 @@ pub fn command_metrics() -> CommandMetricSnapshot {
         result_truncated_total: COMMAND_RESULT_TRUNCATED.load(Ordering::Relaxed),
         record_expired_total: COMMAND_RECORD_EXPIRED.load(Ordering::Relaxed),
         id_conflict_total: COMMAND_ID_CONFLICT.load(Ordering::Relaxed),
+        output_pipes,
+        output_drain_timeout_total,
+        output_read_error_total,
     }
 }
 
