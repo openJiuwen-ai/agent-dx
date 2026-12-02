@@ -26,8 +26,11 @@ CodeCheck 的平台规则另行检查。处理 Python 代码时尤其注意：
   检查真假使用 `assertTrue`/`assertFalse`；需要确认值是布尔对象时使用 `assertIs(value, True/False)`。
 - 嵌套函数或类定义前保留一个空行；平台会检查本地默认规则未启用的 E306。
 - 跨模块测试调用明确的公共校验入口，避免访问其他模块的下划线成员；平台会检查受保护成员访问。
+  生产代码共享的类方法同样使用明确的公共入口，不跨类调用私有方法。
   例如通过 `Commands.get()` 验证能力查询失败及重试，通过请求记录验证路由，不读取内部标志；
   HTTP 测试在客户端获取入口注入 MockTransport，不替换实例的 `_http` 字段。
+- 平台 G.FNM.06 也会检查迭代器中显式抛出的 `StopIteration`。生命周期可交给内部生成器管理，
+  使用 `return` 结束生成器，让 `__next__` 委托 `next()`；不要将 `__next__` 改为返回 `None`。
 - 导入与 Python 内置名称同名的 SDK 异常时使用别名，例如 `EnvironmentError as SDKEnvironmentError`，
   避免触发 `redefined-builtin`；不要为通过检查而改动公共异常类型。
 - URL 使用 `urllib.parse` 构建和编码，CIDR 使用 `ipaddress` 构造；动态字典查找显式处理键缺失。

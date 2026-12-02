@@ -88,15 +88,15 @@ class Filesystem:
 
     def _invoke_file_read(self, action: str, args: dict, timeout: float, deadline: float | None) -> dict:
         if deadline is not None:
-            EnvironmentClient._download_remaining(deadline)
+            EnvironmentClient.download_remaining(deadline)
         try:
             result = self._client.invoke(self._sid, action, args, timeout=timeout, _deadline=deadline)
         except SDKEnvironmentError as error:
             if deadline is not None:
-                EnvironmentClient._download_remaining(deadline)
+                EnvironmentClient.download_remaining(deadline)
             raise error
         if deadline is not None:
-            EnvironmentClient._download_remaining(deadline)
+            EnvironmentClient.download_remaining(deadline)
         return result
 
     def _write_rpc_chunks(self, path: str, chunks: Iterator[bytes]) -> EntryInfo:
@@ -203,7 +203,8 @@ class Filesystem:
 
         Chunks are nonempty bytes of at most ``chunk_size``. Use ``with`` or
         explicitly close on early exit. The source must remain unchanged until
-        iteration completes. Direct downloads resume interrupted responses from
+        iteration completes. Check ``completed`` before publishing the result;
+        closing an unfinished stream leaves it false. Direct downloads resume interrupted responses from
         the delivered offset; an ignored Range fails instead of replaying bytes.
         ``timeout`` uses the download budget (300 seconds by default); a negative
         value disables the total deadline. Metadata, retries and consumer waits
@@ -215,7 +216,7 @@ class Filesystem:
             raise ValueError("chunk_size must be a positive integer")
 
         def read_chunks(stream: FileStream):
-            settings = EnvironmentClient._download_settings(timeout)
+            settings = EnvironmentClient.download_settings(timeout)
             total_timeout, _, deadline = settings
             metadata = self._invoke_file_read("file.stat", {"path": path}, total_timeout, deadline)
             entry = self._entry(_check(metadata, f"Failed to get info for {path}"))
@@ -233,7 +234,7 @@ class Filesystem:
             offset = 0
             chunks = self._read_rpc_chunks(path, chunk_size=chunk_size, timeout=total_timeout, deadline=deadline)
             try:
-                for chunk in EnvironmentClient._download_chunks(chunks, deadline):
+                for chunk in EnvironmentClient.download_chunks(chunks, deadline):
                     if stream.closed:
                         return
                     offset += len(chunk)

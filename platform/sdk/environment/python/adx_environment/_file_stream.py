@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from typing import Any, Callable, Generator, Iterator, Optional
 
 import httpx
@@ -21,47 +21,64 @@ class FileStream(Iterator[bytes]):
         self._lock = threading.Lock()
         self._stopped = threading.Event()
         self._reading = False
+        self._completed = False
         self._response: Optional[httpx.Response] = None
-        self._source: Optional[Generator[bytes, None, None]] = source(self)
+        self._source: Optional[Generator[bytes, None, None]] = self._read_chunks(source)
 
     @property
     def closed(self) -> bool:
         """Whether the stream was closed, exhausted, or failed."""
         return self._stopped.is_set()
 
+    @property
+    def completed(self) -> bool:
+        """Whether iteration finished successfully, including length checks."""
+        with self._lock:
+            return self._completed
+
     def __iter__(self) -> FileStream:
         return self
 
     def __next__(self) -> bytes:
         with self._lock:
-            if self.closed or self._source is None:
-                raise StopIteration()
             if self._reading:
                 raise RuntimeError("file stream supports only one reader")
             self._reading = True
-            source = self._source
+            source = self._source if self._source is not None else iter(())
         try:
-            chunk = next(source)
-        except Exception as error:
-            if self.closed:
-                raise StopIteration() from None
-            self._stopped.set()
-            raise error
-        except BaseException as error:
-            self._stopped.set()
-            raise error
+            return next(source)
         finally:
             with self._lock:
                 self._reading = False
             if self.closed:
                 self._release()
-        if self.closed:
-            raise StopIteration()
-        return chunk
+
+    def _read_chunks(
+        self, source: Callable[[FileStream], Generator[bytes, None, None]],
+    ) -> Generator[bytes, None, None]:
+        try:
+            if self.closed:
+                return
+            with closing(source(self)) as chunks:
+                for chunk in chunks:
+                    if self.closed:
+                        return
+                    yield chunk
+                    if self.closed:
+                        return
+            with self._lock:
+                if not self.closed:
+                    self._completed = True
+        except Exception as error:
+            if not self.closed:
+                raise error
+        finally:
+            self._stopped.set()
 
     def close(self) -> None:
         """Close this stream without closing the shared HTTP client."""
-        self._stopped.set()
+        with self._lock:
+            self._stopped.set()
         self._release()
 
     def _release(self) -> None:

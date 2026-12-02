@@ -69,6 +69,7 @@ def test_stream_handles_small_file_boundaries(files_for, data):
         assert list(stream) == ([data] if data else [])
     assert body.closed
     assert stream.closed
+    assert stream.completed
 
 
 @pytest.mark.parametrize("started", [False, True], ids=["before-read", "after-first-chunk"])
@@ -88,12 +89,14 @@ def test_stream_reads_on_demand_and_closes_without_disk(files_for, monkeypatch, 
     monkeypatch.setattr("builtins.open", no_file)
     stream = files.stream_file("/data", chunk_size=4)
     assert calls == []
+    assert not stream.completed
     if started:
         assert next(stream) == b"abcd"
         assert body.reads == 1
     stream.close()
     stream.close()
     assert stream.closed
+    assert not stream.completed
     assert body.closed == started
     assert len(calls) == int(started)
     assert list(stream) == []
@@ -122,6 +125,30 @@ def test_short_response_resumes_from_delivered_bytes(files_for, complete_retry):
                 next(stream)
             assert failure.value.code == "INVALID_DOWNLOAD_RESPONSE"
     assert calls == [None, "bytes=6-"]
+
+
+@pytest.mark.parametrize("entry_type", ["file", "symlink"])
+def test_final_bytes_with_late_transport_error_need_known_size(files_for, entry_type):
+    calls = []
+
+    def download(request):
+        calls.append(request.headers.get("range"))
+        if len(calls) == 1:
+            return httpx.Response(200, stream=Body([b"abcd"], httpx.RemoteProtocolError("missing final chunk")))
+        return httpx.Response(416, json={"message": "range is past EOF"})
+
+    with files_for(download, 4, entry_type).stream_file("/data", chunk_size=4) as stream:
+        assert next(stream) == b"abcd"
+        if entry_type == "file":
+            assert list(stream) == []
+            assert stream.completed
+            assert calls == [None]
+        else:
+            with pytest.raises(_transport.EnvironmentHTTPError) as failure:
+                next(stream)
+            assert failure.value.status_code == 416
+            assert not stream.completed
+            assert calls == [None, "bytes=4-"]
 
 
 @pytest.mark.parametrize("status,headers,body", [
@@ -153,6 +180,7 @@ def test_excess_bytes_are_rejected_before_delivery(files_for):
         with pytest.raises(SDKEnvironmentError, match="exceed"):
             next(stream)
     assert body.closed
+    assert not stream.completed
 
 
 @pytest.mark.parametrize("retries", [1, 2], ids=["exhausted", "recovered"])
@@ -269,6 +297,7 @@ def test_close_while_reader_is_active_does_not_close_running_generator(files_for
     assert not reader.is_alive()
     assert results == [None]
     assert body.closed
+    assert not stream.completed
 
 
 @pytest.mark.parametrize("entry_type,chunk_size,error", [
@@ -300,5 +329,6 @@ def test_rpc_fallback_requests_bounded_chunks_without_disk():
     client = SimpleNamespace(direct_enabled=False, invoke=invoke)
     with Filesystem(client, "environment").stream_file("/data", chunk_size=3, timeout=12) as stream:
         assert list(stream) == [b"abc", b"def", b"ghi", b"j"]
+    assert stream.completed
     assert all(args["limit"] <= 3 for action, args, _ in calls if action == "file.read_chunk")
     assert all(kwargs["_deadline"] is not None for _, _, kwargs in calls)

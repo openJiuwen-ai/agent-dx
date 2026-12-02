@@ -146,6 +146,7 @@ def test_real_http_close_during_blocked_read_releases_pool_slot(file_server):
         assert not reader.is_alive()
         assert time.monotonic() - started < 2
         assert results == [None]
+        assert not stream.completed
         assert len(state.requests) == 1
         state.block = False
         state.release.set()
@@ -153,6 +154,7 @@ def test_real_http_close_during_blocked_read_releases_pool_slot(file_server):
         # exhaust the pool and prevent this independent transfer.
         with files.stream_file("/data", timeout=2) as following:
             assert hashlib.sha256(b"".join(following)).digest() == expected_digest(state.size)
+        assert following.completed
     finally:
         stream.close()
         state.release.set()

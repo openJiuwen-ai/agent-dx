@@ -21,6 +21,8 @@ def main() -> None:
             for chunk in chunks:
                 digest.update(chunk)
                 received += len(chunk)
+            if not chunks.completed:
+                raise RuntimeError("file stream was cancelled before completion")
     finally:
         environment.close()
     logging.info("sha256=%s bytes=%d path=%s", digest.hexdigest(), received, args.path)

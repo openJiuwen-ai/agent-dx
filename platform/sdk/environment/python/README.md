@@ -712,7 +712,7 @@ See [`TODO.md`](TODO.md) for remaining SDK work.
 ## File listing and concurrent transfers
 
 `files.stream_file(path, *, chunk_size=262144, timeout=None)` returns a synchronous
-byte iterator with `close()`, `closed`, and context-manager support. It reads on
+byte iterator with `close()`, `closed`, `completed`, and context-manager support. It reads on
 demand, yields nonempty `bytes` no larger than `chunk_size`, and neither writes
 local files nor starts a background reader. Chunks may be shorter than requested:
 
@@ -723,6 +723,8 @@ digest = hashlib.sha256()
 with environment.files.stream_file("/workspace/output.zip", timeout=1800) as chunks:
     for chunk in chunks:
         digest.update(chunk)
+    if not chunks.completed:
+        raise RuntimeError("file stream was cancelled before completion")
 artifact_sha256 = digest.hexdigest()
 ```
 
@@ -734,6 +736,8 @@ number of bytes already delivered to the caller. After bytes have been delivered
 an ignored Range (HTTP 200), conflicting Content-Range, changed size, non-identity
 encoding, or excess data fails with `EnvironmentError(code="INVALID_DOWNLOAD_RESPONSE")`;
 bytes are never replayed. Normal EOF succeeds only when the known length matches.
+A transport error after all bytes of a known-length response have been delivered
+also completes the stream; it does not request a range beyond the file end.
 Symlinks follow the download endpoint and use response length information instead
 of the link's own stat size. Length checks cannot detect same-size modifications.
 Explicit non-direct clients use bounded `file.read_chunk` RPC requests instead.
@@ -752,10 +756,14 @@ reads/retries, and lets an in-progress reader clean up when its network call
 returns. Metadata and RPC calls already in progress also finish within their
 transport budgets. There is no watchdog while a consumer is idle, so explicit
 close is required on cancellation. An incomplete HTTP connection may be discarded.
+`closed` describes resource cleanup, including failure and cancellation.
+`completed` becomes true only after successful iteration and available length
+checks; closing an unfinished stream leaves it false, even if iteration then
+ends without an exception. Closing a completed stream preserves that result.
 
 SDK buffering is independent of file size; total process memory also includes
 transport buffers and queues or multipart bodies retained by the consumer. For
-multipart uploads, complete the object only after successful iterator exhaustion,
+multipart uploads, complete the object only when `stream.completed` is true,
 and abort unfinished uploads on failure or cancellation. The SDK does not manage
 the destination object. See [`examples/stream_file.py`](examples/stream_file.py).
 
