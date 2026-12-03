@@ -50,6 +50,16 @@ fn notify_state_change(exit: &ExitState) {
     }
 }
 
+fn complete_component(exit: &ExitState) {
+    // One process and two output streams produce one terminal watch update,
+    // regardless of which finishes last. Collectors never take exit locks.
+    if exit.pending_completion.fetch_sub(1, Ordering::AcqRel) == 1 {
+        exit.state_version.fetch_add(1, Ordering::AcqRel);
+        exit.finish_result();
+        notify_state_change(exit);
+    }
+}
+
 struct ExitState {
     // Serializes child observation/reaping with signals so a completed PID can
     // never be signalled after the OS has made it reusable.
@@ -62,7 +72,20 @@ struct ExitState {
     timed_out: AtomicBool,
     spawn_error: Mutex<Option<String>>,
     state_version: AtomicU64,
+    pending_completion: AtomicUsize,
     cond: Condvar,
+    result_ready: Mutex<bool>,
+    result_changed: Condvar,
+}
+
+impl ExitState {
+    fn finish_result(&self) {
+        // This event contains no output buffers. Waiters can retain it after
+        // eviction without retaining the command's output or stdin.
+        let mut ready = self.result_ready.lock().unwrap_or_else(|p| p.into_inner());
+        *ready = true;
+        self.result_changed.notify_all();
+    }
 }
 
 struct ExitObservation {
@@ -76,8 +99,10 @@ struct ExitObservation {
 }
 
 impl ExitObservation {
-    fn status(&self, pid: i64) -> &'static str {
-        if self.spawn_error.is_some() {
+    fn status(&self, pid: i64, output_ready: bool) -> &'static str {
+        if !output_ready {
+            "RUNNING"
+        } else if self.spawn_error.is_some() {
             "FAILED"
         } else if pid < 0 {
             "PENDING"
@@ -203,6 +228,10 @@ impl Drop for BoundedBuffer {
     }
 }
 
+struct CommandStdin {
+    pipe: Mutex<Option<std::process::ChildStdin>>,
+}
+
 struct CommandRecord {
     command_id: String,
     explicit_id: bool,
@@ -211,12 +240,19 @@ struct CommandRecord {
     cmd: String,
     created_at_ms: u64,
     started_at_ms: Option<u64>,
-    stdin_enabled: bool,
-    stdin_closed: bool,
-    stdin: Option<std::process::ChildStdin>,
+    stdin: Option<Arc<CommandStdin>>,
     stdout: Reader,
     stderr: Reader,
     exit: Arc<ExitState>,
+}
+
+impl Drop for CommandRecord {
+    fn drop(&mut self) {
+        // Registry removal ends any result wait, including capture that has
+        // not reached EOF. Readers then drop independently of those waiters.
+        self.exit.finish_result();
+        notify_state_change(&self.exit);
+    }
 }
 
 struct CommandSnapshot {
@@ -378,7 +414,10 @@ fn make_exit_state() -> Arc<ExitState> {
         timed_out: AtomicBool::new(false),
         spawn_error: Mutex::new(None),
         state_version: AtomicU64::new(1),
+        pending_completion: AtomicUsize::new(3),
         cond: Condvar::new(),
+        result_ready: Mutex::new(false),
+        result_changed: Condvar::new(),
     })
 }
 
@@ -528,8 +567,10 @@ fn wait_exit(exit: &ExitState, timeout: Option<Duration>) -> Option<i64> {
     }
 }
 
-fn command_status(pid: i64, exit: &ExitState) -> &'static str {
-    if exit.spawn_error.lock().unwrap().is_some() {
+fn command_status(pid: i64, exit: &ExitState, output_ready: bool) -> &'static str {
+    if !output_ready {
+        "RUNNING"
+    } else if exit.spawn_error.lock().unwrap().is_some() {
         "FAILED"
     } else if pid < 0 {
         "PENDING"
@@ -547,7 +588,11 @@ fn command_status(pid: i64, exit: &ExitState) -> &'static str {
 }
 
 fn status(record: &CommandRecord) -> &'static str {
-    command_status(record.pid, &record.exit)
+    command_status(
+        record.pid,
+        &record.exit,
+        record.stdout.is_complete() && record.stderr.is_complete(),
+    )
 }
 
 fn record_value(record: &CommandSnapshot, include_output: bool) -> Value {
@@ -562,24 +607,27 @@ fn record_value_observed(
     include_output: bool,
     exit: &ExitObservation,
 ) -> Value {
+    // Observe the exit/version before output readiness: a newer version must
+    // never be paired with an older completion predicate in watch consumers.
+    let status = exit.status(
+        record.pid,
+        record.stdout.is_complete() && record.stderr.is_complete(),
+    );
+    let terminal = !matches!(status, "PENDING" | "RUNNING");
     let spawn_error = exit.spawn_error.clone();
     let raw_code = exit.code;
-    let code = if spawn_error.is_some() || exit.killed || exit.timed_out {
+    let code = if !terminal || spawn_error.is_some() || exit.killed || exit.timed_out {
         None
     } else {
         raw_code
     };
-    let finished_at = exit.finished_at_ms;
-    let status = exit.status(record.pid);
-    let terminal = !matches!(status, "PENDING" | "RUNNING");
-    // Both readers use the deadline established by the exit observer. Waiting
-    // for either stream cannot renew the other stream's budget.
+    let finished_at = exit.finished_at_ms.filter(|_| terminal);
     let capture = include_output && terminal;
-    let stdout = match record.stdout.snapshot(capture, capture) {
+    let stdout = match record.stdout.snapshot(false, capture) {
         Ok(snapshot) => snapshot,
         Err(message) => return observation_error(record, message, false),
     };
-    let stderr = match record.stderr.snapshot(capture, capture) {
+    let stderr = match record.stderr.snapshot(false, capture) {
         Ok(snapshot) => snapshot,
         Err(message) => return observation_error(record, message, false),
     };
@@ -595,7 +643,10 @@ fn record_value_observed(
         ("exit_code", code.map(Value::from).unwrap_or(Value::Nil)),
         (
             "exit_signal",
-            exit.signal.map(Value::from).unwrap_or(Value::Nil),
+            exit.signal
+                .filter(|_| terminal)
+                .map(Value::from)
+                .unwrap_or(Value::Nil),
         ),
         ("created_at_ms", Value::from(record.created_at_ms)),
         (
@@ -657,6 +708,9 @@ fn legacy_record_value(record: &CommandSnapshot, include_output: bool) -> Value 
         }
         return value;
     }
+    let running = items
+        .iter()
+        .any(|(key, value)| key.as_str() == Some("running") && value.as_bool() == Some(true));
     for (key, value) in items.iter_mut() {
         match key.as_str() {
             Some("status") => {
@@ -667,7 +721,11 @@ fn legacy_record_value(record: &CommandSnapshot, include_output: bool) -> Value 
                 });
             }
             Some("exit_code") => {
-                *value = exit.code.map(Value::from).unwrap_or(nil());
+                *value = exit
+                    .code
+                    .filter(|_| !running)
+                    .map(Value::from)
+                    .unwrap_or(nil());
             }
             _ => {}
         }
@@ -761,7 +819,7 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
             ("error", Value::from("command registry capacity is full")),
         ]);
     }
-    let command_activity = super::activity::enter_command();
+    let command_activity = Arc::new(super::activity::enter_command());
 
     // Reserve the stable identity before spawn. Holding the registry lock
     // serializes the PENDING -> RUNNING/FAILED transition with duplicate starts.
@@ -777,8 +835,6 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
             cmd: cmd.clone(),
             created_at_ms,
             started_at_ms: None,
-            stdin_enabled: want_stdin,
-            stdin_closed: false,
             stdin: None,
             stdout: empty_reader("EXECD_COMMAND_STDOUT_LIMIT_BYTES"),
             stderr: empty_reader("EXECD_COMMAND_STDERR_LIMIT_BYTES"),
@@ -817,9 +873,12 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
             }
         }
     }
+    let deadline = kw_f64(kw, "timeout")
+        .filter(|value| *value > 0.0)
+        .map(|timeout| Instant::now() + Duration::from_secs_f64(timeout));
     let spawned = (|| -> std::io::Result<_> {
         let (stdout, stderr, stdout_writer, stderr_writer) =
-            output::capture_pipes(Arc::clone(&exit.output_deadline))?;
+            output::capture_pipes(&exit, &command_activity)?;
         process.stdout(stdout_writer).stderr(stderr_writer);
         let child = process.spawn()?;
         Ok((child, stdout, stderr))
@@ -833,6 +892,7 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
             *exit.spawn_error.lock().unwrap() = Some(error.to_string());
             *exit.finished_at_ms.lock().unwrap() = Some(now_ms());
             exit.state_version.fetch_add(1, Ordering::AcqRel);
+            exit.finish_result();
             notify_state_change(&exit);
             COMMAND_COMPLETED.fetch_add(1, Ordering::Relaxed);
             drop(command_activity);
@@ -849,12 +909,8 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
     let pid = child.id() as i64;
     let stdin = child.stdin.take();
     let waiter_exit = Arc::clone(&exit);
-    let command_timeout = kw_f64(kw, "timeout")
-        .filter(|value| *value > 0.0)
-        .map(Duration::from_secs_f64);
     std::thread::spawn(move || {
         let _command_activity = command_activity;
-        let deadline = command_timeout.map(|timeout| Instant::now() + timeout);
         loop {
             let signal_guard = waiter_exit.signal_guard.lock().unwrap();
             match child.try_wait() {
@@ -862,12 +918,12 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
                     *waiter_exit.signal.lock().unwrap() = result.signal();
                     *waiter_exit.code.lock().unwrap() = Some(result.code().unwrap_or(-1) as i64);
                     *waiter_exit.finished_at_ms.lock().unwrap() = Some(now_ms());
-                    let _ = waiter_exit
-                        .output_deadline
-                        .set(Instant::now() + output::DRAIN_TIMEOUT);
-                    waiter_exit.state_version.fetch_add(1, Ordering::AcqRel);
+                    let _ = waiter_exit.output_deadline.set(
+                        deadline.unwrap_or_else(|| Instant::now() + output::DEFAULT_DRAIN_TIMEOUT),
+                    );
+                    complete_component(&waiter_exit);
                     COMMAND_COMPLETED.fetch_add(1, Ordering::Relaxed);
-                    notify_state_change(&waiter_exit);
+                    waiter_exit.cond.notify_all();
                     break;
                 }
                 Ok(None) if deadline.is_some_and(|deadline| Instant::now() >= deadline) => {
@@ -882,12 +938,12 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
                     let code = result.and_then(|result| result.code()).unwrap_or(-1) as i64;
                     *waiter_exit.code.lock().unwrap() = Some(code);
                     *waiter_exit.finished_at_ms.lock().unwrap() = Some(now_ms());
-                    let _ = waiter_exit
-                        .output_deadline
-                        .set(Instant::now() + output::DRAIN_TIMEOUT);
-                    waiter_exit.state_version.fetch_add(1, Ordering::AcqRel);
+                    let _ = waiter_exit.output_deadline.set(
+                        deadline.unwrap_or_else(|| Instant::now() + output::DEFAULT_DRAIN_TIMEOUT),
+                    );
+                    complete_component(&waiter_exit);
                     COMMAND_COMPLETED.fetch_add(1, Ordering::Relaxed);
-                    notify_state_change(&waiter_exit);
+                    waiter_exit.cond.notify_all();
                     break;
                 }
                 Ok(None) => {
@@ -898,12 +954,12 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
                     *waiter_exit.spawn_error.lock().unwrap() = Some(error.to_string());
                     *waiter_exit.code.lock().unwrap() = Some(-1);
                     *waiter_exit.finished_at_ms.lock().unwrap() = Some(now_ms());
-                    let _ = waiter_exit
-                        .output_deadline
-                        .set(Instant::now() + output::DRAIN_TIMEOUT);
-                    waiter_exit.state_version.fetch_add(1, Ordering::AcqRel);
+                    let _ = waiter_exit.output_deadline.set(
+                        deadline.unwrap_or_else(|| Instant::now() + output::DEFAULT_DRAIN_TIMEOUT),
+                    );
+                    complete_component(&waiter_exit);
                     COMMAND_COMPLETED.fetch_add(1, Ordering::Relaxed);
-                    notify_state_change(&waiter_exit);
+                    waiter_exit.cond.notify_all();
                     break;
                 }
             }
@@ -914,7 +970,11 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
         .expect("pending command exists");
     record.pid = pid;
     record.started_at_ms = Some(now_ms());
-    record.stdin = stdin;
+    record.stdin = stdin.map(|pipe| {
+        Arc::new(CommandStdin {
+            pipe: Mutex::new(Some(pipe)),
+        })
+    });
     record.stdout = stdout;
     record.stderr = stderr;
     exit.state_version.fetch_add(1, Ordering::AcqRel);
@@ -929,55 +989,93 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
     ])
 }
 
-pub fn cmd_get(kw: &BTreeMap<String, Value>) -> Value {
+fn command_snapshot(kw: &BTreeMap<String, Value>) -> Option<CommandSnapshot> {
     let mut records = commands().lock().unwrap();
     cleanup_expired(&mut records);
-    let snapshot = resolve_key(&records, kw)
+    resolve_key(&records, kw)
         .and_then(|key| records.get(&key))
-        .map(CommandSnapshot::from);
-    drop(records);
-    match snapshot {
+        .map(CommandSnapshot::from)
+}
+
+pub fn cmd_get(kw: &BTreeMap<String, Value>) -> Value {
+    match command_snapshot(kw) {
         Some(record) if !kw.contains_key("command_id") => legacy_record_value(&record, true),
         Some(record) => record_value(&record, true),
         None => missing_command(kw),
     }
 }
 
+fn wait_result(exit: &ExitState, timeout: Option<Duration>) -> Result<bool, &'static str> {
+    // Process exit and both output streams share this caller's wait budget.
+    // Waiting never changes the command's execution/capture deadline.
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    if wait_exit(exit, timeout).is_none() {
+        return Ok(false);
+    }
+    let mut ready = exit
+        .result_ready
+        .lock()
+        .map_err(|_| "command result state is poisoned")?;
+    while !*ready {
+        ready = if let Some(deadline) = deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            exit.result_changed
+                .wait_timeout(ready, remaining)
+                .map_err(|_| "command result state is poisoned")?
+                .0
+        } else {
+            exit.result_changed
+                .wait(ready)
+                .map_err(|_| "command result state is poisoned")?
+        };
+    }
+    Ok(true)
+}
+
+fn command_exit(kw: &BTreeMap<String, Value>) -> Option<Arc<ExitState>> {
+    let mut records = commands().lock().unwrap();
+    cleanup_expired(&mut records);
+    resolve_key(&records, kw)
+        .and_then(|key| records.get(&key))
+        .map(|record| Arc::clone(&record.exit))
+}
+
+fn wait_error(kw: &BTreeMap<String, Value>, message: &'static str) -> Value {
+    match command_snapshot(kw) {
+        Some(record) => observation_error(&record, message, !kw.contains_key("command_id")),
+        None => missing_command(kw),
+    }
+}
+
 pub fn cmd_wait(kw: &BTreeMap<String, Value>) -> Value {
     let timeout = kw_f64(kw, "timeout").map(Duration::from_secs_f64);
-    let exit = {
-        let records = commands().lock().unwrap();
-        match resolve_key(&records, kw)
-            .and_then(|key| records.get(&key).map(|record| Arc::clone(&record.exit)))
-        {
-            Some(exit) => exit,
-            None => return missing_command(kw),
-        }
+    let Some(exit) = command_exit(kw) else {
+        return missing_command(kw);
     };
-    if wait_exit(&exit, timeout).is_none() {
-        return map_value(vec![
+    match wait_result(&exit, timeout) {
+        Ok(true) => cmd_get(kw),
+        Ok(false) => map_value(vec![
             ("status", Value::from("running")),
             ("error_code", Value::from("WAIT_TIMEOUT")),
             ("error_message", Value::from("command wait timed out")),
             ("error", nil()),
-        ]);
+        ]),
+        Err(message) => wait_error(kw, message),
     }
-    cmd_get(kw)
 }
 
 pub fn cmd_poll(kw: &BTreeMap<String, Value>) -> Value {
     let wait_timeout = kw_f64(kw, "wait_timeout").unwrap_or(0.0).max(0.0);
-    let exit = {
-        let records = commands().lock().unwrap();
-        match resolve_key(&records, kw)
-            .and_then(|key| records.get(&key).map(|record| Arc::clone(&record.exit)))
-        {
-            Some(exit) => exit,
-            None => return missing_command(kw),
-        }
+    let Some(exit) = command_exit(kw) else {
+        return missing_command(kw);
     };
-    let _ = wait_exit(&exit, Some(Duration::from_secs_f64(wait_timeout)));
-    cmd_get(kw)
+    match wait_result(&exit, Some(Duration::from_secs_f64(wait_timeout))) {
+        Ok(_) => cmd_get(kw),
+        Err(message) => wait_error(kw, message),
+    }
 }
 
 pub fn cmd_list(_kw: &BTreeMap<String, Value>) -> Value {
@@ -1063,9 +1161,14 @@ pub fn watch_snapshot(command_ids: &[String]) -> Vec<Value> {
         command_ids
             .iter()
             .map(|id| {
-                let record = records
-                    .get(id)
-                    .map(|record| (record.pid, Arc::clone(&record.exit)));
+                let record = records.get(id).map(|record| {
+                    (
+                        record.pid,
+                        Arc::clone(&record.exit),
+                        record.stdout.clone(),
+                        record.stderr.clone(),
+                    )
+                });
                 let expired = record.is_none() && is_expired(id);
                 (id.clone(), record, expired)
             })
@@ -1075,10 +1178,15 @@ pub fn watch_snapshot(command_ids: &[String]) -> Vec<Value> {
         .into_iter()
         .map(|(command_id, record, expired)| {
             match record {
-                Some((pid, state)) => match observe_exit(&state) {
+                Some((pid, state, stdout, stderr)) => match observe_exit(&state) {
                     Ok(exit) => map_value(vec![
                         ("command_id", Value::from(command_id)),
-                        ("status", Value::from(exit.status(pid))),
+                        (
+                            "status",
+                            Value::from(
+                                exit.status(pid, stdout.is_complete() && stderr.is_complete()),
+                            ),
+                        ),
                         ("state_version", Value::from(exit.state_version)),
                     ]),
                     Err(message) => map_value(vec![
@@ -1173,50 +1281,58 @@ pub fn cmd_kill(kw: &BTreeMap<String, Value>) -> Value {
 pub fn cmd_send_stdin(kw: &BTreeMap<String, Value>) -> Value {
     let data = kw_str(kw, "data").unwrap_or_default();
     let eof = kw_bool(kw, "eof").unwrap_or(false);
-    let mut records = commands().lock().unwrap();
-    let Some(key) = resolve_key(&records, kw) else {
-        return map_value(vec![
-            ("error_code", Value::from("COMMAND_NOT_FOUND")),
-            ("error", Value::from(not_found(kw))),
-        ]);
+    let failure = |code: &str, message: &str| {
+        map_value(vec![
+            ("error_code", Value::from(code)),
+            ("error", Value::from(message)),
+        ])
     };
-    let record = records.get_mut(&key).expect("resolved command exists");
-    if status(record) != "RUNNING" {
-        return map_value(vec![
-            ("error_code", Value::from("COMMAND_NOT_RUNNING")),
-            ("error", Value::from("CommandNotRunning")),
-        ]);
+    let command = {
+        let records = commands().lock().unwrap();
+        resolve_key(&records, kw)
+            .and_then(|key| records.get(&key))
+            .map(|record| (record.pid, Arc::clone(&record.exit), record.stdin.clone()))
+    };
+    let Some((pid, exit, input)) = command else {
+        return failure("COMMAND_NOT_FOUND", &not_found(kw));
+    };
+    let check_running = || match observe_exit(&exit) {
+        // Output can remain pending after the process exits. It does not make
+        // the process eligible for further stdin writes.
+        Ok(observed) if observed.status(pid, true) == "RUNNING" => Ok(()),
+        Ok(_) => Err(failure("COMMAND_NOT_RUNNING", "CommandNotRunning")),
+        Err(message) => Err(failure("COMMAND_STATE_UNAVAILABLE", message)),
+    };
+    if let Err(error) = check_running() {
+        return error;
     }
-    if !record.stdin_enabled {
-        return map_value(vec![
-            ("error_code", Value::from("STDIN_UNAVAILABLE")),
-            ("error", Value::from("StdinUnavailable")),
-        ]);
+    let Some(input) = input else {
+        return failure("STDIN_UNAVAILABLE", "StdinUnavailable");
+    };
+    // Serialize this command's writes and EOF only. A blocked pipe cannot hold
+    // the registry, process publication guard, or another command's input lock.
+    let mut pipe = match input.pipe.lock() {
+        Ok(pipe) => pipe,
+        Err(_) => return failure("STDIN_WRITE_FAILED", "command stdin state is poisoned"),
+    };
+    // The process may have exited while an earlier writer held the input lock.
+    if let Err(error) = check_running() {
+        return error;
     }
-    if eof && record.stdin_closed {
-        return map_value(vec![("error_code", nil()), ("error", nil())]);
+    if pipe.is_none() && !eof {
+        return failure("STDIN_UNAVAILABLE", "StdinUnavailable");
     }
-    match record.stdin.as_mut() {
-        None => map_value(vec![
-            ("error_code", Value::from("STDIN_UNAVAILABLE")),
-            ("error", Value::from("StdinUnavailable")),
-        ]),
-        Some(stdin) => {
-            if !data.is_empty() {
-                if let Err(error) = stdin.write_all(data.as_bytes()).and_then(|_| stdin.flush()) {
-                    return map_value(vec![
-                        ("error_code", Value::from("STDIN_WRITE_FAILED")),
-                        ("error", Value::from(error.to_string())),
-                    ]);
-                }
+    if let Some(stdin) = pipe.as_mut() {
+        if !data.is_empty() {
+            if let Err(error) = stdin.write_all(data.as_bytes()).and_then(|_| stdin.flush()) {
+                return failure("STDIN_WRITE_FAILED", &error.to_string());
             }
-            if eof {
-                record.stdin = None;
-                record.stdin_closed = true;
-            }
-            map_value(vec![("error_code", nil()), ("error", nil())])
         }
     }
+    if eof {
+        *pipe = None;
+    }
+    map_value(vec![("error_code", nil()), ("error", nil())])
 }
 
 #[cfg(test)]
@@ -1331,7 +1447,7 @@ mod tests {
                 state.killed.store(killed, Ordering::Release);
                 *state.spawn_error.lock().unwrap() = spawn_error;
             }
-            assert_eq!(observe_exit(&state).unwrap().status(42), expected);
+            assert_eq!(observe_exit(&state).unwrap().status(42, true), expected);
         }
     }
 
@@ -1474,6 +1590,11 @@ mod tests {
         ]));
         assert_eq!(field(&failed, "status").as_str(), Some("error"));
         assert!(field(&failed, "error").as_str().is_some());
+        let waited = cmd_wait(&BTreeMap::from([
+            ("command_id".into(), field(&failed, "command_id").clone()),
+            ("timeout".into(), Value::from(1)),
+        ]));
+        assert_eq!(field(&waited, "error_code").as_str(), Some("SPAWN_FAILED"));
         let missing = cmd_poll(&BTreeMap::from([(
             "pid".to_string(),
             Value::from(i64::MAX),

@@ -527,7 +527,10 @@ components:
         timeout:
           type: number
           minimum: 0
-          description: Execution timeout; omitted or zero disables it.
+          description: >-
+            Execution and output-capture budget in seconds, measured from command
+            launch. Omitted or zero disables the execution deadline; output capture
+            then lasts up to 600 seconds after process exit, completing early at EOF.
       required: []
       additionalProperties: false
     CommandIdentity:
@@ -580,7 +583,9 @@ components:
         timeout:
           type: number
           minimum: 0
-          description: Wait deadline only; timeout leaves the process running. Omission waits without a deadline.
+          description: >-
+            Wait budget for process exit and output capture. Expiry does not cancel
+            the command or capture; omission waits for the result without a wait deadline.
       required: []
       additionalProperties: false
       anyOf:
@@ -929,6 +934,13 @@ components:
       additionalProperties: false
     CommandRecord:
       type: object
+      description: >-
+        Recoverable commands remain RUNNING until the tracked process exits and
+        both output streams finish capture. Get returns immediately; wait and
+        poll respect their caller-specified wait deadlines. Capture shares the
+        original execution deadline, or lasts up to 600 seconds after process
+        exit when no execution timeout is configured. EOF completes capture
+        early. Result TTL and capacity eviction still apply.
       properties:
         command_id:
           type: string

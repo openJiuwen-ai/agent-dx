@@ -1,6 +1,7 @@
 //! Bounded capture owned by a fixed pool; completed results are immutable.
 
-use super::{output_limit, BoundedBuffer, COMMAND_RESULT_TRUNCATED};
+use super::super::activity::CommandActivityGuard;
+use super::{complete_component, output_limit, BoundedBuffer, ExitState, COMMAND_RESULT_TRUNCATED};
 use std::io::{self, PipeReader, PipeWriter, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_COLLECTORS: usize = 8;
 static ACTIVE_PIPES: AtomicUsize = AtomicUsize::new(0);
 static DRAIN_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
@@ -84,6 +85,40 @@ pub(super) struct Snapshot {
 }
 
 impl Reader {
+    pub(super) fn is_complete(&self) -> bool {
+        self.state.completed.get().is_some()
+    }
+
+    pub(super) fn wait_until(&self, deadline: Option<Instant>) -> Result<bool, &'static str> {
+        if self.is_complete() {
+            return Ok(true);
+        }
+        let mut guard = self
+            .state
+            .ready
+            .lock()
+            .map_err(|_| "command output state is poisoned")?;
+        while !self.is_complete() {
+            guard = if let Some(deadline) = deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                self.state
+                    .changed
+                    .wait_timeout(guard, remaining)
+                    .map_err(|_| "command output state is poisoned")?
+                    .0
+            } else {
+                self.state
+                    .changed
+                    .wait(guard)
+                    .map_err(|_| "command output state is poisoned")?
+            };
+        }
+        Ok(true)
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         self.state.retained_bytes.load(Ordering::Acquire)
     }
@@ -93,18 +128,8 @@ impl Reader {
         wait: bool,
         include_text: bool,
     ) -> Result<Snapshot, &'static str> {
-        if wait && self.state.completed.get().is_none() {
-            let guard = self
-                .state
-                .ready
-                .lock()
-                .map_err(|_| "command output state is poisoned")?;
-            drop(
-                self.state
-                    .changed
-                    .wait_while(guard, |_| self.state.completed.get().is_none())
-                    .map_err(|_| "command output state is poisoned")?,
-            );
+        if wait {
+            self.wait_until(None)?;
         }
         if let Some(completed) = self.state.completed.get() {
             return Ok(Snapshot {
@@ -152,11 +177,19 @@ pub(super) fn empty_reader(limit_name: &str) -> Reader {
 
 // Only the collector accesses the mutable buffer. Eviction drops the weak
 // reference's target, allowing the collector to discard the buffer next turn.
+#[derive(Clone)]
+struct Completion {
+    exit: Weak<ExitState>,
+    // Pending output is still command activity, including after the shell exits.
+    _activity: Arc<CommandActivityGuard>,
+}
+
 struct PendingPipe {
     pipe: PipeReader,
     state: Weak<CaptureState>,
     buffer: Option<BoundedBuffer>,
     deadline: Arc<OnceLock<Instant>>,
+    completion: Option<Completion>,
 }
 
 impl Drop for PendingPipe {
@@ -191,6 +224,7 @@ impl Collector {
         &self,
         limit: usize,
         deadline: Arc<OnceLock<Instant>>,
+        completion: Option<Completion>,
     ) -> io::Result<(Reader, PipeWriter)> {
         let (pipe, writer) = io::pipe()?;
         // SAFETY: pipe owns this descriptor for both calls. Only the read end
@@ -213,6 +247,7 @@ impl Collector {
                 state: Arc::downgrade(&reader.state),
                 buffer: Some(new_buffer(limit)),
                 deadline,
+                completion,
             }))
             .map_err(|_| io::Error::other("command output collector stopped"))?;
         match self.wake.send(&[1]) {
@@ -234,7 +269,8 @@ impl Drop for Collector {
 }
 
 pub(super) fn capture_pipes(
-    deadline: Arc<OnceLock<Instant>>,
+    exit: &Arc<ExitState>,
+    activity: &Arc<CommandActivityGuard>,
 ) -> io::Result<(Reader, Reader, PipeWriter, PipeWriter)> {
     static COLLECTORS: OnceLock<io::Result<Vec<Collector>>> = OnceLock::new();
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -249,12 +285,20 @@ pub(super) fn capture_pipes(
         .map_err(|error| io::Error::other(error.to_string()))?;
     // Keep a command's streams together and distribute commands over the pool.
     let collector = &collectors[NEXT.fetch_add(1, Ordering::Relaxed) % collectors.len()];
+    let completion = Completion {
+        exit: Arc::downgrade(exit),
+        _activity: Arc::clone(activity),
+    };
     let (stdout, stdout_writer) = collector.capture_pipe(
         output_limit("EXECD_COMMAND_STDOUT_LIMIT_BYTES"),
-        Arc::clone(&deadline),
+        Arc::clone(&exit.output_deadline),
+        Some(completion.clone()),
     )?;
-    let (stderr, stderr_writer) =
-        collector.capture_pipe(output_limit("EXECD_COMMAND_STDERR_LIMIT_BYTES"), deadline)?;
+    let (stderr, stderr_writer) = collector.capture_pipe(
+        output_limit("EXECD_COMMAND_STDERR_LIMIT_BYTES"),
+        Arc::clone(&exit.output_deadline),
+        Some(completion),
+    )?;
     Ok((stdout, stderr, stdout_writer, stderr_writer))
 }
 
@@ -263,6 +307,7 @@ impl PendingPipe {
         let Some(mut buffer) = self.buffer.take() else {
             return;
         };
+        let completion = self.completion.take();
         let Some(state) = self.state.upgrade() else {
             return;
         };
@@ -280,14 +325,24 @@ impl PendingPipe {
             COMMAND_RESULT_TRUNCATED.fetch_add(1, Ordering::Relaxed);
         }
         state.publish_progress(&buffer);
+        let exit = completion
+            .as_ref()
+            .and_then(|completion| completion.exit.upgrade());
         // Move the buffer without copying. Readers take this mutex only to
         // enter the completion wait; completed queries never acquire it.
-        let _guard = state.ready.lock().ok();
-        let _ = state.completed.set(CompletedOutput {
-            buffer,
-            end: reason,
-        });
-        state.changed.notify_all();
+        {
+            let _guard = state.ready.lock().ok();
+            let _ = state.completed.set(CompletedOutput {
+                buffer,
+                end: reason,
+            });
+            // Publish output before its version, then release result waiters.
+            // A collector never takes a command publication or registry lock.
+            if let Some(exit) = &exit {
+                complete_component(exit);
+            }
+            state.changed.notify_all();
+        }
     }
 
     fn expire(&mut self) {
@@ -296,16 +351,24 @@ impl PendingPipe {
         }
         if self.state.strong_count() == 0 {
             self.buffer = None;
+            self.completion = None;
         } else if self.deadline.get().is_some_and(|at| Instant::now() >= *at) {
+            // Retain bytes already queued when the deadline is observed.
+            // One bounded, nonblocking batch cannot wait for a live writer.
+            self.read_available();
             self.finish(EndReason::Deadline);
         }
     }
 
     fn read_ready(&mut self) -> bool {
+        self.expire();
+        self.read_available()
+    }
+
+    fn read_available(&mut self) -> bool {
         let mut chunk = [0u8; 65536];
         // Bound work per pipe while amortizing poll and progress publication.
         for _ in 0..32 {
-            self.expire();
             match self.pipe.read(&mut chunk) {
                 Ok(0) => {
                     self.finish(EndReason::Eof);

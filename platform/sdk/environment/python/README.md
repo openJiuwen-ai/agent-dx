@@ -901,17 +901,27 @@ Environment variables. `CommandResult.truncated`, `stdout_truncated`, and
 redirect it to a file and download that file. Increasing the stream limits retains
 the independent command-registry memory budget.
 
-After a recoverable command exits, Execd drains stdout/stderr together for at
-most five seconds, completing earlier at EOF. Repeated reads return the same
-captured result and do not restart this interval. Descendants keeping a pipe
-open do not turn a successful command into a wait/transport error. A stream
-that has not reached EOF at the deadline is marked truncated; its process exit
-code and signal are preserved.
+Recoverable commands share their execution timeout with stdout/stderr capture:
+if the tracked process exits early, capture uses the remaining time from the
+original launch deadline. With no execution timeout, capture continues for up
+to 600 seconds after the tracked process exits. Both streams complete early at
+EOF. Repeated reads do not restart these budgets.
 
-Output written after that deadline is discarded from the command result. If a
-caller needs a background child's later output, keep the tracked shell alive
-with `wait`, or redirect the output to a file and download it. The deadline does
-not terminate the background child.
+While output is pending, `poll()` returns `RUNNING` promptly and `wait(timeout)`
+respects its own wait deadline. A shorter wait returns `WAIT_TIMEOUT` without
+stopping the command or discarding its remaining output. Once capture ends,
+repeated reads return the same captured result. A stream that has not reached
+EOF at the capture deadline is marked truncated; the process exit code and
+signal are preserved. Existing result TTL and capacity limits still apply;
+eviction wakes pending waits and releases their output budget for other commands.
+
+Output written after the capture deadline is discarded from the command result.
+To retain output beyond that budget, redirect it to a file and download it.
+The capture deadline does not terminate a background child that outlives the
+tracked process. The `run()` and `wait()` call signatures are unchanged. Use SDK
+0.1.0rc18 or later for foreground runs: after the local execution deadline it
+allows one normal observation interval to retrieve a result still being
+published. This does not renew the execution or output-capture budget.
 
 `CommandResult.output_complete` reports whether both streams reached EOF;
 output size limits can still make `truncated=True` when `output_complete=True`.

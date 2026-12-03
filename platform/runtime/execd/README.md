@@ -30,15 +30,35 @@ not have fixed ADX request schemas.
 `process.wait` reports an expired wait deadline as HTTP 200 with `status=running`
 and `error_code=WAIT_TIMEOUT`; it does not stop the command. `process.kill`
 returns HTTP 200 with `killed=false` for a missing or already exited command.
-An actual signal failure remains an error.
+An actual signal failure remains an error. `process.send_stdin` requires the
+tracked process to be running, even while its output is still being collected.
+Writes and EOF are serialized per command; a blocked stdin pipe does not hold
+the command-registry lock or prevent other commands from being queried or killed.
 
-Recoverable commands share one five-second stdout/stderr drain deadline,
-starting when Execd observes the tracked process exit. `process.get`,
-`process.wait`, and `process.poll` wait only for the remainder of that deadline;
-repeated or concurrent requests do not restart it. EOF completes capture early.
+Recoverable commands use one execution budget for the tracked process and
+stdout/stderr capture. With a positive `process.start` timeout, capture ends at
+the original execution deadline, measured from command launch. Without an
+execution deadline, capture may continue for up to 600 seconds after Execd
+observes the tracked process exit. EOF completes capture early. Repeated or
+concurrent requests do not restart either budget. At the deadline, collectors
+make one final bounded, nonblocking read pass to retain queued bytes before
+freezing the result.
+
+`process.get` returns immediately. Until the tracked process exits and both
+streams finish capture, get/list/poll/watch report `RUNNING`; exit fields remain
+unset in result snapshots. `process.wait(timeout)` and `process.poll(wait_timeout)`
+spend their caller-specified wait budget across process exit and output capture.
+An expired wait does not stop capture. Collecting output remains command activity
+so an idle policy does not suspend a command while its result is pending.
+
 Each stream's retained prefix, byte counts and completion reason are frozen when
 capture ends, even if descendants continue writing. The process exit code and
 signal remain authoritative: incomplete capture does not create a command error.
+Existing result TTL and capacity eviction can still release the record and its
+capture buffers before the output deadline. Eviction wakes pending wait/poll
+requests so they can report the missing or expired record. These waits retain
+only completion state, allowing collectors to release evicted output buffers on
+the next maintenance pass.
 
 `output_complete` means both streams reached EOF normally. It is independent of
 the output size limits: a complete stream can still have a truncated retained
@@ -66,11 +86,13 @@ and `command_output_read_error_total`; both counters count streams, not requests
 The drain deadline does not kill background descendants. `process.kill` still
 returns `ALREADY_EXITED` after the tracked shell exits; it does not signal a
 possibly reused process group. Pipe resources are reclaimed when the remaining
-writers exit or close/redirect stdout and stderr. Callers that need to capture
-background output beyond five seconds should keep the tracked shell alive with
-`wait`, or write that output to a file and retrieve it separately. A server
-upgrade preserves existing SDK parsing and result-limit configuration, but late
-output no longer appears in subsequent result reads.
+writers exit or close/redirect stdout and stderr. To retain output beyond the
+execution budget or the 600-second fallback, redirect it to a file and retrieve
+it separately. Output after capture ends does not appear in subsequent result
+reads. Background handles use the existing pending and terminal states. SDK
+0.1.0rc18 also allows a bounded final observation when a foreground run reaches
+its local deadline, so result publication can finish without extending execution
+or capture.
 
 `/commands/watch` replays the current state immediately for each subscription,
 including a repeated subscription to an already completed command. Later state

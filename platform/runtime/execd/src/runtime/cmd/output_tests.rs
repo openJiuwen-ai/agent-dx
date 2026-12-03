@@ -18,17 +18,21 @@ struct CommandFixture {
 }
 
 impl CommandFixture {
-    fn start(script: &str) -> Self {
+    fn start(script: &str, timeout: Option<f64>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = format!(
             "output-regression-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        let started = cmd_start(&BTreeMap::from([
+        let mut request = BTreeMap::from([
             ("command_id".into(), Value::from(id.clone())),
             ("command".into(), Value::from(script)),
-        ]));
+        ]);
+        if let Some(timeout) = timeout {
+            request.insert("timeout".into(), Value::from(timeout));
+        }
+        let started = cmd_start(&request);
         assert!(field(&started, "error").is_nil(), "{started:?}");
         Self {
             id,
@@ -57,59 +61,83 @@ impl Drop for CommandFixture {
 }
 
 #[test]
-fn output_deadline_is_shared_by_streams_queries_and_pid_clients() {
-    let command = CommandFixture::start("printf out; printf err >&2; sleep 30 &");
-    command.exited();
+fn output_uses_remaining_execution_budget_without_blocking_queries() {
     let started = Instant::now();
-    let lookup = command.lookup();
-    let waiter = std::thread::spawn(move || cmd_get(&lookup));
-    let other = CommandFixture::start("printf fast; sleep 30 >/dev/null 2>&1 &");
-    other.exited();
-    let other_started = Instant::now();
-    let other_result = cmd_get(&other.lookup());
-    assert!(other_started.elapsed() < Duration::from_millis(500));
-    assert_eq!(field(&other_result, "stdout").as_str(), Some("fast"));
-    let result = waiter.join().unwrap();
-    assert!(
-        started.elapsed() < Duration::from_secs(7),
-        "two streams must share one five-second deadline: {:?}",
-        started.elapsed()
+    let command = CommandFixture::start(
+        "printf out; printf err >&2; sleep 0.3; sleep 30 &",
+        Some(1.0),
     );
+    command.exited();
+    let query_started = Instant::now();
+    let pending = cmd_get(&command.lookup());
+    assert!(query_started.elapsed() < Duration::from_millis(200));
+    assert_eq!(field(&pending, "status").as_str(), Some("RUNNING"));
+    assert!(field(&pending, "exit_code").is_nil());
+    assert!(field(&pending, "finished_at_ms").is_nil());
+    let before = watch_snapshot(std::slice::from_ref(&command.id));
+    assert_eq!(field(&before[0], "status").as_str(), Some("RUNNING"));
+
+    let mut lookup = command.lookup();
+    lookup.insert("timeout".into(), Value::from(0.05));
+    let waited = Instant::now();
+    assert_eq!(
+        field(&cmd_wait(&lookup), "error_code").as_str(),
+        Some("WAIT_TIMEOUT")
+    );
+    let legacy = cmd_poll(&BTreeMap::from([
+        ("pid".into(), Value::from(command.pgid)),
+        ("wait_timeout".into(), Value::from(0.05)),
+    ]));
+    assert!(waited.elapsed() < Duration::from_millis(300));
+    assert_eq!(field(&legacy, "status").as_str(), Some("running"));
+    assert!(field(&legacy, "exit_code").is_nil());
+
+    lookup.insert("timeout".into(), Value::from(3.0));
+    let result = cmd_wait(&lookup);
+    assert!(
+        started.elapsed() < Duration::from_millis(1250),
+        "budget restarted after exit"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(900));
     assert_eq!(field(&result, "status").as_str(), Some("SUCCEEDED"));
     assert_eq!(field(&result, "exit_code").as_i64(), Some(0));
     assert_eq!(field(&result, "stdout").as_str(), Some("out"));
     assert_eq!(field(&result, "stderr").as_str(), Some("err"));
     assert_eq!(field(&result, "output_complete").as_bool(), Some(false));
-    assert_eq!(
-        field(&result, "stdout_end_reason").as_str(),
-        Some("deadline")
-    );
-    assert_eq!(
-        field(&result, "stderr_end_reason").as_str(),
-        Some("deadline")
-    );
+    for stream in ["stdout", "stderr"] {
+        assert_eq!(
+            field(&result, &format!("{stream}_end_reason")).as_str(),
+            Some("deadline")
+        );
+    }
     assert_eq!(field(&result, "truncated").as_bool(), Some(true));
     assert!(field(&result, "error_code").is_nil());
-    let started = Instant::now();
+    let after = watch_snapshot(std::slice::from_ref(&command.id));
+    assert_eq!(field(&after[0], "status").as_str(), Some("SUCCEEDED"));
+    assert!(
+        field(&after[0], "state_version").as_u64() > field(&before[0], "state_version").as_u64()
+    );
     for _ in 0..3 {
         assert_eq!(cmd_get(&command.lookup()), result);
     }
     let legacy = cmd_poll(&BTreeMap::from([("pid".into(), Value::from(command.pgid))]));
     assert_eq!(field(&legacy, "status").as_str(), Some("done"));
     assert_eq!(field(&legacy, "stdout").as_str(), Some("out"));
-    assert!(started.elapsed() < Duration::from_millis(500));
 }
 
 #[test]
 fn output_finalizes_without_queries_and_late_writes_do_not_mutate_result() {
     let marker = tempfile::tempdir().unwrap();
     let path = marker.path().join("writer-alive");
-    let command = CommandFixture::start(&format!(
-        "printf before; (sleep 6; printf late; printf lateerr >&2; touch '{}'; sleep 24) &",
-        path.display()
-    ));
+    let command = CommandFixture::start(
+        &format!(
+            "printf before; (sleep 0.5; printf late; printf lateerr >&2; touch '{}'; sleep 30) &",
+            path.display()
+        ),
+        Some(0.2),
+    );
     command.exited();
-    let deadline = Instant::now() + Duration::from_secs(9);
+    let deadline = Instant::now() + Duration::from_secs(3);
     while !path.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -119,7 +147,7 @@ fn output_finalizes_without_queries_and_late_writes_do_not_mutate_result() {
     );
     let started = Instant::now();
     let result = cmd_get(&command.lookup());
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() < Duration::from_millis(200));
     assert_eq!(field(&result, "stdout").as_str(), Some("before"));
     assert_eq!(field(&result, "stderr").as_str(), Some(""));
     assert_eq!(field(&result, "stdout_total_bytes").as_u64(), Some(6));
@@ -128,25 +156,55 @@ fn output_finalizes_without_queries_and_late_writes_do_not_mutate_result() {
 }
 
 #[test]
-fn output_collects_tail_before_eof_and_preserves_nonzero_exit() {
-    let command = CommandFixture::start(
-        "printf head; sleep 30 >/dev/null 2>&1 & (sleep 0.2; printf tail; printf err >&2) & exit 17",
+fn output_preserves_tail_after_five_seconds_with_finite_and_unlimited_execution() {
+    let commands = [Some(12.0), None].map(|timeout| {
+        CommandFixture::start(
+        "printf head; sleep 30 >/dev/null 2>&1 & (sleep 6; printf tail; printf err >&2) & exit 17",
+        timeout,
+    )
+    });
+    for command in &commands {
+        command.exited();
+    }
+    let exit = Arc::clone(
+        &super::commands()
+            .lock()
+            .unwrap()
+            .get(&commands[1].id)
+            .unwrap()
+            .exit,
     );
-    command.exited();
-    let result = cmd_wait(&command.lookup());
-    assert_eq!(field(&result, "status").as_str(), Some("FAILED"));
-    assert_eq!(field(&result, "exit_code").as_i64(), Some(17));
-    assert_eq!(field(&result, "stdout").as_str(), Some("headtail"));
-    assert_eq!(field(&result, "stderr").as_str(), Some("err"));
-    assert_eq!(field(&result, "output_complete").as_bool(), Some(true));
-    assert_eq!(field(&result, "truncated").as_bool(), Some(false));
+    let remaining = exit
+        .output_deadline
+        .get()
+        .unwrap()
+        .saturating_duration_since(Instant::now());
+    assert!(remaining > Duration::from_secs(599) && remaining <= Duration::from_secs(600));
+    let started = Instant::now();
+    for command in &commands {
+        let mut lookup = command.lookup();
+        lookup.insert("timeout".into(), Value::from(10.0));
+        let result = cmd_wait(&lookup);
+        assert_eq!(field(&result, "status").as_str(), Some("FAILED"));
+        assert_eq!(field(&result, "exit_code").as_i64(), Some(17));
+        assert_eq!(field(&result, "stdout").as_str(), Some("headtail"));
+        assert_eq!(field(&result, "stderr").as_str(), Some("err"));
+        assert_eq!(field(&result, "output_complete").as_bool(), Some(true));
+        assert_eq!(field(&result, "truncated").as_bool(), Some(false));
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "EOF must complete before the budget expires"
+    );
 }
 
 #[test]
 fn output_distinguishes_single_held_pipe_from_eof() {
-    let command = CommandFixture::start("printf out; sleep 30 2>/dev/null &");
+    let command = CommandFixture::start("printf out; sleep 30 2>/dev/null &", Some(0.2));
     command.exited();
-    let result = cmd_get(&command.lookup());
+    let mut lookup = command.lookup();
+    lookup.insert("timeout".into(), Value::from(2.0));
+    let result = cmd_wait(&lookup);
     assert_eq!(
         field(&result, "stdout_end_reason").as_str(),
         Some("deadline")
