@@ -167,8 +167,17 @@ impl Rig {
         Self::new_with_shards(1).await
     }
     async fn new_with_shards(shards: usize) -> Self {
+        Self::with_redis_timeout(shards, common::Redis::COMMAND_TIMEOUT).await
+    }
+
+    async fn with_redis_timeout(shards: usize, timeout: Duration) -> Self {
         let redis = common::Redis::new().await;
-        let session = redis.store().await.begin(shards).await.unwrap();
+        let session = redis
+            .store_with_timeout(timeout)
+            .await
+            .begin(shards)
+            .await
+            .unwrap();
         let rpc = CoordinatorRpc::with_heartbeat_timeout(
             session.clone(),
             Placement::Pack,
@@ -1614,7 +1623,7 @@ async fn concurrent_local_claims_share_bounded_redis_commits() {
 #[tokio::test]
 #[ignore = "requires real Redis and generated mTLS certificates"]
 async fn claim_rpc_auth_session_directory_and_real_delayed_redis_write() {
-    let mut rig = Rig::new().await;
+    let mut rig = Rig::with_redis_timeout(1, Duration::from_millis(300)).await;
     let claim = pb::ClaimEnvironmentRequest {
         create_deadline_unix_millis: 0,
         request_id: String::new(),
@@ -1707,7 +1716,7 @@ async fn claim_rpc_auth_session_directory_and_real_delayed_redis_write() {
 #[tokio::test]
 #[ignore = "requires real Redis and generated mTLS certificates"]
 async fn abandoned_unknown_claim_is_retried_and_shared_hold_converges() {
-    let mut rig = Rig::new().await;
+    let mut rig = Rig::with_redis_timeout(1, Duration::from_millis(300)).await;
     let mut control = redis::Client::open(rig._redis.url.as_str())
         .unwrap()
         .get_multiplexed_async_connection()

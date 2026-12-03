@@ -214,7 +214,12 @@ async fn publication_overflow_recovers_during_continuous_writes_and_again_after_
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn publication_resolves_a_timed_out_write_before_publishing_its_repair() {
     let mut rig = common::Redis::new().await;
-    let session = rig.store().await.begin(1).await.unwrap();
+    let session = rig
+        .store_with_timeout(Duration::from_millis(300))
+        .await
+        .begin(1)
+        .await
+        .unwrap();
     register(&session, "node").await;
     let publisher = RoutePublisher::new(session.clone(), Peers::network());
     publisher.refresh().await.unwrap();
