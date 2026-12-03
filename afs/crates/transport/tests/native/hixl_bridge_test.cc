@@ -33,6 +33,8 @@ size_t registrations = 0;
 bool retain_failed_start = false;
 bool relay_mode = false;
 bool fabric_mode = false;
+bool fail_host_initialize = false;
+bool fail_host_connect = false;
 const char *expected_fabric_options = nullptr;
 uint32_t fabric_open_status = hixl::SUCCESS;
 size_t fabric_opens = 0;
@@ -324,7 +326,7 @@ Status Hixl::Initialize(const AscendString &, const std::map<AscendString, Ascen
         assert(std::string(global->second.GetString()) == expected);
         device_roce = true;
     }
-    return SUCCESS;
+    return fail_host_initialize ? FAILED : SUCCESS;
 }
 void Hixl::Finalize() {
     assert(fabric_allocations.empty() && fabric_registrations.empty());
@@ -369,7 +371,7 @@ Status Hixl::Connect(const AscendString &peer, int32_t) {
         if (fabric_throw_connect) { throw std::runtime_error("uncertain Fabric connection"); }
         return fabric_connect_status;
     }
-    return SUCCESS;
+    return fail_host_connect ? TIMEOUT : SUCCESS;
 }
 Status Hixl::Disconnect(const AscendString &peer, int32_t) {
     if (fabric_mode) {
@@ -817,6 +819,28 @@ int main(int argc, char **argv) {
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
             relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, &actual_domain, &runtime, error, sizeof(error));
     };
+    if (scenario == "roce-initialize-failure" || scenario == "roce-pool-initialize-failure") {
+        fail_host_initialize = true;
+        assert(start() == hixl::FAILED);
+        assert(runtime == nullptr && registrations == 0 && acl_finalize_calls == 1);
+        assert(std::string(error) == (relay_mode ? "HIXL Initialize failed" :
+            "HIXL roce:device Initialize failed; check CANN/HIXL CS kernel package and deployment"));
+        return 0;
+    }
+    if (scenario == "roce-connect-failure" || scenario == "roce-pool-connect-failure") {
+        assert(start() == hixl::SUCCESS);
+        const char *peer = "127.0.0.1:7921";
+        fail_host_connect = true;
+        assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == hixl::TIMEOUT);
+        assert(std::string(error) == (relay_mode ? "HIXL Connect failed" :
+            "HIXL roce:device Connect failed; check peer NPU link and device address family"));
+        fail_host_connect = false;
+        assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == hixl::SUCCESS);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+        afs_hixl_destroy(runtime);
+        assert(allocations == 0);
+        return 0;
+    }
     if (scenario == "roce-rejects-fabric-sdk-options") {
         const auto unset = AFS_HIXL_FABRIC_OPTION_UNSET;
         const afs_hixl_fabric_options_t tuning{unset, unset, unset, 0, unset};
