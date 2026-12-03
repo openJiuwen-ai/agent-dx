@@ -1,21 +1,24 @@
 """SDK + real Execd HTTP regressions, without Gateway, sandboxd or gVisor.
 
 Set ADX_EXECD_BIN to a Linux Execd executable. The fixture supplies Execd's
-X-Auth header and maps /direct/{environment}/invoke to /invoke. SDK request
+X-Auth header and adapts the Gateway HTTP/watch envelopes to Execd. SDK request
 budgets, result decoding and command APIs run unchanged. Also runnable with
 the previous SDK on PYTHONPATH to verify server-first upgrades.
 """
 import asyncio
+import json
 import logging
 import os
 import signal
 import socket
 import subprocess
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
 import pytest
+import websockets.asyncio.client as ws_client
 from adx_environment._transport import EnvironmentClient
 from adx_environment.commands import Commands
 from adx_environment.types import CommandStatus, ConnectionConfig
@@ -33,6 +36,27 @@ class ExecdTransport(httpx.HTTPTransport):
         return super().handle_request(request)
 
 
+class ExecdWatch:
+    """Translate Gateway watch envelopes; all command states come from Execd."""
+
+    def __init__(self, websocket):
+        self.websocket = websocket
+        self.ready = False
+
+    async def send(self, message):
+        frame = json.loads(message)
+        await self.websocket.send(json.dumps({
+            "op": frame["op"], "commandIds": [item["commandId"] for item in frame["commands"]],
+        }))
+
+    async def recv(self):
+        if not self.ready:
+            self.ready = True
+            return json.dumps({"op": "ready", "protocolVersion": 1, "capabilities": ["multiplexed-command-watch"]})
+        frame = json.loads(await self.websocket.recv())
+        return json.dumps({**frame, "environmentId": "output-regression"})
+
+
 class Runtime:
     """Own the test daemon and its still-live command process groups."""
 
@@ -42,17 +66,16 @@ class Runtime:
         self.groups = []
         self.commands = Commands(client, "output-regression")
 
-    def start(self, script):
-        handle = self.commands.run(script, background=True)
+    def start(self, script, timeout=None):
+        handle = self.commands.run(script, background=True, timeout=timeout)
         self.groups.append(handle.pid)
         return handle
 
     def exited(self, handle):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            for info in self.commands.list():
-                if info.id == handle.id and not info.running:
-                    return
+            if not Path(f"/proc/{handle.pid}").exists():
+                return
             time.sleep(0.02)
         pytest.fail("command did not exit")
 
@@ -83,6 +106,14 @@ def execd_runtime(tmp_path, monkeypatch, request):
         "ADX_OWNERSHIP_GENERATION": "1",
     }
     config.update(getattr(request, "param", {}))
+    connect = ws_client.connect
+
+    @asynccontextmanager
+    async def watch_connect(uri, **kwargs):
+        async with connect(uri.replace("/api/environment/v1/commands/watch", "/commands/watch"), **kwargs) as websocket:
+            yield ExecdWatch(websocket)
+
+    monkeypatch.setattr(ws_client, "connect", watch_connect)
     with (tmp_path / "execd.log").open("wb") as log:
         process = subprocess.Popen(
             [str(Path(os.environ["ADX_EXECD_BIN"]).resolve())],
@@ -116,12 +147,18 @@ def execd_runtime(tmp_path, monkeypatch, request):
 
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_inherited_pipes_return_through_sdk_with_original_read_budget(runtime, asynchronous):
-    handle = runtime.start("printf retained; printf err >&2; sleep 30 &")
+    handle = runtime.start("printf retained; printf err >&2; sleep 30 &", timeout=1)
     runtime.exited(handle)
+    assert runtime.http.get(f"{runtime.origin}/control/v1/status").json()["active_commands"] == 1
     started = time.monotonic()
-    result = asyncio.run(handle.wait_async(30)) if asynchronous else handle.wait(30)
+    assert handle.poll() == CommandStatus.RUNNING
+    pending = asyncio.run(handle.wait_async(0.1)) if asynchronous else handle.wait(0.1)
+    assert time.monotonic() - started < 0.5
+    assert pending.status == CommandStatus.RUNNING and pending.error_code == "WAIT_TIMEOUT"
+    assert pending.exit_code is None
+    result = asyncio.run(handle.wait_async(3)) if asynchronous else handle.wait(3)
     first_elapsed = time.monotonic() - started
-    assert first_elapsed < 7
+    assert first_elapsed < 2
     assert result.status == CommandStatus.SUCCEEDED and result.exit_code == 0
     assert result.stdout == "retained" and result.stderr == "err"
     assert result.truncated and result.error_code is None
@@ -133,7 +170,37 @@ def test_inherited_pipes_return_through_sdk_with_original_read_budget(runtime, a
         assert handle.wait(10) == result
     repeated_elapsed = time.monotonic() - started
     assert repeated_elapsed < 1
+    assert runtime.http.get(f"{runtime.origin}/control/v1/status").json()["active_commands"] == 0
     LOGGER.info("SDK %s: first=%.3fs, three repeated reads=%.3fs", asynchronous, first_elapsed, repeated_elapsed)
+
+
+@pytest.mark.parametrize("timeout", [12, None])
+def test_sdk_retains_output_beyond_five_seconds(runtime, timeout):
+    handle = runtime.start(
+        "printf head; sleep 30 >/dev/null 2>&1 & (sleep 6; printf tail; printf err >&2) &",
+        timeout=timeout,
+    )
+    runtime.exited(handle)
+    started = time.monotonic()
+    result = handle.wait(10)
+    assert time.monotonic() - started < 8
+    assert result.status == CommandStatus.SUCCEEDED and result.exit_code == 0
+    assert result.stdout == "headtail" and result.stderr == "err"
+    assert not result.truncated
+
+
+def test_foreground_returns_terminal_at_capture_deadline(runtime, tmp_path):
+    marker = tmp_path / "pgid"
+    script = f"printf retained; printf '%s' $$ > '{marker}'; sleep 120 &"
+    started = time.monotonic()
+    try:
+        result = runtime.commands.run(script, timeout=31)
+    finally:
+        if marker.exists():
+            runtime.groups.append(int(marker.read_text()))
+    assert result.status == CommandStatus.SUCCEEDED and result.exit_code == 0
+    assert result.stdout == "retained" and result.truncated
+    LOGGER.info("Foreground result observed after %.3fs", time.monotonic() - started)
 
 
 @pytest.mark.parametrize("runtime", [{

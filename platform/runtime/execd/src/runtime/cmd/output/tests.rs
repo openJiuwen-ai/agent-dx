@@ -6,7 +6,7 @@ use std::os::fd::OwnedFd;
 fn eof_and_size_truncation_are_independent() {
     let collector = Collector::new(0).unwrap();
     let (reader, mut writer) = collector
-        .capture_pipe(4, Arc::new(OnceLock::new()))
+        .capture_pipe(4, Arc::new(OnceLock::new()), None)
         .unwrap();
     writer.write_all(b"abcdefgh").unwrap();
     drop(writer);
@@ -31,6 +31,7 @@ fn read_error_is_not_reported_as_eof() {
         state: Arc::downgrade(&reader.state),
         buffer: Some(new_buffer(1024)),
         deadline: Arc::new(OnceLock::new()),
+        completion: None,
     };
     assert!(!pending.read_ready());
     let result = reader.snapshot(false, true).unwrap();
@@ -42,10 +43,10 @@ fn read_error_is_not_reported_as_eof() {
 fn queries_do_not_block_collection_or_completed_results() {
     let collector = Collector::new(0).unwrap();
     let (a, _writer_a) = collector
-        .capture_pipe(1 << 20, Arc::new(OnceLock::new()))
+        .capture_pipe(1 << 20, Arc::new(OnceLock::new()), None)
         .unwrap();
     let (b, mut writer_b) = collector
-        .capture_pipe(1 << 20, Arc::new(OnceLock::new()))
+        .capture_pipe(1 << 20, Arc::new(OnceLock::new()), None)
         .unwrap();
     let held = a.state.ready.lock().unwrap();
     let writer = std::thread::spawn(move || writer_b.write_all(&vec![0xff; 1 << 20]).unwrap());
@@ -80,7 +81,7 @@ fn registration_makes_the_collector_wakeup_readable() {
     let (sender, receiver) = mpsc::channel();
     let collector = Collector { sender, wake };
     let (_reader, _writer) = collector
-        .capture_pipe(32, Arc::new(OnceLock::new()))
+        .capture_pipe(32, Arc::new(OnceLock::new()), None)
         .unwrap();
     let mut descriptor = libc::pollfd {
         fd: listener.as_raw_fd(),

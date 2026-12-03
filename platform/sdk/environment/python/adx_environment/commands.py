@@ -746,10 +746,11 @@ class Commands:
                     if error.status_code != 400 or error.payload.get("error_code") != "COMMAND_NOT_RUNNING":
                         raise
                     # EXECD may reach its execution deadline before the local
-                    # wait expires. Return that authoritative terminal result.
-                    return handle.wait(0)
+                    # wait expires. Allow one normal observation interval for
+                    # result publication without renewing the execution budget.
+                    return handle.wait(_POLL_INTERVAL)
                 if not killed:
-                    return handle.wait(0)
+                    return handle.wait(_POLL_INTERVAL)
                 return CommandResult(
                     "",
                     f"Command timed out after {timeout} seconds",
