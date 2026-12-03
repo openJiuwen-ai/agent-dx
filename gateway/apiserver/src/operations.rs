@@ -350,14 +350,13 @@ impl Operations {
             return Ok(Value::Null);
         }
         // A quota-terminated record already carries the requested terminal
-        // state; replaying the stop is neither possible nor required.
-        if termination.is_some()
-            && record.state == pb::EnvironmentState::Failed as i32
-            && record
-                .failure
-                .as_ref()
-                .is_some_and(|failure| quota_failure(failure))
-        {
+        // state; replaying the stop is neither possible nor required. The
+        // record is only replayable after cleanup released every hold and
+        // dropped its checkpoint: a failed cleanup must fall through to the
+        // node so it can retry instead of masking resources_held/checkpoint
+        // behind an idempotent 200.
+        if termination.is_some() && replayable_termination(record) {
+            validate_termination(record)?;
             return termination_result(id, record);
         }
         // The caller fences every strict stop with the worker generation. Only
@@ -736,9 +735,32 @@ fn quota_failure(failure: &pb::RuntimeFailure) -> bool {
     failure.reason == pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32
 }
 
+/// A retained quota failure is only replayable after cleanup succeeded. Any
+/// remaining hold or checkpoint must go back to the node for another cleanup
+/// attempt rather than be reported as a completed termination.
+fn replayable_termination(record: &pb::EnvironmentRecord) -> bool {
+    record.state == pb::EnvironmentState::Failed as i32
+        && record
+            .failure
+            .as_ref()
+            .is_some_and(|failure| quota_failure(failure))
+        && !record.resources_held
+        && record.checkpoint.is_none()
+}
+
 /// The terminated delete contract: Failed with the quota failure retained and
 /// every hold released.
 fn validate_termination(record: &pb::EnvironmentRecord) -> Result<(), Status> {
+    if record.resources_held {
+        return Err(Status::unavailable(
+            "terminated record still holds resources",
+        ));
+    }
+    if record.checkpoint.is_some() {
+        return Err(Status::unavailable(
+            "terminated record still holds a checkpoint",
+        ));
+    }
     if record.state != pb::EnvironmentState::Failed as i32
         || !record
             .failure
@@ -793,6 +815,45 @@ mod tests {
                 Code::InvalidArgument
             );
         }
+    }
+
+    fn terminated_record() -> pb::EnvironmentRecord {
+        pb::EnvironmentRecord {
+            state: pb::EnvironmentState::Failed as i32,
+            failure: Some(Box::new(pb::RuntimeFailure {
+                reason: pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32,
+                quota: Some(pb::WorkspaceQuota::default()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn termination_replay_requires_released_resources_and_no_checkpoint() {
+        let record = terminated_record();
+        assert!(replayable_termination(&record));
+        assert!(validate_termination(&record).is_ok());
+
+        let mut held = record.clone();
+        held.resources_held = true;
+        assert!(!replayable_termination(&held));
+        assert_eq!(
+            validate_termination(&held).unwrap_err().code(),
+            Code::Unavailable
+        );
+
+        let mut checkpoint = record.clone();
+        checkpoint.checkpoint = Some(pb::RestorePoint::default());
+        assert!(!replayable_termination(&checkpoint));
+        assert_eq!(
+            validate_termination(&checkpoint).unwrap_err().code(),
+            Code::Unavailable
+        );
+
+        let mut other = record;
+        other.failure.as_mut().unwrap().reason = pb::runtime_failure::Reason::OomKilled as i32;
+        assert!(!replayable_termination(&other));
     }
 
     #[test]
