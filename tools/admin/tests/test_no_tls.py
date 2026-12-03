@@ -17,6 +17,21 @@ from adxadmin.errors import ApiError, InvalidInput
 
 
 class NoTlsTests(unittest.TestCase):
+    def test_invalid_header_characters_are_rejected_without_echoing_the_key(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "key"
+            for separator in ("\n", "\r", "\x00", "\x7f", " ", "\u00e9"):
+                token = f"private{separator}credential"
+                path.write_text(token, encoding="utf-8")
+                path.chmod(0o600)
+                with self.subTest(separator=repr(separator)):
+                    with self.assertRaises(InvalidInput) as error:
+                        read_token(path)
+                    self.assertNotIn("private", str(error.exception))
+                    with self.assertRaises(InvalidInput) as error:
+                        AdminClient(ClientOptions(endpoint="https://adx.internal", token=token))
+                    self.assertNotIn("private", str(error.exception))
+
     def test_omitted_token_sends_no_credentials_and_needs_no_key_file(self):
         def handler(request):
             self.assertNotIn("Authorization", request.headers)

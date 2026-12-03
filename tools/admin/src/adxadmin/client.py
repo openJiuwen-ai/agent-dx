@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import httpx
 from typing_extensions import Self
 
+from .credentials import validate_token
 from .errors import ApiError, InvalidInput
 
 KEY_PATH = "/api/admin/v1/keys"
@@ -39,7 +40,7 @@ class AdminClient:
         )
         if options.timeout_seconds <= 0:
             raise InvalidInput("request timeout must be positive")
-        self._token = options.token
+        self._token = validate_token(options.token)
         self._client = httpx.Client(
             base_url=self._endpoint,
             timeout=options.timeout_seconds,

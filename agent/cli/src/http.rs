@@ -125,8 +125,10 @@ pub async fn execute(
     let mut request = config
         .client_with_timeout(false)?
         .request(method, args.url(&config.endpoint)?)
-        .headers(args.header_map()?)
-        .bearer_auth(config.token());
+        .headers(args.header_map()?);
+    if !config.token().is_empty() {
+        request = request.bearer_auth(config.token());
+    }
     if let Some(data) = &args.data {
         request = request.body(data.clone());
     }

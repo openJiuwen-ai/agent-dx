@@ -102,3 +102,35 @@ fn unauthenticated_tenant_configures_both_entrypoints_without_key_files() {
         assert_eq!(coordinator["bootstrap_credentials"], json!([]));
     }
 }
+
+#[test]
+fn no_tls_profile_rejects_conflicting_overrides_and_padded_tenants() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    for patch in [
+        json!({"ingress":{"env":{"ADX_DATA_PLANE_INGRESS_LISTENERS":"[]"}}}),
+        json!({"coordinator":{"config":{"bootstrap_credentials":["/custom/key.json"]}}}),
+        json!({"apiserver":{"config":{"unauthenticated_tenant":"other"}}}),
+    ] {
+        let mut value = profile();
+        value["service_overrides"] = patch;
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(Deployment::load(&path).is_err(), "{value}");
+    }
+    for tenant in ["", "  ", " local", "local "] {
+        let mut value = profile();
+        value["unauthenticated_tenant"] = json!(tenant);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(Deployment::load(&path).is_err(), "{tenant:?}");
+    }
+    let mut value = profile();
+    value["service_overrides"] = json!({
+        "coordinator":{"config":{"bootstrap_credentials":[]}},
+        "apiserver":{"config":{"unauthenticated_tenant":"default"}},
+        "ingress":{"env":{"ADX_DATA_PLANE_INGRESS_LISTENERS":json!([
+            {"listen":"0.0.0.0:8080","tls":false,"allow_http_credentials":true}
+        ]).to_string()}}
+    });
+    std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+    Deployment::load(&path).unwrap();
+}

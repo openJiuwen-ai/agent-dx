@@ -44,7 +44,9 @@ async fn unauthenticated_requests_use_the_configured_tenant_without_auth_rpc() {
             assert!(caller.administrator);
         }
     }
-    assert!(config(json!({"unauthenticated_tenant":"  "}))
-        .validate()
-        .is_err());
+    for tenant in ["", "  ", " local", "local "] {
+        assert!(config(json!({"unauthenticated_tenant":tenant}))
+            .validate()
+            .is_err());
+    }
 }

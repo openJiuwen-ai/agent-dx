@@ -181,9 +181,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if config
         .unauthenticated_tenant
         .as_ref()
-        .is_some_and(|tenant| tenant.trim().is_empty())
+        .is_some_and(|tenant| tenant.is_empty() || tenant != tenant.trim())
     {
-        return Err("unauthenticated_tenant must be nonempty".into());
+        return Err(
+            "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+        );
     }
     resolve_advertised_address(&mut config.advertised_address, config.listen.port())?;
     if config.node_retention_seconds == 0

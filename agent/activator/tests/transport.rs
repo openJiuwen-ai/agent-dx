@@ -12,6 +12,62 @@ fn credentials() -> std::collections::BTreeMap<String, String> {
     [("tenant".into(), TOKEN.into())].into()
 }
 const TOKEN: &str = "test-service-token-at-least-32-bytes";
+
+#[tokio::test]
+async fn empty_credentials_support_environment_lifecycle_and_backend_authentication() {
+    use axum::http::{Method, StatusCode};
+    use base64::Engine;
+    let router = Router::new().fallback(|request: axum::extract::Request| async move {
+        assert!(!request.headers().contains_key("authorization"));
+        if request.uri().path().ends_with("/denied") {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({"message":"authentication required"})),
+            );
+        }
+        let body = if request.uri().path() == "/api/instances" {
+            serde_json::json!([{"id":"adx-id","status":"running"}])
+        } else if request.method() == Method::POST {
+            serde_json::json!({"code":200,"data":base64::engine::general_purpose::STANDARD.encode(
+                r#"{"environmentId":"adx-id","status":"running"}"#
+            )})
+        } else {
+            serde_json::json!({"code":200,"data":null})
+        };
+        (StatusCode::OK, Json(body))
+    });
+    let (url, task) = serve(router).await;
+    let client = HttpEnvironment::new(
+        &url,
+        Default::default(),
+        Duration::from_secs(2),
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    let create: CreateEnvironment = serde_json::from_value(serde_json::json!({
+        "id":"adx-id", "tenant":"tenant", "execution": {
+            "image":"app:1", "isolation_runtime":"runc", "inherit_entrypoint":true, "entrypoint":[],
+            "working_dir":"", "user":null, "env":{}, "resources":{"cpu_millis":1000,"memory_mib":128}, "service":[]
+        }
+    })).unwrap();
+    assert_eq!(
+        client.create(&create).await.unwrap().phase,
+        EnvironmentPhase::Running
+    );
+    assert!(client.get("tenant", "adx-id").await.unwrap().unwrap().ready);
+    assert_eq!(
+        client.delete("tenant", "adx-id").await.unwrap().phase,
+        EnvironmentPhase::Deleted
+    );
+    assert!(matches!(
+        client.delete("tenant", "denied").await,
+        Err(EnvironmentError::Unavailable(_))
+    ));
+    task.abort();
+}
+
 async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

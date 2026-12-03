@@ -1681,7 +1681,7 @@ class EnvironmentClient:
 
     @property
     def token(self) -> str:
-        return self._token
+        return self._connection.resolved_token()
 
     def close(self) -> None:
         self._http.close()

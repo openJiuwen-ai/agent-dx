@@ -22,7 +22,9 @@ adxctl render --output /opt/adx/config/rendered-http
 adxctl run
 ```
 
-`render` 的输出目录必须尚不存在。`unauthenticated_tenant` 必须是非空租户名：带 Key 和不带 Key 的请求都使用此固定租户，API Server 赋予管理员权限。Profile 同时清空 Coordinator 的初始 Key 文件配置。所有能访问入口的客户端都被视为同一可信调用方。
+`render` 的输出目录必须尚不存在。`unauthenticated_tenant` 必须是非空且没有前后空白的租户名：带 Key 和不带 Key 的请求都使用此固定租户，API Server 赋予管理员权限。Profile 同时清空 Coordinator 的初始 Key 文件配置。所有能访问入口的客户端都被视为同一可信调用方，可调用 `/api/admin/v1/keys` 等管理接口；入口端口必须与不可信沙箱网络隔离。
+
+顶层 `ingress_http_listen`、`unauthenticated_tenant` 与 `service_overrides` 中的对应配置必须一致；免 Key 模式不能同时覆盖非空 `bootstrap_credentials`。需要自定义监听器列表时，省略 `ingress_http_listen`，直接配置 Ingress 的 `ADX_DATA_PLANE_INGRESS_LISTENERS`。
 
 省略 `unauthenticated_tenant` 时保持现有 API Key 鉴权，可使用 HTTP 加 API Key。传输方式和用户鉴权分别配置。
 
@@ -58,6 +60,8 @@ adxadmin --endpoint "http://$ADX_SERVER_ADDRESS" key list
 ```
 
 Environment SDK 可使用上述环境变量或 `ConnectionConfig(server_address="adx.internal:8080", use_tls=False)`。SDK/CLI 的 `ADX_TOKEN` 和 adxadmin 的 `--token-file` 均可选：提供就发送，未提供就省略凭据，由服务端决定是否接受。
+
+Agent CLI 同样支持可选 Key，HTTP 入口使用 `adx --endpoint http://adx.internal:8080 --allow-http ...`。独立 Activator 连接免 Key 的 API Server 时，省略 `environment_api_key_envs` 或设为 `{}`；若配置了租户到 Key 环境变量的映射，则仍按租户选取凭据。其余 [Activator 配置](../../agent/activator/README.md)和服务间身份要求继续适用。
 
 需要 API Key 鉴权时，省略服务端 `unauthenticated_tenant` 并设置 `ADX_TOKEN`；缺失或无效的 Key 由服务端拒绝。adxadmin 向远端 HTTP 发送 Key 时使用 `--allow-http-credentials --token-file /path/to/admin-key`。
 

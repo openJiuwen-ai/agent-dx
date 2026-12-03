@@ -22,7 +22,7 @@ pub struct HttpEnvironment {
     platform_egress: Option<PlatformEgress>,
 }
 impl HttpEnvironment {
-    /// Keys must be tenant-scoped Platform API keys; API Server derives ownership from the key.
+    /// An empty map omits credentials. Configured keys must be scoped to their tenant.
     pub fn new(
         base: &str,
         api_keys: BTreeMap<String, String>,
@@ -32,15 +32,9 @@ impl HttpEnvironment {
         platform_egress: Option<PlatformEgress>,
     ) -> Result<Self, EnvironmentError> {
         let base = service_origin(base, allow_http).map_err(EnvironmentError::Invalid)?;
-        if api_keys.is_empty() {
-            return Err(EnvironmentError::Invalid(
-                "Environment tenant API keys required".into(),
-            ));
-        }
         for (tenant, key) in &api_keys {
             validate_identity(tenant)?;
-            if key.is_empty()
-                || key.len() > limits::HTTP_JSON_BYTES
+            if key.len() > limits::HTTP_JSON_BYTES
                 || key
                     .bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -72,10 +66,27 @@ impl HttpEnvironment {
         })
     }
 
+    fn api_key(&self, tenant: &str) -> Option<&str> {
+        if self.api_keys.is_empty() {
+            Some("")
+        } else {
+            self.api_keys.get(tenant).map(String::as_str)
+        }
+    }
+
+    fn request_builder(&self, method: Method, url: Url, key: &str) -> reqwest::RequestBuilder {
+        let request = self.client.request(method, url);
+        if key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(key)
+        }
+    }
+
     async fn snapshot_metadata(&self, tenant: &str, id: &str) -> Result<Value, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(id)?;
-        let Some(key) = self.api_keys.get(tenant) else {
+        let Some(key) = self.api_key(tenant) else {
             return Err(EnvironmentError::Unavailable(
                 "snapshot metadata unavailable".into(),
             ));
@@ -88,9 +99,7 @@ impl HttpEnvironment {
         url.path_segments_mut().map_err(|_| invalid())?.push(id);
         let unavailable = || EnvironmentError::Unavailable("snapshot metadata unavailable".into());
         let mut response = self
-            .client
-            .get(url)
-            .bearer_auth(key)
+            .request_builder(Method::GET, url, key)
             .timeout(self.timeout)
             .send()
             .await
@@ -152,7 +161,7 @@ impl HttpEnvironment {
     ) -> Result<Value, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(owner)?;
-        let key = self.api_keys.get(tenant).ok_or_else(|| {
+        let key = self.api_key(tenant).ok_or_else(|| {
             EnvironmentError::Invalid("Platform tenant credential is not configured".into())
         })?;
         let uncertain = || {
@@ -173,14 +182,13 @@ impl HttpEnvironment {
             let mut input = serde_json::to_value(spec)
                 .map_err(|_| EnvironmentError::Invalid("invalid Volume definition".into()))?;
             input["owner_id"] = json!(owner);
-            self.client.post(url).json(&input)
+            self.request_builder(Method::POST, url, key).json(&input)
         } else {
             url.path_segments_mut()
                 .map_err(|_| EnvironmentError::Invalid("invalid Volume URL".into()))?
                 .push(owner);
-            self.client.delete(url)
+            self.request_builder(Method::DELETE, url, key)
         }
-        .bearer_auth(key)
         .timeout(self.timeout);
         request = request.header(
             "x-request-id",
@@ -238,7 +246,7 @@ impl HttpEnvironment {
     ) -> Result<Option<Value>, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(id)?;
-        let key = self.api_keys.get(tenant).ok_or_else(|| {
+        let key = self.api_key(tenant).ok_or_else(|| {
             if method == Method::GET {
                 EnvironmentError::NotFound
             } else {
@@ -269,11 +277,7 @@ impl HttpEnvironment {
                 "Environment deadline expired before submission".into(),
             ));
         }
-        let mut request = self
-            .client
-            .request(method, url)
-            .bearer_auth(key)
-            .timeout(remaining);
+        let mut request = self.request_builder(method, url, key).timeout(remaining);
         if !read {
             let action = if create { "create" } else { "delete" };
             request = request.header(
@@ -398,7 +402,7 @@ impl HttpEnvironment {
                 "pause timeout_seconds out of API bounds 1..=3600".into(),
             ));
         }
-        let key = self.api_keys.get(tenant).ok_or_else(|| {
+        let key = self.api_key(tenant).ok_or_else(|| {
             EnvironmentError::Unavailable("Platform tenant credential is not configured".into())
         })?;
         let mut url = self
@@ -410,9 +414,7 @@ impl HttpEnvironment {
             .push(id)
             .push("pause");
         let request = self
-            .client
-            .post(url)
-            .bearer_auth(key)
+            .request_builder(Method::POST, url, key)
             .timeout(environment_request::pause_response_timeout(timeout_seconds))
             .header(
                 "x-adx-request-id",
@@ -490,7 +492,7 @@ impl Environment for HttpEnvironment {
         change: &adx_agent_core::environment::SnapshotChange,
     ) -> Result<(), EnvironmentError> {
         validate_identity(id)?;
-        let key = self.api_keys.get(tenant).ok_or_else(|| {
+        let key = self.api_key(tenant).ok_or_else(|| {
             EnvironmentError::Invalid("Platform tenant credential is not configured".into())
         })?;
         let invalid = || EnvironmentError::Invalid("invalid snapshot reference URL".into());
@@ -505,8 +507,7 @@ impl Environment for HttpEnvironment {
         let unknown =
             || EnvironmentError::OutcomeUnknown("snapshot reference outcome unknown".into());
         let response = self
-            .client
-            .put(url)
+            .request_builder(Method::PUT, url, key)
             .header(
                 "x-adx-agent-authorization",
                 format!(
@@ -516,7 +517,6 @@ impl Environment for HttpEnvironment {
                     })?
                 ),
             )
-            .bearer_auth(key)
             .json(change)
             .send()
             .await
@@ -573,7 +573,7 @@ impl Environment for HttpEnvironment {
             self.platform_egress.as_ref(),
         )?;
         input["registration_deadline_unix_ms"] = serde_json::json!(deadline_unix_ms);
-        let key = self.api_keys.get(tenant).ok_or_else(|| {
+        let key = self.api_key(tenant).ok_or_else(|| {
             EnvironmentError::Unavailable("Platform tenant credential is not configured".into())
         })?;
         let invalid = || EnvironmentError::Invalid("invalid snapshot preparation URL".into());
@@ -588,9 +588,7 @@ impl Environment for HttpEnvironment {
         let unknown =
             || EnvironmentError::OutcomeUnknown("snapshot preparation result unknown".into());
         let mut response = self
-            .client
-            .put(url)
-            .bearer_auth(key)
+            .request_builder(Method::PUT, url, key)
             .timeout(self.timeout)
             .json(&input)
             .send()

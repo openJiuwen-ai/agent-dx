@@ -107,9 +107,9 @@ impl IngressAuthenticator {
 
     /// Use the deployment's tenant for all public requests, without examining API Keys.
     pub fn for_unauthenticated_tenant(tenant_id: String) -> Result<Self, AuthError> {
-        if tenant_id.trim().is_empty() {
+        if tenant_id.is_empty() || tenant_id != tenant_id.trim() {
             return Err(AuthError::Invalid(
-                "unauthenticated_tenant must be nonempty".into(),
+                "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
             ));
         }
         let mut auth = Self::disabled();
@@ -404,7 +404,9 @@ mod tests {
         });
         assert_eq!(auth.authenticate_request(&request).await.unwrap(), "local");
         assert_eq!(auth.authenticate_token("", "test").await.unwrap(), "local");
-        assert!(IngressAuthenticator::for_unauthenticated_tenant(" ".into()).is_err());
+        for tenant in ["", " ", " local", "local "] {
+            assert!(IngressAuthenticator::for_unauthenticated_tenant(tenant.into()).is_err());
+        }
     }
 
     fn token(payload: &str) -> String {

@@ -134,9 +134,11 @@ impl Config {
         if self
             .unauthenticated_tenant
             .as_ref()
-            .is_some_and(|tenant| tenant.trim().is_empty())
+            .is_some_and(|tenant| tenant.is_empty() || tenant != tenant.trim())
         {
-            return Err("unauthenticated_tenant must be nonempty".into());
+            return Err(
+                "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+            );
         }
         if let Some(e2b) = &self.e2b {
             if let Err(error) = e2b.validate(self.runtime_profile.as_ref()) {
@@ -184,6 +186,15 @@ impl Config {
                 return Err("standalone Ingress must not configure ingress_control".into())
             }
             _ => {}
+        }
+        if self
+            .ingress_control
+            .as_ref()
+            .is_some_and(|control| control.unauthenticated_tenant != self.unauthenticated_tenant)
+        {
+            return Err(
+                "embedded Ingress and API Server must use the same unauthenticated_tenant".into(),
+            );
         }
         if !self.agent_address.is_empty() {
             let url = url::Url::parse(&self.agent_address)?;

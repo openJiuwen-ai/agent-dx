@@ -908,7 +908,36 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
         deployment.runtime_profile = serde_json::from_value(environment)
             .map_err(|error| format!("invalid environment override: {error}"))?;
     }
+    let http_listeners = input.ingress_http_listen.map(
+        |listen| serde_json::json!([{"listen":listen,"tls":false,"allow_http_credentials":true}]),
+    );
     for (role, patch) in input.service_overrides {
+        if role == Role::Ingress {
+            if let (Some(expected), Some(listeners)) = (
+                &http_listeners,
+                patch.env.get("ADX_DATA_PLANE_INGRESS_LISTENERS"),
+            ) {
+                if serde_json::from_str::<Value>(listeners)? != *expected {
+                    return Err("ingress_http_listen conflicts with service_overrides.ingress.env.ADX_DATA_PLANE_INGRESS_LISTENERS".into());
+                }
+            }
+        }
+        if let (Some(tenant), Some(config)) = (&input.unauthenticated_tenant, &patch.config) {
+            if matches!(role, Role::ApiServer | Role::Ingress | Role::Coordinator)
+                && config
+                    .get("unauthenticated_tenant")
+                    .is_some_and(|value| value.as_str() != Some(tenant))
+            {
+                return Err(format!("unauthenticated_tenant conflicts with service_overrides.{}.config.unauthenticated_tenant", role.name()).into());
+            }
+            if role == Role::Coordinator
+                && config
+                    .get("bootstrap_credentials")
+                    .is_some_and(|value| value.as_array().is_none_or(|values| !values.is_empty()))
+            {
+                return Err("unauthenticated_tenant conflicts with service_overrides.coordinator.config.bootstrap_credentials".into());
+            }
+        }
         let service = deployment
             .services
             .iter_mut()
@@ -967,7 +996,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             }
         }
     }
-    if let Some(listen) = input.ingress_http_listen {
+    if let Some(listeners) = http_listeners {
         let ingress = deployment
             .services
             .iter_mut()
@@ -975,10 +1004,7 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             .ok_or("ingress_http_listen requires an Ingress role")?;
         ingress.env.insert(
             "ADX_DATA_PLANE_INGRESS_LISTENERS".into(),
-            serde_json::json!([
-                {"listen":listen,"tls":false,"allow_http_credentials":true}
-            ])
-            .to_string(),
+            listeners.to_string(),
         );
         for key in [
             "ADX_DATA_PLANE_INGRESS_TLS_CERT",
@@ -989,8 +1015,10 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
         }
     }
     if let Some(tenant) = input.unauthenticated_tenant {
-        if tenant.trim().is_empty() {
-            return Err("unauthenticated_tenant must be nonempty".into());
+        if tenant.is_empty() || tenant != tenant.trim() {
+            return Err(
+                "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+            );
         }
         for service in &mut deployment.services {
             let Some(config) = service.config.as_object_mut() else {
