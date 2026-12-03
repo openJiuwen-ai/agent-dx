@@ -494,6 +494,9 @@ impl Clients {
             .await
     }
     pub async fn authenticate(&self, key: &str) -> Result<pb::CallerContext, Status> {
+        if let Some(caller) = self.unauthenticated_caller() {
+            return Ok(caller);
+        }
         if !(32..=512).contains(&key.len()) {
             return Err(Status::unauthenticated("invalid API key"));
         }
@@ -528,11 +531,24 @@ impl Clients {
     /// Verifies the current credential state without using the local cache.
     /// Revocation and expiry are checked by the authoritative Coordinator.
     pub async fn authenticate_fresh(&self, key: &str) -> Result<pb::CallerContext, Status> {
+        if let Some(caller) = self.unauthenticated_caller() {
+            return Ok(caller);
+        }
         let result = self.verify_key(key).await?;
         result
             .caller
             .filter(|caller| !caller.tenant_id.is_empty())
             .ok_or_else(|| Status::unauthenticated("invalid identity"))
+    }
+
+    fn unauthenticated_caller(&self) -> Option<pb::CallerContext> {
+        self.config
+            .unauthenticated_tenant
+            .as_ref()
+            .map(|tenant| pb::CallerContext {
+                tenant_id: tenant.clone(),
+                administrator: true,
+            })
     }
 
     async fn verify_key(&self, key: &str) -> Result<pb::VerifyApiKeyResponse, Status> {

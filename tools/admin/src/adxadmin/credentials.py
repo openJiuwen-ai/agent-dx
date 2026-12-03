@@ -13,8 +13,13 @@ def read_token(path: Path) -> str:
         raise InvalidInput(
             f"administrator Key file {path} must have mode 0600 or stricter"
         )
-    token = path.read_text(encoding="utf-8").strip()
-    _validate_secret(token, "administrator API Key")
+    return validate_token(path.read_text(encoding="utf-8").strip())
+
+
+def validate_token(token: str) -> str:
+    """Accept optional credentials that can be sent as an HTTP header."""
+    if any(ord(character) < 33 or ord(character) > 126 for character in token):
+        raise InvalidInput("API Key must contain printable ASCII characters without whitespace")
     return token
 
 

@@ -91,6 +91,12 @@ pub struct Config {
     pub persist_local_claim: bool,
     #[serde(default)]
     pub loopback_http: bool,
+    /// Explicit HTTP listener; user authentication is configured independently.
+    #[serde(default)]
+    pub allow_http_credentials: bool,
+    /// Trusted single-tenant deployment: all requests use this tenant with administrator access.
+    #[serde(default)]
+    pub unauthenticated_tenant: Option<String>,
     #[serde(default)]
     pub coordinator_address: String,
     pub discovery: Option<Discovery>,
@@ -125,6 +131,15 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self
+            .unauthenticated_tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant.is_empty() || tenant != tenant.trim())
+        {
+            return Err(
+                "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+            );
+        }
         if let Some(e2b) = &self.e2b {
             if let Err(error) = e2b.validate(self.runtime_profile.as_ref()) {
                 return Err(error.message.into());
@@ -171,6 +186,15 @@ impl Config {
                 return Err("standalone Ingress must not configure ingress_control".into())
             }
             _ => {}
+        }
+        if self
+            .ingress_control
+            .as_ref()
+            .is_some_and(|control| control.unauthenticated_tenant != self.unauthenticated_tenant)
+        {
+            return Err(
+                "embedded Ingress and API Server must use the same unauthenticated_tenant".into(),
+            );
         }
         if !self.agent_address.is_empty() {
             let url = url::Url::parse(&self.agent_address)?;

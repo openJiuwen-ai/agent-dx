@@ -168,3 +168,5 @@ Prepare the recovery pool before updating Coordinator:
 `node-jiuwenbox.json` 是 Jiuwenbox／Conch 的 adxlet 配置示例；替换 EROFS SHA256、Conch socket、镜像绑定和证书路径后使用。Linux 前置条件、配置语义及未完成的运行时验收见 [Jiuwenbox P0](../../../docs/testing/jiuwenbox-runtime.md)。
 
 API Server examples enable private `metrics_listen` at `127.0.0.1:19093` for creation telemetry. Coordinator/adxlet expose optional per-Environment inventory/resource samples at `/metrics/environments`; use the separate short-retention collector described in [observability capacity](../../../docs/testing/observability-capacity.md).
+
+可信内网的单租户配置使用 [deployment-no-tls.yaml](deployment-no-tls.yaml)，选择 `internal_security: network`、显式 HTTP 入口及 `unauthenticated_tenant: default`，无需证书或 API Key。详见[无 TLS 部署指南](../../../docs/deployment/no-tls.md)。

@@ -181,6 +181,9 @@ same control plane and routing. TLS remains the default; operators can explicitl
 enable E2B-only HTTP with `ADX_DATA_PLANE_INGRESS_E2B_ALLOW_HTTP=true` while
 retaining API/envd authentication and the native transport policy.
 
+Trusted single-tenant networks can use [certificate-free HTTP/WS deployment](docs/deployment/no-tls.md)
+with a fixed tenant and optional client API Keys.
+
 ## 🛠️ Development and test
 
 The agreed five-step principles, current coverage, pending work, priorities and

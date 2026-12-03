@@ -1,6 +1,6 @@
 # 单机进程部署
 
-本文使用统一发布包在一台 Linux 主机上部署 Coordinator、adxlet（默认内嵌 Relay）和 API Server（默认内嵌 Ingress）。入口是 HTTPS Ingress；API Server 的 HTTP 监听只绑定本机回环地址，内部 RPC 与 Ingress→Relay 默认使用 mTLS。Profile 可显式配置 `internal_security: network` 关闭内部 mTLS，对外 HTTPS 不变，详见部署指南。`adxctl` 的命令语义、按角色拆分部署、内置／外置 Redis 配置见独立的 [`adxctl` 部署指南](adxctl.md)。
+本文使用统一发布包在一台 Linux 主机上部署 Coordinator、adxlet（默认内嵌 Relay）和 API Server（默认内嵌 Ingress）。入口是 HTTPS Ingress；API Server 的 HTTP 监听只绑定本机回环地址，内部 RPC 与 Ingress→Relay 默认使用 mTLS。需要全程 HTTP/WS 时，使用 [无 TLS 部署](no-tls.md)的 `internal_security: network` 和显式 HTTP 入口。`adxctl` 的命令语义、按角色拆分部署、内置／外置 Redis 配置见独立的 [`adxctl` 部署指南](adxctl.md)。
 
 ## 准备与安装
 

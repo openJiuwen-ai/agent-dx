@@ -250,7 +250,9 @@ impl Api {
             return response;
         }
         let e2b_route = crate::e2b::http::route(request.uri().path());
-        let api_key = if crate::e2b::keys::route(request.uri().path()) {
+        let api_key = if self.clients.config.unauthenticated_tenant.is_some() {
+            ""
+        } else if crate::e2b::keys::route(request.uri().path()) {
             match crate::e2b::keys::token(request.headers()) {
                 Ok(key) => key,
                 Err(error) => return crate::e2b::http::authentication_error(error),

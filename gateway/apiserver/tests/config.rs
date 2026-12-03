@@ -47,6 +47,28 @@ fn rendered_embedded_ingress_contract_is_accepted() {
 }
 
 #[test]
+fn embedded_ingress_requires_the_same_authentication_tenant() {
+    for (api, ingress) in [
+        (None, None),
+        (Some("local"), Some("local")),
+        (None, Some("local")),
+        (Some("local"), None),
+        (Some("local"), Some("other")),
+    ] {
+        let mut value = base();
+        value["ingress_control"] = ingress_control();
+        value["unauthenticated_tenant"] = json!(api);
+        value["ingress_control"]["unauthenticated_tenant"] = json!(ingress);
+        let config: Config = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            config.validate().is_ok(),
+            api == ingress,
+            "{api:?} / {ingress:?}"
+        );
+    }
+}
+
+#[test]
 fn ingress_modes_reject_ambiguous_control_configuration() {
     let mut missing = base();
     missing["ingress_mode"] = json!("embedded");

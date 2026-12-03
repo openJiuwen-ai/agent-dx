@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(address) => Some(TcpListener::bind(address).await?),
         None => None,
     };
-    let acceptor = if config.loopback_http {
+    let acceptor = if config.loopback_http || config.allow_http_credentials {
         None
     } else {
         Some(

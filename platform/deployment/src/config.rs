@@ -255,6 +255,10 @@ struct ProfileDeployment {
     #[serde(default)]
     internal_security: Option<adx_protocol::auth::SecurityMode>,
     #[serde(default)]
+    ingress_http_listen: Option<std::net::SocketAddr>,
+    #[serde(default)]
+    unauthenticated_tenant: Option<String>,
+    #[serde(default)]
     package_dir: Option<PathBuf>,
     #[serde(default)]
     state_dir: Option<PathBuf>,
@@ -904,7 +908,36 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
         deployment.runtime_profile = serde_json::from_value(environment)
             .map_err(|error| format!("invalid environment override: {error}"))?;
     }
+    let http_listeners = input.ingress_http_listen.map(
+        |listen| serde_json::json!([{"listen":listen,"tls":false,"allow_http_credentials":true}]),
+    );
     for (role, patch) in input.service_overrides {
+        if role == Role::Ingress {
+            if let (Some(expected), Some(listeners)) = (
+                &http_listeners,
+                patch.env.get("ADX_DATA_PLANE_INGRESS_LISTENERS"),
+            ) {
+                if serde_json::from_str::<Value>(listeners)? != *expected {
+                    return Err("ingress_http_listen conflicts with service_overrides.ingress.env.ADX_DATA_PLANE_INGRESS_LISTENERS".into());
+                }
+            }
+        }
+        if let (Some(tenant), Some(config)) = (&input.unauthenticated_tenant, &patch.config) {
+            if matches!(role, Role::ApiServer | Role::Ingress | Role::Coordinator)
+                && config
+                    .get("unauthenticated_tenant")
+                    .is_some_and(|value| value.as_str() != Some(tenant))
+            {
+                return Err(format!("unauthenticated_tenant conflicts with service_overrides.{}.config.unauthenticated_tenant", role.name()).into());
+            }
+            if role == Role::Coordinator
+                && config
+                    .get("bootstrap_credentials")
+                    .is_some_and(|value| value.as_array().is_none_or(|values| !values.is_empty()))
+            {
+                return Err("unauthenticated_tenant conflicts with service_overrides.coordinator.config.bootstrap_credentials".into());
+            }
+        }
         let service = deployment
             .services
             .iter_mut()
@@ -934,7 +967,12 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
             if service.role == Role::ApiServer {
                 config.insert("internal_security".into(), serde_json::json!("network"));
                 // Certificate/key can still serve a separately configured public API listener.
-                if config.get("loopback_http").and_then(Value::as_bool) == Some(true) {
+                if config.get("loopback_http").and_then(Value::as_bool) == Some(true)
+                    || config
+                        .get("allow_http_credentials")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                {
                     for key in ["ca", "certificate", "private_key", "server_name"] {
                         config.remove(key);
                     }
@@ -955,6 +993,45 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
                         && !key.starts_with("ADX_DATA_PLANE_RELAY_TLS_")
                         && key != "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA"
                 });
+            }
+        }
+    }
+    if let Some(listeners) = http_listeners {
+        let ingress = deployment
+            .services
+            .iter_mut()
+            .find(|service| service.role == Role::Ingress)
+            .ok_or("ingress_http_listen requires an Ingress role")?;
+        ingress.env.insert(
+            "ADX_DATA_PLANE_INGRESS_LISTENERS".into(),
+            listeners.to_string(),
+        );
+        for key in [
+            "ADX_DATA_PLANE_INGRESS_TLS_CERT",
+            "ADX_DATA_PLANE_INGRESS_TLS_KEY",
+            "ADX_DATA_PLANE_INGRESS_TLS_BIND",
+        ] {
+            ingress.env.remove(key);
+        }
+    }
+    if let Some(tenant) = input.unauthenticated_tenant {
+        if tenant.is_empty() || tenant != tenant.trim() {
+            return Err(
+                "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+            );
+        }
+        for service in &mut deployment.services {
+            let Some(config) = service.config.as_object_mut() else {
+                continue;
+            };
+            if matches!(
+                service.role,
+                Role::ApiServer | Role::Ingress | Role::Coordinator
+            ) {
+                config.insert("unauthenticated_tenant".into(), serde_json::json!(tenant));
+            }
+            if service.role == Role::Coordinator {
+                config.insert("bootstrap_credentials".into(), serde_json::json!([]));
             }
         }
     }

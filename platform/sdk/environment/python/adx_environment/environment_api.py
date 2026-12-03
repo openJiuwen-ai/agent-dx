@@ -813,9 +813,7 @@ class Environment:
 
                 from .tunnel_client import TunnelClient
 
-                # Only carry the JWT over a TLS tunnel. Plaintext mode is for
-                # auth-disabled local/dev frontends.
-                tunnel_token = self._client.token if tls else None
+                tunnel_token = self._client.token or None
                 timeout_options = {} if confirmed_timeout is None else {"http_timeout_seconds": confirmed_timeout}
                 self._tunnel_client = TunnelClient(
                     upstream, token=tunnel_token, environment_id=self._sid, **timeout_options,
@@ -1006,7 +1004,7 @@ class Environment:
         binding in optional mode, pass the returned mapping to the HTTP client.
         """
         token = self._client.token
-        return {"Authorization": f"Bearer {token}", "X-Auth": token}
+        return {"Authorization": f"Bearer {token}", "X-Auth": token} if token else {}
 
     # ── reverse tunnel ──────────────────────────────────────────────────
 

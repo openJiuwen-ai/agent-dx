@@ -24,6 +24,7 @@ struct Settings {
     activator: ActivatorConfig,
     listen: SocketAddr,
     environment_url: String,
+    #[serde(default)]
     environment_api_key_envs: BTreeMap<String, String>,
     allow_plaintext_transport: bool,
     environment_ca_file: Option<String>,
@@ -336,6 +337,14 @@ mod tests {
         let settings: Settings = serde_json::from_value(config.clone()).unwrap();
         assert!(settings.activator.egress_isolation.is_some());
         assert!(settings.activator.registration.is_some());
+
+        let mut without_keys = config.clone();
+        without_keys
+            .as_object_mut()
+            .unwrap()
+            .remove("environment_api_key_envs");
+        let settings: Settings = serde_json::from_value(without_keys).unwrap();
+        assert!(settings.environment_api_key_envs.is_empty());
 
         config["request_timeout_second"] = json!(10);
         assert!(serde_json::from_value::<Settings>(config).is_err());

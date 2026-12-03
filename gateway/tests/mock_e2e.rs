@@ -18,6 +18,95 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{sleep, timeout, Duration};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unauthenticated_tenant_supports_http_upgrade_and_connect() {
+    let (http_target, mut seen, _, http_task) = spawn_mock_http().await;
+    let (echo_target, echo_task) = spawn_echo().await;
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_address = relay_listener.local_addr().unwrap();
+    let relay = Arc::new(
+        Relay::new(GatewayPolicy::for_local_mock(vec!["127.0.0.0/8"
+            .parse()
+            .unwrap()]))
+        .with_route_enforcement(),
+    );
+    relay
+        .activate_route(
+            "instance-a".into(),
+            "environment-a".into(),
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await;
+    let relay_task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = relay_listener.accept().await.unwrap();
+            let relay = relay.clone();
+            tokio::spawn(async move {
+                let _ = relay.serve_h2(stream).await;
+            });
+        }
+    });
+    let store = Arc::new(RouteStore::new());
+    store.put(RouteInfo {
+        instance_id: "instance-a".into(),
+        environment_id: "environment-a".into(),
+        tenant_id: "local".into(),
+        relay_address: relay_address.to_string(),
+        environment_ip: "127.0.0.1".into(),
+        environment_status: EnvironmentStatus {
+            code: 3,
+            ..Default::default()
+        },
+        tunnel_security_mode: Default::default(),
+        port_forward_security_mode: Default::default(),
+        private_service_ports: Vec::new(),
+        port_forward_routes: Vec::new(),
+        e2b: None,
+    });
+    store.set_ready(true);
+    let ingress = Arc::new(
+        Ingress::new(
+            Arc::new(IngressRouteResolver::new(store)),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
+            IngressAuthenticator::for_unauthenticated_tenant("local".into()).unwrap(),
+            http_target.port(),
+            echo_target.port(),
+            http_target.to_string(),
+            Vec::new(),
+        )
+        .with_client_acl(Vec::new(), true),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(ingress.serve_listener(
+        listener,
+        data_plane_gateway::ingress::ListenerConfig {
+            listen: address,
+            tls: false,
+            allow_http_credentials: true,
+            allowed_routes: None,
+        },
+        None,
+        stopped,
+    ));
+    for headers in ["", "X-Auth: wrong\r\nX-Tenant-Id: other\r\n"] {
+        let response = raw_http(address, &format!(
+            "GET /direct/instance-a/hello HTTP/1.1\r\nHost: ingress\r\nConnection: close\r\n{headers}\r\n"
+        )).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert_eq!(seen.recv().await.unwrap().path, "/hello");
+    }
+    assert_websocket_upgrade(address, http_target.port()).await;
+    assert_eq!(seen.recv().await.unwrap().path, "/socket");
+    assert_connect(address, echo_target.port(), AccessKind::PortForwarding).await;
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    relay_task.abort();
+    http_task.abort();
+    echo_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mock_full_data_plane_protocol_matrix() {
     let (http_target, mut seen_paths, http_accepts, http_target_task) = spawn_mock_http().await;
     let (echo_target, echo_target_task) = spawn_echo().await;
