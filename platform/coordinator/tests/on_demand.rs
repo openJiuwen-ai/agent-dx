@@ -2383,6 +2383,17 @@ async fn deletion_and_expiry_retire_dormancy_when_the_source_is_lost() {
 #[ignore = "requires dedicated real Redis"]
 async fn quota_termination_retire_keeps_the_failed_record_and_blocks_recovery() {
     let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    // Make the retained checkpoint local so retirement must enqueue its
+    // deletion: a shared artifact is already covered by the registry, while a
+    // local one has no other owner after the references are cleared.
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut paused = stored.result.clone().unwrap();
+    paused.revision += 1;
+    let checkpoint = paused.checkpoint.as_mut().unwrap();
+    checkpoint.artifact.storage = "local".into();
+    checkpoint.artifact.scope.clear();
+    let local_artifact = checkpoint.artifact.clone();
+    rig.session.commit(paused).await.unwrap();
     rig.session
         .invalidate_node("a", &rig.source.report.session_id)
         .await
@@ -2416,6 +2427,15 @@ async fn quota_termination_retire_keeps_the_failed_record_and_blocks_recovery() 
         pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32
     );
     assert_eq!(failure.quota.unwrap().quota_bytes, 1_099_511_627_776);
+    // Clearing the local checkpoint reference and enqueuing its deletion are
+    // one durable commit: the outbox must retain the retired artifact.
+    let cleanups = rig.session.checkpoint_cleanups().await.unwrap();
+    assert!(
+        cleanups
+            .iter()
+            .any(|cleanup| cleanup.artifacts.contains(&local_artifact)),
+        "local checkpoint missing from cleanup outbox: {cleanups:?}"
+    );
     // The retained Failed record still answers reads and still blocks resume.
     let stored = rig.session.get("sleep").await.unwrap();
     assert_eq!(
