@@ -23,7 +23,7 @@ release 安装器默认创建 `/usr/local/bin/adxctl -> /opt/adx/current/bin/adx
 | `afs-meta` | `afs-meta` | 显式 Agent FS（AFS） 主机 | AFS 命名空间、版本、布局和副本目录；仅 `with_afs: true` 可用 |
 | `afs-node` | `afs-node` | 显式 Agent FS（AFS） 节点 | AFS OwnerFs/DFS 挂载、缓存、复制和节点间传输；仅 `with_afs: true` 可用 |
 
-当前没有 `adx-frontend` 二进制。原控制面 Frontend 已重写并命名为 `adx-apiserver`。API Server 默认在同一进程中托管 Ingress，两个模块仍保持独立监听，默认使用各自的 TLS 身份；显式设置 `ingress_mode: standalone` 时才启动 `adx-ingress`。API Server 只监听回环地址，由 Ingress 对外提供 HTTPS。
+当前没有 `adx-frontend` 二进制。原控制面 Frontend 已重写并命名为 `adx-apiserver`。API Server 默认在同一进程中托管 Ingress，两个模块仍保持独立监听，默认使用各自的 TLS 身份；显式设置 `ingress_mode: standalone` 时才启动 `adx-ingress`。API Server 默认监听回环地址，由 Ingress 对外提供 HTTPS。[无 TLS 部署](no-tls.md)支持显式 HTTP 入口和内部 network 模式；独立 Ingress 可通过 `allow_http_credentials` 连接非回环的 HTTP API Server。
 
 sandboxd 不属于上述角色，始终由部署环境独立启动。Execd 位于发布包 `runtime/`，进入 Environment 环境运行，也不是宿主机服务。
 

@@ -6,6 +6,86 @@ use std::sync::{Arc, Mutex};
 type Requests = Arc<Mutex<Vec<(String, String, String)>>>;
 
 #[tokio::test]
+async fn optional_tokens_reach_the_server_and_preserve_authentication_errors() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
+        let token = request
+            .headers()
+            .get("authorization")
+            .map(|value| value.to_str().unwrap());
+        if request.uri().path().ends_with("/denied") {
+            assert!(token.is_none());
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(json!({"message":"authentication required"})),
+            )
+        } else {
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(json!({"authorization":token})),
+            )
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for token in [None, Some("short-key")] {
+        let cli = Cli::try_parse_from([
+            "adx",
+            "--endpoint",
+            &endpoint,
+            "--allow-http",
+            "binding",
+            "get",
+            "demo",
+            "--template",
+            "app",
+            "--version",
+            "1",
+        ])
+        .unwrap();
+        let config = Configuration::load_with_env(&cli, |name| {
+            (name == "ADX_TOKEN")
+                .then(|| token.map(str::to_owned))
+                .flatten()
+        })
+        .unwrap();
+        let result = execute(&cli.command, &config)
+            .await
+            .unwrap()
+            .render(cli.output)
+            .unwrap();
+        let value: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(
+            value["authorization"],
+            json!(token.map(|key| format!("Bearer {key}")))
+        );
+    }
+    let cli = Cli::try_parse_from([
+        "adx",
+        "--endpoint",
+        &endpoint,
+        "--allow-http",
+        "binding",
+        "get",
+        "denied",
+        "--template",
+        "app",
+        "--version",
+        "1",
+    ])
+    .unwrap();
+    let config = Configuration::load_with_env(&cli, |_| None).unwrap();
+    let error = execute(&cli.command, &config)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("401"), "{error}");
+    assert!(error.contains("authentication required"), "{error}");
+    assert!(!error.contains("[redacted]"), "{error}");
+    server.abort();
+}
+
+#[tokio::test]
 async fn public_management_routes_credentials_and_json_output() {
     use axum::{
         extract::{Request, State},

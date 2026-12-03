@@ -55,7 +55,7 @@ CLI 使用 `/agent/http` 和管理命令相同的租户 API Key。target 始终�
 | `--timeout-seconds` | `ADX_TIMEOUT_SECONDS` | `timeout_seconds` |
 | `--allow-http` / `--allow-http=false` | `ADX_ALLOW_HTTP` | `allow_http` |
 
-凭据优先级为显式 `--token-file`、`ADX_TOKEN`、配置文件 `token_file`。配置不保存明文密钥；文件路径相对当前工作目录。地址必须是 origin，不包含业务 path、query 或用户信息。默认校验证书，测试明文服务须显式使用 `--allow-http`，不提供跳过证书验证选项。
+凭据优先级为显式 `--token-file`、`ADX_TOKEN`、配置文件 `token_file`。凭据可选：提供时发送，省略时不发送 Authorization，由 Gateway 决定是否接受请求。配置不保存明文密钥；文件路径相对当前工作目录。地址必须是 origin，不包含业务 path、query 或用户信息。默认校验证书，测试明文服务须显式使用 `--allow-http`，不提供跳过证书验证选项。
 
 ```json
 {

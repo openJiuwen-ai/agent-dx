@@ -48,6 +48,10 @@ SSE 创建的 `final` 事件保留 `errorCode` 数值字段，并携带同一个
 
 ## 稳定错误码
 
+默认部署要求用户 API Key，缺失、无效或过期的 Key 返回 401。可信单租户部署可配置
+`unauthenticated_tenant`：公共请求统一使用配置的租户及管理员身份，不校验 API Key；
+请求参数校验、资源状态和执行错误仍遵循下表。配置与使用方法见[无 TLS 部署](../../../docs/deployment/no-tls.md)。
+
 | 稳定码 | gRPC | HTTP | retry | outcome | 说明 |
 |---|---|---:|---|---|---|
 | `INVALID_ARGUMENT` | `InvalidArgument`、`OutOfRange` | 400、413 | `never` | `not_started` | 请求格式、范围或不支持的字段组合无效 |

@@ -26,7 +26,7 @@ The typed public Ingress → Relay → EXECD operations are defined by the
 Generic port forwarding and reverse tunnels carry application-defined protocols
 and remain outside that typed API.
 
-The default `activity-client` feature builds the managed Ingress and Relay entrypoints. Embedded and standalone Ingress both use `ingress::IngressService`; only the owning process changes. Standalone Ingress requires `ADX_INGRESS_CONTROL_CONFIG` pointing to [ingress-control.json](../build/config/examples/ingress-control.json). Coordinator must map the Ingress client certificate to the `ingress` role. Public listener TLS and Ingress-to-Node security remain separate settings. The optional `etcd-watch` library and legacy test fixtures are retained separately; the managed Ingress entrypoint uses the new Coordinator route service.
+The default `activity-client` feature builds the managed Ingress and Relay entrypoints. Embedded and standalone Ingress both use `ingress::IngressService`; only the owning process changes. Standalone Ingress requires `ADX_INGRESS_CONTROL_CONFIG` pointing to [ingress-control.json](../build/config/examples/ingress-control.json). In mTLS mode, Coordinator maps the Ingress client certificate to the `ingress` role. Public listener TLS and Ingress-to-Node security remain separate settings; see [certificate-free deployment](../docs/deployment/no-tls.md) for HTTP/WS with internal network mode. The optional `etcd-watch` library and legacy test fixtures are retained separately; the managed Ingress entrypoint uses the new Coordinator route service.
 
 DigitalMate 业务配置中心的部署、身份续期与回收边界见[中文部署说明](../docs/deployment/digitalmate-privacy.md)。
 配置中心与 Composio/摄取的数据库版本、凭证用途和发布切换步骤见 DigitalMate 仓库的

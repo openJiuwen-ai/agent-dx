@@ -3,6 +3,27 @@ use clap::Parser;
 use std::time::Duration;
 
 #[tokio::test]
+async fn http_omits_authorization_when_no_token_is_configured() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
+        assert!(!request.headers().contains_key("authorization"));
+        "hello"
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cli = Cli::try_parse_from(["adx", "http", "--template", "demo", "--version", "1"]).unwrap();
+    let Command::Http(args) = &cli.command else {
+        panic!("http command")
+    };
+    let config =
+        Configuration::new(&endpoint, String::new(), None, Duration::from_secs(3), true).unwrap();
+    let mut output = Vec::new();
+    http::execute(args, &config, &mut output).await.unwrap();
+    assert_eq!(output, b"hello");
+    server.abort();
+}
+
+#[tokio::test]
 async fn http_routes_body_and_reports_binding_before_streaming_output() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

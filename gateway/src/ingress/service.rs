@@ -97,6 +97,7 @@ impl IngressService {
         };
         let store = Arc::new(RouteStore::new());
         let route_changes = store.subscribe();
+        let unauthenticated_tenant = control.unauthenticated_tenant.clone();
         let watcher = Arc::new(CoordinatorConnection::new(control).map_err(send_error)?);
         let resolver = Arc::new(
             IngressRouteResolver::new(store.clone())
@@ -104,7 +105,10 @@ impl IngressService {
                 .with_demand_resolver(watcher.clone()),
         );
         let connector = DataPlaneL4Connector::new(config.h2_pool_config()?);
-        let authenticator = IngressAuthenticator::with_verifier(watcher.clone());
+        let authenticator = match unauthenticated_tenant {
+            Some(tenant) => IngressAuthenticator::for_unauthenticated_tenant(tenant)?,
+            None => IngressAuthenticator::with_verifier(watcher.clone()),
+        };
         #[cfg(feature = "agent-api")]
         let file_access = if let Ok(path) = std::env::var("ADX_ENVIRONMENT_FILES_CONFIG") {
             let settings: super::environment_files::FileAccessConfig =
@@ -531,6 +535,7 @@ mod tests {
             etcd_password: String::new(),
         };
         let control = ControlConfig {
+            unauthenticated_tenant: None,
             redis_url: "redis://127.0.0.1:1/".into(),
             namespace: "ingress-service-test".into(),
             tls: TlsFiles {

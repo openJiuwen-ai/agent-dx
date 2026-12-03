@@ -1,0 +1,5 @@
+schema_version: 1
+profile: standalone
+internal_security: network
+ingress_http_listen: 0.0.0.0:8080
+unauthenticated_tenant: default

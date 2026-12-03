@@ -162,8 +162,10 @@ impl Configuration {
                 "endpoint 必须是 HTTPS origin；明文 HTTP 必须显式启用 allow-http".into(),
             ));
         }
-        if token.trim().is_empty() || token.chars().any(char::is_control) || timeout.is_zero() {
-            return Err(Error::Invalid("需要有效凭据和正数请求超时".into()));
+        if token.chars().any(char::is_control) || timeout.is_zero() {
+            return Err(Error::Invalid(
+                "凭据不能包含控制字符，请求超时必须为正数".into(),
+            ));
         }
         Ok(Self {
             endpoint,
@@ -206,7 +208,7 @@ impl Configuration {
                 .trim_end_matches(['\r', '\n'])
                 .to_owned()
         } else {
-            return Err(Error::Invalid("请设置 ADX_TOKEN 或 --token-file".into()));
+            String::new()
         };
         let timeout_seconds = match cli.timeout_seconds {
             Some(value) => value,
@@ -368,10 +370,10 @@ pub async fn execute(command: &Command, config: &Configuration) -> Result<Comman
         }
     };
     let writes = method != reqwest::Method::GET;
-    let mut request = config
-        .client()?
-        .request(method, url)
-        .bearer_auth(config.token());
+    let mut request = config.client()?.request(method, url);
+    if !config.token().is_empty() {
+        request = request.bearer_auth(config.token());
+    }
     if let Some(body) = body {
         request = request.json(&body);
     }
@@ -404,7 +406,14 @@ pub async fn execute(command: &Command, config: &Configuration) -> Result<Comman
     }
     if !status.is_success() {
         let message = serde_json::from_slice::<Value>(&bytes)
-            .map(|value| value.to_string().replace(config.token(), "[redacted]"))
+            .map(|value| {
+                let message = value.to_string();
+                if config.token().is_empty() {
+                    message
+                } else {
+                    message.replace(config.token(), "[redacted]")
+                }
+            })
             .unwrap_or_else(|_| "服务端未返回 JSON 错误详情".into());
         return Err(Error::Server {
             status: status.as_u16(),
