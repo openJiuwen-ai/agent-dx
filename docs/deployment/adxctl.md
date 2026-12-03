@@ -78,7 +78,7 @@ adxctl -c /srv/adx/node.yaml validate
 
 `validate` 负责部署结构、路径、角色、Redis 和 socket 约束。组件证书内容、端口占用、sandboxd、Redis 连通性及服务自身字段由 `run` 和真实请求继续验证。
 
-`render` 将 `redis_url`、`namespace`、Coordinator 发现配置、Node 管理 socket 和运行环境写入各组件最终配置。生成目录权限为 `0700`，文件权限为 `0600`。它可能包含 Redis 凭证，只用于本机审查。
+`render` 将 `redis_url`、`namespace`、Redis TLS CA（`rediss://` 时）、Coordinator 发现配置、Node 管理 socket 和运行环境写入各组件最终配置。生成目录权限为 `0700`，文件权限为 `0600`。它可能包含 Redis 凭证，只用于本机审查。
 
 `run` 不转入后台。systemd、Pod 或其他进程管理器应直接托管它。supervisor 在 `state_dir` 创建锁和 `supervisor.sock`，同一目录只能运行一个部署。日志写入 `state_dir/logs/<service-id>.log`。
 
@@ -97,6 +97,7 @@ schema_version: 1
 package_dir: /opt/adx/current
 state_dir: /opt/adx/run/control
 redis_url: redis://127.0.0.1:6379/
+# rediss:// 时必须：redis_tls_ca: /opt/adx/config/tls/redis-ca.crt
 namespace: adx
 restart_delay_ms: 1000
 stop_timeout_seconds: 90
@@ -109,6 +110,7 @@ services: []
 | `package_dir` | 当前主机安装的完整发布包；组件从其 `bin/` 目录启动 |
 | `state_dir` | supervisor 锁、控制 socket、生成配置和日志目录；每个本机部署必须唯一 |
 | `redis_url` | 集群状态和 Coordinator 发现使用的 Redis；所有主机必须指向同一个后端 |
+| `redis_tls_ca` | `redis_url` 使用 `rediss://` 时必填：Redis CA 文件的绝对路径。YAML 显式值优先；省略该字段时回退环境变量 `ADX_REDIS_TLS_CA`。`validate`/`render`/`run` 要求文件可读，`status`/`stop` 不要求 |
 | `namespace` | Redis 中的 ADX 集群隔离名；同一集群必须一致，不同集群必须不同 |
 | `services` | 当前主机需要启动的角色，不是整个集群的角色清单 |
 | `with_afs` | 默认 `false`；必须显式为 `true` 才允许 `afs-meta` 或 `afs-node` 角色 |
@@ -117,6 +119,13 @@ services: []
 | `shutdown_mode` | `preserve`（默认）跳过删除；`drain` 先删除本机 Environment。无参数 `stop` 和 SIGTERM/SIGINT 使用启动时加载的模式 |
 | `environment` | adxlet 和 API Server 共用的本地 EROFS 或 OCI 运行环境定义 |
 | `logging` | supervisor 接管组件输出时的滚动、压缩和保留策略 |
+
+`redis_url` 使用 `rediss://` 时启用 Redis mTLS：必须同时提供 CA、客户端证书和私钥，否则 `validate`/`render`/`run` 会报 `rediss:// requires redis_tls_ca` / `redis_tls_cert` / `redis_tls_key`：
+
+- **优先级**：YAML 顶层 `redis_tls_ca`/`redis_tls_cert`/`redis_tls_key` 优先；字段省略时分别回退到 `ADX_REDIS_TLS_CA`/`ADX_REDIS_TLS_CERT`/`ADX_REDIS_TLS_KEY`。不要写空字符串：空值不会触发环境变量回退，`adxctl` 会按缺失处理并报错。需要走环境变量时请省略这些字段。
+- **注入**：`render` 会把解析后的 CA/证书/私钥路径注入各服务的 `ADX_REDIS_TLS_CA`/`ADX_REDIS_TLS_CERT`/`ADX_REDIS_TLS_KEY`；如果某个服务在 `services[].env` 中显式设置了同名变量，以服务级值为准。
+- **可用性**：`validate`/`render`/`run` 要求 CA、证书和私钥文件均可读；`status`/`stop` 不依赖证书文件可读，便于证书轮换或挂载暂不可用时查询、停止运行中的部署。
+- **profile**：内置 profile 模板仅以注释提示这些字段；在 profile YAML 顶层补 `redis_tls_ca`/`redis_tls_cert`/`redis_tls_key`，或设置对应 `ADX_REDIS_TLS_*` 环境变量。
 
 `stop_timeout_seconds` 应大于 Relay 的完整退出时间，并为调度和收尾留出余量。内嵌 Relay 的 `ADX_DATA_PLANE_RELAY_DRAIN_TIMEOUT_SEC` 默认 30 秒；等待活跃流结束后，后台服务收尾还可再等待同样的超时，因此不能只按单个 30 秒窗口设置 supervisor 超时，可按 90 秒起配置。e2e 部署生成器当前使用 30 秒，慢排水时可能先触发 supervisor 超时：preserve 不转换为删除，但 adxlet 会被 SIGKILL，`stop` 返回 `phase=terminate` 失败，未完成的排水和心跳随之中断。外层 systemd／Pod 终止宽限期还需覆盖全部受管组件的顺序退出。
 
@@ -132,6 +141,7 @@ profile: node
 
 state_dir: "${ADX_STATE_DIR:-/opt/adx/run/node}"
 redis_url: "${ADX_REDIS_URL}"
+# rediss:// 时：redis_tls_ca: "${ADX_REDIS_TLS_CA}"
 namespace: "${ADX_NAMESPACE:-adx}"
 
 logging:

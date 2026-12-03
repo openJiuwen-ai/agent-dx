@@ -2,6 +2,14 @@
 
 发布包包含 `/opt/adx/current/bin/adx-inspect`。它读取与 `adxctl` 相同的**本机部署 YAML**，从其中的 `redis_url` 和 `namespace` 连接 ADX 状态库。部署 YAML 中可以使用环境变量展开；例如 AKernel Coordinator Pod 通过 `ADX_REDIS_URL` 注入连接信息。不需要在命令行参数中输入 Redis 密码。
 
+当 `redis_url` 使用 `rediss://` 时启用 mTLS，需要 CA、客户端证书和私钥，选择顺序为：
+
+1. 部署 YAML 顶层 `redis_tls_ca`/`redis_tls_cert`/`redis_tls_key`；
+2. 字段省略时，回退环境变量 `ADX_REDIS_TLS_CA`/`ADX_REDIS_TLS_CERT`/`ADX_REDIS_TLS_KEY`；
+3. 任一缺失或文件不可读时，命令失败并给出具体原因。
+
+`adx-inspect` 只读取部署级字段或进程环境，不读取 `services[].env` 中的 `ADX_REDIS_TLS_*`；明文 `redis://` 忽略这些字段。需要环境变量回退时请**省略**对应字段，不要写成空字符串，以避免与 `adxctl` 的校验行为产生差异。
+
 ```sh
 # 在 ADX 主机上
 /opt/adx/current/bin/adx-inspect -c /opt/adx/config/deployment.yaml summary

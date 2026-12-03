@@ -2,6 +2,73 @@ use crate::*;
 use redis::aio::MultiplexedConnection;
 use std::time::Duration;
 
+fn read_tls_file(name: &str) -> redis::RedisResult<Vec<u8>> {
+    let path = std::env::var(name).map_err(|_| {
+        redis::RedisError::from((
+            redis::ErrorKind::InvalidClientConfig,
+            "Redis mTLS requires ADX_REDIS_TLS_CA, ADX_REDIS_TLS_CERT and ADX_REDIS_TLS_KEY",
+        ))
+    })?;
+    std::fs::read(&path).map_err(|_| {
+        redis::RedisError::from((
+            redis::ErrorKind::InvalidClientConfig,
+            "cannot read Redis TLS material",
+        ))
+    })
+}
+
+/// `rediss://` uses the AgentOS CA and ADX internal client identity.
+fn uses_tls(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rediss:"))
+}
+
+fn tls_material_configured() -> bool {
+    [
+        "ADX_REDIS_TLS_CA",
+        "ADX_REDIS_TLS_CERT",
+        "ADX_REDIS_TLS_KEY",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.as_os_str().is_empty()))
+}
+
+fn redis_client(url: &str) -> redis::RedisResult<redis::Client> {
+    if !uses_tls(url) && tls_material_configured() {
+        return Err(redis::RedisError::from((
+            redis::ErrorKind::InvalidClientConfig,
+            "Redis TLS material is configured but redis_url is not rediss://",
+        )));
+    }
+    if uses_tls(url) {
+        let root_cert = read_tls_file("ADX_REDIS_TLS_CA")?;
+        let client_cert = read_tls_file("ADX_REDIS_TLS_CERT")?;
+        let client_key = read_tls_file("ADX_REDIS_TLS_KEY")?;
+        // Do not surface the third-party error here: redis-rs may echo the
+        // connection string (which can carry a password) in its Display.
+        redis::Client::build_with_tls(
+            url,
+            redis::TlsCertificates {
+                client_tls: Some(redis::ClientTlsConfig {
+                    client_cert,
+                    client_key,
+                }),
+                root_cert: Some(root_cert),
+            },
+        )
+        .map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "invalid Redis mTLS configuration for rediss://",
+            ))
+        })
+    } else {
+        redis::Client::open(url).map_err(|_| {
+            redis::RedisError::from((redis::ErrorKind::InvalidClientConfig, "invalid Redis URL"))
+        })
+    }
+}
+
 // Validate all preconditions before mutation. Values remain opaque JSON strings;
 // only the revision string is decoded, so application u64 fields never pass through Lua numbers.
 const CAS: &str = r#"
@@ -95,8 +162,8 @@ impl RedisRepository {
                 "invalid namespace, timeout or Redis concurrency budget".into(),
             ));
         }
-        let client =
-            redis::Client::open(url).map_err(|_| Error::Invalid("invalid Redis URL".into()))?;
+        let client = redis_client(url)
+            .map_err(|error| Error::Invalid(format!("invalid Redis URL: {error}")))?;
         Ok(Self {
             client,
             connection: std::sync::Arc::new(tokio::sync::Mutex::new(ConnectionState {

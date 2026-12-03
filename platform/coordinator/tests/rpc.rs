@@ -2451,6 +2451,23 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
         ingress.get_snapshot(get).await.unwrap_err().code(),
         tonic::Code::PermissionDenied
     );
+    // A node certificate must not be promoted to ApiServer merely by sending
+    // CallerContext; otherwise any node can bypass the source-session check and
+    // read a snapshot owned by another node/tenant.
+    let mut foreign_source = snapshot.clone();
+    foreign_source.id = "snapshot-other-node".into();
+    foreign_source.source_node_id = "other".into();
+    session.publish_snapshot(foreign_source.clone()).await.unwrap();
+    let mut node =
+        pb::snapshot_service_client::SnapshotServiceClient::new(channel(address, "node").await);
+    assert!(node
+        .get_snapshot(pb::GetSnapshotRequest {
+            node_session_id: "boot".into(),
+            id: foreign_source.id,
+            caller: caller(),
+        })
+        .await
+        .is_err());
     assert_eq!(
         client
             .publish_snapshot(pb::PublishSnapshotRequest {

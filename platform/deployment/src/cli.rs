@@ -87,7 +87,8 @@ impl Cli {
         let config_path = self.config;
         match self.command {
             Command::Validate => {
-                load_deployment(&config_path)?;
+                let deployment = load_deployment(&config_path)?;
+                deployment.validate_redis_tls_material()?;
                 println!("configuration valid: {}", config_path.display());
             }
             Command::Render { output } => {

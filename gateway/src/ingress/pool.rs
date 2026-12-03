@@ -301,12 +301,16 @@ impl H2ConnectionPool {
         let tcp = TcpStream::connect(node).await?;
         tcp.set_nodelay(true)?;
         if let Some(tls_config) = &self.config.tls_config {
-            let server_name = self.config.tls_server_name.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "node TLS server name is required",
-                )
-            })?;
+            // Explicit name wins; otherwise derive it from the target node so
+            // IP-SAN certificates are validated per connection.
+            let server_name = match self.config.tls_server_name.as_deref() {
+                Some(name) if !adx_transport::tls::is_auto_server_name(name) => name.to_owned(),
+                _ => node
+                    .rsplit_once(':')
+                    .map(|(host, _)| host)
+                    .unwrap_or(node)
+                    .to_owned(),
+            };
             let server_name = ServerName::try_from(server_name)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
             let io = TlsConnector::from(tls_config.clone())
