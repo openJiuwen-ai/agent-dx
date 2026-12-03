@@ -19,9 +19,9 @@ mkdir -p "$CARGO_HOME" "$CARGO_TARGET_DIR"
 config_tmp=$(mktemp "$CARGO_HOME/config.toml.tmp.XXXXXXXX")
 cat > "$config_tmp" <<'CONFIG'
 [source.crates-io]
-replace-with = "rsproxy-sparse"
-[source.rsproxy-sparse]
-registry = "sparse+https://rsproxy.cn/index/"
+replace-with = "ustc-sparse"
+[source.ustc-sparse]
+registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
 [net]
 git-fetch-with-cli = true
 CONFIG
@@ -47,4 +47,4 @@ if [[ -n "$wrapper" ]]; then
     printf 'sccache server unavailable; compiling without sccache\n' >&2
   fi
 fi
-printf 'Rust=%s Cargo source=rsproxy-sparse\nCARGO_HOME=%s\nCARGO_TARGET_DIR=%s\nRUSTC_WRAPPER=%s\n' "$actual" "$CARGO_HOME" "$CARGO_TARGET_DIR" "${RUSTC_WRAPPER:-none}"
+printf 'Rust=%s Cargo source=ustc-sparse\nCARGO_HOME=%s\nCARGO_TARGET_DIR=%s\nRUSTC_WRAPPER=%s\n' "$actual" "$CARGO_HOME" "$CARGO_TARGET_DIR" "${RUSTC_WRAPPER:-none}"
