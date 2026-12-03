@@ -1429,6 +1429,18 @@ FabricMem 的最低条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。HDK 25.5.x 不支�
 
 OwnerFs HIXL v1 要求双方显式提供 `memory_kind`；不要混部未上线的旧协议原型。切换前先排空并停止双方 Node，再同步更新配置和进程环境后重启。回退 Fabric 时按同样顺序操作，恢复原 RoCE 配置，或将两端恢复为 `transport = "hccs"`、`buffer_pool = true`、`fabric_mem = false`，并移除所有显式的 `fabric_mem_*` 调优字段。如同时回退二进制，恢复与该版本配套的模块及配置（旧版本使用 `export_slots`）。
 
+[A3 双卡 FabricMem 远端读模板](../../build/config/examples/afs/node-a3-fabricmem-read.toml)是可选的完整 Node 配置，
+适用于同一 super-pod 内的 A3 双卡 OwnerFs 节点。模板使用 `fs = "ownerfs"`、`data_mode = "hixl"`、
+HCCS（`transport = "hccs"`）和 `fabric_mem = true`，关闭中转池（`buffer_pool = false`）。
+模板开启按 lane 共享读会话（`ownerfs_read_sessions_per_lane = true`），关闭远端缓冲写（`ownerfs_buffered_writes = false`）。
+每个 Reader 到同一 Home 的所有 lane 共用 8 个在途读窗口名额（`ownerfs_sessions_per_home = 8`），
+默认最多同时预热两条 lane。这里的只读仅指该远端 HIXL 数据路径，不表示整个文件系统只读。
+
+模板以 `node-a` 为例，Node 和 Meta 的示例地址分别为 `192.0.2.10` 和 `192.0.2.20`，ACL 可见设备号为 `0`、`1`。
+两端分别改成本机的 Node ID、对端可达的本机地址、实际路径和本机证书，并配置各自的对端信任
+（`[hixl].trusted_peers` 与 `trusted_node_certs`）；Meta 的 `trusted_node_certs` 须分别将两端 Node ID 绑定到各自的证书。
+模板中的 `tls_encryption_enabled = true` 需与 Meta 和另一端一致。已有部署按需合并 `fs`、`data_mode` 和 `[hixl]`，保留现场身份、地址和一致的 TLS 策略。
+
 启用中转池时，只设置 `buffer_pool = true` 即可使用默认规格。`buffer_pool_count` 是每个设备池的块数，`buffer_pool_size_mib` 是每块的 MiB 数。每条 lane 有两个池，默认 `4 × 8 MiB × 2 = 64 MiB` HBM。每池块数和每块 MiB 数均为 1..=64，两池合计每条 lane 不超过 512 MiB；Host 收发槽另算。
 
 RoCE 启用中转池时，在两端启动 Node 前都设置以下环境变量，显式选择 RoCE 链路：
