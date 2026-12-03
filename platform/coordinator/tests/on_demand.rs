@@ -2439,6 +2439,44 @@ async fn quota_termination_retire_keeps_the_failed_record_and_blocks_recovery() 
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn quota_failed_checkpoint_is_not_recovered_or_cleared() {
+    let rig = Rig::new(Duration::from_secs(2)).await;
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut record = stored.result.clone().unwrap();
+    record.revision += 1;
+    record.state = adx_core::EnvironmentState::Failed;
+    record.failure = Some(adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+        exit_code: None,
+        probe_failure: None,
+        quota: Some(adx_core::WorkspaceQuota {
+            host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+            quota_bytes: 1,
+            usage_bytes: 2,
+            sampled_at_unix_millis: 3,
+        }),
+        message: "workspace usage exceeds quota".into(),
+    });
+    rig.session.commit(record).await.unwrap();
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+
+    assert_eq!(rig.rpc.recover_environments().await.unwrap(), 0);
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(stored.assignment.node_id, "a");
+    let record = stored.result.unwrap();
+    assert_eq!(record.state, adx_core::EnvironmentState::Failed);
+    assert_eq!(
+        record.failure.as_ref().map(|failure| failure.reason),
+        Some(adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded)
+    );
+    assert!(record.checkpoint.is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn background_resume_round_does_not_starve_later_intents() {
     let mut rig = Rig::new(Duration::from_secs(2)).await;
     let template = rig.session.get("sleep").await.unwrap().result.unwrap();
