@@ -80,7 +80,9 @@ impl Redis {
         child.wait().unwrap();
     }
     pub async fn store(&self) -> RedisStore {
-        RedisStore::connect(&self.url, "test", Duration::from_millis(300))
+        // Allow AOF fsync and CI scheduling in functional tests. Timing tests
+        // connect their own stores with explicit operation budgets.
+        RedisStore::connect(&self.url, "test", Duration::from_secs(2))
             .await
             .unwrap()
     }
