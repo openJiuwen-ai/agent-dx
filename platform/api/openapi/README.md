@@ -60,12 +60,12 @@ auto-resume flag is required. See the
 ```sh
 python3 -m venv out/docs-venv
 out/docs-venv/bin/python -m pip install -r build/docs/requirements.txt
-out/docs-venv/bin/python build/docs/openapi_check.py
-out/docs-venv/bin/python -m unittest discover -s build/docs/tests -v
-python3 build/docs/check.py
+make docs-check PYTHON=out/docs-venv/bin/python
 ```
 
-The basic CI source gate runs the OpenAPI checks. They compare the implemented
+`make test` includes this documentation gate. The basic CI source gate runs the
+same OpenAPI checks, including strict YAML parsing that rejects duplicate keys.
+They compare the implemented
 Environment/scheduler/admin routes, create JSON fields and all public
 `process.*`/`file.*`/`shell.*`/`entrypoint.*` dispatch aliases with the contracts;
 validate schema syntax, local references, operation IDs and schema examples;
