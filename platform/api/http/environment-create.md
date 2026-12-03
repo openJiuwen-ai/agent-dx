@@ -153,6 +153,15 @@ open, because the Coordinator may still be starting; the served
 check for `host-path-denylist-v1` in `GET /api/environment/v1/capabilities`.
 Details and error semantics are in the [error contract](error-contract.md#host-path-黑名单准入).
 
+A parent-directory mount is not rejected merely because one of its children is
+denied: the denylist rejects only a source equal to an entry or beneath it.
+Deployments must therefore make `allowed_host_paths` converge on the workspace
+leaf directories instead of using `*` or a parent directory as the baseline for
+a denylist scenario; otherwise unlisted siblings remain mountable and only the
+running lookup/termination loop catches them. Host-path lookup promises that a
+mount source equals the queried directory or lies beneath it; querying a child
+does not discover a parent-directory mount.
+
 Environments exceeding their workspace quota can be terminated by monitoring
 through the reason-carrying delete (`workspace-quota-termination-v1`); a
 terminated Environment holds its name and blocks recovery until an explicit

@@ -298,6 +298,8 @@ Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点�
 
 黑名单优先于白名单，包括 `allowed_host_paths: ["*"]`；administrator 身份不豁免。判定作用于构建后的 `spec.execution.mounts`，因此覆盖 HTTP 原生创建、E2B `/v2/sandboxes`、Agent Activator 的共同创建路径，以及快照恢复继承和模板渲染产生的挂载。它只作用于创建准入：已运行沙箱不受影响，由运行中盘点与带原因终止处理。
 
+父目录挂载不因任何子目录被拉黑而被拒绝：黑名单只拒绝等于条目或位于条目之下的挂载源，不会因为查询或白名单里存在更深的条目而扩大到父路径。反过来，`allowed_host_paths` 必须收敛到工作区叶子目录，不能以 `*` 或父目录作为黑名单场景的基线；否则同一父目录下未被拉黑的兄弟子目录仍可通过挂载，准入只能依赖运行中反查兜底。按挂载路径反查只承诺“挂载点等于查询目录或位于查询目录之下”，不承诺从子目录查询反查出父目录挂载。
+
 黑名单的唯一权威是 Coordinator，API Server 只缓存其推送的完整帧并通过管理员接口转发写入（`/api/admin/v1/host-path-denylist`，见 [Environment OpenAPI](../openapi/environment.yaml)）：
 
 - 首帧未到（Coordinator 刚启动或 watch 不可达）时 **fail-open**：视为空集合放行，`adx_apiserver_host_path_policy_revision` 为 0，创建拒绝日志携带判定所用帧 revision，运维据此识别该窗口。窗口内新增条目不生效，由监控服务的"盘点 + 带原因终止"兜底。
