@@ -11,6 +11,8 @@ pub struct Redis {
     binary: PathBuf,
 }
 impl Redis {
+    pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
     pub async fn new() -> Self {
         let binary = std::env::var_os("ADX_TEST_REDIS_SERVER")
             .expect("set ADX_TEST_REDIS_SERVER to an actual redis-server executable")
@@ -80,7 +82,13 @@ impl Redis {
         child.wait().unwrap();
     }
     pub async fn store(&self) -> RedisStore {
-        RedisStore::connect(&self.url, "test", Duration::from_millis(300))
+        // Allow AOF fsync and CI scheduling in functional tests. Timing tests
+        // connect their own stores with explicit operation budgets.
+        self.store_with_timeout(Self::COMMAND_TIMEOUT).await
+    }
+
+    pub async fn store_with_timeout(&self, timeout: Duration) -> RedisStore {
+        RedisStore::connect(&self.url, "test", timeout)
             .await
             .unwrap()
     }

@@ -2,12 +2,12 @@
 //! expiry by Redis server time, and the crash window between acquire and
 //! begin (epoch 0) recovering without manual cleanup.
 use super::common::Redis;
-use super::STATE_TEST_REDIS_TIMEOUT;
 use adx_coordinator::lease::CoordinatorLease;
 use std::time::Duration;
 
 fn lease(redis: &Redis) -> CoordinatorLease {
-    CoordinatorLease::new(&redis.url, "lease-test", STATE_TEST_REDIS_TIMEOUT).unwrap()
+    // Allow local Redis to fsync under CI load. Each test sets its own lease lifetime.
+    CoordinatorLease::new(&redis.url, "lease-test", Duration::from_secs(5)).unwrap()
 }
 
 #[tokio::test]

@@ -34,6 +34,38 @@ class CommandResponse(dict):
 @pytest.mark.parametrize("status,code", [("SUCCEEDED", 0), ("FAILED", 17)])
 @pytest.mark.parametrize("asynchronous", [False, True])
 @pytest.mark.parametrize("websocket", [False, True])
+def test_incomplete_output_preserves_result_without_retry_or_exception(status, code, asynchronous, websocket):
+    client = CommandClient(websocket)
+    client.invoke.return_value = {
+        "command_id": "cmd-42", "status": status, "exit_code": code,
+        "stdout": "retained", "stderr": "", "truncated": True, "stdout_truncated": True,
+        "output_complete": False, "stdout_end_reason": "deadline", "stderr_end_reason": "eof",
+    }
+    handle = CommandHandle("cmd-42", client, "environment")
+    result = asyncio.run(handle.wait_async(10)) if asynchronous else handle.wait(10)
+    assert result.status == CommandStatus(status)
+    assert result.exit_code == code
+    assert result.stdout == "retained"
+    assert result.truncated and result.stdout_truncated
+    assert result.output_complete is False
+    assert result.stdout_end_reason == "deadline"
+    assert result.stderr_end_reason == "eof"
+    assert result.error_code is None
+    client.invoke.assert_called_once()
+
+
+def test_older_server_does_not_imply_output_completeness():
+    client = CommandClient()
+    client.invoke.return_value = {"status": "SUCCEEDED", "exit_code": 0, "stdout": "retained"}
+    result = CommandHandle("cmd-42", client, "environment").wait(10)
+    assert result.stdout == "retained"
+    assert result.output_complete is None
+    assert result.stdout_end_reason is None
+
+
+@pytest.mark.parametrize("status,code", [("SUCCEEDED", 0), ("FAILED", 17)])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("websocket", [False, True])
 def test_torn_terminal_observation_is_reread_without_command_replay(status, code, asynchronous, websocket):
     client = CommandClient(websocket)
     client.invoke.side_effect = [

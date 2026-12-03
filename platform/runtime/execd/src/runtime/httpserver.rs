@@ -350,7 +350,7 @@ async fn handle_one_request(
         if method == "GET" && route == "/metrics" {
             let metrics = super::cmd::command_metrics();
             let body = format!(
-            "command_records {}\ncommand_running {}\ncommand_completed {}\ncommand_result_bytes {}\ncommand_result_truncated_total {}\ncommand_record_expired_total {}\ncommand_id_conflict_total {}\ncommand_watch_connections {}\n",
+            "command_records {}\ncommand_running {}\ncommand_completed {}\ncommand_result_bytes {}\ncommand_result_truncated_total {}\ncommand_record_expired_total {}\ncommand_id_conflict_total {}\ncommand_watch_connections {}\ncommand_output_pipes {}\ncommand_output_drain_timeout_total {}\ncommand_output_read_error_total {}\n",
             metrics.records,
             metrics.running,
             metrics.completed,
@@ -359,6 +359,9 @@ async fn handle_one_request(
             metrics.record_expired_total,
             metrics.id_conflict_total,
             COMMAND_WATCHERS.load(std::sync::atomic::Ordering::Relaxed),
+            metrics.output_pipes,
+            metrics.output_drain_timeout_total,
+            metrics.output_read_error_total,
         );
             return write_resp(sock, 200, &body).await;
         }
