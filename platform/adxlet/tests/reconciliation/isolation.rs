@@ -384,6 +384,7 @@ async fn reconciliation_wake_requires_current_coordinator_session_and_coalesces(
 async fn pause(node: &Arc<Adxlet>, record: EnvironmentRecord) -> EnvironmentRecord {
     let rpc = adxlet::rpc::NodeRpc::new(node.clone(), Peers::network(), "test-session".into());
     rpc.pause_environment(request(pb::PauseEnvironmentRequest {
+        disconnect_streams_after_seconds: None,
         assignment: Some(record.assignment.try_into().unwrap()),
         caller: Some(pb::CallerContext {
             tenant_id: "t".into(),

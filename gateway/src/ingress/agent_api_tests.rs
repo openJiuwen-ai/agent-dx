@@ -1482,6 +1482,127 @@ async fn shared_service_access_retries_only_unsent_generation_and_checks_tenant(
     ));
 }
 
+#[tokio::test]
+async fn agent_http_and_ws_short_circuit_relay_unavailable_without_retrying_activator() {
+    use crate::ingress::agent_api::AgentApi;
+    use crate::ingress::agent_service::{AgentV2Access, ServiceAccessError, ServiceSelector};
+    use adx_agent_api::request::RequestContext;
+    use adx_agent_core::{Protocol, Scope};
+    let store = Arc::new(RouteStore::new());
+    store.set_ready(true);
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let template = serde_json::from_value(serde_json::json!({"name":"demo","version":"1","image":"app:1","isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":512},"service":[{"protocol":"ws","port":8080},{"protocol":"http","port":8080}]})).unwrap();
+    state
+        .publish("tenant", &adx_agent_core::TemplateDraft::from(&template))
+        .await
+        .unwrap();
+    let backend = Arc::new(Backend::default());
+    let managed = Arc::new(adx_agent_api::managed::ManagedService::new(Arc::new(
+        remote_control(adx_activator::Activator::new(
+            state.clone(),
+            backend.clone(),
+        ))
+        .await,
+    )));
+    let api = Arc::new(AgentApi {
+        managed: managed.clone(),
+        request_timeout: std::time::Duration::from_secs(2),
+    });
+    let pool = H2PoolConfig {
+        relay_retry_budget: std::time::Duration::from_millis(40),
+        ..Default::default()
+    };
+    let gateway = Arc::new(
+        Ingress::new(
+            Arc::new(IngressRouteResolver::new(store.clone())),
+            DataPlaneL4Connector::new(pool),
+            IngressAuthenticator::with_verifier(Arc::new(Identity)),
+            50090,
+            8765,
+            "127.0.0.1:1",
+            vec![],
+        )
+        .with_agent_api(api),
+    );
+    let access = AgentV2Access::new(managed);
+    let scope = Scope {
+        tenant: "tenant".into(),
+        template: "demo".into(),
+        template_ref: adx_agent_core::TemplateRef::Version("1".into()),
+        binding_id: "binding".into(),
+    };
+    let selector = ServiceSelector {
+        protocol: Protocol::Ws,
+        port: None,
+    };
+    let selection = access
+        .select(
+            Arc::new(RequestContext::new(std::time::Duration::from_secs(2))),
+            scope.clone(),
+            selector,
+        )
+        .await
+        .unwrap();
+    let binding = state.binding(&scope).await.unwrap().unwrap();
+    // Bind an unused local port and immediately drop it so Relay CONNECT gets ECONNREFUSED.
+    let dead_relay = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    store.put(
+        serde_json::from_value(serde_json::json!({
+            "instanceID": binding.current.environment_id,
+            "instanceStatus": {"code": 3},
+            "tenantID": "tenant",
+            "environmentID": "runtime",
+            "environmentIP": "127.0.0.1",
+            "nodeProxyAddress": dead_relay.to_string(),
+        }))
+        .unwrap(),
+    );
+
+    // 1. Agent WS / shared service access must short-circuit RelayUnavailable without retrying Activator.
+    let before_ws = backend.1.load(Ordering::SeqCst);
+    let ws_err = access
+        .connect_service(&gateway, selection)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(
+        &ws_err,
+        ServiceAccessError::Ingress(IngressOpenError::Connect(err))
+            if crate::ingress::pool::is_relay_unavailable(err)
+    ));
+    assert_eq!(
+        backend.1.load(Ordering::SeqCst),
+        before_ws,
+        "Agent WS RelayUnavailable must not trigger Activator retry or wake"
+    );
+
+    // 2. Agent HTTP path must return 503 directly without calling api.retry_data().
+    let (mut sender, serving, client) = connection(gateway, IngressSecurity::Tls).await;
+    let before_http = backend.1.load(Ordering::SeqCst);
+    let http_req = Request::builder()
+        .method("GET")
+        .uri("/agent/http/ping?target=urn:adx:template:demo:1&port=8080")
+        .header("x-adx-binding-id", "binding")
+        .header("x-trace-id", "trace-relay-unavailable-http")
+        .header("authorization", "Bearer tenant")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = sender.send_request(http_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        backend.1.load(Ordering::SeqCst),
+        before_http,
+        "Agent HTTP RelayUnavailable must not re-select via Activator or wake"
+    );
+    drop(sender);
+    serving.abort();
+    client.abort();
+}
+
 #[cfg(feature = "mock-e2e")]
 #[tokio::test]
 async fn jiuwen_cold_start_waits_for_backend_listener_before_ws_handshake() {

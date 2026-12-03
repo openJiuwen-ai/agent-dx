@@ -17,6 +17,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+use super::pool::H2TransportHealth;
+
+pub trait BackendHttpTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static {
+    /// Direct transports may omit the H2 probe.
+    fn transport_health(&self) -> Option<H2TransportHealth>;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendHttpPoolConfig {
     pub max_connections_per_endpoint: usize,
@@ -110,6 +117,7 @@ struct EndpointPool {
 struct IdleConnection {
     sender: SendRequest<super::server::ProxyBody>,
     driver: DriverWatch,
+    transport_health: Option<H2TransportHealth>,
     idle_since: Instant,
     opened_at: Instant,
     observation: Option<Arc<crate::common::transfer::H2Observation>>,
@@ -219,7 +227,7 @@ impl BackendHttpPool {
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = io::Result<T>>,
-        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        T: BackendHttpTransport,
     {
         self.send_recoverable(key, request, open, || Ok(()))
             .await
@@ -240,7 +248,7 @@ impl BackendHttpPool {
         F: FnOnce() -> Fut,
         V: FnOnce() -> io::Result<()>,
         Fut: Future<Output = io::Result<T>>,
-        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        T: BackendHttpTransport,
     {
         self.send_observed_recoverable(
             key,
@@ -262,7 +270,7 @@ impl BackendHttpPool {
         F: FnOnce() -> Fut,
         V: FnOnce() -> io::Result<()>,
         Fut: Future<Output = io::Result<(T, Option<Arc<crate::common::transfer::H2Observation>>)>>,
-        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        T: BackendHttpTransport,
     {
         // The pool always opens HTTP/1.1 connections to the sandbox. An
         // HTTP/2 client request therefore must not retain its inbound version
@@ -286,10 +294,11 @@ impl BackendHttpPool {
                 return Err(BackendHttpPoolError::Closed);
             }
 
-            let (sender, driver, opened_at, reused, observation) = loop {
+            let (sender, driver, transport_health, opened_at, reused, observation) = loop {
                 let Some(mut idle) = self.inner.take_idle(&endpoint) else {
                     let (stream, observation) =
                         open().await.map_err(BackendHttpPoolError::Connect)?;
+                    let transport_health = stream.transport_health();
                     let (sender, connection) =
                         hyper::client::conn::http1::handshake(TokioIo::new(stream))
                             .await
@@ -300,12 +309,15 @@ impl BackendHttpPool {
                             tracing::debug!(%error, "pooled environment HTTP connection closed");
                         }
                     }));
-                    break (sender, DriverWatch::new(task), Instant::now(), false, observation);
+                    break (sender, DriverWatch::new(task), transport_health, Instant::now(), false, observation);
                 };
-                if idle.driver.while_alive(idle.sender.ready()).await.is_ok() {
+                if idle.driver.while_alive(idle.sender.ready()).await.is_ok()
+                    && idle.transport_health.as_ref().is_none_or(H2TransportHealth::is_healthy)
+                {
                     break (
                         idle.sender,
                         idle.driver,
+                        idle.transport_health,
                         idle.opened_at,
                         true,
                         idle.observation,
@@ -317,6 +329,7 @@ impl BackendHttpPool {
             Ok::<_, BackendHttpPoolError>((
                 sender,
                 driver,
+                transport_health,
                 opened_at,
                 endpoint,
                 permit,
@@ -325,11 +338,19 @@ impl BackendHttpPool {
             ))
         }
         .await;
-        let (mut sender, mut driver, opened_at, endpoint, permit, reused, observation) =
-            match prepared {
-                Ok(value) => value,
-                Err(error) => return Err((error, Some(request))),
-            };
+        let (
+            mut sender,
+            mut driver,
+            transport_health,
+            opened_at,
+            endpoint,
+            permit,
+            reused,
+            observation,
+        ) = match prepared {
+            Ok(value) => value,
+            Err(error) => return Err((error, Some(request))),
+        };
         if !endpoint.valid.load(Ordering::Acquire) {
             return Err((BackendHttpPoolError::Closed, Some(request)));
         }
@@ -362,6 +383,7 @@ impl BackendHttpPool {
         let lease = ConnectionLease {
             sender: Some(sender),
             driver,
+            transport_health,
             opened_at,
             endpoint,
             pool: Arc::downgrade(&self.inner),
@@ -411,6 +433,10 @@ impl PoolInner {
             if now.duration_since(connection.idle_since) <= self.config.idle_timeout
                 && now.duration_since(connection.opened_at) < self.config.max_connection_lifetime
                 && !connection.sender.is_closed()
+                && connection
+                    .transport_health
+                    .as_ref()
+                    .is_none_or(H2TransportHealth::is_healthy)
             {
                 return Some(connection);
             }
@@ -426,12 +452,16 @@ impl PoolInner {
         driver: DriverWatch,
         opened_at: Instant,
         observation: Option<Arc<crate::common::transfer::H2Observation>>,
+        transport_health: Option<H2TransportHealth>,
     ) {
         // Serialize the validity check and insertion with invalidation's queue drain.
         let mut idle = endpoint.idle.lock().unwrap();
         if !endpoint.valid.load(Ordering::Acquire)
             || sender.is_closed()
             || driver.finished
+            || !transport_health
+                .as_ref()
+                .is_none_or(H2TransportHealth::is_healthy)
             || opened_at.elapsed() >= self.config.max_connection_lifetime
         {
             self.discarded_total.fetch_add(1, Ordering::Relaxed);
@@ -451,6 +481,7 @@ impl PoolInner {
         idle.push_back(IdleConnection {
             sender,
             driver,
+            transport_health,
             idle_since: Instant::now(),
             opened_at,
             observation,
@@ -468,6 +499,10 @@ impl PoolInner {
                     && now.duration_since(connection.opened_at)
                         < self.config.max_connection_lifetime
                     && !connection.sender.is_closed()
+                    && connection
+                        .transport_health
+                        .as_ref()
+                        .is_none_or(H2TransportHealth::is_healthy)
             });
             let removed = before - idle.len();
             if removed > 0 {
@@ -510,6 +545,7 @@ impl PoolInner {
 struct ConnectionLease {
     sender: Option<SendRequest<super::server::ProxyBody>>,
     driver: DriverWatch,
+    transport_health: Option<H2TransportHealth>,
     opened_at: Instant,
     endpoint: Arc<EndpointPool>,
     pool: std::sync::Weak<PoolInner>,
@@ -534,6 +570,7 @@ impl ConnectionLease {
                     self.driver,
                     self.opened_at,
                     self.observation.take(),
+                    self.transport_health,
                 );
             }
         } else if let Some(pool) = self.pool.upgrade() {
@@ -740,6 +777,7 @@ mod driver_tests {
             lease: Some(ConnectionLease {
                 sender: Some(sender),
                 driver,
+                transport_health: None,
                 opened_at: Instant::now(),
                 endpoint: endpoint.clone(),
                 pool: Arc::downgrade(&pool.inner),
@@ -826,6 +864,12 @@ mod retry_tests {
     use hyper::service::service_fn;
     use std::convert::Infallible;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    impl BackendHttpTransport for tokio::io::DuplexStream {
+        fn transport_health(&self) -> Option<H2TransportHealth> {
+            None
+        }
+    }
 
     async fn exercise(fail_before_send: bool, reject_admission: bool) {
         let pool = BackendHttpPool::new(BackendHttpPoolConfig::default());
@@ -925,6 +969,93 @@ mod retry_tests {
         connection.abort();
         task.abort();
     }
+    #[tokio::test]
+    async fn reaper_discards_closed_h2_transports_and_preserves_healthy_idle_connections() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            let mut held = Vec::new();
+            while let Some(request) = connection.accept().await {
+                let (request, mut respond) = request.unwrap();
+                let send = respond.send_response(Response::new(()), false).unwrap();
+                held.push((request, send));
+            }
+        });
+        let h2_pool = super::super::pool::H2ConnectionPool::new(super::super::pool::H2PoolConfig {
+            connections_per_node: 1,
+            max_connections_per_node: 1,
+            ..Default::default()
+        });
+        let target = crate::common::protocol::ConnectTarget {
+            instance_id: "instance".into(),
+            workload_id: "workload".into(),
+            target_ip: "127.0.0.1".parse().unwrap(),
+            target_port: 8080,
+            request_id: "reaper".into(),
+        };
+        let (_send, _recv, guard) = h2_pool.connect(&address, &target).await.unwrap();
+        let health = guard.transport_health.clone();
+        assert!(health.is_healthy());
+        let pool = BackendHttpPool::new(BackendHttpPoolConfig::default());
+        let endpoint = pool.inner.endpoint(&BackendHttpPoolKey {
+            route_revision: 1,
+            relay_address: address,
+            instance_id: target.instance_id,
+            workload_id: target.workload_id,
+            target_ip: target.target_ip,
+            target_port: target.target_port,
+        });
+        // Keep HTTP/1 senders open independently, so only H2 health can evict
+        // the first entry. A healthy entry on the same endpoint must survive.
+        let mut peers = Vec::new();
+        let mut drivers = Vec::new();
+        for transport_health in [Some(health.clone()), None] {
+            let (stream, peer) = tokio::io::duplex(4096);
+            peers.push(peer);
+            let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            let task = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            drivers.push(task.abort_handle());
+            pool.inner.return_idle(
+                &endpoint,
+                sender,
+                DriverWatch::new(task),
+                Instant::now(),
+                None,
+                transport_health,
+            );
+        }
+        assert_eq!(pool.metrics().idle_connections, 2);
+        peer.abort();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while health.is_healthy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(endpoint
+            .idle
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|connection| !connection.sender.is_closed()));
+        pool.inner.reap_idle();
+        assert_eq!(pool.metrics().idle_connections, 1);
+        assert_eq!(pool.metrics().discarded_total, 1);
+        assert!(endpoint.valid.load(Ordering::Acquire));
+        assert!(!endpoint.permits.is_closed());
+        assert!(pool.inner.take_idle(&endpoint).is_some());
+        for driver in drivers {
+            driver.abort();
+        }
+    }
+
     #[tokio::test]
     async fn connection_failure_returns_the_unconsumed_business_body() {
         exercise(true, false).await;

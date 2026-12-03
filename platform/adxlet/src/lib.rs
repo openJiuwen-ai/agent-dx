@@ -395,8 +395,24 @@ pub trait Routes: Send + Sync {
     async fn finish_reconcile(&self) -> Result<()> {
         Ok(())
     }
+    /// Commit an online takeover only after controller recovery and orphan cleanup.
+    async fn complete_reconcile(&self) -> Result<()> {
+        Ok(())
+    }
+    async fn relay_takeover_complete(&self) -> bool {
+        false
+    }
+    async fn takeover_buffering(&self) -> bool {
+        false
+    }
     async fn ensure_synced(&self) -> Result<()> {
         Ok(())
+    }
+    /// Synchronize the Relay and return its process session, epoch and readiness.
+    /// Returns `Invalid` without a standalone Relay, or a synchronization error
+    /// when the local catalog is incomplete, authority conflicts or Relay is unavailable.
+    async fn sync_relay_now(&self) -> Result<(String, u64, bool)> {
+        Err(Error::Invalid("standalone relay required".into()))
     }
 
     /// Preserve ownership/version while withholding a temporarily unavailable route.
@@ -533,6 +549,8 @@ impl Admission {
 pub const DEFAULT_MAX_CONCURRENT_CHECKPOINTS: usize = 100;
 
 pub(crate) struct Services {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    timer_handoff: Mutex<Option<controller::run_timer::TimerHandoff>>,
     runtime: Arc<dyn RuntimeDriver>,
     runtime_control: Option<runtime_control::RuntimeControlClient>,
     readiness: Arc<dyn Readiness>,
@@ -582,12 +600,16 @@ type AuthorityTasks = BTreeMap<
 
 #[derive(Clone)]
 pub struct Adxlet {
+    admin_state: Arc<admin::AdminState>,
+    recovery_complete: Arc<std::sync::atomic::AtomicBool>,
+    last_recovery_error: Arc<Mutex<String>>,
     node_id: String,
     local_holds: Arc<Mutex<BTreeMap<String, local::LocalHold>>>,
     draining: Arc<std::sync::atomic::AtomicBool>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     lifecycle_ready: Arc<tokio::sync::RwLock<bool>>,
     recovery: Arc<tokio::sync::Mutex<()>>,
+    preserve_actions: Arc<tokio::sync::RwLock<()>>,
     authority_reconciling: Arc<std::sync::atomic::AtomicBool>,
     authority_initialized: Arc<std::sync::atomic::AtomicBool>,
     /// Set once at startup when node pressure sampling is configured; the
@@ -631,18 +653,24 @@ impl Adxlet {
     ) -> Self {
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
+            admin_state: Arc::default(),
+            recovery_complete: Arc::default(),
+            last_recovery_error: Arc::default(),
             node_id,
             local_holds: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopping: stopping.clone(),
             lifecycle_ready: Arc::new(tokio::sync::RwLock::new(true)),
             recovery: Arc::default(),
+            preserve_actions: Arc::default(),
             authority_reconciling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             authority_initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pressure_configured: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             coordinator_epoch: Arc::new(CoordinatorEpochFence::default()),
             retired_environments: Arc::default(),
             services: Arc::new(Services {
+                stopping: stopping.clone(),
+                timer_handoff: Mutex::new(None),
                 runtime,
                 runtime_control: None,
                 readiness,
@@ -756,6 +784,13 @@ impl Adxlet {
     }
 
     pub async fn sync_proxy(&self) -> Result<()> {
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
+        let _recovery = self.recovery.lock().await;
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
         self.services.routes.ensure_synced().await
     }
 
@@ -1138,7 +1173,7 @@ impl Adxlet {
     pub async fn expire_checkpoints(&self) -> Result<()> {
         self.prune_retired_environments();
         let gate = self.lifecycle_ready.read().await;
-        if !*gate || self.is_draining() {
+        if !*gate || self.is_draining() || self.is_stopping() {
             return Ok(());
         }
         let handles: Vec<_> = self
@@ -1169,7 +1204,7 @@ impl Adxlet {
         identity: &adx_core::runtime::RuntimeIdentity,
     ) -> Result<()> {
         let gate = self.lifecycle_ready.read().await;
-        if !*gate || self.is_draining() {
+        if !*gate || self.is_draining() || self.is_stopping() {
             return Ok(());
         }
         let handle = self
@@ -1250,7 +1285,7 @@ impl Adxlet {
     pub async fn monitor_environments(&self) -> Result<()> {
         self.prune_retired_environments();
         let gate = self.lifecycle_ready.read().await;
-        if !*gate || self.is_draining() {
+        if !*gate || self.is_draining() || self.is_stopping() {
             return Ok(());
         }
         let handles: Vec<_> = self

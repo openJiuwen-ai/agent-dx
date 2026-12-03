@@ -408,6 +408,7 @@ impl Controller {
                                 self.record.spec.lifecycle.pause.clone().unwrap_or_default();
                             self.auto_pause(
                                 crate::checkpoint::PauseRequest {
+                                    disconnect_streams_after_seconds: None,
                                     operation_id: format!(
                                         "idle-{}-{}",
                                         self.record.assignment.generation,
@@ -552,6 +553,7 @@ impl Controller {
         let result = self
             .auto_pause(
                 crate::checkpoint::PauseRequest {
+                    disconnect_streams_after_seconds: None,
                     operation_id: format!(
                         "pressure-{}-{}-{}",
                         self.record.assignment.generation,

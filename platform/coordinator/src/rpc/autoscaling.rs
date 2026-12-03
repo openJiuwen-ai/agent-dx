@@ -23,6 +23,7 @@ impl CoordinatorRpc {
                 scheduling_paused: node.scheduling_paused,
                 accepting_allocations: node.node.available
                     && !node.scheduling_paused
+                    && node.process_maintenance.is_none()
                     && node.session.as_ref().is_some_and(|s| s.routable)
                     && state.live.get(&node.node.id).is_some_and(|live| {
                         !live.expired

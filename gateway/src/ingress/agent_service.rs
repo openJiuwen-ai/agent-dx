@@ -367,7 +367,12 @@ impl AgentV2Access {
                         IngressOpenError::Forbidden
                             | IngressOpenError::Auth(_)
                             | IngressOpenError::Draining
-                    ) && !matches!(&error, IngressOpenError::Connect(error) if error.kind() == std::io::ErrorKind::PermissionDenied);
+                    ) && !matches!(
+                        &error,
+                        IngressOpenError::Connect(error)
+                            if error.kind() == std::io::ErrorKind::PermissionDenied
+                                || super::pool::is_relay_unavailable(error)
+                    );
                     if retryable && self.retry(&mut selection).await? {
                         continue;
                     }

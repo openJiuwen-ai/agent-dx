@@ -1,9 +1,15 @@
 //! Durable demand and placement decisions share the Environment's Redis CAS.
 use super::*;
 
+enum ResumeAdmitMode {
+    CreateOrJoin,
+    ExistingOnly,
+}
+
 /// Admission is read from the same fenced snapshot as the Environment. A
 /// planned migration is waiting, not a failed resume or a new wake intent.
 pub(crate) enum ResumeAdmission {
+    Idle,
     Upgrading,
     Running(StoredEnvironment),
     Demanded(StoredEnvironment),
@@ -49,6 +55,7 @@ impl Session {
             ResumeAdmission::Upgrading => Err(Error::Unavailable(
                 "environment is being evacuated; retry after ownership settles".into(),
             )),
+            ResumeAdmission::Idle => Err(Error::Conflict),
         }
     }
 
@@ -58,6 +65,33 @@ impl Session {
         now: u64,
         expected_runtime_id: &str,
         run_timeout_seconds: Option<u64>,
+    ) -> Result<ResumeAdmission> {
+        self.admit_resume_mode(
+            id,
+            now,
+            expected_runtime_id,
+            run_timeout_seconds,
+            ResumeAdmitMode::CreateOrJoin,
+        )
+        .await
+    }
+
+    pub(crate) async fn admit_existing_resume(
+        &self,
+        id: &str,
+        now: u64,
+    ) -> Result<ResumeAdmission> {
+        self.admit_resume_mode(id, now, "", None, ResumeAdmitMode::ExistingOnly)
+            .await
+    }
+
+    async fn admit_resume_mode(
+        &self,
+        id: &str,
+        now: u64,
+        expected_runtime_id: &str,
+        run_timeout_seconds: Option<u64>,
+        mode: ResumeAdmitMode,
     ) -> Result<ResumeAdmission> {
         let field = format!("environment:{id}");
         for _ in 0..ATTEMPTS {
@@ -72,6 +106,10 @@ impl Session {
                 .transpose()?;
             let mut stored: StoredEnvironment = decode(value.as_deref().ok_or(Error::NotFound)?)?;
             stored.validate()?;
+            // Internal retries may advance existing demand, never recreate it.
+            if matches!(mode, ResumeAdmitMode::ExistingOnly) && stored.resume.is_none() {
+                return Ok(ResumeAdmission::Idle);
+            }
             if upgrade
                 .as_ref()
                 .is_some_and(|task| task.blocks_resume(&stored))

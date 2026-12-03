@@ -73,7 +73,7 @@ impl Drop for EmbeddedProxy {
     }
 }
 
-/// Close admission on shutdown, keeping node services alive through Relay drain.
+/// Keep node services alive through the Preserve barrier and optional Relay drain.
 /// Returns admission, service or Relay failures to the process owner.
 pub async fn serve_until_shutdown<E>(
     manager: &crate::Adxlet,
@@ -98,6 +98,14 @@ where
     };
     manager.begin_shutdown().map_err(E::from)?;
     let drain = async {
+        if mode == ShutdownMode::Preserve {
+            let response = manager.preserve_exit(30).await.map_err(E::from)?;
+            if !response.accepted || !response.in_flight_drained {
+                return Err(E::from(Error::Unavailable(
+                    "preserve exit barrier incomplete".into(),
+                )));
+            }
+        }
         if let Some(proxy) = proxy {
             proxy.shutdown().await.map_err(E::from)?;
         }

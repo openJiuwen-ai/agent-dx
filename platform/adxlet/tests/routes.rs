@@ -221,6 +221,13 @@ async fn start<T: RelayService>(service: T) -> (Server, UdsRoutes) {
 struct Handler(Arc<BindingService>);
 #[tonic::async_trait]
 impl RelayService for Handler {
+    async fn begin_relay_drain(
+        &self,
+        request: Request<pb::BeginRelayDrainRequest>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.0.begin_relay_drain(request).await
+    }
+
     type WatchActivityStream = <BindingService as RelayService>::WatchActivityStream;
     async fn watch_activity(
         &self,
@@ -261,6 +268,13 @@ impl RelayService for Handler {
     ) -> Result<Response<data_plane_gateway::node::route_control::proto::BindingState>, Status>
     {
         self.0.replace_bindings(r).await
+    }
+    async fn takeover_bindings(
+        &self,
+        r: Request<data_plane_gateway::node::route_control::proto::TakeoverBindingsRequest>,
+    ) -> Result<Response<data_plane_gateway::node::route_control::proto::BindingState>, Status>
+    {
+        self.0.takeover_bindings(r).await
     }
 
     async fn update_binding(
@@ -334,6 +348,13 @@ struct ConcurrentUpdates {
 
 #[tonic::async_trait]
 impl RelayService for ConcurrentUpdates {
+    async fn begin_relay_drain(
+        &self,
+        request: Request<pb::BeginRelayDrainRequest>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.begin_relay_drain(request).await
+    }
+
     type WatchActivityStream =
         tokio_stream::wrappers::ReceiverStream<Result<pb::ProxyActivitySnapshot, Status>>;
     async fn watch_activity(
@@ -375,6 +396,13 @@ impl RelayService for ConcurrentUpdates {
         request: Request<pb::BindingSnapshot>,
     ) -> Result<Response<pb::BindingState>, Status> {
         self.service.replace_bindings(request).await
+    }
+
+    async fn takeover_bindings(
+        &self,
+        request: Request<pb::TakeoverBindingsRequest>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.takeover_bindings(request).await
     }
 
     async fn update_binding(
@@ -420,6 +448,13 @@ async fn independent_binding_updates_do_not_wait_for_each_other() {
 }
 #[tonic::async_trait]
 impl RelayService for Delayed {
+    async fn begin_relay_drain(
+        &self,
+        request: Request<pb::BeginRelayDrainRequest>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.begin_relay_drain(request).await
+    }
+
     type WatchActivityStream =
         tokio_stream::wrappers::ReceiverStream<Result<pb::ProxyActivitySnapshot, Status>>;
     async fn watch_activity(
@@ -462,6 +497,13 @@ impl RelayService for Delayed {
     ) -> Result<Response<data_plane_gateway::node::route_control::proto::BindingState>, Status>
     {
         self.service.replace_bindings(r).await
+    }
+    async fn takeover_bindings(
+        &self,
+        r: Request<data_plane_gateway::node::route_control::proto::TakeoverBindingsRequest>,
+    ) -> Result<Response<data_plane_gateway::node::route_control::proto::BindingState>, Status>
+    {
+        self.service.takeover_bindings(r).await
     }
 
     async fn update_binding(
@@ -535,18 +577,23 @@ async fn startup_snapshot_gates_traffic_and_proxy_restart_replays_local_catalog(
     assert!(!proxy.ready());
     let (mut server, _previous) = start(Handler(handler.clone())).await;
     assert!(proxy.ready());
+    let before = handler.inspect().await;
     let adapter = UdsRoutes::new(
         server.directory.path().join("route.sock"),
         Duration::from_secs(2),
     )
     .unwrap();
+    // Online takeover of an already-ready Relay keeps traffic open instead of clearing bindings.
     adapter.begin_reconcile().await.unwrap();
-    assert!(!proxy.ready());
+    assert!(proxy.ready());
     adapter.activate(&record()).await.unwrap();
-    assert!(!proxy.ready());
+    assert!(proxy.ready());
     adapter.finish_reconcile().await.unwrap();
+    adapter.complete_reconcile().await.unwrap();
     assert!(proxy.ready());
     let old = handler.inspect().await;
+    assert_eq!(old.sync_epoch, before.sync_epoch + 1);
+    assert_ne!(old.controller_session_id, before.controller_session_id);
     let mut delayed = active(42, 100);
     delayed.proxy_session_id = old.proxy_session_id;
     delayed.sync_epoch = old.sync_epoch;
@@ -637,6 +684,27 @@ async fn idle_admission_barrier_requires_current_idle_activity_and_can_reopen() 
 }
 
 #[tokio::test]
+async fn suspended_binding_preserves_activity_until_cancelled_streams_finish() {
+    let tracker = Arc::new(data_plane_gateway::node::ActivityTracker::new(
+        "suspend-test",
+    ));
+    let relay = Arc::new(
+        Relay::new(GatewayPolicy::new(vec![]))
+            .with_route_enforcement()
+            .with_activity_tracker(tracker.clone()),
+    );
+    let (_server, routes) = start(Handler(Arc::new(BindingService::new(relay)))).await;
+    routes.activate(&record()).await.unwrap();
+    tracker.activate("i");
+    routes.suspend(&record()).await.unwrap();
+    assert_eq!(routes.activity(&record()).await.unwrap().2, 1);
+    tracker.deactivate("i");
+    assert_eq!(routes.activity(&record()).await.unwrap().2, 0);
+    routes.activate(&record()).await.unwrap();
+    assert_eq!(routes.activity(&record()).await.unwrap().2, 0);
+}
+
+#[tokio::test]
 async fn periodic_reconciliation_preserves_ready_binding_session() {
     let proxy = Arc::new(Relay::new(GatewayPolicy::new(vec![])).with_route_enforcement());
     let handler = Arc::new(BindingService::new(proxy.clone()));
@@ -696,4 +764,131 @@ async fn activity_subscription_preserves_bursts_and_reports_binding_retirement()
     .await
     .unwrap()
     .is_err());
+}
+
+struct AdminBackend;
+#[async_trait::async_trait]
+impl adxlet::RuntimeDriver for AdminBackend {
+    async fn start(
+        &self,
+        _: &EnvironmentSpec,
+        _: &str,
+        _: u64,
+        _: &[adx_core::scheduling::DeviceAllocation],
+    ) -> adx_core::Result<std::net::IpAddr> {
+        Err(Error::Unavailable(
+            "admin fixture does not start runtimes".into(),
+        ))
+    }
+    async fn is_running(&self, _: &str) -> adx_core::Result<bool> {
+        Ok(false)
+    }
+    async fn remove(&self, _: &str) -> adx_core::Result<()> {
+        Ok(())
+    }
+}
+#[async_trait::async_trait]
+impl adxlet::Readiness for AdminBackend {
+    async fn wait_ready(&self, _: &EnvironmentRecord) -> adx_core::Result<()> {
+        Ok(())
+    }
+}
+#[async_trait::async_trait]
+impl adxlet::StateSink for AdminBackend {
+    async fn commit(&self, _: &EnvironmentRecord) -> adx_core::Result<adxlet::Durability> {
+        Ok(adxlet::Durability::Published)
+    }
+}
+
+#[tokio::test]
+async fn admin_sync_relay_replays_catalog_into_restarted_relay_and_rejects_embedded_or_exiting() {
+    use adx_protocol::relay::{node_admin_service_server::NodeAdminService, SyncRelayRequest};
+    use adxlet::{admin::NodeAdmin, proxy::ProxyMode, Adxlet};
+    let tracked_service = || {
+        Arc::new(BindingService::new(Arc::new(
+            Relay::new(GatewayPolicy::new(vec![]))
+                .with_route_enforcement()
+                .with_activity_tracker(Arc::new(data_plane_gateway::node::ActivityTracker::new(
+                    "admin-test",
+                ))),
+        )))
+    };
+    let handler = tracked_service();
+    let (mut server, routes) = start(Handler(handler.clone())).await;
+    routes.activate(&record()).await.unwrap();
+    let make_admin = |mode| {
+        let backend = Arc::new(AdminBackend);
+        NodeAdmin(Arc::new(
+            Adxlet::new(
+                "node".into(),
+                backend.clone(),
+                backend.clone(),
+                Arc::new(routes.clone()),
+                backend,
+            )
+            .with_admin("controller".into(), mode, None)
+            .unwrap(),
+        ))
+    };
+    let embedded = make_admin(ProxyMode::Embedded);
+    assert_eq!(
+        embedded
+            .sync_relay(Request::new(SyncRelayRequest {}))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    let standalone = make_admin(ProxyMode::Standalone);
+    let first = standalone
+        .sync_relay(Request::new(SyncRelayRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(first.ready);
+    assert!(first.sync_epoch > 0);
+    assert_eq!(
+        first.proxy_session_id,
+        handler.inspect().await.proxy_session_id
+    );
+
+    // Replace the actual UDS server with a fresh Relay lifetime, preserving the
+    // controller's local catalog. SyncRelay must return only after replay.
+    server.task.abort();
+    let _ = (&mut server.task).await;
+    let path = server.directory.path().join("route.sock");
+    std::fs::remove_file(&path).unwrap();
+    let listener = UnixListener::bind(&path).unwrap();
+    let replacement = tracked_service();
+    let replacement_handler = replacement.clone();
+    let task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(RelayServiceServer::new(Handler(replacement_handler)))
+            .serve_with_incoming(UnixListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    let second = standalone
+        .sync_relay(Request::new(SyncRelayRequest {}))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_ne!(first.proxy_session_id, second.proxy_session_id);
+    assert!(second.ready);
+    assert!(second.sync_epoch > 0);
+    assert_eq!(
+        second.proxy_session_id,
+        replacement.inspect().await.proxy_session_id
+    );
+    routes.activity(&record()).await.unwrap();
+    standalone.0.begin_shutdown().unwrap();
+    assert_eq!(
+        standalone
+            .sync_relay(Request::new(SyncRelayRequest {}))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
+    );
+    task.abort();
 }

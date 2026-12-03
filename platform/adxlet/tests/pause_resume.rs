@@ -62,6 +62,10 @@ struct Backend {
     fail_start: Mutex<bool>,
     activity: Mutex<Option<(u64, u64)>>,
     proxy_activity: Mutex<(u64, u64, bool)>,
+    proxy_activity_observed: tokio::sync::Notify,
+    quiesce_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    quiesce_entered: tokio::sync::Notify,
+    suspend_keeps_streams: Mutex<bool>,
     idle_race: Mutex<bool>,
     recovery_profile: Mutex<Option<BTreeMap<String, String>>>,
     fail_prepare: Mutex<bool>,
@@ -268,6 +272,7 @@ impl CheckpointCooperation for Backend {
         id: &str,
         revision: u64,
     ) -> Result<()> {
+        self.event("prepare-idle");
         if *self.activity.lock().unwrap() != Some((revision, 0)) {
             return Err(Error::Conflict);
         }
@@ -375,6 +380,15 @@ impl Readiness for Backend {
 }
 #[async_trait]
 impl Routes for Backend {
+    async fn suspend(&self, _: &EnvironmentRecord) -> Result<()> {
+        self.event("suspend");
+        let mut activity = self.proxy_activity.lock().unwrap();
+        activity.2 = true;
+        if !*self.suspend_keeps_streams.lock().unwrap() {
+            activity.1 = 0;
+        }
+        Ok(())
+    }
     async fn drain(&self, _: &EnvironmentRecord) -> Result<()> {
         self.proxy_activity.lock().unwrap().2 = true;
         loop {
@@ -386,20 +400,28 @@ impl Routes for Backend {
     }
 
     async fn activity(&self, _: &EnvironmentRecord) -> Result<(String, u64, u64)> {
+        self.proxy_activity_observed.notify_one();
         let activity = self.proxy_activity.lock().unwrap();
         Ok(("proxy".into(), activity.0 + 1, activity.1))
     }
 
     async fn quiesce(&self, _: &EnvironmentRecord, session: &str, revision: u64) -> Result<bool> {
-        let mut activity = self.proxy_activity.lock().unwrap();
-        if session != "proxy" || revision != activity.0 + 1 || activity.1 != 0 {
-            return Ok(false);
+        {
+            let mut activity = self.proxy_activity.lock().unwrap();
+            if session != "proxy" || revision != activity.0 + 1 || activity.1 != 0 {
+                return Ok(false);
+            }
+            activity.2 = true;
+            if std::mem::take(&mut *self.idle_race.lock().unwrap()) {
+                let mut runtime = self.activity.lock().unwrap();
+                let revision = runtime.unwrap().0;
+                *runtime = Some((revision + 1, 0));
+            }
         }
-        activity.2 = true;
-        if std::mem::take(&mut *self.idle_race.lock().unwrap()) {
-            let mut runtime = self.activity.lock().unwrap();
-            let revision = runtime.unwrap().0;
-            *runtime = Some((revision + 1, 0));
+        let gate = self.quiesce_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            self.quiesce_entered.notify_one();
+            gate.notified().await;
         }
         Ok(true)
     }
@@ -556,6 +578,7 @@ fn fixture() -> (
 }
 fn pause(revision: u64) -> PauseRequest {
     PauseRequest {
+        disconnect_streams_after_seconds: None,
         operation_id: "pause-a".into(),
         expected_revision: revision,
         retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 600 },
@@ -1771,6 +1794,7 @@ async fn snapshot_publication_timeout_retry(runtime_class: &str, workload_pendin
     assert_eq!(
         handle
             .pause(PauseRequest {
+                disconnect_streams_after_seconds: None,
                 operation_id: "cannot-overtake-pending-snapshot".into(),
                 expected_revision: flushed.record.revision,
                 retention: adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 60 },

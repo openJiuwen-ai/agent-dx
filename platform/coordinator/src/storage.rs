@@ -28,9 +28,11 @@ pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 mod checkpoint_contention_tests;
 mod resume;
 pub(crate) use resume::ResumeAdmission;
+mod process_maintenance;
 mod snapshot_preparation;
 mod snapshots;
 mod upgrade;
+pub use process_maintenance::{ProcessMaintenance, ProcessMaintenanceReceipt};
 mod volumes;
 use crate::Node;
 use adx_core::{
@@ -224,6 +226,8 @@ pub struct UpgradePause {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_maintenance: Option<ProcessMaintenance>,
     #[serde(default)]
     pub retirement: Option<NodeRetirement>,
     /// Incident for the current unavailable period; cleared when routable again.
@@ -1493,8 +1497,9 @@ impl Session {
             return;
         }
         node.upgrade_pause = current.upgrade_pause.clone();
+        node.process_maintenance = current.process_maintenance.clone();
         node.scheduling_paused = current.scheduling_paused;
-        node.node.available &= !node.scheduling_paused;
+        node.node.available &= !node.scheduling_paused && node.process_maintenance.is_none();
         if **current == node {
             return;
         }
@@ -1656,7 +1661,8 @@ impl Session {
                     &mut node,
                     previous.node.labels.get(NODE_HOST_UUID_LABEL),
                 );
-                node.available &= !previous.scheduling_paused;
+                node.available &=
+                    !previous.scheduling_paused && previous.process_maintenance.is_none();
                 if let Some(current) = session.as_ref().filter(|current| {
                     current.routable && previous.session.as_ref().is_some_and(|old| !old.routable)
                 }) {
@@ -1665,6 +1671,7 @@ impl Session {
                 let checkpoint_gc_fenced =
                     previous.checkpoint_gc_fenced && !session.as_ref().is_some_and(|s| s.routable);
                 let record = StoredNode {
+                    process_maintenance: previous.process_maintenance.clone(),
                     retirement: if session.as_ref().is_some_and(|s| s.routable) {
                         None
                     } else {
@@ -1753,7 +1760,8 @@ impl Session {
                     && previous.proxy_address == proxy_address
                     && previous.session.as_ref().map(|s| &s.id) == session.as_ref().map(|s| &s.id)
                 {
-                    node.available &= !previous.scheduling_paused;
+                    node.available &=
+                        !previous.scheduling_paused && previous.process_maintenance.is_none();
                     if let Some(current) = session.as_ref().filter(|current| {
                         current.routable
                             && previous.session.as_ref().is_some_and(|old| !old.routable)
@@ -1763,6 +1771,7 @@ impl Session {
                     let checkpoint_gc_fenced = previous.checkpoint_gc_fenced
                         && !session.as_ref().is_some_and(|s| s.routable);
                     let record = StoredNode {
+                        process_maintenance: previous.process_maintenance.clone(),
                         retirement: if session.as_ref().is_some_and(|s| s.routable) {
                             None
                         } else {
@@ -1841,10 +1850,17 @@ impl Session {
                 owner.original_paused &= !host_replaced;
             }
             let scheduling_paused = scheduling_paused || upgrade_pause.is_some();
-            if scheduling_paused {
+            if scheduling_paused
+                || previous
+                    .as_ref()
+                    .is_some_and(|n| n.process_maintenance.is_some())
+            {
                 node.available = false;
             }
             let record = StoredNode {
+                process_maintenance: previous
+                    .as_ref()
+                    .and_then(|n| n.process_maintenance.clone()),
                 retirement: previous
                     .as_ref()
                     .filter(|n| {
@@ -2062,6 +2078,7 @@ impl Session {
                 record.scheduling_paused = paused;
                 record.node.available = available && !paused;
             }
+            record.node.available &= record.process_maintenance.is_none();
             if record == previous {
                 return Ok(record);
             }

@@ -6,6 +6,7 @@ use super::e2b_route::{
 };
 use super::http_pool::{
     BackendHttpPool, BackendHttpPoolConfig, BackendHttpPoolError, BackendHttpPoolKey,
+    BackendHttpTransport,
 };
 use super::path::{parse_direct_path, parse_port_host_route, ParsedDirectPath};
 use super::pool::ConnectRejected;
@@ -872,6 +873,7 @@ impl Ingress {
             Err(error) => error,
         };
         if self.draining.load(Ordering::Acquire)
+            || super::pool::is_relay_unavailable(&error)
             || !matches!(
                 error.kind(),
                 io::ErrorKind::InvalidData | io::ErrorKind::NotConnected
@@ -2667,6 +2669,12 @@ impl Ingress {
                 Ok(stream) => stream,
                 Err(error) => {
                     record_ingress_error(&error);
+                    if matches!(
+                        &error,
+                        IngressOpenError::Connect(err) if super::pool::is_relay_unavailable(err)
+                    ) {
+                        return Ok(error_response(error));
+                    }
                     return Err((error_response(error), request));
                 }
             };
@@ -2755,6 +2763,13 @@ impl Ingress {
                             if matches!(error.get_ref().and_then(|e| e.downcast_ref::<IngressOpenError>()),
                                 Some(IngressOpenError::RouteChanged)));
                     if retried || !self.ready() || !route_changed {
+                        if matches!(
+                            &error,
+                            BackendHttpPoolError::Connect(err)
+                                if super::pool::is_relay_unavailable(err)
+                        ) {
+                            return Ok(backend_pool_error_response(error));
+                        }
                         return Err((backend_pool_error_response(error), unconsumed));
                     }
                     // Only an untouched request can follow the current route. Keep
@@ -3678,6 +3693,12 @@ pub struct IngressStream {
     _guard: SessionGuard,
 }
 
+impl BackendHttpTransport for IngressStream {
+    fn transport_health(&self) -> Option<super::pool::H2TransportHealth> {
+        self.stream.transport_health()
+    }
+}
+
 impl IngressStream {
     #[cfg(feature = "agent-api")]
     pub(super) fn cancellation(&self) -> watch::Receiver<bool> {
@@ -3891,6 +3912,9 @@ fn error_response(error: IngressOpenError) -> Response<ProxyBody> {
         | IngressOpenError::RouteChanged => StatusCode::SERVICE_UNAVAILABLE,
         IngressOpenError::Resolve(ResolveError::EnvironmentStatus { .. }) => StatusCode::CONFLICT,
         IngressOpenError::Resolve(ResolveError::MissingEndpoint) => StatusCode::BAD_GATEWAY,
+        IngressOpenError::Connect(error) if super::pool::is_relay_unavailable(error) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         IngressOpenError::Connect(error) => match error.kind() {
             io::ErrorKind::WouldBlock => StatusCode::TOO_MANY_REQUESTS,
             io::ErrorKind::TimedOut => StatusCode::GATEWAY_TIMEOUT,
@@ -4598,6 +4622,9 @@ mod route_recovery_tests;
 
 #[cfg(all(test, feature = "mock-e2e"))]
 mod goaway_drain_tests;
+
+#[cfg(all(test, feature = "mock-e2e"))]
+mod relay_drain_tests;
 
 #[cfg(feature = "agent-api")]
 fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {

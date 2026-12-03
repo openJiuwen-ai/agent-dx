@@ -195,7 +195,7 @@ impl Adxlet {
             }
         }
 
-        if self.is_draining() {
+        if self.is_draining() || self.is_stopping() {
             return Err(Error::Unavailable("node is draining".into()));
         }
         // Reopen after a previous session/transport fence only with fresh authority.

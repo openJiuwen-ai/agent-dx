@@ -176,8 +176,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
             return Err(Status::permission_denied("Coordinator required"));
         }
         let request = request.into_inner();
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
         let gate = self.manager.lifecycle_ready.read().await;
-        if !*gate {
+        if !*gate || self.manager.is_stopping() {
             return Err(Status::unavailable("node is reconciling"));
         }
         if self.session_id.is_empty() || request.node_session_id != self.session_id {
@@ -196,8 +199,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         if self.peers.authenticate(&request)? != Principal::Coordinator {
             return Err(Status::permission_denied("Coordinator required"));
         }
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
         let gate = self.manager.lifecycle_ready.read().await;
-        if !*gate {
+        if !*gate || self.manager.is_stopping() {
             return Err(Status::unavailable("node is reconciling"));
         }
         let requests = request.into_inner().requests;
@@ -234,8 +240,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         if self.peers.authenticate(&request)? != Principal::Coordinator {
             return Err(Status::permission_denied("Coordinator required"));
         }
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
         let gate = self.manager.lifecycle_ready.read().await;
-        if !*gate {
+        if !*gate || self.manager.is_stopping() {
             return Err(Status::unavailable("node is reconciling"));
         }
         let request = request.into_inner();
@@ -259,6 +268,9 @@ impl pb::node_service_server::NodeService for NodeRpc {
     ) -> std::result::Result<Response<pb::NodeUpgradeInspection>, Status> {
         if self.peers.authenticate(&request)? != Principal::Coordinator {
             return Err(Status::permission_denied("Coordinator identity required"));
+        }
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
         }
         let control = request.into_inner();
         if control.node_session_id != self.session_id || self.session_id.is_empty() {
@@ -374,6 +386,9 @@ impl pb::node_service_server::NodeService for NodeRpc {
             return Err(Status::failed_precondition("assignment changed"));
         }
         let gate_started = Instant::now();
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
+        }
         let gate = self.manager.lifecycle_ready.read().await;
         let gate_wait_ms = gate_started.elapsed().as_secs_f64() * 1_000.0;
         if !*gate || self.manager.is_draining() || self.manager.is_stopping() {
@@ -416,6 +431,9 @@ impl pb::node_service_server::NodeService for NodeRpc {
         }
         if self.peers.authenticate(&request)? != Principal::ApiServer {
             return Err(Status::permission_denied("API Server required"));
+        }
+        if self.manager.is_stopping() {
+            return Err(Status::unavailable("node is exiting"));
         }
         let service = self.clone();
         let mut request = request.into_inner();
@@ -521,8 +539,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                         "validated Frontend caller required",
                     ));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
@@ -564,8 +585,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 if self.peers.authenticate(&request)? != Principal::Coordinator {
                     return Err(Status::permission_denied("Coordinator identity required"));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
@@ -600,8 +624,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 if self.peers.authenticate(&request)? != Principal::Coordinator {
                     return Err(Status::permission_denied("Coordinator identity required"));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let request = request.into_inner();
@@ -641,8 +668,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                         "only Coordinator may assign environments",
                     ));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
@@ -715,11 +745,24 @@ impl pb::node_service_server::NodeService for NodeRpc {
                         "API Server or Coordinator required",
                     ));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
+                if let Some(seconds) = r.disconnect_streams_after_seconds {
+                    if principal != Principal::Coordinator {
+                        return Err(Status::permission_denied("Coordinator identity required"));
+                    }
+                    if !r.operation_id.starts_with("task:") || seconds > 3600 {
+                        return Err(Status::invalid_argument(
+                            "disconnect grace requires an upgrade task and at most 3600 seconds",
+                        ));
+                    }
+                }
                 if principal == Principal::Coordinator {
                     if !r.operation_id.starts_with("task:") {
                         return Err(Status::permission_denied(
@@ -747,6 +790,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 response(
                     handle
                         .pause(crate::checkpoint::PauseRequest {
+                            disconnect_streams_after_seconds: r.disconnect_streams_after_seconds,
                             operation_id: r.operation_id,
                             expected_revision: r.expected_revision,
                             retention: r
@@ -778,8 +822,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                         "validated Frontend caller required",
                     ));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
@@ -813,8 +860,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                         "validated API Server caller required",
                     ));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
@@ -858,8 +908,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                         "validated API Server caller required",
                     ));
                 }
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = self.manager.lifecycle_ready.read().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
@@ -888,8 +941,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     ));
                 }
                 let lifecycle_ready = Arc::clone(&self.manager.lifecycle_ready);
+                if self.manager.is_stopping() {
+                    return Err(Status::unavailable("node is exiting"));
+                }
                 let gate = lifecycle_ready.read_owned().await;
-                if !*gate {
+                if !*gate || self.manager.is_stopping() {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();

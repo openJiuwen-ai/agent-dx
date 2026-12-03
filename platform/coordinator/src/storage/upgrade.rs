@@ -51,6 +51,9 @@ impl UpgradeOperation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(try_from = "UpgradeTaskWire")]
 pub struct UpgradeTask {
+    /// Immutable optional stream-disconnection grace, at most 3600 seconds.
+    #[serde(default)]
+    pub disconnect_streams_after_seconds: Option<u64>,
     pub protocol_version: u32,
     pub task_id: String,
     pub epoch: u64,
@@ -68,6 +71,7 @@ pub struct UpgradeTask {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct UpgradeTaskWire {
+    disconnect_streams_after_seconds: Option<u64>,
     protocol_version: u32,
     task_id: String,
     epoch: u64,
@@ -107,6 +111,7 @@ impl TryFrom<UpgradeTaskWire> for UpgradeTask {
             }
         }
         Ok(Self {
+            disconnect_streams_after_seconds: value.disconnect_streams_after_seconds,
             protocol_version: value.protocol_version,
             task_id: value.task_id,
             epoch: value.epoch,
@@ -222,6 +227,14 @@ impl UpgradeTask {
                     }))
     }
     pub fn validate(&self) -> Result<()> {
+        if self
+            .disconnect_streams_after_seconds
+            .is_some_and(|seconds| seconds > 3600)
+        {
+            return Err(Error::Invalid(
+                "disconnect grace must be at most 3600 seconds".into(),
+            ));
+        }
         if self.task_id.trim().is_empty()
             || self.task_id.len() > 128
             || self.epoch == 0
@@ -322,6 +335,21 @@ impl Session {
                 _ => return Err(Error::Conflict),
             }
             let mut checks = vec![(HEADER.into(), raw.clone())];
+            if expected_revision.is_none() {
+                let values = self.store.raw().await?;
+                if values.get(HEADER) != raw.as_ref() {
+                    continue;
+                }
+                for (field, value) in &values {
+                    if field.starts_with("node:") {
+                        let node: StoredNode = decode(value)?;
+                        if node.process_maintenance.is_some() {
+                            return Err(Error::Conflict);
+                        }
+                        checks.push((field.clone(), Some(value.clone())));
+                    }
+                }
+            }
             let old_active = previous.as_ref().filter(|old| old.active());
             if let Some(old) = old_active {
                 for (id, operation) in &task.operations {

@@ -1225,3 +1225,14 @@ fn example_creation_metrics_scrape_matches_the_private_api_listener() {
         json!(["127.0.0.1:19093"])
     );
 }
+#[test]
+fn profile_resolution_preserves_optional_artifacts_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    std::fs::write(&path, "schema_version: 1\nprofile: node\nartifacts_file: /etc/adx/artifacts.yaml\nservice_overrides:\n  adxlet:\n    config:\n      node_id: test-node\n").unwrap();
+    let deployment = adx_deployment::config::Deployment::load(&path).unwrap();
+    assert_eq!(
+        deployment.artifacts_file.as_deref(),
+        Some(std::path::Path::new("/etc/adx/artifacts.yaml"))
+    );
+}

@@ -398,6 +398,7 @@ impl Operations {
                                 retention: Some(retention.into()),
                                 timeout_seconds: seconds,
                                 node_session_id: String::new(),
+                                disconnect_streams_after_seconds: None,
                             })),
                         )
                         .await

@@ -19,6 +19,9 @@ struct Local {
     initialized: bool,
     bindings: BTreeMap<String, UpdateBindingRequest>,
     admission_revision: u64,
+    takeover: Option<pb::BindingState>,
+    pending_takeover: Option<pb::TakeoverBindingsRequest>,
+    reopen_after_takeover: BTreeMap<String, EnvironmentRecord>,
 }
 #[derive(Clone)]
 pub struct UdsRoutes {
@@ -30,6 +33,27 @@ pub struct UdsRoutes {
     activity: Arc<activity::ActivityHub>,
 }
 impl UdsRoutes {
+    /// True only after synchronization with the Relay's currently observed owner/epoch.
+    pub async fn relay_takeover_complete(&self) -> bool {
+        let s = self.local.lock().await;
+        if !s.initialized || s.buffering {
+            return false;
+        }
+        let remote = async {
+            let mut client = self.connect().await?;
+            self.remote(&mut client).await
+        }
+        .await;
+        remote.is_ok_and(|remote| {
+            remote.ready
+                && remote.controller_session_id == self.owner
+                && s.session.as_ref().is_some_and(|known| {
+                    known.proxy_session_id == remote.proxy_session_id
+                        && known.sync_epoch == remote.sync_epoch
+                        && known.controller_session_id == remote.controller_session_id
+                })
+        })
+    }
     pub fn new(path: PathBuf, timeout: Duration) -> Result<Self> {
         if path.as_os_str().is_empty() || timeout.is_zero() {
             return Err(Error::Invalid(
@@ -150,26 +174,74 @@ impl UdsRoutes {
             .cloned()
             .map(|mut r| {
                 r.proxy_session_id = session.proxy_session_id.clone();
-                r.sync_epoch = session.sync_epoch;
+                r.sync_epoch = if s.takeover.is_some() {
+                    0
+                } else {
+                    session.sync_epoch
+                };
                 r
             })
             .collect();
-        let accepted = client
-            .replace_bindings(self.request(pb::BindingSnapshot {
-                proxy_session_id: session.proxy_session_id.clone(),
-                sync_epoch: session.sync_epoch,
-                bindings,
-            }))
-            .await
-            .map_err(rpc_error)?
-            .into_inner();
+        let accepted = if let Some(baseline) = &s.takeover {
+            let request = s
+                .pending_takeover
+                .get_or_insert_with(|| pb::TakeoverBindingsRequest {
+                    proxy_session_id: baseline.proxy_session_id.clone(),
+                    expected_sync_epoch: baseline.sync_epoch,
+                    expected_controller_session_id: baseline.controller_session_id.clone(),
+                    new_controller_session_id: self.owner.clone(),
+                    bindings,
+                })
+                .clone();
+            client
+                .takeover_bindings(self.request(request))
+                .await
+                .map_err(rpc_error)?
+                .into_inner()
+        } else {
+            client
+                .replace_bindings(self.request(pb::BindingSnapshot {
+                    proxy_session_id: session.proxy_session_id.clone(),
+                    sync_epoch: session.sync_epoch,
+                    bindings,
+                }))
+                .await
+                .map_err(rpc_error)?
+                .into_inner()
+        };
+        let expected_epoch = match &s.takeover {
+            Some(baseline) => baseline.sync_epoch.checked_add(1).ok_or(Error::Conflict)?,
+            None => session.sync_epoch,
+        };
         if accepted.proxy_session_id != session.proxy_session_id
-            || accepted.sync_epoch != session.sync_epoch
+            || accepted.sync_epoch != expected_epoch
             || !accepted.ready
+            || accepted.controller_session_id != self.owner
         {
             return Err(Error::Conflict);
         }
+        // Replay the successful request verbatim, then catch up facts buffered
+        // after its lost reply before declaring this session synchronized.
+        if let Some(request) = &s.pending_takeover {
+            let sent: BTreeMap<_, _> = request
+                .bindings
+                .iter()
+                .map(|binding| (binding.environment_id.clone(), binding))
+                .collect();
+            for (id, binding) in &s.bindings {
+                if !sent.get(id).is_some_and(|old| {
+                    old.ownership_generation == binding.ownership_generation
+                        && old.binding_revision == binding.binding_revision
+                        && old.binding == binding.binding
+                }) {
+                    self.update(binding.clone(), &accepted).await?;
+                }
+            }
+        }
         s.session = Some(accepted);
+        s.takeover = None;
+        s.pending_takeover = None;
+        s.admission_revision = 0;
         Ok(())
     }
     async fn ensure(&self, s: &mut Local, client: &mut RelayServiceClient<Channel>) -> Result<()> {
@@ -241,6 +313,12 @@ impl UdsRoutes {
             }
             if !s.initialized && !s.buffering {
                 return Err(unavailable("binding catalog not initialized"));
+            }
+            if !matches!(&r.binding, Some(Binding::Active(target)) if s.reopen_after_takeover.get(&r.environment_id).is_some_and(|record|
+                record.assignment.generation == r.ownership_generation && record.runtime.id == target.runtime_id
+                && record.runtime.ip.is_some_and(|ip| ip.to_string() == target.ip)))
+            {
+                s.reopen_after_takeover.remove(&r.environment_id);
             }
             s.bindings.insert(r.environment_id.clone(), r.clone());
             if s.buffering {
@@ -380,6 +458,22 @@ impl Routes for UdsRoutes {
         let mut s = self.local.lock().await;
         let mut client = self.connect().await?;
         let mut remote = self.remote(&mut client).await?;
+        if s.session
+            .as_ref()
+            .is_some_and(|known| known.proxy_session_id != remote.proxy_session_id)
+        {
+            // A process UUID fences receipts from the previous Relay lifetime.
+            s.takeover = None;
+            s.pending_takeover = None;
+            s.reopen_after_takeover.clear();
+        }
+        // Complete the identical request first after a lost takeover reply.
+        if s.pending_takeover.is_some() {
+            self.full(&mut s, &mut client).await?;
+            s.buffering = false;
+            s.initialized = true;
+            remote = self.remote(&mut client).await?;
+        }
         if let Some(old) = &s.session {
             if old.proxy_session_id == remote.proxy_session_id
                 && old.sync_epoch != remote.sync_epoch
@@ -401,6 +495,14 @@ impl Routes for UdsRoutes {
             // another full synchronization would interrupt valid active streams.
             return Ok(());
         }
+        if remote.ready && remote.sync_epoch > 0 && remote.controller_session_id != self.owner {
+            s.takeover = Some(remote.clone());
+            s.session = Some(remote);
+            s.buffering = true;
+            s.bindings.clear();
+            s.reopen_after_takeover.clear();
+            return Ok(());
+        }
         remote.controller_session_id = self.owner.clone();
         let session = client
             .begin_bindings(self.request(remote))
@@ -414,6 +516,9 @@ impl Routes for UdsRoutes {
     }
     async fn finish_reconcile(&self) -> Result<()> {
         let mut s = self.local.lock().await;
+        if s.takeover.is_some() {
+            return Ok(());
+        }
         let mut client = self.connect().await?;
         if !s.buffering {
             return self.ensure(&mut s, &mut client).await;
@@ -423,10 +528,55 @@ impl Routes for UdsRoutes {
         s.initialized = true;
         Ok(())
     }
+    async fn complete_reconcile(&self) -> Result<()> {
+        let reopen = {
+            let mut s = self.local.lock().await;
+            if s.takeover.is_some() {
+                let mut client = self.connect().await?;
+                self.full(&mut s, &mut client).await?;
+                s.buffering = false;
+                s.initialized = true;
+            }
+            s.reopen_after_takeover
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // Takeover itself preserves physical quiescing. Only a controller that
+        // finished readiness/workload recovery may explicitly reopen its run.
+        for record in reopen {
+            self.reopen(&record).await?;
+            self.local
+                .lock()
+                .await
+                .reopen_after_takeover
+                .remove(&record.spec.id);
+        }
+        Ok(())
+    }
+    async fn takeover_buffering(&self) -> bool {
+        self.local.lock().await.takeover.is_some()
+    }
+    async fn relay_takeover_complete(&self) -> bool {
+        UdsRoutes::relay_takeover_complete(self).await
+    }
     async fn ensure_synced(&self) -> Result<()> {
         let mut s = self.local.lock().await;
         let mut client = self.connect().await?;
         self.ensure(&mut s, &mut client).await
+    }
+    async fn sync_relay_now(&self) -> Result<(String, u64, bool)> {
+        self.ensure_synced().await?;
+        let s = self.local.lock().await;
+        let session = s
+            .session
+            .as_ref()
+            .ok_or_else(|| unavailable("relay session unavailable"))?;
+        Ok((
+            session.proxy_session_id.clone(),
+            session.sync_epoch,
+            session.ready,
+        ))
     }
     async fn suspend(&self, r: &EnvironmentRecord) -> Result<()> {
         self.send(UpdateBindingRequest {
@@ -442,7 +592,18 @@ impl Routes for UdsRoutes {
         .await
     }
     async fn seed_recovery(&self, record: &EnvironmentRecord) -> Result<()> {
-        if self.local.lock().await.buffering {
+        let (buffering, takeover) = {
+            let s = self.local.lock().await;
+            (s.buffering, s.takeover.is_some())
+        };
+        if buffering {
+            if takeover
+                && record.state == adx_core::EnvironmentState::Running
+                && !record.runtime.id.trim().is_empty()
+                && record.runtime.ip.is_some()
+            {
+                return self.apply(record, true).await;
+            }
             if record.state == adx_core::EnvironmentState::Paused
                 || matches!(
                     record.state,
@@ -468,9 +629,202 @@ impl Routes for UdsRoutes {
         .await
     }
     async fn activate(&self, r: &EnvironmentRecord) -> Result<()> {
-        self.apply(r, true).await
+        self.apply(r, true).await?;
+        let mut s = self.local.lock().await;
+        if s.takeover.is_some() && r.state == adx_core::EnvironmentState::Running {
+            s.reopen_after_takeover.insert(r.spec.id.clone(), r.clone());
+        }
+        Ok(())
     }
     async fn retire(&self, r: &EnvironmentRecord) -> Result<()> {
         self.apply(r, false).await
+    }
+}
+
+#[cfg(test)]
+mod takeover_tests {
+    use super::*;
+    use data_plane_gateway::{
+        common::protocol::GatewayPolicy,
+        node::{ActivityTracker, Relay},
+    };
+
+    async fn relay() -> (tempfile::TempDir, UdsRoutes, tokio::task::JoinHandle<()>) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("route.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let proxy = Arc::new(
+            Relay::new(GatewayPolicy::new(vec![]))
+                .with_route_enforcement()
+                .with_activity_tracker(Arc::new(ActivityTracker::new("activity"))),
+        );
+        let server = tokio::spawn(async move {
+            data_plane_gateway::node::serve_route_control(proxy, listener)
+                .await
+                .unwrap();
+        });
+        let old = UdsRoutes::new(path, Duration::from_secs(2)).unwrap();
+        old.begin_reconcile().await.unwrap();
+        old.activate(&crate::admin::tests::record()).await.unwrap();
+        old.finish_reconcile().await.unwrap();
+        (directory, old, server)
+    }
+
+    #[tokio::test]
+    async fn takeover_readiness_does_not_depend_on_cached_stream_count() {
+        let (_directory, routes, server) = relay().await;
+        routes
+            .local
+            .lock()
+            .await
+            .session
+            .as_mut()
+            .unwrap()
+            .active_streams = 1;
+        assert!(routes.relay_takeover_complete().await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn online_recovery_keeps_running_active_and_commits_once_after_both_phases() {
+        let (_directory, old, server) = relay().await;
+        let next = UdsRoutes::new(old.path.clone(), old.timeout).unwrap();
+        let mut client = old.connect().await.unwrap();
+        let before = old.remote(&mut client).await.unwrap();
+        next.begin_reconcile().await.unwrap();
+        let record = crate::admin::tests::record();
+        next.seed_recovery(&record).await.unwrap();
+        assert!(matches!(
+            next.local.lock().await.bindings["env"].binding,
+            Some(Binding::Active(_))
+        ));
+        next.finish_reconcile().await.unwrap();
+        assert_eq!(
+            old.remote(&mut client).await.unwrap(),
+            before,
+            "online recovery must never BeginBindings"
+        );
+        assert!(!next.relay_takeover_complete().await);
+        next.activate(&record).await.unwrap();
+        next.complete_reconcile().await.unwrap();
+        assert!(next.relay_takeover_complete().await);
+        assert_eq!(
+            old.remote(&mut client).await.unwrap().sync_epoch,
+            before.sync_epoch + 1
+        );
+        let response = client
+            .watch_activity(pb::GetBindingStateRequest {})
+            .await
+            .unwrap();
+        let initial = response.into_inner().message().await.unwrap().unwrap();
+        assert!(initial.reset);
+        assert_eq!(initial.environments[0].runtime_id, record.runtime.id);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn full_adxlet_recovery_reports_takeover_and_recovery_completion_separately() {
+        let (_directory, old, server) = relay().await;
+        let next = Arc::new(UdsRoutes::new(old.path.clone(), old.timeout).unwrap());
+        let hooks = Arc::new(crate::admin::tests::Hooks::default());
+        let node = crate::admin::tests::manager(hooks, next.clone());
+        assert!(!node.inspect_admin().await.unwrap().recovery_complete);
+        node.reconcile(vec![crate::admin::tests::record()])
+            .await
+            .unwrap();
+        let inspection = node.inspect_admin().await.unwrap();
+        assert!(
+            inspection.recovery_complete
+                && inspection.relay_takeover_complete
+                && inspection.lifecycle_ready
+        );
+        assert!(inspection.last_recovery_error.is_empty());
+        assert_eq!(
+            next.local.lock().await.admission_revision,
+            1,
+            "verified Running recovery explicitly reopens in the new epoch"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn restarted_cold_relay_discards_previous_process_takeover_receipt() {
+        let (_directory, old, server) = relay().await;
+        let mut client = old.connect().await.unwrap();
+        let remote = old.remote(&mut client).await.unwrap();
+        client.begin_bindings(remote).await.unwrap();
+        let next = UdsRoutes::new(old.path.clone(), old.timeout).unwrap();
+        {
+            let mut local = next.local.lock().await;
+            let baseline = pb::BindingState {
+                proxy_session_id: "previous-relay-process".into(),
+                sync_epoch: 1,
+                ready: true,
+                controller_session_id: "predecessor".into(),
+                active_streams: 0,
+            };
+            local.session = Some(baseline.clone());
+            local.takeover = Some(baseline.clone());
+            local.buffering = true;
+            local.pending_takeover = Some(pb::TakeoverBindingsRequest {
+                proxy_session_id: baseline.proxy_session_id,
+                expected_sync_epoch: 1,
+                expected_controller_session_id: baseline.controller_session_id,
+                new_controller_session_id: next.owner.clone(),
+                bindings: vec![],
+            });
+        }
+        next.begin_reconcile().await.unwrap();
+        assert!(!next.takeover_buffering().await);
+        next.seed_recovery(&crate::admin::tests::record())
+            .await
+            .unwrap();
+        next.finish_reconcile().await.unwrap();
+        assert!(next.relay_takeover_complete().await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn online_lost_reply_replays_identical_takeover_instead_of_beginning_again() {
+        let (_directory, old, server) = relay().await;
+        let next = UdsRoutes::new(old.path.clone(), old.timeout).unwrap();
+        next.begin_reconcile().await.unwrap();
+        next.seed_recovery(&crate::admin::tests::record())
+            .await
+            .unwrap();
+        let request = {
+            let mut local = next.local.lock().await;
+            let baseline = local.takeover.clone().unwrap();
+            let request = pb::TakeoverBindingsRequest {
+                proxy_session_id: baseline.proxy_session_id,
+                expected_sync_epoch: baseline.sync_epoch,
+                expected_controller_session_id: baseline.controller_session_id,
+                new_controller_session_id: next.owner.clone(),
+                bindings: local.bindings.values().cloned().collect(),
+            };
+            local.pending_takeover = Some(request.clone());
+            request
+        };
+        let accepted = next
+            .connect()
+            .await
+            .unwrap()
+            .takeover_bindings(request)
+            .await
+            .unwrap()
+            .into_inner();
+        next.retire(&crate::admin::tests::record()).await.unwrap();
+        next.begin_reconcile().await.unwrap();
+        assert_eq!(next.local.lock().await.session.as_ref(), Some(&accepted));
+        assert!(next.relay_takeover_complete().await);
+        assert!(
+            matches!(
+                next.environment_activity(&crate::admin::tests::record())
+                    .await,
+                Err(Error::Conflict)
+            ),
+            "a late buffered retirement must be flushed after the identical takeover replay"
+        );
+        server.abort();
     }
 }

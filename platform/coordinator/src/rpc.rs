@@ -13,6 +13,7 @@ mod environment_control;
 mod metrics;
 mod node_retirement;
 mod observation;
+mod process_maintenance;
 mod recovery;
 mod resume;
 mod snapshot_preparation;
@@ -228,9 +229,17 @@ impl State {
         }
         self.environments.insert(id, stored);
     }
+    fn in_process_maintenance(&self, id: &str) -> bool {
+        self.nodes
+            .get(id)
+            .is_some_and(|node| node.process_maintenance.is_some())
+    }
     /// A node that registered during this process's life and then went
     /// silent: its silence is evidence, exactly as before relay-01.
     fn heartbeat_expired(&self, id: &str, timeout: Duration) -> bool {
+        if self.in_process_maintenance(id) {
+            return false;
+        }
         self.live
             .get(id)
             .is_some_and(|live| !live.expired && live.last_seen.elapsed() >= timeout)
@@ -238,6 +247,9 @@ impl State {
     /// A restored node whose registration grace has passed. It is
     /// unconfirmed, not lost: its stored heartbeat predates this process.
     fn unconfirmed(&self, id: &str, grace: Duration) -> bool {
+        if self.in_process_maintenance(id) {
+            return false;
+        }
         self.recovering
             .get(id)
             .is_some_and(|watch| watch.since.elapsed() >= grace)
@@ -255,6 +267,9 @@ impl State {
         self.invalidate_node_with_departure(id, false).await
     }
     async fn invalidate_node_with_departure(&mut self, id: &str, departed: bool) -> Result<()> {
+        if !departed && self.in_process_maintenance(id) {
+            return Ok(());
+        }
         let mut node = self.nodes.get(id).ok_or(Error::Conflict)?.clone();
         let session_id = node.session.as_ref().ok_or(Error::Conflict)?.id.clone();
         node.node.available = false;
@@ -477,6 +492,7 @@ struct Inner {
     business_fenced: Arc<std::sync::atomic::AtomicBool>,
     volume_domains: std::sync::RwLock<BTreeMap<String, adx_core::volumes::StorageDomain>>,
     upgrade_lock: Mutex<()>,
+    upgrade_pauses: upgrade::PauseFlights,
     created: std::sync::atomic::AtomicU64,
     reclaimers: std::sync::RwLock<adx_checkpoint_storage::reclaim::Reclaimers>,
     resume_admission: Arc<tokio::sync::Semaphore>,
@@ -770,6 +786,7 @@ impl CoordinatorRpc {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
             upgrade_lock: Mutex::new(()),
+            upgrade_pauses: Default::default(),
             created: Default::default(),
             create_locks: Default::default(),
             reclaimers: Default::default(),
@@ -1061,19 +1078,25 @@ impl CoordinatorRpc {
     async fn replacement_predecessor(&self, r: &pb::RegisterNodeRequest) -> Option<String> {
         let predecessor = {
             let state = self.0.state.lock().await;
-            let live = state.live.get(&r.node_id)?;
+            let node = state.nodes.get(&r.node_id)?;
+            let maintenance = node.process_maintenance.is_some();
+            let session = node.session.as_ref()?;
             if !r.reconciling
-                || live.session == r.session_id
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-                || live.report.node_address != r.node_address
-                || live.report.proxy_address != r.proxy_address
+                || session.id == r.session_id
+                || (!maintenance
+                    && state
+                        .live
+                        .get(&r.node_id)
+                        .is_none_or(|live| live.last_seen.elapsed() >= self.0.heartbeat_timeout))
+                || node.address != r.node_address
+                || node.proxy_address != r.proxy_address
                 || state
                     .retired_sessions
                     .contains(&(r.node_id.clone(), r.session_id.clone()))
             {
                 return None;
             }
-            live.session.clone()
+            session.id.clone()
         };
         let endpoint = self
             .0
@@ -2603,6 +2626,23 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 result.map_err(status)?;
             }
             let mut inspected = false;
+            let maintenance = state
+                .nodes
+                .get(&r.node_id)
+                .is_some_and(|node| node.process_maintenance.is_some());
+            if maintenance
+                && state
+                    .nodes
+                    .get(&r.node_id)
+                    .and_then(|node| node.session.as_ref())
+                    .is_some_and(|session| {
+                        session.id != r.session_id && predecessor.as_ref() != Some(&session.id)
+                    })
+            {
+                return Err(Status::failed_precondition(
+                    "maintenance takeover requires authenticated same-address session",
+                ));
+            }
             if let Some(live) = state.live.get(&r.node_id) {
                 if live.session == r.session_id {
                     if r.heartbeat_sequence < live.sequence
@@ -2732,7 +2772,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     Some(NodeSession {
                         id: r.session_id.clone(),
                         sequence: r.heartbeat_sequence,
-                        routable: !r.reconciling,
+                        routable: !r.reconciling || maintenance,
                     }),
                     r.checkpoint_scopes.iter().cloned().collect(),
                 )
