@@ -23,6 +23,7 @@ pub(crate) trait ExportProvider: Send + Sync {
     /// Follow [`afs_transport::hixl::HixlRuntime::release_exports`]: no Rust
     /// borrow or native read may use these slots after release.
     unsafe fn release_exports(&self, lane: usize, slots: Vec<(u64, u64)>) -> Result<(), HixlError>;
+    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError>;
     fn quarantine(&self) -> Result<(), HixlError>;
 }
 
@@ -122,6 +123,10 @@ impl ExportProvider for RuntimeExportProvider {
         let runtime = self.runtime.lane(lane).ok_or_else(invalid_runtime_lane)?;
         // SAFETY: the caller established that every local and native user of these generations has finished.
         unsafe { runtime.release_exports(slots) }
+    }
+
+    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
+        self.runtime.quarantine_lane(lane)
     }
 
     fn quarantine(&self) -> Result<(), HixlError> {

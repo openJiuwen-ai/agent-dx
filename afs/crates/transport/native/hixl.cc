@@ -22,6 +22,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef AFS_HIXL_TEST_FAULT_INJECTION
@@ -39,6 +40,7 @@ constexpr uint32_t kUnsupported = hixl::UNSUPPORTED;
 constexpr uint32_t kResourceExhausted = hixl::RESOURCE_EXHAUSTED;
 constexpr size_t kMaxWindowBytes = 4U * 1024U * 1024U;
 constexpr size_t kMaxPoolBytes = 512U * 1024U * 1024U;
+// Mirrors MAX_HOST_SLOTS_PER_POOL in the Rust runtime.
 constexpr size_t kMaxHostSlotsPerPool = 4096;
 // Only ordinary direct RoCE registers each individual Host slot.
 constexpr size_t kMaxDirectRegistrations = 4000;
@@ -807,6 +809,14 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         *out_hccs_domain_id = runtime->hccs_domain_id;
         holder.release();
         return kSuccess;
+    } catch (const std::bad_alloc &) {
+        cleanup_failed_start(holder, out_runtime);
+        write_error(error, error_len, "allocation failed while starting HIXL");
+        return kResourceExhausted;
+    } catch (const std::length_error &exception) {
+        cleanup_failed_start(holder, out_runtime);
+        write_error(error, error_len, exception.what());
+        return kResourceExhausted;
     } catch (const std::exception &exception) {
         cleanup_failed_start(holder, out_runtime);
         write_error(error, error_len, exception.what());

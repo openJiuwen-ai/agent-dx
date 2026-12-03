@@ -190,10 +190,10 @@ extern "C" aclError aclrtGetDeviceInfo(uint32_t, aclrtDevAttr attr, int64_t *val
 extern "C" aclError aclrtMallocHost(void **address, size_t length) {
     if (numa_pci_root != nullptr) {
         host_alloc_policies.push_back(current_policy);
-        if (host_alloc_policies.size() == fail_host_alloc_at) {
-            *address = nullptr;
-            return 1;
-        }
+    }
+    if (fail_host_alloc_at != 0 && allocations == fail_host_alloc_at - 1) {
+        *address = nullptr;
+        return 1;
     }
     *address = std::malloc(length);
     assert(*address != nullptr);
@@ -656,18 +656,14 @@ int main(int argc, char **argv) {
         assert(fabric_allocations.empty() && fabric_registrations.empty() && finalizations == 1);
         return 0;
     }
-    if (scenario == "roce-registration-ceiling" || scenario == "roce-default-slot-count") {
-        const size_t slots = scenario == "roce-registration-ceiling" ? 2001 : 256;
+    if (scenario == "roce-default-slot-count") {
+        const size_t slots = 256;
         const auto status = afs_hixl_start(0, "127.0.0.1:7920", 0, 4, slots, slots,
             AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, &actual_domain, &runtime, error, sizeof(error));
-        if (slots == 2001) {
-            assert(status == hixl::RESOURCE_EXHAUSTED && runtime == nullptr && allocations == 0);
-        } else {
-            assert(status == hixl::SUCCESS && registrations == 2 * slots);
-            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
-            afs_hixl_destroy(runtime);
-            assert(allocations == 0);
-        }
+        assert(status == hixl::SUCCESS && registrations == 2 * slots);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+        afs_hixl_destroy(runtime);
+        assert(allocations == 0);
         return 0;
     }
     const bool roce_pool = scenario.find("roce-pool-") == 0;
@@ -788,6 +784,82 @@ int main(int argc, char **argv) {
     if (scenario == "hccs-unsupported-soc" || scenario == "hccs-null-soc" || scenario == "hccs-roce-conflict" ||
         scenario == "hccs-unknown-domain" || scenario == "hccs-negative-domain" || scenario == "hccs-inter-roce-conflict") {
         assert(start() != 0); assert(runtime == nullptr); assert(allocations == 0); return 0;
+    }
+    if (scenario == "hccs-host-slot-pool-limit") {
+        auto start_pool = [&](size_t receive, size_t exports) {
+            return afs_hixl_start(0, "127.0.0.1:7920", 0, 4, receive, exports,
+                AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, &actual_domain, &runtime, error, sizeof(error));
+        };
+        assert(start_pool(4097, 1) == hixl::PARAM_INVALID);
+        assert(runtime == nullptr && allocations == 0 && acl_init_calls == 0);
+        assert(start_pool(1, 4097) == hixl::PARAM_INVALID);
+        assert(runtime == nullptr && allocations == 0 && acl_init_calls == 0);
+        assert(start_pool(4096, 4096) == 0);
+        assert(runtime != nullptr && allocations == 8192 && registrations == 0);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == 0);
+        afs_hixl_destroy(runtime);
+        assert(allocations == 0);
+        return 0;
+    }
+    if (scenario == "hccs-large-host-pool-alloc-failure") {
+        // Relay does not register Host slots, so it can try a pool beyond
+        // the direct SDK limit without allocating the full pool in this test.
+        fail_host_alloc_at = 2;
+        assert(afs_hixl_start(0, "127.0.0.1:7920", 0, 4 * 1024 * 1024, 2001, 2000,
+            AFS_HIXL_TRANSPORT_HCCS, 4, 8, nullptr, &actual_domain, &runtime, error, sizeof(error)) != 0);
+        assert(runtime == nullptr && allocations == 0 && acl_init_calls == 1);
+        assert(registrations == 0 && acl_finalize_calls == 1);
+        assert(std::strstr(error, "aclrtMallocHost") != nullptr);
+        return 0;
+    }
+    if (scenario == "roce-host-pool-limit" || scenario == "large-host-pool-alloc-failure") {
+        auto start_pool = [&](size_t window_bytes, size_t receive, size_t exports) {
+            return afs_hixl_start(0, "127.0.0.1:7920", 0, window_bytes, receive, exports,
+                AFS_HIXL_TRANSPORT_ROCE, 0, 0, nullptr, &actual_domain, &runtime, error, sizeof(error));
+        };
+        if (scenario == "large-host-pool-alloc-failure") {
+            // The dimensions exceed 1 GiB, but the second allocation fails.
+            fail_host_alloc_at = 2;
+            assert(start_pool(4 * 1024 * 1024, 129, 130) != 0);
+            assert(runtime == nullptr && allocations == 0 && acl_init_calls == 1);
+            assert(registrations == 1 && acl_finalize_calls == 1);
+            assert(std::strstr(error, "aclrtMallocHost") != nullptr);
+            return 0;
+        }
+        assert(start_pool(4, 2000, 2001) == hixl::RESOURCE_EXHAUSTED);
+        assert(runtime == nullptr && allocations == 0 && acl_init_calls == 0);
+        if (std::numeric_limits<size_t>::max() > std::numeric_limits<uint32_t>::max()) {
+            const size_t too_many = static_cast<size_t>(uint64_t{1} << 32);
+            assert(start_pool(4, 1, too_many) == hixl::PARAM_INVALID);
+            assert(runtime == nullptr && allocations == 0 && acl_init_calls == 0);
+        }
+        assert(start_pool(4, 3870, 130) == 0);
+        assert(allocations == 4000 && registrations == 4000);
+        afs_hixl_window_t window{};
+        assert(afs_hixl_reserve_export(runtime, 129, 1, 4, &window, error, sizeof(error)) == 0);
+        assert(window.slot_id == 129 && window.address != 0);
+        assert(afs_hixl_reserve_export(runtime, 130, 1, 4, &window, error, sizeof(error)) == hixl::PARAM_INVALID);
+        assert(afs_hixl_reserve_export(runtime, std::numeric_limits<uint64_t>::max(), 1, 4,
+            &window, error, sizeof(error)) == hixl::PARAM_INVALID);
+        assert(afs_hixl_release_export(runtime, 129, 1, error, sizeof(error)) == 0);
+        assert(afs_hixl_connect(runtime, "127.0.0.1:7921", 1000, error, sizeof(error)) == 0);
+        char source[] = "read";
+        char output[4] = {};
+        uint32_t dispatched = 0;
+        uint64_t sdk_ns = 0;
+        const uint64_t receive_id = 3869;
+        const afs_hixl_batch_window_t descriptor{receive_id, reinterpret_cast<uintptr_t>(source), sizeof(output)};
+        uint64_t address = 0;
+        assert(afs_hixl_read_sync_batch(runtime, "127.0.0.1:7921", &descriptor, 1, &address, 123,
+            &dispatched, &sdk_ns, error, sizeof(error)) == 0);
+        assert(dispatched == 1 && address != 0);
+        std::memcpy(output, reinterpret_cast<const void *>(static_cast<uintptr_t>(address)), sizeof(output));
+        assert(std::memcmp(source, output, sizeof(output)) == 0);
+        assert(afs_hixl_release_receives(runtime, &receive_id, 1, error, sizeof(error)) == 0);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == 0);
+        afs_hixl_destroy(runtime);
+        assert(allocations == 0);
+        return 0;
     }
     if (scenario == "reserve-export") {
         assert(start() == 0);

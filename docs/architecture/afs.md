@@ -494,16 +494,20 @@ Writer 向槽提交 native `WRITE`，确认设备完成后以同一票据调用 
 Commit 重试复用原会话及 `write_id`。设备 WRITE 完成后，Writer 用剩余期限的一半重试 Commit，余下时间用于向 Home 查询同一票据的结果。Home 可回放已有回执（包括实际短写字节数），或封住尚未执行的 Commit 并回收槽。恢复请求本身不执行文件写入。无法取得确定回执时，应用仍得到写结果未知。关闭文件时，写槽清理跳过忙碌会话，等待总计最多 100 ms，并受请求超时配置约束。空闲回收继续处理剩余窗口。本节点按 Home 和文件身份停用可复用的读数据，包括批量切片与 Open 预取；同一读句柄在 Home 延迟写入完成后能看到新字节。设备结果未知时隔离槽位。持久化仍由文件 `Fsync` 契约处理。
 
 DFS 的 `ChunkTransfer` 和 `ReplicaDataPlane` 继续接入 gRPC/RDMA。
-启用快照读后，预读组目标大小是 `ownerfs_read_group_bytes`（默认 32 MiB，即八个 4 MiB 窗口）。Home 在协商中公布
-各 lane 的总导出槽数，reader 按会话分摊，再与本地接收槽数和单次 64 个描述符的上限取最小值。
+
+OwnerFs 默认使用会话池：`ownerfs_sessions_per_home` 默认 `8`，范围 `1..=32`，限制一个 Reader 对同一 Home 的控制会话数，每条同时只准入一次取回。显式开启 `ownerfs_read_sessions_per_lane`（默认 `false`）后，每张卡对每个 Home 复用一条读控制会话；同一参数改为该 Reader 对该 Home 的在途读窗口总预算，范围 `1..=128`，且不得小于本地设备数。共享读与 HIXL 缓冲写互斥。 每条 lane 使用独立设备引擎和槽池。未知 READ 的隔离范围是故障 lane；Home 保留对应导出槽，其他 lane 仍可接受 Prepare。只有能够证明 DMA 完成或未提交的票据才能用于清理。
+
+启用快照读后，预读组目标大小是 `ownerfs_read_group_bytes`。默认 32 MiB 满组取回占用一个在途窗口名额，本地接收池和所选对端 lane 的导出池各需八个 4 MiB 槽。Home 在协商中公布
+各 lane 的总导出槽数。每条 lane 的导出池按 `export_slots_per_session × ownerfs_sessions_per_home` 配置，
+默认 `32 × 8 = 256`。每条 lane 的接收池和导出池各最多 4,096 槽。多个 Home 可共享同一 lane 的池，会话按需建立，不独占导出槽。reader 还受本地接收槽数
+和单次 64 个描述符的限制，读组最多 128 MiB。
 实际槽大小取两端窗口大小的较小值。同一打开认领窗口后，可复用其切片，本节点写入、setattr 或 `O_TRUNC` 打开使窗口失效。FUSE READ 完全落在窗口内时
 直接共享窗口内存，不再分配和拷贝。小文件另按目录批量取回：Home 用一次 `PrepareBatchHixl` 把
 同一目录下锚点之后的一串整文件装入导出槽（文件不跨槽），reader 按 file identity 与版本认领切片，
 认领四分之一后预取下一批。父目录路径失效时按已打开的文件句柄继续读取。驻留批量合计不超过
 `max(4 × ownerfs_read_group_bytes, ownerfs_read_group_host_budget_bytes / 2)`：空间不足时只淘汰
 1 秒内无人读取的批量或未被认领的预取批量，不挤掉其他目录正在读的批量；被丢弃的预取批量让其目录
-回到锚点重来。已发出的共享切片仍占用进程字节预算，直到最后一个引用释放。每个 Home 默认
-2 条控制会话，每条同时只准入一次取回。reader 按 `session_idle_ms` 复用空闲会话。取回校验通过后不单独发
+回到锚点重来。已发出的共享切片仍占用进程字节预算，直到最后一个引用释放。Reader 按 `session_idle_ms` 复用空闲会话。默认会话池中，取回校验通过后不立即单独发
 `ReleaseHixlRead`：释放停放在会话上，由该会话下一次 `PrepareReadHixl`／`PrepareBatchHixl` 的
 `prior_release` 携带，Home 在准入前先释放（被拒绝的 Prepare 同样生效，重放命中释放墓碑）。
 Home 发布导出槽时再次确认 read ID 的释放历史，回滚迟到重放自己占用的槽。

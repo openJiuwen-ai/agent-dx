@@ -82,14 +82,18 @@ pub(super) fn lane_is_valid(
         && endpoints.insert(endpoint)
 }
 
-/// Connects every local lane to its negotiated remote lane.
+/// Connects the selected lane, or all negotiated lanes for a pooled session.
 pub(super) async fn connect_lanes(
     native: Arc<dyn TransferRuntime>,
     lanes: Vec<HixlLane>,
     deadline: Instant,
+    selected: Option<usize>,
 ) -> afs_error::Result<()> {
     tokio::task::spawn_blocking(move || {
         for (index, remote) in lanes.iter().enumerate() {
+            if selected.is_some_and(|lane| lane != index) {
+                continue;
+            }
             native
                 .lane(index)
                 .ok_or_else(|| protocol_error("HIXL local lane disappeared"))?
@@ -143,4 +147,25 @@ pub(super) fn bind_engines<'a>(
     }
     engines.extend(fresh);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashSet, HixlLane, lane_is_valid};
+
+    #[test]
+    fn advertised_export_pool_must_fit_supported_slot_bounds() {
+        let mut lane = HixlLane {
+            lane_id: 0,
+            engine_id: "127.0.0.1:7920".to_owned(),
+            engine_generation: 1,
+            window_bytes: 4 * 1024 * 1024,
+            export_slots: 4096,
+        };
+        assert!(lane_is_valid(&lane, 0, &mut HashSet::new()));
+        for invalid in [0, 4097, u32::MAX] {
+            lane.export_slots = invalid;
+            assert!(!lane_is_valid(&lane, 0, &mut HashSet::new()));
+        }
+    }
 }

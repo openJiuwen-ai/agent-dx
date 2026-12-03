@@ -165,8 +165,9 @@ fn spawn(root: &Path, role: &str, bin: &str, extra: &str, mode: Option<&str>) ->
             root.display(),
             if mode.is_some() {
                 // This test exercises shutdown ordering, not deployment-sized pools.
-                "[hixl]\nengine_id = '127.0.0.1:31000'\ntrusted_peers = ['node-a']\n\
-                 receive_slots = 8\nexport_slots_per_session = 8\nownerfs_sessions_per_home = 1\n"
+                "[hixl]\ntrusted_peers = ['node-a']\n\
+                 receive_slots = 8\nexport_slots_per_session = 8\nownerfs_sessions_per_home = 1\n\
+                 [[hixl.devices]]\ndevice_id = 0\nengine_id = '127.0.0.1:31000'\n"
             } else {
                 ""
             },
