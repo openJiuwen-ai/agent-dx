@@ -106,6 +106,7 @@ fn fixture(nodes: usize, count: usize, gpu: bool) -> StoredSnapshot {
             saved.environments.insert(
                 spec.id.clone(),
                 StoredEnvironment {
+                    expiring_checkpoint: None,
                     creation_generation: assignment.generation,
                     spec,
                     assignment,

@@ -3,9 +3,10 @@ use adx_agent_api::{activator::ActivatorClient, managed::ManagedService, Error};
 use adx_agent_core::{environment::*, *};
 use adx_agent_store::{AgentState, MemoryRepository};
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -13,35 +14,53 @@ fn context() -> adx_agent_api::request::RequestContext {
     adx_agent_api::request::RequestContext::new(Duration::from_secs(3))
 }
 const TOKEN: &str = "test-activator-token-at-least-32-bytes";
-struct Backend(AtomicUsize);
+#[derive(Default)]
+struct Backend {
+    calls: AtomicUsize,
+    observations: Mutex<BTreeMap<(String, String), EnvironmentObservation>>,
+}
 #[async_trait::async_trait]
 impl Environment for Backend {
     async fn create(
         &self,
         r: &CreateEnvironment,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(EnvironmentObservation {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let observation = EnvironmentObservation {
             id: r.id.clone(),
             tenant: r.tenant.clone(),
             phase: EnvironmentPhase::Running,
             ready: true,
             runtime_id: None,
             message: None,
-        })
+        };
+        self.observations
+            .lock()
+            .unwrap()
+            .insert((r.tenant.clone(), r.id.clone()), observation.clone());
+        Ok(observation)
     }
     async fn get(
         &self,
-        _: &str,
-        _: &str,
+        tenant: &str,
+        id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError> {
-        Ok(None)
+        Ok(self
+            .observations
+            .lock()
+            .unwrap()
+            .get(&(tenant.into(), id.into()))
+            .cloned())
     }
     async fn delete(
         &self,
         tenant: &str,
         id: &str,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
+        self.observations
+            .lock()
+            .unwrap()
+            .remove(&(tenant.into(), id.into()));
         Ok(EnvironmentObservation {
             id: id.into(),
             tenant: tenant.into(),
@@ -54,7 +73,7 @@ impl Environment for Backend {
 }
 #[tokio::test]
 async fn authenticated_services_observe_binding_deletion_and_recreation() {
-    let backend = Arc::new(Backend(AtomicUsize::new(0)));
+    let backend = Arc::new(Backend::default());
     let activator = Arc::new(Activator::new(
         AgentState::new(Arc::new(MemoryRepository::default())),
         backend.clone(),
@@ -140,7 +159,7 @@ async fn authenticated_services_observe_binding_deletion_and_recreation() {
             .await,
         Err(Error::Invalid(_))
     ));
-    assert_eq!(backend.0.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     assert!(matches!(
         service.binding(&context(), &scope).await,
         Err(Error::NotFound)
@@ -249,10 +268,7 @@ async fn authenticated_services_observe_binding_deletion_and_recreation() {
 #[tokio::test]
 async fn initialization_crosses_authenticated_activation_api() {
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
-    let activator = Arc::new(Activator::new(
-        state,
-        Arc::new(Backend(AtomicUsize::new(0))),
-    ));
+    let activator = Arc::new(Activator::new(state, Arc::new(Backend::default())));
     let template:TemplateVersion=serde_json::from_value(serde_json::json!({"name":"app","version":"1","image":"app:1","isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":512},"service":[{"protocol":"http","port":8080}]})).unwrap();
     activator
         .publish("tenant", &adx_agent_core::TemplateDraft::from(&template))

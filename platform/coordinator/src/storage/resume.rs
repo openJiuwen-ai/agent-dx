@@ -40,7 +40,7 @@ impl Session {
         termination: Option<adx_core::RuntimeFailure>,
     ) -> Result<EnvironmentRecord> {
         Ok(self
-            .retire_dormant_with_state(expected, termination)
+            .retire_dormant_with_state(expected, termination, false)
             .await?
             .result)
     }
@@ -49,9 +49,18 @@ impl Session {
         &self,
         expected: &StoredEnvironment,
         termination: Option<adx_core::RuntimeFailure>,
+        expired: bool,
     ) -> Result<CommittedEnvironment> {
         let stored = self.get(&expected.spec.id).await?;
-        if stored != *expected || !Self::retirable(&stored) {
+        if stored != *expected
+            || !Self::retirable(&stored)
+            || (expired
+                && (stored.resume.is_some()
+                    || stored
+                        .result
+                        .as_ref()
+                        .is_none_or(|r| r.state != EnvironmentState::Paused)))
+        {
             return Err(Error::Conflict);
         }
         let mut retired = stored.result.ok_or(Error::Conflict)?;
@@ -71,6 +80,14 @@ impl Session {
             None => {
                 retired.state = EnvironmentState::Deleted;
                 retired.failure = None;
+                retired
+                    .observation
+                    .get_or_insert_with(Default::default)
+                    .intent = Some(if expired {
+                    adx_core::observation::OperationIntent::Policy
+                } else {
+                    adx_core::observation::OperationIntent::User
+                });
             }
         }
         self.commit_expected_retirement(retired, expected).await
@@ -175,6 +192,11 @@ impl Session {
                 policy.timeout_seconds = seconds;
                 policy.validate()?;
             }
+            if stored.expiring_checkpoint.is_some() {
+                return Err(Error::Unavailable(
+                    "Environment retirement in progress".into(),
+                ));
+            }
             let record = stored.result.as_ref().ok_or(Error::Conflict)?;
             if !matches!(
                 record.state,
@@ -194,11 +216,23 @@ impl Session {
                 return Ok(ResumeAdmission::Running(stored));
             }
             if record.state == EnvironmentState::Paused
+                && stored.resume.is_none()
                 && record
                     .checkpoint
                     .as_ref()
                     .or(record.snapshot_source.as_ref())
-                    .is_none_or(|cp| cp.expired(now))
+                    .is_some_and(|cp| cp.expired(now))
+            {
+                return Err(Error::Unavailable(
+                    "Environment pause retention expired".into(),
+                ));
+            }
+            if record.state == EnvironmentState::Paused
+                && record
+                    .checkpoint
+                    .as_ref()
+                    .or(record.snapshot_source.as_ref())
+                    .is_none()
             {
                 return Err(Error::Invalid("checkpoint expired or missing".into()));
             }
@@ -279,5 +313,58 @@ impl Session {
             }
         }
         Err(Error::Unavailable("resume rejection contention".into()))
+    }
+}
+
+impl Session {
+    /// Atomically fence Resume before the owning node removes an expired restore point.
+    pub async fn claim_pause_expiry(&self, expected: &EnvironmentRecord, now: u64) -> Result<()> {
+        let field = format!("environment:{}", expected.spec.id);
+        for _ in 0..ATTEMPTS {
+            let [header, raw, upgrade] = self
+                .store
+                .fields([HEADER.into(), field.clone(), UPGRADE.into()])
+                .await?;
+            let header = self.header(&header)?;
+            let mut stored: StoredEnvironment = decode(raw.as_deref().ok_or(Error::NotFound)?)?;
+            if stored.invalidated
+                || upgrade
+                    .as_deref()
+                    .map(decode::<UpgradeTask>)
+                    .transpose()?
+                    .is_some_and(|task| task.blocks_resume(&stored))
+            {
+                return Err(Error::Conflict);
+            }
+            let record = stored.result.as_ref().ok_or(Error::Conflict)?;
+            let cp = record.checkpoint.as_ref().ok_or(Error::Conflict)?;
+            if stored.assignment != expected.assignment
+                || record.revision != expected.revision
+                || record.state != EnvironmentState::Paused
+                || stored.resume.is_some()
+                || !cp.expired(now)
+            {
+                return Err(Error::Conflict);
+            }
+            if stored.expiring_checkpoint.as_ref() == Some(&cp.id) {
+                return Ok(());
+            }
+            stored.expiring_checkpoint = Some(cp.id.clone());
+            if self
+                .store
+                .object_cas_checked(
+                    &header,
+                    Some((&field, raw.as_deref(), encode(&stored)?)),
+                    None,
+                    &[(UPGRADE.into(), upgrade.clone())],
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(Error::Unavailable(
+            "pause expiration admission contention".into(),
+        ))
     }
 }

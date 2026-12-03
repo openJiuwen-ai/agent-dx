@@ -46,6 +46,15 @@ pub struct Authority {
 }
 #[async_trait]
 impl pb::coordinator_service_server::CoordinatorService for Authority {
+    async fn claim_pause_expiry(
+        &self,
+        request: Request<pb::CommitEnvironmentRequest>,
+    ) -> Result<Response<pb::CommitEnvironmentResponse>, Status> {
+        Ok(Response::new(pb::CommitEnvironmentResponse {
+            record: request.into_inner().record,
+        }))
+    }
+
     async fn unregister_node(
         &self,
         request: Request<pb::UnregisterNodeRequest>,

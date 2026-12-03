@@ -1,5 +1,5 @@
-//! Creation retries retain the saved Env identity. Confirmed queue cancellation or
-//! terminal creation plus absence advances the request; unknown outcomes retain it.
+//! Only confirmed queue cancellation advances the saved creation attempt.
+//! Terminal conflicts propagate for authoritative allocation replacement checks.
 use super::*;
 use adx_agent_core::{
     environment::{CreateEnvironment, ExecutionSpec},
@@ -68,6 +68,7 @@ impl Activator {
         mut execution: ExecutionSpec,
         volumes: &[VolumeSpec],
         deadline: u64,
+        mut prefetched: Option<EnvironmentObservation>,
     ) -> Result<(EnvironmentObservation, Option<EnvironmentPhase>)> {
         let deadline_at = Instant::now()
             .checked_add(Duration::from_millis(
@@ -101,15 +102,24 @@ impl Activator {
             let result = tokio::time::timeout(remaining, async {
                 // An existing execution belongs to Platform, including startup, restart,
                 // recovery and failure. No status of an existing Env authorizes recreation.
-                if let Some(observed) = self
-                    .environment
-                    .get(&binding.scope.tenant, &environment.environment_id)
-                    .await?
-                {
+                let observed = match prefetched.take() {
+                    Some(observed) => Some(observed),
+                    None => {
+                        self.environment
+                            .get(&binding.scope.tenant, &environment.environment_id)
+                            .await?
+                    }
+                };
+                if let Some(observed) = observed {
                     if pre_phase.is_none() {
                         pre_phase = Some(observed.phase);
                     }
                     return Ok(CreationStep::Observed(observed));
+                }
+                if attempt.acknowledged {
+                    return Err(EnvironmentError::Conflict(
+                        "confirmed allocation is absent".into(),
+                    ));
                 }
                 if attempt.retry_after_unix_ms > adx_agent_core::unix_time_millis() {
                     return Ok(CreationStep::Deferred(attempt.retry_after_unix_ms));
@@ -129,6 +139,16 @@ impl Activator {
                     return Ok(CreationStep::PreviousEnvironmentActive);
                 }
                 for volume in volumes {
+                    if let Some(uid) = fixed.get(&volume.id) {
+                        self.environment
+                            .retain_volume(
+                                &binding.scope.tenant,
+                                &Self::binding_owner(binding),
+                                volume,
+                                uid,
+                            )
+                            .await?;
+                    }
                     let reference = self
                         .environment
                         .ensure_volume(&binding.scope.tenant, &environment.environment_id, volume)
@@ -142,6 +162,14 @@ impl Activator {
                             "fixed Volume identity changed during activation".into(),
                         ));
                     }
+                    self.environment
+                        .retain_volume(
+                            &binding.scope.tenant,
+                            &Self::binding_owner(binding),
+                            volume,
+                            &reference.uid,
+                        )
+                        .await?;
                     fixed.insert(reference.id, reference.uid);
                 }
                 self.state
@@ -200,7 +228,21 @@ impl Activator {
                 )
             })?;
             match result {
-                Ok(CreationStep::Observed(observed)) => return Ok((observed, pre_phase)),
+                Ok(CreationStep::Observed(observed)) => {
+                    Self::validate_observation(binding, environment, &observed)?;
+                    if matches!(
+                        observed.phase,
+                        EnvironmentPhase::Running
+                            | EnvironmentPhase::Paused
+                            | EnvironmentPhase::Pausing
+                            | EnvironmentPhase::Resuming
+                    ) {
+                        self.state
+                            .acknowledge_creation(binding, environment)
+                            .await?;
+                    }
+                    return Ok((observed, pre_phase));
+                }
                 Ok(CreationStep::Deferred(retry_after_unix_ms)) => {
                     return Err(Error::CreationDeferred {
                         retry_after_unix_ms,
@@ -218,41 +260,6 @@ impl Activator {
                         attempt = attempt.number,
                         ?failure,
                         "creation queue cancelled before assignment; deferring the next attempt"
-                    );
-                    return self
-                        .defer_creation(&saved, environment, &attempt, true)
-                        .await
-                        .map(|observed| (observed, pre_phase));
-                }
-                Err(EnvironmentError::Conflict(reason))
-                    if reason == adx_error::CREATE_TERMINAL_MESSAGE =>
-                {
-                    // Neither GET 404 nor an arbitrary 409 permits another request.
-                    // The original CREATE must be confirmed terminal, and the
-                    // current public identity must still be absent.
-                    let confirmation = tokio::time::timeout_at(
-                        deadline_at,
-                        self.environment
-                            .get(&binding.scope.tenant, &environment.environment_id),
-                    )
-                    .await
-                    .map_err(|_| {
-                        Error::OutcomeUnknown(
-                            "terminal CREATE confirmation timed out; retain request identity"
-                                .into(),
-                        )
-                    })??;
-                    if confirmation.is_some() {
-                        return Err(Error::Conflict(
-                            "terminal CREATE still has an Env; retain request identity".into(),
-                        ));
-                    }
-                    // The persisted number identifies requests across the Env's lifetime,
-                    // including queue cancellations; it is not a recovery retry budget.
-                    tracing::warn!(
-                        environment_id = %environment.environment_id,
-                        attempt = attempt.number,
-                        "terminal CREATE confirmed and Env absent; advancing request identity"
                     );
                     return self
                         .defer_creation(&saved, environment, &attempt, true)

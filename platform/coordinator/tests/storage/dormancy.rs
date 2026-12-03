@@ -203,13 +203,26 @@ async fn shared_storage_alone_does_not_permit_transfer_before_local_rejection() 
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
-async fn deletion_and_expiry_fence_pending_resume() {
+async fn paused_rebuild_resume_and_expiry_are_mutually_exclusive() {
     let (_rig, session, mut record) = paused_fixture().await;
     session.request_resume("sleep", 1).await.unwrap();
     record.revision += 1;
     record.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(2);
     session.commit(record.clone()).await.unwrap();
-    assert!(session.request_resume("sleep", 2).await.is_err());
+    assert!(session.request_resume("sleep", 2).await.is_ok());
+    assert_eq!(
+        session.claim_pause_expiry(&record, 2).await,
+        Err(Error::Conflict)
+    );
+    let mut stale_expiry = record.clone();
+    stale_expiry.state = EnvironmentState::Deleted;
+    stale_expiry.revision += 1;
+    stale_expiry.checkpoint = None;
+    stale_expiry
+        .observation
+        .get_or_insert_with(Default::default)
+        .intent = Some(adx_core::observation::OperationIntent::Policy);
+    assert_eq!(session.commit(stale_expiry).await, Err(Error::Conflict));
     let replacement = Assignment {
         node_id: "target".into(),
         generation: 2,
@@ -229,20 +242,34 @@ async fn deletion_and_expiry_fence_pending_resume() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        session
-            .reserve_recovery(&record.assignment, replacement, 2)
-            .await,
-        Err(Error::Conflict)
-    );
+    record = session
+        .reserve_recovery(&record.assignment, replacement, 2)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
     record.state = EnvironmentState::Deleted;
     record.revision += 1;
     record.checkpoint = None;
+    record
+        .observation
+        .get_or_insert_with(Default::default)
+        .intent = Some(adx_core::observation::OperationIntent::User);
     session.commit(record).await.unwrap();
     assert_eq!(
         session.request_resume("sleep", 1).await,
         Err(Error::NotFound)
     );
+
+    let (_rig, session, mut record) = paused_fixture().await;
+    record.revision += 1;
+    record.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(2);
+    session.commit(record.clone()).await.unwrap();
+    session.claim_pause_expiry(&record, 2).await.unwrap();
+    assert!(matches!(
+        session.request_resume("sleep", 1).await,
+        Err(Error::Unavailable(_))
+    ));
 }
 
 #[tokio::test]

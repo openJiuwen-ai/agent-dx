@@ -320,6 +320,8 @@ pub struct ResumeIntent {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredEnvironment {
+    #[serde(default)]
+    pub expiring_checkpoint: Option<String>,
     /// Initial ownership generation identifies this lifetime across recovery.
     /// Deleting and recreating the same name starts a different lifetime.
     pub creation_generation: u64,
@@ -696,6 +698,26 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
         return Err(Error::Conflict);
     }
     validate_result(r)?;
+    if r.state == EnvironmentState::Deleted
+        && r.observation.as_ref().and_then(|o| o.intent)
+            == Some(adx_core::observation::OperationIntent::Policy)
+        && old.resume.is_some()
+        && old
+            .result
+            .as_ref()
+            .is_some_and(|previous| previous.state == EnvironmentState::Paused)
+    {
+        return Err(Error::Conflict);
+    }
+    if old.expiring_checkpoint.is_some()
+        && (r.resources_held
+            || !matches!(
+                r.state,
+                EnvironmentState::Paused | EnvironmentState::Failed | EnvironmentState::Deleted
+            ))
+    {
+        return Err(Error::Conflict);
+    }
     if old.invalidated
         && (!matches!(
             r.state,
@@ -2437,6 +2459,7 @@ impl Session {
             }
         }
         let record = StoredEnvironment {
+            expiring_checkpoint: None,
             creation_generation: assignment.generation,
             creation: Some(CreationSummary::new(request_id)?),
             last_interruption: None,

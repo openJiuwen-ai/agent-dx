@@ -2222,3 +2222,43 @@ async fn concurrent_snapshots_on_independent_volumes() {
     }
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn paused_rebuild_fixed_volume_retains_only_the_expected_existing_uid() {
+    let rig = common::Redis::new().await;
+    let session = store(&rig).await.begin(1).await.unwrap();
+    let spec = volume("workspace", "workspaces/tenant/user");
+    assert!(matches!(
+        session
+            .ensure_volume_for_owner_checked(spec.clone(), &domains(), "binding", Some("missing"))
+            .await,
+        Err(adx_core::Error::NotFound)
+    ));
+    assert!(matches!(
+        session.get_volume("tenant", "workspace").await,
+        Err(adx_core::Error::NotFound)
+    ));
+    let original = session
+        .ensure_volume_for_owner(spec.clone(), &domains(), "old-environment")
+        .await
+        .unwrap();
+    assert!(matches!(
+        session
+            .ensure_volume_for_owner_checked(spec.clone(), &domains(), "binding", Some("different"))
+            .await,
+        Err(adx_core::Error::Conflict)
+    ));
+    let retained = session
+        .ensure_volume_for_owner_checked(spec, &domains(), "binding", Some(&original.uid))
+        .await
+        .unwrap();
+    assert_eq!(retained.uid, original.uid);
+    session
+        .release_volume_owner("tenant", "old-environment")
+        .await
+        .unwrap();
+    let retained = session.get_volume("tenant", "workspace").await.unwrap();
+    assert_eq!(retained.volume.uid, original.uid);
+    assert_eq!(retained.owner_ids, ["binding".into()].into());
+}

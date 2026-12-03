@@ -2441,7 +2441,7 @@ async fn expired_dormant_restore_point_cannot_be_awakened() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(
         rig.resume(true).await.unwrap_err().code(),
-        tonic::Code::InvalidArgument
+        tonic::Code::Unavailable
     );
     assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 0);
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
@@ -3241,7 +3241,7 @@ async fn background_recovery_keeps_the_durable_resume_duration_after_restart() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
-async fn expired_dormant_pending_resume_after_node_failure() {
+async fn accepted_dormant_resume_survives_retention_expiry_and_node_failure() {
     let mut rig = Rig::with_ttl(Duration::from_secs(2), 2).await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3269,18 +3269,27 @@ async fn expired_dormant_pending_resume_after_node_failure() {
         .as_ref()
         .unwrap()
         .expired(now));
-    let retry = rig.session.request_resume("sleep", now).await.unwrap_err();
-    let mut resumed = 0;
-    let mut expired = 0;
-    for _ in 0..6 {
-        resumed += rig.rpc.resume_pending().await.unwrap();
-        expired += rig.rpc.expire_dormant().await.unwrap();
-        if expired > 0 {
-            break;
-        }
-    }
-    let remains = rig.session.get("sleep").await.is_ok();
-    println!("maintenance_expired_resume invalidated=true pending=true foreground={retry:?} resumed={resumed} retired={expired} retained={remains}");
-    assert_eq!(expired, 1);
-    assert!(!remains);
+    let retry = rig.session.request_resume("sleep", now).await.unwrap();
+    assert_eq!(retry.resume, pending.resume);
+    assert_eq!(rig.rpc.expire_dormant().await.unwrap(), 0);
+    let retained = rig.session.get("sleep").await.unwrap();
+    assert_eq!(retained.resume, pending.resume);
+    assert_eq!(
+        retained.result.unwrap().checkpoint,
+        old.result.unwrap().checkpoint
+    );
+
+    // Accepted demand pins the restore point even when the owner disappears.
+    // Once a survivor returns, the same operation must finish on that node.
+    rig.target.report.heartbeat_sequence += 1;
+    register(&rig.address, &mut rig.target).await;
+    let running = tokio::time::timeout(Duration::from_secs(5), rig.resume(true))
+        .await
+        .unwrap()
+        .unwrap()
+        .record
+        .unwrap();
+    assert_eq!(running.assignment.unwrap().node_id, "b");
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    assert!(rig.session.get("sleep").await.unwrap().resume.is_none());
 }

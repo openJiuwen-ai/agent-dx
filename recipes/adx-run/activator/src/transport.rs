@@ -118,6 +118,29 @@ impl HttpEnvironment {
         }
     }
 
+    fn apply_service_auth(
+        &self,
+        request: reqwest::RequestBuilder,
+        tenant: &str,
+    ) -> Result<reqwest::RequestBuilder, EnvironmentError> {
+        let (mut builder, sent_service_auth) = self.apply_auth(request, tenant, || {
+            EnvironmentError::Invalid("Platform tenant credential is not configured".into())
+        })?;
+        if !sent_service_auth {
+            let service_token = match &self.service_token {
+                Some(token) => token.clone(),
+                None => std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN").map_err(|_| {
+                    EnvironmentError::Invalid("Activator service identity required".into())
+                })?,
+            };
+            builder = builder.header(
+                "x-adx-agent-authorization",
+                format!("Bearer {service_token}"),
+            );
+        }
+        Ok(builder)
+    }
+
     async fn snapshot_metadata(&self, tenant: &str, id: &str) -> Result<Value, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(id)?;
@@ -191,6 +214,7 @@ impl HttpEnvironment {
         tenant: &str,
         owner: &str,
         spec: Option<&adx_agent_core::volumes::VolumeSpec>,
+        expected_uid: Option<&str>,
     ) -> Result<Value, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(owner)?;
@@ -212,6 +236,9 @@ impl HttpEnvironment {
             let mut input = serde_json::to_value(spec)
                 .map_err(|_| EnvironmentError::Invalid("invalid Volume definition".into()))?;
             input["owner_id"] = json!(owner);
+            if let Some(uid) = expected_uid {
+                input["expected_uid"] = json!(uid);
+            }
             self.apply_auth(
                 self.client.request(Method::POST, url).json(&input),
                 tenant,
@@ -307,11 +334,7 @@ impl HttpEnvironment {
             ));
         }
         let (builder, _) = self.apply_auth(self.client.request(method, url), tenant, || {
-            if read {
-                EnvironmentError::NotFound
-            } else {
-                EnvironmentError::Unavailable("Platform tenant credential is not configured".into())
-            }
+            EnvironmentError::Unavailable("Platform tenant credential is not configured".into())
         })?;
         let mut request = builder.timeout(remaining);
         if !read {
@@ -389,7 +412,6 @@ impl HttpEnvironment {
                     EnvironmentError::Conflict("Environment identity/specification conflict".into())
                 }
                 StatusCode::NOT_FOUND if delete => EnvironmentError::NotFound,
-                StatusCode::FORBIDDEN if read => EnvironmentError::NotFound,
                 StatusCode::FORBIDDEN => {
                     EnvironmentError::Unavailable("API Server permission denied".into())
                 }
@@ -523,6 +545,25 @@ impl HttpEnvironment {
 }
 #[async_trait]
 impl Environment for HttpEnvironment {
+    async fn retain_volume(
+        &self,
+        tenant: &str,
+        owner: &str,
+        spec: &adx_agent_core::volumes::VolumeSpec,
+        uid: &str,
+    ) -> Result<(), EnvironmentError> {
+        let value = self
+            .volume_request(tenant, owner, Some(spec), Some(uid))
+            .await?;
+        let actual = environment_request::volume_reference(&value, tenant, &spec.id)?;
+        if actual.uid != uid {
+            return Err(EnvironmentError::Conflict(
+                "fixed Volume identity changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn update_snapshot_reference(
         &self,
         tenant: &str,
@@ -541,22 +582,7 @@ impl Environment for HttpEnvironment {
             .push(id);
         let unknown =
             || EnvironmentError::OutcomeUnknown("snapshot reference outcome unknown".into());
-        let (mut builder, sent_service_auth) =
-            self.apply_auth(self.client.request(Method::PUT, url), tenant, || {
-                EnvironmentError::Invalid("Platform tenant credential is not configured".into())
-            })?;
-        if !sent_service_auth {
-            let service_token = match &self.service_token {
-                Some(token) => token.clone(),
-                None => std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN").map_err(|_| {
-                    EnvironmentError::Invalid("Activator service identity required".into())
-                })?,
-            };
-            builder = builder.header(
-                "x-adx-agent-authorization",
-                format!("Bearer {service_token}"),
-            );
-        }
+        let builder = self.apply_service_auth(self.client.request(Method::PUT, url), tenant)?;
         let response = builder.json(change).send().await.map_err(|_| unknown())?;
         match response.status() {
             status if status.is_success() => Ok(()),
@@ -682,13 +708,15 @@ impl Environment for HttpEnvironment {
         spec: &adx_agent_core::volumes::VolumeSpec,
     ) -> Result<adx_agent_core::volumes::VolumeRef, EnvironmentError> {
         environment_request::volume_reference(
-            &self.volume_request(tenant, owner, Some(spec)).await?,
+            &self.volume_request(tenant, owner, Some(spec), None).await?,
             tenant,
             &spec.id,
         )
     }
     async fn release_volumes(&self, tenant: &str, owner: &str) -> Result<(), EnvironmentError> {
-        self.volume_request(tenant, owner, None).await.map(|_| ())
+        self.volume_request(tenant, owner, None, None)
+            .await
+            .map(|_| ())
     }
     fn validate_execution(&self, execution: &ExecutionSpec) -> Result<(), EnvironmentError> {
         environment_request::validate_execution(execution)

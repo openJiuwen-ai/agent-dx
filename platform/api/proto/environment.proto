@@ -32,6 +32,7 @@ service CoordinatorService {
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
   rpc InspectNode(InspectNodeRequest) returns (stream InspectNodeResponse);
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (EnvironmentResult);
+  rpc ClaimPauseExpiry(CommitEnvironmentRequest) returns (CommitEnvironmentResponse);
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
   rpc EnsureRunning(EnsureRunningRequest) returns (GetEnvironmentResponse);
   // Retire a dormant Environment whose original execution ownership is invalidated.

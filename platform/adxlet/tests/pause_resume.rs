@@ -30,6 +30,7 @@ struct Backend {
     rejected_snapshot_records: Mutex<Vec<EnvironmentRecord>>,
     checkpoint_cleanups: Mutex<Vec<adx_core::CheckpointCleanup>>,
     execution_admission_error: Mutex<Option<Error>>,
+    pause_expiry_error: Mutex<Option<Error>>,
     execution_admission_delay: Mutex<Duration>,
     sampled_runtimes: Mutex<BTreeSet<String>>,
     stats_delays: Mutex<BTreeMap<String, Duration>>,
@@ -56,6 +57,7 @@ struct Backend {
     events: Mutex<Vec<String>>,
     unavailable_commit: Mutex<bool>,
     unavailable_state: Mutex<Option<EnvironmentState>>,
+    journaled_state: Mutex<Option<EnvironmentState>>,
     fail_restore: Mutex<bool>,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     restore_entered: tokio::sync::Notify,
@@ -462,6 +464,14 @@ impl Routes for Backend {
 }
 #[async_trait]
 impl StateSink for Backend {
+    async fn claim_pause_expiry(&self, _: &EnvironmentRecord) -> Result<()> {
+        self.pause_expiry_error
+            .lock()
+            .unwrap()
+            .clone()
+            .map_or(Ok(()), Err)
+    }
+
     async fn prepare_execution(
         &self,
         record: &EnvironmentRecord,
@@ -517,6 +527,8 @@ impl StateSink for Backend {
                 .is_none_or(|state| state == r.state)
         {
             Err(Error::Unavailable("Coordinator unavailable".into()))
+        } else if *self.journaled_state.lock().unwrap() == Some(r.state) {
+            Ok(Durability::Journaled)
         } else {
             self.committed_records
                 .lock()
@@ -964,6 +976,81 @@ async fn expiry_cleans_paused_environment_but_never_deletes_resumed_execution() 
         EnvironmentState::Deleted
     );
     assert_eq!(node.used(), Resources::default());
+}
+
+#[tokio::test]
+async fn restart_preserves_admitted_resume_after_pause_expiry() {
+    use adx_protocol::{auth::Peers, control as pb};
+    use pb::node_service_server::NodeService;
+    let (temp, backend, node, spec, assignment) = fixture();
+    let handle = node.environment(spec.clone(), assignment.clone()).unwrap();
+    let running = handle.create().await.unwrap();
+    let mut paused = handle
+        .pause(pause(running.record.revision))
+        .await
+        .unwrap()
+        .record;
+    // The Coordinator accepted Resume before TTL; its durable claim now prevents expiry.
+    *backend.pause_expiry_error.lock().unwrap() = Some(Error::Conflict);
+    paused.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(1);
+    let checkpoint = paused.checkpoint.clone();
+    let restarted = Arc::new(
+        Adxlet::new(
+            "node".into(),
+            backend.clone(),
+            backend.clone(),
+            backend.clone(),
+            backend.clone(),
+        )
+        .with_checkpointing(
+            Arc::new(LocalCheckpointStore::new(temp.path().into()).unwrap()),
+            backend.clone(),
+        )
+        .unwrap(),
+    );
+    restarted
+        .update_capacity(spec.resources, Duration::from_secs(60))
+        .unwrap();
+    restarted.reconcile(vec![paused.clone()]).await.unwrap();
+    assert!(restarted.accepting_allocations());
+    let handle = restarted.environment(spec, assignment.clone()).unwrap();
+    assert_eq!(handle.sync().await.unwrap().record.checkpoint, checkpoint);
+    assert_eq!(
+        handle.expire_checkpoint(u64::MAX).await,
+        Err(Error::Conflict)
+    );
+    let rpc = adxlet::rpc::NodeRpc::new(restarted, Peers::network(), "session".into());
+    let mut request = tonic::Request::new(pb::EnsureEnvironmentRunningRequest {
+        assignment: Some(assignment.clone().try_into().unwrap()),
+        operation_id: "accepted-resume".into(),
+        node_session_id: "session".into(),
+        ..Default::default()
+    });
+    request
+        .metadata_mut()
+        .insert("adx-component", "coordinator".parse().unwrap());
+    let result: EnvironmentRecord = rpc
+        .ensure_environment_running(request)
+        .await
+        .unwrap()
+        .into_inner()
+        .record
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(result.state, EnvironmentState::Running);
+    assert_eq!(result.assignment, assignment);
+    assert_eq!(result.last_operation.unwrap().id, "accepted-resume");
+    assert_eq!(
+        backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| *event == "restore")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -2556,7 +2643,9 @@ async fn recovery_retries_transient_execution_admission_errors() {
         // The same initialization deadline is retryable only before restore.
         (None, Duration::from_secs(10)),
     ] {
-        let (_temp, backend, node, seed, _) = shared_recovery_fixture().await;
+        let (_temp, backend, node, mut seed, _) = shared_recovery_fixture().await;
+        // Durable admission pins the restore point across expiry and retries.
+        seed.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(1);
         let node = if delay.is_zero() {
             node
         } else {
@@ -4821,4 +4910,90 @@ async fn skewed_stats_are_bounded_and_missing_samples_remain_unknown() {
         "adx_node_environment_resource_sample_available{runtime_class=\"firecracker\"} 1\n"
     ));
     eprintln!("runtime_sampling skewed_node_samples=64 slow_samples=32 injected_delay_ms=200 peak_concurrency={peak} elapsed_ms={}",start.elapsed().as_millis());
+}
+
+#[tokio::test]
+async fn shared_pause_cache_retirement_waits_for_publication_and_live_pins() {
+    use adxlet::checkpoint::{CheckpointAccess, ObjectCheckpointStore};
+    use object_store::{ObjectStore, ObjectStoreExt};
+    for (journaled, pinned) in [(false, false), (true, false), (false, true)] {
+        let (root, backend, _, mut spec, assignment) = fixture();
+        spec.runtime_class = "runsc".into();
+        let remote: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let store = Arc::new(
+            ObjectCheckpointStore::new(
+                "shared".into(),
+                remote.clone(),
+                "test".into(),
+                root.path().into(),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        );
+        let node = Adxlet::new(
+            "node".into(),
+            backend.clone(),
+            backend.clone(),
+            backend.clone(),
+            backend.clone(),
+        )
+        .with_checkpointing(store.clone(), backend.clone())
+        .unwrap();
+        node.update_capacity(spec.resources, Duration::from_secs(300))
+            .unwrap();
+        let h = node.environment(spec, assignment).unwrap();
+        let created = h.create().await.unwrap();
+        let first = h.pause(pause(created.record.revision)).await.unwrap();
+        let running = h.resume(resume(first.record.revision)).await.unwrap();
+        let mut request = pause(running.record.revision);
+        request.operation_id = "pause-cache-retirement".into();
+        let paused = h.pause(request).await.unwrap();
+        let artifact = paused.record.checkpoint.unwrap().artifact;
+        let paths = [
+            root.path().join("staging").join(&artifact.location),
+            root.path().join("cache").join(&artifact.location),
+            root.path()
+                .join("cache-index")
+                .join(format!("{}.json", artifact.location)),
+        ];
+        assert!(paths[0].join("memory").exists());
+        assert!(paths[2].exists());
+        let hold = if pinned {
+            Some(store.prepare_restore(&artifact).await.unwrap())
+        } else {
+            None
+        };
+        if journaled {
+            *backend.journaled_state.lock().unwrap() = Some(EnvironmentState::Deleted);
+        }
+        let deletion = h.delete().await;
+        if journaled {
+            assert_eq!(deletion.unwrap().durability, Durability::Journaled);
+            assert!(
+                paths[0].exists(),
+                "journal-only deletion must retain node files"
+            );
+            *backend.journaled_state.lock().unwrap() = None;
+        } else if pinned {
+            assert_eq!(deletion, Err(Error::Conflict));
+            assert!(
+                paths[0].exists(),
+                "another execution input must remain readable"
+            );
+        } else {
+            assert_eq!(deletion.unwrap().durability, Durability::Published);
+        }
+        drop(hold);
+        h.sync().await.unwrap();
+        assert!(
+            paths.iter().all(|p| !p.exists()),
+            "published retirement must remove cache, staging and index even below quota"
+        );
+        let key =
+            object_store::path::Path::from(format!("test/{}/manifest.json", artifact.location));
+        assert!(
+            remote.head(&key).await.is_ok(),
+            "node release must leave shared objects to Coordinator"
+        );
+    }
 }

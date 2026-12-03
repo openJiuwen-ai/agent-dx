@@ -316,6 +316,7 @@ impl Session {
             .map(|request| self.receipt_key(&record.spec.tenant_id, request))
             .collect::<Result<Vec<_>>>()?;
         let next = StoredEnvironment {
+            expiring_checkpoint: None,
             creation_generation: record.assignment.generation,
             creation: Some(match creation {
                 Some(creation) => creation,

@@ -25,6 +25,10 @@ adxlet 接管先完成权威目录、资源计账和 Relay 路由目录同步，
 
 Environment 自动暂停复用 idle timeout，策略为 delete/pause；匿名恢复点可按配置发布到共享对象存储。Ingress 认证首请求后与 API Server 手动 resume 共用 Coordinator `EnsureRunning`。Coordinator 持久化恢复意图并优先原节点准入。原归属已失效时，仍健康且兼容共享 Checkpoint 的原节点优先获得新 generation。明确拒绝或节点不可用时可调度其他兼容节点。adxlet 按节点并发上限执行 Pause，并在恢复后提交 Running。节点失效保留 Paused，等待需求或到期/删除。Ingress 获得该执行的已发布路由后才转发业务字节。详见 [节点生命周期](../testing/node-lifecycle.md)。
 
+有效 AgentBinding 在已确认删除的 Environment 上按需重建，保存同版本候选并在 Ready 后切换，继续挂载原卷 UID。普通 Pause/Resume 保持同一 Environment ID；查询或创建结果仍未知时保留原 ID。详情见 [Activator](../../recipes/adx-run/activator/README.md)。
+
+暂停 TTL 到期复用现有 Delete 和引用清理；已接受的 Resume 与到期删除互斥。Deleted 发布确认后，adxlet 释放共享恢复点的节点 cache、staging 和索引；仍被执行输入持有或清理失败的副本继续保留并重试，共享对象由 Coordinator 的引用感知 GC 回收。
+
 公开 Environment 生命周期 HTTP 契约使用 `/api/environment/v1/environments` 与 `environmentId`，Python SDK 使用 `adx_environment.Environment` 与 `environment_id`；`/api/instances` 保留为目录查询入口。内部 Rust 类型、gRPC、持久化字段与 Metrics 使用 Environment/Runtime，执行设置位于 `EnvironmentSpec.execution`。详见 [命名与抽象](naming.md)。
 
 AFS（Agent FS）是可选文件系统组件，源码、整体文档、构建、CI 和发布入口统一使用 `afs`。OwnerFs 与 DFS 是其内部平级模式；模式模块及 `ownerfs_*`／`dfs_*` 配置沿用各自名称。参见 [AFS 架构与关键时序图](afs.md)，其中包含 OwnerFs／DFS 总览、workspace bind 与远端路径、DFS 外部 S3 发布和读取流程。

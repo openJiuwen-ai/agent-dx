@@ -2391,6 +2391,39 @@ impl CoordinatorRpc {
 }
 #[tonic::async_trait]
 impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
+    async fn claim_pause_expiry(
+        &self,
+        request: Request<pb::CommitEnvironmentRequest>,
+    ) -> std::result::Result<Response<pb::CommitEnvironmentResponse>, Status> {
+        let principal = self.0.peers.authenticate(&request)?;
+        let request = request.into_inner();
+        let record: EnvironmentRecord = request
+            .record
+            .ok_or_else(|| Status::invalid_argument("record required"))?
+            .try_into()
+            .map_err(status)?;
+        if principal != Principal::Node(record.assignment.node_id.clone()) {
+            return Err(Status::permission_denied("owning node required"));
+        }
+        let state = self.0.recovered_state().await.map_err(status)?;
+        state.healthy().map_err(status)?;
+        state
+            .live_claimant(
+                &record.assignment.node_id,
+                &request.node_session_id,
+                self.0.heartbeat_timeout,
+            )
+            .map_err(status)?;
+        state
+            .session
+            .claim_pause_expiry(&record, recovery::now().map_err(status)?)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(pb::CommitEnvironmentResponse {
+            record: Some(record.try_into().map_err(status)?),
+        }))
+    }
+
     async fn retire_dormant(
         &self,
         request: Request<pb::RetireDormantRequest>,
@@ -3468,6 +3501,7 @@ mod reconciliation_tests {
             devices: vec![],
         };
         let mut environment = StoredEnvironment {
+            expiring_checkpoint: None,
             creation_generation: assignment.generation,
             creation: None,
             last_interruption: None,
