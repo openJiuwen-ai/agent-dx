@@ -677,20 +677,22 @@ async fn recently_warmed_or_used_lane_pools_are_not_idle_without_tickets() {
     }
 }
 
+// Unblock in-memory native workers even if an assertion unwinds the test.
+struct ResumeConnect<'a>(&'a AtomicBool);
+
+impl Drop for ResumeConnect<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn foreground_uses_secondary_while_primary_connect_is_warming() {
+async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_blocked() {
     let (fixture, secondary) = dual_lane_fixture().await;
     let reader = fixture.reader.clone();
     let client = fixture.client.cloned_client().unwrap();
     let access = root_access(&grant());
     fixture.native.hold_connect.store(true, Ordering::SeqCst);
-    // Unblock the in-memory native worker even if a regression trips an assertion.
-    struct ResumeConnect<'a>(&'a AtomicBool);
-    impl Drop for ResumeConnect<'_> {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
-        }
-    }
     let pause = ResumeConnect(&fixture.native.hold_connect);
     let warm = tokio::spawn(async move {
         reader
@@ -703,7 +705,9 @@ async fn foreground_uses_secondary_while_primary_connect_is_warming() {
             .await
     });
     fixture
-        .wait_until("primary warm holds its wire", |f| f.negotiations() == 1)
+        .wait_until("both grants negotiated and the secondary warmed", |f| {
+            f.negotiations() == 2 && secondary.connects.load(Ordering::SeqCst) == 1
+        })
         .await;
     let request = FetchRequest {
         home: "node-a".to_owned(),
@@ -720,9 +724,62 @@ async fn foreground_uses_secondary_while_primary_connect_is_warming() {
     assert_eq!(window.bytes.as_ref(), &content()[..READ_BYTES]);
     assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.connects(), 0);
+    assert_eq!(fixture.negotiations(), 2);
+    assert_eq!(secondary.connects.load(Ordering::SeqCst), 1);
     assert!(!warm.is_finished());
     drop(pause);
     assert!(warm.await.unwrap().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_prewarm_drains_the_other_inflight_grant() {
+    let (fixture, secondary) = dual_lane_fixture().await;
+    fixture
+        .reject_next_negotiation
+        .store(true, Ordering::SeqCst);
+    fixture.native.hold_connect.store(true, Ordering::SeqCst);
+    secondary.hold_connect.store(true, Ordering::SeqCst);
+    let paused = (
+        ResumeConnect(&fixture.native.hold_connect),
+        ResumeConnect(&secondary.hold_connect),
+    );
+    let reader = fixture.reader.clone();
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let warm = tokio::spawn(async move {
+        reader
+            .warm_lanes("node-a", &client, &access, Instant::now() + reader.timeout)
+            .await
+    });
+    let pool = fixture.reader.home_pool("node-a").unwrap();
+    fixture
+        .wait_until("unsupported recorded with the other grant in flight", |f| {
+            pool.unsupported(&grant().home_session_id) && f.negotiations() == 2
+        })
+        .await;
+    assert!(!warm.is_finished());
+    drop(paused);
+    assert!(!warm.await.unwrap().unwrap());
+
+    // Once the capability cache expires, reuse the grant that finished. Only
+    // the refused lane may negotiate again.
+    pool.set_unsupported(None);
+    let client = fixture.client.cloned_client().unwrap();
+    assert!(
+        fixture
+            .reader
+            .warm_lanes(
+                "node-a",
+                &client,
+                &root_access(&grant()),
+                Instant::now() + fixture.reader.timeout,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(fixture.negotiations(), 3);
+    assert_eq!(fixture.connects(), 1);
+    assert_eq!(secondary.connects.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
