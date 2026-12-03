@@ -362,7 +362,7 @@ pub(crate) fn canonical_local_path(path: &str) -> bool {
         && !path.split('/').any(|part| matches!(part, "." | ".."))
 }
 
-const TERMINATION_FIELDS: [&str; 4] = ["reason", "message", "timeoutSeconds", "quota"];
+const TERMINATION_FIELDS: [&str; 3] = ["reason", "message", "quota"];
 const QUOTA_FIELDS: [&str; 4] = [
     "host_path",
     "quota_bytes",

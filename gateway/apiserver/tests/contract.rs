@@ -929,6 +929,20 @@ fn termination_rejects_unknown_fields() {
 }
 
 #[test]
+fn termination_no_longer_accepts_a_timeout_field() {
+    let body = json!({
+        "reason": "WorkspaceQuotaExceeded",
+        "timeoutSeconds": 30,
+        "quota": quota_evidence(),
+    });
+    let error = delete_termination(&body, &admin()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("timeoutSeconds"));
+    // A plain delete still accepts an empty body and is unaffected.
+    assert_eq!(delete_termination(&json!({}), &admin()).unwrap(), None);
+}
+
+#[test]
 fn termination_requires_quota_evidence_for_the_quota_reason() {
     let body = json!({"reason": "WorkspaceQuotaExceeded"});
     let error = delete_termination(&body, &admin()).unwrap_err();

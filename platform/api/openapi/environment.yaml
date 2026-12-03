@@ -1808,20 +1808,13 @@ components:
     QuotaTerminationRequest:
       type: object
       additionalProperties: false
-      required: [reason]
+      required: [reason, quota]
       properties:
         reason: {type: string, const: WorkspaceQuotaExceeded}
         message:
           type: string
           maxLength: 256
-          description: Bounded public text retained verbatim in the failure record.
-        timeoutSeconds:
-          type: integer
-          format: int64
-          minimum: 1
-          maximum: 3600
-          default: 300
-          description: Stop and exit-confirmation budget for the terminated execution.
+          description: At most 256 UTF-8 bytes. maxLength counts characters, so multi-byte text must be shorter.
         quota:
           description: Required exactly for reason WorkspaceQuotaExceeded and rejected otherwise; retained verbatim in the failure record.
           $ref: "#/components/schemas/WorkspaceQuotaEvidence"

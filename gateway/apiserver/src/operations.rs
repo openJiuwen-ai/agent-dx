@@ -214,7 +214,11 @@ impl Operations {
         } else {
             None
         };
-        let seconds = number(&body, "timeoutSeconds", 300, 3600)?;
+        let seconds = if matches!(kind, Kind::Pause | Kind::Snapshot) {
+            number(&body, "timeoutSeconds", 300, 3600)?
+        } else {
+            300
+        };
         let name = body
             .get("name")
             .map(|n| {
