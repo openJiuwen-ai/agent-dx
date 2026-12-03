@@ -153,6 +153,11 @@ impl ExportProvider for MemoryExports {
         Ok(())
     }
 
+    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
+        assert_eq!(lane, 0);
+        self.quarantine()
+    }
+
     fn quarantine(&self) -> Result<(), HixlError> {
         self.quarantines.fetch_add(1, Ordering::SeqCst);
         if self.fail_quarantine.swap(false, Ordering::SeqCst) {

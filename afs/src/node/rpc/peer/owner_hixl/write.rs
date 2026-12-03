@@ -1,9 +1,9 @@
 //! Writer-side orchestration of one Home file write per HIXL ticket.
 
 use super::{
-    HixlLane, HixlReleaseOutcome, HomeLease, HomeSession, HomeSlot, MAX_SESSION_WRITE_TICKETS,
-    OwnerHixlReader, OwnerHixlSlot, OwnerReadSession, PREPARE_ATTEMPTS, ParkedFlush, SlotChecksum,
-    protocol_error, remaining, retries_prepare,
+    HixlLane, HomeLease, HomeSession, HomeSlot, MAX_SESSION_WRITE_TICKETS, OwnerHixlReader,
+    OwnerHixlSlot, OwnerReadSession, PREPARE_ATTEMPTS, ParkedFlush, SlotChecksum, protocol_error,
+    remaining, retries_prepare,
 };
 use crate::config::DataMode;
 use crate::node::data_plane::hixl::runtime_error;
@@ -281,10 +281,14 @@ impl OwnerHixlReader {
         };
         // A writer cannot piggyback a release on Prepare. Drain a parked read
         // before the write reserves from the same Home export pool.
-        if let Some(ticket) = lease.guard.parked.as_ref() {
-            self.release(&lease.session, ticket, HixlReleaseOutcome::Completed, true)
+        if lease.guard.has_pending_read_release() {
+            lease
+                .guard
+                .flush_parked(&lease.session, self.timeout, self.metrics.as_ref())
                 .await?;
-            lease.guard.parked = None;
+            if lease.session.retired.load(Ordering::Acquire) {
+                return Err(super::unresolved_session());
+            }
         }
         if lease.guard.write_window.as_ref().is_some_and(|window| {
             !window.matches_lane(&prepare, &remote)

@@ -656,26 +656,26 @@ fn hixl_defaults_off_with_roce_transport_without_changing_existing_data_mode() {
     assert_eq!(printed["hixl"]["export_slots_per_session"], 32);
     assert_eq!(printed["hixl"]["ownerfs_sessions_per_home"], 8);
     assert!(printed["hixl"].get("export_slots").is_none());
-    assert!(printed["hixl"].get("device_listen_port").is_some());
-    assert!(printed["hixl"]["device_listen_port"].is_null());
-    let options = cfg.hixl.runtime_options_per_device().remove(0);
-    assert_eq!(options.transport, afs_transport::hixl::ReadTransport::Roce);
-    assert_eq!(options.device_listen_port, None);
-    assert_eq!(options.buffer_pool_count, 4);
-    assert_eq!(options.buffer_pool_size_mib, 8);
+    assert!(printed["hixl"].get("device_listen_port").is_none());
+    assert_eq!(printed["hixl"]["ownerfs_read_sessions_per_lane"], false);
+    assert_eq!(printed["hixl"]["devices"], serde_json::json!([]));
+    assert!(cfg.hixl.runtime_options_per_device().unwrap().is_empty());
 }
 
 #[test]
 fn disabled_hixl_table_is_accepted_without_native_dependencies() {
     let cfg = resolve_hixl_table(
         "data_mode='grpc'",
-        "window_bytes=4194304\nreceive_slots=2\nexport_slots_per_session=2\nownerfs_sessions_per_home=3",
+        &format!("window_bytes=4194304\nreceive_slots=2\nexport_slots_per_session=2\nownerfs_sessions_per_home=3\n{HIXL_DEVICE}"),
     )
     .unwrap();
     assert_eq!(cfg.data_mode, DataMode::Grpc);
     let printed = serde_json::to_value(&cfg).unwrap();
     assert_eq!(printed["hixl"]["receive_slots"], 2);
-    assert_eq!(cfg.hixl.runtime_options_per_device()[0].export_slots, 6);
+    assert_eq!(
+        cfg.hixl.runtime_options_per_device().unwrap()[0].export_slots,
+        6
+    );
 }
 
 fn resolve_hixl_table(prefix: &str, table: &str) -> afs_error::Result<Config> {
@@ -702,15 +702,14 @@ fn hixl_node_pool_budget_defaults_are_visible_in_resolved_config() {
 
 #[test]
 fn hixl_host_budget_covers_all_relay_lanes_even_in_grpc_mode() {
-    let table = "transport='hccs'\nbuffer_pool=true\nengine_id='192.0.2.10:7920'\n\
-                 device_listen_port=17920";
-    let extra = "[[hixl.additional_devices]]\ndevice_id=1\nengine_id='192.0.2.10:7921'\n\
+    let table = "transport='hccs'\nbuffer_pool=true";
+    let extra = "[[hixl.devices]]\ndevice_id=1\nengine_id='192.0.2.10:7921'\n\
                  device_listen_port=17921";
     let host_bytes = 4_u64 * 1024 * 1024 * 1024;
     let resolve = |host| {
         resolve_hixl_table(
             "data_mode='grpc'",
-            &format!("{table}\nnode_host_pool_budget_bytes={host}\n{extra}"),
+            &format!("{table}\nnode_host_pool_budget_bytes={host}\n{HIXL_DEVICE}\n{extra}"),
         )
     };
     let budget = resolve(host_bytes).unwrap().hixl.group_host_budget();
@@ -727,27 +726,227 @@ fn hixl_zero_host_budget_is_invalid_even_without_an_endpoint() {
 }
 
 #[test]
-fn hixl_toml_accepts_device_listen_port_independent_of_engine_id() {
+fn hixl_devices_contract_accepts_ordered_single_dual_and_multi_card_configurations() {
+    for lane_count in [1_usize, 2, 4] {
+        let mut table = String::new();
+        for lane in 0..lane_count {
+            let device_id = 7 - i32::try_from(lane).unwrap();
+            table.push_str(&format!(
+                "\n[[hixl.devices]]\ndevice_id={device_id}\nengine_id='192.0.2.10:{}'\ndevice_listen_port={}\n",
+                7920 + lane,
+                27666 + lane,
+            ));
+        }
+        let cfg = resolve_hixl_table("data_mode='grpc'", &table).unwrap();
+        let options = cfg.hixl.runtime_options_per_device().unwrap();
+        assert_eq!(options.len(), lane_count);
+        for (lane, options) in options.iter().enumerate() {
+            assert_eq!(options.device_id, 7 - i32::try_from(lane).unwrap());
+            assert_eq!(options.engine_id, format!("192.0.2.10:{}", 7920 + lane));
+            assert_eq!(
+                options.device_listen_port,
+                Some(27666 + u16::try_from(lane).unwrap())
+            );
+        }
+    }
+}
+
+#[test]
+fn hixl_devices_contract_rejects_legacy_keys_with_or_without_devices() {
+    for (field, legacy) in [
+        ("device_id", "device_id=0"),
+        ("engine_id", "engine_id='192.0.2.10:7920'"),
+        ("device_listen_port", "device_listen_port=27666"),
+        (
+            "additional_devices",
+            "[[hixl.additional_devices]]\ndevice_id=2\nengine_id='192.0.2.10:7922'",
+        ),
+    ] {
+        for devices in [
+            "",
+            "\n[[hixl.devices]]\ndevice_id=1\nengine_id='192.0.2.10:7921'",
+        ] {
+            let error =
+                resolve_hixl_table("data_mode='grpc'", &format!("{legacy}{devices}")).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                message.contains("unknown field") && message.contains(field),
+                "{message}"
+            );
+        }
+    }
+}
+
+const HIXL_DEVICE: &str = "[[hixl.devices]]\ndevice_id=0\nengine_id='192.0.2.10:7920'";
+
+#[cfg(feature = "ownerfs")]
+#[test]
+fn hixl_devices_contract_auto_accepts_empty_devices_without_enabling_hixl() {
+    for table in ["", "devices=[]"] {
+        let cfg = resolve_hixl_table("fs='ownerfs'\ndata_mode='auto'", table).unwrap();
+        assert_eq!(cfg.data_mode, DataMode::Auto);
+        assert_eq!(
+            serde_json::to_value(&cfg).unwrap()["hixl"]["devices"],
+            serde_json::json!([])
+        );
+        assert!(cfg.hixl.runtime_options_per_device().unwrap().is_empty());
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+#[test]
+fn hixl_devices_contract_forced_mode_rejects_empty_devices() {
+    for table in ["", "devices=[]"] {
+        let error = resolve_hixl_table("fs='ownerfs'\ndata_mode='hixl'", table).unwrap_err();
+        assert!(error.message().contains("hixl.devices"), "{error}");
+    }
+}
+
+#[test]
+fn hixl_autoports_derives_device_listen_port_at_u16_boundary() {
+    for (engine_port, expected) in [
+        (7920, 17920),
+        (55535, 65535),
+        (55536, 45536),
+        (65535, 55535),
+    ] {
+        let engine_id = format!("192.0.2.10:{engine_port}");
+        let cfg = resolve_hixl_table(
+            "data_mode='grpc'",
+            &format!("[[hixl.devices]]\ndevice_id=0\nengine_id='{engine_id}'"),
+        )
+        .unwrap();
+        let options = cfg.hixl.runtime_options_per_device().unwrap();
+        assert_eq!(options[0].engine_id, engine_id);
+        assert_eq!(options[0].device_listen_port, Some(expected));
+    }
+}
+
+#[test]
+fn hixl_autoports_preserves_explicit_listen_port_independent_of_engine_port() {
+    for port in [27666, 65535] {
+        let table = format!("{HIXL_DEVICE}\ndevice_listen_port={port}");
+        let cfg = resolve_hixl_table("", &table).unwrap();
+        let printed = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            printed["hixl"]["devices"][0]["engine_id"],
+            "192.0.2.10:7920"
+        );
+        assert_eq!(printed["hixl"]["devices"][0]["device_listen_port"], port);
+        assert_eq!(
+            cfg.hixl.runtime_options_per_device().unwrap()[0].device_listen_port,
+            Some(port)
+        );
+    }
+}
+
+const HIXL_DEVICE_ID_ONLY: &str = "[[hixl.devices]]\ndevice_id=7";
+
+#[test]
+fn hixl_autoports_derives_engine_endpoint_for_device_id_only() {
     let cfg = resolve_hixl_table(
-        "",
-        "engine_id='192.0.2.10:7920'
-device_listen_port=27666",
+        "data_mode='grpc'\ngrpc_listen='192.0.2.30:18889'",
+        &format!("{HIXL_DEVICE_ID_ONLY}\n[[hixl.devices]]\ndevice_id=2"),
     )
     .unwrap();
-    let printed = serde_json::to_value(&cfg).unwrap();
-    assert_eq!(printed["hixl"]["engine_id"], "192.0.2.10:7920");
-    assert_eq!(printed["hixl"]["device_listen_port"], 27666);
-    assert_eq!(
-        cfg.hixl.runtime_options_per_device()[0].device_listen_port,
-        Some(27666)
-    );
+    let options = cfg.hixl.runtime_options_per_device().unwrap();
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].device_id, 7);
+    assert_eq!(options[0].engine_id, "192.0.2.30:20007");
+    assert_eq!(options[0].device_listen_port, Some(30007));
+    assert_eq!(options[1].device_id, 2);
+    assert_eq!(options[1].engine_id, "192.0.2.30:20002");
+    assert_eq!(options[1].device_listen_port, Some(30002));
+}
 
-    let cfg = resolve_hixl_table("", "device_listen_port=65535").unwrap();
-    assert_eq!(cfg.hixl.device_listen_port, Some(65535));
-    assert_eq!(
-        cfg.hixl.runtime_options_per_device()[0].device_listen_port,
-        Some(65535)
-    );
+#[test]
+fn hixl_autoports_selects_engine_ip_in_priority_order() {
+    let grpc = "data_mode='grpc'\ngrpc_listen='192.0.2.30:18889'";
+    let advertise = format!("{grpc}\nadvertise_endpoint='http://192.0.2.20:18890'");
+    for (prefix, engine_ip, expected) in [
+        (advertise.as_str(), "", "192.0.2.20:20007"),
+        (
+            advertise.as_str(),
+            "engine_ip='192.0.2.10'",
+            "192.0.2.10:20007",
+        ),
+        (grpc, "engine_ip='2001:db8::10'", "[2001:db8::10]:20007"),
+    ] {
+        let table = format!("{engine_ip}\n{HIXL_DEVICE_ID_ONLY}");
+        let cfg = resolve_hixl_table(prefix, &table).unwrap();
+        let options = cfg.hixl.runtime_options_per_device().unwrap();
+        assert_eq!(options[0].engine_id, expected);
+    }
+}
+
+#[test]
+fn hixl_autoports_derives_engine_ip_from_portless_advertised_uri() {
+    for (endpoint, engine_id) in [
+        ("http://192.0.2.20", "192.0.2.20:20007"),
+        ("https://[2001:db8::20]/", "[2001:db8::20]:20007"),
+    ] {
+        let prefix = format!(
+            "data_mode='grpc'\ngrpc_listen='192.0.2.30:18889'\nadvertise_endpoint='{endpoint}'"
+        );
+        let cfg = resolve_hixl_table(&prefix, HIXL_DEVICE_ID_ONLY).unwrap();
+        let options = cfg.hixl.runtime_options_per_device().unwrap();
+        assert_eq!(options[0].engine_id, engine_id);
+        assert_eq!(options[0].device_listen_port, Some(30007));
+    }
+}
+
+#[test]
+fn hixl_autoports_requires_engine_ip_for_hostname_or_wildcard_source() {
+    for endpoints in [
+        "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='http://node.example:18890'",
+        "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='https://[::]/'",
+        "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='http://0.0.0.0'",
+        "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='http://node.example'",
+        "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='http://0.0.0.0:18890'",
+        "grpc_listen='0.0.0.0:18889'",
+        "grpc_listen='[::]:18889'",
+    ] {
+        let prefix = format!("data_mode='grpc'\n{endpoints}");
+        let error = resolve_hixl_table(&prefix, HIXL_DEVICE_ID_ONLY).unwrap_err();
+        assert!(
+            error.message().contains("engine_ip"),
+            "{endpoints}: {error}"
+        );
+
+        let table = format!("engine_ip='192.0.2.10'\n{HIXL_DEVICE_ID_ONLY}");
+        let cfg = resolve_hixl_table(&prefix, &table).unwrap();
+        let options = cfg.hixl.runtime_options_per_device().unwrap();
+        assert_eq!(options[0].engine_id, "192.0.2.10:20007");
+    }
+}
+
+#[test]
+fn hixl_autoports_rejects_conflicting_device_listener_ports_after_derivation() {
+    let devices = "[[hixl.devices]]
+device_id=0
+engine_id='192.0.2.10:35536'
+[[hixl.devices]]
+device_id=1
+engine_id='192.0.2.10:55536'";
+    for table in [
+        devices.to_owned(),
+        format!("{devices}\ndevice_listen_port=45536"),
+    ] {
+        let error = resolve_hixl_table("data_mode='grpc'", &table).unwrap_err();
+        assert!(
+            error.message().contains("device_listen_port") && error.message().contains("45536"),
+            "{error}"
+        );
+    }
+
+    let cfg = resolve_hixl_table(
+        "data_mode='grpc'",
+        &format!("{devices}\ndevice_listen_port=45537"),
+    )
+    .unwrap();
+    let options = cfg.hixl.runtime_options_per_device().unwrap();
+    assert_eq!(options[0].device_listen_port, Some(45536));
+    assert_eq!(options[1].device_listen_port, Some(45537));
 }
 
 #[test]
@@ -768,8 +967,8 @@ fn hixl_valid_link_and_memory_modes_use_the_same_capacity_defaults() {
             false,
         ),
     ] {
-        let cfg = resolve_hixl_table("", table).unwrap();
-        let options = cfg.hixl.runtime_options_per_device().remove(0);
+        let cfg = resolve_hixl_table("", &format!("{table}\n{HIXL_DEVICE}")).unwrap();
+        let options = cfg.hixl.runtime_options_per_device().unwrap().remove(0);
         let printed = serde_json::to_value(&cfg).unwrap();
         assert_eq!(printed["hixl"]["transport"], transport.as_str());
         assert_eq!(printed["hixl"]["fabric_mem"], transport.is_fabric_mem());
@@ -785,10 +984,10 @@ fn hixl_valid_link_and_memory_modes_use_the_same_capacity_defaults() {
         );
 
         let overrides = format!(
-            "{table}\nreceive_slots=16\nexport_slots_per_session=8\nownerfs_sessions_per_home=2"
+            "{table}\nreceive_slots=16\nexport_slots_per_session=8\nownerfs_sessions_per_home=2\n{HIXL_DEVICE}"
         );
         let cfg = resolve_hixl_table("", &overrides).unwrap();
-        let options = cfg.hixl.runtime_options_per_device().remove(0);
+        let options = cfg.hixl.runtime_options_per_device().unwrap().remove(0);
         assert_eq!(cfg.hixl.ownerfs_sessions_per_home, 2);
         assert_eq!((options.receive_slots, options.export_slots), (16, 16));
         assert_eq!(
@@ -815,19 +1014,19 @@ fn hixl_rejects_conflicting_link_and_memory_modes_even_when_disabled() {
 fn hixl_fabric_sdk_options_are_optional_and_propagate_to_every_lane() {
     use afs_transport::hixl::{FabricMemOptions, FabricMemUnfold};
 
-    let mode = "transport='hccs'\nfabric_mem=true\nengine_id='192.0.2.10:7920'";
-    let cfg = resolve_hixl_table("", mode).unwrap();
-    let defaults = cfg.hixl.runtime_options_per_device().remove(0);
+    let mode = "transport='hccs'\nfabric_mem=true";
+    let cfg = resolve_hixl_table("", &format!("{mode}\n{HIXL_DEVICE}")).unwrap();
+    let defaults = cfg.hixl.runtime_options_per_device().unwrap().remove(0);
     assert_eq!(defaults.fabric_mem_options, FabricMemOptions::default());
 
     let table = format!(
         "{mode}\nfabric_mem_unfold='host'\nfabric_mem_task_streams=8\n\
          fabric_mem_max_capacity_tb=1024\nfabric_mem_start_address_tb=0\n\
          fabric_mem_max_transfer_count_per_batch=1920\n\
-         [[hixl.additional_devices]]\ndevice_id=1\nengine_id='192.0.2.10:7921'"
+         {HIXL_DEVICE}\n[[hixl.devices]]\ndevice_id=1\nengine_id='192.0.2.10:7921'"
     );
     let cfg = resolve_hixl_table("", &table).unwrap();
-    let options = cfg.hixl.runtime_options_per_device();
+    let options = cfg.hixl.runtime_options_per_device().unwrap();
     assert_eq!(options.len(), 2);
     for lane in options {
         assert_eq!(
@@ -882,21 +1081,25 @@ fn hixl_fabric_sdk_options_reject_off_mode_and_invalid_values() {
 
 #[test]
 fn hixl_fabric_lanes_require_distinct_engines_without_listener_overrides() {
-    let table = "transport='hccs'\nfabric_mem=true\nengine_id='192.0.2.10:7920'";
-    let extra = "[[hixl.additional_devices]]\ndevice_id=1\nengine_id='192.0.2.10:7921'";
-    let cfg = resolve_hixl_table("", &format!("{table}\n{extra}")).unwrap();
-    let options = cfg.hixl.runtime_options_per_device();
+    let mode = "transport='hccs'\nfabric_mem=true\nengine_ip='192.0.2.10'";
+    let extra = "[[hixl.devices]]\ndevice_id=1";
+    let table = format!("{mode}\n{HIXL_DEVICE}\n{extra}");
+    let cfg = resolve_hixl_table("", &table).unwrap();
+    let options = cfg.hixl.runtime_options_per_device().unwrap();
     assert_eq!(options.len(), 2);
     assert!(options.iter().all(|lane| lane.device_listen_port.is_none()));
-    assert_ne!(options[0].engine_id, options[1].engine_id);
+    assert_eq!(options[0].engine_id, "192.0.2.10:7920");
+    assert_eq!(options[1].engine_id, "192.0.2.10:20001");
+    let duplicate = format!("{table}\nengine_id='192.0.2.10:7920'");
     assert!(
-        resolve_hixl_table("", &format!("transport='hccs'\nfabric_mem=true\n{extra}")).is_err()
+        resolve_hixl_table("", &duplicate)
+            .unwrap_err()
+            .message()
+            .contains("configured more than once")
     );
-    let duplicate = extra.replace(":7921", ":7920");
-    assert!(resolve_hixl_table("", &format!("{table}\n{duplicate}")).is_err());
     for config in [
-        format!("{table}\ndevice_listen_port=17920"),
-        format!("{table}\n{extra}\ndevice_listen_port=17921"),
+        format!("{mode}\n{HIXL_DEVICE}\ndevice_listen_port=17920"),
+        format!("{table}\ndevice_listen_port=17921"),
     ] {
         let error = resolve_hixl_table("", &config).unwrap_err();
         assert!(error.message().contains("device_listen_port"));
@@ -907,14 +1110,14 @@ fn hixl_fabric_lanes_require_distinct_engines_without_listener_overrides() {
 fn hixl_host_slot_limits_depend_on_registration_mode() {
     let cap = "receive_slots=4096\nexport_slots_per_session=512";
     for mode in [HCCS_BUFFER_POOL, "transport='hccs'\nfabric_mem=true"] {
-        let table = format!("{mode}\n{cap}");
+        let table = format!("{mode}\n{cap}\n{HIXL_DEVICE}");
         assert!(resolve_hixl_table("", &table).is_err());
         let cfg = resolve_hixl_table(
             "",
-            &format!("{table}\nnode_host_pool_budget_bytes=34359738368"),
+            &format!("{mode}\n{cap}\nnode_host_pool_budget_bytes=34359738368\n{HIXL_DEVICE}"),
         )
         .unwrap();
-        let options = &cfg.hixl.runtime_options_per_device()[0];
+        let options = &cfg.hixl.runtime_options_per_device().unwrap()[0];
         assert_eq!(options.receive_slots, 4096);
         assert_eq!(options.export_slots, 4096);
     }
@@ -931,7 +1134,7 @@ fn hixl_accepts_hccs_buffer_pool_bounds_and_maps_them_to_runtime_options() {
         let cfg = resolve_hixl_table(
             "",
             &format!(
-                "{HCCS_BUFFER_POOL}\nbuffer_pool_count={count}\nbuffer_pool_size_mib={size_mib}"
+                "{HCCS_BUFFER_POOL}\nbuffer_pool_count={count}\nbuffer_pool_size_mib={size_mib}\n{HIXL_DEVICE}"
             ),
         )
         .unwrap_or_else(|error| panic!("HCCS pool count={count}, size={size_mib} MiB: {error}"));
@@ -939,7 +1142,7 @@ fn hixl_accepts_hccs_buffer_pool_bounds_and_maps_them_to_runtime_options() {
         assert_eq!(printed["hixl"]["transport"], "hccs");
         assert_eq!(printed["hixl"]["buffer_pool_count"], count);
         assert_eq!(printed["hixl"]["buffer_pool_size_mib"], size_mib);
-        let options = cfg.hixl.runtime_options_per_device().remove(0);
+        let options = cfg.hixl.runtime_options_per_device().unwrap().remove(0);
         assert_eq!(options.transport, afs_transport::hixl::ReadTransport::Hccs);
         assert_eq!(options.buffer_pool_count, count);
         assert_eq!(options.buffer_pool_size_mib, size_mib);
@@ -950,9 +1153,9 @@ fn hixl_accepts_hccs_buffer_pool_bounds_and_maps_them_to_runtime_options() {
 fn hixl_rejects_typed_values_outside_their_bounds_at_the_config_boundary() {
     let invalid_values = [
         // Ports are typed u16 values; zero reaches device port validation.
-        "device_listen_port=0",
-        "device_listen_port=-1",
-        "device_listen_port=65536",
+        "[[hixl.devices]]\ndevice_id=0\nengine_id='192.0.2.10:7920'\ndevice_listen_port=0",
+        "[[hixl.devices]]\ndevice_id=0\nengine_id='192.0.2.10:7920'\ndevice_listen_port=-1",
+        "[[hixl.devices]]\ndevice_id=0\nengine_id='192.0.2.10:7920'\ndevice_listen_port=65536",
         "transport='hccs_buffer_pool'",
     ];
     let invalid_pool_options = [
@@ -992,9 +1195,9 @@ fn hixl_rejects_unbounded_pools_and_unknown_options() {
         "export_slots_per_session=0",
         "export_slots_per_session=513",
         "export_slots_per_session=9223372036854775807",
-        "ownerfs_sessions_per_home=9",
+        "ownerfs_sessions_per_home=33",
         "transport='hccs-fabric'",
-        "device_id=-1",
+        "[[hixl.devices]]\ndevice_id=-1\nengine_id='192.0.2.10:7920'",
         "window_byets=1024",
         // Renamed to ownerfs_read_group_*; no alias is kept.
         "ownerfs_window_bytes=16777216",
@@ -1008,7 +1211,7 @@ fn hixl_rejects_unbounded_pools_and_unknown_options() {
 #[cfg(all(feature = "ownerfs", feature = "dfs"))]
 #[test]
 fn auto_hixl_requires_node_identity_and_concrete_endpoint() {
-    let table = "engine_id='127.0.0.1:7920'";
+    let table = HIXL_DEVICE;
     assert!(
         resolve_hixl_table("fs='ownerfs'\ndata_mode='auto'", table)
             .unwrap_err()
@@ -1019,7 +1222,7 @@ fn auto_hixl_requires_node_identity_and_concrete_endpoint() {
         assert!(
             resolve_hixl_table(
                 "fs='ownerfs'\ndata_mode='auto'",
-                &format!("engine_id='{address}'")
+                &format!("[[hixl.devices]]\ndevice_id=0\nengine_id='{address}'")
             )
             .is_err()
         );
@@ -1030,16 +1233,16 @@ fn auto_hixl_requires_node_identity_and_concrete_endpoint() {
 #[test]
 fn explicit_hixl_requires_ownerfs_without_dfs_and_the_native_feature() {
     let identity = "id='node-10-0-0-11'\ntls_encryption_enabled=true\ntls_ca_certificate='/tmp/ca.pem'\ntls_identity_certificate='/tmp/node.pem'\ntls_identity_private_key='/tmp/node.key'\ncluster_nodes=['10.0.0.11']";
-    let engine = "engine_id='127.0.0.1:7920'\ntrusted_peers=['node-10-0-0-11']";
+    let engine = format!("trusted_peers=['node-10-0-0-11']\n{HIXL_DEVICE}");
     let auto =
-        resolve_hixl_table(&format!("fs='all'\ndata_mode='auto'\n{identity}"), engine).unwrap();
+        resolve_hixl_table(&format!("fs='all'\ndata_mode='auto'\n{identity}"), &engine).unwrap();
     assert_eq!(auto.data_mode, DataMode::Auto);
-    let mixed =
-        resolve_hixl_table(&format!("fs='all'\ndata_mode='hixl'\n{identity}"), engine).unwrap_err();
+    let mixed = resolve_hixl_table(&format!("fs='all'\ndata_mode='hixl'\n{identity}"), &engine)
+        .unwrap_err();
     assert!(mixed.message().contains("unsupported for DFS"));
     let explicit = resolve_hixl_table(
         &format!("fs='ownerfs'\ndata_mode='hixl'\n{identity}"),
-        engine,
+        &engine,
     );
     if cfg!(feature = "hixl") {
         assert_eq!(explicit.unwrap().data_mode, DataMode::Hixl);
@@ -1060,22 +1263,60 @@ tls_identity_certificate='/tmp/node.pem'
 tls_identity_private_key='/tmp/node.key'
 	cluster_nodes=['10.0.0.11']";
     for peers in ["[]", "['other']", "['']"] {
-        let table = format!(
-            "engine_id='127.0.0.1:7920'
-trusted_peers={peers}"
-        );
+        let table = format!("trusted_peers={peers}\n{HIXL_DEVICE}");
         let error = resolve_hixl_table(prefix, &table).unwrap_err();
         assert!(error.message().contains("hixl.trusted_peers"));
     }
-    let cfg = resolve_hixl_table(
-        prefix,
-        "engine_id='127.0.0.1:7920'
-trusted_peers=['node-10-0-0-11']",
-    )
-    .unwrap();
+    let cfg =
+        resolve_hixl_table(prefix, &format!("trusted_peers=['node-10-0-0-11']\n{HIXL_DEVICE}")).unwrap();
     assert_eq!(cfg.hixl.trusted_peers, ["node-10-0-0-11"]);
     assert!(!cfg.hixl.ownerfs_buffered_writes);
     assert!(!cfg.hixl.ownerfs_snapshot_reads);
+}
+
+#[cfg(feature = "ownerfs")]
+#[test]
+fn hixl_per_lane_read_sessions_require_budget_for_all_devices_and_disable_writes() {
+    let prefix = "fs='ownerfs'
+data_mode='auto'
+grpc_listen='192.0.2.10:7500'
+tls_encryption_enabled=true
+tls_ca_certificate='/tmp/ca.pem'
+tls_identity_certificate='/tmp/node.pem'
+tls_identity_private_key='/tmp/node.key'
+tls_server_name='node'
+[trusted_node_certs]
+peer='/tmp/peer.pem'";
+    let devices = "[[hixl.devices]]
+device_id=0
+[[hixl.devices]]
+device_id=1
+[[hixl.devices]]
+device_id=2";
+    let table = |options: &str| {
+        format!("trusted_peers=['peer']\nownerfs_read_sessions_per_lane=true\n{options}\n{devices}")
+    };
+
+    let error = resolve_hixl_table(prefix, &table("ownerfs_sessions_per_home=2")).unwrap_err();
+    assert!(error.message().contains("ownerfs_sessions_per_home"));
+    let cfg = resolve_hixl_table(prefix, &table("ownerfs_sessions_per_home=3")).unwrap();
+    assert_eq!(
+        serde_json::to_value(&cfg).unwrap()["hixl"]["ownerfs_read_sessions_per_lane"],
+        true
+    );
+    for lane in cfg.hixl.runtime_options_per_device().unwrap() {
+        assert_eq!(lane.export_slots, 96);
+    }
+
+    let error = resolve_hixl_table(
+        prefix,
+        &table("ownerfs_sessions_per_home=3\nownerfs_buffered_writes=true"),
+    )
+    .unwrap_err();
+    assert!(error.message().contains("ownerfs_buffered_writes"));
+
+    let disabled = prefix.replace("data_mode='auto'", "data_mode='grpc'");
+    assert!(resolve_hixl_table(&disabled, &table("ownerfs_sessions_per_home=2")).is_ok());
 }
 
 #[test]

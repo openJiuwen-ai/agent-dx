@@ -108,7 +108,6 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "hccs-negative-domain",
         "reserve-export",
         "roce-default-slot-count",
-        "roce-registration-ceiling",
         "fabric-completed",
         "fabric-capacity",
         "fabric-invalid-pool",
@@ -143,6 +142,10 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "fabric-free-exception",
         "fabric-free-unknown",
         "fabric-write-timeout",
+        "roce-host-pool-limit",
+        "large-host-pool-alloc-failure",
+        "hccs-large-host-pool-alloc-failure",
+        "hccs-host-slot-pool-limit",
     ] {
         run(scenario);
     }

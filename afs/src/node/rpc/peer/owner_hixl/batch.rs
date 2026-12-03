@@ -593,7 +593,7 @@ impl OwnerHixlReader {
             match validate_batch_prepare(&prepare, &reply, &remote, slot_bytes, slots, checksum) {
                 Ok(files) => files,
                 Err(error) => {
-                    self.reject_prepare(&lease.session, &attempt).await;
+                    self.reject_prepare(&mut lease, &attempt).await;
                     return Err(error);
                 }
             };

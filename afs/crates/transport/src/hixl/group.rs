@@ -166,6 +166,22 @@ impl HixlRuntimeGroup {
         first_lane_error(self.lanes.iter(), HixlRuntime::shutdown)
     }
 
+    /// Retains one lane's engine and pools without shutting down shared ACL state.
+    /// Returns an error if the index is invalid or the owner cannot quarantine it.
+    pub fn quarantine_lane(&self, index: usize) -> Result<(), HixlError> {
+        self.lanes
+            .get(index)
+            .ok_or_else(|| {
+                HixlError::new(
+                    HixlPhase::Quarantine,
+                    HixlErrorKind::InvalidArgument,
+                    None,
+                    "HIXL lane is not configured",
+                )
+            })?
+            .quarantine()
+    }
+
     /// Quarantines every lane and returns the first lane error.
     pub fn quarantine(&self) -> Result<(), HixlError> {
         first_lane_error(self.lanes.iter(), HixlRuntime::quarantine)
