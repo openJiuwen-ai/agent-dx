@@ -108,7 +108,6 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "hccs-negative-domain",
         "reserve-export",
         "roce-default-slot-count",
-        "fabric-completed",
         "fabric-capacity",
         "fabric-invalid-pool",
         "fabric-listen-port",
@@ -119,15 +118,10 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "fabric-unsupported-soc",
         "fabric-unknown-domain",
         "fabric-provider-unavailable",
-        "fabric-partial-allocate",
-        "fabric-partial-register",
         "fabric-register-null-adxl-90",
         "fabric-register-null-adxl-unknown",
         "fabric-register-null-adxl-91",
-        "fabric-register-null-vmm",
         "fabric-start-quarantine",
-        "fabric-allocate-exception",
-        "fabric-register-exception",
         "fabric-register-timeout",
         "fabric-initialize-timeout",
         "fabric-connect-timeout",
@@ -154,6 +148,62 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
     const PCI_UNKNOWN: &[(&str, &str)] = &[("0001:3a:0b.2", "-1\n")];
     const PCI_AMBIGUOUS: &[(&str, &str)] = &[("0000:3a:0b.2", "3\n"), ("0001:3a:0b.2", "4\n")];
     let mut failures = Vec::new();
+    for (scenario, affinity_case) in [
+        ("fabric-completed", "bind"),
+        ("fabric-partial-allocate", "bind"),
+        ("fabric-partial-register", "bind"),
+        ("fabric-allocate-exception", "bind"),
+        ("fabric-register-exception", "bind"),
+        ("fabric-completed", "no-overlap"),
+        ("fabric-completed", "unknown-pci"),
+        ("fabric-completed", "unknown-cpu"),
+        ("fabric-completed", "query-rejected"),
+        ("fabric-completed", "set-rejected"),
+        ("fabric-completed", "restore-rejected"),
+        ("fabric-register-null-vmm", "vmm"),
+    ] {
+        let topology = scratch.path().join(format!("{scenario}-{affinity_case}"));
+        let pci_root = topology.join("pci");
+        let cpu_root = topology.join("cpu");
+        let pci_devices = if affinity_case == "unknown-pci" {
+            PCI_UNKNOWN
+        } else {
+            PCI_KNOWN
+        };
+        for (bdf, node) in pci_devices {
+            let device = pci_root.join(bdf);
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("numa_node"), node).unwrap();
+        }
+        // 321 is on the device node but excluded by the owner mask.
+        for (cpu, node) in [(320, 3), (321, 3), (324, 3), (359, 4)] {
+            let cpu_dir = cpu_root.join(format!("cpu{cpu}"));
+            fs::create_dir_all(&cpu_dir).unwrap();
+            if affinity_case != "unknown-cpu" || node != 3 {
+                fs::create_dir(cpu_dir.join(format!("node{node}"))).unwrap();
+            }
+        }
+        let allowed: &[&str] = match affinity_case {
+            "no-overlap" => &["359"],
+            _ => &["320", "324", "359"],
+        };
+        let output = Command::new(&executable)
+            .arg(scenario)
+            .arg(pci_root)
+            .arg(cpu_root)
+            .arg(affinity_case)
+            .args(allowed)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            failures.push(format!(
+                "{scenario}/{affinity_case}: {}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+
     let worker = ("worker_cpu", 4, "preferred");
     let pci = ("pci", 3, "preferred");
     let unknown = ("unknown", -1, "inherited");

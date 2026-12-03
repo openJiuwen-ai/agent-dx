@@ -120,7 +120,7 @@ DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 
 ### HCCS FabricMem 直传
 
-两端设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true` 才启用 Fabric。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，该路径的 NUMA 和页型由 SDK 管理。软件最低条件为 CANN 9.0.0、HDK 25.5。HDK 25.5.x 必须使用 ADXL；HDK 26.0 起支持直接 ACL VMM 分配和外部注册。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
+两端设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true` 才启用 Fabric。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，AFS 在分配和注册两块 ADXL slab 期间，临时将 lane 的 owner 线程限制在本卡 PCI NUMA 节点与该线程原允许 CPU 的交集，随后恢复；无法确定或设置时沿用原亲和。此举不指定物理页节点，页落点和页型仍由 SDK 管理。软件最低条件为 CANN 9.0.0、HDK 25.5。HDK 25.5.x 必须使用 ADXL；HDK 26.0 起支持直接 ACL VMM 分配和外部注册。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
 
 ## 当前能力边界
 

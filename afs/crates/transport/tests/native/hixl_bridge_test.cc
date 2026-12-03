@@ -86,6 +86,18 @@ const char *numa_cpu_root = nullptr;
 cpu_set_t numa_owner_mask;
 bool numa_owner_mask_available = false;
 size_t owner_cpus_calls = 0;
+std::string fabric_affinity_case;
+cpu_set_t original_owner_mask;
+cpu_set_t fabric_local_mask;
+size_t affinity_set_attempts = 0;
+size_t affinity_restore_attempts = 0;
+
+void assert_fabric_slab_affinity() {
+    if (fabric_affinity_case.empty()) { return; }
+    const bool bound = fabric_affinity_case == "bind" || fabric_affinity_case == "restore-rejected";
+    const auto &expected = bound ? fabric_local_mask : original_owner_mask;
+    assert(CPU_EQUAL(&numa_owner_mask, &expected) && "unexpected owner affinity during Fabric slab setup");
+}
 constexpr int32_t numa_user_id = 2;
 constexpr int32_t numa_logic_id = 11;
 unsigned expected_numa_node = 3;
@@ -108,6 +120,25 @@ bool owner_cpus(cpu_set_t &mask) {
     ++owner_cpus_calls;
     if (!numa_owner_mask_available) { return false; }
     mask = numa_owner_mask;
+    return true;
+}
+
+bool set_owner_cpus(const cpu_set_t &mask) {
+    assert(!fabric_affinity_case.empty());
+    const bool restoring = CPU_EQUAL(&mask, &original_owner_mask);
+    if (restoring) {
+        ++affinity_restore_attempts;
+        assert(CPU_EQUAL(&numa_owner_mask, &fabric_local_mask));
+    } else {
+        ++affinity_set_attempts;
+        assert(CPU_EQUAL(&numa_owner_mask, &original_owner_mask));
+        assert(CPU_EQUAL(&mask, &fabric_local_mask) && "pin only the allowed CPUs on the device node");
+    }
+    if (fabric_affinity_case == (restoring ? "restore-rejected" : "set-rejected")) {
+        errno = EPERM;
+        return false;
+    }
+    numa_owner_mask = mask;
     return true;
 }
 
@@ -215,6 +246,7 @@ uint32_t Provider::open(char *, size_t, const void *) {
 uint32_t Provider::allocate(size_t bytes, void **address, char *, size_t) {
     assert(fabric_mode && fabric_opens == 1 && fabric_open_status == hixl::SUCCESS);
     *address = nullptr;
+    assert_fabric_slab_affinity();
     if (++fabric_alloc_attempts == fabric_fail_alloc_at) { return hixl::RESOURCE_EXHAUSTED; }
     assert(bytes == kAllocationAlignment);
     *address = std::aligned_alloc(kAllocationAlignment, bytes);
@@ -306,6 +338,7 @@ Status Hixl::RegisterMem(const MemDesc &desc, MemType type, MemHandle &handle) {
     assert(type == MEM_HOST); assert(desc.addr != 0);
     if (fabric_mode) {
         assert(!fabric_connected);
+        assert_fabric_slab_affinity();
         assert(fabric_allocations.at(desc.addr) == desc.len);
         const auto *bytes = reinterpret_cast<const unsigned char *>(desc.addr);
         for (size_t i = 0; i < desc.len; ++i) { assert(bytes[i] == 0); }
@@ -442,6 +475,24 @@ int main(int argc, char **argv) {
     const std::string scenario(argv[1]);
     fabric_mode = scenario.find("fabric-") == 0;
     if (fabric_mode) {
+        if (argc > 2) {
+            assert(argc >= 6);
+            numa_pci_root = argv[2];
+            numa_cpu_root = argv[3];
+            fabric_affinity_case = argv[4];
+            numa_owner_mask_available = fabric_affinity_case != "query-rejected";
+            CPU_ZERO(&numa_owner_mask);
+            for (int i = 5; i < argc; ++i) {
+                const int cpu = std::stoi(argv[i]);
+                assert(cpu >= 0 && cpu < CPU_SETSIZE);
+                CPU_SET(cpu, &numa_owner_mask);
+            }
+            original_owner_mask = numa_owner_mask;
+            // CPU 321 is also on node 3 but outside the original allowed mask.
+            CPU_ZERO(&fabric_local_mask);
+            CPU_SET(320, &fabric_local_mask);
+            CPU_SET(324, &fabric_local_mask);
+        }
         assert(afs_hixl_abi_version() == 3);
         assert(AFS_HIXL_TRANSPORT_HCCS_FABRIC == 3);
         if (scenario == "fabric-unsupported-soc") { soc_name = "Ascend910B2"; }
@@ -482,9 +533,23 @@ int main(int argc, char **argv) {
             tuning.task_streams = 2;
             fabric_options = &tuning;
         }
-        const auto status = afs_hixl_start(0, "127.0.0.1:7920", port, 4, slots, slots,
+        const int device_id = fabric_affinity_case.empty() ? 0 : numa_user_id;
+        const auto status = afs_hixl_start(device_id, "127.0.0.1:7920", port, 4, slots, slots,
             AFS_HIXL_TRANSPORT_HCCS_FABRIC, pool, pool, fabric_options, &actual_domain, &runtime, error, sizeof(error));
         assert(allocations == 0 && host_alloc_policies.empty());
+        if (!fabric_affinity_case.empty()) {
+            assert(fabric_alloc_attempts == 2);
+            if (fabric_affinity_case == "restore-rejected") {
+                assert(registrations == 2 && affinity_set_attempts == 1 && affinity_restore_attempts >= 1);
+                assert(status != hixl::SUCCESS && actual_domain == 0);
+                return 0;
+            }
+            const bool bound = fabric_affinity_case == "bind";
+            const bool set_rejected = fabric_affinity_case == "set-rejected";
+            assert(affinity_set_attempts == (bound || set_rejected ? 1U : 0U));
+            assert(affinity_restore_attempts == (bound ? 1U : 0U));
+            assert(CPU_EQUAL(&numa_owner_mask, &original_owner_mask) && "startup must restore the owner affinity");
+        }
         if (legacy_adxl || unknown_adxl || safe_adxl || direct_vmm) {
             assert(status == hixl::UNSUPPORTED && actual_domain == 0 && registrations == 2);
             if (safe_adxl || direct_vmm) {

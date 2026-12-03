@@ -785,13 +785,19 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         }
         runtime->engine_initialized = true;
         if (fabric) {
+            afs_hixl_numa::ScopedDeviceCpus cpus(runtime->fabric_provider.uses_adxl() ? device_id : -1);
             status = register_fabric_slab(runtime, runtime->fabric_receive, runtime->receive, error, error_len);
             if (status == kSuccess) {
                 status = register_fabric_slab(runtime, runtime->fabric_export, runtime->exports, error, error_len);
             }
+            if (!cpus.restore()) {
+                write_error(error, error_len, "failed to restore HIXL owner thread CPU affinity");
+                status = kFailed;
+            }
             if (status == kSuccess) {
-                std::fprintf(stderr, "AFS_HIXL_NUMA device=%d source=%s receive_bytes=%zu export_bytes=%zu\n",
-                             device_id, runtime->fabric_provider.placement_source(),
+                std::fprintf(stderr, "AFS_HIXL_NUMA device=%d source=%s cpu_affinity=%s pci_node=%d "
+                             "receive_bytes=%zu export_bytes=%zu\n", device_id,
+                             runtime->fabric_provider.placement_source(), cpus.local() ? "local" : "inherited", cpus.node(),
                              runtime->fabric_receive.extent, runtime->fabric_export.extent);
             }
         } else {

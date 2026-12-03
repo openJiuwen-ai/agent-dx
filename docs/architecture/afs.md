@@ -471,9 +471,13 @@ Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。
 
 所有 HIXL 模式每条 lane 默认使用 4 MiB 窗口、256 个接收槽和 `32 × 8` 个导出槽（`export_slots_per_session × ownerfs_sessions_per_home`），合计 2 GiB 窗口内存。启用中转池时另计默认 64 MiB HBM/lane；Fabric 不使用该中转池。配置校验和运行时启动共用 Host 窗口预算检查：全部 lane 的 Host 窗口总量超限时，在启动第一条 lane 前拒绝。
 
-在普通 Host 模式下，每条 HIXL lane 的 ACL owner 线程在启动时分配接收槽和导出槽。以下 NUMA 策略仅适用于普通 Host 槽；Fabric 优先用 ADXL；仅缺少其分配接口时，才在支持外部注册的 HDK 26.0 及以上环境中通过 ACL VMM 按 A3 物理设备选择 NUMA 和页型。节点选择优先使用 NPU 的 PCI NUMA 节点。只有无法确定 PCI 节点时，才在实际分配槽的 owner 线程上用 `sched_getaffinity` 读取该线程允许使用的 CPU；仅当掩码非空且其中每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。
+在普通 Host 模式下，每条 HIXL lane 的 ACL owner 线程在启动时分配接收槽和导出槽。普通 Host 的节点选择优先使用 NPU 的 PCI NUMA 节点。只有无法确定 PCI 节点时，才在实际分配槽的 owner 线程上用 `sched_getaffinity` 读取该线程允许使用的 CPU；仅当掩码非空且其中每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。
 
 选出节点且线程使用默认内存策略时，在 `aclrtMallocHost` 和首次触页期间临时设置 `MPOL_PREFERRED`，随后恢复原策略，再注册内存。未选出节点、线程已有非默认策略或无法设置优先策略时，沿用原策略。该机制不自动绑定 CPU、不新增 TOML 配置，也不保证物理页落在优先节点。启动日志 `AFS_HIXL_NUMA` 中，`source=pci|worker_cpu|unknown` 表示节点来源，`policy=preferred|inherited` 表示首个接收槽分配时的策略。
+
+A3 Fabric 使用 ADXL 分配时，每条 lane 的 owner 线程把接收和导出两块 slab 的分配、首次清零和注册放在同一个临时 CPU 亲和范围内。目标掩码是 owner 线程原允许 CPU 与本卡已知 PCI NUMA 节点 CPU 的交集；无可用拓扑或原掩码、交集为空、或亲和设置失败时，沿用原亲和，不按 owner CPU 推断 PCI 节点。临时设置成功后，无论初始化成功还是失败都要尝试恢复原掩码；恢复失败则启动失败。仅在缺少 ADXL 分配接口且支持外部注册的 HDK 26.0 及以上环境中，才走 ACL VMM 回退；其按 A3 物理设备选择 NUMA 和页型的行为不变，也不应用上述临时 CPU 亲和。
+
+Fabric 启动日志 `AFS_HIXL_NUMA` 保留 `source=sdk-managed|acl-vmm`，增加 `cpu_affinity=local|inherited` 与 `pci_node`（未知 PCI 节点或 ACL VMM 为 `-1`）。`local` 表示初始化期间应用了临时绑核，`inherited` 表示沿用原亲和。这个字段不测量物理页落点。
 
 Node 停机在退场广播前冻结 Home HIXL 新协商和新 Prepare，gRPC 继续处理已认证的 Release 和
 Prepare 携带的 `prior_release`。Home 等待已发布的导出槽归还，并确认在途 Prepare 完成或回滚。

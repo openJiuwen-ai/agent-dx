@@ -1512,11 +1512,15 @@ device_id = 1
   都使用这个规则；推导值和显式值一样参与冲突检查，端口冲突会被拒绝。
 - 中转池参数 `buffer_pool_count` 和 `buffer_pool_size_mib` 放在共用的 `[hixl]` 表中。
 
-设备条目不会自动绑核。普通 Host 槽使用下述 NUMA 策略；Fabric 优先用 ADXL；仅缺少其分配接口时，才在支持外部注册的 HDK 26.0 及以上环境中通过 ACL VMM 按 A3 物理设备选择 NUMA 和页型。普通 Host 模式下，每条 lane 在启动时把 ACL 可见设备号转换成驱动逻辑号，通过 Host 驱动的 DSMI 查询 PCI 总线、设备和功能号，优先从 sysfs 中唯一匹配的 PCI 设备读取 `numa_node`。
+普通 Host 模式不自动绑核。在此模式下，每条 lane 在启动时把 ACL 可见设备号转换成驱动逻辑号，通过 Host 驱动的 DSMI 查询 PCI 总线、设备和功能号，优先从 sysfs 中唯一匹配的 PCI 设备读取 `numa_node`。
 
 如果无法确定 PCI NUMA 节点（例如驱动未提供拓扑、PCI 地址跨域重名或 `numa_node` 未知），就在实际分配接收槽和导出槽的 owner 线程上调用 `sched_getaffinity`。只有 CPU 掩码非空，且其中所有允许 CPU 都能确认属于同一个 NUMA 节点时，才用该节点作为回退。若没有可信节点、线程已有非默认内存策略或内核拒绝设置优先策略，则沿用原策略；否则仅在 `aclrtMallocHost` 和首次触页期间使用 Linux `MPOL_PREFERRED`，随后恢复原策略。优先节点内存不足时 Linux 可从其他节点分配，因此不保证页落点。
 
 启动日志 `AFS_HIXL_NUMA` 的 `device` 是 ACL 可见设备号。`source=pci` 表示选用 PCI 节点，`source=worker_cpu` 表示选用 owner 线程允许 CPU 共同所属的节点，`source=unknown` 和 `node=-1` 表示未选出节点。独立的 `policy=preferred|inherited` 记录首个接收槽分配时是采用临时优先策略还是沿用原策略；节点来源不代表策略已应用，也不代表实际页落点。
+
+A3 Fabric 模式优先使用 ADXL。每条 lane 启动时，owner 线程在分配接收和导出两块 slab、首次清零及注册期间，尝试把 CPU 掩码暂时收窄为该线程原允许 CPU 与本卡已知 PCI NUMA 节点 CPU 的交集。无法取得所需拓扑或原掩码、交集为空、或无法设置亲和时，沿用原亲和继续初始化。临时设置成功后必须恢复原掩码；初始化中途报错也会尝试恢复，恢复失败则启动失败。此行为无需新增配置。ACL VMM 回退仍按 A3 物理设备选择 NUMA 和页型，不使用此临时绑核。
+
+Fabric 的 `AFS_HIXL_NUMA` 启动日志保留 `source=sdk-managed|acl-vmm`，新增 `cpu_affinity=local|inherited` 和 `pci_node`。`local` 表示上述阶段对 owner 线程应用了 CPU 亲和，`inherited` 表示沿用原亲和；`pci_node=-1` 表示 PCI 节点未知或使用 ACL VMM。`local` 只报告绑核结果，不测量或保证 slab 的物理页落点。
 
 Home 在窗口和目录批量 Prepare 时，使用普通缓冲定位读，按文件偏移经页缓存填充导出槽。
 reader 仍通过 HIXL 拉取导出槽中的数据并校验槽摘要。
