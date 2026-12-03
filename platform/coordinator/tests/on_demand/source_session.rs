@@ -4,6 +4,270 @@ use tokio::time::{interval_at, timeout, Instant};
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn paused_worker_inventory_counts_accepted_memory_only_reservation() {
+    let rig = Rig::new(Duration::from_secs(2)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(adx_coordinator::autoscaling::serve(
+        listener,
+        rig.rpc.clone(),
+    ));
+    let mut claimant = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::Node("b".into())).await,
+    );
+    let mut pending = spec();
+    pending.id = "unpublished-claim".into();
+    let response = claimant
+        .reserve_local_environment(pb::ClaimEnvironmentRequest {
+            caller: caller(),
+            node_session_id: rig.target.report.session_id.clone(),
+            spec: Some(pending.into()),
+            request_id: "unpublished-claim".into(),
+            devices: vec![],
+            create_deadline_unix_millis: adx_transport::deadline::Deadline::after(
+                Duration::from_secs(10),
+            )
+            .unwrap()
+            .unix_millis(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        response.outcome,
+        Some(pb::claim_environment_response::Outcome::Owned(_))
+    ));
+    assert!(matches!(
+        rig.session.get("unpublished-claim").await,
+        Err(adx_core::Error::NotFound)
+    ));
+    for _ in 0..2 {
+        upgrade_request(
+            address,
+            "POST",
+            "/global-scheduler/node/localschedulingstatus?node_id=b",
+            String::new(),
+        )
+        .await;
+        let view = upgrade_request(
+            address,
+            "GET",
+            "/instance-manager/query-tenant-instances?node_id=b",
+            String::new(),
+        )
+        .await;
+        assert_eq!(view["node"]["scheduling_paused"], true);
+        assert_eq!(view["count"], 1);
+        assert_eq!(view["instanceInfos"][0]["instanceID"], "unpublished-claim");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_validation_enrolls_and_rebinds_verified_workers_without_fencing_neighbors() {
+    let rig = Rig::new(Duration::from_secs(2)).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(adx_coordinator::autoscaling::serve(
+        listener,
+        rig.rpc.clone(),
+    ));
+    let period = Duration::from_secs(60);
+    let mut first = worker("c", &rig.address, rig.remote.clone(), None).await;
+    first.manager.isolate_upgrade_bootstrap().unwrap();
+    report(&mut first, &rig.address, period).await.unwrap();
+    let mut binding =
+        json!({"node_id":"c","node_session_id": first.report.session_id,"pod_uid":"c-pod"});
+    let mut begin = json!({"task_id":"group","epoch":1,"namespace":"test","daemonset_uid":"new-ds",
+        "target_image":format!("image@sha256:{}", "d".repeat(64)), "scoped_registration":true, "nodes":[binding]});
+    post_upgrade(address, "tasks", begin.clone()).await;
+    begin["scoped_registration"] = false.into();
+    assert_eq!(
+        upgrade_response(address, "POST", "tasks", begin.to_string())
+            .await
+            .0,
+        409
+    );
+    let base = json!({"task_id":"group","epoch":1,"operation_id":"validate"});
+    for (k, v) in base.as_object().unwrap() {
+        binding[k] = v.clone();
+    }
+    let mut outside = worker("outside", &rig.address, rig.remote.clone(), None).await;
+    report(&mut outside, &rig.address, period).await.unwrap();
+    assert!(outside.manager.accepting_allocations());
+    let mut other = binding.clone();
+    other["node_id"] = "outside".into();
+    other["node_session_id"] = outside.report.session_id.clone().into();
+    other["pod_uid"] = "outside-pod".into();
+    for action in ["enroll-node", "quiesce", "drain-node"] {
+        assert_eq!(
+            upgrade_response(
+                address,
+                "POST",
+                &format!("tasks/group/{action}"),
+                other.to_string()
+            )
+            .await
+            .0,
+            409
+        );
+    }
+    let mut later = worker("d", &rig.address, rig.remote.clone(), None).await;
+    later.manager.isolate_upgrade_bootstrap().unwrap();
+    report(&mut later, &rig.address, period).await.unwrap();
+    other["node_id"] = "d".into();
+    other["pod_uid"] = "d-pod".into();
+    other["node_session_id"] = later.report.session_id.clone().into();
+    let enrolled = post_upgrade(address, "tasks/group/enroll-node", other.clone()).await;
+    assert_eq!(
+        enrolled,
+        post_upgrade(address, "tasks/group/enroll-node", other.clone()).await
+    );
+    // Crash after the later worker was enrolled, before its first validation.
+    later.task.abort();
+    let _ = (&mut later.task).await;
+    let mut replacement = worker(
+        "d",
+        &rig.address,
+        rig.remote.clone(),
+        Some(&later.report.node_address),
+    )
+    .await;
+    report(&mut replacement, &rig.address, period)
+        .await
+        .unwrap();
+    assert!(!replacement.manager.accepting_allocations());
+    assert_eq!(
+        upgrade_response(
+            address,
+            "POST",
+            "tasks/group/enroll-node",
+            other.to_string()
+        )
+        .await
+        .0,
+        409
+    );
+    other["node_session_id"] = replacement.report.session_id.clone().into();
+    post_upgrade(address, "tasks/group/enroll-node", other.clone()).await;
+    // A maintenance pause belongs to the operator, even after this worker verifies.
+    upgrade_request(
+        address,
+        "POST",
+        "/global-scheduler/node/localschedulingstatus?node_id=d",
+        String::new(),
+    )
+    .await;
+    for action in [&binding, &other] {
+        let permit = post_upgrade(address, "tasks/group/quiesce", action.clone()).await;
+        assert_eq!(permit["strict_empty"], true);
+        let mut verify = action.clone();
+        verify["permit_id"] = permit["permit_id"].clone();
+        post_upgrade(address, "tasks/group/verify-node", verify).await;
+    }
+    // A heartbeat publishes the reopened execution gate to the management API.
+    report(&mut first, &rig.address, period).await.unwrap();
+    let admission = "/instance-manager/query-tenant-instances?node_id=c";
+    let page = upgrade_request(address, "GET", admission, String::new()).await;
+    assert_eq!(page["node"]["scheduling_paused"], false);
+    assert_eq!(page["node"]["accepting_allocations"], true);
+    let (original, _) = create_paused_on_late_original(&rig, &first).await;
+    first.task.abort();
+    let _ = (&mut first.task).await;
+    let mut restarted = worker(
+        "c",
+        &rig.address,
+        rig.remote.clone(),
+        Some(&first.report.node_address),
+    )
+    .await;
+    assert!(report(&mut restarted, &rig.address, period).await.is_err());
+    assert!(!restarted.manager.accepting_allocations());
+    assert_eq!(
+        upgrade_response(address, "POST", "tasks/group/complete", base.to_string())
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        upgrade_response(
+            address,
+            "POST",
+            "tasks/group/rebind-session",
+            binding.to_string()
+        )
+        .await
+        .0,
+        409
+    );
+    binding["node_session_id"] = restarted.report.session_id.clone().into();
+    post_upgrade(address, "tasks/group/rebind-session", binding.clone()).await;
+    report(&mut restarted, &rig.address, period).await.unwrap();
+    assert!(restarted.manager.accepting_allocations());
+    assert_eq!(
+        rig.session.get("late-sandbox").await.unwrap().assignment,
+        original.try_into().unwrap()
+    );
+    // A release can be applied while runtime inventory is unavailable. The
+    // task stays Active until both workers acknowledge with known state.
+    replacement
+        .backend
+        .fail_inventory
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        upgrade_response(address, "POST", "tasks/group/complete", base.to_string())
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        rig.session.upgrade_task().await.unwrap().unwrap().phase,
+        "Active"
+    );
+    replacement
+        .backend
+        .fail_inventory
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        post_upgrade(address, "tasks/group/complete", base).await["phase"],
+        "Completed"
+    );
+    let paused = upgrade_request(
+        address,
+        "GET",
+        "/instance-manager/query-tenant-instances?node_id=d",
+        String::new(),
+    )
+    .await;
+    assert_eq!(paused["node"]["scheduling_paused"], true);
+    assert_eq!(paused["node"]["accepting_allocations"], false);
+    // OnDelete leaves the bootstrap env on this same Pod after task completion.
+    // Load its actual persisted release with a new process identity.
+    restarted.task.abort();
+    let _ = (&mut restarted.task).await;
+    let mut steady = worker_with_gate(
+        "c",
+        &rig.address,
+        rig.remote.clone(),
+        Some(&restarted.report.node_address),
+        Some(restarted._dir.path().join("upgrade.json")),
+    )
+    .await;
+    steady.manager.isolate_upgrade_bootstrap().unwrap();
+    report(&mut steady, &rig.address, period).await.unwrap();
+    let page = upgrade_request(address, "GET", admission, String::new()).await;
+    assert_eq!(page["node"]["accepting_allocations"], true);
+    assert_eq!(page["node"]["scheduling_paused"], false);
+    assert_eq!(page["count"], 1);
+    assert!(rig.session.snapshot().await.unwrap().nodes["outside"]
+        .upgrade_pause
+        .is_none());
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn abort_rebinds_an_empty_late_original_pod_before_release() {
     abort_rebinds_late_original(false).await;
 }

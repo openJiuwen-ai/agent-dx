@@ -47,7 +47,10 @@ impl Session {
                 .get(UPGRADE)
                 .map(|value| decode::<UpgradeTask>(value))
                 .transpose()?;
-            if upgrade.as_ref().is_some_and(UpgradeTask::active) {
+            if upgrade
+                .as_ref()
+                .is_some_and(|task| task.isolates_registration(id))
+            {
                 return Ok(false);
             }
             let Some(value) = raw.get(&field) else {
@@ -155,7 +158,10 @@ impl Session {
             .as_deref()
             .map(decode::<UpgradeTask>)
             .transpose()?;
-        let mut upgrade_pause = match upgrade.as_ref().filter(|task| task.active()) {
+        let mut upgrade_pause = match upgrade
+            .as_ref()
+            .filter(|task| task.isolates_registration(&node.id))
+        {
             Some(task) => Some(UpgradePause {
                 task_id: task.task_id.clone(),
                 epoch: task.epoch,

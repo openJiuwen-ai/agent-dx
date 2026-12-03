@@ -59,6 +59,9 @@ pub struct UpgradeTask {
     pub target_image: String,
     pub revision: u64,
     pub phase: String,
+    /// Only explicitly enrolled nodes may acquire registration isolation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scoped_registration: bool,
     pub nodes: BTreeMap<String, UpgradeNode>,
     pub operations: BTreeMap<String, UpgradeOperation>,
 }
@@ -76,6 +79,7 @@ struct UpgradeTaskWire {
     target_image: String,
     revision: u64,
     phase: String,
+    scoped_registration: bool,
     nodes: BTreeMap<String, UpgradeNode>,
     operations: BTreeMap<String, UpgradeOperation>,
     canaries: Option<BTreeMap<String, String>>,
@@ -115,6 +119,7 @@ impl TryFrom<UpgradeTaskWire> for UpgradeTask {
             target_image: value.target_image,
             revision: value.revision,
             phase: value.phase,
+            scoped_registration: value.scoped_registration,
             nodes: value.nodes,
             operations: value.operations,
         })
@@ -127,6 +132,9 @@ impl UpgradeTask {
             return Err(Error::Invalid("upgrade task protocol version 3 required; finish legacy tasks with their original version".into()));
         }
         Ok(())
+    }
+    pub(crate) fn isolates_registration(&self, id: &str) -> bool {
+        self.active() && (!self.scoped_registration || self.nodes.contains_key(id))
     }
     pub fn active(&self) -> bool {
         !matches!(self.phase.as_str(), "Completed" | "Aborted")
@@ -159,16 +167,13 @@ impl UpgradeTask {
             .get(node_id)
             .is_some_and(|entry| entry.phase == "pending" && entry.node_session_id == session_id)
     }
-    pub(crate) fn has_deferral_rebind(&self, id: &str) -> bool {
+    /// A source-session transition on the same original Pod is durably
+    /// authorized by the Coordinator before re-opening its owned controllers.
+    pub(crate) fn has_rebound_source(&self, id: &str) -> bool {
         self.nodes.get(id).is_some_and(|node| {
             node.pod_uid == node.original_pod_uid
                 && node.node_session_id != node.original_session_id
                 && matches!(node.phase.as_str(), "draining" | "evacuating")
-                && self.operations.values().any(|op| {
-                    op.source_node_id == id
-                        && op.source_session_id != node.node_session_id
-                        && matches!(op.phase.as_str(), "Deferring" | "Deferred")
-                })
         })
     }
     /// An upgrade-owned pause can still drive accepted resumes on the same session.
@@ -323,6 +328,9 @@ impl Session {
             }
             let mut checks = vec![(HEADER.into(), raw.clone())];
             let old_active = previous.as_ref().filter(|old| old.active());
+            if old_active.is_some_and(|old| old.scoped_registration != task.scoped_registration) {
+                return Err(Error::Conflict);
+            }
             if let Some(old) = old_active {
                 for (id, operation) in &task.operations {
                     let starts_deferral = operation.phase == "Deferring"
@@ -377,31 +385,37 @@ impl Session {
                     // one of the transfer and deferral CAS operations can win.
                     checks.extend([(field, value), (token_field, token)]);
                 }
-                for (id, node) in &task.nodes {
-                    let previous = old.nodes.get(id);
-                    let old_rv = previous.and_then(|node| node.delete_resource_version.as_ref());
-                    let confirms_delete = node.delete_resource_version.is_some()
-                        && old_rv != node.delete_resource_version.as_ref();
-                    let restores_original = node.phase == "RestoredOriginal"
-                        && previous.is_some_and(|old| {
-                            old.node_session_id != node.node_session_id
-                                || old.control_revision != node.control_revision
-                        });
-                    let rebinds_deferral = previous
-                        .is_some_and(|old| old.node_session_id != node.node_session_id)
-                        && task.has_deferral_rebind(id);
-                    if !confirms_delete && !restores_original && !rebinds_deferral {
-                        continue;
-                    }
-                    // Registration does not update this task. Fence DELETE,
-                    // original-Pod release and deferral rebind against that race.
-                    let field = format!("node-session:{id}");
-                    let [token] = self.store.fields([field.clone()]).await?;
-                    if token.as_deref() != Some(node.node_session_id.as_str()) {
-                        return Err(Error::Conflict);
-                    }
-                    checks.push((field, token));
+            }
+            for (id, node) in &task.nodes {
+                let previous = old_active.and_then(|old| old.nodes.get(id));
+                let enrolls_session = task.scoped_registration
+                    && previous.is_none_or(|old| old.node_session_id != node.node_session_id);
+                let old_rv = previous.and_then(|node| node.delete_resource_version.as_ref());
+                let confirms_delete = node.delete_resource_version.is_some()
+                    && old_rv != node.delete_resource_version.as_ref();
+                let restores_original = node.phase == "RestoredOriginal"
+                    && previous.is_some_and(|old| {
+                        old.node_session_id != node.node_session_id
+                            || old.control_revision != node.control_revision
+                    });
+                let rebinds_session = previous.is_some_and(|old| {
+                    old.pod_uid == node.pod_uid
+                        && (old.node_session_id != node.node_session_id
+                            || old.control_revision != node.control_revision)
+                        && (task.has_rebound_source(id)
+                            || (old.phase == "verified" && node.phase == "verified"))
+                });
+                if !enrolls_session && !confirms_delete && !restores_original && !rebinds_session {
+                    continue;
                 }
+                // Registration does not update this task. Fence DELETE
+                // and in-place rebind/release against a subsequent restart.
+                let field = format!("node-session:{id}");
+                let [token] = self.store.fields([field.clone()]).await?;
+                if token.as_deref() != Some(node.node_session_id.as_str()) {
+                    return Err(Error::Conflict);
+                }
+                checks.push((field, token));
             }
             let new_fence = task.active()
                 && (task.nodes.iter().any(|(id, node)| {

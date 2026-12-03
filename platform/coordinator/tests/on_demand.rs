@@ -82,6 +82,7 @@ struct Backend {
     running: Mutex<BTreeMap<String, adxlet::RuntimeObservation>>,
     restored: AtomicUsize,
     inventory_hold_ms: AtomicUsize,
+    fail_inventory: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -104,6 +105,9 @@ impl RuntimeDriver for Backend {
         Ok(recovery_profile::qualify(&mut spec.clone()))
     }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {
+        if self.fail_inventory.load(Ordering::SeqCst) {
+            return Err(adx_core::Error::Unavailable("inventory unavailable".into()));
+        }
         let delay = self.inventory_hold_ms.load(Ordering::SeqCst);
         if delay != 0 {
             tokio::time::sleep(Duration::from_millis(delay as u64)).await;
@@ -378,6 +382,15 @@ async fn worker(
     remote: Arc<object_store::memory::InMemory>,
     address: Option<&str>,
 ) -> Worker {
+    worker_with_gate(id, coordinator, remote, address, None).await
+}
+async fn worker_with_gate(
+    id: &str,
+    coordinator: &str,
+    remote: Arc<object_store::memory::InMemory>,
+    address: Option<&str>,
+    gate: Option<std::path::PathBuf>,
+) -> Worker {
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(Backend::default());
     let session = format!("{id}-{}", uuid::Uuid::new_v4());
@@ -411,7 +424,10 @@ async fn worker(
         )
         .with_checkpointing(store.clone(), backend.clone())
         .unwrap()
-        .with_upgrade_control(dir.path().join("upgrade.json"), session.clone())
+        .with_upgrade_control(
+            gate.unwrap_or_else(|| dir.path().join("upgrade.json")),
+            session.clone(),
+        )
         .unwrap(),
     );
     manager
@@ -703,11 +719,16 @@ async fn upgrade_response(
 ) -> (u16, serde_json::Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/v1/node-upgrades/{path}")
+    };
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
     socket
         .write_all(
             format!(
-                "{method} /v1/node-upgrades/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
             .as_bytes(),

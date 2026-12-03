@@ -924,7 +924,7 @@ impl RedisStore {
             None
         };
         let _access = self.lock_artifacts(&references)?;
-        let membership = if name.starts_with("environment:") {
+        let mut counter_to_advance = if name.starts_with("environment:") {
             let environment: StoredEnvironment = decode(&next)?;
             format!("node-ownership:{}", environment.assignment.node_id)
         } else {
@@ -933,6 +933,12 @@ impl RedisStore {
         let node_session = if name.starts_with("node:") {
             let node: StoredNode = decode(&next)?;
             let previous = old.map(decode::<StoredNode>).transpose()?;
+            // Freeze all claims prepared against an open node in the same
+            // Redis write as the first durable pause, including lost replies.
+            if node.scheduling_paused && previous.as_ref().is_some_and(|old| !old.scheduling_paused)
+            {
+                counter_to_advance = "claim-fence".into();
+            }
             if previous
                 .as_ref()
                 .and_then(|n| n.session.as_ref())
@@ -972,7 +978,7 @@ impl RedisStore {
             for i=11,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
             return 1
         "#).arg(3).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key))
-            .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(membership)
+            .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(counter_to_advance)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
             .arg(guarded_header.as_ref().map(|pair| pair.0.as_str()).unwrap_or(""))
             .arg(guarded_header.as_ref().map(|pair| pair.1.as_str()).unwrap_or(""))
@@ -1869,7 +1875,10 @@ impl Session {
                 (shard, false, false)
             };
             let mut upgrade_pause = previous.as_ref().and_then(|old| old.upgrade_pause.clone());
-            if let Some(task) = upgrade.as_ref().filter(|task| task.active()) {
+            if let Some(task) = upgrade
+                .as_ref()
+                .filter(|task| task.isolates_registration(&node.id))
+            {
                 if upgrade_pause
                     .as_ref()
                     .is_some_and(|owner| owner.task_id != task.task_id || owner.epoch != task.epoch)
@@ -2098,6 +2107,9 @@ impl Session {
             if let Some((task_id, epoch)) = owner {
                 let task = upgrade.as_ref().ok_or(Error::Conflict)?;
                 task.fence(task_id, epoch)?;
+                if !task.isolates_registration(id) {
+                    return Err(Error::Conflict);
+                }
                 let original_paused = original_pause(&record, task_id, epoch)?;
                 record.upgrade_pause = paused.then(|| UpgradePause {
                     task_id: task_id.into(),

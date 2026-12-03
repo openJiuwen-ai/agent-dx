@@ -522,6 +522,63 @@ async fn maintenance_admission_and_terminal_registration_matrix() {
 
 #[tokio::test]
 #[ignore = "requires isolated real Redis"]
+async fn scoped_upgrade_leaves_unenrolled_registration_and_retirement_alone() {
+    let (_rig, session, _) = paused_fixture().await;
+    maintenance_register(&session, "v1", "first", 1).await;
+    session
+        .set_node_scheduling("v1", true, false)
+        .await
+        .unwrap();
+    maintenance_register(&session, "retired", "previous", 1).await;
+    session
+        .invalidate_node_with_departure("retired", "previous", true)
+        .await
+        .unwrap();
+    assert!(session
+        .retire_expired_node("retired", "previous", 1, 0)
+        .await
+        .unwrap());
+
+    let mut task = maintenance_task(false);
+    task.scoped_registration = true;
+    let task = session.save_upgrade(task, None).await.unwrap();
+    let paused = maintenance_register(&session, "v1", "restarted", 1).await;
+    assert!(paused.scheduling_paused && paused.upgrade_pause.is_none());
+    for id in ["retired", "unrelated"] {
+        let outside = maintenance_register(&session, id, "new", 1).await;
+        assert!(!outside.scheduling_paused && outside.upgrade_pause.is_none());
+    }
+    session
+        .invalidate_node_with_departure("v1", "restarted", true)
+        .await
+        .unwrap();
+    assert!(session
+        .retire_expired_node("v1", "restarted", 1, 0)
+        .await
+        .unwrap());
+    let member = maintenance_register(&session, "source", "next-session", 1).await;
+    assert!(member.scheduling_paused && member.upgrade_pause.is_some());
+    let mut finished = task.clone();
+    finished.phase = "Completed".into();
+    let binding = finished.nodes.get_mut("source").unwrap();
+    binding.node_session_id = "next-session".into();
+    binding.phase = "verified".into();
+    assert!(session
+        .save_upgrade(finished.clone(), Some(task.revision))
+        .await
+        .is_err());
+    session
+        .set_upgrade_node_scheduling("upgrade", 1, "source", false)
+        .await
+        .unwrap();
+    session
+        .save_upgrade(finished, Some(task.revision))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
 async fn maintenance_transfer_requires_stopped_owner_and_exact_sessions() {
     for resume in [false, true] {
         let (_rig, session, record) = paused_fixture().await;

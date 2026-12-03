@@ -16,7 +16,7 @@ Target capacity can disappear after the source has paused, so a 429 response
 does not prove that migration never started. Query the task and reuse the same
 `operation_id` when continuing an accepted operation.
 
-The executor upgrades one native Kubernetes DaemonSet at a time: evacuate its
+For an in-place task the executor upgrades one native Kubernetes DaemonSet: evacuate its
 current workload, obtain strict empty evidence, replace that Pod with UID/RV
 preconditions, verify its registered session and recovery capabilities, then
 restore admission. Runtime and checkpoint compatibility use the same scheduling
@@ -55,9 +55,11 @@ separate failure cases; this protocol does not promise transparent stream migrat
 | `GET /nodes/{node_id}/inspect` | Current session and local inventory; errors never mean empty. |
 | `POST /tasks/{task_id}/drain-node` | Stop new placement on the source while retaining current execution and same-owner Resume. |
 | `POST /tasks/{task_id}/prepare-node` | Stop admission and fence execution on the source. |
+| `POST /tasks/{task_id}/rebind-session` | Recover a known same-Pod binding after adxlet restarts. |
 | `POST /tasks/{task_id}/migrate` | Pause, transfer ownership by CAS, adopt/restore at the target. |
 | `POST /tasks/{task_id}/quiesce` | Revoke grants, settle local work, issue an empty-node permit. |
 | `POST /tasks/{task_id}/revoke-delete` | Revoke a pending delete after Kubernetes CAS advances that Pod's RV. |
+| `POST /tasks/{task_id}/enroll-node` | Enroll or replay a bootstrap-isolated worker in a scoped validation task. |
 | `POST /tasks/{task_id}/verify-node` | Recheck empty evidence, registered recovery capabilities and session, then restore original admission. |
 | `POST /tasks/{task_id}/complete` | Release verified node gates and complete the task. |
 | `POST /tasks/{task_id}/abort` | Freeze, restore an untouched original Pod, or finalize rollback. |
@@ -87,6 +89,33 @@ stored target. Optional `expected_source_generation` and
 `expected_source_revision` fence the initial intent before any Prepared record or
 Pause call; explicit zero is checked, not treated as absent. They do not replace
 the stored identity when continuing an existing operation ID.
+
+### Validation scoped to new workers
+
+When `capabilities.scoped_registration` is true, the executor may begin a
+validation-only task with `scoped_registration:true` and a nonempty list of
+registered new workers. Before submitting each binding the executor must verify
+its cloud instance, Node and Pod identity, immutable image and rootfs. Each
+new worker starts with bootstrap isolation enabled. The Coordinator checks the
+live adxlet reports an isolated, unused session before recording the binding.
+The result of the first strict-empty check is produced by `quiesce`.
+Normal registration, restart and retirement of nodes outside this task keep their
+existing scheduling policy.
+
+Later capacity is added by POSTing `enroll-node` with the task identity,
+`operation_id`, `node_id`, `pod_uid` and `node_session_id`. Enrollment is
+idempotent for that Pod and session. After a same-Pod restart, replay enrollment
+for an unverified worker, or use `rebind-session` for an already verified worker.
+The latter rechecks recovery capabilities without requiring running Sandboxes
+to exit. Run `quiesce` and `verify-node` for each first acceptance and `complete`
+after all members are verified. An unknown node inventory in a control
+acknowledgement leaves the task active for replay. Verification and completion
+preserve an independent administrative pause. A scoped task accepts no migration, Pod deletion
+or in-place rollback actions. Keep serving workers running and retry the same
+task if verification or finalization is interrupted.
+Deploy scoped-registration support on every Coordinator replica before enabling
+this mode. Older Coordinators reject its persisted task field, including after
+completion while that task remains the latest record.
 
 `register_source:true` explicitly adds a late source with its current Pod UID and
 process session. It is accepted by Active `prepare-node` or `drain-node`, or by Aborting
@@ -262,6 +291,22 @@ Running state (or the original Paused state), without pending recovery or
 restart. Missing, Journaled or unknown evidence and target ownership transfer
 remain unresolved. Cancellation is not successful migration: `migrate` rejects
 its replay, while abort may restore the original Pod and finish.
+
+With `session_rebind:true`, post `rebind-session` on the same active or Aborting
+task using the known Pod UID and the current session from Inspect. When the
+original Pod is already recorded as `draining` or `evacuating` and has no source
+migration receipt, retry the lost preparation or resume the Abort with this
+binding. The Coordinator reopens the original maintenance phase with grants from
+the current ownership generation and leaves new placement paused. Sources with
+recorded operations use the corresponding migration replay instead.
+
+A recorded `verified` replacement can use the same action after its adxlet
+restarts. The executor confirms the same DaemonSet-owned Pod UID, image, and
+rootfs. The Coordinator verifies the task-owned isolation of the new session,
+revalidates recovery capabilities, and restores scheduling after it acknowledges
+the `verified` gate. Existing assignments stay in place. The action rejects
+unsettled operations involving the node and outstanding delete permits or
+intents. The reply carries the task with its current node binding.
 
 Lost control replies can be reconciled with the same task and Pod/session
 binding. Replaying `verify-node` on a verified node restores its original

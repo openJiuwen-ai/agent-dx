@@ -6,7 +6,7 @@ impl CoordinatorRpc {
     pub(crate) async fn scaling_instances(&self, query: InstanceQuery) -> Result<InstancePage> {
         let state = self.0.state.lock().await;
         state.healthy()?;
-        let (snapshot, _) = state.session.publication_snapshot()?;
+        let (mut snapshot, _) = state.session.publication_snapshot()?;
         if query
             .node_id
             .as_ref()
@@ -31,6 +31,49 @@ impl CoordinatorRpc {
                             && live.last_seen.elapsed() < self.0.heartbeat_timeout
                     }),
             });
+        if let Some(paused) = node.as_ref().filter(|node| node.scheduling_paused) {
+            // A claim may have committed before its publication/response has
+            // reached this Coordinator. Refuse to certify an empty worker then.
+            if state
+                .claims_in_flight
+                .values()
+                .any(|nodes| nodes.contains_key(&paused.node_id))
+            {
+                return Err(Error::Unavailable(
+                    "paused node ownership claims are settling".into(),
+                ));
+            }
+            // Both local reservations and central placements can own a node
+            // in memory before publishing their first durable result.
+            for env in state.lifecycle.environments.values() {
+                if env.assignment.node_id != paused.node_id
+                    || env.invalidated
+                    || env.result.as_ref().is_some_and(|r| {
+                        r.state == EnvironmentState::Deleted && !env.resources_held()
+                    })
+                {
+                    continue;
+                }
+                let id = &env.spec.id;
+                match snapshot.environments.get(id) {
+                    Some(saved)
+                        if saved.assignment == env.assignment
+                            && saved.result.as_ref().is_none_or(|r| {
+                                r.state != EnvironmentState::Deleted || saved.resources_held()
+                            }) => {}
+                    None if env.result.is_none() => {
+                        snapshot.environments.insert(id.clone(), env);
+                    }
+                    // A fast Running commit can update the sharded lifecycle
+                    // catalog after the publication snapshot without taking State.
+                    _ => {
+                        return Err(Error::Unavailable(
+                            "paused node ownership is reconciling".into(),
+                        ))
+                    }
+                }
+            }
+        }
         let epoch = state.session.epoch();
         drop(state);
         let mut count = 0usize;
