@@ -45,7 +45,10 @@ fn submit(
     let rpc = rpc.clone();
     tokio::spawn(async move {
         let guard = rpc.create_guard(format!("publication:{}", spec.id)).await;
-        rpc.0.batch_admit(admission(spec, timeout), guard).await
+        rpc.0
+            .batch_admit(admission(spec, timeout), guard)
+            .await
+            .map(|(deadline, plan, _inspection)| (deadline, plan))
     })
 }
 
@@ -127,6 +130,91 @@ async fn actor_waits_for_capacity_without_holding_publication_guard() {
     let (deadline, plan) = request.await.unwrap().unwrap();
     assert!(deadline.is_some());
     assert_eq!(plan.unwrap().stored.assignment.environment_id, "waiting");
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn paused_rebuild_managed_allocation_uses_durable_admission() {
+    let (_redis, rpc) = fixture().await;
+    let mut managed = spec("managed");
+    managed.allocation_owner = Some("binding".into());
+    let (deadline, plan) = tokio::time::timeout(
+        Duration::from_secs(1),
+        submit(&rpc, managed, Duration::from_secs(4)),
+    )
+    .await
+    .expect("managed allocations must immediately use the durable driver")
+    .unwrap()
+    .unwrap();
+    assert!(deadline.is_none());
+    assert!(plan.is_none());
+    assert!(!rpc.0.state.lock().await.specs.contains_key("managed"));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn paused_rebuild_observation_mutation_rejects_unpublished_admission() {
+    use pb::coordinator_service_server::CoordinatorService;
+
+    let (_redis, rpc) = fixture().await;
+    let creation = submit(&rpc, spec("waiting"), Duration::from_secs(4));
+    queued(&rpc, "waiting", true).await;
+    for (component, operation) in [("apiserver", 1), ("apiserver", 2), ("node", 1), ("node", 2)] {
+        let mut request = Request::new(pb::ObserveEnvironmentRequest {
+            environment_id: "waiting".into(),
+            caller: Some(pb::CallerContext {
+                tenant_id: "tenant".into(),
+                administrator: false,
+            }),
+            owner: "binding".into(),
+            operation,
+            allow_pending: true,
+        });
+        request
+            .metadata_mut()
+            .insert("adx-component", component.parse().unwrap());
+        if component == "node" {
+            request.metadata_mut().insert_bin(
+                "adx-node-id-bin",
+                tonic::metadata::MetadataValue::from_bytes(b"node"),
+            );
+        }
+        assert_eq!(
+            rpc.observe_environment(request).await.unwrap_err().code(),
+            tonic::Code::Aborted
+        );
+    }
+    creation.abort();
+    let _ = creation.await;
+    queued(&rpc, "waiting", false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+async fn paused_rebuild_generic_fallback_retains_publication_guard() {
+    let (_redis, rpc) = fixture().await;
+    let mut managed = spec("managed");
+    managed.allocation_owner = Some("binding".into());
+    let guard = rpc.create_guard("publication:managed".into()).await;
+    let (_, _, inspection) = rpc
+        .0
+        .batch_admit(admission(managed, Duration::from_secs(4)), guard)
+        .await
+        .unwrap();
+    assert!(inspection.is_some());
+    assert!(tokio::time::timeout(
+        Duration::from_millis(20),
+        rpc.create_guard("publication:managed".into())
+    )
+    .await
+    .is_err());
+    drop(inspection);
+    let _guard = tokio::time::timeout(
+        Duration::from_secs(1),
+        rpc.create_guard("publication:managed".into()),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

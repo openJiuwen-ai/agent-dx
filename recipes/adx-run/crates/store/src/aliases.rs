@@ -4,8 +4,8 @@ use crate::{
     *,
 };
 use adx_agent_core::{
-    alias::AliasConfig, AgentBinding, BindingPhase, EnvironmentRef, Scope, SecondaryEnv,
-    SecondaryIntent, TemplateRef,
+    alias::AliasConfig, AgentBinding, BindingPhase, CandidatePurpose, EnvironmentRef, Scope,
+    SecondaryEnv, SecondaryIntent, TemplateRef,
 };
 
 fn alias_key(tenant: &str, template: &str, alias: &str) -> Result<Key> {
@@ -275,6 +275,13 @@ impl AgentState {
             if binding.phase != BindingPhase::Active {
                 return Ok(binding);
             }
+            if binding
+                .secondary
+                .as_ref()
+                .is_some_and(|s| s.purpose == CandidatePurpose::PausedRebuild)
+            {
+                return Ok(binding);
+            }
             let (version, alias_check) = self.desired_version(scope).await?;
             let mut checks = vec![check(&key, &record)];
             checks.extend(alias_check);
@@ -317,6 +324,7 @@ impl AgentState {
                             .map(str::to_owned);
                     }
                     binding.secondary = Some(SecondaryEnv {
+                        purpose: CandidatePurpose::VersionChange,
                         environment,
                         intent: SecondaryIntent::Preparing,
                     });
@@ -333,6 +341,130 @@ impl AgentState {
         Err(Error::Conflict("binding preparation contention".into()))
     }
 
+    /// Finish observation registration before creating this exact saved allocation.
+    pub async fn finish_environment_observation(
+        &self,
+        saved: &AgentBinding,
+        id: &str,
+        retained: bool,
+    ) -> Result<AgentBinding> {
+        self.environment_observation(saved, id, retained, true)
+            .await
+    }
+
+    /// Persist the retention intent before any external observer or Volume write.
+    pub async fn retain_environment_observation(
+        &self,
+        saved: &AgentBinding,
+        id: &str,
+    ) -> Result<AgentBinding> {
+        self.environment_observation(saved, id, true, false).await
+    }
+
+    async fn environment_observation(
+        &self,
+        saved: &AgentBinding,
+        id: &str,
+        retained: bool,
+        finished: bool,
+    ) -> Result<AgentBinding> {
+        let key = binding_key(&saved.scope)?;
+        for _ in 0..adx_agent_core::limits::CAS_ATTEMPTS {
+            let record = self
+                .store
+                .get(&key)
+                .await?
+                .ok_or_else(|| Error::Conflict("binding missing".into()))?;
+            let mut binding: AgentBinding = record.decode()?;
+            if binding.generation != saved.generation || binding.phase != BindingPhase::Active {
+                return Err(Error::Conflict("binding lifecycle changed".into()));
+            }
+            let target = if binding.current.environment_id == id {
+                &mut binding.current
+            } else {
+                &mut binding
+                    .secondary
+                    .as_mut()
+                    .filter(|s| {
+                        s.intent == SecondaryIntent::Preparing && s.environment.environment_id == id
+                    })
+                    .ok_or_else(|| Error::Conflict("allocation changed".into()))?
+                    .environment
+            };
+            if (!finished || !target.observation_pending) && target.observation_retained == retained
+            {
+                return Ok(binding);
+            }
+            if finished {
+                target.observation_pending = false;
+            }
+            target.observation_retained = retained;
+            if self
+                .store
+                .commit(&Transaction::new(
+                    vec![check(&key, &record)],
+                    vec![put(&key, &binding)?],
+                )?)
+                .await?
+            {
+                return Ok(binding);
+            }
+        }
+        Err(Error::Conflict(
+            "observation registration contention".into(),
+        ))
+    }
+
+    /// Reserve a new allocation after the caller confirms pause-retention retirement.
+    /// Concurrent callers share the same candidate. Changed lifecycles conflict.
+    pub async fn prepare_paused_rebuild(&self, saved: &AgentBinding) -> Result<AgentBinding> {
+        let key = binding_key(&saved.scope)?;
+        for _ in 0..adx_agent_core::limits::CAS_ATTEMPTS {
+            let record = self
+                .store
+                .get(&key)
+                .await?
+                .ok_or_else(|| Error::Conflict("binding missing".into()))?;
+            let mut binding: AgentBinding = record.decode()?;
+            if binding.phase != BindingPhase::Active
+                || binding.generation != saved.generation
+                || binding.current != saved.current
+            {
+                return Err(Error::Conflict("binding changed before rebuild".into()));
+            }
+            if let Some(candidate) = &binding.secondary {
+                return if candidate.purpose == CandidatePurpose::PausedRebuild
+                    && candidate.intent == SecondaryIntent::Preparing
+                {
+                    Ok(binding)
+                } else {
+                    Err(Error::Conflict("binding already has a candidate".into()))
+                };
+            }
+            let mut environment = EnvironmentRef::new(
+                binding.current.version.clone(),
+                format!("adx-{}", uuid::Uuid::new_v4()),
+            );
+            environment.pending_snapshot_id = binding.current.snapshot_id.clone();
+            binding.secondary = Some(SecondaryEnv {
+                environment,
+                intent: SecondaryIntent::Preparing,
+                purpose: CandidatePurpose::PausedRebuild,
+            });
+            if self
+                .store
+                .commit(&Transaction::new(
+                    vec![check(&key, &record)],
+                    vec![put(&key, &binding)?],
+                )?)
+                .await?
+            {
+                return Ok(binding);
+            }
+        }
+        Err(Error::Conflict("binding rebuild contention".into()))
+    }
+
     /// Caller must observe the candidate Ready before requesting promotion.
     pub async fn switch_current(&self, prepared: &AgentBinding) -> Result<AgentBinding> {
         let key = binding_key(&prepared.scope)?;
@@ -342,7 +474,15 @@ impl AgentState {
             .await?
             .ok_or_else(|| Error::Conflict("binding missing".into()))?;
         let mut binding: AgentBinding = record.decode()?;
-        let (version, alias_check) = self.desired_version(&binding.scope).await?;
+        let (version, alias_check) = if binding
+            .secondary
+            .as_ref()
+            .is_some_and(|s| s.purpose == CandidatePurpose::PausedRebuild)
+        {
+            (binding.current.version.clone(), None)
+        } else {
+            self.desired_version(&binding.scope).await?
+        };
         let secondary = binding
             .secondary
             .as_ref()

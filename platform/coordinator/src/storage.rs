@@ -14,6 +14,7 @@ pub(crate) use artifacts::{artifact_key, record_artifacts};
 mod collection;
 mod create_receipts;
 mod credentials;
+mod environment_observers;
 mod failure;
 mod inspection;
 mod node_retirement;
@@ -89,12 +90,17 @@ const RETIRE_ENVIRONMENT: &str = r#"
 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
 if redis.call('HGET', KEYS[1], ARGV[3]) ~= ARGV[4] then return 0 end
 if ARGV[8] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[8] then return 0 end
+if (redis.call('GET',KEYS[7]) or '') ~= ARGV[#ARGV-1] then return 0 end
 local facts = cjson.decode(ARGV[7])
 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
 if (redis.call('HGET',KEYS[3],facts[4]) or '') ~= facts[5] then return 0 end
 local cleanup_cursor=12 + 2 * tonumber(ARGV[11])
 if ARGV[cleanup_cursor] ~= '' and redis.call('HEXISTS',KEYS[6],ARGV[cleanup_cursor]) ~= 0 then return 2 end
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
+if ARGV[#ARGV] ~= '' then
+  redis.call('SET',KEYS[7],ARGV[#ARGV])
+  redis.call('HSET',KEYS[8],string.sub(ARGV[3],13),ARGV[5])
+end
 redis.call('HSET',KEYS[3],facts[4],facts[6])
 redis.call('HDEL',KEYS[3],facts[1])
 redis.call('HDEL', KEYS[1], ARGV[3])
@@ -286,6 +292,8 @@ pub struct ResumeIntent {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredEnvironment {
+    #[serde(default)]
+    pub expiring_checkpoint: Option<String>,
     /// Initial ownership generation identifies this lifetime across recovery.
     /// Deleting and recreating the same name starts a different lifetime.
     pub creation_generation: u64,
@@ -319,6 +327,10 @@ pub struct CommittedEnvironment {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct DeletedReceipt {
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    pause_retention_expired: bool,
     environment_id: String,
     generation: u64,
     result_digest: String,
@@ -333,6 +345,8 @@ impl DeletedReceipt {
     ) -> Result<Self> {
         Ok(Self {
             environment_id: result.spec.id.clone(),
+            revision: result.revision,
+            pause_retention_expired: false,
             generation: result.assignment.generation,
             result_digest: format!("{:x}", Sha256::digest(encode(result)?.as_bytes())),
             cleanup_digest: Some(format!(
@@ -659,6 +673,26 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
         return Err(Error::Conflict);
     }
     validate_result(r)?;
+    if r.state == EnvironmentState::Deleted
+        && r.observation.as_ref().and_then(|o| o.intent)
+            == Some(adx_core::observation::OperationIntent::Policy)
+        && old.resume.is_some()
+        && old
+            .result
+            .as_ref()
+            .is_some_and(|previous| previous.state == EnvironmentState::Paused)
+    {
+        return Err(Error::Conflict);
+    }
+    if old.expiring_checkpoint.is_some()
+        && (r.resources_held
+            || !matches!(
+                r.state,
+                EnvironmentState::Paused | EnvironmentState::Failed | EnvironmentState::Deleted
+            ))
+    {
+        return Err(Error::Conflict);
+    }
     if old.invalidated
         && (!matches!(
             r.state,
@@ -933,6 +967,12 @@ impl RedisStore {
         cleanup: Option<&adx_core::CheckpointCleanup>,
     ) -> Result<bool> {
         let (name, old, next) = field.ok_or(Error::Conflict)?;
+        let observation = if old.is_none() && name.starts_with("environment:") {
+            let spec = decode::<StoredEnvironment>(&next)?.spec;
+            self.allocation_observation(&spec).await?
+        } else {
+            None
+        };
         let values = Self::publication_values([(name, Some(next.as_str()))])?;
         let facts = if checks.is_empty()
             && matches!(values.as_slice(), [PublicationValue::Environment(_, Some(env))]
@@ -1010,6 +1050,7 @@ impl RedisStore {
             if ARGV[3] == '' then if old then return 0 end
             elseif old ~= ARGV[3] then return 0 end
             if not old and string.sub(ARGV[2],1,5) == 'node:' and redis.call('HEXISTS',KEYS[1],'retired-node:' .. string.sub(ARGV[2],6)) ~= 0 then return 0 end
+            if not old and string.sub(ARGV[2],1,12) == 'environment:' and redis.call('HEXISTS',KEYS[5],string.sub(ARGV[2],13)) ~= 0 then return 2 end
             local facts = cjson.decode(ARGV[7])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
             if ARGV[8] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[8] then return 0 end
@@ -1017,20 +1058,24 @@ impl RedisStore {
             for field,value in pairs(checks) do
                 if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end
             end
+            for key,value in pairs(cjson.decode(ARGV[11])) do
+                if (redis.call('GET',key) or '') ~= value then return 2 end
+            end
             redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
             if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[9]) end
             if facts[1] ~= '' then redis.call('HSET',KEYS[3],facts[1],facts[3]) end
             if ARGV[5] ~= '' then redis.call('HSET',KEYS[1],'node-session:' .. string.sub(ARGV[2],6),ARGV[5]) end
             if ARGV[6] ~= '' then redis.call('HINCRBY',KEYS[1],ARGV[6],1) end
-            for i=11,#ARGV-2,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
+            for i=12,#ARGV-2,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
             if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[4],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
-        "#).arg(4).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key)).arg(format!("{}:checkpoint-cleanups", self.key))
+        "#).arg(5).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key)).arg(format!("{}:checkpoint-cleanups", self.key)).arg(format!("{}:retired-allocations", self.key))
             .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(counter_to_advance)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
             .arg(guarded_header.as_ref().map(|pair| pair.0.as_str()).unwrap_or(""))
             .arg(guarded_header.as_ref().map(|pair| pair.1.as_str()).unwrap_or(""))
-            .arg(encode(&checks.iter().map(|(key, value)| (key, value.as_deref().unwrap_or(""))).collect::<BTreeMap<_, _>>())?);
+            .arg(encode(&checks.iter().map(|(key, value)| (key, value.as_deref().unwrap_or(""))).collect::<BTreeMap<_, _>>())?)
+            .arg(encode(&observation.into_iter().collect::<BTreeMap<_, _>>())?);
         for artifact in references.into_iter().filter(|a| a.storage != "local") {
             cmd.arg(artifacts::artifact_key(&artifact))
                 .arg(encode(&artifact)?);
@@ -1051,9 +1096,12 @@ impl RedisStore {
         } else {
             write.begin_object_write();
         }
-        let applied = self.query::<u8>(cmd).await? == 1;
-        write.finish_with_facts(applied, values, vec![], facts);
-        Ok(applied)
+        let result = self.query::<u8>(cmd).await?;
+        write.finish_with_facts(result == 1, values, vec![], facts);
+        if result == 2 {
+            return Err(Error::Conflict);
+        }
+        Ok(result == 1)
     }
     fn deleted_receipt_key(&self, id: &str) -> String {
         format!("{}:deleted:{id}", self.key)
@@ -1095,16 +1143,19 @@ impl RedisStore {
         cleanup: Option<&adx_core::CheckpointCleanup>,
     ) -> Result<bool> {
         let (expected_header, expected_environment) = expected;
+        let (previous_observation, retired_observation) = self.retired_observation(receipt).await?;
         let field = format!("environment:{}", receipt.environment_id);
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(RETIRE_ENVIRONMENT)
-            .arg(6)
+            .arg(8)
             .arg(&self.key)
             .arg(self.deleted_receipt_key(&receipt.environment_id))
             .arg(format!("{}:business", self.key))
             .arg(format!("{}:volumes", self.key))
             .arg(format!("{}:volume-references", self.key))
             .arg(format!("{}:checkpoint-cleanups", self.key))
+            .arg(self.observation_key(&receipt.environment_id))
+            .arg(format!("{}:retired-allocations", self.key))
             .arg(header.epoch.to_string())
             .arg(encode(header)?)
             .arg(&field)
@@ -1125,6 +1176,7 @@ impl RedisStore {
         } else {
             cmd.arg("").arg("");
         }
+        cmd.arg(previous_observation).arg(retired_observation);
         let values = Self::publication_values([(field.as_str(), None)])?;
         let mut write = self
             .publication_prepare(header.epoch, vec![field.clone()])
@@ -2244,6 +2296,7 @@ impl Session {
             }
         }
         let record = StoredEnvironment {
+            expiring_checkpoint: None,
             creation_generation: assignment.generation,
             creation: Some(CreationSummary::new(request_id)?),
             last_interruption: None,
@@ -2572,6 +2625,22 @@ impl Session {
             if from_cache && !matches!(next, Ok(true)) {
                 continue;
             }
+            let retirement_now = collection::now()?;
+            let pause_retention_expired = result.state == EnvironmentState::Deleted
+                && stored_environment.resume.is_none()
+                && (stored_environment.expiring_checkpoint.is_some()
+                    || stored_environment.result.as_ref().is_some_and(|previous| {
+                        matches!(
+                            previous.state,
+                            EnvironmentState::Paused | EnvironmentState::Deleting
+                        ) && previous
+                            .checkpoint
+                            .as_ref()
+                            .is_some_and(|cp| cp.expired(retirement_now))
+                    }))
+                && result.observation.as_ref().and_then(|o| o.intent)
+                    == Some(adx_core::observation::OperationIntent::Policy);
+
             if !(next?
                 || result.state == EnvironmentState::Running && stored_environment.resume.is_some())
                 && stopped.is_empty()
@@ -2656,6 +2725,8 @@ impl Session {
                 } else {
                     counters.prepare_retirement(&self.store).await?;
                 }
+                let mut receipt = DeletedReceipt::from_result(&result, cleanup_artifacts)?;
+                receipt.pause_retention_expired = pause_retention_expired;
                 self.store
                     .retire_environment_with_cleanup(
                         (
@@ -2663,7 +2734,7 @@ impl Session {
                             environment_value,
                         ),
                         &header,
-                        &DeletedReceipt::from_result(&result, cleanup_artifacts)?,
+                        &receipt,
                         &counters,
                         catalog.as_ref(),
                         cleanup,

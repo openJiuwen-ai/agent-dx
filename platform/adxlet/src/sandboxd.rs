@@ -1854,6 +1854,7 @@ mod tests {
             ..Default::default()
         };
         let spec = EnvironmentSpec {
+            allocation_owner: None,
             id: "local-workload".into(),
             tenant_id: "tenant".into(),
             image: String::new(),
@@ -1914,6 +1915,7 @@ mod tests {
             "env":{"ADX_ENVD_PATH":"/usr/local/bin/envd","ADX_ENVD_SHA256":"a".repeat(64),"ADX_ENVD_DEFAULT_USER":"user","ADX_ENVD_DEFAULT_WORKDIR":"/home/user","ADX_ENVD_FREEZE_ON_CHECKPOINT":"false"}
         })).unwrap();
         let mut spec = EnvironmentSpec {
+            allocation_owner: None,
             run_policy: None,
             envd: None,
             compatibility: None,
@@ -2029,6 +2031,7 @@ mod tests {
     #[test]
     fn request_preserves_execution_identity_image_and_resource_units() {
         let spec = EnvironmentSpec {
+            allocation_owner: None,
             run_policy: None,
             envd: None,
             compatibility: None,
@@ -2263,6 +2266,7 @@ mod tests {
     #[test]
     fn runtime_control_credentials_are_scoped_and_host_secret_is_not_injected() {
         let mut spec = EnvironmentSpec {
+            allocation_owner: None,
             run_policy: None,
             envd: None,
             compatibility: None,
@@ -2327,6 +2331,7 @@ mod tests {
     #[test]
     fn workload_probe_configuration_is_node_owned_and_preserves_init_budget() {
         let workload = EnvironmentSpec {
+            allocation_owner: None,
             run_policy: None,
             envd: None,
             compatibility: None,

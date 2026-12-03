@@ -78,6 +78,8 @@ Platform 检测空闲、保存 checkpoint 并释放执行资源。持续 HTTP/WS
 
 Paused/Pausing/Resuming 保留原 AgentBinding generation 和 Sandbox ID；Activator 冷缓存及 bypass 查询可返回该身份，不创建第二个 Sandbox，也不调用 resume。鉴权后的业务 HTTP/WS/SSH 或文件访问经共享 Gateway 请求 Platform EnsureRunning，等待已提交 Running 路由后转发。并发首请求的恢复去重由 Platform 负责；管理查询、未授权访问和被动健康探测不唤醒。`Target` 表示可路由身份，不保证业务进程已 Ready；Failed/Deleted 和未就绪的创建仍返回原有错误。恢复超时沿用原身份重试，不能据此重建实例。
 
+开启 `paused_rebuild_enabled` 后，Platform 确认暂停保留期到期且旧 Environment 已退役时，首次激活沿原 Binding generation、模板版本和参数准备新的 Environment ID，原卷 UID 保持不变。固定过的启动 Golden 继续使用原快照；未固定则使用原发布版本的有效镜像与配置。新实例 Running/Ready 后才切换 current。普通 Pause/Resume 仍沿用原 Environment ID。重建的详细配置、存量登记和依赖边界见 [暂停到期后的按需重建](activator/README.md#暂停到期后的按需重建)。
+
 灰度别名升级是触发 checkpoint 的另一种场景：候选 E2 就绪后，若旧 current E1 已休眠，Activator 立即把 E2 pause 成 checkpoint 再切换，砍掉"E2 空转到模板 pause 超时才休眠"的窗口；若 E1 仍活跃则 E2 保持 Running 切换，省一次唤醒恢复。pause 预算取自 reconcile 步骤的剩余 deadline（clamp 到 API 契约 1..=3600），客户端等待预算与步骤预算对齐。详见 [休眠沙箱升级时立即 checkpoint](activator/README.md#休眠沙箱升级时立即-checkpoint)。
 
 ## 受管卷
@@ -118,7 +120,7 @@ mounts:
 
 需要为非 root 应用创建目录时，可同时声明 `create_options: {"uid":10001,"gid":10001,"mode":"0700"}`。三个字段均必填，UID/GID 为 0–4294967294 的整数，mode 为 `0000`–`0777` 的四位八进制字符串。仅允许与 `create_if_missing: true` 一起使用；只对新目录设置所有权和权限，已有目录保持原状，不递归 chown。未声明时保持原有 0755（受节点 umask 影响）及节点进程所有权。节点直接创建最终源目录，再通过目录描述符设置所有权和权限；设置失败则本次启动失败并保留目录，需修正残留权限。该过程不承诺原子初始化，并发首次使用可能看到尚未设置完成的权限。需要包含该能力的 adxlet；单独更新 Ingress 或模板不能使旧节点支持它。
 
-Activator 在准备和激活时渲染 mounts 并通过 Environment HTTP 接口发送具体挂载，创建请求不传 parameters 或业务 user_id；Volume 管理的 owner_id 使用对应 Env 引用的实际 Environment ID，不代表业务用户。
+Activator 在准备和激活时渲染 mounts 并通过 Environment HTTP 接口发送具体挂载，创建请求不传 parameters 或业务 user_id。Volume 创建使用实际 Environment ID 作为 owner；启用暂停到期重建时，另以 `binding-<generation>` 保留固定 UID 的卷引用，直到 Binding 删除后释放。这些 owner 不代表业务用户。
 
 使用 SQLite/WAL 的工作区必须保证旧 Sandbox 完全停止访问后才启用后继，不能同时运行新旧版本。详见[Volume 方案](../../docs/development/platform-volume-design.md)。
 
@@ -146,7 +148,7 @@ cargo build --manifest-path recipes/adx-run/Cargo.toml --locked -p adx-activator
 
 `timeout_seconds` 默认 60 秒且必须为正，由入口确定一次绝对 deadline。管理面在鉴权后统一处理 trace、请求读取、业务调用和 JSON 响应；HTTP/WS 目标激活的模板查询、激活和内部目标重试共用同一期限。客户端将剩余预算传给 Activator，地址重选不重置期限。纯读超时返回 Unavailable，可能写入的操作超时返回 OutcomeUnknown，重试使用原身份；已到期的内部重试直接拒绝。网络连接及 Environment 后端配置上限只能缩短剩余预算。每次调用的 `deadline_unix_ms` 不进入执行规格或 Redis；后台收敛的下一次核对使用新的有界等待预算，沿用同一已持久化 EnvID 和固定创建规格。`adx-activator` 用剩余期限限制 HTTP 等待，但现有 API Server 没有该绝对期限字段；创建请求中的 `createTimeoutSeconds` 固定取 Activator 配置，保持相同身份重试的请求体与操作 ID 稳定。API Server 可能在调用方超时后继续创建，超时返回 OutcomeUnknown，不自动重放或换 ID。激活期限不覆盖建立后的 HTTP 响应流、WS 或 SSH 会话；SSH 模板校验、身份提示和后端握手共用 SSH 连接期限。
 
-Gateway 与 Activator 都缓存不可变模板，按 tenant/name/version 隔离，各最多 1024 条；同键在途读取合并，缺失和失败不缓存。Gateway 不缓存 AgentBinding/Target，每次解析都调用 Activator。Activator 的 AgentBinding 成功绑定采用 LRU，默认容量 200000，滑动 TTL 为 18000 秒（5 小时）；热命中直接返回并续期，不读 Redis、不调用 Environment API。TTL 只在请求访问时检查；别名收敛另由元数据事件及启动/重连/成员变化触发，不做周期全量 Binding 扫描；容量淘汰、闲置过期、重启和 bypass 会引起回源。缓存是派生状态，实际连通性由 Gateway/Relay 校验；删除中的并发请求允许成功或失败。Activator 进程与缓存内存测量见[进程说明](activator/README.md)，权威状态保证见[存储说明](crates/store/README.md)。
+Gateway 与 Activator 都缓存不可变模板，按 tenant/name/version 隔离，各最多 1024 条；同键在途读取合并，缺失和失败不缓存。Gateway 不缓存 AgentBinding/Target，每次解析都调用 Activator。Activator 的 AgentBinding 成功绑定采用 LRU，默认容量 200000，滑动 TTL 为 18000 秒（5 小时）；未启用暂停到期重建且没有保留 observation 的 Binding，热命中直接返回并续期，不读 Redis、不调用 Environment API。TTL 只在请求访问时检查；别名收敛另由元数据事件及启动/重连/成员变化触发，不做周期全量 Binding 扫描；容量淘汰、闲置过期、重启和 bypass 会引起回源。缓存是派生状态，实际连通性由 Gateway/Relay 校验；删除中的并发请求允许成功或失败。Activator 进程与缓存内存测量见[进程说明](activator/README.md)，权威状态保证见[存储说明](crates/store/README.md)。
 
 `adx-run-ingress` 通过 `ActivatorClient` 调用独立 `adx-activator` 进程，复用上述缓存及 bypass 语义。
 
@@ -204,7 +206,7 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 
 AliasConfig 保存 `tenant/template/alias/seed/versions`，versions 为 `{version, weight}` 列表。所有版本必须已发布，版本不能重复；weight 为非负 u64 整数，总和须在 1–u64::MAX 内，不要求为 100 或 10000。按 `weight / sum(weights)` 选择稳定的 Binding 分布，不逐请求抽样，也不保证实际请求量精确等于权重。seed 在同一 Alias 生命周期内不可修改，revision 不参与选择；列表重排与同比缩放不会改变分配。
 
-Scope 使用 `template_ref: {"version":"1"}` 或 `template_ref: {"alias":"production"}`。AgentBinding 保留 generation、parameters、跨版本 Volume ID/UID，并保存 current 及可选 secondary；Env 引用只有真实 version、environment_id，secondary 另带 `preparing` / `retiring` 意图。固定版本 Binding 始终使用 current。没有 AliasBinding、target_version、发布任务或第三个 Env 槽位。
+Scope 使用 `template_ref: {"version":"1"}` 或 `template_ref: {"alias":"production"}`。AgentBinding 保留 generation、parameters、跨版本 Volume ID/UID，并保存 current 及可选 secondary；Env 引用保存真实 version、environment_id、固定启动快照决议和 Platform observation 登记意图；secondary 另带 `preparing` / `retiring` 意图，以及 `version_change` / `paused_rebuild` 目的。固定版本 Binding 始终使用 current。没有 AliasBinding、target_version、发布任务或第三个 Env 槽位。
 
 升级为 `current=E1 → current=E1, secondary=E2/preparing → current=E2, secondary=E1/retiring → current=E2`。先保存候选 ID，再调用 Platform；候选 Ready Running 或已初始化 Paused 才进入切换决策点。切换前在唯一决策点重查旧 current E1 相态：E1 已休眠（Paused/Deleted/absent）则先 `checkpoint_candidate` 把候选 pause 成 Paused 再交换引用（切换后候选仅占存储）；E1 仍活跃则保持候选 Running 直接交换（切换后流量走 E2，省一次唤醒恢复）。候选已 Paused 时直接交换，不再 pause。交换引用前 CAS 核对最新 Alias revision 与 Binding 引用。配置连续变化时优先使用最新目标，但先清理不再需要的 secondary；已退役 Env 不再次提升，回退会准备新的 Env。每次平台调用使用保存的实际 ID，不从 BindingID 或 generation 反推。
 

@@ -23,6 +23,10 @@ Coordinator 在启动或权威写入恢复时从 Redis 载入记录。进程内�
 
 Environment 自动暂停复用 idle timeout，策略为 delete/pause；匿名恢复点可按配置发布到共享对象存储。Ingress 认证首请求后与 API Server 手动 resume 共用 Coordinator `EnsureRunning`。Coordinator 持久化恢复意图并优先原节点准入。原归属已失效时，仍健康且兼容共享 Checkpoint 的原节点优先获得新 generation。明确拒绝或节点不可用时可调度其他兼容节点。adxlet 按节点并发上限执行 Pause，并在恢复后提交 Running。节点失效保留 Paused，等待需求或到期/删除。Ingress 获得该执行的已发布路由后才转发业务字节。详见 [节点生命周期](../testing/node-lifecycle.md)。
 
+AgentBinding 可显式开启暂停到期后的按需重建。Platform 用保留的租户/owner observation 区分 Pending、Live、Retiring 和 Retired，并将到期原因与 Environment 退休原子提交；已接受 Resume 与到期清理互斥。Activator 只在确认暂停到期退休后保存同版本的新分配候选，保留 Binding generation、原卷 UID 和启动决议，等待 Running/Ready 后切换。普通 Pause/Resume 不换 Environment ID。未登记的缺失对象不推断为退休，卷归档恢复仍依赖 Issue #120。配置和迁移边界见 [Activator](../../recipes/adx-run/activator/README.md#暂停到期后的按需重建)。
+
+旧 Environment 的 Deleted 结果取得权威发布确认后，adxlet 显式释放共享暂停恢复点的节点 cache、staging 和索引，保留仍被执行输入持有的副本并允许重试。共享对象仍由 Coordinator 的引用感知 GC 删除，本地恢复点仍沿现有清理 outbox 收集。节点保留原删除清理载荷以便精确重放；仅本地 journal 写入成功时不会提前释放副本。
+
 公开 Environment 生命周期 HTTP 契约使用 `/api/environment/v1/environments` 与 `environmentId`，Python SDK 使用 `adx_environment.Environment` 与 `environment_id`；`/api/instances` 保留为目录查询入口。内部 Rust 类型、gRPC、持久化字段与 Metrics 使用 Environment/Runtime，执行设置位于 `EnvironmentSpec.execution`。详见 [命名与抽象](naming.md)。
 
 AFS（Agent FS）是可选文件系统组件，源码、整体文档、构建、CI 和发布入口统一使用 `afs`。OwnerFs 与 DFS 是其内部平级模式；模式模块及 `ownerfs_*`／`dfs_*` 配置沿用各自名称。参见 [AFS 架构与关键时序图](afs.md)，其中包含 OwnerFs／DFS 总览、workspace bind 与远端路径、DFS 外部 S3 发布和读取流程。
@@ -133,7 +137,7 @@ agent-dx/
 
 `core` 不依赖 Redis/SQLite/tonic/sandboxd 客户端；`protocol` 不承载调度、状态机、证书文件读取或 TLS 构建。稳定错误语义、可观测、服务进程支持和传输机制位于根级 `crates/`。adxlet 可依赖 Gateway 的 node 库，Gateway 不依赖 Coordinator/adxlet 业务实现。Shard 当前与 Coordinator 同进程。
 
-普通创建经 Global 轮转进入 Shard Filter/Score。启用 `create_mode=local_first` 时，API Server 轮转可用入口节点，adxlet 用同一 Admission 暂留资源，Coordinator 分配 generation 并同步内存预留，成功时原子发布唯一有效结果；独立开关 `persist_local_claim` 默认关闭，开启后才为普通请求提前持久化 Claim；受管卷保留提前持久化的授权执行身份，exclusive 占用与分配原子提交；本地不满足时使用同一 Environment ID 回退 Shard。带 `snapshotId` 的创建始终由 Coordinator 调度：共享制品默认弱亲和来源节点，先跨分片比较可用候选，原节点不满足时使用其他兼容节点；排队期间也可跨分片回退。显式放置规则覆盖默认偏好，local-only 保留来源节点硬约束。Coordinator 向 API Server 首次全量、后续增量发布活跃 Environment 目录；删除通过增量撤销并从 Redis 主目录移除，已有 Environment 操作命中本地目录后直达 adxlet。受管卷调度还会把卷可访问节点集合纳入选点，未分配的带卷请求可转移到有容量的可访问分片；exclusive 卷在下发节点前由 Coordinator 原子持久化执行分配与占用。本地与中心创建共享卷准入，节点不直接访问 Redis。
+普通创建经 Global 轮转进入 Shard Filter/Score。启用 `create_mode=local_first` 时，API Server 轮转可用入口节点，adxlet 用同一 Admission 暂留资源，Coordinator 分配 generation 并同步内存预留，成功时原子发布唯一有效结果；独立开关 `persist_local_claim` 默认关闭，开启后才为普通请求提前持久化 Claim；受管卷和带 `allocation_owner` 的受管分配在下发前持久化授权执行身份，exclusive 占用与分配原子提交；本地不满足时使用同一 Environment ID 回退 Shard。带 `snapshotId` 的创建始终由 Coordinator 调度：共享制品默认弱亲和来源节点，先跨分片比较可用候选，原节点不满足时使用其他兼容节点；排队期间也可跨分片回退。显式放置规则覆盖默认偏好，local-only 保留来源节点硬约束。Coordinator 向 API Server 首次全量、后续增量发布活跃 Environment 目录；删除通过增量撤销并从 Redis 主目录移除，已有 Environment 操作命中本地目录后直达 adxlet。受管卷调度还会把卷可访问节点集合纳入选点，未分配的带卷请求可转移到有容量的可访问分片；exclusive 卷在下发节点前由 Coordinator 原子持久化执行分配与占用。本地与中心创建共享卷准入，节点不直接访问 Redis。
 
 ## adxlet / Relay 进程组合
 

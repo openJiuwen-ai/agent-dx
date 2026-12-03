@@ -210,7 +210,13 @@ async fn cancelled_attempt_changes_request_identity_and_survives_activator_resta
     let attempt = &saved.creation_attempts[&f.candidate.environment_id];
     assert_eq!((attempt.number, attempt.backoff_seconds), (1, 5));
     assert_eq!(saved.current, f.binding.current);
-    assert_eq!(saved.secondary, f.binding.secondary);
+    assert_eq!(
+        saved.secondary,
+        f.binding.secondary.clone().map(|mut secondary| {
+            secondary.environment.observation_pending = false;
+            secondary
+        })
+    );
     assert!(matches!(
         f.reconcile().await,
         Err(Error::CreationDeferred { .. })
@@ -483,7 +489,13 @@ async fn terminal_create_advances_only_after_confirmed_absence() {
         let saved = f.state.binding(&f.scope).await.unwrap().unwrap();
         assert_eq!(saved.generation, f.binding.generation);
         assert_eq!(saved.current, f.binding.current);
-        assert_eq!(saved.secondary, f.binding.secondary);
+        assert_eq!(
+            saved.secondary,
+            f.binding.secondary.clone().map(|mut secondary| {
+                secondary.environment.observation_pending = false;
+                secondary
+            })
+        );
         if reappears {
             assert!(matches!(result, Err(Error::Conflict(_))));
             assert!(saved.creation_attempts.is_empty());

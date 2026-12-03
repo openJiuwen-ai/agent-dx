@@ -321,6 +321,8 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
     remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
     list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
+    claim_pause_expiry(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    observe_environment(ObserveEnvironmentRequest) -> EnvironmentLifecycleView,
 ]);
 
 #[tonic::async_trait]

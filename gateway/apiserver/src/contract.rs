@@ -8,6 +8,8 @@ use tonic::Status;
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Create {
+    #[serde(rename = "allocationOwner")]
+    allocation_owner: Option<String>,
     #[serde(rename = "preferImagePath")]
     prefer_image_path: Option<bool>,
     #[serde(rename = "processUser")]
@@ -1208,6 +1210,7 @@ pub fn create_spec_with_oversubscription(
             .filter(|_| snapshot.is_some())
             .copied()
             .map(Into::into),
+        allocation_owner: r.allocation_owner,
         envd: None,
         run_policy: None,
         compatibility: None,

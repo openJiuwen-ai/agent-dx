@@ -43,6 +43,7 @@ use tonic::transport::{Channel, Server};
 
 fn spec() -> EnvironmentSpec {
     let mut spec = EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         id: "sleep".into(),
         tenant_id: "tenant".into(),
@@ -2428,7 +2429,7 @@ async fn expired_dormant_restore_point_cannot_be_awakened() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(
         rig.resume(true).await.unwrap_err().code(),
-        tonic::Code::InvalidArgument
+        tonic::Code::Unavailable
     );
     assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 0);
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
@@ -2444,6 +2445,10 @@ async fn expired_dormant_restore_point_cannot_be_awakened() {
 async fn deletion_and_expiry_retire_dormancy_when_the_source_is_lost() {
     for expired in [false, true] {
         let mut rig = Rig::with_ttl(Duration::from_secs(2), if expired { 1 } else { 3600 }).await;
+        rig.session
+            .observe_environment(&spec().tenant_id, "sleep", "binding-owner", 1, false)
+            .await
+            .unwrap();
         rig.session
             .invalidate_node("a", &rig.source.report.session_id)
             .await
@@ -2477,6 +2482,16 @@ async fn deletion_and_expiry_retire_dormancy_when_the_source_is_lost() {
             Err(adx_core::Error::NotFound)
         );
         assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+        let retired = rig
+            .session
+            .observe_environment(&spec().tenant_id, "sleep", "binding-owner", 0, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            retired.availability,
+            adx_core::environment_lifecycle::Availability::Retired
+        );
+        assert_eq!(retired.pause_retention_expired, expired);
         assert!(rig.resume(true).await.is_err());
     }
 }

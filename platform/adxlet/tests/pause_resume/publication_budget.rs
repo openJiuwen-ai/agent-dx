@@ -61,7 +61,7 @@ struct CatalogServer {
 }
 
 impl CatalogServer {
-    async fn start(delay_ms: u64) -> (Self, CoordinatorStateSink) {
+    async fn start(delay_ms: u64, rpc_timeout: Duration) -> (Self, CoordinatorStateSink) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let service = DelayedCatalog {
@@ -80,7 +80,7 @@ impl CatalogServer {
             .connect()
             .await
             .unwrap();
-        let sink = CoordinatorStateSink::new(channel, Duration::from_millis(10))
+        let sink = CoordinatorStateSink::new(channel, rpc_timeout)
             .unwrap()
             .with_session("node-session".into());
         (Self { service, task }, sink)
@@ -95,7 +95,7 @@ impl Drop for CatalogServer {
 
 #[tokio::test]
 async fn publication_uses_remaining_snapshot_budget_instead_of_general_rpc_timeout() {
-    let (server, sink) = CatalogServer::start(100).await;
+    let (server, sink) = CatalogServer::start(100, Duration::from_millis(10)).await;
     let (_temp, backend, node, spec, assignment) = fixture();
     let node = node.with_snapshot_catalog(Arc::new(sink)).unwrap();
     let handle = node.environment(spec, assignment).unwrap();
@@ -125,7 +125,8 @@ async fn publication_uses_remaining_snapshot_budget_instead_of_general_rpc_timeo
 
 #[tokio::test]
 async fn publication_still_stops_at_snapshot_deadline_and_retains_same_capture() {
-    let (server, sink) = CatalogServer::start(1500).await;
+    // Allow cold lookup RPCs while staying below the 500 ms publication floor.
+    let (server, sink) = CatalogServer::start(1500, Duration::from_millis(200)).await;
     let (_temp, backend, node, spec, assignment) = fixture();
     let node = node.with_snapshot_catalog(Arc::new(sink)).unwrap();
     let handle = node.environment(spec, assignment).unwrap();

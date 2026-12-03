@@ -845,3 +845,35 @@ async fn delegated_service_token_preserves_unicode_and_percent_tenants_over_http
     }
     task.abort();
 }
+
+#[tokio::test]
+async fn observations_send_service_identity_with_optional_tenant_credentials() {
+    use base64::Engine;
+    for credentials in [Default::default(), credentials()] {
+        let authenticated = !credentials.is_empty();
+        let router = Router::new().fallback(move |request: axum::extract::Request| async move {
+            assert_eq!(request.headers()["x-adx-agent-authorization"], format!("Bearer {TOKEN}"));
+            assert_eq!(request.headers().contains_key("authorization"), authenticated);
+            let data = serde_json::json!({"tenant_id":"tenant","environment_id":"id","availability":"live","generation":1,"revision":2,"pause_retention_expired":false});
+            Json(serde_json::json!({"code":200,"data":base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&data).unwrap())}))
+        });
+        let (url, task) = serve(router).await;
+        let client =
+            HttpEnvironment::new(&url, credentials, Duration::from_secs(2), None, true, None)
+                .unwrap()
+                .with_service_token(TOKEN.into())
+                .unwrap();
+        let view = client
+            .observe_environment(
+                "tenant",
+                "id",
+                "owner",
+                adx_core::environment_lifecycle::ObservationOperation::Query,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(view.environment_id, "id");
+        task.abort();
+    }
+}

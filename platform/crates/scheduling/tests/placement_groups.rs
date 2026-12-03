@@ -3,6 +3,7 @@ use adx_scheduling::{Candidate, Framework, Node, PlacedEnvironment, Placement, S
 use std::collections::BTreeMap;
 fn request(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

@@ -72,4 +72,7 @@ if [[ $component == platform ]]; then
   export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/node-retirement"
   cargo test --locked --package=adx-coordinator --test storage --test rpc \
     -j "${JOBS:-4}" node_retirement -- --ignored
+  export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/paused-rebuild"
+  cargo test --locked --package=adx-coordinator --lib --test storage --test volumes \
+    -j "${JOBS:-4}" paused_rebuild -- --ignored --test-threads=1
 fi

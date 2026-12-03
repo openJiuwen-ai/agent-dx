@@ -355,7 +355,7 @@ mod tests {
         let mut restoring = Box::pin(submissions.restore(
             &tx,
             RestoreKey::Ensure,
-            Command::EnsureRunning("wake".into(), None),
+            Command::EnsureRunning("wake".into(), None, false),
         ));
         assert_pending(&mut restoring).await;
         let (delete_tx, mut delete_rx) = mpsc::channel(1);
@@ -407,7 +407,7 @@ mod tests {
         let mut first = Box::pin(submissions.restore(
             &tx,
             RestoreKey::Ensure,
-            Command::EnsureRunning("first".into(), None),
+            Command::EnsureRunning("first".into(), None, false),
         ));
         assert_pending(&mut first).await;
         let first_envelope = rx.recv().await.unwrap();
@@ -433,13 +433,13 @@ mod tests {
         let mut later = Box::pin(submissions.restore(
             &tx,
             RestoreKey::Ensure,
-            Command::EnsureRunning("later".into(), None),
+            Command::EnsureRunning("later".into(), None, false),
         ));
         assert_pending(&mut later).await;
         let mut shared = Box::pin(submissions.restore(
             &tx,
             RestoreKey::Ensure,
-            Command::EnsureRunning("shared".into(), Some(30)),
+            Command::EnsureRunning("shared".into(), Some(30), false),
         ));
         assert_pending(&mut shared).await;
 

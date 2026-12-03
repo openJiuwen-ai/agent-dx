@@ -9,6 +9,7 @@ message Resources {
 }
 
 message EnvironmentSpec {
+  optional string allocation_owner = 18;
   RuntimeProfile runtime_profile = 11;
   optional string snapshot_id = 10;
   string id = 1;

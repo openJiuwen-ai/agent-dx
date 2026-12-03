@@ -38,6 +38,41 @@ tags:
   - name: Snapshots
     description: Tenant-scoped reusable checkpoint catalog.
 paths:
+  /api/environment/v1/environment-observations/{environmentID}:
+    post:
+      tags: [Environments]
+      operationId: observeEnvironmentAllocation
+      summary: Retain, query, or release one tenant and owner scoped allocation observation
+      description: Requires Activator service identity in addition to the deployment's tenant authentication. Missing state never authorizes reconstruction. Release requires absence of the live Environment. Retired observations retain their expiry across late Retain calls.
+      parameters:
+        - {name: x-adx-agent-authorization, in: header, required: true, schema: {type: string}}
+        - name: environmentID
+          in: path
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 1024}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [owner, operation]
+              properties:
+                owner: {type: string, minLength: 1, maxLength: 1024}
+                operation: {type: string, enum: [retain, query, release]}
+                allow_pending:
+                  type: boolean
+                  default: false
+                  description: Permit registration before initial Create; legacy missing Environments must not use this option.
+      responses:
+        '200':
+          description: Normal envelope; data decodes to EnvironmentLifecycle.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        default:
+          $ref: '#/components/responses/Error'
   /api/admin/v1/keys:
     post:
       tags:
@@ -1040,6 +1075,17 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
   schemas:
+    EnvironmentLifecycle:
+      type: object
+      additionalProperties: false
+      required: [tenant_id, environment_id, availability, generation, revision, pause_retention_expired]
+      properties:
+        tenant_id: {type: string}
+        environment_id: {type: string}
+        availability: {type: string, enum: [pending, live, retiring, retired]}
+        generation: {type: integer, minimum: 0}
+        revision: {type: integer, minimum: 0}
+        pause_retention_expired: {type: boolean}
     NodeResourceList:
       type: object
       additionalProperties: false
@@ -1163,6 +1209,11 @@ components:
         they are not forwarded to the runtime. Declared fields retain their types
         and validation rules. Nested objects follow their own schemas.
       properties:
+        allocationOwner:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          description: Opaque managed allocation owner. Requires a retained observation matching the tenant and Environment ID; retired or released allocations conflict.
         name:
           type: string
           maxLength: 256

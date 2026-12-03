@@ -279,6 +279,7 @@ impl CoordinatorRpc {
             .values()
             .filter(|s| {
                 s.invalidated
+                    && s.resume.is_none()
                     && s.result.as_ref().is_some_and(|r| {
                         r.state == EnvironmentState::Paused
                             && r.checkpoint.as_ref().is_some_and(|cp| cp.expired(now))
@@ -290,7 +291,7 @@ impl CoordinatorRpc {
         for stored in candidates {
             state.set_recovery(true);
             state.specs.remove(&stored.spec.id);
-            match state.session.retire_dormant(&stored, None).await {
+            match state.session.retire_expired_dormant(&stored).await {
                 Ok(_) => {
                     if let Some(snapshot) = &stored.spec.snapshot_id {
                         state

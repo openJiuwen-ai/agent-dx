@@ -275,6 +275,45 @@ async fn batched_claim_replay_compares_native_scheduling_labels() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn paused_rebuild_batch_claim_rejects_durable_released_allocation_without_partial_write() {
+    use adx_protocol::control::observe_environment_request::Operation;
+
+    let mut rig = common::Redis::new().await;
+    rig.store()
+        .await
+        .begin(1)
+        .await
+        .unwrap()
+        .observe_environment(
+            "tenant",
+            "released",
+            "binding-owner",
+            Operation::Release as i32,
+            false,
+        )
+        .await
+        .unwrap();
+    rig.crash();
+    rig.start().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let candidate = claimant(&session, "node").await;
+
+    assert_eq!(
+        session
+            .claim_batch(vec![
+                (spec("fresh"), candidate.clone()),
+                (spec("released"), candidate),
+            ])
+            .await,
+        Err(Error::Conflict),
+        "a durable allocation fence is a hard conflict, not retriable CAS contention"
+    );
+    assert_eq!(session.get("fresh").await, Err(Error::NotFound));
+    assert_eq!(session.get("released").await, Err(Error::NotFound));
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn device_choice_is_part_of_owned_replay_and_bad_claims_do_not_consume_generation() {
     use adx_core::scheduling::{DeviceAllocation, DeviceKind, DeviceRequest};
     let rig = common::Redis::new().await;

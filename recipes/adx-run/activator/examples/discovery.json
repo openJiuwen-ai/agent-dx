@@ -6,6 +6,7 @@
   "allow_plaintext_transport": true,
   "environment_ca_file": null,
   "request_timeout_seconds": 60,
+  "paused_rebuild_enabled": false,
   "binding_cache": {
     "capacity": 200000,
     "idle_seconds": 18000

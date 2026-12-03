@@ -13,6 +13,8 @@ struct Pending {
     tenant: String,
     request: String,
     environment: String,
+    allocation_owner: Option<String>,
+    cached_absence: bool,
     reply: oneshot::Sender<Result<CreateInspection>>,
 }
 
@@ -52,6 +54,8 @@ impl Inspections {
         tenant: &str,
         request: &str,
         environment: &str,
+        allocation_owner: Option<&str>,
+        cached_absence: bool,
     ) -> Result<CreateInspection> {
         let (reply, result) = oneshot::channel();
         self.0
@@ -59,6 +63,8 @@ impl Inspections {
                 tenant: tenant.into(),
                 request: request.into(),
                 environment: environment.into(),
+                allocation_owner: allocation_owner.map(str::to_owned),
+                cached_absence,
                 reply,
             })
             .await
@@ -84,7 +90,8 @@ impl CoordinatorRpc {
             // no longer normalize. Do not change that ordering on a cache miss.
             return false;
         };
-        if spec.snapshot_id.is_some()
+        if spec.allocation_owner.is_some()
+            || spec.snapshot_id.is_some()
             || crate::storage::has_volumes(&spec)
             || spec.run_policy.is_some()
             || spec.envd.is_some()
@@ -116,6 +123,8 @@ async fn inspect_batch(session: Session, batch: Vec<Pending>) {
             tenant: &request.tenant,
             request: &request.request,
             environment: &request.environment,
+            allocation_owner: request.allocation_owner.as_deref(),
+            cached_absence: request.cached_absence,
         })
         .collect();
     match session.inspect_create_batch(&identities).await {

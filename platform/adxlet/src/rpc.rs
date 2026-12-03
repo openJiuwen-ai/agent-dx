@@ -452,7 +452,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 .await
         } else {
             handle
-                .ensure_running_with_timeout(r.operation_id, r.run_timeout_seconds)
+                .ensure_admitted_running(r.operation_id, r.run_timeout_seconds)
                 .await
         };
         adx_observability::info!(
@@ -1162,6 +1162,27 @@ impl CoordinatorStateSink {
 }
 #[async_trait::async_trait]
 impl StateSink for CoordinatorStateSink {
+    async fn claim_pause_expiry(&self, record: &EnvironmentRecord) -> Result<()> {
+        let mut client = self
+            .client
+            .read()
+            .map_err(|_| Error::Unavailable("Coordinator RPC client unavailable".into()))?
+            .clone();
+        let mut request = Request::new(pb::CommitEnvironmentRequest {
+            record: Some(record.clone().try_into()?),
+            node_session_id: self.session_id.clone(),
+            stopped_runtime_ids: vec![],
+            cleanup_artifacts: vec![],
+        });
+        adx_observability::trace::inject_metadata(request.metadata_mut());
+        request.set_timeout(self.timeout);
+        tokio::time::timeout(self.timeout, client.claim_pause_expiry(request))
+            .await
+            .map_err(|_| Error::Unavailable("pause expiration admission timed out".into()))?
+            .map_err(dependency_status)?;
+        Ok(())
+    }
+
     async fn has_current_assignment(&self, record: &EnvironmentRecord) -> Result<bool> {
         let mut client = self
             .client

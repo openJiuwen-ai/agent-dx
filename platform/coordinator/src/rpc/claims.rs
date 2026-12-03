@@ -203,6 +203,7 @@ impl CoordinatorRpc {
         tenant(request.caller.as_ref(), &spec.tenant_id)?;
         let _publication = self.create_guard(format!("publication:{}", spec.id)).await;
         let fresh_transport = if !persistent
+            && spec.allocation_owner.is_none()
             && spec.snapshot_id.is_none()
             && !crate::storage::has_volumes(&spec)
             && self.0.session.inspection_ready().await
@@ -221,7 +222,7 @@ impl CoordinatorRpc {
                 state.lifecycle.environments.get(&spec.id),
             )
         };
-        let cached =
+        let mut cached =
             if let Some(expected) = cached.as_ref().filter(|stored| stored.result.is_some()) {
                 match self
                     .refresh_local_replay(&spec.id, &expected.assignment)
@@ -237,11 +238,29 @@ impl CoordinatorRpc {
             } else {
                 cached
             };
-        let published = match session
-            .published_request_stored(&spec.tenant_id, &request_id)
+        let inspected = session
+            .inspect_create_batch(&[crate::storage::CreateIdentity {
+                tenant: &spec.tenant_id,
+                request: &request_id,
+                environment: &spec.id,
+                allocation_owner: spec.allocation_owner.as_deref(),
+                cached_absence: false,
+            }])
             .await
             .map_err(status)?
-        {
+            .pop()
+            .ok_or_else(|| Status::internal("missing create inspection"))?
+            .map_err(status)?;
+        let receipt = match inspected {
+            crate::storage::CreateInspection::Replay(stored) => Some(stored),
+            crate::storage::CreateInspection::Current(current) => {
+                if cached.is_none() {
+                    cached = current.map(Arc::new);
+                }
+                None
+            }
+        };
+        let published = match receipt {
             Some(_) if fresh_transport.is_some() => {
                 // Receipt replay may refer to another ID. Re-enter the center's
                 // authoritative replay path before publishing an Existing result.
@@ -249,7 +268,9 @@ impl CoordinatorRpc {
                     outcome: Some(Outcome::Fallback(true)),
                 });
             }
-            Some(record) => Some(Arc::new(record)),
+            Some(record) => Some(Arc::new(
+                session.resolve_receipt(record).await.map_err(status)?,
+            )),
             None => match cached {
                 Some(stored) if stored.spec.tenant_id != spec.tenant_id => {
                     return Err(Status::not_found("environment not found"));
@@ -409,7 +430,7 @@ impl CoordinatorRpc {
         state.lifecycle.requests.upsert(&spec.id, |ids| {
             ids.insert(request_id);
         });
-        if !persistent && !crate::storage::has_volumes(&spec) {
+        if !persistent && spec.allocation_owner.is_none() && !crate::storage::has_volumes(&spec) {
             let deadline = deadline
                 .ok_or_else(|| Status::invalid_argument("local reservation deadline required"))?;
             let generation = state.session.next_generation().map_err(status)?;
@@ -426,6 +447,7 @@ impl CoordinatorRpc {
                 devices: candidate.devices.clone(),
             };
             let record = StoredEnvironment {
+                expiring_checkpoint: None,
                 creation_generation: generation,
                 creation: Some(
                     crate::storage::CreationSummary::new(&candidate.request_id).map_err(status)?,

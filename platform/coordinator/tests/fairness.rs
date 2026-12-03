@@ -4,6 +4,7 @@ use std::time::Duration;
 
 fn request(id: &str, tenant: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

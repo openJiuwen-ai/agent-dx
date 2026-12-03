@@ -13,6 +13,8 @@ const REDIS_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivatorConfig {
+    #[serde(default)]
+    pub paused_rebuild_enabled: bool,
     pub redis_url: String,
     #[serde(default)]
     pub redis_password_env: Option<String>,
@@ -53,11 +55,30 @@ impl ActivatorConfig {
             environment,
             self.binding_cache,
         )?;
+        activator.paused_rebuild_enabled = self.paused_rebuild_enabled;
         activator.image_resolver = self
             .image_registry_auth_file
             .as_deref()
             .map(ImageResolver::from_file)
             .transpose()?;
         Ok((Arc::new(activator), store))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActivatorConfig;
+
+    #[test]
+    fn paused_rebuild_is_an_opt_in_standalone_setting() {
+        let mut value = serde_json::json!({
+            "redis_url": "redis://127.0.0.1:6379",
+            "namespace": "test"
+        });
+        let defaults: ActivatorConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(!defaults.paused_rebuild_enabled);
+        value["paused_rebuild_enabled"] = true.into();
+        let enabled: ActivatorConfig = serde_json::from_value(value).unwrap();
+        assert!(enabled.paused_rebuild_enabled);
     }
 }

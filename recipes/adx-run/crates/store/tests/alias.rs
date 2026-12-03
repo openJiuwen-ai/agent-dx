@@ -184,3 +184,59 @@ async fn creation_cancellation_cas_advances_once_and_backoff_is_bounded() {
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn paused_rebuild_keeps_binding_generation_and_original_version() {
+    let (state, scope, mut config) = fixture().await;
+    let original = state.create_binding(scope.clone()).await.unwrap();
+    let (left, right) = tokio::join!(
+        state.prepare_paused_rebuild(&original),
+        state.prepare_paused_rebuild(&original)
+    );
+    let prepared = left.unwrap();
+    assert_eq!(prepared, right.unwrap());
+    let candidate = prepared.secondary.as_ref().unwrap();
+    assert_ne!(
+        candidate.environment.environment_id,
+        original.current.environment_id
+    );
+    assert_eq!(candidate.environment.version, original.current.version);
+    select(&state, &mut config, "2").await;
+    assert_eq!(state.prepare_binding(&scope).await.unwrap(), prepared);
+    let switched = state.switch_current(&prepared).await.unwrap();
+    assert_eq!(switched.generation, original.generation);
+    assert_eq!(switched.current, candidate.environment);
+    assert_eq!(switched.secondary.unwrap().environment, original.current);
+    assert!(state.switch_current(&prepared).await.is_err());
+}
+
+#[tokio::test]
+async fn paused_rebuild_never_replaces_an_upgrade_or_deleted_binding() {
+    let (state, scope, mut config) = fixture().await;
+    let original = state.create_binding(scope.clone()).await.unwrap();
+    select(&state, &mut config, "2").await;
+    let upgrade = state.prepare_binding(&scope).await.unwrap();
+    assert!(state.prepare_paused_rebuild(&original).await.is_err());
+    assert_eq!(state.binding(&scope).await.unwrap().unwrap(), upgrade);
+    state.begin_delete(&scope).await.unwrap();
+    assert!(state.prepare_paused_rebuild(&original).await.is_err());
+}
+
+#[tokio::test]
+async fn paused_rebuild_retention_intent_survives_interruption_and_delete_fences_completion() {
+    let (state, scope, _) = fixture().await;
+    let original = state.create_binding(scope.clone()).await.unwrap();
+    state
+        .retain_environment_observation(&original, &original.current.environment_id)
+        .await
+        .unwrap();
+    let interrupted = state.binding(&scope).await.unwrap().unwrap();
+    assert!(interrupted.current.observation_retained);
+    assert!(interrupted.current.observation_pending);
+    let deleting = state.begin_delete(&scope).await.unwrap();
+    assert!(deleting.current.observation_retained);
+    assert!(state
+        .finish_environment_observation(&interrupted, &original.current.environment_id, true)
+        .await
+        .is_err());
+}
