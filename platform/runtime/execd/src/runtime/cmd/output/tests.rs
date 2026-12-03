@@ -18,6 +18,46 @@ fn eof_and_size_truncation_are_independent() {
 }
 
 #[test]
+fn deadline_retains_queued_output_and_freezes_late_writes() {
+    for close_writer in [false, true] {
+        // Hold registration locally so the bytes are queued before the first
+        // collection pass, independent of the collector thread's scheduling.
+        let (wake, _listener) = UnixDatagram::pair().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let collector = Collector { sender, wake };
+        let deadline = Arc::new(OnceLock::new());
+        let (reader, mut writer) = collector
+            .capture_pipe(1024, Arc::clone(&deadline), None)
+            .unwrap();
+        writer.write_all(b"queued tail").unwrap();
+        let mut writer = Some(writer);
+        if close_writer {
+            writer.take();
+        }
+        deadline.set(Instant::now()).unwrap();
+        let Registration::Pipe(mut pipe) = receiver.recv().unwrap() else {
+            panic!("expected the registered output pipe");
+        };
+        pipe.expire();
+        let result = reader.snapshot(false, true).unwrap();
+        assert_eq!(result.text, "queued tail");
+        assert_eq!(result.total_bytes, 11);
+        assert_eq!(result.truncated, !close_writer);
+        assert_eq!(
+            result.end.as_str(),
+            if close_writer { "eof" } else { "deadline" }
+        );
+        if let Some(mut writer) = writer {
+            writer.write_all(b"late output").unwrap();
+            assert!(pipe.read_ready());
+            let repeated = reader.snapshot(false, true).unwrap();
+            assert_eq!(repeated.text, result.text);
+            assert_eq!(repeated.total_bytes, result.total_bytes);
+        }
+    }
+}
+
+#[test]
 fn read_error_is_not_reported_as_eof() {
     // EISDIR from a real, exclusively owned descriptor.
     let directory = tempfile::tempdir().unwrap();

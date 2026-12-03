@@ -353,15 +353,22 @@ impl PendingPipe {
             self.buffer = None;
             self.completion = None;
         } else if self.deadline.get().is_some_and(|at| Instant::now() >= *at) {
+            // Retain bytes already queued when the deadline is observed.
+            // One bounded, nonblocking batch cannot wait for a live writer.
+            self.read_available();
             self.finish(EndReason::Deadline);
         }
     }
 
     fn read_ready(&mut self) -> bool {
+        self.expire();
+        self.read_available()
+    }
+
+    fn read_available(&mut self) -> bool {
         let mut chunk = [0u8; 65536];
         // Bound work per pipe while amortizing poll and progress publication.
         for _ in 0..32 {
-            self.expire();
             match self.pipe.read(&mut chunk) {
                 Ok(0) => {
                     self.finish(EndReason::Eof);

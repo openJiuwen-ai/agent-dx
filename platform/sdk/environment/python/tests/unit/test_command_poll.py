@@ -3,7 +3,7 @@
 import asyncio
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call as mock_call
 
 import httpx
 import pytest
@@ -292,6 +292,7 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
     handle.kill.return_value = False
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
     handle.kill.assert_called_once_with()
+    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
     assert clock.now == pytest.approx(3.02)
 
 
@@ -311,7 +312,6 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
         if len(waits) == 1:
             clock.now += 3
             raise TimeoutError("notification wait expired")
-        assert 0 < timeout <= 10
         return terminal
 
     handle.wait.side_effect = wait
@@ -322,7 +322,7 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
     )
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
     handle.kill.assert_called_once_with()
-    assert len(waits) == 2
+    assert waits == [3, 10]
 
 
 @pytest.mark.parametrize("code,payload", [(401, {}), (400, {"error_code": "INVALID_COMMAND_ID"})])

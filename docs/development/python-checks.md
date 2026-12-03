@@ -43,6 +43,7 @@ CodeCheck 的平台规则另行检查。处理 Python 代码时尤其注意：
 - CLI 准入单测可以拦截公开的 `ArgumentParser.error`，断言完整错误消息和后续执行入口未被调用；
   另用隔离CLI进程验证退出码2，保留错误参数确实拒绝的覆盖，避免平台将 `assertRaises(SystemExit)`误报为内部退出。
 - 实例属性在 `__init__` 中声明；测试需要扩展 `sys.path` 时追加路径，避免插到首位覆盖既有模块。
+- 与实例、类状态无关的工具方法使用 `@staticmethod` 或模块级函数；依赖 `cls` 的方法使用 `@classmethod`，符合平台 G.CLS.07。
 - 外部命令先通过 `shutil.which` 查找、处理缺失，再解析为绝对路径。
 - 第三方回调命名等例外需核对平台支持情况；本地 `pylint: disable` 不代表平台认可。
   测试 HTTP 接收器优先使用标准库 WSGI 函数回调；平台仍会检查 `do_POST` 等方法名，

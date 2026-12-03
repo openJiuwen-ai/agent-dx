@@ -40,7 +40,9 @@ stdout/stderr capture. With a positive `process.start` timeout, capture ends at
 the original execution deadline, measured from command launch. Without an
 execution deadline, capture may continue for up to 600 seconds after Execd
 observes the tracked process exit. EOF completes capture early. Repeated or
-concurrent requests do not restart either budget.
+concurrent requests do not restart either budget. At the deadline, collectors
+make one final bounded, nonblocking read pass to retain queued bytes before
+freezing the result.
 
 `process.get` returns immediately. Until the tracked process exits and both
 streams finish capture, get/list/poll/watch report `RUNNING`; exit fields remain

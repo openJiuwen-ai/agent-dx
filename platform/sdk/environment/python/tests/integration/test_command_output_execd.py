@@ -74,7 +74,8 @@ class Runtime:
         self.groups.append(handle.pid)
         return handle
 
-    def exited(self, handle):
+    @staticmethod
+    def exited(handle):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             if not Path(f"/proc/{handle.pid}").exists():
