@@ -129,6 +129,18 @@ impl Activator {
                     return Ok(CreationStep::PreviousEnvironmentActive);
                 }
                 for volume in volumes {
+                    if binding.current.observation_retained || environment.observation_retained {
+                        if let Some(uid) = fixed.get(&volume.id) {
+                            self.environment
+                                .retain_volume(
+                                    &binding.scope.tenant,
+                                    &Self::binding_owner(binding),
+                                    volume,
+                                    uid,
+                                )
+                                .await?;
+                        }
+                    }
                     let reference = self
                         .environment
                         .ensure_volume(&binding.scope.tenant, &environment.environment_id, volume)
@@ -141,6 +153,16 @@ impl Activator {
                         return Err(EnvironmentError::Conflict(
                             "fixed Volume identity changed during activation".into(),
                         ));
+                    }
+                    if binding.current.observation_retained || environment.observation_retained {
+                        self.environment
+                            .retain_volume(
+                                &binding.scope.tenant,
+                                &Self::binding_owner(binding),
+                                volume,
+                                &reference.uid,
+                            )
+                            .await?;
                     }
                     fixed.insert(reference.id, reference.uid);
                 }
@@ -184,6 +206,9 @@ impl Activator {
                 // The Environment API validates cached success before replaying it.
                 self.environment
                     .create(&CreateEnvironment {
+                        allocation_owner: environment
+                            .observation_retained
+                            .then(|| Self::binding_owner(binding)),
                         id: environment.environment_id.clone(),
                         tenant: binding.scope.tenant.clone(),
                         execution: execution.clone(),

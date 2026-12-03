@@ -24,7 +24,13 @@ impl CoordinatorRpc {
                 } else {
                     self.0
                         .create_inspections
-                        .inspect(&raw.tenant_id, request_id, &raw.id)
+                        .inspect(
+                            &raw.tenant_id,
+                            request_id,
+                            &raw.id,
+                            raw.allocation_owner.as_deref(),
+                            false,
+                        )
                         .await
                         .map_err(status)?
                 };

@@ -278,6 +278,7 @@ fn record(id: &str, state: EnvironmentState) -> EnvironmentRecord {
         restart_attempts: 0,
         restart_pending: false,
         spec: EnvironmentSpec {
+            allocation_owner: None,
             envd: None,
             run_policy: None,
             compatibility: None,

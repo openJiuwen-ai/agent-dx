@@ -158,6 +158,7 @@ impl HttpEnvironment {
         tenant: &str,
         owner: &str,
         spec: Option<&adx_agent_core::volumes::VolumeSpec>,
+        expected_uid: Option<&str>,
     ) -> Result<Value, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(owner)?;
@@ -182,6 +183,9 @@ impl HttpEnvironment {
             let mut input = serde_json::to_value(spec)
                 .map_err(|_| EnvironmentError::Invalid("invalid Volume definition".into()))?;
             input["owner_id"] = json!(owner);
+            if let Some(uid) = expected_uid {
+                input["expected_uid"] = json!(uid);
+            }
             self.request_builder(Method::POST, url, key).json(&input)
         } else {
             url.path_segments_mut()
@@ -485,6 +489,99 @@ impl HttpEnvironment {
 }
 #[async_trait]
 impl Environment for HttpEnvironment {
+    async fn observe_environment(
+        &self,
+        tenant: &str,
+        id: &str,
+        owner: &str,
+        operation: adx_core::environment_lifecycle::ObservationOperation,
+        allow_pending: bool,
+    ) -> Result<adx_core::environment_lifecycle::EnvironmentLifecycle, EnvironmentError> {
+        validate_identity(tenant)?;
+        validate_identity(id)?;
+        validate_identity(owner)?;
+        let key = self.api_key(tenant).ok_or_else(|| {
+            EnvironmentError::Invalid("Platform tenant credential is not configured".into())
+        })?;
+        let mut url = self
+            .base
+            .join("/api/environment/v1/environment-observations")
+            .map_err(|_| EnvironmentError::Invalid("invalid Environment observation URL".into()))?;
+        url.path_segments_mut()
+            .map_err(|_| EnvironmentError::Invalid("invalid Environment observation URL".into()))?
+            .push(id);
+        let uncertain = || {
+            EnvironmentError::OutcomeUnknown("Environment observation response unavailable".into())
+        };
+        let mut response = self
+            .request_builder(Method::POST, url, key)
+            .header(
+                "x-adx-agent-authorization",
+                format!(
+                    "Bearer {}",
+                    std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN").map_err(|_| {
+                        EnvironmentError::Invalid("Activator service identity required".into())
+                    })?
+                ),
+            )
+            .timeout(self.timeout)
+            .json(&json!({"owner":owner,"operation":operation,"allow_pending":allow_pending}))
+            .send()
+            .await
+            .map_err(|_| uncertain())?;
+        match response.status() {
+            StatusCode::NOT_FOUND => return Err(EnvironmentError::NotFound),
+            StatusCode::CONFLICT => {
+                return Err(EnvironmentError::Conflict(
+                    "Environment observation changed".into(),
+                ))
+            }
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
+                return Err(EnvironmentError::Invalid(
+                    "Environment observation rejected".into(),
+                ))
+            }
+            status if !status.is_success() => return Err(uncertain()),
+            _ => (),
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| uncertain())? {
+            if chunk.len() > limits::HTTP_JSON_BYTES.saturating_sub(bytes.len()) {
+                return Err(uncertain());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| uncertain())?;
+        let data = envelope["data"].as_str().ok_or_else(uncertain)?;
+        let view: adx_core::environment_lifecycle::EnvironmentLifecycle =
+            serde_json::from_slice(&STANDARD.decode(data).map_err(|_| uncertain())?)
+                .map_err(|_| uncertain())?;
+        if view.environment_id != id || view.tenant_id != tenant {
+            return Err(EnvironmentError::Unavailable(
+                "Environment observation identity mismatch".into(),
+            ));
+        }
+        Ok(view)
+    }
+    async fn retain_volume(
+        &self,
+        tenant: &str,
+        owner: &str,
+        spec: &adx_agent_core::volumes::VolumeSpec,
+        uid: &str,
+    ) -> Result<(), EnvironmentError> {
+        let value = self
+            .volume_request(tenant, owner, Some(spec), Some(uid))
+            .await?;
+        let actual = environment_request::volume_reference(&value, tenant, &spec.id)?;
+        if actual.uid != uid {
+            return Err(EnvironmentError::Conflict(
+                "fixed Volume identity changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn update_snapshot_reference(
         &self,
         tenant: &str,
@@ -645,13 +742,15 @@ impl Environment for HttpEnvironment {
         spec: &adx_agent_core::volumes::VolumeSpec,
     ) -> Result<adx_agent_core::volumes::VolumeRef, EnvironmentError> {
         environment_request::volume_reference(
-            &self.volume_request(tenant, owner, Some(spec)).await?,
+            &self.volume_request(tenant, owner, Some(spec), None).await?,
             tenant,
             &spec.id,
         )
     }
     async fn release_volumes(&self, tenant: &str, owner: &str) -> Result<(), EnvironmentError> {
-        self.volume_request(tenant, owner, None).await.map(|_| ())
+        self.volume_request(tenant, owner, None, None)
+            .await
+            .map(|_| ())
     }
     fn validate_execution(&self, execution: &ExecutionSpec) -> Result<(), EnvironmentError> {
         environment_request::validate_execution(execution)

@@ -120,6 +120,9 @@ pub fn create_input(
         "createTimeoutSeconds":timeout.as_secs().max(1),
         "restartPolicy":{"maxAttempts":3,"initialBackoffSeconds":5,"maxBackoffSeconds":60},
     });
+    if let Some(owner) = &request.allocation_owner {
+        input["allocationOwner"] = json!(owner);
+    }
     if let Some(snapshot_id) = &execution.snapshot_id {
         input["snapshotId"] = json!(snapshot_id);
         if !execution.prefer_golden_snapshot_source {
@@ -188,6 +191,7 @@ pub(crate) fn seed_input(
         return Ok(input.clone());
     }
     let request = CreateEnvironment {
+        allocation_owner: None,
         tenant: tenant.into(),
         id: format!("adx-{id}"),
         execution: seed.execution.clone(),

@@ -191,6 +191,8 @@ async fn scan(
             if matches!(binding.scope.template_ref, TemplateRef::Version(_))
                 && binding.phase == BindingPhase::Active
                 && binding.secondary.is_none()
+                && !activator.paused_rebuild_enabled
+                && !binding.current.observation_retained
             {
                 continue;
             }
@@ -398,6 +400,13 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let fixed = Scope {
+            tenant: "tenant".into(),
+            template: "agent".into(),
+            template_ref: TemplateRef::Version("1".into()),
+            binding_id: "fixed".into(),
+        };
+        state.create_binding(fixed.clone()).await.unwrap();
         let activator = Activator::new(state, Arc::new(UnusedEnvironment));
         let members = vec![ActivatorEndpoint {
             id: "owner".into(),
@@ -428,6 +437,21 @@ mod tests {
                 .iter()
                 .all(|index| *index == expected),
             "an alias event must not scan all bindings"
+        );
+        pending.clear();
+        let interrupted = activator.state.binding(&fixed).await.unwrap().unwrap();
+        activator
+            .state
+            .retain_environment_observation(&interrupted, &interrupted.current.environment_id)
+            .await
+            .unwrap();
+        let enabled = activator.with_paused_rebuild(true);
+        scan(&enabled, "owner", &members, &mut pending, None)
+            .await
+            .unwrap();
+        assert!(
+            pending.contains_key(&fixed),
+            "startup must enroll fixed-version Bindings too"
         );
     }
 }

@@ -14,6 +14,8 @@ pub(crate) struct CreateIdentity<'a> {
     pub(crate) tenant: &'a str,
     pub(crate) request: &'a str,
     pub(crate) environment: &'a str,
+    pub(crate) allocation_owner: Option<&'a str>,
+    pub(crate) cached_absence: bool,
 }
 
 impl Session {
@@ -115,6 +117,23 @@ impl Session {
         if identities.is_empty() {
             return Ok(Vec::new());
         }
+        let transport = self.transport_generation();
+        let mut identities: Vec<_> = identities
+            .iter()
+            .map(|identity| CreateIdentity {
+                tenant: identity.tenant,
+                request: identity.request,
+                environment: identity.environment,
+                allocation_owner: identity.allocation_owner,
+                cached_absence: identity.cached_absence
+                    && identity.allocation_owner.is_none()
+                    && self.cached_create_inspection_absence(
+                        identity.environment,
+                        identity.tenant,
+                        identity.request,
+                    ),
+            })
+            .collect();
         for identity in identities
             .iter()
             .filter(|identity| !identity.request.is_empty())
@@ -122,17 +141,36 @@ impl Session {
             self.create_receipts
                 .remember(self.receipt_hint_key(identity.tenant, identity.request)?);
         }
-        let fields: Vec<_> = identities
-            .iter()
-            .map(|identity| format!("environment:{}", identity.environment))
-            .collect();
         let keys = identities
             .iter()
             .map(|identity| self.receipt_key(identity.tenant, identity.request))
             .collect::<Result<Vec<_>>>()?;
-        let transport::CreateInspectionFacts { control, receipts } =
-            self.store.create_inspection_facts(&fields, &keys).await?;
-        if control.len() != identities.len() + 1 || receipts.len() != identities.len() {
+        let mut facts = self
+            .store
+            .create_inspection_facts(&identities, &keys)
+            .await?;
+        if self.transport_generation() != transport
+            && identities.iter().any(|identity| identity.cached_absence)
+        {
+            for identity in &mut identities {
+                identity.cached_absence = false;
+            }
+            facts = self
+                .store
+                .create_inspection_facts(&identities, &keys)
+                .await?;
+        }
+        let transport::CreateInspectionFacts {
+            control,
+            receipts,
+            retired,
+            observations,
+        } = facts;
+        if control.len() != identities.len() + 1
+            || receipts.len() != identities.len()
+            || retired.len() != identities.len()
+            || observations.len() != identities.len()
+        {
             return Err(Error::Unavailable(
                 "invalid Redis create inspection response".into(),
             ));
@@ -141,21 +179,36 @@ impl Session {
         self.header(&control.next().flatten())?;
         Ok(control
             .zip(receipts)
-            .map(|(environment, receipt)| {
-                if let Some(receipt) = receipt? {
-                    let receipt: StoredEnvironment = decode(&receipt)?;
-                    receipt.validate()?;
-                    return Ok(CreateInspection::Replay(receipt));
-                }
-                let environment = environment
-                    .as_deref()
-                    .map(decode::<StoredEnvironment>)
-                    .transpose()?;
-                if let Some(environment) = &environment {
-                    environment.validate()?;
-                }
-                Ok(CreateInspection::Current(environment))
-            })
+            .zip(retired)
+            .zip(observations)
+            .zip(identities)
+            .map(
+                |((((environment, receipt), retired), observation), identity)| {
+                    if let Some(receipt) = receipt? {
+                        let receipt: StoredEnvironment = decode(&receipt)?;
+                        receipt.validate()?;
+                        return Ok(CreateInspection::Replay(receipt));
+                    }
+                    let environment = environment
+                        .as_deref()
+                        .map(decode::<StoredEnvironment>)
+                        .transpose()?;
+                    if let Some(environment) = &environment {
+                        environment.validate()?;
+                    } else {
+                        if retired?.is_some() {
+                            return Err(Error::Conflict);
+                        }
+                        RedisStore::validate_allocation_observation(
+                            identity.tenant,
+                            identity.environment,
+                            identity.allocation_owner,
+                            observation?.as_deref(),
+                        )?;
+                    }
+                    Ok(CreateInspection::Current(environment))
+                },
+            )
             .collect())
     }
 
@@ -316,6 +369,7 @@ impl Session {
             .map(|request| self.receipt_key(&record.spec.tenant_id, request))
             .collect::<Result<Vec<_>>>()?;
         let next = StoredEnvironment {
+            expiring_checkpoint: None,
             creation_generation: record.assignment.generation,
             creation: Some(match creation {
                 Some(creation) => creation,
@@ -462,11 +516,11 @@ impl Session {
             command.arg(r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return {-1,''} end
                 local function aliases(value)
-                    for i=6,#KEYS do
+                    for i=8,#KEYS do
                         redis.call('SET',KEYS[i],value,'NX','EX',ARGV[5])
                     end
                 end
-                for i=6,#KEYS do
+                for i=8,#KEYS do
                     local receipt = redis.call('GET',KEYS[i])
                     if receipt then
                         aliases(receipt)
@@ -481,8 +535,29 @@ impl Session {
                     return {2,old}
                 end
                 if ARGV[6] == 'conflict' then return {-1,''} end
+                local identity = cjson.decode(ARGV[11])
+                if redis.call('HEXISTS',KEYS[6],identity[2]) ~= 0 then return {-1,''} end
+                if not old then
+                    local raw = redis.call('GET',KEYS[7])
+                    if identity[3] == '' then
+                        if raw then return {-1,''} end
+                    else
+                    local ok, observation = pcall(cjson.decode, raw or '')
+                    if not ok or type(observation) ~= 'table'
+                        or observation.owner ~= identity[3]
+                        or type(observation.view) ~= 'table' then return {-1,''} end
+                    local view = observation.view
+                    if view.tenant_id ~= identity[1] or view.environment_id ~= identity[2]
+                        or (view.availability ~= 'pending' and view.availability ~= 'live' and view.availability ~= 'retiring')
+                        or type(view.generation) ~= 'number' or view.generation < 0 or view.generation >= 18446744073709551616 or view.generation % 1 ~= 0
+                        or type(view.revision) ~= 'number' or view.revision < 0 or view.revision >= 18446744073709551616 or view.revision % 1 ~= 0
+                        or type(view.pause_retention_expired) ~= 'boolean' then return {-1,''} end
+                    local fields = {tenant_id=true,environment_id=true,availability=true,generation=true,revision=true,pause_retention_expired=true}
+                        for field in pairs(view) do if not fields[field] then return {-1,''} end end
+                    end
+                end
                 if ARGV[7] ~= '' and redis.call('HGET',KEYS[1],ARGV[8]) ~= ARGV[7] then return {-1,''} end
-                if ARGV[11] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[11] then return {0,''} end
+                if ARGV[12] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[12] then return {0,''} end
                 local facts = cjson.decode(ARGV[9])
                 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return {0,''} end
                 local family = cjson.decode(ARGV[10])
@@ -492,23 +567,26 @@ impl Session {
                 redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
                 redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[8],14),1)
                 aliases(ARGV[4])
-                local cursor=14
-                for _=1,tonumber(ARGV[13]) do redis.call('HSET',KEYS[4],ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
-                if ARGV[11] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[12]) end
+                local cursor=15
+                for _=1,tonumber(ARGV[14]) do redis.call('HSET',KEYS[4],ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
+                if ARGV[12] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[13]) end
                 for i=cursor,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
                 return {1,ARGV[4]}
-            "#).arg(5 + request_keys.len()).arg(&self.store.key)
+            "#).arg(7 + request_keys.len()).arg(&self.store.key)
                 .arg(format!("{}:artifacts", self.store.key))
                 .arg(format!("{}:business", self.store.key))
                 .arg(self.volumes_key())
                 .arg(self.snapshot_templates_key())
+                .arg(format!("{}:retired-allocations", self.store.key))
+                .arg(self.store.observation_key(&record.spec.id))
                 .arg(&request_keys)
                 .arg(self.epoch.to_string()).arg(&field).arg(old.as_deref().unwrap_or(""))
                 .arg(next_value).arg(CREATE_RECEIPT_TTL.as_secs())
                 .arg(if published { "published" } else if pending_conflict { "conflict" } else { "initial" }).arg(node_session)
                 .arg(format!("node-session:{}", record.assignment.node_id))
                 .arg(counters.argument()?)
-                .arg(encode(&family_write)?);
+                .arg(encode(&family_write)?)
+                .arg(encode(&(&record.spec.tenant_id, &record.spec.id, record.spec.allocation_owner.as_deref().unwrap_or("")))?);
             if let Some(catalog) = &catalog {
                 command
                     .arg(&catalog.header_value)
@@ -588,7 +666,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
-    async fn fresh_publication_uses_absent_facts_and_receipt_replay_still_wins() {
+    async fn paused_rebuild_fresh_publication_uses_absent_facts_and_receipt_replay_still_wins() {
         let redis = transport_test_redis::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
         session.publication_applied(0);
@@ -629,6 +707,23 @@ mod tests {
             hmget_calls(&session.store).await,
             before,
             "fresh publication must not read facts"
+        );
+        session
+            .observe_environment("tenant", "reserved-replay", "owner", 2, false)
+            .await
+            .unwrap();
+        let inspection = session
+            .inspect_create_batch(&[CreateIdentity {
+                tenant: "tenant",
+                request: "request",
+                environment: "reserved-replay",
+                allocation_owner: None,
+                cached_absence: true,
+            }])
+            .await
+            .unwrap();
+        assert!(
+            matches!(inspection.as_slice(), [Ok(CreateInspection::Replay(receipt))] if receipt.spec.id == "fresh")
         );
         // A new name is locally absent, but the original request receipt wins
         // inside Lua before absence/CAS checks. No second identity is created.
@@ -680,7 +775,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
-    async fn central_create_inspection_batches_facts_and_fences_primary_epoch() {
+    async fn paused_rebuild_central_create_inspection_batches_facts_and_fences_primary_epoch() {
         let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
         let store = redis.store().await;
         let session = store.begin(1).await.unwrap();
@@ -695,21 +790,29 @@ mod tests {
                 tenant: "tenant",
                 request: "request-a",
                 environment: "fresh",
+                allocation_owner: None,
+                cached_absence: false,
             },
             CreateIdentity {
                 tenant: "tenant",
                 request: "request-b",
                 environment: "malformed",
+                allocation_owner: None,
+                cached_absence: false,
             },
             CreateIdentity {
                 tenant: "tenant",
                 request: "request-c",
                 environment: "other",
+                allocation_owner: None,
+                cached_absence: false,
             },
             CreateIdentity {
                 tenant: "tenant",
                 request: "wrong-type",
                 environment: "absent",
+                allocation_owner: None,
+                cached_absence: false,
             },
         ];
         let mut command = redis::cmd("HSET");
@@ -749,5 +852,65 @@ mod tests {
             session.inspect_create_batch(&identities).await,
             Err(Error::Conflict)
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn paused_rebuild_create_inspection_rejects_reserved_or_retired_names() {
+        let redis = transport_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        for (id, operation) in [("retired", 2), ("managed", 1)] {
+            session
+                .observe_environment("tenant", id, "owner", operation, true)
+                .await
+                .unwrap();
+            let results = session
+                .inspect_create_batch(&[CreateIdentity {
+                    tenant: "tenant",
+                    request: "",
+                    environment: id,
+                    allocation_owner: None,
+                    cached_absence: true,
+                }])
+                .await
+                .unwrap();
+            assert!(matches!(results.as_slice(), [Err(Error::Conflict)]), "{id}");
+        }
+        for (tenant, owner, valid) in [
+            ("tenant", "owner", true),
+            ("tenant", "wrong", false),
+            ("foreign", "owner", false),
+        ] {
+            let results = session
+                .inspect_create_batch(&[CreateIdentity {
+                    tenant,
+                    request: "",
+                    environment: "managed",
+                    allocation_owner: Some(owner),
+                    cached_absence: true,
+                }])
+                .await
+                .unwrap();
+            assert_eq!(
+                matches!(results.as_slice(), [Ok(CreateInspection::Current(None))]),
+                valid
+            );
+        }
+        let mut command = redis::cmd("SET");
+        command
+            .arg(session.store.observation_key("managed"))
+            .arg("{");
+        session.store.query::<()>(command).await.unwrap();
+        let results = session
+            .inspect_create_batch(&[CreateIdentity {
+                tenant: "tenant",
+                request: "",
+                environment: "managed",
+                allocation_owner: Some("owner"),
+                cached_absence: false,
+            }])
+            .await
+            .unwrap();
+        assert!(results[0].is_err());
     }
 }

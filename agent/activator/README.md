@@ -8,7 +8,7 @@ Agent 的 `CreateEnvironment`/`ExecutionSpec` 在本 crate 的 `environment_requ
 
 Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，首次退避 5 秒、最大退避 60 秒。该策略由 Platform 执行，不增加模板字段，也不在 Binding 中复制参数或策略快照；已存在 Env 的规格不会随 Activator 升级改变。
 
-两种部署共用 `ActivatorConfig`。独立进程将 `redis_url`、`namespace`、`request_timeout_seconds`、`binding_cache`、`registration` 和网络配置放在 `ADX_ACTIVATOR_CONFIG` 指向的 JSON 顶层；嵌入式部署将相同字段放在 `ADX_AGENT_CONFIG` 的 `embedded` 对象中。
+两种部署共用 `ActivatorConfig`。独立进程将 `redis_url`、`namespace`、`request_timeout_seconds`、`binding_cache`、`paused_rebuild_enabled`、`registration` 和网络配置放在 `ADX_ACTIVATOR_CONFIG` 指向的 JSON 顶层；嵌入式部署将相同字段放在 `ADX_AGENT_CONFIG` 的 `embedded` 对象中。
 
 独立进程同时配置自身的 HTTP 监听和连接 API Server 所需的字段，示例见 [local.json](examples/local.json)。入口服务凭据为 `ADX_ACTIVATOR_SERVICE_TOKEN`。`environment_url` 指向 API Server（示例端口 8081 须与其 `listen` 配置一致），`environment_api_key_envs` 将租户映射到保存该租户 Platform API Key 的环境变量名，例如 `{"tenant":"ADX_PLATFORM_TENANT_API_KEY"}`。这里的 Platform API Key 用于 Environment 管理，与最终用户的模型 API Key 无关。凭据内容不写入 JSON；配置了映射时，未配置租户的查询返回 NotFound，创建/删除在提交请求前返回 Unavailable。每项 key 必须属于对应租户，不能使用跨租户管理员 key；现有查询响应不含租户字段，Activator 无法独立验证配置归属。HTTP 明文必须显式允许，否则客户端需要 TLS 和受信任 CA。
 
@@ -229,3 +229,33 @@ HTTP 模式复用线上既有 CREATE 错误协议：409 的 `message` 必须精�
 API Server 在重放 CREATE 成功缓存前校验现有本地 Env 目录，Activator 直接使用已确认的 CREATE 成功响应，不再增加成功后的 GET。该 Activator 行为需要配套 API Server 的成功缓存校验修复；终态 409 后确认原 Env 不存在的 GET 仍保留。
 
 Alias目标变化会先退役原候选；清理完成时同时移除该候选的创建尝试元数据，不改Binding generation。此机制不会改变业务请求对current的解析、主动暂停旧Env或保留休眠状态的既有灰度行为。
+
+## 暂停到期后的按需重建
+
+`paused_rebuild_enabled` 默认 `false`。独立 Activator 将其放在顶层，嵌入式部署放在 `embedded` 内。先同步更新 Coordinator、adxlet、API Server、Gateway 和 Activator，再开启此配置。本次更新会改变 Binding 持久化格式，不支持新旧 Activator 读写端混跑；整体更新时先停止旧读写端，完成组件更新后再启动。普通 Pause/Resume 保持同一个 Environment ID；暂停保留期到期并确认退役后，激活同一个 Binding 会分配新 ID。
+
+```json
+{
+  "embedded": {
+    "redis_url": "redis://127.0.0.1:6379/0",
+    "namespace": "adx-environment-local",
+    "paused_rebuild_enabled": true
+  }
+}
+```
+
+激活先为当前分配保留租户和 owner 隔离的 Platform observation，并以固定 UID 保留 `binding-<generation>` 卷引用。登记意图先写入 Binding，外部写入结果未知时沿原身份补做。开启功能的 Binding 不直接返回成功缓存，显式 resolve 与业务访问都检查权威生命周期；关闭此功能的未登记 Binding 保持原有热缓存路径。`observation_pending` 只允许尚未首次提交的分配预登记，不把存量 Environment 的缺失当作新分配。
+
+关闭配置后，已登记 Binding 及其升级候选继续维护既有 observation 和卷保留引用，直到 Binding 删除时释放；配置关闭只停止自动重建。
+
+Platform 先仲裁 Resume 与到期清理。已接受的 Resume 持有原暂停恢复点直至操作完成；清理先取得准入时，后续 Resume 返回可重试的不可用。Activator 等待 `retiring` 结束，只在 `retired` 且 `pause_retention_expired=true` 时准备 `secondary.purpose=paused_rebuild`。404、缺少快照、普通删除或失败都不授权自动重建。
+
+重建复用 Preparing/Retiring、创建幂等和 Ready 后 CAS 切换。候选固定原版本、参数和卷 UID；固定的启动 Golden 不可用时保留候选等待处理，请求返回未完成，不改用镜像。原 Binding 未固定 Golden 时使用原发布版本的有效镜像和启动配置。新候选直接保持 Running，不走升级候选的立即 Pause 分支。并发请求、超时和进程重启继续同一候选 ID。
+
+配置 `registration` 时，启动、订阅恢复和成员变化的恢复扫描也登记固定版本 Binding，并继续已持久化的重建候选；没有候选的闲置 Binding 不主动重建。省略 registration 时仅由下一次激活登记/续作。迁移存量 Binding 必须在其暂停保留期到期前完成登记；已经失去 Environment 且没有持久 observation 的记录不会推断为已退役，需要运维核查。开启前应预留登记窗口，避免以短 TTL 验证代替存量迁移。
+
+切换后确认旧 Environment 删除，再释放旧分配 observation、卷引用及启动快照引用；删除整个 Binding 时再释放 Binding 卷引用。释放写入短期 fence，阻止迟到的登记重新加入已删除生命周期。仍被 Binding 保留的退休 observation 不依赖 600 秒短回放回执，Coordinator 重启后仍可查询；释放后随回放窗口和后台清理回收。托管 Create 携带 `allocationOwner`，其观察记录必须与租户和 owner 一致，迟到的旧 ID 不可重新占用。
+
+本链路保留在线卷，固定 UID 缺失或改变时明确失败，不创建空卷替代。SFS 卷归档到 OBS、归档状态及恢复接口属于 Issue #120，尚未由本实现提供；本地/组件回归也不证明跨主机 SFS 或 OBS 归档恢复。
+
+暂停恢复点的远端对象和节点缓存分别回收。Deleted 权威发布后，adxlet 主动释放共享暂停快照的节点 cache/staging/index，不依赖缓存超预算驱逐；尚未发布的删除和仍有执行输入 pin 的文件会保留。远端由 Coordinator 按制品引用清理，删除重试保留相同的清理载荷。

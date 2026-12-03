@@ -371,6 +371,51 @@ impl Api {
                 method != "GET",
             );
         }
+        if let Some(id) = path.strip_prefix("/api/environment/v1/environment-observations/") {
+            let result = async {
+                if method != "POST" {
+                    return Err(Status::unimplemented(
+                        "unsupported Environment observation method",
+                    ));
+                }
+                let authorized = std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN")
+                    .ok()
+                    .and_then(|token| adx_agent_core::transport::ServiceAuth::new(&token).ok())
+                    .is_some_and(|auth| {
+                        auth.accepts(header(&request, "x-adx-agent-authorization"))
+                    });
+                if !authorized {
+                    return Err(Status::permission_denied(
+                        "Activator service identity required",
+                    ));
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input {
+                    owner: String,
+                    operation: adx_core::environment_lifecycle::ObservationOperation,
+                    #[serde(default)]
+                    allow_pending: bool,
+                }
+                let value = body(request.into_body(), 65536).await?;
+                let input: Input = serde_json::from_value(value)
+                    .map_err(|_| Status::invalid_argument("invalid Environment observation"))?;
+                let view = self
+                    .environment_service
+                    .observe_environment(
+                        id,
+                        &input.owner,
+                        input.operation,
+                        input.allow_pending,
+                        &caller,
+                    )
+                    .await?;
+                serde_json::to_value(view)
+                    .map_err(|_| Status::internal("Environment observation encoding failed"))
+            }
+            .await;
+            return response(result, &request_id, None, None, true);
+        }
         if let Some(id) = path.strip_prefix("/api/environment/v1/volume-owners/") {
             let result = if method == "DELETE" {
                 self.environment_service

@@ -422,6 +422,12 @@ pub trait Routes: Send + Sync {
 
 #[async_trait]
 pub trait StateSink: Send + Sync {
+    /// Local sinks rely on the controller's serial execution. Distributed sinks
+    /// arbitrate this with durable Resume admission before any checkpoint removal.
+    async fn claim_pause_expiry(&self, _record: &EnvironmentRecord) -> Result<()> {
+        Ok(())
+    }
+
     /// Check a fresh authoritative catalog before discarding a result whose
     /// bounded receipt is gone. Offline/custom sinks cannot revoke ownership.
     async fn has_current_assignment(&self, _record: &EnvironmentRecord) -> Result<bool> {

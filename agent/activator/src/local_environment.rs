@@ -13,6 +13,19 @@ use std::{sync::Arc, time::Duration};
 /// authenticates the caller before passing its tenant to this private interface.
 #[async_trait]
 pub trait EnvironmentApplication: Send + Sync {
+    async fn observe_environment_request(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _owner: &str,
+        _operation: adx_core::environment_lifecycle::ObservationOperation,
+        _allow_pending: bool,
+    ) -> Result<adx_core::environment_lifecycle::EnvironmentLifecycle, EnvironmentError> {
+        Err(EnvironmentError::Unsupported(
+            "Environment observations unavailable".into(),
+        ))
+    }
+
     async fn update_snapshot_reference_request(
         &self,
         _tenant: &str,
@@ -107,6 +120,53 @@ impl LocalEnvironment {
 }
 #[async_trait]
 impl Environment for LocalEnvironment {
+    async fn observe_environment(
+        &self,
+        tenant: &str,
+        id: &str,
+        owner: &str,
+        operation: adx_core::environment_lifecycle::ObservationOperation,
+        allow_pending: bool,
+    ) -> Result<adx_core::environment_lifecycle::EnvironmentLifecycle, EnvironmentError> {
+        tokio::time::timeout(
+            self.timeout,
+            self.application.observe_environment_request(
+                tenant,
+                id,
+                owner,
+                operation,
+                allow_pending,
+            ),
+        )
+        .await
+        .map_err(|_| EnvironmentError::OutcomeUnknown("Environment observation timed out".into()))?
+    }
+    async fn retain_volume(
+        &self,
+        tenant: &str,
+        owner: &str,
+        spec: &adx_agent_core::volumes::VolumeSpec,
+        uid: &str,
+    ) -> Result<(), EnvironmentError> {
+        let mut input = serde_json::to_value(spec)
+            .map_err(|_| EnvironmentError::Invalid("invalid Volume definition".into()))?;
+        input["owner_id"] = json!(owner);
+        input["expected_uid"] = json!(uid);
+        let value = tokio::time::timeout(
+            self.timeout,
+            self.application.ensure_volume_request(tenant, input),
+        )
+        .await
+        .map_err(|_| EnvironmentError::OutcomeUnknown("Volume retain timed out".into()))??;
+        let actual = environment_request::volume_reference(&value, tenant, &spec.id)?;
+        if actual.uid != uid {
+            return Err(EnvironmentError::Conflict(
+                "fixed Volume identity changed".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn update_snapshot_reference(
         &self,
         tenant: &str,

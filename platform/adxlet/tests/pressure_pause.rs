@@ -377,6 +377,7 @@ impl StateSink for Backend {
 
 fn spec(id: &str, action: adx_core::lifecycle::IdleAction) -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

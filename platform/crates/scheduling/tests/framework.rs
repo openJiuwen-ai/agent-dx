@@ -18,6 +18,7 @@ fn weighted(name: &'static str, value: u32, weight: u32) -> WeightedScore {
 }
 fn request() -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

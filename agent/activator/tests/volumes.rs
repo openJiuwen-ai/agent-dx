@@ -14,13 +14,77 @@ use std::{
 #[derive(Default)]
 struct Platform {
     owners: Mutex<BTreeSet<String>>,
+    observations: Mutex<BTreeMap<String, adx_core::environment_lifecycle::EnvironmentLifecycle>>,
     executions: Mutex<BTreeMap<String, EnvironmentObservation>>,
     fail_create: std::sync::atomic::AtomicBool,
     ensure_error: Mutex<Option<EnvironmentError>>,
     ensure_calls: std::sync::atomic::AtomicUsize,
 }
+impl Platform {
+    fn retire(&self, id: &str, pause_retention_expired: bool) {
+        self.executions.lock().unwrap().remove(id);
+        let mut observations = self.observations.lock().unwrap();
+        let view = observations.get_mut(id).unwrap();
+        view.availability = adx_core::environment_lifecycle::Availability::Retired;
+        view.pause_retention_expired = pause_retention_expired;
+    }
+}
 #[async_trait::async_trait]
 impl Environment for Platform {
+    async fn observe_environment(
+        &self,
+        tenant: &str,
+        id: &str,
+        _owner: &str,
+        operation: adx_core::environment_lifecycle::ObservationOperation,
+        allow_pending: bool,
+    ) -> Result<adx_core::environment_lifecycle::EnvironmentLifecycle, EnvironmentError> {
+        use adx_core::environment_lifecycle::{
+            Availability, EnvironmentLifecycle, ObservationOperation,
+        };
+        let executions = self.executions.lock().unwrap();
+        let mut observations = self.observations.lock().unwrap();
+        if !observations.contains_key(id)
+            && operation == ObservationOperation::Retain
+            && (allow_pending || executions.contains_key(id))
+        {
+            observations.insert(
+                id.into(),
+                EnvironmentLifecycle {
+                    tenant_id: tenant.into(),
+                    environment_id: id.into(),
+                    availability: Availability::Pending,
+                    generation: 0,
+                    revision: 0,
+                    pause_retention_expired: false,
+                },
+            );
+        }
+        let mut view = observations
+            .get(id)
+            .cloned()
+            .ok_or(EnvironmentError::NotFound)?;
+        if executions.contains_key(id) {
+            view.availability = Availability::Live;
+        }
+        if operation == ObservationOperation::Release {
+            observations.remove(id);
+        }
+        Ok(view)
+    }
+    async fn retain_volume(
+        &self,
+        _: &str,
+        owner: &str,
+        spec: &VolumeSpec,
+        uid: &str,
+    ) -> Result<(), EnvironmentError> {
+        assert_eq!(spec.id, "workspace-user");
+        assert_eq!(uid, "fixed-uid");
+        self.owners.lock().unwrap().insert(owner.into());
+        Ok(())
+    }
+
     async fn ensure_volume(
         &self,
         _: &str,
@@ -233,10 +297,19 @@ async fn deterministic_volume_refusals_do_not_consume_the_activation_retry_budge
 
 #[tokio::test]
 async fn alias_upgrade_preserves_volume_uid_and_releases_only_the_retired_owner() {
+    alias_upgrade_volume_ownership(false).await;
+}
+
+#[tokio::test]
+async fn disabling_rebuild_before_upgrade_keeps_retention_until_binding_deletion() {
+    alias_upgrade_volume_ownership(true).await;
+}
+
+async fn alias_upgrade_volume_ownership(retained: bool) {
     use adx_agent_core::alias::{AliasConfig, VersionWeight};
     let platform = Arc::new(Platform::default());
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
-    let activator = Activator::new(state.clone(), platform.clone());
+    let activator = Activator::new(state.clone(), platform.clone()).with_paused_rebuild(retained);
     activator
         .publish("tenant", &adx_agent_core::TemplateDraft::from(&template()))
         .await
@@ -267,6 +340,9 @@ async fn alias_upgrade_preserves_volume_uid_and_releases_only_the_retired_owner(
         .await
         .unwrap();
     let original = state.binding(&scope).await.unwrap().unwrap();
+    // A later process may disable reconstruction, but it still owns cleanup
+    // of the persistent retention established by the previous process.
+    let activator = Activator::new(state.clone(), platform.clone());
     assert_eq!(
         original.volumes.get("workspace-user").map(String::as_str),
         Some("fixed-uid")
@@ -292,17 +368,136 @@ async fn alias_upgrade_preserves_volume_uid_and_releases_only_the_retired_owner(
     assert_eq!(switched.volumes, original.volumes);
     assert_eq!(
         platform.owners.lock().unwrap().len(),
-        2,
+        if retained { 3 } else { 2 },
         "new owner must exist before old release"
     );
     activator
         .reconcile_binding(&scope, adx_agent_core::unix_time_millis() + 120_000)
         .await
         .unwrap();
-    assert_eq!(
-        *platform.owners.lock().unwrap(),
-        [switched.current.environment_id].into()
-    );
+    let mut expected = BTreeSet::from([switched.current.environment_id]);
+    if retained {
+        expected.insert(format!("binding-{}", switched.generation));
+    }
+    assert_eq!(*platform.owners.lock().unwrap(), expected);
     activator.delete_binding(&scope).await.unwrap();
     assert!(platform.owners.lock().unwrap().is_empty());
+}
+
+async fn create_workspace_binding(activator: &Activator, scope: &Scope) -> AgentBinding {
+    activator
+        .publish("tenant", &adx_agent_core::TemplateDraft::from(&template()))
+        .await
+        .unwrap();
+    activator
+        .activate_with_parameters(
+            scope,
+            None,
+            unix_time_millis() + 60_000,
+            true,
+            Some(b"user=user"),
+        )
+        .await
+        .unwrap()
+        .binding
+}
+
+#[tokio::test]
+async fn concurrent_expired_binding_access_reuses_volume_and_one_new_allocation() {
+    let platform = Arc::new(Platform::default());
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let a = Activator::new(state.clone(), platform.clone()).with_paused_rebuild(true);
+    let b = Activator::new(state.clone(), platform.clone()).with_paused_rebuild(true);
+    let scope = scope("expired");
+    let original = create_workspace_binding(&a, &scope).await;
+    platform.retire(&original.current.environment_id, true);
+    let (left, right) = tokio::join!(
+        a.activate_with_cache(
+            &scope,
+            Some(&original.generation),
+            unix_time_millis() + 60_000,
+            false
+        ),
+        b.activate_with_cache(
+            &scope,
+            Some(&original.generation),
+            unix_time_millis() + 60_000,
+            false
+        )
+    );
+    let left = left.unwrap().binding;
+    let right = right.unwrap().binding;
+    assert_eq!(left.current.environment_id, right.current.environment_id);
+    assert_ne!(left.current.environment_id, original.current.environment_id);
+    assert_eq!(left.generation, original.generation);
+    assert_eq!(left.current.version, original.current.version);
+    assert_eq!(left.volumes, original.volumes);
+    assert_eq!(platform.executions.lock().unwrap().len(), 1);
+    assert!(!platform
+        .owners
+        .lock()
+        .unwrap()
+        .contains(&original.current.environment_id));
+    a.delete_binding(&scope).await.unwrap();
+    assert!(platform.owners.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn paused_binding_keeps_its_id_and_non_expiry_retirement_is_not_recreated() {
+    let platform = Arc::new(Platform::default());
+    let a = Activator::new(
+        AgentState::new(Arc::new(MemoryRepository::default())),
+        platform.clone(),
+    )
+    .with_paused_rebuild(true);
+    let scope = scope("paused");
+    let original = create_workspace_binding(&a, &scope).await;
+    platform
+        .executions
+        .lock()
+        .unwrap()
+        .get_mut(&original.current.environment_id)
+        .unwrap()
+        .phase = EnvironmentPhase::Paused;
+    let paused = a
+        .activate_with_cache(&scope, None, unix_time_millis() + 60_000, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        paused.binding.current.environment_id,
+        original.current.environment_id
+    );
+    platform.retire(&original.current.environment_id, false);
+    assert!(a
+        .activate_with_cache(&scope, None, unix_time_millis() + 60_000, true)
+        .await
+        .is_err());
+    assert!(platform.executions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn enabling_rebuild_retains_an_existing_bindings_fixed_volume() {
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let platform = Arc::new(Platform::default());
+    let legacy = Activator::new(state.clone(), platform.clone());
+    let scope = scope("enroll-existing");
+    let original = create_workspace_binding(&legacy, &scope).await;
+    assert!(!original.current.observation_retained);
+    let enabled = Activator::new(state.clone(), platform.clone()).with_paused_rebuild(true);
+    assert!(enabled
+        .reconcile_binding(&scope, unix_time_millis() + 60_000)
+        .await
+        .unwrap());
+    let enrolled = state.binding(&scope).await.unwrap().unwrap();
+    assert_eq!(
+        enrolled.current.environment_id,
+        original.current.environment_id
+    );
+    assert_eq!(enrolled.volumes, original.volumes);
+    assert!(enrolled.current.observation_retained);
+    assert!(platform
+        .owners
+        .lock()
+        .unwrap()
+        .contains(&format!("binding-{}", original.generation)));
 }

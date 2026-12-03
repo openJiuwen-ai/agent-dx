@@ -15,6 +15,7 @@ fn alias_identity_is_independent_of_selected_environment() {
         generation: "logical-generation".into(),
         current: EnvironmentRef::new("1".into(), "unrelated-env-one".into()),
         secondary: Some(SecondaryEnv {
+            purpose: Default::default(),
             environment: EnvironmentRef::new("2".into(), "unrelated-env-two".into()),
             intent: SecondaryIntent::Preparing,
         }),
@@ -26,6 +27,7 @@ fn alias_identity_is_independent_of_selected_environment() {
     let secondary = binding.secondary.take().unwrap();
     let old = std::mem::replace(&mut binding.current, secondary.environment);
     binding.secondary = Some(SecondaryEnv {
+        purpose: Default::default(),
         environment: old,
         intent: SecondaryIntent::Retiring,
     });

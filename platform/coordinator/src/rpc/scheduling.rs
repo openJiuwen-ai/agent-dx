@@ -124,7 +124,7 @@ impl Reservation {
         {
             return Err(Error::Conflict);
         }
-        if crate::storage::has_volumes(&self.spec) {
+        if crate::storage::has_volumes(&self.spec) || self.spec.allocation_owner.is_some() {
             return Box::pin(session.reserve_with_request(
                 self.spec.clone(),
                 self.assignment.clone(),
@@ -138,6 +138,7 @@ impl Reservation {
         }
         Ok(PublishedReservation {
             record: StoredEnvironment {
+                expiring_checkpoint: None,
                 creation_generation: self.assignment.generation,
                 creation: Some(CreationSummary::new(&self.request_id)?),
                 last_interruption: None,

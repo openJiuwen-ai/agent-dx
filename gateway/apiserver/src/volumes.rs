@@ -73,6 +73,11 @@ impl EnvironmentService {
                     None => String::new(),
                     _ => return Err(Status::invalid_argument("invalid Volume owner ID")),
                 };
+                let expected_uid = match object.remove("expected_uid") {
+                    Some(Value::String(uid)) if !uid.is_empty() => uid,
+                    None => String::new(),
+                    _ => return Err(Status::invalid_argument("invalid expected Volume UID")),
+                };
                 object.insert("tenant_id".into(), json!(caller.tenant_id));
                 let spec: VolumeSpec = serde_json::from_value(input)
                     .map_err(|_| Status::invalid_argument("invalid Volume definition"))?;
@@ -82,6 +87,7 @@ impl EnvironmentService {
                     .rpc(
                         "apiserver.ensure_volume",
                         client.ensure_volume(trace::inject(pb::EnsureVolumeRequest {
+                            expected_uid,
                             spec: Some(spec.into()),
                             caller: Some(caller.clone()),
                             owner_id,

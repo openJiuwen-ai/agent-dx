@@ -4,6 +4,7 @@ fn placed(id: &str, tenant: &str, labels: &[(&str, &str)]) -> PlacedEnvironment 
     PlacedEnvironment {
         node_id: "n".into(),
         spec: EnvironmentSpec {
+            allocation_owner: None,
             envd: None,
             run_policy: None,
             compatibility: None,

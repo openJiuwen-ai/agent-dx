@@ -203,13 +203,13 @@ async fn shared_storage_alone_does_not_permit_transfer_before_local_rejection() 
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
-async fn deletion_and_expiry_fence_pending_resume() {
+async fn accepted_resume_survives_expiry_but_explicit_deletion_fences_it() {
     let (_rig, session, mut record) = paused_fixture().await;
     session.request_resume("sleep", 1).await.unwrap();
     record.revision += 1;
     record.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(2);
     session.commit(record.clone()).await.unwrap();
-    assert!(session.request_resume("sleep", 2).await.is_err());
+    assert!(session.request_resume("sleep", 2).await.is_ok());
     let replacement = Assignment {
         node_id: "target".into(),
         generation: 2,
@@ -229,12 +229,12 @@ async fn deletion_and_expiry_fence_pending_resume() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        session
-            .reserve_recovery(&record.assignment, replacement, 2)
-            .await,
-        Err(Error::Conflict)
-    );
+    record = session
+        .reserve_recovery(&record.assignment, replacement, 2)
+        .await
+        .unwrap()
+        .result
+        .unwrap();
     record.state = EnvironmentState::Deleted;
     record.revision += 1;
     record.checkpoint = None;
@@ -662,5 +662,186 @@ fn legacy_upgrade_tasks_require_settled_terminal_evidence() {
         legacy["cleaned_canaries"] = serde_json::json!([]);
         assert!(serde_json::from_value::<UpgradeTask>(legacy.clone()).is_err());
         legacy["cleaned_canaries"] = serde_json::json!(["old-probe"]);
+    }
+}
+
+mod paused_rebuild {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires dedicated real Redis"]
+    async fn release_fences_late_enrollment_without_removing_its_gc_deadline() {
+        use adx_core::environment_lifecycle::Availability;
+        let (rig, session, _) = paused_fixture().await;
+        session
+            .observe_environment("tenant", "delayed", "binding-owner", 2, false)
+            .await
+            .unwrap();
+        let client = redis::Client::open(rig.url.clone()).unwrap();
+        let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+        let ttl_before: i64 = redis::cmd("PTTL")
+            .arg("adx:{test}:control:v1:observation:delayed")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let late = session
+            .observe_environment("tenant", "delayed", "binding-owner", 1, true)
+            .await
+            .unwrap();
+        assert_eq!(late.availability, Availability::Retired);
+        assert!(!late.pause_retention_expired);
+        let ttl_after: i64 = redis::cmd("PTTL")
+            .arg("adx:{test}:control:v1:observation:delayed")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(ttl_before > 0 && ttl_after > 0 && ttl_after <= ttl_before);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated real Redis"]
+    async fn retained_expiry_survives_short_receipt_and_fences_old_creation() {
+        use adx_core::environment_lifecycle::Availability;
+        let (rig, session, mut record) = paused_fixture().await;
+        record.revision += 1;
+        record.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(2);
+        session.commit(record.clone()).await.unwrap();
+        let view = session
+            .observe_environment("tenant", "sleep", "binding-owner", 1, false)
+            .await
+            .unwrap();
+        assert_eq!(view.environment_id, "sleep");
+        session.claim_pause_expiry(&record, 2).await.unwrap();
+        let retiring = session
+            .observe_environment("tenant", "sleep", "binding-owner", 0, false)
+            .await
+            .unwrap();
+        assert_eq!(retiring.availability, Availability::Retiring);
+        record
+            .observation
+            .get_or_insert_with(Default::default)
+            .intent = Some(adx_core::observation::OperationIntent::Policy);
+        assert!(matches!(
+            session.request_resume("sleep", 1).await,
+            Err(Error::Unavailable(_))
+        ));
+        record.state = EnvironmentState::Deleted;
+        record.revision += 1;
+        record.checkpoint = None;
+        session.commit(record.clone()).await.unwrap();
+        let client = redis::Client::open(rig.url.clone()).unwrap();
+        let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+        let _: () = redis::cmd("DEL")
+            .arg("adx:{test}:control:v1:deleted:sleep")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        let restarted = rig.store().await.begin(1).await.unwrap();
+        let retired = restarted
+            .observe_environment("tenant", "sleep", "binding-owner", 0, false)
+            .await
+            .unwrap();
+        assert_eq!(retired.availability, Availability::Retired);
+        assert!(retired.pause_retention_expired);
+        assert_eq!(retired.generation, record.assignment.generation);
+        assert!(restarted
+            .observe_environment("other-tenant", "sleep", "binding-owner", 0, false)
+            .await
+            .is_err());
+        assert!(restarted
+            .observe_environment("tenant", "sleep", "wrong-owner", 0, false)
+            .await
+            .is_err());
+        assert!(restarted
+            .reserve(record.spec.clone(), record.assignment.clone())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated real Redis"]
+    async fn accepted_resume_wins_over_expiry_admission() {
+        let (_rig, session, mut record) = paused_fixture().await;
+        record.revision += 1;
+        record.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(2);
+        session.commit(record.clone()).await.unwrap();
+        session.request_resume("sleep", 1).await.unwrap();
+        assert_eq!(
+            session.claim_pause_expiry(&record, 2).await,
+            Err(Error::Conflict)
+        );
+        assert!(session.get("sleep").await.unwrap().resume.is_some());
+        let first = session
+            .get("sleep")
+            .await
+            .unwrap()
+            .resume
+            .unwrap()
+            .operation_id;
+        let resumed = session.request_resume("sleep", 3).await.unwrap();
+        assert_eq!(resumed.resume.as_ref().unwrap().operation_id, first);
+        session
+            .invalidate_node("source", "source-session")
+            .await
+            .unwrap();
+        assert!(session
+            .get("sleep")
+            .await
+            .unwrap()
+            .resume_point(3)
+            .is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated real Redis"]
+    async fn missing_environment_without_observation_does_not_authorize_rebuild() {
+        let (_rig, session, _) = paused_fixture().await;
+        assert_eq!(
+            session
+                .observe_environment("tenant", "unknown", "binding-owner", 1, false)
+                .await,
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            session
+                .observe_environment("tenant", "unknown", "binding-owner", 0, false)
+                .await,
+            Err(Error::NotFound)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires dedicated real Redis"]
+    async fn managed_create_requires_its_exact_retained_observation() {
+        let (rig, session, _) = paused_fixture().await;
+        let mut specification = spec("managed");
+        specification.allocation_owner = Some("binding-owner".into());
+        let assignment = Assignment {
+            environment_id: "managed".into(),
+            node_id: "source".into(),
+            shard_id: 0,
+            generation: 3,
+            devices: vec![],
+        };
+        assert!(session
+            .reserve(specification.clone(), assignment.clone())
+            .await
+            .is_err());
+        session
+            .observe_environment("tenant", "managed", "binding-owner", 1, true)
+            .await
+            .unwrap();
+        let mut wrong = specification.clone();
+        wrong.allocation_owner = Some("other-owner".into());
+        assert!(session.reserve(wrong, assignment.clone()).await.is_err());
+        // A request delayed past observation removal still cannot claim its old identity.
+        let client = redis::Client::open(rig.url.clone()).unwrap();
+        let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+        let _: () = redis::cmd("DEL")
+            .arg("adx:{test}:control:v1:observation:managed")
+            .query_async(&mut connection)
+            .await
+            .unwrap();
+        assert!(session.reserve(specification, assignment).await.is_err());
     }
 }

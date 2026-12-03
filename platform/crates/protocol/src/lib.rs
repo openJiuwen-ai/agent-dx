@@ -39,6 +39,7 @@ impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
             .resources
             .ok_or_else(|| Error::Invalid("resources are required".into()))?;
         let spec = Self {
+            allocation_owner: value.allocation_owner,
             run_policy: value.run_policy.map(TryInto::try_into).transpose()?,
             envd: value.envd.map(Into::into),
             compatibility: value.compatibility.map(Into::into),
@@ -79,6 +80,7 @@ impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
 impl From<adx_core::EnvironmentSpec> for control::EnvironmentSpec {
     fn from(value: adx_core::EnvironmentSpec) -> Self {
         Self {
+            allocation_owner: value.allocation_owner,
             run_policy: value.run_policy.map(Into::into),
             envd: value.envd.map(Into::into),
             compatibility: value.compatibility.map(Into::into),
@@ -154,6 +156,7 @@ mod tests {
     #[test]
     fn environment_spec_round_trip_preserves_units_and_priority() {
         let value = adx_core::EnvironmentSpec {
+            allocation_owner: None,
             run_policy: Some(adx_core::environment_control::RunPolicy {
                 timeout_seconds: 90_000,
                 action: adx_core::environment_control::RunExpiryAction::Pause,

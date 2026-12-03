@@ -293,6 +293,7 @@ async fn embedded_registration_automatically_reconciles_aliases() {
     };
     backend
         .create(&CreateEnvironment {
+            allocation_owner: None,
             id: original.current.environment_id.clone(),
             tenant: "tenant".into(),
             execution: (&template).into(),

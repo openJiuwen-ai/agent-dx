@@ -4,6 +4,7 @@ mod creation;
 pub mod environment_request;
 mod image_resolution;
 pub mod local_environment;
+mod paused_rebuild;
 pub mod reconciliation;
 pub mod server;
 pub mod snapshot_preparation;
@@ -100,6 +101,7 @@ struct Binding {
 const CANDIDATE_PAUSE_TIMEOUT_SECONDS: u64 = 60;
 
 pub struct Activator {
+    paused_rebuild_enabled: bool,
     state: AgentState,
     image_resolver: Option<image_resolution::ImageResolver>,
     environment: Arc<dyn Environment>,
@@ -141,10 +143,16 @@ async fn previous_environment_dormant(
 }
 
 impl Activator {
+    /// Enable demand-driven reconstruction after confirmed pause-retention retirement.
+    pub fn with_paused_rebuild(mut self, enabled: bool) -> Self {
+        self.paused_rebuild_enabled = enabled;
+        self
+    }
     pub fn new(state: AgentState, environment: Arc<dyn Environment>) -> Self {
         Self {
             state,
             image_resolver: None,
+            paused_rebuild_enabled: false,
             environment,
             bindings: Mutex::new(LinkedHashMap::new()),
             cache: CacheSettings::default(),
@@ -201,6 +209,13 @@ impl Activator {
         let Some(existing) = self.state.binding(scope).await? else {
             return Ok(true);
         };
+        let existing = if existing.phase == BindingPhase::Active
+            && (self.paused_rebuild_enabled || existing.current.observation_retained)
+        {
+            self.enroll_allocation(&existing, &existing.current).await?
+        } else {
+            existing
+        };
         let selected = if existing.phase == BindingPhase::Active && existing.secondary.is_none() {
             let version = self.state.selected_version(scope).await?;
             if version == existing.current.version {
@@ -240,6 +255,16 @@ impl Activator {
             )
             .await?;
         let binding = self.settle_snapshot(binding, true, deadline).await?;
+        let binding = if let Some(candidate) = binding
+            .secondary
+            .as_ref()
+            .filter(|s| s.intent == SecondaryIntent::Preparing)
+        {
+            self.enroll_allocation(&binding, &candidate.environment)
+                .await?
+        } else {
+            binding
+        };
         if binding.phase == BindingPhase::Deleting {
             self.delete_binding(scope).await?;
             return Ok(true);
@@ -320,12 +345,13 @@ impl Activator {
                 // restore. Accepted: closing the window would need cross-Environment
                 // coordination, out of scope. The convergence loop self-corrects on the
                 // next pass regardless of which side won the race.
-                if previous_environment_dormant(
-                    &*self.environment,
-                    &binding.scope.tenant,
-                    &binding.current.environment_id,
-                )
-                .await?
+                if secondary.purpose == adx_agent_core::CandidatePurpose::VersionChange
+                    && previous_environment_dormant(
+                        &*self.environment,
+                        &binding.scope.tenant,
+                        &binding.current.environment_id,
+                    )
+                    .await?
                 {
                     let Some(paused) = self
                         .checkpoint_candidate(&binding, &secondary.environment, deadline)
@@ -518,15 +544,24 @@ impl Activator {
         snapshot: &str,
     ) -> Result<AgentBinding> {
         let tenant = &binding.scope.tenant;
+        let fixed_rebuild = binding.secondary.as_ref().is_some_and(|s| {
+            s.purpose == adx_agent_core::CandidatePurpose::PausedRebuild
+                && s.environment.environment_id == target.environment_id
+        });
         for _ in 0..adx_agent_core::limits::CAS_ATTEMPTS {
             let revision = match self.environment.snapshot_revision(tenant, snapshot).await {
                 Ok(revision) => revision,
                 Err(EnvironmentError::NotFound) => {
+                    if fixed_rebuild {
+                        return Err(Error::Conflict(
+                            "fixed startup snapshot is unavailable".into(),
+                        ));
+                    }
                     return self
                         .state
                         .finish_snapshot_decision(binding, &target.environment_id, snapshot, false)
                         .await
-                        .map_err(Into::into)
+                        .map_err(Into::into);
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -576,6 +611,11 @@ impl Activator {
                 Err(EnvironmentError::SnapshotAdmissionStale) => continue,
                 Err(error) => return Err(error.into()),
             };
+            if fixed_rebuild && !acquired {
+                return Err(Error::Conflict(
+                    "fixed startup snapshot admission rejected".into(),
+                ));
+            }
             return self
                 .state
                 .finish_snapshot_decision(binding, &target.environment_id, snapshot, acquired)
@@ -857,7 +897,10 @@ impl Activator {
             {
                 if let Some(binding) = bindings.to_back(&cache_key) {
                     if binding.touched.elapsed() < Duration::from_secs(self.cache.idle_seconds) {
-                        if let Some(target) = &binding.target {
+                        if let Some(target) = binding.target.as_ref().filter(|target| {
+                            !self.paused_rebuild_enabled
+                                && !target.binding.current.observation_retained
+                        }) {
                             if let Some(service) = service {
                                 service.select(&target.service).map_err(Error::Invalid)?;
                             }
@@ -947,6 +990,9 @@ impl Activator {
         };
         let binding = self
             .settle_snapshot(binding, false, deadline_unix_ms)
+            .await?;
+        let binding = self
+            .prepare_demand_target(binding, deadline_unix_ms)
             .await?;
         let scope = &binding.scope;
         if expected_generation.is_some_and(|generation| generation != binding.generation) {
@@ -1061,6 +1107,17 @@ impl Activator {
             self.cleanup_environment(&binding, &secondary.environment)
                 .await?;
         }
+        if self.paused_rebuild_enabled
+            || binding.current.observation_retained
+            || binding
+                .secondary
+                .as_ref()
+                .is_some_and(|s| s.environment.observation_retained)
+        {
+            self.environment
+                .release_volumes(&binding.scope.tenant, &Self::binding_owner(&binding))
+                .await?;
+        }
         self.state.finish_delete(&binding).await?;
         Ok(())
     }
@@ -1090,6 +1147,22 @@ impl Activator {
         self.environment
             .release_volumes(&binding.scope.tenant, &environment.environment_id)
             .await?;
+        if self.paused_rebuild_enabled || environment.observation_retained {
+            match self
+                .environment
+                .observe_environment(
+                    &binding.scope.tenant,
+                    &environment.environment_id,
+                    &Self::binding_owner(binding),
+                    adx_core::environment_lifecycle::ObservationOperation::Release,
+                    false,
+                )
+                .await
+            {
+                Ok(_) | Err(EnvironmentError::NotFound) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
         if let Some(snapshot) = environment
             .snapshot_id
             .as_ref()

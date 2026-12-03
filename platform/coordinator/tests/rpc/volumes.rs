@@ -52,6 +52,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
     };
     let original = api
         .ensure_volume(pb::EnsureVolumeRequest {
+            expected_uid: String::new(),
             owner_id: String::new(),
             spec: Some(spec.clone()),
             caller: caller(),
@@ -62,6 +63,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
     spec.access_mode = pb::VolumeAccessMode::Exclusive as i32;
     let reused = api
         .ensure_volume(pb::EnsureVolumeRequest {
+            expected_uid: String::new(),
             owner_id: String::new(),
             spec: Some(spec.clone()),
             caller: caller(),
@@ -126,6 +128,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
         pb::volume_service_client::VolumeServiceClient::new(channel(address, "node").await);
     assert_eq!(
         node.ensure_volume(pb::EnsureVolumeRequest {
+            expected_uid: String::new(),
             owner_id: String::new(),
             spec: Some(spec),
             caller: caller()

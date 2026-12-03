@@ -83,8 +83,12 @@ pub(super) struct Admission {
     pub(super) stats: Arc<ScheduleStats>,
 }
 
-type AdmissionResult =
-    std::result::Result<(Option<tokio::time::Instant>, Option<create_dispatch::Plan>), Box<Status>>;
+type Admitted = (
+    Option<tokio::time::Instant>,
+    Option<create_dispatch::Plan>,
+    Option<OwnedMutexGuard<()>>,
+);
+type AdmissionResult = std::result::Result<Admitted, Box<Status>>;
 
 /// Protect inspection through first admission; never retain this in pending.
 pub(super) struct Pending {
@@ -129,8 +133,7 @@ impl Inner {
         &self,
         admission: Admission,
         inspection: OwnedMutexGuard<()>,
-    ) -> std::result::Result<(Option<tokio::time::Instant>, Option<create_dispatch::Plan>), Status>
-    {
+    ) -> std::result::Result<Admitted, Status> {
         // Fix the budget before input backpressure and prepare outside State.
         let deadline = tokio::time::Instant::now()
             .checked_add(admission.queue_timeout)
@@ -168,6 +171,7 @@ impl Inner {
 fn admit(state: &mut State, ticket: &Ticket) -> Result<bool> {
     let spec = &ticket.spec;
     if state.scheduler.shards.len() != 1
+        || spec.allocation_owner.is_some()
         || spec.snapshot_id.is_some()
         || crate::storage::has_volumes(spec)
         || state.claims_in_flight.contains_key(&spec.id)
@@ -206,6 +210,7 @@ fn admit(state: &mut State, ticket: &Ticket) -> Result<bool> {
 
 fn fresh_reservation(ticket: &Ticket, assignment: adx_core::Assignment) -> StoredEnvironment {
     StoredEnvironment {
+        expiring_checkpoint: None,
         creation_generation: assignment.generation,
         creation: Some(ticket.creation.clone()),
         last_interruption: None,
@@ -263,6 +268,7 @@ fn resolve(
         return Some(Resolution::Reply(Box::new(Ok((
             Some(ticket.deadline),
             plan,
+            None,
         )))));
     }
     if state.scheduling_deadlines.get(id) != Some(&ticket.deadline)
@@ -274,6 +280,7 @@ fn resolve(
         return Some(Resolution::Reply(Box::new(Ok((
             Some(ticket.deadline),
             None,
+            None,
         )))));
     }
     if ticket.admissible() {
@@ -282,6 +289,7 @@ fn resolve(
     if !state.scheduler.cancel_pending(id) {
         return Some(Resolution::Reply(Box::new(Ok((
             Some(ticket.deadline),
+            None,
             None,
         )))));
     }
@@ -337,7 +345,7 @@ fn collect_ready(
 fn fallback(pending: Tickets) {
     for (_, ticket) in pending.entries {
         let deadline = ticket.deadline;
-        ticket.respond(Ok((Some(deadline), None)));
+        ticket.respond(Ok((Some(deadline), None, None)));
     }
 }
 
@@ -401,13 +409,14 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
                     Ok(()) => admit(&mut state, &ticket),
                     Err(error) => Err(error.clone()),
                 };
-                // Never carry publication ownership into a capacity wait.
-                drop(inspection);
+                // A queued ticket releases publication; fallback returns ownership
+                // so generic admission cannot race observation mutation.
                 match admitted {
                     Ok(true) => {
+                        drop(inspection);
                         pending.insert(ticket);
                     }
-                    Ok(false) => ticket.respond(Ok((None, None))),
+                    Ok(false) => ticket.respond(Ok((None, None, Some(inspection)))),
                     Err(error) => ticket.respond(Err(Box::new(status(error)))),
                 }
             }
