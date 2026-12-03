@@ -162,7 +162,7 @@ For build-image maintenance on networks that cannot reach GitHub,
 The build mounts it temporarily and verifies the same pinned SHA256 before use.
 `ADX_REDIS_SOURCE_ARCHIVE` provides the equivalent option for Redis sources.
 The builder supplies Rust 1.95.0, Go 1.25.5, Redis 7.2.5, musl and EROFS 1.8.10.
-Cargo source configuration remains rsproxy sparse. Host caches under
+Cargo source configuration remains USTC sparse. Host caches under
 `/mnt/paas/build-cache/adx/` use component-specific `*-arm64-rust1950` target
 directories and `go-build/arm64`, separate from AMD64 compiler outputs.
 
@@ -663,7 +663,7 @@ checks Docker, Buildx/BuildKit, the native daemon platform, storage and access
 to the pinned source image; a failed prerequisite stops that job before build
 or push.
 
-`.buildkite/setup-cargo.sh` restores the image's rsproxy sparse source settings in
+`.buildkite/setup-cargo.sh` restores the USTC sparse source settings in
 the persistent ADX Cargo home, including Git dependency caching.
 It exports `CARGO_HOME` from `ADX_CARGO_HOME` inside the build process so image
 profile initialization cannot silently redirect downloads back to `/root/.cargo`.
