@@ -38,6 +38,7 @@ use crate::Node;
 use adx_core::{
     scheduling::{validate_device_assignment, NODE_HOST_UUID_LABEL},
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Result,
+    RuntimeFailureReason,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -360,21 +361,30 @@ impl DeletedReceipt {
 }
 impl StoredEnvironment {
     pub fn failed_collectable(&self, now: u64, retention_seconds: u64) -> bool {
-        self.result
-            .as_ref()
-            .is_some_and(|r| r.state == EnvironmentState::Failed && !r.restart_pending)
-            && !self.recovery.as_ref().is_some_and(|r| r.pending)
+        // A quota termination keeps its record and its name until an explicit
+        // plain delete; automatic GC must never release it.
+        self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && !r
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded)
+        }) && !self.recovery.as_ref().is_some_and(|r| r.pending)
             && self.recovery_point(now).is_none()
             && self
                 .failed_since_unix_seconds
                 .is_some_and(|since| now.saturating_sub(since) >= retention_seconds)
     }
     pub(crate) fn track_failure(&mut self, now: u64) {
-        if self
-            .result
-            .as_ref()
-            .is_some_and(|r| r.state == EnvironmentState::Failed && !r.restart_pending)
-        {
+        if self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && !r
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded)
+        }) {
             self.failed_since_unix_seconds.get_or_insert(now);
         } else {
             self.failed_since_unix_seconds = None;
@@ -647,7 +657,15 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
                 && old
                     .result
                     .as_ref()
-                    .is_none_or(|previous| previous.checkpoint != r.checkpoint)))
+                    .is_none_or(|previous| previous.checkpoint != r.checkpoint)
+                // A quota termination retires a paused record as Failed with
+                // its checkpoint hold released, unlike failures that retain
+                // the checkpoint for their restart policy.
+                && !(r.state == EnvironmentState::Failed
+                    && r.checkpoint.is_none()
+                    && r.failure.as_ref().is_some_and(
+                        |f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded,
+                    ))))
     {
         return Err(Error::Conflict);
     }

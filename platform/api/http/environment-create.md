@@ -153,6 +153,12 @@ open, because the Coordinator may still be starting; the served
 check for `host-path-denylist-v1` in `GET /api/environment/v1/capabilities`.
 Details and error semantics are in the [error contract](error-contract.md#host-path-黑名单准入).
 
+Environments exceeding their workspace quota can be terminated by monitoring
+through the reason-carrying delete (`workspace-quota-termination-v1`); a
+terminated Environment holds its name and blocks recovery until an explicit
+plain delete clears the record. Details are in the
+[error contract](error-contract.md#配额终止与自动恢复).
+
 ## Caller-prepared Local rootfs
 
 Public creation accepts an absolute path on the execution node when it is a

@@ -388,7 +388,7 @@ coordinator_stub![
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     get_environment(GetEnvironmentRequest) -> GetEnvironmentResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
-    retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
 ];
 

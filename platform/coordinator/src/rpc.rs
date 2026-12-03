@@ -2041,7 +2041,7 @@ impl CoordinatorRpc {
 impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
     async fn retire_dormant(
         &self,
-        request: Request<pb::GetEnvironmentRequest>,
+        request: Request<pb::RetireDormantRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
         self.admission()?;
         if self.0.peers.authenticate(&request)? != Principal::ApiServer {

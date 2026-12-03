@@ -209,6 +209,11 @@ impl Operations {
         required_revision: Option<u64>,
     ) -> Result<Value, Status> {
         let OperationInput { body, network } = input;
+        let termination = if kind == Kind::Delete {
+            crate::contract::delete_termination(&body, caller)?
+        } else {
+            None
+        };
         let seconds = number(&body, "timeoutSeconds", 300, 3600)?;
         let name = body
             .get("name")
@@ -269,14 +274,26 @@ impl Operations {
             match clients
                 .rpc(
                     "apiserver.retire_dormant",
-                    coordinator.retire_dormant(trace::inject(pb::GetEnvironmentRequest {
+                    coordinator.retire_dormant(trace::inject(pb::RetireDormantRequest {
                         environment_id: id.into(),
                         caller: Some(caller.clone()),
+                        termination: termination.clone(),
                     })),
                 )
                 .await
             {
                 Ok(deleted) => {
+                    if termination.is_some() {
+                        let record = deleted
+                            .record
+                            .as_ref()
+                            .ok_or_else(|| Status::unavailable("retirement result missing"))?;
+                        validate_termination(record)?;
+                        let value = termination_result(id, record)?;
+                        owner.record = deleted.record;
+                        clients.put_owner(owner).await?;
+                        return Ok(value);
+                    }
                     owner.record = deleted.record;
                     clients.put_owner(owner).await?;
                     return Ok(Value::Null);
@@ -331,6 +348,17 @@ impl Operations {
             && !record.resources_held
         {
             return Ok(Value::Null);
+        }
+        // A quota-terminated record already carries the requested terminal
+        // state; replaying the stop is neither possible nor required.
+        if termination.is_some()
+            && record.state == pb::EnvironmentState::Failed as i32
+            && record
+                .failure
+                .as_ref()
+                .is_some_and(|failure| quota_failure(failure))
+        {
+            return termination_result(id, record);
         }
         // The caller fences every strict stop with the worker generation. Only
         // other lifecycle commands use the gateway's request replay cache.
@@ -396,6 +424,7 @@ impl Operations {
                                 // API Server commands are not Coordinator-primary
                                 // commands; the node fences only Coordinator calls.
                                 coordinator_epoch: 0,
+                                termination: termination.clone(),
                             })),
                         )
                         .await
@@ -487,9 +516,14 @@ impl Operations {
                         .as_ref()
                         .ok_or_else(|| Status::unavailable("operation result missing"))?;
                     authorize(caller, Some(record))?;
+                    let expected_state = if kind == Kind::Delete && termination.is_some() {
+                        pb::EnvironmentState::Failed as i32
+                    } else {
+                        kind.state()
+                    };
                     if result.durability != pb::Durability::Published as i32
                         || record.assignment.as_ref() != Some(&operation.assignment)
-                        || record.state != kind.state()
+                        || record.state != expected_state
                     {
                         return Err(Status::unavailable("operation is not durably confirmed"));
                     }
@@ -499,6 +533,9 @@ impl Operations {
                                 "deleted instance still holds resources",
                             ));
                         }
+                        if termination.is_some() {
+                            validate_termination(record)?;
+                        }
                     } else if record.last_operation.as_ref().is_none_or(|last| {
                         last.id != request_id
                             || last.kind != kind.code()
@@ -507,7 +544,13 @@ impl Operations {
                         return Err(Status::unavailable("operation result version mismatch"));
                     }
                     let value = match kind {
-                        Kind::Delete => Value::Null,
+                        Kind::Delete => {
+                            if termination.is_some() {
+                                termination_result(id, record)?
+                            } else {
+                                Value::Null
+                            }
+                        }
                         Kind::Stop => json!({
                             "environmentId": operation.assignment.environment_id,
                             "generation": operation.assignment.generation,
@@ -687,6 +730,50 @@ fn capture_kind(body: &Value) -> Result<pb::SnapshotKind, Status> {
         Some(Some("golden")) => Ok(pb::SnapshotKind::Golden),
         _ => Err(Status::invalid_argument("invalid snapshot kind")),
     }
+}
+
+fn quota_failure(failure: &pb::RuntimeFailure) -> bool {
+    failure.reason == pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32
+}
+
+/// The terminated delete contract: Failed with the quota failure retained and
+/// every hold released.
+fn validate_termination(record: &pb::EnvironmentRecord) -> Result<(), Status> {
+    if record.state != pb::EnvironmentState::Failed as i32
+        || !record
+            .failure
+            .as_ref()
+            .is_some_and(|failure| quota_failure(failure) && failure.quota.is_some())
+    {
+        return Err(Status::unavailable("terminated record is not Failed"));
+    }
+    Ok(())
+}
+
+fn termination_result(id: &str, record: &pb::EnvironmentRecord) -> Result<Value, Status> {
+    let spec = record
+        .spec
+        .as_ref()
+        .ok_or_else(|| Status::data_loss("environment record returned no spec"))?;
+    let assignment = record
+        .assignment
+        .as_ref()
+        .ok_or_else(|| Status::data_loss("environment record returned no assignment"))?;
+    let failure = record
+        .failure
+        .clone()
+        .ok_or_else(|| Status::data_loss("terminated record returned no failure"))?;
+    let failure: adx_core::RuntimeFailure = failure.try_into().map_err(adx_protocol::status)?;
+    Ok(json!({
+        "environmentId": id,
+        "status": "failed",
+        "failure": failure,
+        "recoveryBlocked": true,
+        "revision": record.revision,
+        "generation": assignment.generation,
+        "nodeId": assignment.node_id,
+        "tenantId": spec.tenant_id,
+    }))
 }
 
 #[cfg(test)]

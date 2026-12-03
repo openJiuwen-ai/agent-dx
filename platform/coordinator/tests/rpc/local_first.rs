@@ -371,6 +371,7 @@ impl Rig {
                 assignment: Some(owner.clone()),
                 caller: caller(),
                 coordinator_epoch: 0,
+                termination: None,
             })
             .await
             .unwrap();
@@ -825,6 +826,7 @@ async fn failed_gc_cleans_node_controller_redis_and_allows_same_name() {
         assignment: Some(assignment.clone()),
         caller: None,
         coordinator_epoch: 0,
+        termination: None,
     };
     let replayed = rig.coordinator_nodes[0]
         .delete_environment(replay.clone())
@@ -838,11 +840,13 @@ async fn failed_gc_cleans_node_controller_redis_and_allows_same_name() {
     for invalid in [
         pb::DeleteEnvironmentRequest {
             failed_revision: Some(failed_fence + 1),
+            termination: None,
             ..replay.clone()
         },
         pb::DeleteEnvironmentRequest {
             failed_revision: None,
             expected_revision: Some(failed_fence),
+            termination: None,
             ..replay.clone()
         },
         {
@@ -850,6 +854,7 @@ async fn failed_gc_cleans_node_controller_redis_and_allows_same_name() {
             changed_assignment.generation += 1;
             pb::DeleteEnvironmentRequest {
                 assignment: Some(changed_assignment),
+                termination: None,
                 ..replay.clone()
             }
         },
@@ -2102,6 +2107,7 @@ async fn existing_terminal_claim_reconciles_a_late_commit_into_scheduler_account
                 assignment,
                 caller: caller(),
                 coordinator_epoch: 0,
+                termination: None,
             })
             .await
         }

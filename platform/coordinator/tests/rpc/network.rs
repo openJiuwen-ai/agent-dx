@@ -391,6 +391,7 @@ async fn create_retries_ready_delivery_and_lost_response_within_original_deadlin
             node_session_id: String::new(),
             failed_revision: None,
             coordinator_epoch: 0,
+            termination: None,
         })
         .await
         .unwrap();

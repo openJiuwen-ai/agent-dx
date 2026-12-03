@@ -689,6 +689,7 @@ impl Sandboxd {
                     reason: RuntimeFailureReason::Missing,
                     exit_code: None,
                     message: "backend execution is absent".into(),
+                    quota: None,
                 }),
             });
         };
@@ -1812,6 +1813,7 @@ fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::
         reason,
         exit_code: Some(result.exit_code),
         message: message.into(),
+        quota: None,
     }
 }
 

@@ -209,7 +209,7 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
             failed.resources_held = false;
             failed.failure = Some(Box::new(adx_core::RuntimeFailure {
                 reason: adx_core::RuntimeFailureReason::DeadlineExceeded,
-                message: message.clone(), exit_code: None, probe_failure: None,
+                message: message.clone(), exit_code: None, probe_failure: None, quota: None,
             }.into()));
             let id = failed.spec.as_ref().unwrap().id.clone();
             self.0.owners.lock().unwrap().get_mut(&id).unwrap().record = Some(failed);
@@ -313,7 +313,7 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
     inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
-    retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
     add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
     remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
     list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,

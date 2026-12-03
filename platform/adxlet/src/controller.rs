@@ -91,6 +91,7 @@ enum Command {
         Option<tokio::time::Instant>,
     ),
     Delete,
+    Terminate(adx_core::RuntimeFailure),
     DeleteAt(u64),
     CollectFailed(u64),
     Sync,
@@ -332,7 +333,16 @@ impl EnvironmentHandle {
             .map_err(|_| Error::Unavailable("environment controller stopped".into()))?
     }
     pub async fn delete(&self) -> Result<OperationResult> {
-        self.submissions.delete(&self.delete_tx).await
+        self.submissions
+            .delete(&self.delete_tx, Command::Delete)
+            .await
+    }
+    /// A quota termination submits the retained failure record alongside the
+    /// delete so the record ends in Failed with the name held.
+    pub async fn terminate(&self, failure: adx_core::RuntimeFailure) -> Result<OperationResult> {
+        self.submissions
+            .delete(&self.delete_tx, Command::Terminate(failure))
+            .await
     }
     /// Revision-fenced cleanup must not delete a later replacement execution.
     pub async fn delete_at_revision(&self, expected_revision: u64) -> Result<OperationResult> {
@@ -938,7 +948,7 @@ impl Controller {
             }
             command => command,
         };
-        let user_delete = matches!(&command, Command::Delete);
+        let user_delete = matches!(&command, Command::Delete | Command::Terminate(_));
         if self.retired {
             if user_delete {
                 self.submissions.reject_delete();
@@ -976,13 +986,13 @@ impl Controller {
             Command::Reload { .. } => "reload",
             Command::Recover(_) => "recover",
             Command::Create(_) | Command::Clone(_, _) => "create",
-            Command::Delete => "delete",
+            Command::Delete | Command::Terminate(_) => "delete",
             Command::DeleteAt(_) => "delete_expired",
             Command::CollectFailed(_) => "collect_failed",
             Command::Sync => "sync",
             _ => unreachable!(),
         };
-        if matches!(&command, Command::Delete) {
+        if matches!(&command, Command::Delete | Command::Terminate(_)) {
             self.operation_intent(adx_core::observation::OperationIntent::User);
         }
         let result = match command {
@@ -1047,12 +1057,13 @@ impl Controller {
                 self.create_deadline = None;
                 result
             }
-            Command::Delete => self.delete(true).await,
+            Command::Delete => self.delete(true, None).await,
+            Command::Terminate(failure) => self.delete(true, Some(failure)).await,
             Command::DeleteAt(revision) => {
                 if self.record.revision != revision {
                     Err(Error::Conflict)
                 } else {
-                    self.delete(false).await
+                    self.delete(false, None).await
                 }
             }
             Command::CollectFailed(revision) => {
@@ -1064,7 +1075,7 @@ impl Controller {
                 } else {
                     // Rejected GC must not mutate a published record at the same revision.
                     self.operation_intent(adx_core::observation::OperationIntent::Policy);
-                    self.delete(false).await
+                    self.delete(false, None).await
                 }
             }
             Command::Sync => self.sync().await,
@@ -1466,6 +1477,7 @@ impl Controller {
                         probe_failure: None,
                         reason: adx_core::RuntimeFailureReason::Missing,
                         exit_code: None,
+                        quota: None,
                         message: if has_source {
                             "paused record not restorable on this node: no checkpoint backend configured"
                         } else {
@@ -1486,7 +1498,7 @@ impl Controller {
             }
             if cp.expired(super::checkpoint::now()?) {
                 self.operation_intent(adx_core::observation::OperationIntent::Policy);
-                return self.delete(false).await;
+                return self.delete(false, None).await;
             }
             // A paused point is not executing. Restore owns complete artifact
             // validation; idle cache verification cannot delay node admission.
@@ -1912,6 +1924,7 @@ impl Controller {
                         message: message.clone(),
                         exit_code: None,
                         probe_failure: None,
+                        quota: None,
                     });
                 }
                 self.cleanup_pending
@@ -2042,7 +2055,11 @@ impl Controller {
         self.release_capacity()
     }
 
-    async fn delete(&mut self, user_delete: bool) -> Result<OperationResult> {
+    async fn delete(
+        &mut self,
+        user_delete: bool,
+        termination: Option<adx_core::RuntimeFailure>,
+    ) -> Result<OperationResult> {
         let services = self.services.clone();
         let intent = self
             .record
@@ -2051,7 +2068,7 @@ impl Controller {
             .and_then(|o| o.intent)
             .unwrap_or(adx_core::observation::OperationIntent::Policy);
         let mut attempt = services.metrics.operation_attempt("delete", intent);
-        let result = self.delete_inner(user_delete).await;
+        let result = self.delete_inner(user_delete, termination).await;
         let cleared = self.clear_operation_intent().await;
         let result = match (result, cleared) {
             (Ok(value), Ok(())) => Ok(value),
@@ -2060,7 +2077,11 @@ impl Controller {
         attempt.finish(&result);
         result
     }
-    async fn delete_inner(&mut self, user_delete: bool) -> Result<OperationResult> {
+    async fn delete_inner(
+        &mut self,
+        user_delete: bool,
+        termination: Option<adx_core::RuntimeFailure>,
+    ) -> Result<OperationResult> {
         if let Err(error) = self.publish_operation_intent().await {
             if user_delete {
                 self.submissions.reject_delete();
@@ -2078,11 +2099,23 @@ impl Controller {
         if self.record.state == EnvironmentState::Deleted {
             return self.replay_or_sync().await;
         }
+        // The same termination replayed after a lost reply re-publishes the
+        // retained record instead of re-running the stop and cleanup.
+        if self.record.state == EnvironmentState::Failed
+            && termination
+                .as_ref()
+                .is_some_and(|failure| self.record.failure.as_ref() == Some(failure))
+        {
+            return self.replay_or_sync().await;
+        }
         self.record.last_operation = None;
         if self.record.state != EnvironmentState::Deleting {
             self.transition(Event::Delete)?;
         }
         if let Err(error) = self.cleanup().await {
+            if let Some(failure) = termination {
+                self.record.failure = Some(failure);
+            }
             self.transition(Event::Fail)?;
             return match self.sync().await {
                 Ok(_) => Err(error),
@@ -2096,7 +2129,16 @@ impl Controller {
         }
         self.record.snapshot_source = None;
         self.record.runtime.ip = None;
-        self.transition(Event::Removed)?;
+        if let Some(failure) = termination {
+            // A quota termination ends in Failed with the failure record kept:
+            // the name is not released, so same-name create stays 409 and the
+            // automatic recovery gate stays closed until a plain delete clears
+            // the record.
+            self.record.failure = Some(failure);
+            self.transition(Event::Fail)?;
+        } else {
+            self.transition(Event::Removed)?;
+        }
         self.sync().await
     }
 

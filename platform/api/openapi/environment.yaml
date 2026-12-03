@@ -270,7 +270,7 @@ paths:
                   capabilities:
                     type: array
                     items: {type: string}
-              example: {capabilities: [workload-probes-v1, host-path-denylist-v1, host-path-lookup-v1]}
+              example: {capabilities: [workload-probes-v1, host-path-denylist-v1, host-path-lookup-v1, workspace-quota-termination-v1]}
         default: {$ref: "#/components/responses/Error"}
   /global-scheduler/resources:
     get:
@@ -500,16 +500,33 @@ paths:
       tags: [Environments]
       operationId: deleteEnvironment
       summary: Delete a Environment
+      description: |
+        Without a body this is the plain delete: the record and its name are
+        released. With a termination body (administrator only) the Environment
+        is stopped and ends in Failed with the quota failure retained: the
+        record and its name stay held, same-name create keeps answering 409 and
+        every automatic recovery path stays closed until a later plain delete
+        clears the record. A replay against an already quota-terminated record
+        returns the retained record without repeating the stop.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/QuotaTerminationRequest"}
       responses:
         "200":
-          description: Delete result in the standard envelope.
+          description: >-
+            Plain delete returns an empty data value; a quota termination
+            returns the retained Failed record.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Envelope"
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - $ref: "#/components/schemas/TerminationEnvelopeData"
         "4XX":
           $ref: "#/components/responses/Error"
         default:
@@ -598,6 +615,8 @@ paths:
         traffic-triggered demands share one durable restore intent. A valid,
         unexpired checkpoint is required; local-only points require the owning node.
         Health, metrics and passive subscriptions do not trigger resume.
+        A quota-terminated Failed Environment answers 409 CONFLICT with the
+        retained failure reason until an explicit plain delete clears it.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - $ref: "#/components/parameters/ResumeOperationId"
@@ -1644,6 +1663,12 @@ components:
         revision: {type: integer, format: int64}
         restart_attempts: {type: integer, minimum: 0}
         restart_pending: {type: boolean}
+        recovery_blocked:
+          type: boolean
+          description: >-
+            True when automatic recovery of this Failed Environment is blocked
+            by a quota termination; the record and its name are held until an
+            explicit plain delete clears it.
         env_vars:
           type: object
           additionalProperties: {type: string}
@@ -1700,10 +1725,24 @@ components:
       additionalProperties: false
       required: [reason, exit_code, message]
       properties:
-        reason: {type: string, enum: [OomKilled, Exited, RuntimeStopped, Missing, ProbeFailed, DeadlineExceeded]}
+        reason: {type: string, enum: [OomKilled, Exited, RuntimeStopped, Missing, ProbeFailed, DeadlineExceeded, WorkspaceQuotaExceeded]}
         exit_code: {type: [integer, "null"], format: int32}
         message: {type: string}
         probe_failure: {$ref: "#/components/schemas/ProbeFailure"}
+        quota:
+          description: >-
+            Quota evidence retained verbatim from the termination request;
+            present exactly when reason is WorkspaceQuotaExceeded.
+          $ref: "#/components/schemas/WorkspaceQuotaEvidence"
+    WorkspaceQuotaEvidence:
+      type: object
+      additionalProperties: false
+      required: [host_path, quota_bytes, usage_bytes, sampled_at_unix_millis]
+      properties:
+        host_path: {type: string, description: Canonical absolute workspace directory}
+        quota_bytes: {type: integer, format: int64, minimum: 0}
+        usage_bytes: {type: integer, format: int64, minimum: 0}
+        sampled_at_unix_millis: {type: integer, format: int64, minimum: 1}
     RetentionPolicy:
       description: Finite retention starts after publication; forever retains the point until deletion or replacement.
       oneOf:
@@ -1766,6 +1805,38 @@ components:
         resourcesHeld: {type: boolean, const: false}
       examples:
         - {environmentId: env-a, generation: 7, requestId: stop-a, state: deleted, resourcesHeld: false}
+    QuotaTerminationRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason: {type: string, const: WorkspaceQuotaExceeded}
+        message:
+          type: string
+          maxLength: 256
+          description: Bounded public text retained verbatim in the failure record.
+        timeoutSeconds:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 3600
+          default: 300
+          description: Stop and exit-confirmation budget for the terminated execution.
+        quota:
+          description: Required exactly for reason WorkspaceQuotaExceeded and rejected otherwise; retained verbatim in the failure record.
+          $ref: "#/components/schemas/WorkspaceQuotaEvidence"
+    TerminationResult:
+      type: object
+      required: [environmentId, status, failure, recoveryBlocked, revision, generation, nodeId, tenantId]
+      properties:
+        environmentId: {type: string}
+        status: {type: string, const: failed}
+        failure: {$ref: "#/components/schemas/EnvironmentFailure"}
+        recoveryBlocked: {type: boolean, const: true}
+        revision: {type: integer, format: int64}
+        generation: {type: integer, format: int64}
+        nodeId: {type: string}
+        tenantId: {type: string}
     PauseResult:
       type: object
       required: [environmentId, snapshotId, size, state, expiresAt]
@@ -1839,6 +1910,19 @@ components:
       $ref: "#/components/schemas/EncodedResumeResult"
     SuccessEnvelopeData:
       $ref: "#/components/schemas/EncodedSuccessResult"
+    TerminationEnvelopeData:
+      $ref: "#/components/schemas/EncodedTerminationResult"
+    EncodedTerminationResult:
+      type: object
+      properties:
+        data:
+          description: Empty for a plain delete; the retained Failed record for a quota termination.
+          oneOf:
+            - type: "null"
+            - type: string
+              contentEncoding: base64
+              contentMediaType: application/json
+              contentSchema: {$ref: "#/components/schemas/TerminationResult"}
     CreateSnapshotEnvelopeData:
       $ref: "#/components/schemas/EncodedCreateSnapshotResult"
     SnapshotListEnvelopeData:

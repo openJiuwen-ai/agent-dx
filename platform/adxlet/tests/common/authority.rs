@@ -194,7 +194,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
     }
     async fn retire_dormant(
         &self,
-        _: Request<pb::GetEnvironmentRequest>,
+        _: Request<pb::RetireDormantRequest>,
     ) -> Result<Response<pb::EnvironmentResult>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }

@@ -3821,6 +3821,7 @@ async fn reload_uncertain_cleanup_does_not_hide_independent_oom() {
         exit_code: Some(137),
         message: "backend confirmed OOM".into(),
         probe_failure: None,
+        quota: None,
     });
     *backend.fail_remove.lock().unwrap() = false;
     handle.tick().await.unwrap();
@@ -3859,6 +3860,7 @@ async fn intended_removal_with_late_exit_is_not_runtime_interruption() {
         exit_code: Some(137),
         message: "runtime stopped by requested removal".into(),
         probe_failure: None,
+        quota: None,
     });
     handle.tick().await.unwrap();
     let records = backend.committed_records.lock().unwrap();
