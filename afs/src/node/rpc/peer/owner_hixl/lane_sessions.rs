@@ -20,6 +20,10 @@ pub(super) struct LaneSessions {
 
 type Wire = Arc<HomeSession>;
 
+// Per Home: make progress past a slow lane without sending a cold grant for
+// every device at once. Foreground demand can still negotiate other lanes.
+const MAX_PREWARM_LANES: usize = 2;
+
 impl LaneSessions {
     pub(super) fn is_idle(&self) -> bool {
         self.wires.iter().all(|wire| {
@@ -116,27 +120,41 @@ impl OwnerHixlReader {
         if pool.unsupported(&access.home_session_id) {
             return Ok(false);
         }
-        let mut all_ready = true;
-        for (lane, wire) in lanes.wires.iter().enumerate() {
-            let current = tokio::time::timeout(remaining(deadline)?, wire.lock())
-                .await
-                .map_err(|_| admission_timeout())?;
-            match self
-                .lane_session(current, lane, home, client, access, deadline)
-                .await
-            {
+        let warm_lane = |lane: usize| async move {
+            let result = async {
+                let current = tokio::time::timeout(remaining(deadline)?, lanes.wires[lane].lock())
+                    .await
+                    .map_err(|_| admission_timeout())?;
+                self.lane_session(current, lane, home, client, access, deadline)
+                    .await
+            }
+            .await;
+            (lane, result)
+        };
+        let mut queued = 0..lanes.wires.len();
+        let mut active = FuturesUnordered::new();
+        active.extend(queued.by_ref().take(MAX_PREWARM_LANES).map(&warm_lane));
+        let mut supported = true;
+        let mut first_error = None;
+        while let Some((lane, result)) = active.next().await {
+            match result {
                 Ok(Some(_)) => (),
                 Ok(None) => {
                     pool.remember_unsupported(&access.home_session_id);
-                    return Ok(false);
+                    supported = false;
                 }
                 Err(error) => {
-                    all_ready = false;
                     afs_logging::warn!("ownerfs.hixl_lane_prewarm_failed"; "lane" => lane, "error" => error.to_string());
+                    first_error.get_or_insert(error);
                 }
             }
+            // A submitted negotiation may already own a Home grant or a native
+            // connect. Stop submitting on refusal, but always finish those in flight.
+            if supported && let Some(next) = queued.next() {
+                active.push(warm_lane(next));
+            }
         }
-        Ok(all_ready)
+        first_error.map_or(Ok(supported), Err)
     }
 
     pub(super) async fn acquire_lane_read(

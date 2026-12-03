@@ -298,9 +298,9 @@ impl OwnerHixlReader {
         Some(pool)
     }
 
-    /// Negotiates and connects one session of `home` in the background, so
-    /// the first window fetch does not pay the native connect. The connection
-    /// outlives the session: a later renegotiation only exchanges identities.
+    /// Prepares one pooled session, or the shared read lanes, in the background.
+    /// A native connection outlives its session: a later renegotiation only
+    /// exchanges identities.
     /// Failures are logged and left to the read path, which retries on demand.
     fn warm(
         self: &Arc<Self>,
