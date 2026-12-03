@@ -257,6 +257,30 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
 }
 
 #[test]
+fn termination_rejects_non_quota_reasons_and_missing_evidence() {
+    let quota = control::WorkspaceQuota {
+        host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+        quota_bytes: 1,
+        usage_bytes: 2,
+        sampled_at_unix_millis: 3,
+    };
+    let termination = control::Termination {
+        reason: control::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
+        message: "terminated".into(),
+        quota: Some(quota.clone()),
+    };
+    assert!(adx_core::RuntimeFailure::try_from(termination.clone()).is_ok());
+
+    let mut oom = termination.clone();
+    oom.reason = control::termination::TerminationReason::Unspecified as i32;
+    assert!(adx_core::RuntimeFailure::try_from(oom).is_err());
+
+    let mut missing = termination;
+    missing.quota = None;
+    assert!(adx_core::RuntimeFailure::try_from(missing).is_err());
+}
+
+#[test]
 fn workspace_quota_failure_roundtrips_with_its_evidence() {
     let failure = adx_core::RuntimeFailure {
         probe_failure: None,

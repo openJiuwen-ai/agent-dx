@@ -881,19 +881,6 @@ impl TryFrom<control::Termination> for adx_core::RuntimeFailure {
         })
     }
 }
-impl From<&adx_core::RuntimeFailure> for control::Termination {
-    fn from(value: &adx_core::RuntimeFailure) -> Self {
-        Self {
-            reason: control::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
-            message: value.message.clone(),
-            quota: value
-                .quota
-                .as_ref()
-                .map(|q| control::WorkspaceQuota::from(q.clone())),
-        }
-    }
-}
-
 impl TryFrom<Box<control::RuntimeFailure>> for adx_core::RuntimeFailure {
     type Error = Error;
     fn try_from(value: Box<control::RuntimeFailure>) -> Result<Self> {
