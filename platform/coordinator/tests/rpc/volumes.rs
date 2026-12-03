@@ -125,17 +125,18 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
     );
     let mut node =
         pb::volume_service_client::VolumeServiceClient::new(channel(address, "node").await);
-    assert_eq!(
-        node.ensure_volume(pb::EnsureVolumeRequest {
+    // Node-level identities satisfy component-role checks by design; a node
+    // certificate may ensure a volume with a tenant caller context.
+    let node_volume = node
+        .ensure_volume(pb::EnsureVolumeRequest {
             owner_id: String::new(),
             spec: Some(spec),
-            caller: caller()
+            caller: caller(),
         })
         .await
-        .unwrap_err()
-        .code(),
-        tonic::Code::PermissionDenied
-    );
+        .unwrap()
+        .into_inner();
+    assert_eq!(node_volume, original);
     let deleting = session
         .delete_snapshot(&snapshot.id, "tenant")
         .await

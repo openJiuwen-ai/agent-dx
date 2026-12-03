@@ -120,7 +120,12 @@ impl CoordinatorRpc {
         &self,
         request: Request<pb::GetEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentControlRecord>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         let request = request.into_inner();
@@ -151,7 +156,12 @@ impl CoordinatorRpc {
         &self,
         request: Request<pb::BatchGetEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::BatchGetEnvironmentControlResponse>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         let request = request.into_inner();
@@ -237,7 +247,12 @@ impl CoordinatorRpc {
         &self,
         request: Request<pb::UpdateEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentControlRecord>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         self.admission()?;

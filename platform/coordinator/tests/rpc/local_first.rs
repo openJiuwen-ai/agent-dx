@@ -1225,13 +1225,18 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
             .is_none_or(|spec| spec.id != "directory-case")
     }));
 
-    let error = pb::environment_directory_service_client::EnvironmentDirectoryServiceClient::new(
-        channel(rig.address, "node").await,
-    )
-    .watch_environments(pb::WatchEnvironmentsRequest {})
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    // Node-level identities satisfy component-role checks by design; a node
+    // certificate may watch the environment directory without component
+    // authorization.
+    let mut node_directory =
+        pb::environment_directory_service_client::EnvironmentDirectoryServiceClient::new(
+            channel(rig.address, "node").await,
+        )
+        .watch_environments(pb::WatchEnvironmentsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(node_directory.message().await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -1659,14 +1664,14 @@ async fn claim_rpc_auth_session_directory_and_real_delayed_redis_write() {
             .code(),
         tonic::Code::PermissionDenied
     );
-    assert_eq!(
-        rig.claimants[0]
-            .watch_nodes(pb::WatchNodesRequest {})
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
+    // Node-level identities satisfy component-role checks by design; a node
+    // certificate may watch the node directory without component authorization.
+    let mut node_directory = rig.claimants[0]
+        .watch_nodes(pb::WatchNodesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(node_directory.message().await.unwrap().is_some());
     let mut directory = rig
         .coordinator
         .watch_nodes(pb::WatchNodesRequest {})

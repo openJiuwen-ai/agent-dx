@@ -2407,11 +2407,14 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let snapshot_service = pb::snapshot_service_server::SnapshotServiceServer::new(rpc.clone());
+    let coordinator_service = pb::coordinator_service_server::CoordinatorServiceServer::new(rpc);
     let servers = Servers(vec![tokio::spawn(async move {
         Server::builder()
             .tls_config(server_tls("coordinator"))
             .unwrap()
-            .add_service(pb::snapshot_service_server::SnapshotServiceServer::new(rpc))
+            .add_service(snapshot_service)
+            .add_service(coordinator_service)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
             .unwrap();
@@ -2451,6 +2454,91 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
         ingress.get_snapshot(get).await.unwrap_err().code(),
         tonic::Code::PermissionDenied
     );
+    // A shared node certificate is also used by the API Server. Register a
+    // source-node session, then verify both request shapes: frontend (caller +
+    // empty node session) is allowed, source-node (session + no caller) keeps
+    // the foreign-source denial.
+    let mut node_coordinator = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(address, "node").await,
+    );
+    let mut register = pb::RegisterNodeRequest {
+        pressure: None,
+        pressure_disposition: Default::default(),
+        checkpoint_scopes: vec![],
+        storage_mounts: Default::default(),
+        runtime_classes: vec!["runsc".into()],
+        session_id: "boot-1".into(),
+        heartbeat_sequence: 1,
+        reconciling: true,
+        node_id: "node".into(),
+        node_address: "127.0.0.1:1".into(),
+        proxy_address: "127.0.0.1:2".into(),
+        capacity: Some(spec("i").resources.into()),
+        accepting_allocations: false,
+        labels: Default::default(),
+        devices: vec![],
+    };
+    node_coordinator
+        .register_node(register.clone())
+        .await
+        .unwrap();
+    node_coordinator
+        .inspect_node(pb::InspectNodeRequest {
+            node_id: "node".into(),
+            session_id: "boot-1".into(),
+        })
+        .await
+        .unwrap();
+    register.heartbeat_sequence += 1;
+    register.reconciling = false;
+    register.accepting_allocations = true;
+    node_coordinator.register_node(register).await.unwrap();
+    let mut node =
+        pb::snapshot_service_client::SnapshotServiceClient::new(channel(address, "node").await);
+
+    // API Server shape via the shared node certificate.
+    assert_eq!(
+        node.get_snapshot(pb::GetSnapshotRequest {
+            node_session_id: String::new(),
+            id: snapshot.id.clone(),
+            caller: caller(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id,
+        snapshot.id
+    );
+
+    // Source-node shape: a registered node still cannot read a foreign source.
+    let mut foreign_source = snapshot.clone();
+    foreign_source.id = "snapshot-other-node".into();
+    foreign_source.source_node_id = "other".into();
+    // Use a separate tenant so this fixture never enters the catalog asserted
+    // later in this test.
+    foreign_source.template.tenant_id = "other-tenant".into();
+    session
+        .publish_snapshot(foreign_source.clone())
+        .await
+        .unwrap();
+    let denied = node
+        .get_snapshot(pb::GetSnapshotRequest {
+            node_session_id: "boot-1".into(),
+            id: foreign_source.id.clone(),
+            caller: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    assert!(
+        denied.message().contains("snapshot source node mismatch"),
+        "unexpected denial: {}",
+        denied.message()
+    );
+    session
+        .delete_snapshot(&foreign_source.id, "other-tenant")
+        .await
+        .unwrap();
     assert_eq!(
         client
             .publish_snapshot(pb::PublishSnapshotRequest {

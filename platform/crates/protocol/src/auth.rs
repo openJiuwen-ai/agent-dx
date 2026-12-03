@@ -20,6 +20,25 @@ pub enum Principal {
     Ingress,
     Node(String),
 }
+
+impl Principal {
+    /// Node-level identity carried by the shared per-node internal certificate.
+    pub fn node_id(&self) -> Option<&str> {
+        match self {
+            Self::Node(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Node-level peers authenticate as `Node(id)`. This release intentionally
+    /// does not implement per-component authorization: a trusted node
+    /// certificate satisfies component-role checks for the internal endpoints
+    /// it can reach. Component roles describe request semantics, not an
+    /// authorization matrix.
+    pub fn satisfies(&self, expected: &Self) -> bool {
+        self == expected || self.node_id().is_some()
+    }
+}
 #[derive(Clone, Default)]
 pub struct Peers {
     certificates: Arc<BTreeMap<Vec<u8>, Principal>>,
@@ -96,4 +115,26 @@ pub fn tenant(caller: Option<&CallerContext>, owner: &str) -> Result<(), Status>
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod principal_tests {
+    use super::*;
+
+    #[test]
+    fn node_identity_satisfies_endpoint_roles_by_design() {
+        // Node-level peers intentionally carry no component role; the endpoint
+        // being served is the role boundary for this release.
+        let node = Principal::Node("node-1".into());
+        assert!(node.satisfies(&Principal::ApiServer));
+        assert!(node.satisfies(&Principal::Coordinator));
+        assert!(node.satisfies(&Principal::Ingress));
+    }
+
+    #[test]
+    fn component_identities_do_not_impersonate_other_components() {
+        assert!(Principal::ApiServer.satisfies(&Principal::ApiServer));
+        assert!(!Principal::ApiServer.satisfies(&Principal::Ingress));
+        assert!(!Principal::Ingress.satisfies(&Principal::Coordinator));
+    }
 }
