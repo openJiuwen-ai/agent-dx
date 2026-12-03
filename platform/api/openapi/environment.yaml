@@ -236,7 +236,7 @@ paths:
         required: true
         schema:
           type: string
-          pattern: '^/[^*/[:cntrl:]]+$'
+          pattern: '^/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+(?:/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+)*$'
         description: Canonical absolute directory exactly as recorded.
       responses:
         '204':
@@ -2089,7 +2089,7 @@ components:
         path:
           type: string
           description: Canonical absolute directory; wildcards, `/`, traversal and control characters are rejected.
-          pattern: '^/[^*/[:cntrl:]]+$'
+          pattern: '^/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+(?:/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+)*$'
           maxLength: 4096
         reason:
           type: string
@@ -2156,7 +2156,6 @@ components:
           reason: workspace quota exceeded
           comment: ops ticket-123
           createdAtUnixMillis: 1767168000000
-        nextPageToken: ''
         revision: 8
     TenantKeyList:
       type: object
