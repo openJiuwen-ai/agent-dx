@@ -40,7 +40,7 @@
 - Documentation describes the checked-in implementation. A behavior, API, configuration, component, deployment mode or test is not documented as available until its implementation and required validation exist.
 - Any change to public behavior or architecture updates the affected README, API/error contract, configuration examples, deployment/use instructions and architecture material in the same change. Delete stale text instead of preserving historical behavior in current-state documents; keep history in migration reports and label future work explicitly in roadmaps.
 - Code names, paths, defaults, environment variables, ports, process roles and package names in documentation must match source and generated configuration exactly. Examples must remain executable and must not imply a stronger validation boundary than the recorded evidence.
-- When architecture Markdown changes, regenerate its HTML with `python3 build/docs/render_architecture.py`. Before completion run `python3 build/docs/check.py`, inspect the resulting errors, and run `git diff --check`.
+- When architecture Markdown changes, regenerate its HTML with `python3 build/docs/render_architecture.py`. Before completion install `build/docs/requirements.txt` in the selected Python environment and run `make docs-check PYTHON=<python>`, which includes strict OpenAPI YAML duplicate-key validation, contract tests and documentation checks. Inspect the resulting errors and run `git diff --check`.
 - Report verification evidence and material gaps together with the change. Local unit/component tests must not be presented as standalone, multi-VM, Kubernetes or full end-to-end proof.
 
 ## Commits
