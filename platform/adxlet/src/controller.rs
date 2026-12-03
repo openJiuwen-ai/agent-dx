@@ -2100,11 +2100,16 @@ impl Controller {
             return self.replay_or_sync().await;
         }
         // The same termination replayed after a lost reply re-publishes the
-        // retained record instead of re-running the stop and cleanup.
+        // retained record only after cleanup completed. A previous cleanup may
+        // have failed after the failure record was published; in that case
+        // retry cleanup instead of acknowledging resources_held or a retained
+        // checkpoint as a completed termination.
         if self.record.state == EnvironmentState::Failed
             && termination
                 .as_ref()
                 .is_some_and(|failure| self.record.failure.as_ref() == Some(failure))
+            && !self.record.resources_held
+            && self.record.checkpoint.is_none()
         {
             return self.replay_or_sync().await;
         }

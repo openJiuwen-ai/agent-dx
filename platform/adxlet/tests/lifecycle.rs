@@ -1984,6 +1984,37 @@ async fn quota_termination_replay_is_idempotent() {
 }
 
 #[tokio::test]
+async fn quota_termination_retries_cleanup_after_a_failed_attempt() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps);
+    let environment = node
+        .environment(spec("quota-cleanup"), assignment("quota-cleanup"))
+        .unwrap();
+    environment.create().await.unwrap();
+
+    deps.fail_cleanup
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = environment.terminate(quota_failure()).await.unwrap_err();
+    assert_eq!(adx_protocol::status(error).code(), tonic::Code::Unavailable);
+
+    // The failure record is published but the hold is still retained: a replay
+    // must retry cleanup instead of acknowledging the termination.
+    let interim = environment.sync().await.unwrap().record;
+    assert_eq!(interim.state, EnvironmentState::Failed);
+    assert_eq!(interim.failure.as_ref(), Some(&quota_failure()));
+    assert!(interim.resources_held);
+    assert_ne!(node.used(), Resources::default());
+
+    deps.fail_cleanup
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let retried = environment.terminate(quota_failure()).await.unwrap();
+    assert_eq!(retried.record.state, EnvironmentState::Failed);
+    assert!(!retried.record.resources_held);
+    assert_eq!(retried.record.failure.as_ref(), Some(&quota_failure()));
+    assert_eq!(node.used(), Resources::default());
+}
+
+#[tokio::test]
 async fn quota_termination_never_schedules_a_restart() {
     let deps = Dependencies::new(false);
     let node = node(&deps);
