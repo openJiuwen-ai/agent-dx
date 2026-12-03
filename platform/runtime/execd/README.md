@@ -30,7 +30,10 @@ not have fixed ADX request schemas.
 `process.wait` reports an expired wait deadline as HTTP 200 with `status=running`
 and `error_code=WAIT_TIMEOUT`; it does not stop the command. `process.kill`
 returns HTTP 200 with `killed=false` for a missing or already exited command.
-An actual signal failure remains an error.
+An actual signal failure remains an error. `process.send_stdin` requires the
+tracked process to be running, even while its output is still being collected.
+Writes and EOF are serialized per command; a blocked stdin pipe does not hold
+the command-registry lock or prevent other commands from being queried or killed.
 
 Recoverable commands use one execution budget for the tracked process and
 stdout/stderr capture. With a positive `process.start` timeout, capture ends at
@@ -50,7 +53,10 @@ Each stream's retained prefix, byte counts and completion reason are frozen when
 capture ends, even if descendants continue writing. The process exit code and
 signal remain authoritative: incomplete capture does not create a command error.
 Existing result TTL and capacity eviction can still release the record and its
-capture buffers before the output deadline.
+capture buffers before the output deadline. Eviction wakes pending wait/poll
+requests so they can report the missing or expired record. These waits retain
+only completion state, allowing collectors to release evicted output buffers on
+the next maintenance pass.
 
 `output_complete` means both streams reached EOF normally. It is independent of
 the output size limits: a complete stream can still have a truncated retained

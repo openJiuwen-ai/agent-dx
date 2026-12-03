@@ -9,10 +9,13 @@ import asyncio
 import json
 import logging
 import os
+import shlex
 import signal
 import socket
 import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -66,8 +69,8 @@ class Runtime:
         self.groups = []
         self.commands = Commands(client, "output-regression")
 
-    def start(self, script, timeout=None):
-        handle = self.commands.run(script, background=True, timeout=timeout)
+    def start(self, script, timeout=None, **options):
+        handle = self.commands.run(script, background=True, timeout=timeout, **options)
         self.groups.append(handle.pid)
         return handle
 
@@ -78,6 +81,9 @@ class Runtime:
                 return
             time.sleep(0.02)
         pytest.fail("command did not exit")
+
+    def invoke(self, action, args, timeout=3):
+        return self.http.post(f"{self.origin}/invoke", json={"action": action, "args": args}, timeout=timeout).json()
 
     def metrics(self):
         response = self.http.get(f"{self.origin}/metrics")
@@ -226,3 +232,73 @@ def test_expired_results_release_memory_and_admission_before_pipe_eof(runtime):
     while runtime.metrics()["command_output_pipes"] and time.monotonic() < deadline:
         time.sleep(0.02)
     assert runtime.metrics()["command_output_pipes"] == 0
+
+
+def wait_for(condition, timeout=3):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            pytest.fail("expected asynchronous condition was not reached")
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("parent_exited", [True, False])
+def test_stdin_does_not_block_other_commands(runtime, tmp_path, parent_exited):
+    marker = tmp_path / "stdin-consumed"
+    if parent_exited:
+        program = "import os,time; child=os.fork(); time.sleep(30) if child == 0 else os._exit(0)"
+    else:
+        program = (
+            "import sys,time; from pathlib import Path; sys.stdin.buffer.read(1); "
+            f"Path({str(marker)!r}).touch(); time.sleep(30)"
+        )
+    handle = runtime.start(f"exec {shlex.quote(sys.executable)} -c {shlex.quote(program)}", stdin=True)
+    if parent_exited:
+        runtime.exited(handle)
+    other = runtime.start("printf healthy; sleep 30 >/dev/null 2>&1 &")
+    runtime.exited(other)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(runtime.invoke, "process.send_stdin", {"command_id": handle.id, "data": "x" * 1048576}, 5)
+        try:
+            if parent_exited:
+                assert writer.result(timeout=2)["error_code"] == "COMMAND_NOT_RUNNING"
+            else:
+                # The child consumes one byte, then stops reading. The remaining
+                # payload fills its stdin pipe before the unrelated query.
+                wait_for(marker.exists)
+            assert runtime.invoke("process.get", {"command_id": other.id}, timeout=1)["stdout"] == "healthy"
+            if not parent_exited:
+                assert runtime.commands.kill(handle.id)
+                assert writer.result(timeout=3)["error_code"] == "STDIN_WRITE_FAILED"
+        finally:
+            runtime.stop_groups()
+
+
+@pytest.mark.parametrize("action", ["process.wait", "process.poll"])
+@pytest.mark.parametrize("runtime", [
+    {"EXECD_COMMAND_RESULT_TTL_SECS": "6", "EXECD_COMMAND_REGISTRY_MAX_BYTES": "65536"},
+    {"EXECD_COMMAND_REGISTRY_MAX_RECORDS": "1", "EXECD_COMMAND_REGISTRY_MAX_BYTES": "65536"},
+], indirect=True, ids=["ttl", "capacity"])
+def test_eviction_releases_output_with_concurrent_waiters(runtime, action, request):
+    handle = runtime.start("head -c 65536 /dev/zero; sleep 30 &")
+    runtime.exited(handle)
+    wait_for(lambda: runtime.metrics()["command_result_bytes"] == 65536)
+    timeout_key = "timeout" if action == "process.wait" else "wait_timeout"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiter = pool.submit(runtime.invoke, action, {"command_id": handle.id, timeout_key: 20}, 25)
+        try:
+            wait_for(lambda: runtime.http.get(f"{runtime.origin}/control/v1/status").json()["active_requests"] == 1)
+            if "EXECD_COMMAND_REGISTRY_MAX_RECORDS" in request.node.callspec.params["runtime"]:
+                # This creates a result with no output, evicting the previous
+                # record before the next command needs its released byte budget.
+                evictor = runtime.start("sleep 30 >/dev/null 2>&1 &")
+                runtime.exited(evictor)
+            else:
+                wait_for(lambda: runtime.metrics()["command_records"] == 0, timeout=9)
+            assert waiter.result(timeout=2)["status"] == "EXPIRED"
+            wait_for(lambda: runtime.metrics()["command_result_bytes"] == 0)
+            fresh = runtime.start("printf accepted; sleep 30 >/dev/null 2>&1 &")
+            result = fresh.wait(3)
+            assert result.stdout == "accepted" and not result.truncated
+        finally:
+            runtime.stop_groups()

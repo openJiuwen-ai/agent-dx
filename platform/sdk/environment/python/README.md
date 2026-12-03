@@ -912,7 +912,8 @@ respects its own wait deadline. A shorter wait returns `WAIT_TIMEOUT` without
 stopping the command or discarding its remaining output. Once capture ends,
 repeated reads return the same captured result. A stream that has not reached
 EOF at the capture deadline is marked truncated; the process exit code and
-signal are preserved. Existing result TTL and capacity limits still apply.
+signal are preserved. Existing result TTL and capacity limits still apply;
+eviction wakes pending waits and releases their output budget for other commands.
 
 Output written after the capture deadline is discarded from the command result.
 To retain output beyond that budget, redirect it to a file and download it.
