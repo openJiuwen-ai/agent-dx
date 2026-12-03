@@ -1,0 +1,38 @@
+# Opt-in OwnerFs remote reads on two A3 devices per Node in one super-pod.
+# Replace the example IPs, node IDs, certificate paths and ACL-visible device IDs.
+id = "node-a"
+fs = "ownerfs"
+data_mode = "hixl"
+grpc_listen = "192.0.2.10:7500"
+advertise_endpoint = "https://192.0.2.10:7500"
+rest_listen = "127.0.0.1:7501"
+meta_endpoint = "https://192.0.2.20:7400"
+data_dir = "/opt/adx/data/afs/node-a"
+uds_path = "/opt/adx/run/afs/node-a.sock"
+ownerfs_mount = "/mnt/adx/ownerfs"
+
+# Match the TLS policy on Meta and both Nodes. Each Node uses its own key.
+tls_encryption_enabled = true
+tls_ca_certificate = "/opt/adx/config/afs/tls/ca.pem"
+tls_identity_certificate = "/opt/adx/config/afs/tls/node-a.pem"
+tls_identity_private_key = "/opt/adx/config/afs/tls/node-a-key.pem"
+tls_server_name = "afs-cluster"
+
+[trusted_node_certs]
+node-b = "/opt/adx/config/afs/tls/node-b.pem"
+
+[hixl]
+trusted_peers = ["node-b"]
+transport = "hccs"
+buffer_pool = false
+fabric_mem = true
+ownerfs_buffered_writes = false
+ownerfs_read_sessions_per_lane = true
+# Total in-flight read windows across both lanes for this Reader/Home pair.
+ownerfs_sessions_per_home = 8
+
+[[hixl.devices]]
+device_id = 0
+
+[[hixl.devices]]
+device_id = 1

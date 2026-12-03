@@ -195,6 +195,7 @@ node-a = "/opt/adx/config/afs/tls/node-a.pem"
 # Shared reads cannot enable ownerfs_buffered_writes. A full 32 MiB read group
 # takes one window permit and uses eight 4 MiB slots in each participating pool.
 # ownerfs_read_sessions_per_lane = false
+# For A3 multi-device FabricMem remote reads, see node-a3-fabricmem-read.toml.
 # ownerfs_read_group_bytes = 33554432 # default; up to 128 MiB and 64 descriptors per transfer
 # Separate process-wide read budget, default 1 GiB. Size for the in-flight groups.
 # ownerfs_read_group_host_budget_bytes = 1073741824
