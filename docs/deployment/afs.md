@@ -1384,6 +1384,8 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 
 两种 HCCS 模式均要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。两端须匹配链路、内存模式、中转池开关，以及启用中转池时的 `buffer_pool_count` 和 `buffer_pool_size_mib`。启动后用 Node 健康状态核对实际窗口内存模式。
 
+RoCE 直传启动出现 `roce:device Initialize failed` 时，先保留 SDK 状态码和 CANN 日志，再核对配套的 CS 设备内核及其交付方式。`roce:device Connect failed` 时核对对端 NPU 链路和设备地址族；`engine_ip` 是主机地址，不证明设备使用 IPv6。这些提示不是对 SDK 错误原因的判定，不适用于中转池或 FabricMem。
+
 FabricMem 的最低条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。HDK 25.5.x 不支持外部 Host 分配所需的 `aclrtMemRetainAllocationHandle`，必须由 ADXL 的 `MallocMem` / `FreeMem` 管理 Host Fabric 内存；缺少这对接口时，该版本无法使用 FabricMem。HDK 26.0 起可继续使用 ADXL，也支持将直接 ACL VMM 分配的 Host 内存交给 HIXL 注册。AFS 优先使用 ADXL，仅在缺少分配接口时探测外部 VMM 能力。A3 双机已在 CANN 9.2.0、HDK 25.5.1 下验证 ADXL 分配、`MEM_HOST` 注册及非零窗口偏移读写；该组合强制直接 VMM 时在地址范围查询阶段返回不支持。HDK 26.0 的直接 VMM 路径待双机验证。参见[上游 FabricMem 说明](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/docs/zh/FabricMem.md)。见 [验收说明](../testing/afs.md#ownerfs-正文选择与-hixl-契约)。
 
 以下 SDK 参数只在 `fabric_mem = true` 时可设置，省略时沿用实际加载库的默认值。表中区分上游源码能识别的参数和已实测的发行包：A3 双机记录使用 CANN 9.2.0、HDK 25.5.1；没有据此认定较早发行包已通过同样的实测。

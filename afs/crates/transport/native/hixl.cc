@@ -779,7 +779,8 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         // A timed-out Fabric initialization may still own device resources.
         runtime->poisoned = fabric && status == kTimeout;
         if (status != kSuccess) {
-            write_error(error, error_len, "HIXL Initialize failed");
+            write_error(error, error_len, fabric || relay ? "HIXL Initialize failed" :
+                "HIXL roce:device Initialize failed; check CANN/HIXL CS kernel package and deployment");
             cleanup_failed_start(holder, out_runtime);
             return status;
         }
@@ -868,7 +869,8 @@ extern "C" uint32_t afs_hixl_connect(void *opaque,
                 }
                 return AFS_HIXL_QUARANTINED;
             }
-            write_error(error, error_len, "HIXL Connect failed");
+            write_error(error, error_len, runtime->relay ? "HIXL Connect failed" :
+                "HIXL roce:device Connect failed; check peer NPU link and device address family");
             return status;
         }
         runtime->peers.emplace(peer);

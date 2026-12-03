@@ -80,6 +80,10 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
     for scenario in [
         "roce",
         "roce-max-listen-port",
+        "roce-initialize-failure",
+        "roce-connect-failure",
+        "roce-pool-initialize-failure",
+        "roce-pool-connect-failure",
         "roce-pool-completed",
         "roce-pool-listen-port",
         "roce-pool-timeout",
