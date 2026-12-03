@@ -507,7 +507,9 @@ paths:
         record and its name stay held, same-name create keeps answering 409 and
         every automatic recovery path stays closed until a later plain delete
         clears the record. A replay against an already quota-terminated record
-        returns the retained record without repeating the stop.
+        returns the retained record without repeating the stop only after
+        cleanup released every hold; otherwise it retries cleanup and may fail
+        with 503 while resources remain.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - $ref: "#/components/parameters/RequestId"
