@@ -75,6 +75,7 @@ impl NativeBackend for FakeBackend {
         if let Some(error) = self.release_receive_error.take() {
             return Err(error);
         }
+        assert!(slot_ids.len() <= super::MAX_BATCH_WINDOWS);
         self.released_receives += slot_ids.len();
         Ok(())
     }
@@ -1354,6 +1355,40 @@ fn a_completed_read_keeps_its_slots_pinned_until_they_are_released() {
     );
 
     core.release_receives(&pinned.slot_ids()).unwrap();
+    assert_eq!(core.status().receive_slots_in_use, 0);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn release_combined_read_batches_without_quarantining_the_lane() {
+    let count = super::MAX_BATCH_WINDOWS + 1;
+    let options = RuntimeOptions {
+        receive_slots: count,
+        ..options()
+    };
+    let mut core = connected_batch_core(RuntimeCore::new(FakeBackend::default(), options).unwrap());
+    let mut slots = Vec::new();
+    for size in [super::MAX_BATCH_WINDOWS, 1] {
+        let pinned = core
+            .read_batch(
+                "peer",
+                &batch_windows(size, 4),
+                Vec::with_capacity(size * 4),
+                Instant::now() + Duration::from_secs(1),
+                Duration::ZERO,
+            )
+            .unwrap();
+        slots.extend(pinned.slot_ids());
+    }
+    let mut invalid = slots.clone();
+    invalid.push(slots[0]);
+    assert_eq!(
+        core.release_receives(&invalid).unwrap_err().kind,
+        HixlErrorKind::InvalidArgument
+    );
+    assert_eq!(core.backend.released_receives, 0);
+    core.release_receives(&slots).unwrap();
+    assert_eq!(core.backend.released_receives, count);
     assert_eq!(core.status().receive_slots_in_use, 0);
     core.shutdown().unwrap();
 }

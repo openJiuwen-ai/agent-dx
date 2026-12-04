@@ -3486,7 +3486,12 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
         .unwrap();
     let session = lease.session.reply.session_id;
     for _ in 1..write_budget::MAX_SESSION_WRITE_TICKETS {
-        lease.session.write_budget.try_reserve().unwrap().mark_sent();
+        lease
+            .session
+            .write_budget
+            .try_reserve()
+            .unwrap()
+            .mark_sent();
     }
     drop(lease);
     let (file, written) = fixture
@@ -3623,9 +3628,7 @@ async fn writer_close_skips_unrelated_busy_slots() {
         Duration::from_secs(30),
     )
     .await;
-    let file = fixture
-        .with_client(|peer| open(&peer, libc::O_RDWR))
-        .await;
+    let file = fixture.with_client(|peer| open(&peer, libc::O_RDWR)).await;
     let pool = fixture.reader.home_pool("node-a").unwrap();
     // Force the write into slot 1 so Close encounters the unrelated busy slot first.
     let busy = pool.slots[0].lock().await;
