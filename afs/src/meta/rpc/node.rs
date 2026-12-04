@@ -7,11 +7,20 @@ impl MetaService for MetaRpc {
     async fn ping(&self, request: Request<PingRequest>) -> Result<Response<PingReply>, Status> {
         let span = afs_tracing::tracing::info_span!("meta.ping");
         let _entered = span.enter();
-        // R41 (model M0): every Meta RPC requires a trusted-node certificate.
-        let _authenticated = authenticated_node_id(&self.0, &request)?;
+        // R41 (model M0): every Meta RPC requires an authenticated Node identity.
+        let authenticated = authenticated_node_id(&self.0, &request)?;
+        let request = request.into_inner();
+        if let Some(authenticated) = authenticated
+            && authenticated != request.node_id
+        {
+            return Err(permission_denied(format!(
+                "authenticated node {authenticated} does not match node_id {}",
+                request.node_id
+            )));
+        }
         let message = self
             .0
-            .ping(&request.into_inner().node_id)
+            .ping(&request.node_id)
             .map_err(afs_transport::grpc::error_status::error_to_status)?;
         Ok(Response::new(PingReply {
             message,

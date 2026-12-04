@@ -75,7 +75,8 @@ Base231冻结同源新ELF；Full89组件24/24与四内核实跑通过。正常Fu
 - 多 VM 预先提供 SSH 信任/认证、guest 地址互通及专用目录；不接受交互认证，不关闭主机密钥校验。
 
 默认使用local-file Meta、真实双向证书认证、OwnerFs本地egress bind/远端FUSE、DFS NodeReplicated R1。
-应用数据持续加密以有效`tls_encryption_enabled`配置为准，当前生产默认关闭；证书认证不代表正文持续加密。
+`auth_mode`默认`"mtls"`，Plain必须显式配置。数据持续加密以有效
+`tls_encryption_enabled`配置为准；证书认证不代表正文持续加密。
 实际解析配置保留在每例证据中，不为说明文字调整运行模式。
 S3、etcd、Redis、RDMA、VM 断电、HA、长稳和性能不在这些基础集合的验收范围。
 

@@ -7,8 +7,14 @@ OwnerFs 与 DistributedFs（DFS）两种文件访问模式。`afs-meta` 管理�
 保持独立，只复用 ADX 的构建、发布与进程管理入口。
 
 AFS 默认不进入普通 ADX 构建和发布包；通过 `ADX_WITH_AFS=1` 显式启用。
-当前部署必须保留双向证书身份认证，并把每张受信节点证书精确绑定到一个 Node ID。
-组件间持续传输加密由统一的 `tls_encryption_enabled` 控制，默认 false；证书配置仍必需。
+跨节点部署支持三种模式：无证书 Plain、证书认证后 Plain、全程加密 mTLS。
+三种模式都使用 `cluster_nodes` 和实际 TCP 对端 IP 绑定节点身份。
+`auth_mode` 默认 `"mtls"`，Plain 必须显式设置为 `"plain"`。
+`plain` 禁止证书字段并要求 `tls_encryption_enabled=false`；
+`mtls` 要求完整证书，`tls_encryption_enabled` 只控制认证后是否继续加密。
+Plain 不提供密码学身份认证；任何能够以 `cluster_nodes` 中节点 IP 作为源地址
+访问 AFS 的主体，包括同机 hostNetwork 工作负载，都会获得该节点的 AFS 权限。
+Plain 只应用于节点内工作负载可信、网络源地址受控的环境。
 DFS Peer 客户端允许接收 128 KiB HTTP/2 DATA 帧；业务消息、流控窗口、正文预算、
 并发和校验合同保持不变，对端仍可发送更小的帧。
 
@@ -91,7 +97,7 @@ HIXL 为 OwnerFs 提供可选的远端缓冲读。不可变数据可单独启用
 一起构建进程和模块。部署 HIXL 时，模块放在 `afs-node` 同目录，或用进程环境变量
 `AFS_HIXL_MODULE` 指定 `libafs_hixl.so` 的绝对路径。启用 Fabric 时，运行时从该主模块的同目录加载 `libafs_hixl_fabric.so`。CANN、HDK（≥ 25.5.0）与设备型号需使用配套组合。
 `data_mode = "grpc" | "rdma" | "hixl" | "auto"` 选择节点间正文通道，控制面走 gRPC，默认使用 `"grpc"`。
-`"hixl"` 用于启用了 HIXL 的 OwnerFs-only Node。HIXL 要求 mTLS 和显式配置 `[hixl].trusted_peers`，名单中的节点必须有 `trusted_node_certs`。默认按需读取，每次由 Home 校验授权。`"auto"` 配置 `[hixl].engine_id` 后为符合条件的 OwnerFs 缓冲读优先选择 HIXL。只有这两种配置选中 HIXL 时才加载模块。`"grpc"` 启动无需模块或 CANN 运行库。
+`"hixl"` 用于启用了 HIXL 的 OwnerFs-only Node。HIXL 要求加密 mTLS、`cluster_nodes` 和显式配置 `[hixl].trusted_peers`，名单中的节点 ID 必须由 `cluster_nodes` 中的 IP 推导。默认按需读取，每次由 Home 校验授权。`"auto"` 配置 `[hixl].engine_id` 后为符合条件的 OwnerFs 缓冲读优先选择 HIXL。只有这两种配置选中 HIXL 时才加载模块。`"grpc"` 启动无需模块或 CANN 运行库。
 仅为不可变数据且授权在打开期间保持稳定的部署启用 `ownerfs_snapshot_reads`。HIXL 缓冲写需要两端开启 `ownerfs_buffered_writes`，默认关闭。
 Auto 写的 `[hixl].ownerfs_min_write_bytes` 按本次请求的正文长度判断，在申请或复用写槽前选通道。
 默认 `524288` 字节（512 KiB），有效范围 `0..=1048576`；达到阈值才尝试 HIXL，低于阈值沿用普通 RDMA/gRPC 策略。
@@ -297,13 +303,16 @@ cargo run -p afs-client --example usrbio_round_trip -- /run/afs/node.sock /mnt/a
 
 ### Internal transport authentication and encryption
 
-Node and Meta share `tls_encryption_enabled = false` by default. With the existing
-CA/certificate/private-key/server-name configuration, mutual certificate identity
-is always verified; the switch controls ongoing TCP/gRPC encryption across read,
-write, replica, Meta and control relations. Set it to `true` consistently to keep
-full TLS, including when using standard TLS-only diagnostic clients. False uses
-an AFS-specific authenticated-handshake/plaintext protocol and gives no subsequent
-cryptographic confidentiality or integrity. See
+`auth_mode` defaults to `"mtls"`. Plain must explicitly select
+`auth_mode = "plain"` and forbids certificate paths while requiring
+`tls_encryption_enabled = false`.
+With plain, Node identity comes from `cluster_nodes` and the actual peer IP.
+Plain provides no cryptographic identity: any workload able to connect from a
+cluster node IP, including host-network workloads on that node, receives that
+node's AFS authority. Use Plain only where node-local workloads and source
+addresses are trusted.
+With mTLS, all three certificate paths are required, `false` performs mutual
+certificate authentication before plaintext, and `true` keeps full TLS. See
 [transport contract](../docs/testing/afs.md#unified-internal-transport-encryption).
 
 ### 普通 DFS 写入的回复点

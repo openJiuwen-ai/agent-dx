@@ -5,7 +5,8 @@
 //! filesystems, the data mode and the TLS material.
 
 use super::{
-    DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_SESSIONS_PER_HOME, Role, invalid,
+    AuthMode, DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_SESSIONS_PER_HOME,
+    Role, invalid,
 };
 use crate::node::storage::MAX_TRANSFER_BYTES;
 use afs_error::Result;
@@ -262,7 +263,7 @@ impl HixlConfig {
         self.validate_ownerfs()?;
         if !mutual_tls || !bound_peers {
             return Err(invalid(
-                "HIXL requires mTLS and administrator-managed trusted_node_certs",
+                "HIXL requires encrypted mTLS and a non-empty cluster_nodes list",
             ));
         }
         if data_mode == DataMode::Hixl && !cfg!(feature = "hixl") {
@@ -480,25 +481,26 @@ pub(super) fn validate(role: Role, cfg: &super::Config) -> Result<()> {
             ownerfs: cfg.ownerfs,
             dfs: cfg.dfs,
             data_mode: cfg.data_mode,
-            // mTLS needs the CA, this node's identity and key, and a server
-            // name; the encryption flag alone proves nothing about them.
-            mutual_tls: cfg.tls_ca_certificate.is_some()
+            mutual_tls: cfg.auth_mode == AuthMode::Mtls
+                && cfg.tls_encryption_enabled
+                && cfg.tls_ca_certificate.is_some()
                 && cfg.tls_identity_certificate.is_some()
-                && cfg.tls_identity_private_key.is_some()
-                && cfg.tls_server_name.is_some(),
-            bound_peers: !cfg.trusted_node_certs.is_empty(),
+                && cfg.tls_identity_private_key.is_some(),
+            bound_peers: !cfg.cluster_nodes.is_empty(),
         },
     )?;
     if cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs)
         && (cfg.hixl.trusted_peers.is_empty()
-            || cfg
-                .hixl
-                .trusted_peers
-                .iter()
-                .any(|peer| peer.is_empty() || !cfg.trusted_node_certs.contains_key(peer)))
+            || cfg.hixl.trusted_peers.iter().any(|peer| {
+                peer.is_empty()
+                    || !cfg
+                        .cluster_nodes
+                        .iter()
+                        .any(|ip| super::tls::node_id_for_ipv4(*ip) == *peer)
+            }))
     {
         return Err(invalid(
-            "hixl.trusted_peers must name at least one node from trusted_node_certs",
+            "hixl.trusted_peers must name at least one node from cluster_nodes",
         ));
     }
     Ok(())

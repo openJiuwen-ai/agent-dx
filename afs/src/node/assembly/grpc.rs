@@ -1,6 +1,5 @@
-//! Node TCP gRPC server (段 18, T8): TLS incoming, the trusted Peer
-//! certificates, the control/data/chunks/owner_files services and the serve
-//! task.
+//! Node TCP gRPC server (段 18, T8): transport identity, peer authentication,
+//! the control/data/chunks/owner_files services and the serve task.
 //!
 //! T8 is fatal class: `serve_with_incoming_shutdown` returning `Err` shuts the
 //! Node down. `services.stop` drives graceful shutdown after Home drains.
@@ -86,18 +85,20 @@ pub(super) fn start(
     let _ = state;
     let stop = services.stop.subscribe();
     let grpc_config = afs_transport::grpc::GrpcConfig::default();
-    let grpc_security = afs_transport::grpc::SecurityManager::new(cfg.tls_config())?;
+    let tls_config = cfg.tls_config();
+    let grpc_security = afs_transport::grpc::SecurityManager::new_for_node(
+        tls_config.clone(),
+        cfg.local_node_ip(),
+    )?;
+    let peer_authenticator: Arc<dyn rpc::data::PeerAuthenticator> =
+        Arc::new(rpc::data::ConnectionPeerAuthenticator::new(matches!(
+            tls_config,
+            afs_transport::TlsConfig::MutualTls { .. }
+        )));
     let grpc_server = configure_node_tcp_server(&grpc_config, cfg.ownerfs, cfg.dfs);
     let incoming =
         grpc_config.configure_tcp_incoming(tonic::transport::server::TcpIncoming::from(grpc));
     let incoming = grpc_security.incoming(incoming)?;
-    // 业务 Handler 在 Node，公共 transport 只提供 builder 配置和低层搬运机制。
-    #[cfg(any(feature = "ownerfs", feature = "dfs"))]
-    let dfs_trusted = cfg
-        .trusted_node_certs
-        .iter()
-        .map(|(node_id, path)| Ok((node_id.clone(), crate::config::read_certificate_der(path)?)))
-        .collect::<afs_error::Result<Vec<_>>>()?;
     let control = rpc::control::NodeControlService::new(sessions.clone()).into_server();
     // One bound on long advisory lock waits across both backends' control services.
     #[cfg(any(feature = "ownerfs", feature = "dfs"))]
@@ -107,15 +108,19 @@ pub(super) fn start(
         rpc::control::DfsOwnerControlService::with_dfs_owner(
             lock_waits.clone(),
             dfs.clone(),
-            Arc::new(rpc::data::MtlsPeerAuthenticator::new(dfs_trusted.clone())?),
+            peer_authenticator.clone(),
         )
     } else {
         rpc::control::DfsOwnerControlService::new(lock_waits.clone())
     }
     .into_server();
     #[cfg(feature = "ownerfs")]
-    let owner_control =
-        ownerfs::owner_control_server(state, &dfs_trusted, owner_rdma_sessions, lock_waits)?;
+    let owner_control = ownerfs::owner_control_server(
+        state,
+        owner_rdma_sessions,
+        lock_waits,
+        peer_authenticator.clone(),
+    )?;
     let data = rpc::data::make_data_server(diagnostic_storage, sessions.clone());
     #[cfg(feature = "dfs")]
     let dfs_read_authorizer: Arc<dyn rpc::data::DfsReadAuthorizer> = match dfs_meta.as_ref() {
@@ -138,7 +143,7 @@ pub(super) fn start(
     #[cfg(feature = "dfs")]
     let dfs_chunks = rpc::data::make_dfs_chunks_server_with_transport(
         local_chunk_store.clone(),
-        Arc::new(rpc::data::MtlsPeerAuthenticator::new(dfs_trusted.clone())?),
+        peer_authenticator.clone(),
         dfs_read_authorizer,
         dfs_replica_authorizer,
         Some(dfs_replica_plane.clone()),
@@ -165,11 +170,11 @@ pub(super) fn start(
         super::hixl::serve_home(cfg, state, &backends.metrics.owner_rpc, services)?;
     #[cfg(feature = "ownerfs")]
     let owner_files = ownerfs::owner_files_server(
-        cfg,
         state,
         &backends.metrics.owner_rpc,
         owner_rdma_sessions,
         owner_hixl_source.as_ref(),
+        peer_authenticator.clone(),
     )?;
     #[cfg(feature = "dfs")]
     let grpc_state = state.clone();
@@ -185,7 +190,7 @@ pub(super) fn start(
             let dfs_owner_files = if let Some(dfs) = grpc_state.dfs.as_ref() {
                 rpc::data::make_dfs_owner_files_server(rpc::data::DfsOwnerFilesService::new(
                     dfs.clone(),
-                    Arc::new(rpc::data::MtlsPeerAuthenticator::new(dfs_trusted.clone())?),
+                    peer_authenticator.clone(),
                 ))
             } else {
                 rpc::data::make_dfs_owner_files_server(rpc::data::DfsOwnerFilesService::default())

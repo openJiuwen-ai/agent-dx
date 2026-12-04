@@ -213,7 +213,7 @@ services:
       health_url: http://127.0.0.1:7501/health
 ```
 
-`adxctl` 不生成 AFS TOML，也不把 Redis namespace 注入 AFS 配置。`config_file` 必须是绝对路径，并指向部署者已经审查过的 AFS TOML。示例文件位于发布包 `etc/examples/afs/`，可复制到 `/opt/adx/config/afs/` 后按主机地址、挂载点、数据目录和 OwnerFs workspace bind 开关修改。默认示例显式使用 `meta_store = "local-file"`，Meta 状态写入 `/opt/adx/data/afs/meta`，Node 数据和 UDS 分别写入 `/opt/adx/data/afs/node-a` 与 `/opt/adx/run/afs/node-a.sock`。启用 workspace bind 前必须先通过 OwnerFs 创建并授权对应 Home workspace；不能直接把开关当作目录初始化步骤。启动顺序为 `afs-meta` 后 `afs-node`；停止顺序相反。 AFS 异常退出或正常停止失败后保留失败状态，不自动重启掩盖未完成的排空或恢复；其他 ADX 角色继续使用公共 supervisor 的持续重试策略。
+`adxctl` 不生成 AFS TOML，也不把 Redis namespace 注入 AFS 配置。`config_file` 必须是绝对路径，并指向部署者已经审查过的 AFS TOML。示例文件位于发布包 `etc/examples/afs/`，可复制到 `/opt/adx/config/afs/` 后按主机地址、挂载点、数据目录和 OwnerFs workspace bind 开关修改。加密 mTLS 使用 `meta.toml`／`node.toml`，无证书 Plain 使用 `meta-plain.toml`／`node-plain.toml`；配置必须显式包含 `auth_mode`。默认示例显式使用 `meta_store = "local-file"`，Meta 状态写入 `/opt/adx/data/afs/meta`，Node 数据和 UDS 分别写入 `/opt/adx/data/afs/node-a` 与 `/opt/adx/run/afs/node-a.sock`。启用 workspace bind 前必须先通过 OwnerFs 创建并授权对应 Home workspace；不能直接把开关当作目录初始化步骤。启动顺序为 `afs-meta` 后 `afs-node`；停止顺序相反。 AFS 异常退出或正常停止失败后保留失败状态，不自动重启掩盖未完成的排空或恢复；其他 ADX 角色继续使用公共 supervisor 的持续重试策略。
 
 ## 单机 standalone 部署
 

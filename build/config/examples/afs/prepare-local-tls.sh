@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# prepare-local-tls.sh — issue the mTLS material one AFS host needs.
+# prepare-local-tls.sh — test-only local PKI fixture. This script is not packaged
+# or used by enterprise deployment; production certificates come from the
+# deployment certificate provider.
 #
 # Idempotent: existing files are KEPT, never overwritten. Only missing pieces are created, so a
 # repeated install (upgrade, re-render, retry) succeeds instead of aborting. A half-written pair
@@ -8,14 +10,13 @@
 # chain to the kept CA; material that no longer verifies is reported as an error, never as
 # success.
 #
-# Production note: the material is only as good as the CA it chains to. Sharing ca-key.pem
-# across hosts (--ca-dir) is what lets every host issue its own identity, so that file must be
-# distributed over a trusted channel; Node private keys must never leave their host.
+# This fixture creates one isolated CA for local tests. It does not support
+# cluster bootstrapping or copying CA or identity private keys between hosts.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: prepare-local-tls.sh [DEST] [--node-id ID] [--days N] [--ca-dir DIR]
+Usage: prepare-local-tls.sh [DEST] [--node-id ID] [--days N]
 
   DEST          target directory, absolute and not "/". Default: /opt/adx/config/afs/tls
   --node-id ID  issue the identity <ID>.pem / <ID>-key.pem (the AFS Node id).
@@ -23,9 +24,6 @@ Usage: prepare-local-tls.sh [DEST] [--node-id ID] [--days N] [--ca-dir DIR]
                 reproduced: identities "meta" and "node-a" (30-day local trial material).
   --days N      validity of the CA and the identities, in days (default 30).
                 Also read from AFS_TLS_DAYS.
-  --ca-dir DIR  import the CA from DIR (needs ca.pem and ca-key.pem) instead of creating one.
-                This is how peer hosts join a single cluster trust domain.
-                Also read from AFS_TLS_CA_DIR.
 
 Existing files are kept as-is; only missing material is created (safe to rerun).
 EOF
@@ -39,7 +37,6 @@ die() {
 destination=""
 node_id="${AFS_TLS_NODE_ID:-}"
 days="${AFS_TLS_DAYS:-30}"
-ca_dir="${AFS_TLS_CA_DIR:-}"
 
 while (($#)); do
   case "$1" in
@@ -47,8 +44,6 @@ while (($#)); do
     --node-id=*) node_id=${1#*=}; shift ;;
     --days) [[ $# -ge 2 ]] || die "--days needs a value"; days=$2; shift 2 ;;
     --days=*) days=${1#*=}; shift ;;
-    --ca-dir) [[ $# -ge 2 ]] || die "--ca-dir needs a value"; ca_dir=$2; shift 2 ;;
-    --ca-dir=*) ca_dir=${1#*=}; shift ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option: $1 (try --help)" ;;
     *)
@@ -68,8 +63,9 @@ if [[ -n $node_id ]]; then
 fi
 command -v openssl >/dev/null || die "openssl is required"
 
-# Identities to make sure exist. With --node-id only that one: deploy renders
-# tls_identity_certificate as <node id>.pem for both Meta and Node.
+# Identities to make sure exist. With --node-id only that one is created for
+# local test fixtures; production certificates come from the deployment
+# certificate provider.
 if [[ -n $node_id ]]; then
   identities=("$node_id")
 else
@@ -104,18 +100,10 @@ ensure_scratch() {
   fi
 }
 
-ca_imported=false
 if [[ -f $destination/ca.pem && -f $destination/ca-key.pem ]]; then
   echo "CA already present: $destination/ca.pem (kept)"
 elif [[ -f $destination/ca.pem || -f $destination/ca-key.pem ]]; then
   die "half-written CA in $destination: ca.pem and ca-key.pem must be present or absent together; restore the missing file or remove both, then rerun"
-elif [[ -n $ca_dir ]]; then
-  [[ -f $ca_dir/ca.pem && -f $ca_dir/ca-key.pem ]] \
-    || die "--ca-dir must contain ca.pem and ca-key.pem (got: $ca_dir)"
-  install -m 0644 "$ca_dir/ca.pem" "$destination/ca.pem"
-  install -m 0600 "$ca_dir/ca-key.pem" "$destination/ca-key.pem"
-  ca_imported=true
-  echo "CA imported from $ca_dir"
 else
   ensure_scratch
   dir=$work
@@ -170,9 +158,4 @@ done
 # openssl's serial bookkeeping created by our own signing; tighten it but never delete it.
 [[ ! -f $destination/ca.srl ]] || chmod 0600 "$destination/ca.srl"
 
-if [[ $ca_imported == true ]]; then
-  echo "TLS material ready in $destination (CA imported). Copy this host's <node-id>.pem into"
-  echo "every peer's trusted_node_certs; never copy <node-id>-key.pem anywhere."
-else
-  echo "TLS material ready in $destination."
-fi
+echo "TLS material ready in $destination."
