@@ -3,7 +3,7 @@ use http::{header, HeaderValue, Request, Response};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -93,7 +93,7 @@ pub struct BackendHttpPool {
 
 struct PoolInner {
     config: BackendHttpPoolConfig,
-    endpoints: Mutex<HashMap<BackendHttpPoolKey, Arc<EndpointPool>>>,
+    endpoints: Mutex<EndpointRegistry>,
     idle_connections: AtomicUsize,
     opened_total: AtomicU64,
     reused_total: AtomicU64,
@@ -102,9 +102,17 @@ struct PoolInner {
 }
 
 struct EndpointPool {
+    id: u64,
+    registry_invalidated: Arc<std::sync::atomic::AtomicBool>,
     permits: Arc<Semaphore>,
     idle: Mutex<VecDeque<IdleConnection>>,
     valid: std::sync::atomic::AtomicBool,
+}
+
+impl EndpointPool {
+    fn is_valid(&self) -> bool {
+        self.valid.load(Ordering::Acquire) && !self.registry_invalidated.load(Ordering::Acquire)
+    }
 }
 
 struct IdleConnection {
@@ -167,7 +175,7 @@ impl BackendHttpPool {
         assert!(config.max_idle_connections_per_endpoint > 0);
         let inner = Arc::new(PoolInner {
             config,
-            endpoints: Mutex::new(HashMap::new()),
+            endpoints: Mutex::new(EndpointRegistry::default()),
             idle_connections: AtomicUsize::new(0),
             opened_total: AtomicU64::new(0),
             reused_total: AtomicU64::new(0),
@@ -176,7 +184,7 @@ impl BackendHttpPool {
         });
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&inner);
-            let interval = (inner.config.idle_timeout / 2).max(Duration::from_millis(100));
+            let interval = Duration::from_millis(10);
             runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(interval).await;
@@ -201,13 +209,11 @@ impl BackendHttpPool {
     }
 
     pub fn invalidate_instance(&self, instance_id: &str, before_revision: u64) {
-        self.inner.remove_matching(|key| {
-            key.instance_id == instance_id && key.route_revision < before_revision
-        });
+        self.inner.invalidate_instance(instance_id, before_revision);
     }
 
     pub fn clear(&self) {
-        self.inner.remove_matching(|_| true);
+        self.inner.clear();
     }
 
     pub async fn send<F, Fut, T>(
@@ -282,7 +288,7 @@ impl BackendHttpPool {
                 BackendHttpPoolError::Saturated
             })?
             .map_err(|_| BackendHttpPoolError::Closed)?;
-            if !endpoint.valid.load(Ordering::Acquire) {
+            if !endpoint.is_valid() {
                 return Err(BackendHttpPoolError::Closed);
             }
 
@@ -330,7 +336,7 @@ impl BackendHttpPool {
                 Ok(value) => value,
                 Err(error) => return Err((error, Some(request))),
             };
-        if !endpoint.valid.load(Ordering::Acquire) {
+        if !endpoint.is_valid() {
             return Err((BackendHttpPoolError::Closed, Some(request)));
         }
         if let Err(error) = validate() {
@@ -384,39 +390,101 @@ impl BackendHttpPool {
     }
 }
 
+const REAP_ENDPOINT_BATCH: usize = 256;
+const REAP_CONNECTION_BATCH: usize = 16;
+
+#[derive(Default)]
+struct EndpointRegistry {
+    invalidated: Arc<std::sync::atomic::AtomicBool>,
+    endpoints: HashMap<BackendHttpPoolKey, Arc<EndpointPool>>,
+    by_instance: HashMap<String, HashSet<BackendHttpPoolKey>>,
+    reap_order: BTreeMap<u64, BackendHttpPoolKey>,
+    next_id: u64,
+    cursor: Option<u64>,
+}
+impl EndpointRegistry {
+    fn remove(&mut self, key: &BackendHttpPoolKey) -> Option<Arc<EndpointPool>> {
+        let endpoint = self.endpoints.remove(key)?;
+        self.reap_order.remove(&endpoint.id);
+        if let Some(keys) = self.by_instance.get_mut(&key.instance_id) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.by_instance.remove(&key.instance_id);
+            }
+        }
+        Some(endpoint)
+    }
+    fn candidates(&mut self) -> Vec<(BackendHttpPoolKey, Arc<EndpointPool>)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = self.cursor.map_or(Unbounded, Excluded);
+        let mut last = None;
+        let candidates = self
+            .reap_order
+            .range((start, Unbounded))
+            .take(REAP_ENDPOINT_BATCH)
+            .filter_map(|(&id, key)| {
+                last = Some(id);
+                self.endpoints
+                    .get(key)
+                    .map(|endpoint| (key.clone(), endpoint.clone()))
+            })
+            .collect();
+        self.cursor =
+            if last.is_none() || last == self.reap_order.last_key_value().map(|(&id, _)| id) {
+                None
+            } else {
+                last
+            };
+        candidates
+    }
+}
+
 impl PoolInner {
     fn endpoint(&self, key: &BackendHttpPoolKey) -> Arc<EndpointPool> {
-        self.endpoints
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_insert_with(|| {
-                Arc::new(EndpointPool {
-                    permits: Arc::new(Semaphore::new(self.config.max_connections_per_endpoint)),
-                    idle: Mutex::new(VecDeque::new()),
-                    valid: std::sync::atomic::AtomicBool::new(true),
-                })
-            })
-            .clone()
+        let mut registry = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(endpoint) = registry.endpoints.get(key) {
+            return endpoint.clone();
+        }
+        let id = registry.next_id;
+        registry.next_id = id.checked_add(1).expect("HTTP endpoint identity exhausted");
+        let endpoint = Arc::new(EndpointPool {
+            id,
+            registry_invalidated: registry.invalidated.clone(),
+            permits: Arc::new(Semaphore::new(self.config.max_connections_per_endpoint)),
+            idle: Mutex::new(VecDeque::new()),
+            valid: std::sync::atomic::AtomicBool::new(true),
+        });
+        registry
+            .by_instance
+            .entry(key.instance_id.clone())
+            .or_default()
+            .insert(key.clone());
+        registry.reap_order.insert(id, key.clone());
+        registry.endpoints.insert(key.clone(), endpoint.clone());
+        endpoint
     }
 
     fn take_idle(&self, endpoint: &EndpointPool) -> Option<IdleConnection> {
-        let now = Instant::now();
-        let mut idle = endpoint.idle.lock().unwrap();
-        if !endpoint.valid.load(Ordering::Acquire) {
-            return None;
-        }
-        while let Some(connection) = idle.pop_back() {
-            self.idle_connections.fetch_sub(1, Ordering::Relaxed);
-            if now.duration_since(connection.idle_since) <= self.config.idle_timeout
-                && now.duration_since(connection.opened_at) < self.config.max_connection_lifetime
+        loop {
+            let connection = {
+                let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
+                if !endpoint.is_valid() {
+                    return None;
+                }
+                let connection = idle.pop_back()?;
+                self.idle_connections.fetch_sub(1, Ordering::Relaxed);
+                connection
+            };
+            if connection.idle_since.elapsed() <= self.config.idle_timeout
+                && connection.opened_at.elapsed() < self.config.max_connection_lifetime
                 && !connection.sender.is_closed()
             {
                 return Some(connection);
             }
             self.discarded_total.fetch_add(1, Ordering::Relaxed);
+            // Connection destruction is outside the endpoint's queue lock.
+            drop(connection);
         }
-        None
     }
 
     fn return_idle(
@@ -428,8 +496,8 @@ impl PoolInner {
         observation: Option<Arc<crate::common::transfer::H2Observation>>,
     ) {
         // Serialize the validity check and insertion with invalidation's queue drain.
-        let mut idle = endpoint.idle.lock().unwrap();
-        if !endpoint.valid.load(Ordering::Acquire)
+        let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if !endpoint.is_valid()
             || sender.is_closed()
             || driver.finished
             || opened_at.elapsed() >= self.config.max_connection_lifetime
@@ -458,52 +526,127 @@ impl PoolInner {
     }
 
     fn reap_idle(&self) {
+        let candidates = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .candidates();
+        for (key, endpoint) in candidates {
+            self.reap_endpoint(&key, &endpoint);
+        }
+    }
+
+    fn reap_endpoint(&self, key: &BackendHttpPoolKey, endpoint: &Arc<EndpointPool>) {
         let now = Instant::now();
-        let mut endpoints = self.endpoints.lock().unwrap();
-        endpoints.retain(|_, endpoint| {
-            let mut idle = endpoint.idle.lock().unwrap();
-            let before = idle.len();
-            idle.retain(|connection| {
-                now.duration_since(connection.idle_since) <= self.config.idle_timeout
+        let discarded = {
+            let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut discarded = Vec::new();
+            // Rotate retained connections so continuously reused endpoints
+            // cannot hide an old connection behind the first batch.
+            for _ in 0..idle.len().min(REAP_CONNECTION_BATCH) {
+                let Some(connection) = idle.pop_front() else {
+                    break;
+                };
+                if now.duration_since(connection.idle_since) <= self.config.idle_timeout
                     && now.duration_since(connection.opened_at)
                         < self.config.max_connection_lifetime
                     && !connection.sender.is_closed()
-            });
-            let removed = before - idle.len();
-            if removed > 0 {
-                self.idle_connections.fetch_sub(removed, Ordering::Relaxed);
-                self.discarded_total
-                    .fetch_add(removed as u64, Ordering::Relaxed);
+                {
+                    idle.push_back(connection);
+                } else {
+                    discarded.push(connection);
+                }
             }
-            let keep = !(idle.is_empty()
-                && endpoint.permits.available_permits()
-                    == self.config.max_connections_per_endpoint);
-            if !keep {
-                endpoint.valid.store(false, Ordering::Release);
-                endpoint.permits.close();
-            }
-            keep
-        });
+            self.count_discarded(discarded.len());
+            discarded
+        };
+        // Dropping senders/drivers can wake transport work. No pool lock is held.
+        drop(discarded);
+        self.remove_if_unused(key, endpoint);
     }
 
-    fn remove_matching(&self, predicate: impl Fn(&BackendHttpPoolKey) -> bool) {
-        let mut endpoints = self.endpoints.lock().unwrap();
-        endpoints.retain(|key, endpoint| {
-            if !predicate(key) {
-                return true;
+    fn remove_if_unused(&self, key: &BackendHttpPoolKey, candidate: &Arc<EndpointPool>) {
+        let removed = {
+            let mut registry = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(current) = registry.endpoints.get(key) else {
+                return;
+            };
+            // A candidate can outlive invalidation followed by key reuse.
+            if !Arc::ptr_eq(current, candidate) {
+                return;
             }
-            let mut idle = endpoint.idle.lock().unwrap();
-            endpoint.valid.store(false, Ordering::Release);
-            endpoint.permits.close();
-            let removed = idle.len();
-            idle.clear();
-            if removed > 0 {
-                self.idle_connections.fetch_sub(removed, Ordering::Relaxed);
-                self.discarded_total
-                    .fetch_add(removed as u64, Ordering::Relaxed);
+            let idle = candidate.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if !idle.is_empty()
+                || candidate.permits.available_permits() != self.config.max_connections_per_endpoint
+            {
+                return;
             }
-            false
-        });
+            candidate.valid.store(false, Ordering::Release);
+            candidate.permits.close();
+            registry.remove(key)
+        };
+        drop(removed);
+    }
+
+    fn count_discarded(&self, count: usize) {
+        self.idle_connections.fetch_sub(count, Ordering::Relaxed);
+        self.discarded_total
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    fn invalidate_instance(&self, instance_id: &str, before_revision: u64) {
+        let removed = {
+            let mut registry = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<_> = registry
+                .by_instance
+                .get(instance_id)
+                .into_iter()
+                .flatten()
+                .filter(|key| key.route_revision < before_revision)
+                .cloned()
+                .collect();
+            keys.iter()
+                .filter_map(|key| {
+                    let endpoint = registry.remove(key)?;
+                    endpoint.valid.store(false, Ordering::Release);
+                    endpoint.permits.close();
+                    Some(endpoint)
+                })
+                .collect::<Vec<_>>()
+        };
+        self.drain_invalidated(removed);
+    }
+
+    fn clear(&self) {
+        // Detach the index in constant time. Existing leases are fenced below;
+        // no request can look up these detached endpoints again.
+        let registry = {
+            let mut current = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            current.invalidated.store(true, Ordering::Release);
+            let next_id = current.next_id;
+            std::mem::replace(
+                &mut *current,
+                EndpointRegistry {
+                    next_id,
+                    ..Default::default()
+                },
+            )
+        };
+        self.drain_invalidated(registry.endpoints.into_values());
+    }
+
+    fn drain_invalidated(&self, endpoints: impl IntoIterator<Item = Arc<EndpointPool>>) {
+        for endpoint in endpoints {
+            let idle = {
+                let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
+                endpoint.valid.store(false, Ordering::Release);
+                endpoint.permits.close();
+                let removed = std::mem::take(&mut *idle);
+                self.count_discarded(removed.len());
+                removed
+            };
+            drop(idle);
+        }
     }
 }
 
@@ -1036,3 +1179,7 @@ mod retry_tests {
         connection.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "http_pool_maintenance_tests.rs"]
+mod maintenance_tests;

@@ -270,6 +270,7 @@ data_plane_ingress_http_responses_total{{class=\"other\"}} {}\n",
             self.responses_other.load(Ordering::Relaxed),
         );
         let (received, sent) = self.traffic.snapshot();
+        let _ = writeln!(output, "data_plane_ingress_traffic_sampled_at_seconds {:.3}\ndata_plane_ingress_frontend_active_connections {}", self.traffic.sampled_at_ms() as f64 / 1000.0, self.traffic.active_connections());
         let _ = writeln!(
             output,
             "data_plane_ingress_http_responses_total{{class=\"1xx\"}} {}",
