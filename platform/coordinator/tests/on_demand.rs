@@ -1505,11 +1505,16 @@ async fn ambiguous_resume_deadline_retains_owner_and_never_starts_another_node()
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn sleeping_node_loss_only_restores_after_demand() {
-    let rig = Rig::new(Duration::from_secs(2)).await;
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
     rig.session
         .invalidate_node("a", &rig.source.report.session_id)
         .await
         .unwrap();
+    // Load the staged loss into the live catalog and only rejoin the survivor.
+    // Production invalidation updates both storage and the live Coordinator.
+    rig.restart_coordinator(false).await;
+    rig.target.report.heartbeat_sequence += 1;
+    register(&rig.address, &mut rig.target).await;
     assert_eq!(
         rig.session
             .get("sleep")
@@ -1596,6 +1601,8 @@ async fn redis_restart_preserves_pending_wake_and_restore_point() {
     .await
     .unwrap();
     assert_eq!(after, pending);
+    // Drive the production maintenance phase that repairs a reconnected store.
+    assert_eq!(rig.rpc.expire_nodes().await.unwrap(), 0);
     assert_eq!(rig.rpc.resume_pending().await.unwrap(), 1);
     assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
 }
@@ -2392,15 +2399,15 @@ async fn background_resume_round_does_not_starve_later_intents() {
         rig.session.request_resume(&id, 1).await.unwrap();
     }
     rig.session.request_resume("sleep", 1).await.unwrap();
-    // Only the source rejoins. The staged intents on b remain blocked and
-    // must not prevent the next bounded round from reaching the live source.
+    // Only the source rejoins. The blocked intents must not prevent two bounded
+    // rounds from reaching it, regardless of the randomized catalog shard order.
     rig.restart_coordinator(false).await;
     rig.source.report.heartbeat_sequence += 1;
     rig.source.report.reconciling = true;
     register(&rig.address, &mut rig.source).await;
-    rig.rpc.resume_pending().await.unwrap();
-    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 0);
-    rig.rpc.resume_pending().await.unwrap();
+    let completed =
+        rig.rpc.resume_pending().await.unwrap() + rig.rpc.resume_pending().await.unwrap();
+    assert_eq!(completed, 1);
     assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
     assert!(rig.session.get("sleep").await.unwrap().resume.is_none());
 }

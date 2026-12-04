@@ -84,6 +84,12 @@ fn running() -> EnvironmentRecord {
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage regression suite"]
 async fn receipt_follows_recovered_environment() {
+    // This scenario spans multiple recoveries and a Redis restart. Keep its
+    // complete state machine off the default debug test thread's stack.
+    Box::pin(receipt_recovery_scenario()).await;
+}
+
+async fn receipt_recovery_scenario() {
     let mut rig = common::Redis::new().await;
     let session = rig.store().await.begin(1).await.unwrap();
     registered(&session, "source").await;

@@ -69,6 +69,8 @@ class CargoCacheTests(unittest.TestCase):
 
             primary = self.cache.discover(root, rustc=str(rustc))
             worktree = self.cache.discover(linked, rustc=str(rustc))
+            self.assertEqual(primary.primary, root.resolve())
+            self.assertEqual(worktree.primary, root.resolve())
             self.assertEqual(primary.shared_target, worktree.shared_target)
             self.assertNotEqual(primary.isolated_target, worktree.isolated_target)
             self.assertEqual(primary.cache_key, "aarch64-apple-darwin-rust1.95.0")
