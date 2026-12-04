@@ -45,7 +45,7 @@ pub(super) fn io_failure(
         if let Some(stat) = filesystem_space(path) {
             details.push((
                 "available_bytes",
-                stat.f_bavail.saturating_mul(stat.f_frsize).into(),
+                available_bytes(stat.f_bavail, stat.f_frsize).into(),
             ));
             if stat.f_files > 0 {
                 details.push(("available_inodes", stat.f_favail.into()));
@@ -63,6 +63,11 @@ pub(super) fn io_failure(
         ("outcome", "terminal".into()),
     ]);
     map_value(fields)
+}
+
+// statvfs block counts and fragment sizes can have different unsigned widths.
+fn available_bytes(blocks: impl Into<u64>, fragment_size: impl Into<u64>) -> u64 {
+    blocks.into().saturating_mul(fragment_size.into())
 }
 
 fn filesystem_space(path: &Path) -> Option<libc::statvfs> {
@@ -532,6 +537,13 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_string(), value.clone()))
             .collect()
+    }
+
+    #[test]
+    fn statvfs_bytes_preserve_counter_widths_and_saturate_on_overflow() {
+        assert_eq!(available_bytes(1_u32 << 20, 4096_u32), 1_u64 << 32);
+        assert_eq!(available_bytes(2_u32, 1_u64 << 32), 1_u64 << 33);
+        assert_eq!(available_bytes(u64::MAX, 2_u64), u64::MAX);
     }
 
     #[test]
