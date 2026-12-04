@@ -214,10 +214,12 @@ impl Operations {
         } else {
             None
         };
-        let seconds = if matches!(kind, Kind::Pause | Kind::Snapshot) {
-            number(&body, "timeoutSeconds", 300, 3600)?
-        } else {
+        // Delete never forwards a stop budget to the node, so it keeps the fixed
+        // default instead of accepting a field that would be silently dropped.
+        let seconds = if kind == Kind::Delete {
             300
+        } else {
+            number(&body, "timeoutSeconds", 300, 3600)?
         };
         let name = body
             .get("name")
