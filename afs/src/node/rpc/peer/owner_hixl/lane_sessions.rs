@@ -1,24 +1,25 @@
-//! Read-only multiplexing. Each request slot owns its own pending Release; only the
-//! control grant and its failure fence are shared by requests assigned to one lane.
+//! Reads and writes multiplex one control session per lane. A request slot owns its
+//! pending read release or write window; the lane wire owns the control grant.
 use super::{
-    HomeLease, HomePool, HomeSession, OwnerHixlReader, ParkedFlush, RootAccess, protocol_error,
-    remaining,
+    HomeLease, HomePool, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader, ParkedFlush, RootAccess,
+    protocol_error, remaining,
 };
 use afs_error::Result;
 use afs_protocol::node_data::owner_files_client::OwnerFilesClient;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit};
 use tonic::transport::Channel;
 
 pub(super) struct LaneSessions {
     next: AtomicUsize,
-    wires: Vec<Mutex<Option<Wire>>>,
+    wires: Vec<WireSlot>,
 }
 
 type Wire = Arc<HomeSession>;
+type WireSlot = Mutex<Option<Wire>>;
 
 // Per Home: make progress past a slow lane without sending a cold grant for
 // every device at once. Foreground demand can still negotiate other lanes.
@@ -47,6 +48,8 @@ impl LaneSessions {
 }
 
 impl OwnerHixlReader {
+    // A validated successor already owns a credit on this grant.
+    #[allow(clippy::too_many_arguments)]
     async fn lane_session(
         &self,
         mut current: MutexGuard<'_, Option<Wire>>,
@@ -55,38 +58,30 @@ impl OwnerHixlReader {
         client: &OwnerFilesClient<Channel>,
         access: &RootAccess,
         deadline: Instant,
+        has_successor: bool,
     ) -> Result<Option<Arc<HomeSession>>> {
-        if let Some(active) = current.as_mut() {
-            let same_home = active.reply.home_session_id == access.home_session_id;
-            let release_fenced = active.release_fenced.load(Ordering::Acquire);
-            let poisoned = active.poisoned.load(Ordering::Acquire);
-            let retired = active.retired.load(Ordering::Acquire);
+        if let Some(active) = current.as_ref() {
             let has_leases_or_tickets = Arc::strong_count(active) > 1;
-            let fenced = poisoned || retired || release_fenced;
-            if same_home
-                && (active.unresolved_io.load(Ordering::Acquire)
-                    || (fenced && has_leases_or_tickets))
-            {
-                return Err(afs_error::Error::coded(
-                    afs_error::NODE_TRANSFER_UNAVAILABLE,
-                    "OwnerFs HIXL read lane is fenced",
-                ));
+            if active.unresolved_io.load(Ordering::Acquire) {
+                return Err(lane_unavailable());
             }
-            if same_home
-                && !fenced
+            if !must_rotate(active, access, has_successor)
                 && (active.home_idle() < self.policy.session_idle || has_leases_or_tickets)
             {
                 return Ok(Some(active.clone()));
             }
-            // A new Home generation cannot accept any ticket from its predecessor. For an
-            // idle, clean session of the same generation release its quota before negotiating.
-            if same_home
-                && !retired
-                && let Err(error) = super::close_session(active, remaining(deadline)?).await
-            {
-                return Err(error);
+            // No Close while any slot or in-flight recovery still owns the grant.
+            // A generation change follows the same drain rule as other rotations.
+            if has_leases_or_tickets {
+                return Err(lane_unavailable());
             }
-            // An acknowledged Close proves that the old grant is drained.
+            if !active.retired.load(Ordering::Acquire) {
+                let started = Instant::now();
+                let closed =
+                    super::close_session(active, remaining(deadline)?.min(self.timeout)).await;
+                self.observe(super::Operation::Close, started.elapsed(), closed.is_ok());
+                closed?;
+            }
             *current = None;
         }
         let Some(session) = self
@@ -116,7 +111,7 @@ impl OwnerHixlReader {
         let lanes = pool
             .lanes
             .as_ref()
-            .ok_or_else(|| protocol_error("missing read lanes"))?;
+            .ok_or_else(|| protocol_error("missing HIXL lanes"))?;
         if pool.unsupported(&access.home_session_id) {
             return Ok(false);
         }
@@ -125,7 +120,7 @@ impl OwnerHixlReader {
                 let current = tokio::time::timeout(remaining(deadline)?, lanes.wires[lane].lock())
                     .await
                     .map_err(|_| admission_timeout())?;
-                self.lane_session(current, lane, home, client, access, deadline)
+                self.lane_session(current, lane, home, client, access, deadline, false)
                     .await
             }
             .await;
@@ -157,7 +152,9 @@ impl OwnerHixlReader {
         first_error.map_or(Ok(supported), Err)
     }
 
-    pub(super) async fn acquire_lane_read(
+    // The caller has already acquired a permit from this Home's shared pool.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn acquire_lane(
         &self,
         pool: Arc<HomePool>,
         home: &str,
@@ -165,79 +162,87 @@ impl OwnerHixlReader {
         access: &RootAccess,
         deadline: Instant,
         permit: OwnedSemaphorePermit,
+        purpose: LeaseUse<'_>,
     ) -> Result<Option<HomeLease>> {
         let lanes = pool
             .lanes
             .as_ref()
-            .ok_or_else(|| protocol_error("missing read lanes"))?;
-        let start = lanes.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
-        let mut failed = vec![false; lanes.wires.len()];
+            .ok_or_else(|| protocol_error("missing HIXL lanes"))?;
+        let mut start = lanes.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
+        let mut failed_wires = vec![false; lanes.wires.len()];
         let mut last_error = None;
+        let mut ready = None;
         loop {
             let mut busy = FuturesUnordered::new();
             for offset in 0..pool.slots.len() {
                 let index = (start + offset) % pool.slots.len();
                 let lane = index % lanes.wires.len();
                 let slot = &pool.slots[index];
-                let Ok(mut guard) = slot.clone().try_lock_owned() else {
-                    if !failed[lane] {
-                        busy.push(async move { drop(slot.lock().await) }.boxed());
+                let wire = &lanes.wires[lane];
+                let wait = || {
+                    async move {
+                        let guard = slot.clone().lock_owned().await;
+                        let current = wire.lock().await;
+                        (index, guard, current)
                     }
-                    continue;
+                    .boxed()
                 };
-                if guard
-                    .session
-                    .as_ref()
-                    .is_some_and(|old| old.reply.home_session_id != access.home_session_id)
-                {
-                    // An old ticket is never released against a new generation.
-                    guard.parked = None;
-                    guard.cleanup = None;
-                    guard.scheduled_release = None;
-                    guard.session = None;
-                }
-                // Retry failed attempts immediately. Otherwise let the bounded flush own
-                // the parked read until it hands the ticket back to the foreground.
-                if guard.has_pending_read_release()
-                    && (guard.cleanup.is_some() || guard.scheduled_release.is_none())
-                    && let Some(session) = guard.session.clone()
-                {
-                    // Reserve time to scan other lanes if this Release stalls. The
-                    // idempotent ticket stays parked until Home acknowledges it.
-                    let budget = remaining(deadline)?;
-                    let budget = if lanes.wires.len() > 1 && offset + 1 < pool.slots.len() {
-                        budget / 2
+                let (mut guard, current) = if let Some(pair) = ready.take() {
+                    pair
+                } else if let Ok(guard) = slot.clone().try_lock_owned() {
+                    if let Ok(current) = wire.try_lock() {
+                        (guard, current)
                     } else {
-                        budget
-                    };
-                    let retry = tokio::time::timeout(
-                        budget,
-                        guard.flush_parked(
-                            &session,
-                            self.timeout.min(super::RELEASE_RETRY_RPC_TIMEOUT),
-                            self.metrics.as_ref(),
-                        ),
-                    )
-                    .await
-                    .unwrap_or_else(|_| Err(admission_timeout()));
-                    if let Err(error) = retry {
-                        failed[lane] = true;
-                        last_error = Some(error);
+                        busy.push(wait());
                         continue;
                     }
-                    failed[lane] = false;
-                }
-                if failed[lane] {
-                    continue;
-                }
-                let wire = &lanes.wires[lane];
-                let Ok(current) = wire.try_lock() else {
-                    // A prewarm can own the wire without owning a request slot.
-                    busy.push(async move { drop(wire.lock().await) }.boxed());
+                } else {
+                    if !failed_wires[lane] {
+                        busy.push(wait());
+                    }
                     continue;
                 };
+                let current = if guard.has_pending_read_release() || guard.write_window.is_some() {
+                    let same_wire = guard.session.as_ref().is_some_and(|old| {
+                        current
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(old, active))
+                    });
+                    // Pending tickets pin their original grant. Do not keep the target wire
+                    // locked while a Release or Abort goes to that grant.
+                    drop(current);
+                    let alternate = lanes.wires.len() > 1 && offset + 1 < pool.slots.len();
+                    let drained = match self
+                        .drain_slot(&mut guard, access, deadline, purpose, same_wire, alternate)
+                        .await
+                    {
+                        Ok(drained) => drained,
+                        Err(error) => {
+                            last_error = Some(error);
+                            continue;
+                        }
+                    };
+                    if drained && same_wire {
+                        failed_wires[lane] = false;
+                    }
+                    if failed_wires[lane] && guard.write_window.is_none() {
+                        continue;
+                    }
+                    let Ok(current) = wire.try_lock() else {
+                        busy.push(wait());
+                        continue;
+                    };
+                    current
+                } else {
+                    guard.session = None;
+                    if failed_wires[lane] {
+                        continue;
+                    }
+                    current
+                };
+                let has_successor = guard.write_window.is_some();
                 let session = match self
-                    .lane_session(current, lane, home, client, access, deadline)
+                    .lane_session(current, lane, home, client, access, deadline, has_successor)
                     .await
                 {
                     Ok(Some(session)) => session,
@@ -246,19 +251,19 @@ impl OwnerHixlReader {
                         return Ok(None);
                     }
                     Err(error) => {
-                        failed[lane] = true;
+                        failed_wires[lane] = true;
                         last_error = Some(error);
                         continue;
                     }
                 };
-                if guard.has_pending_read_release()
+                if (guard.has_pending_read_release() || guard.write_window.is_some())
                     && !guard
                         .session
                         .as_ref()
                         .is_some_and(|old| Arc::ptr_eq(old, &session))
                 {
                     return Err(protocol_error(
-                        "cannot move a pending read release to another session",
+                        "cannot move a pending ticket to another session",
                     ));
                 }
                 guard.touched = Some(Instant::now());
@@ -276,19 +281,165 @@ impl OwnerHixlReader {
                 }));
             }
             if !busy.is_empty() {
-                tokio::time::timeout(remaining(deadline)?, busy.next())
-                    .await
-                    .map_err(|_| admission_timeout())?;
-                continue;
+                // Keep the FIFO handoff. Dropping these guards and trying the same
+                // locks again lets competing waiters hand them around until timeout.
+                if let Some((index, slot, wire)) =
+                    tokio::time::timeout(remaining(deadline)?, busy.next())
+                        .await
+                        .map_err(|_| admission_timeout())?
+                {
+                    start = index;
+                    ready = Some((slot, wire));
+                    continue;
+                }
             }
             return last_error.map_or(Ok(None), Err);
         }
     }
+
+    /// Drains tickets through the slot's original session before changing its grant or use.
+    async fn drain_slot(
+        &self,
+        slot: &mut HomeSlot,
+        access: &RootAccess,
+        deadline: Instant,
+        purpose: LeaseUse<'_>,
+        same_wire: bool,
+        alternate: bool,
+    ) -> Result<bool> {
+        let old = slot
+            .session
+            .clone()
+            .ok_or_else(|| protocol_error("pending HIXL ticket has no owning session"))?;
+        // Only a matching writer on the original grant may consume a successor,
+        // including at the budget limit: the window already owns its ticket credit.
+        let reuse_window = same_wire
+            && !must_rotate(&old, access, true)
+            && old.home_idle() < self.policy.session_idle
+            && slot.write_window.as_ref().is_some_and(|window| {
+                matches!(purpose, LeaseUse::Write(Some(handle)) if window.can_reuse(access, handle))
+            });
+        let mut drained = false;
+        if slot.write_window.is_some() && !reuse_window {
+            slot.return_write_window(&old, drain_budget(deadline, alternate)?.min(self.timeout))
+                .await?;
+            drained = true;
+        }
+        // Only a healthy read on the original wire can piggyback a Release. Retry
+        // a failed attempt or one handed back by the background worker immediately.
+        if slot.has_pending_read_release()
+            && (!same_wire
+                || must_rotate(&old, access, false)
+                || !matches!(purpose, LeaseUse::Read)
+                || slot.cleanup.is_some()
+                || slot.scheduled_release.is_none())
+        {
+            let budget = drain_budget(deadline, alternate)?;
+            tokio::time::timeout(
+                budget,
+                slot.flush_parked(
+                    &old,
+                    self.timeout.min(super::RELEASE_RETRY_RPC_TIMEOUT),
+                    self.metrics.as_ref(),
+                ),
+            )
+            .await
+            .map_err(|_| admission_timeout())??;
+            slot.scheduled_release = None;
+            drained = true;
+        }
+        // flush_parked can clear the session on acknowledgement. Keep its owner if
+        // a successor is still attached; otherwise let the wire rotate if needed.
+        slot.session =
+            (slot.has_pending_read_release() || slot.write_window.is_some()).then_some(old);
+        Ok(drained)
+    }
+}
+
+fn must_rotate(session: &HomeSession, access: &RootAccess, has_successor: bool) -> bool {
+    session.reply.home_session_id != access.home_session_id
+        || session.unresolved_io.load(Ordering::Acquire)
+        || session.poisoned.load(Ordering::Acquire)
+        || session.retired.load(Ordering::Acquire)
+        || session.release_fenced.load(Ordering::Acquire)
+        || (!has_successor && session.write_budget.is_full())
+}
+
+fn drain_budget(deadline: Instant, alternate: bool) -> Result<Duration> {
+    let budget = remaining(deadline)?;
+    Ok(if alternate { budget / 2 } else { budget })
+}
+
+fn lane_unavailable() -> afs_error::Error {
+    afs_error::Error::coded(
+        afs_error::NODE_TRANSFER_UNAVAILABLE,
+        "OwnerFs HIXL lane is fenced or draining",
+    )
 }
 
 fn admission_timeout() -> afs_error::Error {
     afs_error::Error::coded(
         afs_error::CLIENT_DEADLINE_EXCEEDED,
-        "OwnerFs HIXL read lane admission timed out",
+        "OwnerFs HIXL lane admission timed out",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::write_budget::MAX_SESSION_WRITE_TICKETS;
+    use super::{HomeSession, LaneSessions, RootAccess, must_rotate};
+    use afs_protocol::node_data::OwnerNegotiateHixlReply;
+    use afs_protocol::node_data::owner_files_client::OwnerFilesClient;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+    use tonic::transport::Channel;
+
+    #[test]
+    fn pool_is_busy_while_a_lane_is_locked() {
+        let lanes = LaneSessions::new(1);
+        assert!(lanes.is_idle());
+        let _guard = lanes.wires[0].try_lock().unwrap();
+        assert!(!lanes.is_idle());
+    }
+
+    #[tokio::test]
+    async fn full_budget_only_allows_an_existing_write_successor() {
+        let access = RootAccess {
+            home_session_id: "original".into(),
+            ..Default::default()
+        };
+        let session = session(&access);
+        for _ in 0..MAX_SESSION_WRITE_TICKETS {
+            session.write_budget.try_reserve().unwrap().mark_sent();
+        }
+        assert!(must_rotate(&session, &access, false));
+        assert!(!must_rotate(&session, &access, true));
+        session.release_fenced.store(true, Ordering::Release);
+        assert!(must_rotate(&session, &access, true));
+        session.release_fenced.store(false, Ordering::Release);
+        let next = RootAccess {
+            home_session_id: "successor".into(),
+            ..access
+        };
+        assert!(must_rotate(&session, &next, true));
+    }
+
+    fn session(access: &RootAccess) -> HomeSession {
+        let client =
+            OwnerFilesClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy());
+        HomeSession {
+            last_home_activity: Instant::now().into(),
+            lane: Some(0),
+            reply: OwnerNegotiateHixlReply {
+                home_session_id: access.home_session_id.clone(),
+                ..Default::default()
+            },
+            client,
+            write_budget: Default::default(),
+            poisoned: Default::default(),
+            release_fenced: Default::default(),
+            unresolved_io: Default::default(),
+            retired: Default::default(),
+        }
+    }
 }

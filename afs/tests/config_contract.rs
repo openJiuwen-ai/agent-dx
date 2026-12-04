@@ -1256,7 +1256,7 @@ peer='/tmp/peer.pem'";
 
 #[cfg(feature = "ownerfs")]
 #[test]
-fn hixl_per_lane_read_sessions_require_budget_for_all_devices_and_disable_writes() {
+fn hixl_per_lane_sessions_validate_buffered_writes_and_device_capacity() {
     let prefix = "fs='ownerfs'
 data_mode='auto'
 grpc_listen='192.0.2.10:7500'
@@ -1288,15 +1288,93 @@ device_id=2";
         assert_eq!(lane.export_slots, 96);
     }
 
-    let error = resolve_hixl_table(
-        prefix,
-        &table("ownerfs_sessions_per_home=3\nownerfs_buffered_writes=true"),
-    )
-    .unwrap_err();
-    assert!(error.message().contains("ownerfs_buffered_writes"));
-
+    let mixed = |options: &str| table(&format!("ownerfs_buffered_writes=true\n{options}"));
     let disabled = prefix.replace("data_mode='auto'", "data_mode='grpc'");
     assert!(resolve_hixl_table(&disabled, &table("ownerfs_sessions_per_home=2")).is_ok());
+
+    let below_minimum = mixed("ownerfs_sessions_per_home=2");
+    let error = resolve_hixl_table(prefix, &below_minimum).unwrap_err();
+    assert!(error.message().contains("ownerfs_sessions_per_home"));
+    assert!(resolve_hixl_table(&disabled, &below_minimum).is_ok());
+
+    let at_minimum = mixed("ownerfs_sessions_per_home=3");
+    let cfg = resolve_hixl_table(prefix, &at_minimum).unwrap();
+    assert!(cfg.hixl.ownerfs_read_sessions_per_lane);
+    assert!(cfg.hixl.ownerfs_buffered_writes);
+    for lane in cfg.hixl.runtime_options_per_device().unwrap() {
+        assert_eq!(lane.export_slots, 96);
+    }
+
+    let single_lane = format!(
+        "trusted_peers=['peer']\nownerfs_read_sessions_per_lane=true\nownerfs_buffered_writes=true\nownerfs_sessions_per_home=1\n{HIXL_DEVICE}"
+    );
+    let cfg = resolve_hixl_table(prefix, &single_lane).unwrap();
+    assert_eq!(cfg.hixl.ownerfs_sessions_per_home, 1);
+    assert!(cfg.hixl.ownerfs_read_sessions_per_lane);
+    assert!(cfg.hixl.ownerfs_buffered_writes);
+    let lanes = cfg.hixl.runtime_options_per_device().unwrap();
+    assert_eq!(lanes.len(), 1);
+    assert_eq!(lanes[0].export_slots, 32);
+
+    let at_limit =
+        mixed("ownerfs_sessions_per_home=128\nreceive_slots=8\nexport_slots_per_session=8");
+    let cfg = resolve_hixl_table(prefix, &at_limit).unwrap();
+    assert_eq!(cfg.hixl.ownerfs_sessions_per_home, 128);
+    for lane in cfg.hixl.runtime_options_per_device().unwrap() {
+        assert_eq!(lane.export_slots, 1024);
+    }
+
+    for options in ["receive_slots=7", "export_slots_per_session=7"] {
+        let error = resolve_hixl_table(prefix, &mixed(options)).unwrap_err();
+        assert!(error.message().contains("hixl.ownerfs_read_group_bytes"));
+    }
+
+    let error = resolve_hixl_table(prefix, &mixed("ownerfs_sessions_per_home=129")).unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("ownerfs_sessions_per_home must be 1..=128")
+    );
+    let error = resolve_hixl_table(
+        prefix,
+        &mixed("ownerfs_sessions_per_home=6\nexport_slots_per_session=683"),
+    )
+    .unwrap_err();
+    assert!(error.message().contains("times ownerfs_sessions_per_home"));
+}
+
+#[cfg(feature = "ownerfs")]
+#[test]
+fn hixl_buffered_writes_keep_pool_mode_compatible() {
+    let prefix = "fs='ownerfs'
+data_mode='auto'
+grpc_listen='192.0.2.10:7500'
+tls_encryption_enabled=true
+tls_ca_certificate='/tmp/ca.pem'
+tls_identity_certificate='/tmp/node.pem'
+tls_identity_private_key='/tmp/node.key'
+tls_server_name='node'
+[trusted_node_certs]
+peer='/tmp/peer.pem'";
+    let table = |sessions| {
+        format!(
+            "trusted_peers=['peer']\nownerfs_buffered_writes=true\nownerfs_sessions_per_home={sessions}\n{HIXL_DEVICE}"
+        )
+    };
+    let cfg = resolve_hixl_table(prefix, &table(32)).unwrap();
+    assert!(cfg.hixl.ownerfs_buffered_writes);
+    assert!(!cfg.hixl.ownerfs_read_sessions_per_lane);
+    assert_eq!(
+        cfg.hixl.runtime_options_per_device().unwrap()[0].export_slots,
+        1024
+    );
+
+    let error = resolve_hixl_table(prefix, &table(33)).unwrap_err();
+    assert!(
+        error
+            .message()
+            .contains("ownerfs_sessions_per_home must be 1..=32")
+    );
 }
 
 #[test]
