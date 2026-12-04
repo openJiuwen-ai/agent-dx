@@ -60,6 +60,7 @@ separate failure cases; this protocol does not promise transparent stream migrat
 | `POST /tasks/{task_id}/quiesce` | Revoke grants, settle local work, issue an empty-node permit. |
 | `POST /tasks/{task_id}/revoke-delete` | Revoke a pending delete after Kubernetes CAS advances that Pod's RV. |
 | `POST /tasks/{task_id}/enroll-node` | Enroll or replay a bootstrap-isolated worker in a scoped validation task. |
+| `POST /tasks/{task_id}/retire-node` | Retire a permanently lost, unverified scoped member after a different worker has been verified. |
 | `POST /tasks/{task_id}/verify-node` | Recheck empty evidence, registered recovery capabilities and session, then restore original admission. |
 | `POST /tasks/{task_id}/complete` | Release verified node gates and complete the task. |
 | `POST /tasks/{task_id}/abort` | Freeze, restore an untouched original Pod, or finalize rollback. |
@@ -122,7 +123,7 @@ with a known inventory, the Coordinator records `verified` and releases the
 task's scheduling pause in one write. A lost response can be reconciled by
 reading the same task. A verified worker remains pinned to its Pod UID,
 including workers marked `verified` by earlier Coordinator versions.
-Run `complete` after all members are verified. Verification and completion
+Run `complete` after all remaining members are verified. Verification and completion
 preserve an independent administrative pause. A scoped task accepts no migration, Pod deletion
 or in-place rollback actions. Keep serving workers running and retry the same
 task if verification or finalization is interrupted.
@@ -130,6 +131,33 @@ Upgrade every Coordinator replica before starting scoped validation. Keep all
 writers on a version that recognizes `verifying` until the task completes.
 Coordinators predating scoped registration reject its persisted task field,
 including after completion while that task remains the latest record.
+
+#### Permanent loss of an unverified worker
+
+If worker A disappears before verification, first confirm its cloud and Kubernetes
+identities have been removed. Enroll and verify replacement B in the same task.
+Check that every Coordinator supports `capabilities.scoped_retirement`, then
+POST `/tasks/{task_id}/retire-node` with the task ID, epoch, a stable operation
+ID, A's last enrolled Pod UID and session, and B's node ID.
+
+```json
+{"task_id":"upgrade-42","epoch":1,"operation_id":"retire-a","node_id":"worker-a","pod_uid":"pod-a","node_session_id":"session-a","target_node_id":"worker-b"}
+```
+
+ADX requires a durable retirement record for A. On abrupt loss, collection waits
+for session invalidation and the configured `node_retention_seconds` (default
+1800). Pending ownership writes and remaining Environment references prevent
+collection. B must still have its verified session and be eligible for
+scheduling. Each replacement can back one retirement. Cloud purchase attribution
+and the cohort's capacity floor remain the executor's responsibility. An
+executor tracking the original workers must reconcile its own membership before
+handing back scaling control.
+
+After success, A appears in `retired_nodes` and B stays in `nodes`. Retry the
+same request if its reply is lost, then complete the original task. A's departed
+session is permanently fenced. A different session using A's node ID may
+register again after the task ends. Keep all Coordinator replicas on a version
+that understands `retired_nodes` while this receipt is the latest task record.
 
 `register_source:true` explicitly adds a late source with its current Pod UID and
 process session. It is accepted by Active `prepare-node` or `drain-node`, or by Aborting

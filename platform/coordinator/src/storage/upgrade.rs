@@ -57,6 +57,14 @@ impl UpgradeOperation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedRetirement {
+    pub operation_id: String,
+    pub pod_uid: String,
+    pub node_session_id: String,
+    pub target_node_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(try_from = "UpgradeTaskWire")]
 pub struct UpgradeTask {
@@ -72,6 +80,8 @@ pub struct UpgradeTask {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub scoped_registration: bool,
     pub nodes: BTreeMap<String, UpgradeNode>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired_nodes: BTreeMap<String, ScopedRetirement>,
     pub operations: BTreeMap<String, UpgradeOperation>,
 }
 
@@ -90,6 +100,7 @@ struct UpgradeTaskWire {
     phase: String,
     scoped_registration: bool,
     nodes: BTreeMap<String, UpgradeNode>,
+    retired_nodes: BTreeMap<String, ScopedRetirement>,
     operations: BTreeMap<String, UpgradeOperation>,
     canaries: Option<BTreeMap<String, String>>,
     revoked_canaries: Option<BTreeSet<String>>,
@@ -130,6 +141,7 @@ impl TryFrom<UpgradeTaskWire> for UpgradeTask {
             phase: value.phase,
             scoped_registration: value.scoped_registration,
             nodes: value.nodes,
+            retired_nodes: value.retired_nodes,
             operations: value.operations,
         })
     }
@@ -144,6 +156,17 @@ impl UpgradeTask {
     }
     pub(crate) fn isolates_registration(&self, id: &str) -> bool {
         self.active() && (!self.scoped_registration || self.nodes.contains_key(id))
+    }
+    pub(crate) fn may_retire_scoped_member(&self, id: &str, session: &str) -> bool {
+        self.phase == "Active"
+            && self.scoped_registration
+            && self.nodes.get(id).is_some_and(|n| {
+                n.node_session_id == session
+                    && matches!(n.phase.as_str(), "pending" | "quiescing" | "verifying")
+            })
+    }
+    pub(crate) fn retains_offline_worker(&self, id: &str, session: &str) -> bool {
+        self.isolates_registration(id) && !self.may_retire_scoped_member(id, session)
     }
     pub(crate) fn owns_upgrade_pause(&self, node: &StoredNode) -> bool {
         node.scheduling_paused
@@ -420,7 +443,12 @@ impl Session {
             }
             let mut checks = vec![(HEADER.into(), raw.clone())];
             let old_active = previous.as_ref().filter(|old| old.active());
-            if old_active.is_some_and(|old| old.scoped_registration != task.scoped_registration) {
+            if old_active.is_some_and(|old| {
+                old.scoped_registration != task.scoped_registration
+                    || old.retired_nodes != task.retired_nodes
+                    || (old.scoped_registration
+                        && old.nodes.keys().any(|id| !task.nodes.contains_key(id)))
+            }) {
                 return Err(Error::Conflict);
             }
             if let Some(old) = old_active {

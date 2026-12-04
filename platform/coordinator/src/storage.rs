@@ -53,7 +53,7 @@ use tokio::{
     sync::{broadcast, Mutex},
     time::timeout,
 };
-pub use upgrade::{UpgradeNode, UpgradeOperation, UpgradeTask};
+pub use upgrade::{ScopedRetirement, UpgradeNode, UpgradeOperation, UpgradeTask};
 pub(crate) use volumes::has_volumes;
 pub use volumes::{
     AuthorizedExecution, Initialization, InitializationAction, InitializationOwner, StoredVolume,

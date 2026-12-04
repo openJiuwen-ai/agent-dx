@@ -364,6 +364,164 @@ async fn replace_unverified_pod(quiesced: bool) {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn scoped_task_can_finish_after_an_empty_lost_worker_is_replaced_on_a_different_node() {
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
+    let heartbeat = Duration::from_secs(1);
+    rig.restart_coordinator_with(false, heartbeat, 1, Duration::from_secs(60))
+        .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(adx_coordinator::autoscaling::serve(
+        listener,
+        rig.rpc.clone(),
+    ));
+    let period = Duration::from_secs(60);
+
+    let mut old = worker("lost", &rig.address, rig.remote.clone(), None).await;
+    old.manager.isolate_upgrade_bootstrap().unwrap();
+    report(&mut old, &rig.address, period).await.unwrap();
+    let old_binding =
+        json!({"node_id":"lost","pod_uid":"lost-pod","node_session_id":old.report.session_id});
+    let mut begin = json!({"task_id":"group","epoch":1,"namespace":"test","daemonset_uid":"v2",
+        "target_image":format!("image@sha256:{}", "e".repeat(64)), "scoped_registration":true,"nodes":[old_binding]});
+    post_upgrade(address, "tasks", begin.clone()).await;
+    let mut retire = old_binding;
+    retire["task_id"] = "group".into();
+    retire["epoch"] = 1.into();
+    retire["operation_id"] = "retire-lost".into();
+    retire["target_node_id"] = "replacement".into();
+    // Exercise loss after an empty permit exists, without a graceful unregister.
+    let old_policy = "/global-scheduler/node/localschedulingstatus?node_id=lost";
+    upgrade_request(address, "POST", old_policy, String::new()).await;
+    let permit = post_upgrade(address, "tasks/group/quiesce", retire.clone()).await;
+    assert!(permit["permit_id"].is_string());
+    old.task.abort();
+    let _ = (&mut old.task).await;
+    tokio::time::sleep(heartbeat + Duration::from_millis(30)).await;
+    rig.rpc.expire_nodes().await.unwrap();
+    let mut new = worker("replacement", &rig.address, rig.remote.clone(), None).await;
+    new.manager.isolate_upgrade_bootstrap().unwrap();
+    report(&mut new, &rig.address, period).await.unwrap();
+    let mut next = json!({"task_id":"group","epoch":1,"operation_id":"verify-new","node_id":"replacement",
+        "pod_uid":"new-pod","node_session_id":new.report.session_id});
+    post_upgrade(address, "tasks/group/enroll-node", next.clone()).await;
+    let fresh = post_upgrade(address, "tasks/group/quiesce", next.clone()).await;
+    next["permit_id"] = fresh["permit_id"].clone();
+    post_upgrade(address, "tasks/group/verify-node", next.clone()).await;
+    report(&mut new, &rig.address, period).await.unwrap();
+
+    let call = |action: &'static str, body: serde_json::Value| async move {
+        upgrade_response(address, "POST", action, body.to_string())
+            .await
+            .0
+    };
+    let endpoint = "tasks/group/retire-node";
+    assert_eq!(call("tasks/group/complete", next.clone()).await, 409);
+    assert_eq!(
+        call(endpoint, retire.clone()).await,
+        409,
+        "a missing heartbeat is insufficient"
+    );
+    // Advance the normal retirement policy in this fixture, without deleting Redis records.
+    timeout(Duration::from_secs(4), async {
+        while rig
+            .rpc
+            .collect_retired_nodes(Duration::from_secs(1))
+            .await
+            .unwrap()
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("unverified empty offline worker can retire after retention");
+    report(&mut new, &rig.address, period).await.unwrap();
+    begin["task_id"] = "another-task".into();
+    begin["scoped_registration"] = false.into();
+    begin["nodes"] = json!([{"node_id":"replacement","pod_uid":"new-pod","node_session_id":new.report.session_id}]);
+    assert_eq!(call("tasks", begin.clone()).await, 409);
+
+    for (key, value) in [
+        ("pod_uid", "stale-pod"),
+        ("node_session_id", "stale-session"),
+        ("target_node_id", "lost"),
+    ] {
+        let mut stale = retire.clone();
+        stale[key] = value.into();
+        assert_eq!(call(endpoint, stale).await, 409);
+    }
+    let scheduling = "/global-scheduler/node/localschedulingstatus?node_id=replacement";
+    upgrade_request(address, "POST", scheduling, String::new()).await;
+    assert_eq!(
+        call(endpoint, retire.clone()).await,
+        409,
+        "the replacement is administratively paused"
+    );
+    upgrade_request(address, "DELETE", scheduling, String::new()).await;
+    let updated = post_upgrade(address, endpoint, retire.clone()).await;
+    assert_eq!(
+        updated["retired_nodes"]["lost"]["operation_id"],
+        "retire-lost"
+    );
+    assert!(updated["nodes"].get("lost").is_none());
+    assert_eq!(updated["nodes"]["replacement"]["phase"], "verified");
+    assert_eq!(
+        post_upgrade(address, endpoint, retire.clone()).await,
+        updated
+    );
+    let mut wrong_replay = retire.clone();
+    wrong_replay["pod_uid"] = "unrelated-pod".into();
+    assert_eq!(call(endpoint, wrong_replay).await, 409);
+    assert!(rig
+        .session
+        .departed_node_sessions()
+        .await
+        .unwrap()
+        .contains(&("lost".to_owned(), old.report.session_id.clone())));
+    old.report.heartbeat_sequence += 10;
+    old.report.reconciling = true;
+    old.report.accepting_allocations = false;
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::Node("lost".into())).await,
+    );
+    assert_eq!(
+        client
+            .register_node(old.report.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    let mut recycled = worker("lost", &rig.address, rig.remote.clone(), None).await;
+    assert_eq!(
+        report(&mut recycled, &rig.address, period)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(
+        post_upgrade(address, "tasks/group/complete", next).await["phase"],
+        "Completed"
+    );
+    assert_eq!(
+        post_upgrade(address, endpoint, retire).await["phase"],
+        "Completed"
+    );
+    report(&mut recycled, &rig.address, period).await.unwrap();
+    let snapshot = rig.session.snapshot().await.unwrap();
+    let returned = &snapshot.nodes["lost"];
+    assert!(returned.scheduling_paused && returned.upgrade_pause.is_none());
+    assert_eq!(
+        post_upgrade(address, "tasks", begin).await["phase"],
+        "Active"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn scoped_worker_rebuild_can_resume_an_undelivered_verify_intent() {
     for retry_original in [false, true] {
         let redis = common::Redis::new().await;

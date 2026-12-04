@@ -1,6 +1,6 @@
 //! Operator-only upgrade orchestration; execution remains owned by adxlet.
 use super::*;
-use crate::storage::{UpgradeNode, UpgradeOperation, UpgradeTask};
+use crate::storage::{ScopedRetirement, UpgradeNode, UpgradeOperation, UpgradeTask};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -42,6 +42,17 @@ struct Action {
     target_pod_uid: String,
     environment_namespace: String,
     checkpoint_storage_alias: String,
+}
+
+impl Action {
+    fn retirement(&self) -> ScopedRetirement {
+        ScopedRetirement {
+            operation_id: self.operation_id.clone(),
+            pod_uid: self.pod_uid.clone(),
+            node_session_id: self.node_session_id.clone(),
+            target_node_id: self.target_node_id.clone(),
+        }
+    }
 }
 
 fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
@@ -420,7 +431,7 @@ impl CoordinatorRpc {
                 return Ok(
                     json!({"version":2,"node_protocol_version":3,"planned_migration":true,"paused_transfer":true,
                 "quiesce":true,"drain":true,"guarded_resume":true,"migrate_deferral":true,
-                "session_isolation":true,"session_rebind":true,"scoped_registration":true,"recovery_compatibility":true,"runtime_rootfs_identity":true}),
+                "session_isolation":true,"session_rebind":true,"scoped_registration":true,"scoped_retirement":true,"recovery_compatibility":true,"runtime_rootfs_identity":true}),
                 );
             }
             if method == hyper::Method::GET {
@@ -473,6 +484,18 @@ impl CoordinatorRpc {
                 .await?
                 .ok_or(Error::NotFound)?;
             task.require_protocol()?;
+            if action == "retire-node"
+                && task.scoped_registration
+                && task.task_id == id
+                && task.epoch == request.epoch
+            {
+                if let Some(receipt) = task.retired_nodes.get(&request.node_id) {
+                    if *receipt != request.retirement() {
+                        return Err(Error::Conflict);
+                    }
+                    return serde_json::to_value(task).map_err(|_| Error::Conflict);
+                }
+            }
             if !task.active()
                 && task.task_id == id
                 && task.epoch == request.epoch
@@ -488,7 +511,12 @@ impl CoordinatorRpc {
                 && (request.delete_intent
                     || !matches!(
                         action,
-                        "complete" | "enroll-node" | "quiesce" | "verify-node" | "rebind-session"
+                        "complete"
+                            | "enroll-node"
+                            | "retire-node"
+                            | "quiesce"
+                            | "verify-node"
+                            | "rebind-session"
                     )
                     || (!matches!(action, "complete" | "enroll-node")
                         && !task.nodes.contains_key(&request.node_id)))
@@ -519,6 +547,7 @@ impl CoordinatorRpc {
         }
         Box::pin(async move {
             match action {
+                "retire-node" => self.retire_scoped_node(&mut task, &request).await?,
                 "enroll-node" => self.enroll_scoped_node(&mut task, &request).await?,
                 "rebind-session" => self.rebind_node_session(&mut task, &request).await?,
                 "prepare-node" | "drain-node" => {
@@ -1248,14 +1277,70 @@ impl CoordinatorRpc {
             phase: "Active".into(),
             scoped_registration: request.scoped_registration,
             nodes,
+            retired_nodes: BTreeMap::new(),
             operations: BTreeMap::new(),
         };
         serde_json::to_value(session.save_upgrade(task, None).await?).map_err(|_| Error::Conflict)
     }
+    async fn retire_scoped_node(&self, task: &mut UpgradeTask, r: &Action) -> Result<()> {
+        let id = &r.node_id;
+        let target = task.nodes.get(&r.target_node_id).ok_or(Error::Conflict)?;
+        if !task.may_retire_scoped_member(id, &r.node_session_id)
+            || task
+                .nodes
+                .get(id)
+                .is_none_or(|binding| binding.pod_uid != r.pod_uid)
+            || !task.operations.is_empty()
+            || r.target_node_id == *id
+            || target.phase != "verified"
+            || task.retired_nodes.values().any(|receipt| {
+                receipt.target_node_id == r.target_node_id || receipt.operation_id == r.operation_id
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        let current = self.upgrade_node(&r.target_node_id).await?;
+        let view = self.node_view(&current, "").await?;
+        if view.task_id != task.task_id
+            || view.epoch != task.epoch
+            || view.phase != "verified"
+            || view.unknown
+            || view.revision != target.control_revision
+            || view.node_session_id != target.node_session_id
+        {
+            return Err(Error::Conflict);
+        }
+        let mut state = self.0.state.lock().await;
+        state.recover_authoritative_state().await?;
+        if state.live.get(&r.target_node_id).is_none_or(|live| {
+            live.session != target.node_session_id
+                || live.expired
+                || !live.inspected
+                || live.report.reconciling
+                || !live.report.accepting_allocations
+                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
+        }) || state.nodes.contains_key(id)
+            || state
+                .claims_in_flight
+                .values()
+                .any(|nodes| nodes.contains_key(id))
+        {
+            return Err(Error::Conflict);
+        }
+        *task = state
+            .session
+            .withdraw_retired_worker(task, id, r.retirement())
+            .await?;
+        state
+            .retired_sessions
+            .insert((id.clone(), r.node_session_id.clone()));
+        Ok(())
+    }
     /// The operator has checked the Kubernetes/ACK identity. Only bind its
     /// current isolated adxlet; a rebuilt, unverified worker must prove it is empty.
     async fn enroll_scoped_node(&self, task: &mut UpgradeTask, r: &Action) -> Result<()> {
-        if !task.scoped_registration
+        if task.retired_nodes.contains_key(&r.node_id)
+            || !task.scoped_registration
             || task.phase != "Active"
             || r.pod_uid.is_empty()
             || r.node_session_id.is_empty()

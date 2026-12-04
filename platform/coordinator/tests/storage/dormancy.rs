@@ -522,6 +522,99 @@ async fn maintenance_admission_and_terminal_registration_matrix() {
 
 #[tokio::test]
 #[ignore = "requires isolated real Redis"]
+async fn scoped_retirement_only_collects_expired_unverified_sessions() {
+    for (scoped, phase, successor, eligible) in [
+        (true, "pending", false, true),
+        (true, "pending", true, false),
+        (true, "quiescing", false, true),
+        (true, "verifying", false, true),
+        (true, "verified", false, false),
+        (false, "quiescing", false, false),
+    ] {
+        let rig = common::Redis::new().await;
+        let session = rig.store().await.begin(1).await.unwrap();
+        let id = "source";
+        maintenance_register(&session, id, "source-session", 1).await;
+        let mut task = maintenance_task(false);
+        task.scoped_registration = scoped;
+        task.nodes.get_mut(id).unwrap().phase = phase.into();
+        let task = session.save_upgrade(task, None).await.unwrap();
+        let sid = if successor {
+            maintenance_register(&session, id, "new-session", 1).await;
+            "new-session"
+        } else {
+            "source-session"
+        };
+        if matches!(phase, "quiescing" | "verifying") {
+            session
+                .set_upgrade_node_scheduling("upgrade", 1, id, true)
+                .await
+                .unwrap();
+        }
+        assert!(!session
+            .retire_expired_node(id, sid, u64::MAX, 60)
+            .await
+            .unwrap());
+        let offline = session.invalidate_node(id, sid).await.unwrap();
+        let since = offline.nodes[id]
+            .retirement
+            .as_ref()
+            .unwrap()
+            .since_unix_seconds;
+        assert!(!session
+            .retire_expired_node(id, sid, since + 59, 60)
+            .await
+            .unwrap());
+        assert!(!session
+            .retire_expired_node(id, "wrong-session", since + 60, 60)
+            .await
+            .unwrap());
+        assert_eq!(
+            session
+                .retire_expired_node(id, sid, since + 60, 60)
+                .await
+                .unwrap(),
+            eligible,
+            "{scoped} {phase}"
+        );
+        assert_eq!(
+            session.snapshot().await.unwrap().nodes.contains_key(id),
+            !eligible
+        );
+        assert_eq!(session.upgrade_task().await.unwrap().unwrap(), task);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn scoped_retirement_keeps_a_worker_referenced_by_a_paused_sandbox() {
+    let (_rig, session, record) = paused_fixture().await;
+    let mut task = maintenance_task(false);
+    task.scoped_registration = true;
+    task.nodes.get_mut("source").unwrap().phase = "pending".into();
+    session.save_upgrade(task, None).await.unwrap();
+    session
+        .invalidate_node("source", "source-session")
+        .await
+        .unwrap();
+    assert!(!session
+        .retire_expired_node("source", "source-session", u64::MAX, 60)
+        .await
+        .unwrap());
+    assert_eq!(
+        session.get("sleep").await.unwrap().assignment,
+        record.assignment
+    );
+    assert!(session
+        .snapshot()
+        .await
+        .unwrap()
+        .nodes
+        .contains_key("source"));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
 async fn scoped_upgrade_leaves_unenrolled_registration_and_retirement_alone() {
     let (_rig, session, _) = paused_fixture().await;
     maintenance_register(&session, "v1", "first", 1).await;
