@@ -275,6 +275,7 @@ dependencies = [
  "rmp",
  "rmp-serde",
  "rmpv",
+ "rustix 1.1.4",
  "serde",
  "serde-pickle",
  "serde_json",

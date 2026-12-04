@@ -236,7 +236,13 @@ partial data. An external tar extraction failure carries its own
 File downloads report filesystem open and stat failures with the same errno and
 operation fields before streaming begins.
 
-For resumable file uploads, each chunk append, status read and commit is serialized for the same staged part. A status request made during a write can wait for that write to finish. The returned offset counts the bytes retained even after a short transfer. A retry with a stale offset receives HTTP 409. Chunked HTTP uploads stream through a bounded buffer even when one wire chunk is large.
+For resumable file uploads, chunk appends, status reads and commits share a lock
+for the same staged part, including when paths reach its parent directory through
+different aliases. Uploads with the same filename and upload ID in separate
+directories can proceed independently. A status read waits for the active append
+to that part and returns the bytes retained even after a short transfer. A retry
+with a stale offset receives HTTP 409. Chunked HTTP uploads stream through a
+bounded buffer even when one wire chunk is large.
 
 A full tracked-command registry rejects a new start before spawn with HTTP 429,
 `RESOURCE_EXHAUSTED / after_backoff / not_started` and the submitted command ID.

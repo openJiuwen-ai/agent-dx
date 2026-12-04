@@ -23,6 +23,7 @@
 //! backend pool can reuse a connection through the Ingress proxy. Streaming responses
 //! that require EOF framing still advertise `Connection: close`.
 
+use super::upload_part::{Append, UploadPart};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, SeekFrom, Write};
@@ -1103,7 +1104,7 @@ async fn handle_file_upload(
         .await;
     }
     let open_started = Instant::now();
-    let opened = open_upload_file(Path::new(path), false).await;
+    let opened = open_upload_file(Path::new(path)).await;
     let open_ms = open_started.elapsed().as_millis();
     let copy_started = Instant::now();
     let Some((stats, flush_ms)) =
@@ -1174,41 +1175,36 @@ async fn handle_file_upload_chunk(
     trace_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let part = upload_part_path(path, upload_id);
-    let guard = lock_upload_part(&part).await;
     let offset = query_param(raw_path, "offset")
         .and_then(|v| percent_decode(&v))
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    let current = match std::fs::metadata(&part) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => {
-            drop(guard);
+    let part = match UploadPart::prepare_append(&part, offset).await {
+        Ok(Append::Ready(part)) => part,
+        Ok(Append::OffsetMismatch(current)) => {
             copy_request_body(sock, body_mode, initial_body, tmp, &mut tokio::io::sink()).await?;
-            return file_error_response(sock, path, "stat", &error).await;
+            let body = serde_json::json!({
+                "error": "offset mismatch",
+                "path": path,
+                "uploadId": upload_id,
+                "offset": current,
+                "expected_offset": current,
+            })
+            .to_string();
+            return write_resp(sock, 409, &body).await;
+        }
+        Err((operation, error)) => {
+            copy_request_body(sock, body_mode, initial_body, tmp, &mut tokio::io::sink()).await?;
+            return file_error_response(sock, path, operation, &error).await;
         }
     };
-    if offset != current {
-        drop(guard);
-        copy_request_body(sock, body_mode, initial_body, tmp, &mut tokio::io::sink()).await?;
-        let body = serde_json::json!({
-            "error": "offset mismatch",
-            "path": path,
-            "uploadId": upload_id,
-            "offset": current,
-            "expected_offset": current,
-        })
-        .to_string();
-        return write_resp(sock, 409, &body).await;
-    }
-
-    let opened = open_upload_file(&part, true).await;
+    let opened = part.open_append().await;
     let Some((stats, _)) = receive_file(sock, path, body_mode, initial_body, tmp, opened).await?
     else {
         return Ok(());
     };
-    drop(guard);
-    let new_offset = current + stats.bytes as u64;
+    drop(part);
+    let new_offset = offset + stats.bytes as u64;
     execd_info!(
         "[execd-http] upload chunk path={} upload_id={} offset={} bytes={} new_offset={} total_ms={} trace={}",
         path,
@@ -1232,17 +1228,11 @@ async fn handle_file_upload_chunk(
     write_resp(sock, 200, &body).await
 }
 
-async fn open_upload_file(path: &Path, append: bool) -> std::io::Result<tokio::fs::File> {
+async fn open_upload_file(path: &Path) -> std::io::Result<tokio::fs::File> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         tokio::fs::create_dir_all(parent).await?;
     }
-    tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .append(append)
-        .truncate(!append)
-        .open(path)
-        .await
+    tokio::fs::File::create(path).await
 }
 
 async fn file_error_response(
@@ -1307,22 +1297,17 @@ async fn handle_upload_status(
         _ => return write_resp(sock, 400, "{\"error\":\"missing uploadId\"}").await,
     };
     let part = upload_part_path(&path, &upload_id);
-    let metadata = {
-        let _guard = lock_upload_part(&part).await;
-        std::fs::metadata(&part)
-    };
-    let metadata = match metadata {
-        Ok(metadata) => Some(metadata),
+    let size = match UploadPart::inspect(&part).await {
+        Ok((_, size)) => Some(size),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return file_error_response(sock, &path, "stat", &error).await,
     };
-    let offset = metadata.as_ref().map_or(0, |m| m.len());
     let body = serde_json::json!({
         "error": null,
         "path": path,
         "uploadId": upload_id,
-        "offset": offset,
-        "exists": metadata.is_some(),
+        "offset": size.unwrap_or(0),
+        "exists": size.is_some(),
     })
     .to_string();
     write_resp(sock, 200, &body).await
@@ -1344,35 +1329,29 @@ async fn handle_upload_commit(
         .and_then(|v| percent_decode(&v))
         .and_then(|v| v.parse::<u64>().ok());
     let part = upload_part_path(&path, &upload_id);
-    let _guard = lock_upload_part(&part).await;
-    let meta = match std::fs::metadata(&part) {
-        Ok(m) => m,
+    let (part, size) = match UploadPart::inspect(&part).await {
+        Ok(part) => part,
         Err(error) => return file_error_response(sock, &path, "stat", &error).await,
     };
     if let Some(total) = total_size {
-        if meta.len() != total {
+        if size != total {
+            drop(part);
             let body = serde_json::json!({
                 "error": "size mismatch",
                 "path": path,
                 "uploadId": upload_id,
-                "offset": meta.len(),
+                "offset": size,
                 "expected_size": total,
             })
             .to_string();
             return write_resp(sock, 409, &body).await;
         }
     }
-    if let Some(parent) = Path::new(&path).parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                return file_error_response(sock, &path, "mkdir", &error).await;
-            }
-        }
-    }
-    if let Err(error) = std::fs::rename(&part, &path) {
+    let committed = part.commit(&path).await;
+    drop(part);
+    if let Err(error) = committed {
         return file_error_response(sock, &path, "commit", &error).await;
     }
-    let size = meta.len();
     let body = serde_json::json!({
         "error": null,
         "name": Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(""),
@@ -2087,31 +2066,6 @@ fn upload_part_path(path: &str, upload_id: &str) -> PathBuf {
         })
         .collect();
     parent.join(format!(".{name}.adx-upload.{safe_id}.part"))
-}
-
-// Writers, offset readers and commit share the same lock for a staged part.
-// Key by its generated filename so aliases of the parent directory agree.
-async fn lock_upload_part(part: &Path) -> tokio::sync::OwnedMutexGuard<()> {
-    type Lock = tokio::sync::Mutex<()>;
-    type Locks = HashMap<std::ffi::OsString, std::sync::Weak<Lock>>;
-    static LOCKS: std::sync::LazyLock<Mutex<Locks>> = std::sync::LazyLock::new(Mutex::default);
-    let lock = {
-        let mut locks = LOCKS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        locks.retain(|_, entry| entry.strong_count() > 0);
-        let name = part.file_name().unwrap_or(part.as_os_str());
-        let entry = locks.entry(name.to_owned()).or_default();
-        match entry.upgrade() {
-            Some(lock) => lock,
-            None => {
-                let lock = Arc::new(Lock::new(()));
-                *entry = Arc::downgrade(&lock);
-                lock
-            }
-        }
-    };
-    lock.lock_owned().await
 }
 
 fn parse_range_header(head: &str, total: u64) -> Option<(u64, u64)> {
@@ -2933,12 +2887,16 @@ mod tests {
         server.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn resumable_status_observes_a_finished_chunk_before_a_retry() {
-        let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("file");
-        let query = format!("path={}&uploadId=overlap", target.display());
-        let part = upload_part_path(target.to_str().unwrap(), "overlap");
+    async fn start_incomplete_upload(
+        target: &std::path::Path,
+        upload_id: &str,
+    ) -> (
+        tokio::net::TcpStream,
+        tokio::net::TcpStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let query = format!("path={}&uploadId={upload_id}", target.display());
+        let part = upload_part_path(target.to_str().unwrap(), upload_id);
         let listener = bind(0).await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2964,7 +2922,80 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
+        let second = tokio::net::TcpStream::connect(address).await.unwrap();
+        (first, second, server)
+    }
+
+    async fn upload_reply(
+        stream: &mut tokio::net::TcpStream,
+        request: String,
+        status: u16,
+    ) -> serde_json::Value {
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let (head, body) = read_http_response(stream).await;
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn resumable_uploads_in_distinct_directories_progress_independently() {
+        let directory = tempfile::tempdir().unwrap();
+        let target_a = directory.path().join("a/data");
+        let target_b = directory.path().join("b/data");
+        let id = "shared-id";
+        let query = format!("path={}&uploadId={id}", target_b.display());
+        let (mut first, mut second, server) = start_incomplete_upload(&target_a, id).await;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let status = format!("GET /upload/status?{query} HTTP/1.1\r\n\r\n");
+            let commit = format!(
+                "POST /upload/commit?{query}&totalSize=3 HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+            );
+            let append = |offset| {
+                format!(
+                    "POST /upload?{query}&offset={offset} HTTP/1.1\r\nContent-Length: 3\r\n\r\nxyz"
+                )
+            };
+            let missing = upload_reply(&mut second, status.clone(), 200).await;
+            assert_eq!(missing["exists"], false);
+            assert_eq!(missing["offset"], 0);
+            assert_eq!(
+                upload_reply(&mut second, append(2), 409).await["expected_offset"],
+                0
+            );
+            let missing = upload_reply(&mut second, commit.clone(), 404).await;
+            assert_eq!(missing["error_code"], "FILE_NOT_FOUND");
+            assert!(!target_b.parent().unwrap().exists());
+
+            assert_eq!(upload_reply(&mut second, append(0), 200).await["offset"], 3);
+            assert_eq!(upload_reply(&mut second, status, 200).await["offset"], 3);
+            assert_eq!(
+                upload_reply(&mut second, commit, 200).await["committed"],
+                true
+            );
+        })
+        .await
+        .expect("a different directory must make progress while the first body is incomplete");
+        assert_eq!(std::fs::read(&target_b).unwrap(), b"xyz");
+        let part_a = upload_part_path(target_a.to_str().unwrap(), id);
+        assert_eq!(std::fs::read(&part_a).unwrap(), b"abc");
+        first.write_all(b"def").await.unwrap();
+        assert!(read_http_response(&mut first)
+            .await
+            .0
+            .starts_with("HTTP/1.1 200"));
+        assert_eq!(std::fs::read(part_a).unwrap(), b"abcdef");
+        drop((first, second));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumable_status_observes_a_finished_chunk_before_a_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("file");
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(directory.path(), &alias).unwrap();
+        let query = format!("path={}&uploadId=overlap", alias.join("file").display());
+        let (mut first, mut second, server) = start_incomplete_upload(&target, "overlap").await;
         second
             .write_all(format!("GET /upload/status?{query} HTTP/1.1\r\n\r\n").as_bytes())
             .await
