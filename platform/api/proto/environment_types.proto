@@ -299,6 +299,15 @@ message EnvironmentResult {
   uint32 retry_count = 5;
   string retry_first_error_code = 6;
   string retry_first_error_message = 7;
+  CreateDirectorySeed directory_seed = 8;
+}
+
+// A Coordinator publication snapshot that includes the returned create record.
+message CreateDirectorySeed {
+  uint64 epoch = 1;
+  uint64 revision = 2;
+  string node_address = 3;
+  string relay_address = 4;
 }
 
 message ExecutionObservation {

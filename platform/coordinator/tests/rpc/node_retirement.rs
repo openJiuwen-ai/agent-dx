@@ -114,7 +114,8 @@ async fn coordinator_shutdown_finishes_with_live_directory_subscriptions() {
         publisher
             .watch_environments(directory_request())
             .await
-            .unwrap_err()
+            .err()
+            .expect("retired publisher must reject new environment subscriptions")
             .code(),
         tonic::Code::Unavailable
     );

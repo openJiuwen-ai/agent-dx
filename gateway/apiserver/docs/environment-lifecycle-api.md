@@ -327,11 +327,22 @@ alphanumeric and the remaining suffix may use alphanumerics, `.`, `_`, or
 callers may supply a matching value. Pause additionally requires that its
 returned `snapshotId` match that header value.
 
-Create replay is separate from lifecycle IDs: it keys a request on tenant plus
-`X-Request-Id` and compares the decoded create request. A changed decoded
-request under that identity conflicts, as does a named create already in
-flight under another identity. JSON object key order does not change the digest; omission, explicit zero and null are distinct request shapes. The cache is an HTTP create boundary, not a guarantee
-about an unknown network outcome outside API Server.
+Create replay is separate from lifecycle IDs: a request is keyed by tenant plus
+`X-Request-Id`, not by a digest of its arguments. While that identity is retained,
+a valid retry resolves the Environment ID associated with the original request,
+even if its supplied name or configuration differs. The retry does not create the
+newly supplied name or modify the existing Environment. Ordinary input validation
+and tenant authorization still apply; this is not permission to submit malformed
+options or access another tenant's Environment.
+
+A distinct request for an already Running name returns that current Environment,
+its original creation request ID, and `newlyCreated: false`; different image or
+resource arguments do not reconfigure or restart it. Concurrent requests still
+arbitrate one execution through Coordinator and Worker ownership. Pending requests
+retain their accepted configuration, while Paused and terminal results keep the
+responses described below. Use the corresponding explicit lifecycle operation to
+change an existing Environment. The API process cache is bounded; durable receipt
+retention and expiry are described in the Environment create contract.
 
 Completed CREATE requests remain in a bounded 600-second cache, keyed by tenant
 and the incoming request ID. Replays read the current Env from the existing local
@@ -381,6 +392,16 @@ SDK behavior is deliberately not identical to raw HTTP behavior:
   uncertain-result attempt above. `reload()` returns `false` for a closed
   environment or `EnvironmentError`; callers needing the HTTP status and error message
   should use the REST response.
+
+## Resource view consistency
+
+The resource listing endpoints read the subscribed Node directory. Capacity
+notifications can arrive after an allocation or release has been confirmed, so
+this monitoring view is eventually consistent; it is not the authoritative
+resource reservation ledger. A resource-baseline check must wait for the view to
+converge and fail on a bounded timeout, rather than capture a stale allocation as
+its expected baseline. This does not weaken lifecycle acknowledgement or permit
+capacity to be reused before Coordinator has recorded its release.
 
 ## Create HTTP versus SSE
 

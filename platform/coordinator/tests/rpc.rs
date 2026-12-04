@@ -1729,8 +1729,10 @@ async fn node_restart_before_expiry_requires_new_session_at_registered_endpoint(
     let mut frontend = pb::coordinator_service_client::CoordinatorServiceClient::new(
         channel(ma, "apiserver").await,
     );
+    let mut create_request = create("held");
+    create_request.request_id = "held-request".into();
     let running = frontend
-        .create_environment(create("held"))
+        .create_environment(create_request)
         .await
         .unwrap()
         .into_inner()

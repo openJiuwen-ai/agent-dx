@@ -1195,6 +1195,10 @@ impl Ingress {
                     }
                 }
                 (stream, peer) = accept_with_backoff(&listener, "ingress-ingress") => {
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::warn!(%error, "Ingress TCP_NODELAY configuration failed");
+                        continue;
+                    }
                     if !self.peer_allowed(peer.ip()) {
                         tracing::warn!(
                             target: "adx_audit",
@@ -4082,6 +4086,89 @@ mod tests {
             .unwrap();
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         TlsAcceptor::from(Arc::new(config))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accepted_socket_nodelay(
+        local: std::net::SocketAddr,
+        peer: std::net::SocketAddr,
+    ) -> Option<bool> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            let Ok(fd) = entry.unwrap().file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            // SAFETY: fcntl only duplicates a descriptor in this process. A descriptor
+            // closed concurrently returns an error; the original is never owned here.
+            let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if duplicate < 0 {
+                continue;
+            }
+            // SAFETY: successful F_DUPFD_CLOEXEC returned a fresh owned descriptor.
+            let descriptor = unsafe { OwnedFd::from_raw_fd(duplicate) };
+            let socket = std::net::TcpStream::from(descriptor);
+            if socket.local_addr().ok() == Some(local) && socket.peer_addr().ok() == Some(peer) {
+                return Some(socket.nodelay().unwrap());
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_accepted_socket_nodelay(tls: bool) {
+        let ingress = Arc::new(
+            Ingress::new(
+                Arc::new(IngressRouteResolver::new(Arc::new(RouteStore::new()))),
+                DataPlaneL4Connector::new(H2PoolConfig::default()),
+                IngressAuthenticator::disabled(),
+                50_090,
+                8765,
+                "127.0.0.1:0",
+                Vec::new(),
+            )
+            .with_client_acl(vec!["127.0.0.1/32".parse().unwrap()], false),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            if tls {
+                ingress
+                    .serve_http_tls(listener, ingress_test_acceptor(), shutdown)
+                    .await
+            } else {
+                ingress.serve_http(listener, shutdown).await
+            }
+        });
+        // Leave the accepted connection idle, before any HTTP or TLS handshake.
+        let client = TcpStream::connect(address).await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let nodelay = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(nodelay) = accepted_socket_nodelay(address, peer) {
+                    break nodelay;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Ingress must accept the real connection");
+        drop(client);
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        assert!(nodelay, "the accepted Ingress socket must disable Nagle");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ingress_plaintext_accepted_socket_enables_nodelay() {
+        check_accepted_socket_nodelay(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ingress_tls_accepted_socket_enables_nodelay_before_handshake() {
+        check_accepted_socket_nodelay(true).await;
     }
 
     async fn ingress_test_pair() -> (TcpStream, TcpStream, std::net::SocketAddr) {

@@ -25,7 +25,11 @@ impl CoordinatorRpc {
                     ready.then(|| (id.clone(), (node.address.clone(), live.session.clone())))
                 })
                 .collect();
-            (state.session.clone(), state.environments.clone(), nodes)
+            (
+                state.session.clone(),
+                state.lifecycle.environments.snapshot(),
+                nodes,
+            )
         };
         let candidates = {
             let snapshots = session.retained_snapshots().await?;
@@ -227,6 +231,7 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     ));
                 }
                 let source = state
+                    .lifecycle
                     .environments
                     .get(&snapshot.template.id)
                     .ok_or_else(|| {
@@ -339,7 +344,7 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                                 && !live.report.reconciling
                                 && live.last_seen.elapsed() < self.0.heartbeat_timeout
                         }) && (id == snapshot.source_node_id
-                            || state.environments.values().any(|e| {
+                            || state.lifecycle.environments.values().any(|e| {
                                 e.assignment.node_id == id
                                     && e.spec.snapshot_id.as_deref() == Some(snapshot.id.as_str())
                             })) => {}
@@ -550,7 +555,7 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                 }
                 let state = self.0.state.lock().await;
                 state.healthy().map_err(status)?;
-                for environment in state.environments.values() {
+                for environment in state.lifecycle.environments.values() {
                     if environment.result.as_ref().is_some_and(|record| {
                         record.execution_artifacts.contains(&snapshot.artifact)
                             || record

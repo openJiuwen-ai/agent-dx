@@ -103,6 +103,94 @@ async fn concurrent_retirement_and_delete_replay_preserve_counts_across_redis_re
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn node_retirement_facts_survive_restart_and_merge_once_per_generation() {
+    let mut rig = common::Redis::new().await;
+    let session = counter_store(&rig).await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let deleted = deletion(create(&session, "reused", 1).await);
+    session
+        .commit_releasing(deleted.clone(), "boot", &[])
+        .await
+        .unwrap();
+    session
+        .commit_releasing(deleted.clone(), "boot", &[])
+        .await
+        .unwrap();
+    let next = create(&session, "reused", 2).await;
+    assert!(session
+        .commit_releasing(deleted, "boot", &[])
+        .await
+        .is_err());
+    session
+        .commit_releasing(deletion(next), "boot", &[])
+        .await
+        .unwrap();
+    let pending = business_fields(&rig).await;
+    assert_eq!(pending.len(), 2);
+    assert!(pending
+        .iter()
+        .all(|field| field.starts_with("retired-pending:")));
+    let expected = session.business_counters().await.unwrap();
+    assert_eq!(expected.creations, [2, 0, 0]);
+
+    rig.crash();
+    rig.start().await;
+    let restarted = counter_store(&rig).await.begin(1).await.unwrap();
+    assert_eq!(restarted.business_counters().await.unwrap(), expected);
+    assert!(session.compact_pending_retirement(0).await.is_err());
+    let mut cursor = 0;
+    loop {
+        (cursor, _) = restarted.compact_pending_retirement(cursor).await.unwrap();
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(restarted.business_counters().await.unwrap(), expected);
+    assert!(restarted.snapshot().await.unwrap().environments.is_empty());
+    assert!(business_fields(&rig)
+        .await
+        .iter()
+        .all(|field| field.starts_with("retired:")));
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn lifecycle_cache_cas_mismatch_reloads_exact_counter_bytes() {
+    let rig = common::Redis::new().await;
+    let session = counter_store(&rig).await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let record = create(&session, "changed-counter", 1).await;
+    let raw_counters = BusinessCounters {
+        creations: [5, 0, 0],
+        ..Default::default()
+    };
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    redis::cmd("HSET")
+        .arg("adx:{test}:control:v1:business")
+        .arg("environment:changed-counter")
+        .arg(serde_json::to_string(&raw_counters).unwrap())
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+
+    let deleted = deletion(record);
+    session
+        .commit_releasing(deleted.clone(), "boot", &[])
+        .await
+        .unwrap();
+    session
+        .commit_releasing(deleted, "boot", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        session.business_counters().await.unwrap().creations,
+        [5, 0, 0]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn recreated_name_counts_each_generation_once_and_fences_old_deletion() {
     let rig = common::Redis::new().await;
     let session = counter_store(&rig).await.begin(1).await.unwrap();
