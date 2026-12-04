@@ -5,7 +5,7 @@ use rmpv::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 fn nil() -> Value {
@@ -301,23 +301,30 @@ pub fn fs_write_chunk(kw: &BTreeMap<String, Value>) -> Value {
             ])
         }
     };
-    if let Some(parent) = Path::new(&path).parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut open = OpenOptions::new();
-    open.create(true).write(true);
-    if offset == 0 {
-        open.truncate(true);
-    }
-    match open.open(&path).and_then(|mut f| {
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(&bytes)?;
-        Ok(())
-    }) {
+    let file = (|| {
+        if let Some(parent) = Path::new(&path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(offset == 0)
+            .open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(file)
+    })();
+    let (written, result) = match file {
+        Ok(mut file) => write_counted(&mut file, &bytes),
+        Err(error) => (0, Err(error)),
+    };
+    match result {
         Ok(_) => map_value(vec![
             ("path", Value::from(path)),
             ("offset", Value::from(offset as i64)),
-            ("bytes_written", Value::from(bytes.len() as i64)),
+            ("bytes_written", Value::from(written as i64)),
             ("error", nil()),
         ]),
         Err(e) => io_failure(
@@ -327,10 +334,24 @@ pub fn fs_write_chunk(kw: &BTreeMap<String, Value>) -> Value {
             vec![
                 ("path", Value::from(path.as_str())),
                 ("offset", Value::from(offset as i64)),
-                ("bytes_written", Value::from(0i64)),
+                ("bytes_written", Value::from(written as i64)),
             ],
         ),
     }
+}
+
+// A short successful write can precede a filesystem error on the same chunk.
+fn write_counted(writer: &mut impl Write, bytes: &[u8]) -> (usize, io::Result<()>) {
+    let mut written = 0;
+    while written < bytes.len() {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => return (written, Err(io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return (written, Err(error)),
+        }
+    }
+    (written, Ok(()))
 }
 
 /// fs_read_chunk → {path, offset, data, bytes_read, eof, error}.
@@ -492,10 +513,11 @@ fn make_directory(path: &Path, recursive: bool) -> std::io::Result<bool> {
 /// fs_get_info → {…EntryInfo…, error}。
 pub fn fs_get_info(kw: &BTreeMap<String, Value>) -> Value {
     let path = kw_str(kw, "path").unwrap_or_default();
-    if let Err(error) = fs::metadata(&path) {
-        return io_failure("stat", Path::new(&path), &error, vec![]);
-    }
-    let mut f = entry_fields(&path);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) => return io_failure("stat", Path::new(&path), &error, vec![]),
+    };
+    let mut f = entry_fields_from_metadata(&path, &metadata);
     f.push(("error", nil()));
     map_value(f)
 }
@@ -532,6 +554,32 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k.as_str() == Some("error_code") && v.as_str() == Some(code)));
         }
+    }
+
+    #[test]
+    fn chunk_error_preserves_the_accepted_prefix() {
+        let mut buffer = [0u8; 3];
+        let (written, result) = write_counted(&mut buffer.as_mut_slice(), b"abcdef");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(written, 3);
+        assert_eq!(&buffer, b"abc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_reports_the_symlink_even_when_its_target_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("link");
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        let arguments = args(&[("path", Value::from(path.to_str().unwrap()))]);
+        let info = fs_get_info(&arguments);
+        assert_eq!(field(&info, "type").as_str(), Some("symlink"));
+        assert!(field(&info, "error").is_nil());
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            field(&fs_get_info(&arguments), "error_code").as_str(),
+            Some("FILE_NOT_FOUND")
+        );
     }
 
     fn listed_paths(value: &Value) -> Vec<String> {
