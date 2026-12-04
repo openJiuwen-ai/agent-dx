@@ -112,6 +112,46 @@ fn interruption(
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn every_interruption_reason_is_durable_and_replay_safe() {
+    use adx_core::observation::{ExecutionObservation, InterruptionReason};
+    let rig = common::Redis::new().await;
+    let store = rig.store().await;
+    let session = store.begin(1).await.unwrap();
+    register(&session, "node").await;
+    for (index, reason) in InterruptionReason::ALL.iter().copied().enumerate() {
+        let spec = spec(reason.as_str());
+        let assignment = Assignment {
+            environment_id: spec.id.clone(),
+            node_id: "node".into(),
+            shard_id: 0,
+            generation: index as u64 + 1,
+            devices: vec![],
+        };
+        session
+            .reserve(spec.clone(), assignment.clone())
+            .await
+            .unwrap();
+        let mut record = running(spec, assignment);
+        session.commit(record.clone()).await.unwrap();
+        record.observation = Some(ExecutionObservation {
+            interruption: Some(interruption(&record, reason)),
+            ..Default::default()
+        });
+        record.state = EnvironmentState::Failed;
+        record.revision += 1;
+        record.runtime.ip = None;
+        session.commit(record.clone()).await.unwrap();
+        session.commit(record).await.unwrap();
+    }
+    let recovered = store.begin(1).await.unwrap();
+    assert_eq!(
+        recovered.business_counters().await.unwrap().interruptions[2].to_vec(),
+        vec![1; InterruptionReason::ALL.len()]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn oom_recovery_keeps_evidence_and_counts_distinct_executions() {
     use adx_coordinator::storage::RecoveryState;
     use adx_core::observation::{ExecutionObservation, InterruptionReason};
@@ -339,7 +379,10 @@ async fn worker_incident_counts_only_running_executions_once() {
     session.invalidate_node("node", "boot").await.unwrap();
     let c = session.business_counters().await.unwrap();
     assert_eq!(c.worker_incidents, 1);
-    assert_eq!(c.interruptions[2][4], 20);
+    assert_eq!(
+        c.interruptions[2][adx_core::observation::InterruptionReason::NodeUnreachable as usize],
+        20
+    );
     assert!(session
         .get("env-21")
         .await
@@ -446,7 +489,10 @@ async fn confirmed_creation_failure_and_timeout_are_not_runtime_interruptions() 
     }
     let c = session.business_counters().await.unwrap();
     assert_eq!(c.creations, [0, 1, 1]);
-    assert_eq!(c.interruptions, [[0; 7]; 4]);
+    assert_eq!(
+        c.interruptions,
+        [[0; adx_core::observation::InterruptionReason::ALL.len()]; 4]
+    );
 }
 
 #[tokio::test]
@@ -570,7 +616,7 @@ async fn unpublished_running_exit_does_not_block_terminal_commit() {
     session.commit(record).await.unwrap();
     assert_eq!(
         session.business_counters().await.unwrap().interruptions,
-        [[0; 7]; 4]
+        [[0; adx_core::observation::InterruptionReason::ALL.len()]; 4]
     );
     assert!(session
         .get("unpublished")
@@ -656,7 +702,11 @@ async fn rejoined_same_process_counts_second_node_incident() {
             .unwrap();
     }
     let counters = session.business_counters().await.unwrap();
-    assert_eq!(counters.interruptions[2][4], 2);
+    assert_eq!(
+        counters.interruptions[2]
+            [adx_core::observation::InterruptionReason::NodeUnreachable as usize],
+        2
+    );
     assert_eq!(
         counters.worker_incidents, 2,
         "a new loss after reconciliation is a second incident"
@@ -802,7 +852,10 @@ async fn unpublished_reload_replacement_can_settle_failed() {
     assert_eq!(saved.result, Some(record.clone()));
     assert!(saved.last_interruption.is_none());
     let counters = session.business_counters().await.unwrap();
-    assert_eq!(counters.interruptions, [[0; 7]; 4]);
+    assert_eq!(
+        counters.interruptions,
+        [[0; adx_core::observation::InterruptionReason::ALL.len()]; 4]
+    );
     assert_eq!(counters.creations, [1, 0, 0]);
     // Persisted pre-availability evidence does not become an event on recovery.
     record.runtime.id = "reload-gap-1-r8".into();
