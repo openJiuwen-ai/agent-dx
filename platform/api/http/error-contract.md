@@ -182,6 +182,10 @@ Python SDK 对结构化错误抛出 `EnvironmentHTTPError`，并公开 `status_c
 首次状态读取失败仍抛出原异常；首次异步读取的本地计时器到期仍报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。
 明确终态、不可重试错误，以及在调用方等待期限之前耗尽 30 秒读取重试预算的错误保留原有异常与诊断。
 
+watch 传输连续不可用达到 30 秒时，SDK 唤醒该连接上的等待者，继续通过 HTTP 查询原 `command_id`，不将通知通道故障报告为命令失败。后续等待仍按最多 10 秒的间隔读取状态，并沿用调用方的等待期限；watch 可在后续等待区间重新连接。服务端明确拒绝订阅仍抛出 `CommandUnavailable`，HTTP 查询的鉴权、终态和不可重试错误保留原语义。
+
+同一 watch WebSocket 内各命令订阅独立初始化，慢 Environment 不阻塞其他 Environment 的订阅和通知。单连接订阅数量上限同时覆盖初始化、已建立及正在清理的订阅，超限仍返回 `REJECTED`。退订或断开连接会取消相应订阅的初始化并释放订阅引用；命令执行继续由原生命周期管理。
+
 创建请求未显式提供名称时，SDK 使用 `create-*` Request ID 中的 UUID 生成稳定名称。跨 API Server 重试因此仍得到相同 Environment ID；查询暂时返回 404 不能触发换名称或创建第二个实例。
 
 实现位置：

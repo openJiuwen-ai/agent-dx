@@ -1,9 +1,16 @@
 import asyncio
+import itertools
+import json
 import ssl
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
+import pytest
+from adx_environment import _command_watch, _transport
 from adx_environment._command_watch import _CommandWaitManager
-from adx_environment.types import ConnectionConfig
+from adx_environment.commands import CommandHandle, CommandUnavailable
+from adx_environment.types import CommandStatus, ConnectionConfig
 
 
 class CommandWatchHarness(_CommandWaitManager):
@@ -17,6 +24,9 @@ class CommandWatchHarness(_CommandWaitManager):
 
     def notify_terminal(self, key):
         self._notify(key)
+
+    def reject_subscription(self, key):
+        self._notify(key, "permission denied")
 
 
 def _manager() -> CommandWatchHarness:
@@ -158,15 +168,95 @@ def test_successful_frontend_handshake_does_not_reset_downstream_outage_budget()
                 pass
         assert attempts == 3
         notified.assert_called_once()
-        assert notified.call_args.args[0] == ("environment", "command")
-        assert "command watch unavailable" in notified.call_args.args[1]
+        assert notified.call_args.args == (("environment", "command"),)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("timeout", "outcome"), [
+    (None, "success"), (5, "success"), (1, "deadline"), (5, "forbidden"),
+])
+def test_watch_transport_failure_preserves_http_waits_for_shared_commands(asynchronous, timeout, outcome):
+    async def scenario():
+        connection = ConnectionConfig(server_address="ingress", token="token", use_tls=False)
+        manager = CommandWatchHarness(connection)
+        requests = []
+        reads = {}
+        clock = itertools.count(1, 31)
+
+        def handler(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            command = payload["args"]["command_id"]
+            reads[command] = reads.get(command, 0) + 1
+            if reads[command] > 1 and outcome == "forbidden":
+                return httpx.Response(403, json={"error": "permission denied"})
+            status = "SUCCEEDED" if reads[command] > 1 and outcome == "success" else "RUNNING"
+            return httpx.Response(200, json={
+                "command_id": command, "status": status,
+                "exit_code": None if status == "RUNNING" else 0, "stdout": command,
+            })
+
+        with (
+            httpx.Client(transport=httpx.MockTransport(handler)) as http,
+            patch.object(_transport, "acquire_shared_http_client", return_value=http),
+            patch.object(_command_watch, "manager_for", return_value=manager),
+            patch.object(_command_watch, "time", SimpleNamespace(monotonic=lambda: next(clock))),
+            patch.object(manager, "_ensure_thread_locked"),
+            patch("websockets.asyncio.client.connect", side_effect=ConnectionError("watch disconnected")),
+        ):
+            client = _transport.EnvironmentClient(connection=connection)
+            handles = [CommandHandle(command, client, "environment") for command in ("first", "second")]
+            tasks = [asyncio.create_task(
+                handle.wait_async(timeout) if asynchronous else asyncio.to_thread(handle.wait, timeout)
+            ) for handle in handles]
+            try:
+                async def subscribed():
+                    while len(manager.subscriptions()) != 2:
+                        await asyncio.sleep(0.001)
+
+                await asyncio.wait_for(subscribed(), 2)
+                await manager.run_watch()
+                results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 3)
+            finally:
+                for key in manager.subscriptions():
+                    manager.notify_terminal(key)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        if outcome == "forbidden":
+            assert all(isinstance(result, _transport.EnvironmentHTTPError) for result in results)
+            assert [result.status_code for result in results] == [403, 403]
+        else:
+            expected = CommandStatus.SUCCEEDED if outcome == "success" else CommandStatus.RUNNING
+            assert [result.status for result in results] == [expected] * 2
+            assert [result.stdout for result in results] == ["first", "second"]
+            if outcome == "deadline":
+                assert [result.error_code for result in results] == ["WAIT_TIMEOUT"] * 2
+        assert reads == {"first": 2, "second": 2}
+        assert all(request["action"] == "process.get" for request in requests)
+
+    asyncio.run(scenario())
+
+
+def test_watch_subscription_rejection_still_raises():
+    async def scenario():
+        manager = _manager()
+        key = ("environment", "command")
+        with patch.object(manager, "_ensure_thread_locked"):
+            waiter = asyncio.create_task(manager.wait_async(*key, timeout=1))
+            await asyncio.sleep(0)
+            manager.reject_subscription(key)
+            with pytest.raises(CommandUnavailable, match="permission denied"):
+                await waiter
 
     asyncio.run(scenario())
 
 
 def test_new_subscription_wakes_idle_receiver_without_server_message():
     """A second command must not wait for a healthy, silent socket to time out."""
-    import json
     from contextlib import asynccontextmanager
 
     async def scenario():
@@ -220,7 +310,6 @@ def test_new_subscription_wakes_idle_receiver_without_server_message():
 
 
 def test_command_watch_reconnect_resubscribes_without_submitting_commands():
-    import json
     from contextlib import asynccontextmanager
 
     async def scenario():
@@ -276,7 +365,6 @@ def test_command_watch_reconnect_resubscribes_without_submitting_commands():
 
 
 def test_cancelling_last_waiter_unsubscribes_without_waiting_for_a_message():
-    import json
     from contextlib import asynccontextmanager
 
     async def scenario():
@@ -318,7 +406,6 @@ def test_cancelling_last_waiter_unsubscribes_without_waiting_for_a_message():
 
 
 def test_concurrent_waiters_share_one_transport_and_observe_missing_state():
-    import json
     from contextlib import asynccontextmanager
 
     async def scenario():
