@@ -232,7 +232,7 @@ async fn changing_home_generation_drains_both_windows_before_closing_the_shared_
 }
 
 #[tokio::test]
-async fn unknown_dma_keeps_the_home_fenced_and_its_exports_pinned() {
+async fn unknown_dma_replays_lost_release_without_unfencing_for_a_new_home_generation() {
     let fixture = parking_fixture(RELEASE_PARK).await;
     record_releases(&fixture);
     let file = fixture
@@ -253,6 +253,9 @@ async fn unknown_dma_keeps_the_home_fenced_and_its_exports_pinned() {
         .unwrap();
     let session = lease.session.clone();
     drop(lease);
+    fixture
+        .lost_read_releases
+        .store(RELEASE_ATTEMPTS, Ordering::SeqCst);
     fixture.native.unknown_read.store(true, Ordering::SeqCst);
     let error = fetch(&fixture, &file, 0).await.err().unwrap();
     assert_eq!(error.code(), afs_error::IO_TIMEOUT);
@@ -265,14 +268,31 @@ async fn unknown_dma_keeps_the_home_fenced_and_its_exports_pinned() {
     assert!(pinned > 0);
     *session.last_home_activity.lock().unwrap() = Instant::now() - HOME_POOL_IDLE;
     drop(session);
-    assert!(fetch(&fixture, &file, SLOT as u64).await.is_err());
+    let mut route = grant();
+    for generation in ["home-session-a", "home-session-b"] {
+        route.home_session_id = generation.to_owned();
+        let error = fixture
+            .reader
+            .acquire_for(
+                "node-a",
+                &client,
+                &root_access(&route),
+                Instant::now() + fixture.reader.timeout,
+                LeaseUse::Read,
+            )
+            .await
+            .err()
+            .expect("even a new authorization cannot clear unknown DMA");
+        assert_eq!(error.code(), afs_error::NODE_TRANSFER_UNAVAILABLE);
+    }
     assert_eq!(fixture.negotiations(), 1);
     assert_eq!(operations(&fixture.registry, "close"), 0);
     assert_eq!(fixture.exports.active(), pinned);
     let pool = fixture.reader.home_pool("node-a").unwrap();
     assert!(!pool.is_idle());
     let attempts = releases(&fixture);
-    assert!(!attempts.is_empty());
+    assert_eq!(attempts.len(), RELEASE_ATTEMPTS + 1);
+    assert!(attempts.iter().all(|attempt| attempt == &attempts[0]));
     assert!(attempts.iter().all(|attempt| {
         attempt.outcome == HixlReleaseOutcome::Unknown as i32 && !attempt.content_validated
     }));

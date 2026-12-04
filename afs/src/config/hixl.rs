@@ -187,10 +187,12 @@ impl HixlConfig {
     }
 
     /// Resolve endpoints once so startup, peer negotiation and health use identical values.
+    /// Disabled HIXL may retain lanes whose engine address cannot be inferred.
     pub(super) fn resolve_endpoints(
         &mut self,
         advertised: Option<&str>,
         grpc_listen: SocketAddr,
+        enabled: bool,
     ) -> Result<()> {
         if self.engine_base_port == 0 {
             return Err(invalid("hixl.engine_base_port must be nonzero"));
@@ -198,28 +200,36 @@ impl HixlConfig {
         for device in &mut self.devices {
             if device.engine_id.is_empty() {
                 let ip = match (self.engine_ip, advertised) {
-                    (Some(ip), _) => ip,
-                    (None, None) => grpc_listen.ip(),
+                    (Some(ip), _) => Some(ip),
+                    (None, None) => Some(grpc_listen.ip()),
                     (None, Some(address)) => address
                         .parse::<axum::http::Uri>()
                         .ok()
                         .filter(|uri| matches!(uri.scheme_str(), Some("http" | "https")))
-                        .and_then(|uri| uri.host()?.trim_matches(['[', ']']).parse::<IpAddr>().ok())
-                        .ok_or_else(|| {
-                            invalid("set hixl.engine_ip when advertise_endpoint does not contain a literal IP")
-                        })?,
+                        .and_then(|uri| {
+                            uri.host()?.trim_matches(['[', ']']).parse::<IpAddr>().ok()
+                        }),
                 };
-                if ip.is_unspecified() {
-                    return Err(invalid(
-                        "set hixl.engine_ip to a reachable address when the node listens on a wildcard",
-                    ));
-                }
                 let id = u16::try_from(device.device_id)
                     .map_err(|_| invalid("HIXL device_id must fit an engine port offset"))?;
                 let port = self
                     .engine_base_port
                     .checked_add(id)
                     .ok_or_else(|| invalid("hixl.engine_base_port + device_id exceeds 65535"))?;
+                let ip = match ip {
+                    Some(ip) if !ip.is_unspecified() => ip,
+                    _ if !enabled && self.engine_ip.is_none() => continue,
+                    None => {
+                        return Err(invalid(
+                            "set hixl.engine_ip when advertise_endpoint does not contain a literal IP",
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(invalid(
+                            "set hixl.engine_ip to a reachable address when the node listens on a wildcard",
+                        ));
+                    }
+                };
                 device.engine_id = SocketAddr::new(ip, port).to_string();
             }
             if !self.fabric_mem && device.device_listen_port.is_none() {
@@ -430,7 +440,12 @@ impl HixlConfig {
                     "HIXL FabricMem does not support device_listen_port",
                 ));
             }
-            if multiple_devices && !self.fabric_mem && device.device_listen_port.is_none() {
+            let unresolved = !enabled && device.engine_id.is_empty();
+            if !unresolved
+                && multiple_devices
+                && !self.fabric_mem
+                && device.device_listen_port.is_none()
+            {
                 return Err(invalid(
                     "device_listen_port must be set for every device in a multi-device config",
                 ));
@@ -443,6 +458,9 @@ impl HixlConfig {
                 )));
             }
 
+            if unresolved {
+                continue;
+            }
             let endpoint: SocketAddr = device.engine_id.parse().map_err(|_| {
                 invalid(format!(
                     "hixl device at index {index} engine_id must be an explicit IP:port"

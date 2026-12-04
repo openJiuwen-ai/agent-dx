@@ -770,9 +770,10 @@ impl OwnerHixlReader {
         result.is_ok()
     }
 
-    /// Releases in the background while still holding the Home lease, so the
-    /// verified window reaches the caller one control round trip earlier and
-    /// the next fetch on this Home still observes every slot released.
+    /// Reports the outcome in the background while holding this window's lease.
+    /// Other windows may proceed on a healthy lane. A failed Release keeps the
+    /// original ticket attached to this slot for retry, including an Unknown
+    /// report that tells Home to retain the exports.
     fn release_detached(
         &self,
         mut lease: HomeLease,
@@ -796,7 +797,7 @@ impl OwnerHixlReader {
                 started.elapsed(),
                 result.is_ok(),
             );
-            if result.is_err() && outcome != HixlReleaseOutcome::Unknown {
+            if result.is_err() {
                 lease.guard.cleanup = Some(request);
                 lease.session.poisoned.store(true, Ordering::Release);
             }
@@ -1002,7 +1003,9 @@ struct HomeSession {
     /// Release or Close was not acknowledged. Rotate only after all
     /// leases and pending Releases for this lane drop their references.
     release_fenced: AtomicBool,
-    /// Unknown DMA cannot be recovered by closing the grant.
+    /// Unknown DMA permanently fences this lane for the lifetime of this
+    /// runtime. Even an acknowledged Unknown report only retains exports;
+    /// a new Home authorization does not establish DMA completion.
     unresolved_io: AtomicBool,
     /// Home confirmed this grant has no published slots and is already gone.
     retired: AtomicBool,

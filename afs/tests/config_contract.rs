@@ -911,7 +911,32 @@ fn hixl_autoports_derives_engine_ip_from_portless_advertised_uri() {
 }
 
 #[test]
-fn hixl_autoports_requires_engine_ip_for_hostname_or_wildcard_source() {
+fn hixl_disabled_accepts_wildcard_grpc_without_engine_ip() {
+    let devices = format!("{HIXL_DEVICE_ID_ONLY}\n[[hixl.devices]]\ndevice_id=2");
+    for listen in ["0.0.0.0:18889", "[::]:18889"] {
+        let prefix = format!("data_mode='grpc'\ngrpc_listen='{listen}'");
+        let cfg = resolve_hixl_table(&prefix, &devices)
+            .unwrap_or_else(|error| panic!("{listen}: {error}"));
+        assert_eq!(cfg.data_mode, DataMode::Grpc);
+        assert_eq!(cfg.grpc_listen.to_string(), listen);
+        assert_eq!(cfg.hixl.devices.len(), 2);
+        assert!(
+            cfg.hixl.devices.iter().all(|device| {
+                device.engine_id.is_empty() && device.device_listen_port.is_none()
+            })
+        );
+    }
+}
+
+#[cfg(feature = "ownerfs")]
+#[test]
+fn hixl_enabled_requires_engine_ip_for_hostname_or_wildcard_source() {
+    let ownerfs = "fs='ownerfs'
+tls_encryption_enabled=true
+tls_ca_certificate='/tmp/ca.pem'
+tls_identity_certificate='/tmp/node.pem'
+tls_identity_private_key='/tmp/node.key'
+tls_server_name='node'";
     for endpoints in [
         "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='http://node.example:18890'",
         "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='https://[::]/'",
@@ -921,17 +946,29 @@ fn hixl_autoports_requires_engine_ip_for_hostname_or_wildcard_source() {
         "grpc_listen='0.0.0.0:18889'",
         "grpc_listen='[::]:18889'",
     ] {
-        let prefix = format!("data_mode='grpc'\n{endpoints}");
-        let error = resolve_hixl_table(&prefix, HIXL_DEVICE_ID_ONLY).unwrap_err();
-        assert!(
-            error.message().contains("engine_ip"),
-            "{endpoints}: {error}"
-        );
+        let prefix = |mode| {
+            format!(
+                "{ownerfs}\ndata_mode='{mode}'\n{endpoints}\n[trusted_node_certs]\npeer='/tmp/peer.pem'"
+            )
+        };
+        let table = format!("trusted_peers=['peer']\n{HIXL_DEVICE_ID_ONLY}");
+        for mode in ["auto", "hixl"] {
+            let error = resolve_hixl_table(&prefix(mode), &table).unwrap_err();
+            assert!(
+                error.message().contains("engine_ip"),
+                "{mode}, {endpoints}: {error}"
+            );
+        }
 
-        let table = format!("engine_ip='192.0.2.10'\n{HIXL_DEVICE_ID_ONLY}");
-        let cfg = resolve_hixl_table(&prefix, &table).unwrap();
-        let options = cfg.hixl.runtime_options_per_device().unwrap();
-        assert_eq!(options[0].engine_id, "192.0.2.10:20007");
+        let table = format!("engine_ip='192.0.2.10'\n{table}");
+        for mode in ["auto", "hixl"] {
+            if mode == "hixl" && !cfg!(feature = "hixl") {
+                continue;
+            }
+            let cfg = resolve_hixl_table(&prefix(mode), &table).unwrap();
+            let options = cfg.hixl.runtime_options_per_device().unwrap();
+            assert_eq!(options[0].engine_id, "192.0.2.10:20007");
+        }
     }
 }
 

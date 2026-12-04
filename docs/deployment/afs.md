@@ -1516,7 +1516,7 @@ device_id = 1
 - `[[hixl.devices]]`：每张卡一个条目，最多 16 项。唯一必填项是 `device_id`（ACL 可见设备号）。
   可选的 `engine_id` 覆盖该卡的完整引擎地址（对端可达的 `IP:port`），`device_listen_port` 覆盖 SDK 设备监听端口。
 - 引擎 IP 优先使用 `[hixl].engine_ip`。未设置时，从 `advertise_endpoint` 提取字面 IP（IPv4 或方括号 IPv6，URI 可省略端口）；只有未配置
-  `advertise_endpoint` 时才从 `grpc_listen` 取 IP。如果发布地址使用域名，请显式配置 `engine_ip` 或该卡的 `engine_id`。
+  `advertise_endpoint` 时才从 `grpc_listen` 取 IP。关闭 HIXL 时可保留未解析的设备地址；启用 HIXL 且无法从发布地址或监听地址推导可达 IP 时，请显式配置 `engine_ip` 或该卡的 `engine_id`。
 - 未覆盖 `engine_id` 时，引擎端口为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`。
   结果必须在 `1..=65535` 内，超出范围时拒绝配置。
 - Fabric 模式只使用引擎地址，不配置独立的 SDK 监听端口。其他模式未覆盖 `device_listen_port` 时，SDK 设备监听端口为实际引擎端口加 `10000`；若结果超过 `65535`，

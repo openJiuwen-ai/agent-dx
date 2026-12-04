@@ -1028,8 +1028,12 @@ impl Config {
         };
         let meta_store_named = cli.meta_store.is_some() || file.meta_store.is_some();
         let mut cfg = Self::merge(role, cli, file, resolved);
-        cfg.hixl
-            .resolve_endpoints(cfg.advertise_endpoint.as_deref(), cfg.grpc_listen)?;
+        let hixl_enabled = cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs);
+        cfg.hixl.resolve_endpoints(
+            cfg.advertise_endpoint.as_deref(),
+            cfg.grpc_listen,
+            hixl_enabled,
+        )?;
         dfs::validate_storage(role, &cfg)?;
         common::validate_process(&cfg)?;
         ownerfs::validate(role, &cfg)?;
