@@ -98,7 +98,7 @@ case "${META_BACKEND:-}" in
   # Redis rewrites its process title but runs in its --dir; etcd keeps --data-dir on its command line.
   redis) bport=6380; bready() { "$REDIS_CLI" -p 6380 ping 2>/dev/null | grep -q PONG; }
          bdir() { [ "$(readlink "/proc/$1/cwd")" = "$ROOT/backend" ]; };;
-  etcd) bport=2389; bready() { curl -fsS http://127.0.0.1:2389/health 2>/dev/null | grep -q '"health":"true"'; }
+  etcd) bport=2389; bready() { curl -fsS --cacert "$ROOT/tls/ca.pem" --cert "$ROOT/tls/meta.pem" --key "$ROOT/tls/meta.key" https://127.0.0.1:2389/health 2>/dev/null | grep -q '"health":"true"'; }
         bdir() { tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | grep -qxF -- "$ROOT/backend/etcd"; };;
   *) bport=0; bready() { return 1; }; bdir() { return 1; };;
 esac

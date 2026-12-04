@@ -897,7 +897,11 @@ mod tests {
         async fn refused(dir: &Path, file: &str, markers: &[&str]) {
             let root = dir.join("meta-store");
             let before = inventory(&root);
-            let mut cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+            let mut cfg = Config::resolve(
+                Role::Meta,
+                Cli::parse_from(["afs-meta", "--meta-store", "local-file"]),
+            )
+            .unwrap();
             cfg.meta_store = MetaStoreBackend::LocalFile;
             cfg.data_dir = dir.to_owned();
             cfg.dfs = true;

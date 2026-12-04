@@ -5,7 +5,11 @@ id = "meta"
 fs = "all"
 grpc_listen = "127.0.0.1:7400"
 rest_listen = "127.0.0.1:7401"
+# The program defaults to etcd, but this single-host example keeps the log on
+# local disk. To use etcd, remove meta_store below and set the endpoints; with
+# the mTLS identity further down they must use https://.
 meta_store = "local-file"
+# meta_etcd_endpoints = ["https://127.0.0.1:2379"]
 # New operation-log format only; preserve old snapshot/wal directories separately.
 meta_record_max_bytes = 67108864
 meta_batch_max_bytes = 134217728

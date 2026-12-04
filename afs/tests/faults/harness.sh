@@ -117,11 +117,11 @@ case "${META_BACKEND:-}" in
     backend_toml=$(printf 'meta_store = "redis"\nmeta_redis_url = "redis://127.0.0.1:6380/"\nmeta_store_prefix = "afs/fault"');;
   etcd)
     mkdir -p "$ROOT/backend"; : "${ETCD:?}"
-    echo "exec $ETCD --data-dir $ROOT/backend/etcd --listen-client-urls http://127.0.0.1:2389 --advertise-client-urls http://127.0.0.1:2389 --listen-peer-urls http://127.0.0.1:2390 --initial-advertise-peer-urls http://127.0.0.1:2390 --initial-cluster default=http://127.0.0.1:2390 --auto-compaction-mode periodic --auto-compaction-retention 5m --quota-backend-bytes 8589934592 ${ETCD_EXTRA:-} >>$OUT/etcd.log 2>&1" > backend.cmd
+    echo "exec $ETCD --data-dir $ROOT/backend/etcd --listen-client-urls https://127.0.0.1:2389 --advertise-client-urls https://127.0.0.1:2389 --listen-peer-urls http://127.0.0.1:2390 --initial-advertise-peer-urls http://127.0.0.1:2390 --initial-cluster default=http://127.0.0.1:2390 --cert-file $ROOT/tls/meta.pem --key-file $ROOT/tls/meta.key --trusted-ca-file $ROOT/tls/ca.pem --client-cert-auth=true --auto-compaction-mode periodic --auto-compaction-retention 5m --quota-backend-bytes 8589934592 ${ETCD_EXTRA:-} >>$OUT/etcd.log 2>&1" > backend.cmd
     bash backend.cmd &
     echo $! > backend.pid
-    for _ in $(seq 1 40); do curl -fsS http://127.0.0.1:2389/health >/dev/null 2>&1 && break; sleep 0.25; done
-    backend_toml=$(printf 'meta_store = "etcd"\nmeta_etcd_endpoints = ["http://127.0.0.1:2389"]\nmeta_store_prefix = "afs/fault"');;
+    for _ in $(seq 1 40); do curl -fsS --cacert "$ROOT/tls/ca.pem" --cert "$ROOT/tls/meta.pem" --key "$ROOT/tls/meta.key" https://127.0.0.1:2389/health >/dev/null 2>&1 && break; sleep 0.25; done
+    backend_toml=$(printf 'meta_store = "etcd"\nmeta_etcd_endpoints = ["https://127.0.0.1:2389"]\nmeta_store_prefix = "afs/fault"');;
 esac
 { cat <<EOF
 id = "meta-ctl"
