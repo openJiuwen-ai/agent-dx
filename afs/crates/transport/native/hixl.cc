@@ -1164,7 +1164,7 @@ extern "C" uint32_t afs_hixl_release_receives(void *opaque,
         if (status != kSuccess) {
             return status;
         }
-        if (slot_ids == nullptr || count == 0) {
+        if (slot_ids == nullptr || count == 0 || count > AFS_HIXL_MAX_BATCH_WINDOWS) {
             write_error(error, error_len, "invalid HIXL receive release arguments");
             return kParamInvalid;
         }

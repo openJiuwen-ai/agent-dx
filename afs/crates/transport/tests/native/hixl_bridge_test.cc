@@ -1259,6 +1259,9 @@ int main(int argc, char **argv) {
         assert(afs_hixl_release_receives(runtime, &unknown, 1, error, sizeof(error)) != 0);
         const uint64_t slot = 0;
         assert(afs_hixl_release_receives(runtime, nullptr, 1, error, sizeof(error)) != 0);
+        // Reject an oversized batch before changing the pinned slot.
+        const std::vector<uint64_t> oversized(AFS_HIXL_MAX_BATCH_WINDOWS + 1, slot);
+        assert(afs_hixl_release_receives(runtime, oversized.data(), oversized.size(), error, sizeof(error)) != 0);
         assert(afs_hixl_release_receives(runtime, &slot, 1, error, sizeof(error)) == 0);
         assert(afs_hixl_release_receives(runtime, &slot, 1, error, sizeof(error)) != 0);
         assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == 0);
