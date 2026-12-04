@@ -25,7 +25,7 @@
 
 use futures_util::{SinkExt, StreamExt};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, SeekFrom, Write};
+use std::io::{self, Read, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1174,6 +1174,7 @@ async fn handle_file_upload_chunk(
     trace_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let part = upload_part_path(path, upload_id);
+    let guard = lock_upload_part(&part).await;
     let offset = query_param(raw_path, "offset")
         .and_then(|v| percent_decode(&v))
         .and_then(|v| v.parse::<u64>().ok())
@@ -1182,11 +1183,13 @@ async fn handle_file_upload_chunk(
         Ok(metadata) => metadata.len(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => {
+            drop(guard);
             copy_request_body(sock, body_mode, initial_body, tmp, &mut tokio::io::sink()).await?;
             return file_error_response(sock, path, "stat", &error).await;
         }
     };
     if offset != current {
+        drop(guard);
         copy_request_body(sock, body_mode, initial_body, tmp, &mut tokio::io::sink()).await?;
         let body = serde_json::json!({
             "error": "offset mismatch",
@@ -1204,6 +1207,7 @@ async fn handle_file_upload_chunk(
     else {
         return Ok(());
     };
+    drop(guard);
     let new_offset = current + stats.bytes as u64;
     execd_info!(
         "[execd-http] upload chunk path={} upload_id={} offset={} bytes={} new_offset={} total_ms={} trace={}",
@@ -1273,13 +1277,17 @@ async fn receive_file(
             return Ok(None);
         }
     };
-    let mut stats = copy_request_body(sock, body_mode, initial, buffer, &mut file).await?;
+    let copied = copy_request_body(sock, body_mode, initial, buffer, &mut file).await;
+    // Tokio can still have a filesystem write in flight when the peer closes.
+    // Finish it before another request can inspect or append to this part.
+    let started = Instant::now();
+    let flushed = file.flush().await;
+    let mut stats = copied?;
     if let Some(error) = stats.write_error.take() {
         file_error_response(sock, path, "write", &error).await?;
         return Ok(None);
     }
-    let started = Instant::now();
-    if let Err(error) = file.flush().await {
+    if let Err(error) = flushed {
         file_error_response(sock, path, "flush", &error).await?;
         return Ok(None);
     }
@@ -1299,7 +1307,11 @@ async fn handle_upload_status(
         _ => return write_resp(sock, 400, "{\"error\":\"missing uploadId\"}").await,
     };
     let part = upload_part_path(&path, &upload_id);
-    let metadata = match std::fs::metadata(&part) {
+    let metadata = {
+        let _guard = lock_upload_part(&part).await;
+        std::fs::metadata(&part)
+    };
+    let metadata = match metadata {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return file_error_response(sock, &path, "stat", &error).await,
@@ -1332,6 +1344,7 @@ async fn handle_upload_commit(
         .and_then(|v| percent_decode(&v))
         .and_then(|v| v.parse::<u64>().ok());
     let part = upload_part_path(&path, &upload_id);
+    let _guard = lock_upload_part(&part).await;
     let meta = match std::fs::metadata(&part) {
         Ok(m) => m,
         Err(error) => return file_error_response(sock, &path, "stat", &error).await,
@@ -1467,7 +1480,7 @@ async fn copy_request_body<W: AsyncWrite + Unpin>(
     initial_body: &[u8],
     tmp: &mut [u8],
     writer: &mut W,
-) -> Result<CopyStats, Box<dyn std::error::Error>> {
+) -> io::Result<CopyStats> {
     match body_mode {
         RequestBody::ContentLength(content_len) => {
             copy_content_length_body(sock, content_len, initial_body, tmp, writer).await
@@ -1482,7 +1495,7 @@ async fn copy_content_length_body<W: AsyncWrite + Unpin>(
     initial_body: &[u8],
     tmp: &mut [u8],
     writer: &mut W,
-) -> Result<CopyStats, Box<dyn std::error::Error>> {
+) -> io::Result<CopyStats> {
     let mut remaining = content_len;
     let started = Instant::now();
     let mut stats = CopyStats::default();
@@ -1508,7 +1521,7 @@ async fn copy_content_length_body<W: AsyncWrite + Unpin>(
         remaining -= take;
     }
     if remaining != 0 {
-        return Err("short body".into());
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short body"));
     }
     Ok(stats)
 }
@@ -1518,7 +1531,7 @@ async fn copy_chunked_body<W: AsyncWrite + Unpin>(
     initial_body: &[u8],
     tmp: &mut [u8],
     writer: &mut W,
-) -> Result<CopyStats, Box<dyn std::error::Error>> {
+) -> io::Result<CopyStats> {
     let mut reader = ChunkedReader {
         sock,
         pending: initial_body.to_vec(),
@@ -1533,7 +1546,8 @@ async fn copy_chunked_body<W: AsyncWrite + Unpin>(
             .split_once(';')
             .map(|(size, _)| size)
             .unwrap_or_else(|| line.trim());
-        let chunk_size = usize::from_str_radix(size_token, 16)?;
+        let chunk_size = usize::from_str_radix(size_token, 16)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if chunk_size == 0 {
             // Consume optional trailer headers through the terminating blank line.
             loop {
@@ -1544,14 +1558,35 @@ async fn copy_chunked_body<W: AsyncWrite + Unpin>(
             }
             break;
         }
-        let chunk = reader.read_exact_vec(chunk_size).await?;
-        stats.record_read(chunk.len(), 0, started.elapsed().as_millis());
-        let write_started = Instant::now();
-        stats.write(writer, &chunk).await;
-        stats.record_write(chunk.len(), write_started.elapsed().as_millis());
+        // HTTP chunk boundaries are independent of the server's I/O buffer.
+        // Stream the same bounded slices when draining a failed destination.
+        let mut remaining = chunk_size;
+        while remaining != 0 {
+            let read_started = Instant::now();
+            if reader.pending.is_empty() && !reader.read_more().await? {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short chunk body",
+                ));
+            }
+            let n = remaining.min(reader.pending.len());
+            stats.record_read(
+                n,
+                read_started.elapsed().as_millis(),
+                started.elapsed().as_millis(),
+            );
+            let write_started = Instant::now();
+            stats.write(writer, &reader.pending[..n]).await;
+            stats.record_write(n, write_started.elapsed().as_millis());
+            reader.pending.drain(..n);
+            remaining -= n;
+        }
         let crlf = reader.read_exact_vec(2).await?;
         if crlf.as_slice() != b"\r\n" {
-            return Err("invalid chunk terminator".into());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk terminator",
+            ));
         }
     }
     Ok(stats)
@@ -1564,7 +1599,7 @@ struct ChunkedReader<'a> {
 }
 
 impl<'a> ChunkedReader<'a> {
-    async fn read_more(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
+    async fn read_more(&mut self) -> io::Result<bool> {
         let n = self.sock.read(self.tmp).await?;
         if n == 0 {
             return Ok(false);
@@ -1573,22 +1608,28 @@ impl<'a> ChunkedReader<'a> {
         Ok(true)
     }
 
-    async fn read_line(&mut self) -> Result<String, Box<dyn std::error::Error>> {
+    async fn read_line(&mut self) -> io::Result<String> {
         loop {
             if let Some(pos) = find_subslice(&self.pending, b"\r\n") {
                 let line = self.pending.drain(..pos + 2).collect::<Vec<_>>();
                 return Ok(String::from_utf8_lossy(&line[..line.len() - 2]).to_string());
             }
             if !self.read_more().await? {
-                return Err("unexpected EOF while reading chunk line".into());
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short chunk line",
+                ));
             }
         }
     }
 
-    async fn read_exact_vec(&mut self, len: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    async fn read_exact_vec(&mut self, len: usize) -> io::Result<Vec<u8>> {
         while self.pending.len() < len {
             if !self.read_more().await? {
-                return Err("unexpected EOF while reading chunk body".into());
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short chunk body",
+                ));
             }
         }
         Ok(self.pending.drain(..len).collect())
@@ -1684,6 +1725,11 @@ async fn handle_file_download(
     let started = Instant::now();
     let mut file = match open_regular_download(path).await {
         Ok(file) => file,
+        Err(error) if error.raw_os_error().is_some() => {
+            return file_error_response(sock, path, "open", &error)
+                .await
+                .map(|_| false)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return write_resp(sock, 404, &err_json("file not found"))
                 .await
@@ -1693,7 +1739,14 @@ async fn handle_file_download(
     };
     // Use the same descriptor for metadata and bytes, including when another
     // process replaces the pathname after open.
-    let meta = file.metadata().await?;
+    let meta = match file.metadata().await {
+        Ok(meta) => meta,
+        Err(error) => {
+            return file_error_response(sock, path, "stat", &error)
+                .await
+                .map(|_| false)
+        }
+    };
     if !meta.is_file() {
         return write_resp(sock, 404, &err_json("file not found"))
             .await
@@ -2036,6 +2089,31 @@ fn upload_part_path(path: &str, upload_id: &str) -> PathBuf {
     parent.join(format!(".{name}.adx-upload.{safe_id}.part"))
 }
 
+// Writers, offset readers and commit share the same lock for a staged part.
+// Key by its generated filename so aliases of the parent directory agree.
+async fn lock_upload_part(part: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    type Lock = tokio::sync::Mutex<()>;
+    type Locks = HashMap<std::ffi::OsString, std::sync::Weak<Lock>>;
+    static LOCKS: std::sync::LazyLock<Mutex<Locks>> = std::sync::LazyLock::new(Mutex::default);
+    let lock = {
+        let mut locks = LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, entry| entry.strong_count() > 0);
+        let name = part.file_name().unwrap_or(part.as_os_str());
+        let entry = locks.entry(name.to_owned()).or_default();
+        match entry.upgrade() {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(Lock::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
+}
+
 fn parse_range_header(head: &str, total: u64) -> Option<(u64, u64)> {
     let value = parse_header(head, "range")?;
     let spec = value.strip_prefix("bytes=")?;
@@ -2139,7 +2217,7 @@ mod trace_tests;
 mod tests {
     use super::{
         bind, handle_conn, parse_content_length, parse_range_header, percent_decode, query_param,
-        request_path, serve_listener, upload_part_path, upload_type,
+        request_path, serve_listener, upload_part_path, upload_type, IO_BUFFER_SIZE,
     };
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2819,6 +2897,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chunked_upload_writes_without_buffering_the_whole_wire_chunk() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("large");
+        let listener = bind(0).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            handle_conn(&mut stream, None).await.unwrap();
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let data = vec![b'x'; 2 * IO_BUFFER_SIZE];
+        let head = format!(
+            "POST /upload?path={} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            target.display(),
+            data.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&data[..IO_BUFFER_SIZE]).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tokio::fs::metadata(&target).await.map_or(0, |m| m.len()) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        client.write_all(&data[IO_BUFFER_SIZE..]).await.unwrap();
+        client.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        assert!(read_http_response(&mut client)
+            .await
+            .0
+            .starts_with("HTTP/1.1 200"));
+        assert_eq!(tokio::fs::read(target).await.unwrap(), data);
+        drop(client);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumable_status_observes_a_finished_chunk_before_a_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("file");
+        let query = format!("path={}&uploadId=overlap", target.display());
+        let part = upload_part_path(target.to_str().unwrap(), "overlap");
+        let listener = bind(0).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut clients = tokio::task::JoinSet::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                clients.spawn(async move { handle_conn(&mut stream, None).await.unwrap() });
+            }
+            clients.join_all().await;
+        });
+        let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
+        first
+            .write_all(
+                format!("POST /upload?{query}&offset=0 HTTP/1.1\r\nContent-Length: 6\r\n\r\nabc")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while tokio::fs::read(&part).await.unwrap_or_default() != b"abc" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
+        second
+            .write_all(format!("GET /upload/status?{query} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), second.readable())
+                .await
+                .is_err()
+        );
+        first.write_all(b"def").await.unwrap();
+        assert!(read_http_response(&mut first)
+            .await
+            .0
+            .starts_with("HTTP/1.1 200"));
+        let (_, body) = read_http_response(&mut second).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["offset"],
+            6
+        );
+        second
+            .write_all(
+                format!("POST /upload?{query}&offset=3 HTTP/1.1\r\nContent-Length: 3\r\n\r\ndef")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(read_http_response(&mut second)
+            .await
+            .0
+            .starts_with("HTTP/1.1 409"));
+        second
+            .write_all(
+                format!(
+                    "POST /upload/commit?{query}&totalSize=6 HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(read_http_response(&mut second)
+            .await
+            .0
+            .starts_with("HTTP/1.1 200"));
+        assert_eq!(tokio::fs::read(target).await.unwrap(), b"abcdef");
+        drop((first, second));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn full_filesystem_drains_each_upload_and_preserves_the_connection() {
         let listener = bind(0).await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -2877,6 +3072,43 @@ mod tests {
         let response =
             invoke_over_http_status("file.list", serde_json::json!({"path":file}), 400).await;
         assert_eq!(response["error_code"], "NOT_A_DIRECTORY");
+    }
+
+    #[tokio::test]
+    async fn binary_download_preserves_open_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("regular");
+        std::fs::write(&file, b"data").unwrap();
+        let listener = bind(0).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                handle_conn(&mut stream, None).await.unwrap();
+            }
+        });
+        for (path, status, code, errno) in [
+            (
+                directory.path().join("missing"),
+                404,
+                "FILE_NOT_FOUND",
+                libc::ENOENT,
+            ),
+            (file.join("child"), 400, "NOT_A_DIRECTORY", libc::ENOTDIR),
+        ] {
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let path = path.to_str().unwrap();
+            let request =
+                format!("GET /download?path={path}&type=file HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let (headers, body) = read_http_response(&mut client).await;
+            assert!(headers.starts_with(&format!("HTTP/1.1 {status}")));
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error_code"], code);
+            assert_eq!(error["filesystem"]["errno"], errno);
+            assert_eq!(error["filesystem"]["operation"], "open");
+        }
+        server.await.unwrap();
     }
 
     #[tokio::test]

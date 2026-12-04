@@ -160,7 +160,7 @@ paths:
         "503":
           $ref: "#/components/responses/DemandUnavailable"
         "200":
-          description: Current committed offset and upload identity.
+          description: Byte offset retained in the staged part and upload identity. A status read waits for an in-flight append to finish.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/UploadStatus"}
