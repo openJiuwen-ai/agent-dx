@@ -7,7 +7,6 @@ use adx_protocol::{
     auth::{Peers, Principal},
     control as pb,
 };
-use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -44,7 +43,7 @@ struct View {
     nodes: BTreeMap<String, Arc<StoredNode>>,
     sources: BTreeMap<String, Arc<StoredEnvironment>>,
     routes: BTreeMap<String, pb::PublishedRoute>,
-    environments: BTreeMap<String, pb::PublishedEnvironment>,
+    environments: im::OrdMap<String, Arc<pb::PublishedEnvironment>>,
     environment_history: directory_history::History,
 }
 #[derive(Clone)]
@@ -57,6 +56,7 @@ pub struct RoutePublisher {
     changes: broadcast::Sender<pb::RouteFrame>,
     environment_changed: Arc<Notify>,
     closing: watch::Sender<bool>,
+    directory_snapshot: Arc<Mutex<Option<Arc<directory_history::Snapshot>>>>,
 }
 impl RoutePublisher {
     pub fn new(session: Session, peers: Peers) -> Self {
@@ -71,7 +71,7 @@ impl RoutePublisher {
                 nodes: BTreeMap::new(),
                 sources: BTreeMap::new(),
                 routes: BTreeMap::new(),
-                environments: BTreeMap::new(),
+                environments: im::OrdMap::new(),
                 environment_history: Default::default(),
             })),
             committed: Arc::new(Mutex::new(Some(committed))),
@@ -79,6 +79,7 @@ impl RoutePublisher {
             changes,
             environment_changed: Arc::new(Notify::new()),
             closing: watch::channel(false).0,
+            directory_snapshot: Default::default(),
         }
     }
     /// End long-lived directory streams before the RPC server drains. Otherwise
@@ -123,7 +124,7 @@ impl RoutePublisher {
                 next.insert(id.clone(), route);
             }
         }
-        let mut next_environments = BTreeMap::new();
+        let mut next_environments = im::OrdMap::new();
         for (id, environment) in &snapshot.environments {
             if environment.effective_record().state == adx_core::EnvironmentState::Deleted {
                 continue;
@@ -132,8 +133,25 @@ impl RoutePublisher {
                 .nodes
                 .get(&environment.assignment.node_id)
                 .ok_or(Error::Conflict)?;
-            next_environments.insert(id.clone(), published_environment(environment, node)?);
+            next_environments.insert(
+                id.clone(),
+                Arc::new(published_environment(environment, node)?),
+            );
         }
+        let environment_frame = pb::EnvironmentDirectoryFrame {
+            batch: None,
+            epoch: self.session.epoch(),
+            revision: snapshot.revision,
+            base_revision: 0,
+            reset: true,
+            upserts: next_environments
+                .values()
+                .map(|value| value.as_ref().clone())
+                .collect(),
+            deleted: vec![],
+        };
+        let (environment_frame, environment_bytes) =
+            directory_history::measure(environment_frame).await?;
         let mut view = self.view.lock().await;
         let frame = pb::RouteFrame {
             epoch: self.session.epoch(),
@@ -141,14 +159,6 @@ impl RoutePublisher {
             base_revision: view.revision.unwrap_or(0),
             reset: true,
             upserts: next.values().cloned().collect(),
-            deleted: vec![],
-        };
-        let environment_frame = pb::EnvironmentDirectoryFrame {
-            epoch: self.session.epoch(),
-            revision: snapshot.revision,
-            base_revision: 0,
-            reset: true,
-            upserts: next_environments.values().cloned().collect(),
             deleted: vec![],
         };
         view.routes = next;
@@ -160,7 +170,11 @@ impl RoutePublisher {
         self.session.publication_applied(snapshot.revision);
         *self.committed.lock().await = Some(receiver);
         let _ = self.changes.send(frame);
-        view.environment_history.publish(environment_frame);
+        let retired = view
+            .environment_history
+            .publish_prepared(environment_frame, environment_bytes);
+        drop(view);
+        drop(retired);
         self.environment_changed.notify_waiters();
         Ok(())
     }
@@ -251,11 +265,12 @@ impl RoutePublisher {
                 .collect();
             for (environment_id, environment) in affected {
                 if environment.effective_record().state != adx_core::EnvironmentState::Deleted {
-                    let published = published_environment(&environment, &node)?;
+                    let published = Arc::new(published_environment(&environment, &node)?);
                     if view.environments.get(&environment_id) != Some(&published) {
                         view.environments
                             .insert(environment_id.clone(), published.clone());
-                        environment_upserts.insert(environment_id.clone(), published);
+                        environment_upserts
+                            .insert(environment_id.clone(), published.as_ref().clone());
                     }
                 }
                 apply_route(
@@ -290,10 +305,10 @@ impl RoutePublisher {
                     environment_deleted.insert(id.clone());
                 }
             } else {
-                let published = published_environment(&environment, &node)?;
+                let published = Arc::new(published_environment(&environment, &node)?);
                 if view.environments.get(&id) != Some(&published) {
                     view.environments.insert(id.clone(), published.clone());
-                    environment_upserts.insert(id.clone(), published);
+                    environment_upserts.insert(id.clone(), published.as_ref().clone());
                 }
             }
             apply_route(
@@ -314,6 +329,7 @@ impl RoutePublisher {
             deleted: route_deleted.into_iter().collect(),
         };
         let environment_frame = pb::EnvironmentDirectoryFrame {
+            batch: None,
             epoch: self.session.epoch(),
             revision,
             base_revision,
@@ -321,11 +337,22 @@ impl RoutePublisher {
             upserts: environment_upserts.into_values().collect(),
             deleted: environment_deleted.into_iter().collect(),
         };
+        // The refresh mutex serializes publishers. Hide the in-progress version
+        // while byte accounting runs outside the view lock.
+        view.state = PublicationState::CatchingUp;
+        drop(view);
+        let (environment_frame, environment_bytes) =
+            directory_history::measure(environment_frame).await?;
+        let mut view = self.view.lock().await;
         view.revision = Some(revision);
         view.state = PublicationState::Ready;
         self.session.publication_applied(revision);
         let _ = self.changes.send(frame);
-        view.environment_history.publish(environment_frame);
+        let retired = view
+            .environment_history
+            .publish_prepared(environment_frame, environment_bytes);
+        drop(view);
+        drop(retired);
         self.environment_changed.notify_waiters();
         Ok(())
     }
@@ -567,31 +594,17 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
         if *closing.borrow() {
             return Err(Status::unavailable("Coordinator shutting down"));
         }
-        let view = self.view.lock().await;
-        if view.state != PublicationState::Ready {
-            return Err(Status::unavailable("environment publication not ready"));
-        }
-        let revision = view
-            .revision
-            .ok_or_else(|| Status::unavailable("environment publication has no revision"))?;
-        let full = pb::EnvironmentDirectoryFrame {
-            epoch: self.session.epoch(),
-            revision,
-            base_revision: 0,
-            reset: true,
-            upserts: view.environments.values().cloned().collect(),
-            deleted: Vec::new(),
-        };
-        if full.encoded_len() > directory_history::MAX_FRAME_BYTES {
-            return Err(directory_history::frame_too_large());
-        }
-        let cursor = view.environment_history.cursor();
-        drop(view);
+        let snapshot = directory_history::snapshot(
+            &self.view,
+            &self.directory_snapshot,
+            self.session.epoch(),
+            &self.refresh_lock,
+        )
+        .await?;
         Ok(Response::new(directory_history::subscriber(
             self.view.clone(),
             self.environment_changed.clone(),
-            full,
-            cursor,
+            snapshot,
             closing,
         )))
     }
@@ -614,6 +627,7 @@ impl pb::route_service_server::RouteService for RoutePublisher {
         if *closing.borrow() {
             return Err(Status::unavailable("Coordinator shutting down"));
         }
+        let _publication = self.refresh_lock.lock().await;
         let view = self.view.lock().await;
         if view.state != PublicationState::Ready {
             return Err(Status::unavailable("route publication not ready"));

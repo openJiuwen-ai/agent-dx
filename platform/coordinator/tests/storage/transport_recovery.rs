@@ -243,15 +243,12 @@ async fn directory(publisher: &RoutePublisher) -> pb::EnvironmentDirectoryFrame 
     request
         .metadata_mut()
         .insert("adx-component", "apiserver".parse().unwrap());
-    publisher
+    let stream = publisher
         .watch_environments(request)
         .await
         .unwrap()
-        .into_inner()
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
+        .into_inner();
+    complete_directory(stream).await
 }
 async fn fixture() -> (
     common::Redis,
@@ -605,4 +602,19 @@ async fn cached_lifecycle_commit_does_not_retry_a_healthy_command_rejection() {
         !stats.lines().any(|line| line.starts_with("cmdstat_hmget:")),
         "a healthy rejection must not start publication repair: {stats}"
     );
+}
+
+async fn complete_directory(
+    mut stream: impl tokio_stream::Stream<Item = Result<pb::EnvironmentDirectoryFrame, tonic::Status>>
+        + Unpin,
+) -> pb::EnvironmentDirectoryFrame {
+    let mut assembly = adx_protocol::directory::Assembly::default();
+    loop {
+        if let Some(frame) = assembly
+            .push(stream.next().await.unwrap().unwrap())
+            .unwrap()
+        {
+            return frame;
+        }
+    }
 }

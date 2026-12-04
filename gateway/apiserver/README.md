@@ -93,6 +93,9 @@ The directory watch uses bounded receive and apply queues. It prepares frames be
 taking the write lock, applies ready updates in publication order, and disposes of
 replaced entries after releasing the lock. Readiness latches after the first
 successful Environment and node directory snapshots.
-An oversized frame invalidates the current directory subscription; the watcher
-retries after the existing one-second delay and can recover once a snapshot fits
-within the 64 MiB frame limit.
+Full snapshots and large delta batches use byte-bounded begin/chunk/end transfers
+with a 2 MiB chunk target and the existing 64 MiB per-frame hard limit. The API
+Server assembles a temporary batch and publishes only at end. A history gap or
+interrupted batch triggers a fresh subscription; partial data never makes the
+initial directory ready. See the [directory protocol](../../platform/api/proto/directory-sync.md)
+for ordering, memory bounds and single-record limits.

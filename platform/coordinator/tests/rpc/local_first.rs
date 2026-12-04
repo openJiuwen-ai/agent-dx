@@ -1067,7 +1067,7 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
         .await
         .unwrap()
         .into_inner();
-    let full = directory.message().await.unwrap().unwrap();
+    let full = directory_batch(&mut directory).await;
     assert!(full.reset);
     assert_eq!(full.base_revision, 0);
     assert!(full.upserts.is_empty());
@@ -1082,7 +1082,7 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
         .unwrap();
     let upsert = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let frame = directory.message().await.unwrap().unwrap();
+            let frame = directory_batch(&mut directory).await;
             assert!(!frame.reset);
             assert_eq!(frame.base_revision, revision);
             revision = frame.revision;
@@ -1149,7 +1149,7 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
     rig.delete(&created).await;
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let frame = directory.message().await.unwrap().unwrap();
+            let frame = directory_batch(&mut directory).await;
             assert_eq!(frame.base_revision, revision);
             revision = frame.revision;
             for entry in &frame.upserts {
@@ -1178,7 +1178,7 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
         .await
         .unwrap()
         .into_inner();
-    let full = resubscribed.message().await.unwrap().unwrap();
+    let full = directory_batch(&mut resubscribed).await;
     assert!(full.reset);
     assert!(full.upserts.iter().all(|entry| {
         entry
@@ -1213,7 +1213,7 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
         .await
         .unwrap()
         .into_inner();
-    let restored_full = restored_directory.message().await.unwrap().unwrap();
+    let restored_full = directory_batch(&mut restored_directory).await;
     assert!(restored_full.reset);
     assert!(restored_full.upserts.iter().all(|entry| {
         entry
@@ -1244,12 +1244,12 @@ async fn environment_directory_increment_does_not_rescan_control_history() {
         .await
         .unwrap()
         .into_inner();
-    let full = directory.message().await.unwrap().unwrap();
+    let full = directory_batch(&mut directory).await;
     assert!(full.reset);
     let target_revision = rig.session.revision().await.unwrap();
     let mut published_revision = full.revision;
     while published_revision < target_revision {
-        published_revision = directory.message().await.unwrap().unwrap().revision;
+        published_revision = directory_batch(&mut directory).await.revision;
     }
     let before = redis_command_calls(&rig._redis, "hgetall").await;
 
@@ -1262,7 +1262,7 @@ async fn environment_directory_increment_does_not_rescan_control_history() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let frame = directory.message().await.unwrap().unwrap();
+            let frame = directory_batch(&mut directory).await;
             if frame.upserts.iter().any(|entry| {
                 entry.record.as_ref().is_some_and(|record| {
                     record.state == pb::EnvironmentState::Running as i32
@@ -1287,7 +1287,7 @@ async fn environment_directory_increment_does_not_rescan_control_history() {
     rig.delete(&created).await;
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let frame = directory.message().await.unwrap().unwrap();
+            let frame = directory_batch(&mut directory).await;
             for record in frame
                 .upserts
                 .iter()
@@ -3372,4 +3372,18 @@ async fn local_first_replay_uses_native_published_spec_with_labels() {
         1
     );
     rig.delete(&created).await;
+}
+
+async fn directory_batch(
+    stream: &mut tonic::Streaming<pb::EnvironmentDirectoryFrame>,
+) -> pb::EnvironmentDirectoryFrame {
+    let mut assembly = adx_protocol::directory::Assembly::default();
+    loop {
+        if let Some(frame) = assembly
+            .push(stream.message().await.unwrap().unwrap())
+            .unwrap()
+        {
+            return frame;
+        }
+    }
 }

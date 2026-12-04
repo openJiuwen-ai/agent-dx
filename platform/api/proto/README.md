@@ -248,3 +248,6 @@ new request field and omits the response ID, and also checks nonempty mismatches
 and recovery by replay. The API replay test covers service replacement after a
 cached validation error. These verify wire behavior and retry semantics, not a
 mixed-release binary deployment or Kubernetes upgrade.
+
+Environment directory snapshot and large-delta transfer semantics are defined in
+[directory synchronization](directory-sync.md).

@@ -383,7 +383,7 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, Instant::now());
-        let exclusive = frame.reset;
+        let exclusive = frame.reset || frame.batch.is_some();
         let queued = QueuedFrame {
             frame,
             weight,
@@ -545,6 +545,7 @@ async fn apply(
 ) -> Result<(), Status> {
     let mut next: Option<Delivery<QueuedFrame>> = None;
     let mut cursor = None;
+    let mut assembly = adx_protocol::directory::Assembly::default();
     loop {
         let first = match next.take() {
             Some(first) => first,
@@ -553,16 +554,38 @@ async fn apply(
                 .await
                 .ok_or_else(|| Status::unavailable("environment directory receive queue closed"))?,
         };
-        let mut weight = first.value().weight;
-        let reset = first.value().frame.reset;
-        let mut batch = vec![first];
-        if !reset {
+        let (mut queued, permit) = first.into_parts();
+        let multipart = queued.frame.batch.is_some() || assembly.is_pending();
+        if multipart {
+            let frame = std::mem::take(&mut queued.frame);
+            let (next_assembly, complete) = snapshot_blocking(None, move || {
+                let complete = assembly.push(frame);
+                (assembly, complete)
+            })
+            .await?;
+            assembly = next_assembly;
+            let Some(frame) = complete? else {
+                // Assembly owns one temporary batch; release each wire-frame
+                // permit so a transfer larger than the queue can make progress.
+                continue;
+            };
+            queued.weight = Weight {
+                updates: frame.upserts.len() + frame.deleted.len(),
+                bytes: frame.encoded_len(),
+            };
+            queued.frame = frame;
+        }
+        let mut weight = queued.weight;
+        let reset = queued.frame.reset;
+        let mut batch = vec![(queued, permit)];
+        if !reset && !multipart {
             while batch.len() < BATCH_FRAMES {
                 let Ok(candidate) = receiver.try_recv() else {
                     break;
                 };
                 let extra = candidate.value().weight;
                 if candidate.value().frame.reset
+                    || candidate.value().frame.batch.is_some()
                     || weight.updates.saturating_add(extra.updates) > BATCH_UPDATES
                     || weight.bytes.saturating_add(extra.bytes) > BATCH_BYTES
                 {
@@ -571,7 +594,7 @@ async fn apply(
                 }
                 weight.updates += extra.updates;
                 weight.bytes += extra.bytes;
-                batch.push(candidate);
+                batch.push(candidate.into_parts());
             }
         }
         let count = batch.len();
@@ -585,11 +608,10 @@ async fn apply(
         let mut end = cursor;
         let mut lease = None;
         let preparation = async {
-            for delivery in batch {
-                let (queued, permit) = delivery.into_parts();
+            for (queued, permit) in batch {
                 permits.push(permit);
                 pending.push(queued._pending);
-                let frame = if oversized && !reset {
+                let frame = if oversized {
                     // An oversized delta is a singleton admission. Its body
                     // preparation shares the same lease as later tree work.
                     lease = Some(Arc::new(SnapshotLease {
@@ -693,7 +715,11 @@ async fn apply(
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
         let dispose_at = Instant::now();
-        drop(retired);
+        if oversized {
+            snapshot_blocking(lease.clone(), move || drop(retired)).await?;
+        } else {
+            drop(retired);
+        }
         metrics.dispose.observe(dispose_at.elapsed());
         metrics.apply.observe(held);
         if let (Some(handoff), Some(started), Some(released)) =
