@@ -61,7 +61,7 @@ adxadmin --endpoint "http://$ADX_SERVER_ADDRESS" key list
 
 Environment SDK 可使用上述环境变量或 `ConnectionConfig(server_address="adx.internal:8080", use_tls=False)`。SDK/CLI 的 `ADX_TOKEN` 和 adxadmin 的 `--token-file` 均可选：提供就发送，未提供就省略凭据，由服务端决定是否接受。
 
-Agent CLI 同样支持可选 Key，HTTP 入口使用 `adx --endpoint http://adx.internal:8080 --allow-http ...`。独立 Activator 连接免 Key 的 API Server 时，省略 `environment_api_key_envs` 或设为 `{}`；若配置了租户到 Key 环境变量的映射，则仍按租户选取凭据。其余 [Activator 配置](../../agent/activator/README.md)和服务间身份要求继续适用。
+Agent CLI 同样支持可选 Key，HTTP 入口使用 `adx --endpoint http://adx.internal:8080 --allow-http ...`。独立 Activator 连接免 Key 的 API Server 时，可不设置 `ADX_ACTIVATOR_SERVICE_TOKEN` 与 `environment_api_key_envs`；若配置了 `ADX_ACTIVATOR_SERVICE_TOKEN`，则通过 `x-adx-agent-authorization` + `x-adx-tenant` 进行服务委托鉴权；若配置了 `environment_api_key_envs` 映射，则仍按租户选取凭据。其余 [Activator 配置](../../recipes/adx-run/activator/README.md)和服务间身份要求继续适用。
 
 需要 API Key 鉴权时，省略服务端 `unauthenticated_tenant` 并设置 `ADX_TOKEN`；缺失或无效的 Key 由服务端拒绝。adxadmin 向远端 HTTP 发送 Key 时使用 `--allow-http-credentials --token-file /path/to/admin-key`。
 

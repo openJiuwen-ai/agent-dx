@@ -1,0 +1,152 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "deployment_component": {
+      "type": "string",
+      "enum": ["all", "activator", "run-ingress"]
+    },
+    "images": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run": {
+          "type": "string",
+          "pattern": "^$|^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "activator": {
+          "type": "string",
+          "pattern": "^$|^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "run-ingress": {
+          "type": "string",
+          "pattern": "^$|^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        }
+      }
+    },
+    "core": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "apiserver_url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "platform_namespace": {
+          "type": "string"
+        },
+        "redis_host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unauthenticated_tenant": {
+          "type": "string",
+          "pattern": "^$|^[^\\s/\\\\]([^/\\\\]*[^\\s/\\\\])?$"
+        }
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "namespace": {
+          "type": "string"
+        },
+        "redis_host": {
+          "type": "string"
+        },
+        "redis_db": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 15
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "core": {
+          "type": "string",
+          "minLength": 1
+        },
+        "activator": {
+          "type": "string",
+          "minLength": 1
+        },
+        "registry": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "bootstrap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "components": {
+      "type": "object"
+    },
+    "sandbox_network": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "sandbox_cidrs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "internal_cidrs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "public_egress": {
+          "type": "boolean"
+        },
+        "egress_allow": {
+          "type": "array"
+        }
+      }
+    },
+    "kubernetes_scheduling": {
+      "type": "object",
+      "properties": {
+        "node_names": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "ssh": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "secret": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

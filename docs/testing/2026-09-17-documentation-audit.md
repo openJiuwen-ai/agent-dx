@@ -14,7 +14,7 @@
 
 | 主题 | 修订后的契约 | 核对入口 |
 |---|---|---|
-| 分层与目录 | Global 轮转、同进程 Domain 调度、Node Manager 生命周期；共享 Gateway；Agent 的 Sandbox SDK 适配仍有缺口 | [当前目录与架构](../architecture/repository-layout.md)、[Agent 入口](../../agent/README.md) |
+| 分层与目录 | Global 轮转、同进程 Domain 调度、Node Manager 生命周期；共享 Gateway；Agent 配方见 `recipes/adx-run/` | [当前目录与架构](../architecture/repository-layout.md)、[Agent 入口](../../recipes/adx-run/README.md) |
 | SQLite | 正常提交走 Master/Redis；JournalSink 在提交故障时写本地降级日志，Journaled 不等于集群发布成功 | [JournalSink](../../platform/adxlet/src/journal.rs)、[节点契约](node-lifecycle.md) |
 | HTTP/SDK | 暂停/恢复、快照及放置已接通；客户端保留的方法与字段不自动代表后端支持 | `../../platform/control-plane/sandbox-api/controlbackend/create.go`（当次基线源码）、`../../platform/control-plane/sandbox-api/controlbackend/backend.go`（当次基线源码） |
 | 恢复与克隆 | 公开 resume 直达原归属节点；故障跨节点恢复由 Master 协调；快照克隆显式指定的资源规格须匹配模板 | `../../platform/control-plane/sandbox-api/controlbackend/checkpoint.go`（当次基线源码）、[克隆规则](../../platform/coordinator/src/rpc/cloning.rs) |
@@ -58,8 +58,8 @@ git diff --check
 | [AGENTS.md](../../AGENTS.md) | 当前说明／源码与入口 |
 | [README.md](../../README.md) | 当前说明／源码与入口 |
 | [README.zh.md](../../README.zh.md) | 当前说明／源码与入口 |
-| [agent/AGENTS.md](../../agent/AGENTS.md) | 当前说明／源码与入口 |
-| [agent/README.md](../../agent/README.md) | 当前说明／源码与入口 |
+| [recipes/adx-run/AGENTS.md](../../recipes/adx-run/AGENTS.md) | 当前说明／源码与入口 |
+| [recipes/adx-run/README.md](../../recipes/adx-run/README.md) | 当前说明／源码与入口 |
 | `agent/README.zh.md`（当次基线文档，旧 Agent 目录现已清理） | 当前说明／源码与入口 |
 | `agent/cli/README.md`（当次基线文档，旧 Agent 目录现已清理） | 当前说明／源码与入口 |
 | `agent/executor/README.md`（当次基线文档，旧 Agent 目录现已清理） | 当前说明／源码与入口 |
