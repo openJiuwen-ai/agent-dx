@@ -37,6 +37,12 @@ mod lane_isolation;
 #[path = "tests/cleanup_ticket.rs"]
 mod cleanup_ticket;
 
+#[path = "tests/four_lane_wires.rs"]
+mod four_lane_wires;
+
+#[path = "tests/lane_writes.rs"]
+mod lane_writes;
+
 const SLOT: usize = 4096;
 const FILE_BYTES: usize = 50_000;
 
@@ -3495,9 +3501,12 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
         .with_client(move |peer| open(&peer, libc::O_WRONLY))
         .await;
     let session = {
-        let mut guard = slot.lock().await;
-        guard.write_tickets = MAX_SESSION_WRITE_TICKETS - 1;
-        guard.session.as_ref().unwrap().reply.session_id
+        let guard = slot.lock().await;
+        let session = guard.session.as_ref().unwrap();
+        for _ in 1..write_budget::MAX_SESSION_WRITE_TICKETS {
+            session.write_budget.try_reserve().unwrap().mark_sent();
+        }
+        session.reply.session_id
     };
     let (file, written) = fixture
         .with_client(move |peer| {
@@ -3508,7 +3517,7 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
     assert_eq!(written, 5);
     {
         let guard = slot.lock().await;
-        assert_eq!(guard.write_tickets, MAX_SESSION_WRITE_TICKETS);
+        assert!(guard.session.as_ref().unwrap().write_budget.is_full());
         assert_eq!(guard.session.as_ref().unwrap().reply.session_id, session);
     }
     assert_eq!(
@@ -3518,7 +3527,7 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
         6
     );
     let guard = slot.lock().await;
-    assert_eq!(guard.write_tickets, 1);
+    assert!(guard.session.as_ref().unwrap().write_budget.has_tickets());
     assert_ne!(guard.session.as_ref().unwrap().reply.session_id, session);
     assert_eq!(fixture.native_writes(), 2);
 }

@@ -1,9 +1,9 @@
 //! Writer-side orchestration of one Home file write per HIXL ticket.
 
 use super::{
-    HixlLane, HomeLease, HomeSession, HomeSlot, MAX_SESSION_WRITE_TICKETS, OwnerHixlReader,
-    OwnerHixlSlot, OwnerReadSession, PREPARE_ATTEMPTS, ParkedFlush, SlotChecksum, protocol_error,
-    remaining, retries_prepare,
+    HixlLane, HomeLease, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader, OwnerHixlSlot,
+    OwnerReadSession, PREPARE_ATTEMPTS, ParkedFlush, SlotChecksum, protocol_error, remaining,
+    retries_prepare, write_budget::WriteTicketReservation,
 };
 use crate::config::DataMode;
 use crate::node::data_plane::hixl::runtime_error;
@@ -25,7 +25,7 @@ use afs_tracing::Instrument;
 use afs_transport::grpc::error_status::status_to_error;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tonic::transport::Channel;
@@ -50,7 +50,7 @@ impl OwnerReadSession {
         let deadline = self.reader.operation_deadline()?;
         runtime.block_on(async {
             self.reader
-                .acquire(&self.home, client, &access, deadline)
+                .acquire_for(&self.home, client, &access, deadline, LeaseUse::Write(None))
                 .await?
                 .filter(|lease| lease.session.reply.buffered_write_supported)
                 .map(|_| ())
@@ -85,6 +85,7 @@ impl OwnerReadSession {
                                 .is_some_and(|window| window.handle.opaque == handle)
                         {
                             let _ = guard.return_write_window(&session, reader.timeout).await;
+                            guard.clear_write_session_if_idle(&session);
                         }
                     }
                 };
@@ -231,7 +232,7 @@ impl OwnerHixlReader {
                 &request.client,
                 &request.access,
                 request.deadline,
-                Some(&request.handle),
+                LeaseUse::Write(Some(&request.handle)),
             )
             .await?
         else {
@@ -292,6 +293,8 @@ impl OwnerHixlReader {
         }
         if lease.guard.write_window.as_ref().is_some_and(|window| {
             !window.matches_lane(&prepare, &remote)
+                || prepare.access.as_ref() != Some(&window.access)
+                || prepare.handle.as_ref() != Some(&window.handle)
                 || window.capacity < request.bytes.len()
                 || Instant::now() >= window.expires
         }) {
@@ -300,14 +303,30 @@ impl OwnerHixlReader {
                 .return_write_window(&lease.session, self.timeout)
                 .await?;
         }
-        lease.guard.write_tickets += 1;
-        let request_next =
-            request.keep_next && lease.guard.write_tickets < MAX_SESSION_WRITE_TICKETS;
-        let cached = lease.guard.write_window.take();
-        let mut ticket = PendingWrite::new(lease, &prepare, &remote, request_next, cached.as_ref());
-        let windows = if let Some(window) = cached {
-            window.into_prefix(request.bytes.len())
+        let (current, token, windows) = if let Some(mut window) = lease.guard.write_window.take() {
+            let windows = window.prefix(request.bytes.len());
+            (
+                window.reservation,
+                Some(window.descriptor.write_id),
+                Some(windows),
+            )
         } else {
+            // Another slot may have spent the final credit after admission.
+            // No Prepare, DMA or Commit has been attempted for this write.
+            let Some(current) = lease.session.write_budget.try_reserve() else {
+                return Err(afs_error::Error::coded(
+                    afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
+                    "OwnerFs HIXL control session write ticket budget is full",
+                ));
+            };
+            (current, None, None)
+        };
+        let mut ticket = PendingWrite::new(lease, &prepare, &remote, current, token);
+        let windows = if let Some(windows) = windows {
+            windows
+        } else {
+            ticket.current.mark_sent();
+            let started = Instant::now();
             let reply = write_rpc_with_retry(
                 &ticket.lease.session.client,
                 &prepare,
@@ -316,11 +335,16 @@ impl OwnerHixlReader {
             )
             .await;
             match reply.and_then(|reply| validate_write_slots(&prepare, &reply, &remote, slots)) {
-                Ok(windows) => windows,
+                Ok(windows) => {
+                    ticket.lease.session.record_home_activity(started);
+                    windows
+                }
                 Err(error) => {
                     // The reply may have been lost or malformed. Clean up with
                     // only the locally selected session, write ID and generation.
                     let _ = ticket.abort(false, self.write_deadline()?).await;
+                    // Preserve the Prepare-failure fence even if Abort replied.
+                    ticket.resolved = false;
                     return Err(error);
                 }
             }
@@ -335,16 +359,23 @@ impl OwnerHixlReader {
             Ok(Ok(())) => {
                 // Every retry carries the same Commit. Once an attempt is
                 // ambiguous, only Home's receipt or fence resolves the write.
+                // A successor can coexist with the current write's receipt.
+                // Reserve it before fixing the immutable Commit request.
+                if request.keep_next {
+                    ticket.reserve_successor();
+                }
                 let commit_deadline = match dispatch.begin_commit(deadline) {
                     Ok(commit_deadline) => commit_deadline,
                     Err(error) => {
-                        if ticket.abort(false, self.write_deadline()?).await.is_ok() {
-                            ticket.resolved = true;
-                        }
+                        let _ = ticket.abort(false, self.write_deadline()?).await;
                         return Err(error);
                     }
                 };
+                if let Some(successor) = &mut ticket.successor {
+                    successor.mark_sent();
+                }
                 let mut ambiguous = false;
+                let started = Instant::now();
                 let reply = write_rpc_with_retry_observing(
                     &ticket.lease.session.client,
                     &ticket.finish,
@@ -358,6 +389,7 @@ impl OwnerHixlReader {
                     Err(error) if !ambiguous => {
                         if write_was_not_executed(&error) {
                             ticket.resolved = true;
+                            ticket.release_successor();
                         } else {
                             ticket.cancel_successor(self.timeout);
                         }
@@ -371,7 +403,6 @@ impl OwnerHixlReader {
                             Err(error) => error,
                         };
                         if let Ok(outcome) = ticket.recover(deadline, length).await {
-                            ticket.resolved = true;
                             return outcome.and_then(written_count);
                         }
                         ticket.recover_in_background(length, self.timeout);
@@ -381,6 +412,7 @@ impl OwnerHixlReader {
                         ));
                     }
                 };
+                ticket.lease.session.record_home_activity(started);
                 ticket.resolved = true;
                 if let Some(next) = reply.next_window {
                     // Commit is already done. An unusable successor cannot
@@ -392,11 +424,17 @@ impl OwnerHixlReader {
                         slots,
                         next,
                         self.release_park,
+                        &mut ticket.successor,
                     ) {
                         ticket.lease.guard.write_window = Some(window);
                     } else {
+                        if !ticket.finish.request_next && ticket.lease.session.lane.is_some() {
+                            ticket.lease.session.poisoned.store(true, Ordering::Release);
+                        }
                         ticket.cancel_successor(self.timeout);
                     }
+                } else {
+                    ticket.release_successor();
                 }
                 return written_count(reply.written);
             }
@@ -407,9 +445,14 @@ impl OwnerHixlReader {
             }
             Err(error) => (write_worker_error(error), true),
         };
-        if ticket.abort(unknown, self.write_deadline()?).await.is_ok() && !unknown {
-            ticket.resolved = true;
+        if unknown && ticket.lease.session.lane.is_some() {
+            ticket
+                .lease
+                .session
+                .unresolved_io
+                .store(true, Ordering::Release);
         }
+        let _ = ticket.abort(unknown, self.write_deadline()?).await;
         if unknown {
             let _ = tokio::task::spawn_blocking(move || self.native.quarantine()).await;
         }
@@ -447,6 +490,7 @@ pub(super) struct WriteWindow {
     windows: Vec<(u64, usize)>,
     capacity: usize,
     expires: Instant,
+    reservation: WriteTicketReservation,
 }
 
 impl WriteWindow {
@@ -457,6 +501,7 @@ impl WriteWindow {
         max_slots: usize,
         descriptor: OwnerPrepareWriteHixlReply,
         park: Duration,
+        successor: &mut Option<WriteTicketReservation>,
     ) -> afs_error::Result<Self> {
         if !finish.request_next
             || descriptor.write_id.is_empty()
@@ -490,6 +535,9 @@ impl WriteWindow {
             windows,
             capacity,
             expires,
+            reservation: successor
+                .take()
+                .ok_or_else(|| protocol_error("OwnerFs HIXL successor has no ticket credit"))?,
         })
     }
 
@@ -512,8 +560,8 @@ impl WriteWindow {
         self.expires
     }
 
-    fn into_prefix(self, mut remaining: usize) -> Vec<(u64, usize)> {
-        let mut windows = self.windows;
+    fn prefix(&mut self, mut remaining: usize) -> Vec<(u64, usize)> {
+        let mut windows = std::mem::take(&mut self.windows);
         windows.retain_mut(|(_, length)| {
             *length = (*length).min(remaining);
             remaining -= *length;
@@ -524,6 +572,13 @@ impl WriteWindow {
 }
 
 impl HomeSlot {
+    fn clear_write_session_if_idle(&mut self, session: &HomeSession) {
+        if session.lane.is_some() && self.write_window.is_none() && !self.has_pending_read_release()
+        {
+            self.session = None;
+        }
+    }
+
     pub(super) async fn return_write_window(
         &mut self,
         session: &HomeSession,
@@ -532,22 +587,51 @@ impl HomeSlot {
         let Some(window) = self.write_window.as_ref() else {
             return Ok(());
         };
+        // Keep the original token and slot's session reference through an RPC
+        // failure or cancellation by the caller's Close budget.
+        let fence = WindowReturnFence::new(&session.poisoned);
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| protocol_error("OwnerFs HIXL write return deadline overflows"))?;
-        let result = abort_write(
+        abort_write(
             session,
             window.descriptor.engine_generation,
             window.token(),
             false,
             deadline,
         )
-        .await;
-        self.write_window = None;
-        if result.is_err() {
-            session.poisoned.store(true, Ordering::Release);
+        .await?;
+        if let Some(window) = self.write_window.take() {
+            window.reservation.release();
         }
-        result
+        fence.acknowledge();
+        Ok(())
+    }
+}
+
+struct WindowReturnFence<'a> {
+    poisoned: &'a AtomicBool,
+    acknowledged: bool,
+}
+
+impl<'a> WindowReturnFence<'a> {
+    fn new(poisoned: &'a AtomicBool) -> Self {
+        Self {
+            poisoned,
+            acknowledged: false,
+        }
+    }
+
+    fn acknowledge(mut self) {
+        self.acknowledged = true;
+    }
+}
+
+impl Drop for WindowReturnFence<'_> {
+    fn drop(&mut self) {
+        if !self.acknowledged {
+            self.poisoned.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -570,6 +654,7 @@ impl ParkedFlush {
                 .is_some_and(|window| window.token() == token && window.expires == expires)
         {
             let _ = guard.return_write_window(&session, self.timeout).await;
+            guard.clear_write_session_if_idle(&session);
         }
     }
 }
@@ -597,22 +682,28 @@ async fn send_abort(
     abort: &OwnerAbortWriteHixlRequest,
     deadline: Instant,
 ) -> afs_error::Result<OwnerAbortWriteHixlReply> {
-    write_rpc_with_retry(
+    let started = Instant::now();
+    let reply = write_rpc_with_retry(
         &session.client,
         abort,
         deadline,
         |mut client, command| async move { client.abort_write_hixl(command).await },
     )
-    .await
+    .await?;
+    session.record_home_activity(started);
+    Ok(reply)
 }
 
 /// An unresolved transaction fences the session before dropping its lease.
 /// Home must retain prepared slots on session close or expiry when native
 /// completion was never reported.
 struct PendingWrite {
-    lease: HomeLease,
     finish: OwnerFinishWriteHixlRequest,
+    current: WriteTicketReservation,
+    successor: Option<WriteTicketReservation>,
     resolved: bool,
+    // Settle refundable credits before releasing the slot and admission permit.
+    lease: HomeLease,
 }
 
 impl PendingWrite {
@@ -620,26 +711,39 @@ impl PendingWrite {
         lease: HomeLease,
         request: &OwnerPrepareWriteHixlRequest,
         lane: &HixlLane,
-        request_next: bool,
-        cached: Option<&WriteWindow>,
+        current: WriteTicketReservation,
+        token: Option<String>,
     ) -> Self {
         Self {
-            lease,
             finish: OwnerFinishWriteHixlRequest {
                 session_id: request.session_id,
                 write_id: request.write_id.clone(),
                 engine_generation: lane.engine_generation,
-                request_next,
-                reused: cached.map(|_| request.clone()),
-                window_token: cached.map_or_else(String::new, |window| window.token().to_owned()),
+                request_next: false,
+                reused: token.as_ref().map(|_| request.clone()),
+                window_token: token.unwrap_or_default(),
             },
+            current,
+            successor: None,
             resolved: false,
+            lease,
+        }
+    }
+
+    fn reserve_successor(&mut self) {
+        self.successor = self.lease.session.write_budget.try_reserve();
+        self.finish.request_next = self.successor.is_some();
+    }
+
+    fn release_successor(&mut self) {
+        if let Some(successor) = self.successor.take() {
+            successor.release();
         }
     }
 
     /// Only a typed receipt can establish execution or non-execution.
     async fn recover(
-        &self,
+        &mut self,
         deadline: Instant,
         length: u32,
     ) -> afs_error::Result<afs_error::Result<u32>> {
@@ -655,6 +759,7 @@ impl PendingWrite {
         // occupying a server worker, within the caller's chosen deadline.
         let reply = loop {
             let timeout = remaining(deadline)?.min(WRITE_RECOVERY_RPC_TIMEOUT);
+            let started = Instant::now();
             match write_rpc_once(
                 &self.lease.session.client,
                 request.clone(),
@@ -663,7 +768,10 @@ impl PendingWrite {
             )
             .await
             {
-                Ok(reply) => break reply,
+                Ok(reply) => {
+                    self.lease.session.record_home_activity(started);
+                    break reply;
+                }
                 Err(error) if retries_prepare(&error) || transport_cancelled(&error) => {
                     let next = (Instant::now() + WRITE_RECOVERY_BACKOFF).min(deadline);
                     tokio::time::sleep_until(next.into()).await;
@@ -671,8 +779,8 @@ impl PendingWrite {
                 Err(error) => return Err(error),
             }
         };
-        match reply.recovery {
-            Some(Recovery::Written(written)) if written <= length => Ok(Ok(written)),
+        let outcome = match reply.recovery {
+            Some(Recovery::Written(written)) if written <= length => Ok(written),
             Some(Recovery::Failure(failure)) => {
                 let code = tonic::Code::from_i32(failure.grpc_code);
                 if code == tonic::Code::Ok || code as i32 != failure.grpc_code {
@@ -680,10 +788,18 @@ impl PendingWrite {
                 }
                 let status =
                     tonic::Status::with_details(code, failure.message, failure.details.into());
-                Ok(Err(status_to_error(status)))
+                Err(status_to_error(status))
             }
-            _ => Err(protocol_error("OwnerFs HIXL recovery has no valid receipt")),
+            _ => return Err(protocol_error("OwnerFs HIXL recovery has no valid receipt")),
+        };
+        self.resolved = true;
+        // Home can return a successful write receipt even if releasing its
+        // successor failed and left that record quarantined. Home only grants
+        // a successor after writing the entire body.
+        if !matches!(outcome, Ok(written) if written == length) {
+            self.release_successor();
         }
+        Ok(outcome)
     }
 
     /// Resolve the original ticket while its lease still prevents session
@@ -696,9 +812,7 @@ impl PendingWrite {
         tokio::spawn(
             async move {
                 let mut ticket = self;
-                if ticket.recover(deadline, length).await.is_ok() {
-                    ticket.resolved = true;
-                }
+                let _ = ticket.recover(deadline, length).await;
                 // Dropping an unresolved ticket still poisons the session.
             }
             .in_current_span(),
@@ -713,7 +827,7 @@ impl PendingWrite {
         }
         tokio::spawn(
             async move {
-                let ticket = self;
+                let mut ticket = self;
                 let Some(deadline) = Instant::now().checked_add(timeout) else {
                     ticket.lease.session.poisoned.store(true, Ordering::Release);
                     return;
@@ -726,10 +840,24 @@ impl PendingWrite {
                     cancel_next: true,
                     recover_commit: None,
                 };
-                if send_abort(&ticket.lease.session, &request, deadline)
-                    .await
-                    .is_err()
-                {
+                let started = Instant::now();
+                let mut retry = false;
+                let result = write_rpc_with_retry_observing(
+                    &ticket.lease.session.client,
+                    &request,
+                    deadline,
+                    |_| retry = true,
+                    |mut client, command| async move { client.abort_write_hixl(command).await },
+                )
+                .await;
+                if result.is_ok() {
+                    ticket.lease.session.record_home_activity(started);
+                    // Home removes the descriptor before releasing the grant. An
+                    // acknowledged retry can hide an earlier failed release.
+                    if !retry {
+                        ticket.release_successor();
+                    }
+                } else {
                     ticket.lease.session.poisoned.store(true, Ordering::Release);
                 }
             }
@@ -737,8 +865,9 @@ impl PendingWrite {
         );
     }
 
-    async fn abort(&self, unknown: bool, deadline: Instant) -> afs_error::Result<()> {
-        let id = if self.finish.window_token.is_empty() {
+    async fn abort(&mut self, unknown: bool, deadline: Instant) -> afs_error::Result<()> {
+        let used_cached_window = !self.finish.window_token.is_empty();
+        let id = if !used_cached_window {
             &self.finish.write_id
         } else {
             &self.finish.window_token
@@ -750,7 +879,16 @@ impl PendingWrite {
             unknown,
             deadline,
         )
-        .await
+        .await?;
+        if !unknown {
+            if used_cached_window && self.lease.session.lane.is_some() {
+                // Home deletes returned grants, but keeps fresh Abort tombstones.
+                // Legacy rotation still counts an attempted write of a cached grant.
+                self.current.refund();
+            }
+            self.resolved = true;
+        }
+        Ok(())
     }
 }
 
@@ -979,6 +1117,147 @@ mod tests {
             reply.slot_checksum_algorithm = algorithm;
             assert!(body_checksum(&reply, body).is_err());
         }
+    }
+
+    #[test]
+    fn interrupted_window_return_fences_the_original_session() {
+        let poisoned = AtomicBool::new(false);
+        drop(WindowReturnFence::new(&poisoned));
+        assert!(poisoned.load(Ordering::Acquire));
+
+        let poisoned = AtomicBool::new(false);
+        WindowReturnFence::new(&poisoned).acknowledge();
+        assert!(!poisoned.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn failed_window_abort_keeps_the_original_slot_session_and_credit() {
+        let session = Arc::new(HomeSession {
+            last_home_activity: Instant::now().into(),
+            lane: Some(0),
+            reply: super::super::OwnerNegotiateHixlReply {
+                session_id: 9,
+                ..Default::default()
+            },
+            client: OwnerFilesClient::new(
+                Channel::from_static("http://127.0.0.1:1").connect_lazy(),
+            ),
+            write_budget: Default::default(),
+            poisoned: Default::default(),
+            release_fenced: Default::default(),
+            unresolved_io: Default::default(),
+            retired: Default::default(),
+        });
+        let mut reservation = session.write_budget.try_reserve().unwrap();
+        reservation.mark_sent();
+        let mut slot = HomeSlot {
+            session: Some(session.clone()),
+            write_window: Some(WriteWindow {
+                access: RootAccess::default(),
+                handle: OwnerHandle::default(),
+                descriptor: OwnerPrepareWriteHixlReply {
+                    session_id: session.reply.session_id,
+                    write_id: "window-original".into(),
+                    engine_generation: 6,
+                    ..Default::default()
+                },
+                windows: vec![(64, 8)],
+                capacity: 8,
+                expires: Instant::now(),
+                reservation,
+            }),
+            ..Default::default()
+        };
+        assert!(
+            slot.return_write_window(&session, Duration::ZERO)
+                .await
+                .is_err()
+        );
+        slot.clear_write_session_if_idle(&session);
+        assert!(Arc::ptr_eq(slot.session.as_ref().unwrap(), &session));
+        assert_eq!(
+            slot.write_window.as_ref().unwrap().token(),
+            "window-original"
+        );
+        assert!(session.write_budget.has_tickets());
+        assert!(session.poisoned.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cached_window_moves_the_last_credit_into_the_next_write() {
+        use super::super::write_budget::{MAX_SESSION_WRITE_TICKETS, WriteTicketBudget};
+
+        let budget = WriteTicketBudget::default();
+        for _ in 1..MAX_SESSION_WRITE_TICKETS {
+            budget.try_reserve().unwrap().mark_sent();
+        }
+        let mut successor = budget.try_reserve();
+        successor.as_mut().unwrap().mark_sent();
+        let lane = HixlLane {
+            lane_id: 0,
+            engine_id: "127.0.0.1:7930".into(),
+            engine_generation: 6,
+            window_bytes: 8,
+            export_slots: 1,
+        };
+        let request = OwnerPrepareWriteHixlRequest {
+            session_id: 9,
+            write_id: "write-1".into(),
+            access: Some(RootAccess::default()),
+            handle: Some(OwnerHandle::default()),
+            length: 4,
+            slot_bytes: 8,
+            ..Default::default()
+        };
+        let finish = OwnerFinishWriteHixlRequest {
+            request_next: true,
+            ..Default::default()
+        };
+        let descriptor = OwnerPrepareWriteHixlReply {
+            session_id: request.session_id,
+            write_id: "window-successor".into(),
+            engine_id: lane.engine_id.clone(),
+            engine_generation: lane.engine_generation,
+            slots: vec![OwnerHixlSlot {
+                slot_generation: 1,
+                address: 64,
+                length: 8,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut malformed = descriptor.clone();
+        malformed.engine_generation += 1;
+        assert!(
+            WriteWindow::new(
+                &request,
+                &finish,
+                &lane,
+                1,
+                malformed,
+                Duration::from_secs(1),
+                &mut successor,
+            )
+            .is_err()
+        );
+        assert!(successor.is_some(), "keep credit until Abort is confirmed");
+
+        let mut window = WriteWindow::new(
+            &request,
+            &finish,
+            &lane,
+            1,
+            descriptor,
+            Duration::from_secs(1),
+            &mut successor,
+        )
+        .unwrap();
+        assert!(successor.is_none());
+        assert_eq!(window.prefix(4), [(64, 4)]);
+        let current = window.reservation;
+        assert!(budget.try_reserve().is_none());
+        drop(current);
+        assert!(budget.is_full(), "the next Commit leaves a receipt");
     }
 
     #[test]

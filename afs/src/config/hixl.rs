@@ -110,10 +110,10 @@ pub struct HixlConfig {
     pub ownerfs_snapshot_reads: bool,
     /// Nodes explicitly trusted to share this runtime's registered HIXL slots.
     pub trusted_peers: Vec<String>,
-    /// Use one read control session per device lane. Incompatible with buffered writes.
+    /// Use one control session per device lane for reads and enabled buffered writes.
     pub ownerfs_read_sessions_per_lane: bool,
     /// Control sessions per Home, or the per-Home in-flight window budget in
-    /// per-lane read mode. Defaults to 8 and sizes each lane's export pool in
+    /// per-lane mode. Defaults to 8 and sizes each lane's export pool in
     /// both modes.
     pub ownerfs_sessions_per_home: usize,
     /// Serves read-only opens of small files from directory batches: one Home
@@ -131,11 +131,11 @@ pub(crate) const MAX_OWNERFS_HIXL_SLOTS_PER_POOL: usize =
 
 /// Maximum number of pooled peer control sessions per Home.
 pub(crate) const MAX_OWNERFS_HIXL_SESSIONS_PER_HOME: usize = 32;
-const MAX_SHARED_READ_WINDOWS_PER_HOME: usize = 128;
+const MAX_SHARED_WINDOWS_PER_HOME: usize = 128;
 
-pub(crate) fn ownerfs_hixl_admission_limit(shared_read: bool) -> usize {
-    if shared_read {
-        MAX_SHARED_READ_WINDOWS_PER_HOME
+pub(crate) fn ownerfs_hixl_admission_limit(sessions_per_lane: bool) -> usize {
+    if sessions_per_lane {
+        MAX_SHARED_WINDOWS_PER_HOME
     } else {
         MAX_OWNERFS_HIXL_SESSIONS_PER_HOME
     }
@@ -333,11 +333,6 @@ impl HixlConfig {
             .validate(&self.runtime_options_per_device()?)
             .map_err(|error| invalid(error.to_string()))?;
 
-        if self.ownerfs_read_sessions_per_lane && self.ownerfs_buffered_writes {
-            return Err(invalid(
-                "hixl.ownerfs_read_sessions_per_lane cannot be combined with hixl.ownerfs_buffered_writes",
-            ));
-        }
         if !enabled {
             return Ok(());
         }
