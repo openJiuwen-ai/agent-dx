@@ -3399,6 +3399,9 @@ async fn assert_late_commit_is_visible(path: &'static str, batched: bool) {
             (reader, reopened)
         })
         .await;
+    assert_eq!(fixture.grpc_reads(), 2);
+    assert_eq!(fixture.native_read_batches(), 0);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
     resume.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), home_committed)
         .await
@@ -3427,6 +3430,9 @@ async fn assert_late_commit_is_visible(path: &'static str, batched: bool) {
             );
         })
         .await;
+    assert_eq!(fixture.grpc_reads(), 4);
+    assert_eq!(fixture.native_read_batches(), 0);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3465,14 +3471,24 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
     let file = fixture
         .with_client(move |peer| open(&peer, libc::O_WRONLY))
         .await;
-    let session = {
-        let guard = slot.lock().await;
-        let session = guard.session.as_ref().unwrap();
-        for _ in 1..write_budget::MAX_SESSION_WRITE_TICKETS {
-            session.write_budget.try_reserve().unwrap().mark_sent();
-        }
-        session.reply.session_id
-    };
+    let client = fixture.client.cloned_client().unwrap();
+    let lease = fixture
+        .reader
+        .acquire_for(
+            "node-a",
+            &client,
+            &root_access(&grant()),
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Write(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let session = lease.session.reply.session_id;
+    for _ in 1..write_budget::MAX_SESSION_WRITE_TICKETS {
+        lease.session.write_budget.try_reserve().unwrap().mark_sent();
+    }
+    drop(lease);
     let (file, written) = fixture
         .with_client(move |peer| {
             let written = peer.write(&grant(), &file, 0, b"first").unwrap();
@@ -3480,21 +3496,33 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
         })
         .await;
     assert_eq!(written, 5);
-    {
-        let guard = slot.lock().await;
-        assert!(guard.session.as_ref().unwrap().write_budget.is_full());
-        assert_eq!(guard.session.as_ref().unwrap().reply.session_id, session);
-    }
+    assert!(slot.lock().await.write_window.is_none());
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
     assert_eq!(
         fixture
             .with_client(move |peer| peer.write(&grant(), &file, 5, b"second").unwrap())
             .await,
         6
     );
-    let guard = slot.lock().await;
-    assert!(guard.session.as_ref().unwrap().write_budget.has_tickets());
-    assert_ne!(guard.session.as_ref().unwrap().reply.session_id, session);
+    let lease = fixture
+        .reader
+        .acquire_for(
+            "node-a",
+            &client,
+            &root_access(&grant()),
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Write(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lease.session.write_budget.has_tickets());
+    assert_ne!(lease.session.reply.session_id, session);
+    assert_eq!(fixture.negotiations(), 2);
+    assert_eq!(operations(&fixture.registry, "close"), 1);
     assert_eq!(fixture.native_writes(), 2);
+    assert_eq!(&fixture.source.data.lock().unwrap()[..11], b"firstsecond");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3596,22 +3624,28 @@ async fn writer_close_skips_unrelated_busy_slots() {
     )
     .await;
     let file = fixture
-        .with_open(libc::O_RDWR, |peer, file| {
+        .with_client(|peer| open(&peer, libc::O_RDWR))
+        .await;
+    let pool = fixture.reader.home_pool("node-a").unwrap();
+    // Force the write into slot 1 so Close encounters the unrelated busy slot first.
+    let busy = pool.slots[0].lock().await;
+    let file = fixture
+        .with_client(move |peer| {
             assert_eq!(peer.write(&grant(), &file, 0, b"body").unwrap(), 4);
             file
         })
         .await;
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    assert!(pool.slots[0].lock().await.write_window.is_some());
-    let busy = pool.slots[1].lock().await;
+    assert!(pool.slots[1].lock().await.write_window.is_some());
+    assert!(fixture.exports.active() > 0);
     let close = tokio::time::timeout(
         Duration::from_millis(750),
         fixture.with_client(move |peer| peer.release(&grant(), file)),
     )
     .await;
-    drop(busy);
     close.expect("close waited for an unrelated slot").unwrap();
-    fixture.wait_released().await;
+    assert!(pool.slots[1].lock().await.write_window.is_none());
+    assert_eq!(fixture.exports.active(), 0);
+    drop(busy);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
