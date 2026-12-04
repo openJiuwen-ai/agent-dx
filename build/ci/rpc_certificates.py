@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """Generate isolated short-lived test certificates, never deployment credentials."""
 
+import logging
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+
+
+def _stdout_logger():
+    logger = logging.getLogger(__name__)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter('%(message)s'))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+    return logger
 
 
 def _executable(command_name, environment=None, cwd=None):
@@ -44,6 +56,10 @@ run(
     '2',
     '-subj',
     '/CN=ADX RPC test CA',
+    '-addext',
+    'basicConstraints=critical,CA:TRUE',
+    '-addext',
+    'keyUsage=critical,keyCertSign,cRLSign',
 )
 (out / 'extensions.cnf').write_text(
     (
@@ -85,4 +101,4 @@ for name in ['coordinator', 'node', 'apiserver', 'ingress', 'unknown']:
     run('x509', '-in', out / f'{name}.pem', '-outform', 'DER', '-out', out / f'{name}.der')
     (out / f'{name}.key').chmod(0o600)
 (out / 'ca.key').chmod(0o600)
-print('Generated isolated RPC test certificates')
+_stdout_logger().info('Generated isolated RPC test certificates')

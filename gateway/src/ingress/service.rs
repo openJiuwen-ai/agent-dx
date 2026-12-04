@@ -1,11 +1,12 @@
 //! One Ingress lifecycle shared by standalone and API Server embedded deployment.
 use super::{
     coordinator_routes::{ControlConfig, CoordinatorConnection},
+    extension::IngressExtension,
     CommandWatchConfig, DataPlaneL4Connector, Ingress, IngressAuthenticator, IngressRouteResolver,
     RouteChange, RouteStore,
 };
 use crate::config::IngressConfig;
-use std::{future::Future, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::{
     net::TcpListener,
     sync::{broadcast, watch},
@@ -13,16 +14,14 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 
-#[cfg(feature = "agent-api")]
-type EnvironmentOverride = Option<(
-    Arc<dyn adx_agent_core::environment::Environment>,
-    Arc<dyn super::environment_files::EnvironmentDirectory>,
-    Arc<std::sync::atomic::AtomicBool>,
-)>;
-#[cfg(not(feature = "agent-api"))]
-type EnvironmentOverride = ();
-
 pub type ServiceError = Box<dyn std::error::Error + Send + Sync>;
+
+type ExtraListener = Box<
+    dyn FnOnce(
+            watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), ServiceError>> + Send>>
+        + Send,
+>;
 
 pub struct IngressService {
     config: IngressConfig,
@@ -33,56 +32,29 @@ pub struct IngressService {
     watcher: Arc<CoordinatorConnection>,
     store: Arc<RouteStore>,
     route_changes: broadcast::Receiver<RouteChange>,
-    #[cfg(feature = "agent-api")]
-    ssh: Option<super::ssh::SshListener>,
-    #[cfg(all(feature = "agent-api", unix))]
-    digitalmate_background: Option<super::digitalmategateway::ingestion::IngestionRuntime>,
-    /// 适配器自有的业务观测（指标 + 活跃落库）；未配置时为 None。
-    #[cfg(feature = "agent-api")]
-    observation: Option<Arc<super::digitalmategateway::observation::Observation>>,
+    extra_listeners: Vec<ExtraListener>,
 }
 
 impl IngressService {
     /// Bind all public listeners before the owning process reports readiness.
     pub async fn bind(config: IngressConfig, control: ControlConfig) -> Result<Self, ServiceError> {
-        #[cfg(feature = "agent-api")]
-        let injected = None;
-        #[cfg(not(feature = "agent-api"))]
-        let injected = ();
-        Self::bind_inner(config, control, injected).await
+        Self::bind_inner(config, control, None).await
     }
 
-    /// Use the embedding API Server's Environment application service for Agent lifecycle calls.
-    /// `draining` is the host's shutdown flag, threaded to the embedded
-    /// Activator's member condition (see `AgentApi::new_embedded`).
-    #[cfg(feature = "agent-api")]
-    pub async fn bind_with_environment_service(
+    /// Bind with an external Ingress extension (e.g. `recipes/adx-run` gateway routes).
+    pub async fn bind_with_extension(
         config: IngressConfig,
         control: ControlConfig,
-        service: Arc<dyn adx_agent_core::environment::Environment>,
-        directory: Arc<dyn super::environment_files::EnvironmentDirectory>,
-        draining: Arc<std::sync::atomic::AtomicBool>,
+        extension: Arc<dyn IngressExtension>,
     ) -> Result<Self, ServiceError> {
-        Self::bind_inner(config, control, Some((service, directory, draining))).await
+        Self::bind_inner(config, control, Some(extension)).await
     }
 
     async fn bind_inner(
         config: IngressConfig,
         control: ControlConfig,
-        injected: EnvironmentOverride,
+        extension: Option<Arc<dyn IngressExtension>>,
     ) -> Result<Self, ServiceError> {
-        #[cfg(not(feature = "agent-api"))]
-        let () = injected;
-        #[cfg(not(feature = "agent-api"))]
-        if std::env::var_os("ADX_ENVIRONMENT_FILES_CONFIG").is_some()
-            || std::env::var_os("ADX_AGENT_CONFIG").is_some()
-            || std::env::var_os("ADX_SSH_CONFIG").is_some()
-            || std::env::var_os("ADX_JIUWEN_CONFIG").is_some()
-        {
-            return Err(
-                "Environment, Agent, Jiuwen and SSH configuration require a Gateway built with --features agent-api".into(),
-            );
-        }
         let options = config.listener_options();
         let mut public_listeners = Vec::with_capacity(options.len());
         for option in options {
@@ -109,7 +81,6 @@ impl IngressService {
             Some(tenant) => IngressAuthenticator::for_unauthenticated_tenant(tenant)?,
             None => IngressAuthenticator::with_verifier(watcher.clone()),
         };
-        #[cfg(feature = "agent-api")]
         let file_access = if let Ok(path) = std::env::var("ADX_ENVIRONMENT_FILES_CONFIG") {
             let settings: super::environment_files::FileAccessConfig =
                 serde_json::from_slice(&std::fs::read(path)?)
@@ -117,62 +88,7 @@ impl IngressService {
             if settings.port != config.default_direct_port {
                 return Err("Environment file port must match Ingress direct port".into());
             }
-            Some(settings.build(injected.as_ref().map(|(_, directory, _)| directory.clone()))?)
-        } else {
-            None
-        };
-        #[cfg(feature = "agent-api")]
-        let agent_api = if let Ok(path) = std::env::var("ADX_AGENT_CONFIG") {
-            use super::agent_api::{AgentApi, AgentConfig};
-            let settings: AgentConfig = serde_json::from_slice(&std::fs::read(path)?)
-                .map_err(|_| "invalid Agent configuration")?;
-            let api = if settings.embedded.is_some() {
-                let (service, draining) = injected
-                    .as_ref()
-                    .map(|(service, _, draining)| (service.clone(), draining.clone()))
-                    .ok_or("embedded Activator requires a Environment service")?;
-                AgentApi::new_embedded(settings, service, draining)
-                    .await
-                    .map_err(send_error)?
-            } else {
-                AgentApi::new(settings).map_err(send_error)?
-            };
-            Some(Arc::new(api))
-        } else {
-            None
-        };
-        #[cfg(feature = "agent-api")]
-        let observation = super::digitalmategateway::observation::Observation::from_env(
-            std::env::var("ADX_JIUWEN_CONFIG").is_ok(),
-        )
-        .await
-        .map_err(|error| send_error(Box::new(std::io::Error::other(error))))?;
-        #[cfg(feature = "agent-api")]
-        let digitalmategateway_api = if let Ok(path) = std::env::var("ADX_JIUWEN_CONFIG") {
-            use super::digitalmategateway::entrypoint::{
-                DigitalMateGatewayApi, DigitalMateGatewayConfig,
-            };
-            let settings: DigitalMateGatewayConfig = serde_json::from_slice(&std::fs::read(path)?)
-                .map_err(|_| "invalid DigitalMateGateway configuration")?;
-            let agent = agent_api
-                .as_ref()
-                .ok_or("DigitalMateGateway requires ADX_AGENT_CONFIG")?;
-            if file_access.is_none() {
-                return Err("DigitalMateGateway requires ADX_ENVIRONMENT_FILES_CONFIG".into());
-            }
-            let account_path = std::env::var("ADX_ACCOUNT_CONFIG")
-                .map_err(|_| "DigitalMateGateway requires ADX_ACCOUNT_CONFIG")?;
-            let account_config: super::accounts::AccountConfig =
-                serde_json::from_slice(&std::fs::read(account_path)?)
-                    .map_err(|_| "invalid account configuration")?;
-            let auth = Arc::new(
-                super::accounts::AccountService::connect(account_config, &settings.tenant).await?,
-            );
-            Some(Arc::new(
-                DigitalMateGatewayApi::build(settings, agent.managed.clone(), auth)
-                    .await?
-                    .with_observation(Arc::clone(&observation)),
-            ))
+            Some(settings.build()?)
         } else {
             None
         };
@@ -206,54 +122,16 @@ impl IngressService {
             config.allow_any_client,
         )
         .with_ws_drain_mode(config.ws_drain_mode);
-        #[cfg(feature = "agent-api")]
         let gateway = match file_access {
             Some(access) => gateway.with_execd_access(access),
             None => gateway,
         };
-        #[cfg(feature = "agent-api")]
-        let gateway = if let Some(api) = &agent_api {
-            gateway.with_agent_api(api.clone())
-        } else {
-            gateway
-        };
-        #[cfg(feature = "agent-api")]
-        let gateway = if let Some(api) = &digitalmategateway_api {
-            gateway.with_digitalmategateway_api(api.clone())
-        } else {
-            gateway
-        };
-        #[cfg(feature = "agent-api")]
-        let gateway = if digitalmategateway_api.is_some() {
-            // 业务指标只有 Jiuwen 适配器会生产；未启用时不要挂一个永远为零的
-            // extension，避免 /metrics 出现无意义的业务族。
-            gateway.with_metrics_extension(Some(
-                observation.clone() as Arc<dyn super::server::MetricsExtension>
-            ))
-        } else {
-            gateway
+        let gateway = match extension {
+            Some(ext) => gateway.with_extension(ext),
+            None => gateway,
         };
         let gateway = Arc::new(gateway);
-        #[cfg(all(feature = "agent-api", unix))]
-        let digitalmate_background = match &digitalmategateway_api {
-            Some(api) => api.background_service(gateway.clone())?,
-            None => None,
-        };
-        #[cfg(feature = "agent-api")]
-        let ssh = if let Ok(path) = std::env::var("ADX_SSH_CONFIG") {
-            let settings = serde_json::from_slice(&std::fs::read(path)?)
-                .map_err(|_| "invalid SSH configuration")?;
-            Some(super::ssh::SshListener::bind(settings, gateway.clone()).await?)
-        } else {
-            None
-        };
         Ok(Self {
-            #[cfg(feature = "agent-api")]
-            ssh,
-            #[cfg(all(feature = "agent-api", unix))]
-            digitalmate_background,
-            #[cfg(feature = "agent-api")]
-            observation: Some(observation),
             config,
             public_listeners,
             health_listener,
@@ -262,7 +140,21 @@ impl IngressService {
             watcher,
             store,
             route_changes,
+            extra_listeners: Vec::new(),
         })
+    }
+
+    pub fn gateway(&self) -> Arc<Ingress> {
+        self.gateway.clone()
+    }
+
+    pub fn add_listener<F, Fut>(&mut self, listener: F)
+    where
+        F: FnOnce(watch::Receiver<bool>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), ServiceError>> + Send + 'static,
+    {
+        self.extra_listeners
+            .push(Box::new(move |shutdown| Box::pin(listener(shutdown))));
     }
 
     /// Narrow readiness view of the bound (not yet served) Ingress, for
@@ -299,48 +191,15 @@ impl IngressService {
             watcher,
             store,
             route_changes,
-            #[cfg(feature = "agent-api")]
-            ssh,
-            #[cfg(all(feature = "agent-api", unix))]
-            digitalmate_background,
-            #[cfg(feature = "agent-api")]
-            observation,
+            extra_listeners,
         } = self;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let watcher_task = tokio::spawn(watcher.run(store));
         let route_reconciler_task =
             tokio::spawn(gateway.clone().run_route_reconciler(route_changes));
         let mut listeners = JoinSet::new();
-        #[cfg(all(feature = "agent-api", unix))]
-        if let Some(background) = digitalmate_background {
-            let shutdown = shutdown_rx.clone();
-            listeners.spawn(async move {
-                background
-                    .serve(shutdown)
-                    .await
-                    .map_err(|error| Box::new(error) as ServiceError)
-            });
-        }
-        // 活跃落库任务使用独立的停机信号：等长连接 drain 完再发最后一次 flush，
-        // 并等待任务退出，避免进程先退出丢掉最后一批。
-        #[cfg(feature = "agent-api")]
-        let mut activity_sink: Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> = None;
-        #[cfg(feature = "agent-api")]
-        if let Some(observation) = observation {
-            if let Some(sink) = observation.activity() {
-                let (sink_shutdown, sink_rx) = watch::channel(false);
-                let task = tokio::spawn(async move { sink.run(sink_rx).await });
-                activity_sink = Some((sink_shutdown, task));
-            }
-        }
-        #[cfg(feature = "agent-api")]
-        if let Some(ssh) = ssh {
-            let shutdown = shutdown_rx.clone();
-            listeners.spawn(async move {
-                ssh.serve(shutdown)
-                    .await
-                    .map_err(|error| Box::new(error) as ServiceError)
-            });
+        for extra in extra_listeners {
+            listeners.spawn(extra(shutdown_rx.clone()));
         }
         for (listener, options) in public_listeners {
             let gateway = gateway.clone();
@@ -403,21 +262,6 @@ impl IngressService {
                 shutdown_error.get_or_insert(error);
             }
         }
-        // 所有 listener / 后台任务退出后，不会再有新的活跃记录；此时才做
-        // 最后一次 flush，避免最后一批准入记录落在 flush 之后丢失。
-        #[cfg(feature = "agent-api")]
-        if let Some((sink_shutdown, task)) = activity_sink {
-            let _ = sink_shutdown.send(true);
-            match tokio::time::timeout(std::time::Duration::from_secs(10), task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "activity sink task exited with an error");
-                }
-                Err(_) => {
-                    tracing::warn!("activity sink shutdown timed out; last batch may be lost");
-                }
-            }
-        }
         failure.or(shutdown_error).map_or(Ok(()), Err)
     }
 }
@@ -462,10 +306,6 @@ fn listener_failure(result: Option<Result<Result<(), ServiceError>, JoinError>>)
         None => "Ingress listener set stopped unexpectedly".into(),
     }
 }
-
-#[cfg(all(test, unix, feature = "agent-api"))]
-#[path = "digitalmategateway_startup_tests.rs"]
-mod digitalmategateway_startup_tests;
 
 #[cfg(test)]
 mod tests {
@@ -537,6 +377,7 @@ mod tests {
         let control = ControlConfig {
             unauthenticated_tenant: None,
             redis_url: "redis://127.0.0.1:1/".into(),
+            redis_password_env: None,
             namespace: "ingress-service-test".into(),
             tls: TlsFiles {
                 mode: Default::default(),

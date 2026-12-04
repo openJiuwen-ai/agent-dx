@@ -2449,6 +2449,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
             dynamic_nodes: false,
             backend_id: backend,
             node_roots: BTreeMap::from([("a".into(), "/".into())]),
+            base_path: None,
             tenant_paths: BTreeMap::from([("tenant".into(), relative.clone())]),
         },
     )]);

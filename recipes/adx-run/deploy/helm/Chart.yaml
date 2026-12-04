@@ -1,0 +1,6 @@
+apiVersion: v2
+name: adx-run
+version: 0.1.0
+appVersion: "2026.10"
+description: Official Agent-DX Agent recipe chart (adx-activator and adx-run-ingress)
+type: application

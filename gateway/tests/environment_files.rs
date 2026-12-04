@@ -1,142 +1,30 @@
-#![cfg(feature = "agent-api")]
-use data_plane_gateway::ingress::environment_files::{
-    DirectoryConfig, EnvironmentDirectory, ExecdAccess, HttpDirectory,
-};
-use std::{collections::BTreeMap, sync::Arc};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use data_plane_gateway::ingress::environment_files::{ExecdAccess, FileAccessConfig};
+use http::Request;
 
-#[tokio::test]
-async fn directory_uses_existing_instance_api_without_returning_credentials() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let backend = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let request = read_headers(&mut stream).await;
-        assert!(request.starts_with("GET /api/instances?instance_id=environment-a HTTP/1.1"));
-        assert!(request
-            .to_ascii_lowercase()
-            .contains("authorization: bearer management-test"));
-        assert!(!request.contains("execd-private"));
-        let body = r#"[{"id":"environment-a","status":"running"}]"#;
-        stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
+#[test]
+fn execd_access_validates_token_and_rejects_legacy_directory_fields() {
+    assert!(ExecdAccess::new(0, "execd-private".into()).is_err());
+    assert!(ExecdAccess::new(50090, "".into()).is_err());
+    assert!(ExecdAccess::new(50090, "bad token\n".into()).is_err());
+
+    let access = ExecdAccess::new(50090, "execd-private".into()).unwrap();
+    let mut request = Request::builder().uri("/download").body(()).unwrap();
+    access.apply_token(&mut request);
+    assert_eq!(request.headers()["x-auth"], "execd-private");
+
+    let legacy_json = serde_json::json!({
+        "port": 50090,
+        "token_env": "ADX_EXECD_HTTP_TOKEN",
+        "directory": {"url": "https://apiserver:8888", "allow_http": false},
+        "api_key_envs": {"example": "ADX_PLATFORM_TENANT_API_KEY"}
     });
-    let directory = HttpDirectory::new(
-        DirectoryConfig {
-            url: format!("http://{address}"),
-            allow_http: true,
-            ca_file: None,
-        },
-        BTreeMap::from([("tenant-a".into(), "management-test".into())]),
-    )
-    .unwrap();
-    assert!(directory
-        .authorize("tenant-b", "environment-a")
-        .await
-        .is_err());
-    directory
-        .authorize("tenant-a", "environment-a")
-        .await
-        .unwrap();
-    backend.await.unwrap();
-    // Credentials belong to shared transport configuration, never the directory response.
-    assert!(ExecdAccess::new(Arc::new(directory), 50090, "execd-private".into()).is_ok());
-}
+    assert!(serde_json::from_value::<FileAccessConfig>(legacy_json).is_err());
 
-#[tokio::test]
-async fn directory_rejects_unroutable_or_substituted_instances() {
-    for body in [
-        r#"[{"id":"other","status":"running"}]"#,
-        r#"[{"id":"environment-a","status":"failed"}]"#,
-        r#"[{"id":"environment-a","status":"deleting"}]"#,
-        r#"[]"#,
-        r#"[{"id":"environment-a","status":"running"},{"id":"other","status":"running"}]"#,
-        r#"{"id":"environment-a","status":"running"}"#,
-    ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let backend = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _request = read_headers(&mut stream).await;
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        });
-        let directory = HttpDirectory::new(
-            DirectoryConfig {
-                url: format!("http://{address}"),
-                allow_http: true,
-                ca_file: None,
-            },
-            BTreeMap::from([("tenant-a".into(), "management-test".into())]),
-        )
-        .unwrap();
-        assert!(directory
-            .authorize("tenant-a", "environment-a")
-            .await
-            .is_err());
-        backend.await.unwrap();
-    }
-}
-
-async fn read_headers(stream: &mut tokio::net::TcpStream) -> String {
-    let mut bytes = Vec::new();
-    while !bytes.windows(4).any(|v| v == b"\r\n\r\n") {
-        let mut chunk = [0; 512];
-        let n = stream.read(&mut chunk).await.unwrap();
-        assert!(n > 0 && bytes.len() + n <= 8192);
-        bytes.extend_from_slice(&chunk[..n]);
-    }
-    String::from_utf8(bytes).unwrap()
-}
-
-#[tokio::test]
-async fn directory_admits_dormant_owner_before_gateway_wake() {
-    for state in ["pausing", "paused", "resuming"] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let backend = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let request = read_headers(&mut stream).await;
-            assert!(request.starts_with("GET /api/instances?instance_id=sandbox-a "));
-            let body = serde_json::json!([{"id":"sandbox-a","status":state}]).to_string();
-            stream
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-        });
-        let directory = HttpDirectory::new(
-            DirectoryConfig {
-                url: format!("http://{address}"),
-                allow_http: true,
-                ca_file: None,
-            },
-            BTreeMap::from([("tenant-a".into(), "management-test".into())]),
-        )
-        .unwrap();
-        assert!(directory.authorize("tenant-b", "sandbox-a").await.is_err());
-        directory.authorize("tenant-a", "sandbox-a").await.unwrap();
-        backend.await.unwrap();
-    }
+    let valid_json = serde_json::json!({
+        "port": 50090,
+        "token_env": "ADX_EXECD_HTTP_TOKEN"
+    });
+    let parsed: FileAccessConfig = serde_json::from_value(valid_json).unwrap();
+    assert_eq!(parsed.port, 50090);
+    assert_eq!(parsed.token_env, "ADX_EXECD_HTTP_TOKEN");
 }

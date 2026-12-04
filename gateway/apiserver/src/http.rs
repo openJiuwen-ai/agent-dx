@@ -49,9 +49,8 @@ pub struct Api {
     /// contract ("交接中，未接收"); already-accepted requests continue
     /// within the shutdown budget. `/readyz` follows this flag.
     draining: Arc<std::sync::atomic::AtomicBool>,
-    /// Admission readiness contributed by optional embedded components (the
-    /// embedded Ingress, which itself covers the embedded Activator's entry
-    /// path). Set once by the host after construction; initialization-only —
+    /// Admission readiness contributed by optional embedded core Ingress.
+    /// Set once by the host after construction; initialization-only —
     /// runtime failures after initialization are per-request errors and must
     /// not un-ready the replica.
     embedded_readiness: std::sync::OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -97,15 +96,6 @@ impl Api {
     pub fn begin_draining(&self) {
         self.draining
             .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// The host's draining flag, shared with embedded components: the
-    /// embedded Activator's member lease reports draining from the same
-    /// instant `begin_draining` fires, so Gateway-side selection stops
-    /// routing here within one lease heartbeat instead of waiting for
-    /// lease expiry.
-    pub fn draining_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.draining.clone()
     }
     pub async fn serve(
         self: Arc<Self>,
@@ -267,26 +257,49 @@ impl Api {
                 .unwrap_or("")
                 .trim()
         };
-        let authentication = async {
-            if e2b_route {
-                self.clients.authenticate_fresh(api_key).await
-            } else {
-                self.clients.authenticate(api_key).await
-            }
-        };
-        let caller = match Box::pin(authentication).await {
-            Ok(caller) => caller,
-            Err(error) => {
-                if e2b_route {
-                    return crate::e2b::http::authentication_error(error);
+        let caller = if let Some(caller) = if self.clients.config.unauthenticated_tenant.is_none()
+            && !e2b_route
+            && !crate::e2b::keys::route(request.uri().path())
+            && api_key.is_empty()
+        {
+            match authenticate_delegated_service(
+                request.uri().path(),
+                header(&request, "x-adx-agent-authorization"),
+                header(&request, "x-adx-tenant"),
+            ) {
+                Ok(caller) => caller,
+                Err(status) => {
+                    rejection.status(&status);
+                    return error_response(status, &request_id, None, None, false);
                 }
-                rejection.status(&error);
-                let status = if matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded) {
-                    Status::unavailable("authentication service unavailable")
+            }
+        } else {
+            None
+        } {
+            caller
+        } else {
+            let authentication = async {
+                if e2b_route {
+                    self.clients.authenticate_fresh(api_key).await
                 } else {
-                    Status::unauthenticated("authentication failed")
-                };
-                return error_response(status, &request_id, None, None, false);
+                    self.clients.authenticate(api_key).await
+                }
+            };
+            match Box::pin(authentication).await {
+                Ok(caller) => caller,
+                Err(error) => {
+                    if e2b_route {
+                        return crate::e2b::http::authentication_error(error);
+                    }
+                    rejection.status(&error);
+                    let status =
+                        if matches!(error.code(), Code::Unavailable | Code::DeadlineExceeded) {
+                            Status::unavailable("authentication service unavailable")
+                        } else {
+                            Status::unauthenticated("authentication failed")
+                        };
+                    return error_response(status, &request_id, None, None, false);
+                }
             }
         };
         if e2b_route {
@@ -294,6 +307,16 @@ impl Api {
             // frame; both protocols share this listener on default stacks.
             return Box::pin(crate::e2b::http::handle(self.clone(), request, caller)).await;
         }
+        Box::pin(self.handle_native(request, caller, request_id, rejection)).await
+    }
+
+    async fn handle_native(
+        self: &Arc<Self>,
+        request: Request<Incoming>,
+        caller: pb::CallerContext,
+        request_id: String,
+        mut rejection: crate::metrics::Rejection<'_>,
+    ) -> Response<Body> {
         let path = match percent_encoding::percent_decode_str(request.uri().path()).decode_utf8() {
             Ok(path) => path.trim_end_matches('/').to_string(),
             Err(_) => {
@@ -383,7 +406,7 @@ impl Api {
             return response(result, &request_id, None, None, method == "DELETE");
         }
         if let Some(id) = path.strip_prefix("/api/environment/v1/snapshot-references/") {
-            let result = async {
+            let result = Box::pin(async {
                 if method != "PUT" {
                     return Err(Status::unimplemented(
                         "unsupported snapshot reference method",
@@ -391,9 +414,11 @@ impl Api {
                 }
                 let authorized = std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN")
                     .ok()
-                    .and_then(|token| adx_agent_core::transport::ServiceAuth::new(&token).ok())
-                    .is_some_and(|auth| {
-                        auth.accepts(header(&request, "x-adx-agent-authorization"))
+                    .is_some_and(|token| {
+                        accepts_service_bearer(
+                            &token,
+                            header(&request, "x-adx-agent-authorization"),
+                        )
                     });
                 if !authorized {
                     return Err(Status::permission_denied(
@@ -406,7 +431,7 @@ impl Api {
                     .update_snapshot_reference(&caller, id, &change)
                     .await?;
                 Ok(json!({}))
-            }
+            })
             .await;
             let stale = result
                 .as_ref()
@@ -1608,6 +1633,72 @@ fn scheduling_queue_view(queue: pb::GetSchedulingQueueResponse) -> Value {
     json!({"count": instance_infos.len(), "instanceInfos": instance_infos})
 }
 
+fn accepts_service_bearer(expected_token: &str, authorization: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+    if expected_token.len() < 32 || expected_token.contains(['\r', '\n']) {
+        return false;
+    }
+    let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    let expected: [u8; 32] = Sha256::digest(expected_token.as_bytes()).into();
+    let actual: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    expected
+        .iter()
+        .zip(actual)
+        .fold(0u8, |diff, (a, b)| diff | (*a ^ b))
+        == 0
+}
+
+fn authenticate_delegated_service_with_secret(
+    raw_path: &str,
+    service_authorization: Option<&str>,
+    delegated_tenant: Option<&str>,
+    expected_token: Option<&str>,
+) -> std::result::Result<Option<pb::CallerContext>, Status> {
+    let Some(service_authorization) = service_authorization else {
+        return Ok(None);
+    };
+    let decoded_path = percent_encoding::percent_decode_str(raw_path)
+        .decode_utf8()
+        .ok();
+    if decoded_path
+        .as_deref()
+        .is_none_or(|path| path == "/api/admin" || path.starts_with("/api/admin/"))
+    {
+        return Err(Status::unauthenticated(
+            "service delegation rejected for administrative routes",
+        ));
+    }
+    let authorized = expected_token
+        .is_some_and(|token| accepts_service_bearer(token, Some(service_authorization)));
+    if !authorized {
+        return Err(Status::unauthenticated("authentication failed"));
+    }
+    let tenant = delegated_tenant
+        .map(str::trim)
+        .filter(|value| adx_core::is_valid_tenant_id(value))
+        .ok_or_else(|| Status::unauthenticated("valid delegated tenant required"))?;
+    Ok(Some(pb::CallerContext {
+        tenant_id: tenant.to_owned(),
+        administrator: false,
+    }))
+}
+
+fn authenticate_delegated_service(
+    raw_path: &str,
+    service_authorization: Option<&str>,
+    delegated_tenant: Option<&str>,
+) -> std::result::Result<Option<pb::CallerContext>, Status> {
+    let expected = std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN").ok();
+    authenticate_delegated_service_with_secret(
+        raw_path,
+        service_authorization,
+        delegated_tenant,
+        expected.as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod error_contract_tests {
     use super::*;
@@ -2230,5 +2321,93 @@ mod error_contract_tests {
             assert_eq!(value["error"]["operationId"], "operation-case");
             assert_eq!(value["error"]["environmentId"], "instance-case");
         }
+    }
+
+    #[test]
+    fn delegated_service_auth_scopes_non_admin_tenant_and_rejects_admin_or_traversal() {
+        let token = "activator-service-token-at-least-32-bytes";
+        let auth = format!("Bearer {token}");
+        let len_129 = "a".repeat(129);
+        let len_256 = "a".repeat(adx_core::MAX_TENANT_ID_BYTES);
+        for valid_tenant in [
+            "dynamic-tenant.1",
+            "org:team",
+            "team@example.com",
+            len_129.as_str(),
+            len_256.as_str(),
+        ] {
+            let caller = authenticate_delegated_service_with_secret(
+                "/api/environment/v1/environments",
+                Some(&auth),
+                Some(valid_tenant),
+                Some(token),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(caller.tenant_id, valid_tenant);
+            assert!(!caller.administrator);
+        }
+
+        assert!(authenticate_delegated_service_with_secret(
+            "/api/environment/v1/environments",
+            None,
+            Some("dynamic-tenant.1"),
+            Some(token),
+        )
+        .unwrap()
+        .is_none());
+
+        for bad_path in ["/api/admin/v1/keys", "/api/admin", "/api%2fadmin/v1/keys"] {
+            assert_eq!(
+                authenticate_delegated_service_with_secret(
+                    bad_path,
+                    Some(&auth),
+                    Some("dynamic-tenant.1"),
+                    Some(token),
+                )
+                .unwrap_err()
+                .code(),
+                Code::Unauthenticated,
+                "accepted delegated auth on {bad_path}"
+            );
+        }
+
+        let len_257 = "a".repeat(adx_core::MAX_TENANT_ID_BYTES + 1);
+        for bad_tenant in [
+            None,
+            Some(""),
+            Some("."),
+            Some(".."),
+            Some("../escape"),
+            Some("a/b"),
+            Some("a\\b"),
+            Some("team\nid"),
+            Some(len_257.as_str()),
+        ] {
+            assert_eq!(
+                authenticate_delegated_service_with_secret(
+                    "/api/environment/v1/environments",
+                    Some(&auth),
+                    bad_tenant,
+                    Some(token),
+                )
+                .unwrap_err()
+                .code(),
+                Code::Unauthenticated,
+                "accepted tenant {bad_tenant:?}"
+            );
+        }
+
+        assert_eq!(
+            authenticate_delegated_service_with_secret(
+                "/api/environment/v1/environments",
+                Some("Bearer wrong-token"),
+                Some("dynamic-tenant.1"),
+                Some(token),
+            )
+            .unwrap_err()
+            .code(),
+            Code::Unauthenticated
+        );
     }
 }

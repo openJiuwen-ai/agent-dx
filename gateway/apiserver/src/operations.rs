@@ -249,13 +249,12 @@ impl Operations {
         let mut owner = if kind == Kind::Delete {
             Box::pin(clients.delete_owner(id, caller)).await?
         } else {
-            clients
-                .owner(
-                    id,
-                    caller,
-                    matches!(kind, Kind::Stop | Kind::Reload) || required_revision.is_some(),
-                )
-                .await?
+            Box::pin(clients.owner(
+                id,
+                caller,
+                matches!(kind, Kind::Stop | Kind::Reload) || required_revision.is_some(),
+            ))
+            .await?
         };
         if kind == Kind::Delete
             && owner
@@ -384,42 +383,40 @@ impl Operations {
             let mut snapshot = None;
             let result = match kind {
                 Kind::Delete | Kind::Stop => {
-                    clients
-                        .rpc(
-                            "apiserver.delete",
-                            node.delete_environment(trace::inject(pb::DeleteEnvironmentRequest {
-                                expected_revision: None,
-                                failed_revision: None,
-                                node_session_id: String::new(),
-                                assignment,
-                                caller: caller_context,
-                                // API Server commands are not Coordinator-primary
-                                // commands; the node fences only Coordinator calls.
-                                coordinator_epoch: 0,
-                            })),
-                        )
-                        .await
+                    Box::pin(clients.rpc(
+                        "apiserver.delete",
+                        node.delete_environment(trace::inject(pb::DeleteEnvironmentRequest {
+                            expected_revision: None,
+                            failed_revision: None,
+                            node_session_id: String::new(),
+                            assignment,
+                            caller: caller_context,
+                            // API Server commands are not Coordinator-primary
+                            // commands; the node fences only Coordinator calls.
+                            coordinator_epoch: 0,
+                        })),
+                    ))
+                    .await
                 }
                 Kind::Pause => {
-                    clients
-                        .rpc_with_timeout(
-                            "apiserver.pause",
-                            clients.config.timeout() + Duration::from_secs(seconds),
-                            node.pause_environment(trace::inject(pb::PauseEnvironmentRequest {
-                                assignment,
-                                caller: caller_context,
-                                operation_id: request_id.into(),
-                                expected_revision: operation.expected,
-                                retention: Some(retention.into()),
-                                timeout_seconds: seconds,
-                                node_session_id: String::new(),
-                            })),
-                        )
-                        .await
+                    Box::pin(clients.rpc_with_timeout(
+                        "apiserver.pause",
+                        clients.config.timeout() + Duration::from_secs(seconds),
+                        node.pause_environment(trace::inject(pb::PauseEnvironmentRequest {
+                            assignment,
+                            caller: caller_context,
+                            operation_id: request_id.into(),
+                            expected_revision: operation.expected,
+                            retention: Some(retention.into()),
+                            timeout_seconds: seconds,
+                            node_session_id: String::new(),
+                        })),
+                    ))
+                    .await
                 }
                 Kind::Resume => Err(Status::internal("resume requires the Coordinator entry")),
-                Kind::Snapshot => match clients
-                    .rpc_with_timeout(
+                Kind::Snapshot => {
+                    match Box::pin(clients.rpc_with_timeout(
                         "apiserver.snapshot",
                         clients.config.timeout() + Duration::from_secs(seconds),
                         node.create_snapshot(trace::inject(pb::CreateSnapshotRequest {
@@ -439,45 +436,42 @@ impl Operations {
                             // commands; the node fences only Coordinator calls.
                             coordinator_epoch: 0,
                         })),
-                    )
+                    ))
                     .await
-                {
-                    Ok(result) => {
-                        snapshot = result.snapshot;
-                        result
-                            .environment
-                            .ok_or_else(|| Status::data_loss("missing snapshot result"))
+                    {
+                        Ok(result) => {
+                            snapshot = result.snapshot;
+                            result
+                                .environment
+                                .ok_or_else(|| Status::data_loss("missing snapshot result"))
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                },
+                }
                 Kind::Network => {
-                    clients
-                        .rpc(
-                            "apiserver.update_network_policy",
-                            node.update_network_policy(trace::inject(
-                                pb::UpdateNetworkPolicyRequest {
-                                    assignment,
-                                    caller: caller_context,
-                                    operation_id: request_id.into(),
-                                    expected_revision: operation.expected,
-                                    network: operation.network.clone(),
-                                },
-                            )),
-                        )
-                        .await
+                    Box::pin(clients.rpc(
+                        "apiserver.update_network_policy",
+                        node.update_network_policy(trace::inject(pb::UpdateNetworkPolicyRequest {
+                            assignment,
+                            caller: caller_context,
+                            operation_id: request_id.into(),
+                            expected_revision: operation.expected,
+                            network: operation.network.clone(),
+                        })),
+                    ))
+                    .await
                 }
                 Kind::Reload => {
-                    clients
-                        .rpc(
-                            "apiserver.reload",
-                            node.reload_environment(trace::inject(pb::ReloadEnvironmentRequest {
-                                assignment,
-                                caller: caller_context,
-                                operation_id: request_id.into(),
-                                expected_revision: operation.expected,
-                            })),
-                        )
-                        .await
+                    Box::pin(clients.rpc(
+                        "apiserver.reload",
+                        node.reload_environment(trace::inject(pb::ReloadEnvironmentRequest {
+                            assignment,
+                            caller: caller_context,
+                            operation_id: request_id.into(),
+                            expected_revision: operation.expected,
+                        })),
+                    ))
+                    .await
                 }
             };
             match result {

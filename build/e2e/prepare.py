@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build portable E2E images from a verified release; deployment never compiles."""
+# ruff: noqa: T201
 
 import argparse
 import configparser
@@ -117,7 +118,6 @@ def main():
         p.add_argument('--' + name, type=Path, required=True)
     p.add_argument('--runtime-base', required=True)
     p.add_argument('--execd-base', required=True)
-    p.add_argument('--activator', action='store_true', help='include the inherited Activator business workload')
     p.add_argument('--workload-probes', action='store_true', help='include the managed probe workload fixture')
     p.add_argument('--afs-contracts', type=Path, help='frozen same-product FUSE test assets, outside the release')
     p.add_argument('--firecracker-kit', type=Path)
@@ -161,8 +161,6 @@ def main():
         'execd': f'adx-e2e-execd:{uid}',
         'entrypoint': f'adx-e2e-entrypoint:{uid}',
     }
-    if a.activator:
-        tags['activator'] = f'adx-e2e-activator:{uid}'
     if a.workload_probes:
         tags['probes'] = f'adx-e2e-probes:{uid}'
     with tempfile.TemporaryDirectory(prefix='adx-e2e-image-') as d, _pip_build_secret(os.environ) as pip_secret:
@@ -251,12 +249,6 @@ def main():
             'ENTRYPOINT ["/bin/sh", "-c", "sleep 30; echo adx-entrypoint-stderr >&2; exit 7"]\n'
         )
         roles = [('node', a.runtime_base), ('execd', a.execd_base), ('entrypoint', a.execd_base)]
-        if a.activator:
-            (context / 'Dockerfile.activator').write_text(
-                'ARG BASE\nFROM ${BASE}\nCOPY e2e/activator_workload.py /opt/adx/activator-workload.py\n'
-                'ENTRYPOINT ["python3", "/opt/adx/activator-workload.py"]\n'
-            )
-            roles.append(('activator', a.runtime_base))
         if a.workload_probes:
             (context / 'Dockerfile.probes').write_text(
                 'ARG BASE\nFROM ${BASE}\n'
@@ -308,12 +300,6 @@ def main():
             check=True,
             timeout=300,
         )
-        if a.activator:
-            subprocess.run(
-                [_executable('docker'), 'save', '-o', str(a.output / 'activator.tar'), tags['activator']],
-                check=True,
-                timeout=300,
-            )
         if a.workload_probes:
             subprocess.run(
                 [_executable('docker'), 'save', '-o', str(a.output / 'workload-probes.tar'), tags['probes']],
@@ -336,8 +322,6 @@ def main():
         result['afs_tests'] = {'manifest': 'afs-tests.json', 'sha256': sha(a.output / 'afs-tests.json')}
     if a.afs_contracts:
         result['afs_contracts'] = {'manifest': 'afs-contracts.json', 'sha256': sha(a.output / 'afs-contracts.json')}
-    if a.activator:
-        result['activator_archive_sha256'] = sha(a.output / 'activator.tar')
     if a.workload_probes:
         result['workload_probes_archive_sha256'] = sha(a.output / 'workload-probes.tar')
     if runsc_sha256:

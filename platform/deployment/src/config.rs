@@ -172,6 +172,8 @@ pub struct Deployment {
     pub package_dir: PathBuf,
     pub state_dir: PathBuf,
     pub redis_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis_password_env: Option<String>,
     pub namespace: String,
     pub restart_delay_ms: u64,
     pub stop_timeout_seconds: u64,
@@ -264,6 +266,8 @@ struct ProfileDeployment {
     state_dir: Option<PathBuf>,
     #[serde(default)]
     redis_url: Option<String>,
+    #[serde(default)]
+    redis_password_env: Option<String>,
     #[serde(default)]
     namespace: Option<String>,
     #[serde(default)]
@@ -431,7 +435,7 @@ impl Deployment {
         let mut value: Value = serde_saphyr::from_slice(&bytes)
             .map_err(|error| format!("invalid deployment YAML: {error}"))?;
         expand_environment(&mut value)?;
-        let deployment = if value.get("profile").is_some() {
+        let mut deployment = if value.get("profile").is_some() {
             let profile: ProfileDeployment = serde_json::from_value(value)
                 .map_err(|error| format!("invalid profile configuration: {error}"))?;
             resolve_profile(profile)?
@@ -439,6 +443,10 @@ impl Deployment {
             serde_json::from_value(value)
                 .map_err(|error| format!("invalid deployment configuration: {error}"))?
         };
+        if let Some(env_var) = deployment.redis_password_env.take() {
+            deployment.redis_url =
+                adx_core::redis_url::resolve(&deployment.redis_url, Some(&env_var))?;
+        }
         deployment.validate()?;
         Ok(deployment)
     }
@@ -877,6 +885,9 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
     }
     if let Some(value) = input.redis_url {
         deployment.redis_url = value;
+    }
+    if let Some(value) = input.redis_password_env {
+        deployment.redis_password_env = Some(value);
     }
     if let Some(value) = input.namespace {
         deployment.namespace = value;

@@ -3791,6 +3791,7 @@ async fn shared_checkpoint_recovery(
                     ("target".into(), workspace.path().to_str().unwrap().into()),
                 ]
                 .into(),
+                base_path: None,
                 tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
             },
         )]);
