@@ -446,7 +446,6 @@ fn policy(mode: DataMode) -> OwnerHixlPolicy {
         min_write_bytes: 1,
         receive_slots: 16,
         sessions_per_home: 1,
-        read_sessions_per_lane: false,
         session_idle: Duration::from_secs(20),
         batch_max_file_bytes: 0,
     }
@@ -971,64 +970,47 @@ async fn required_offset_zero_and_window_continuations_need_no_streak() {
 }
 
 /// Two opens of one Home prepare concurrently only with a session pool.
-async fn peak_home_prepares(sessions_per_home: usize) -> usize {
-    let mut pooled = policy(DataMode::Hixl);
-    pooled.sessions_per_home = sessions_per_home;
-    let source = MemorySource::new(content(), 3000).with_overlap_probe(2);
-    let fixture = fixture_with(pooled, true, source).await;
-    let readers = (0..2).map(|_| {
-        let client = fixture.client.clone();
-        tokio::task::spawn_blocking(move || {
-            let file = open(&client, libc::O_RDONLY);
-            read(&client, &file, 0, 1000).unwrap()
-        })
-    });
-    for reader in readers.collect::<Vec<_>>() {
-        assert_eq!(reader.await.unwrap(), content()[..1000]);
-    }
-    fixture.wait_released().await;
-    fixture.source.peak_overlap()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_session_pool_overlaps_window_prepares_on_one_home() {
-    assert_eq!(peak_home_prepares(1).await, 1);
-    assert_eq!(peak_home_prepares(2).await, 2);
-}
-
 #[test]
-fn session32_reader_rejects_33_sessions_per_home() {
-    let mut pooled = policy(DataMode::Hixl);
-    pooled.sessions_per_home = 33;
-    let native = memory_reader(
-        Arc::new(MemoryExports::new(SLOT, 128)),
-        engine("127.0.0.1:7940", 3, SLOT),
-        HOME_ENGINE,
-    );
-    let result = OwnerHixlReader::from_runtime(
-        Arc::new(MemoryRuntime(native)),
-        "node-b".to_owned(),
-        pooled,
-        Duration::from_secs(5),
-    );
-    let Err(error) = result else {
-        panic!("the runtime must reject 33 sessions per Home");
-    };
-    assert_eq!(error.code(), afs_error::NODE_TRANSFER_INVALID);
+fn reader_window_budget_is_independent_of_the_home_control_session_limit() {
+    for (windows, valid) in [(0, false), (1, true), (33, true), (128, true), (129, false)] {
+        let mut policy = policy(DataMode::Hixl);
+        policy.sessions_per_home = windows;
+        let native = memory_reader(
+            Arc::new(MemoryExports::new(SLOT, 128)),
+            engine("127.0.0.1:7940", 3, SLOT),
+            HOME_ENGINE,
+        );
+        let result = OwnerHixlReader::from_runtime(
+            Arc::new(MemoryRuntime(native)),
+            "node-b".to_owned(),
+            policy,
+            Duration::from_secs(5),
+        );
+        if valid {
+            let reader = result.expect("valid window budget");
+            let pool = reader.home_pool("node-a").unwrap();
+            assert_eq!(pool.permits.available_permits(), windows);
+        } else {
+            let Err(error) = result else {
+                panic!("the runtime admitted an invalid window budget of {windows}");
+            };
+            assert_eq!(error.code(), afs_error::NODE_TRANSFER_INVALID);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn eight_sessions_overlap_and_split_a_128_slot_home_pool() {
-    const SESSIONS: usize = 8;
+async fn eight_windows_on_one_wire_split_a_128_slot_export_pool() {
+    const WINDOWS: usize = 8;
     const EXPORT_SLOTS: usize = 128;
     const GROUP: usize = 16 * SLOT;
     const REQUEST: usize = GROUP + SLOT;
     let mut pooled = policy(DataMode::Hixl);
-    pooled.sessions_per_home = SESSIONS;
+    pooled.sessions_per_home = WINDOWS;
     pooled.max_group_bytes = GROUP;
     pooled.receive_slots = EXPORT_SLOTS;
     // Keep the file longer than the requested window so EOF cannot hide a
-    // Prepare that asks Home for more than its session's share of the slots.
+    // Prepare that asks Home for more than one admitted window's share of the slots.
     let content: Vec<u8> = (0..REQUEST + SLOT)
         .map(|index| (index % 251) as u8)
         .collect();
@@ -1048,7 +1030,7 @@ async fn eight_sessions_overlap_and_split_a_128_slot_home_pool() {
     let access = root_access(&grant());
     let mut readers = tokio::task::JoinSet::new();
     fixture.native.hold_read.store(true, Ordering::SeqCst);
-    for _ in 0..SESSIONS {
+    for _ in 0..WINDOWS {
         let request = FetchRequest {
             home: "node-a".to_owned(),
             client: client.clone(),
@@ -1063,7 +1045,7 @@ async fn eight_sessions_overlap_and_split_a_128_slot_home_pool() {
     // Each native read has completed Prepare and still holds its Home lease.
     // Always resume the blocking workers before asserting, including on timeout.
     let entered = tokio::time::timeout(Duration::from_secs(10), async {
-        while fixture.native.reads_started.load(Ordering::SeqCst) < SESSIONS {
+        while fixture.native.reads_started.load(Ordering::SeqCst) < WINDOWS {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1072,7 +1054,8 @@ async fn eight_sessions_overlap_and_split_a_128_slot_home_pool() {
     fixture.native.hold_read.store(false, Ordering::SeqCst);
     entered.expect("all eight native reads must overlap on one Home");
     assert_eq!(pinned, EXPORT_SLOTS);
-    assert_eq!(fixture.negotiations(), SESSIONS as u64);
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(fixture.connects(), 1);
     while let Some(result) = readers.join_next().await {
         let Fetched::Window(window) = result.unwrap().unwrap() else {
             panic!("the negotiated HIXL fetch should return a window");
@@ -1080,13 +1063,13 @@ async fn eight_sessions_overlap_and_split_a_128_slot_home_pool() {
         assert!(!window.eof);
         assert_eq!(window.bytes.as_ref(), &content[..GROUP]);
     }
-    assert_eq!(fixture.native_read_batches(), SESSIONS);
+    assert_eq!(fixture.native_read_batches(), WINDOWS);
     assert_eq!(fixture.exports.exports.load(Ordering::SeqCst), EXPORT_SLOTS);
     fixture.wait_released().await;
 }
 
 #[test]
-fn pooled_sessions_split_the_remote_export_slots() {
+fn admitted_windows_split_the_remote_export_slots() {
     assert_eq!(window_slots(16, 16, 1), 16);
     assert_eq!(window_slots(16, 16, 4), 4);
     assert_eq!(window_slots(8, 16, 2), 4);
@@ -1099,7 +1082,7 @@ fn pooled_sessions_split_the_remote_export_slots() {
 }
 
 #[tokio::test]
-async fn classic_reader_checks_version_memory_and_session_capacity_before_connecting() {
+async fn classic_reader_checks_version_memory_and_window_capacity_before_connecting() {
     use afs_protocol::node_data::{HixlMemoryKind, HixlSlotChecksumAlgorithm, HixlTransport};
 
     let mut reader_policy = policy(DataMode::Hixl);
@@ -1135,7 +1118,7 @@ async fn classic_reader_checks_version_memory_and_session_capacity_before_connec
             &small,
             &access,
             Instant::now() + Duration::from_secs(5),
-            None,
+            0,
         )
         .await
         .unwrap_err();
@@ -1159,7 +1142,7 @@ async fn classic_reader_checks_version_memory_and_session_capacity_before_connec
                 &invalid,
                 &access,
                 Instant::now() + Duration::from_secs(5),
-                None,
+                0,
             )
             .await
             .unwrap_err();
@@ -1236,7 +1219,7 @@ async fn fabric_reader_requires_matching_v1_memory_link_pool_and_domain() {
                 &invalid,
                 &access,
                 Instant::now() + Duration::from_secs(5),
-                None,
+                0,
             )
             .await
             .unwrap_err();
@@ -1249,7 +1232,7 @@ async fn fabric_reader_requires_matching_v1_memory_link_pool_and_domain() {
             &reply,
             &access,
             Instant::now() + Duration::from_secs(5),
-            None,
+            0,
         )
         .await
         .unwrap();
@@ -1257,7 +1240,7 @@ async fn fabric_reader_requires_matching_v1_memory_link_pool_and_domain() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn eight_sessions_can_prepare_a_128_mib_group_from_a_256_slot_pool() {
+async fn one_wire_with_eight_admissions_can_prepare_a_128_mib_group() {
     const WINDOW: usize = 4 * 1024 * 1024;
     const GROUP: usize = 32 * WINDOW;
     let mut wide = policy(DataMode::Hixl);
@@ -1398,17 +1381,15 @@ async fn auto_fills_only_the_tail_after_an_unsupported_prepare() {
         assert_eq!(data, content()[4000..5000]);
         assert_eq!(fixture.native_read_batches(), 1);
         assert_eq!(fixture.grpc_reads(), 1);
-        let pool = fixture.reader.home_pool("node-a").unwrap();
-        assert!(
-            pool.slots[0]
-                .lock()
-                .await
-                .session
-                .as_ref()
-                .unwrap()
-                .poisoned
-                .load(Ordering::Acquire)
-        );
+        let recovered = fixture
+            .with_open(libc::O_RDONLY, |client, file| {
+                read(&client, &file, (2 * SLOT) as u64, 1000).unwrap()
+            })
+            .await;
+        assert_eq!(recovered, content()[2 * SLOT..2 * SLOT + 1000]);
+        assert_eq!(fixture.negotiations(), 2);
+        assert_eq!(fixture.native_read_batches(), 2);
+        assert_eq!(fixture.grpc_reads(), 1);
         fixture.wait_released().await;
     }
 }
@@ -1629,63 +1610,15 @@ async fn lost_release_reply_recovers_after_home_reaps_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_release_does_not_block_another_home_session() {
-    let mut pooled = policy(DataMode::Hixl);
-    pooled.sessions_per_home = 2;
-    let fixture = fixture_parking(
-        pooled,
-        true,
-        MemorySource::new(content(), 3000),
-        SLOT,
-        SLOT,
-        Duration::from_millis(300),
-    )
-    .await;
-    fixture
-        .lost_read_releases
-        .store(2 * RELEASE_ATTEMPTS, Ordering::SeqCst);
-    let file = fixture
-        .with_open(libc::O_RDONLY, |client, file| {
-            assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
-            file
-        })
-        .await;
-    fixture
-        .wait_until("the first session's release failed", |fixture| {
-            operations(&fixture.registry, "release") == 1
-        })
-        .await;
-    assert!(fixture.exports.active() > 0);
-
-    let result = fixture
-        .with_client(move |client| read(&client, &file, SLOT as u64, 1000))
-        .await;
-    assert_eq!(result.unwrap(), content()[SLOT..SLOT + 1000]);
-    assert_eq!(fixture.negotiations(), 2);
-    assert_eq!(fixture.home_quarantines(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lost_release_request_is_retried_while_healthy_session_keeps_reading() {
-    let mut pooled = policy(DataMode::Hixl);
-    pooled.sessions_per_home = 2;
-    pooled.snapshot_reads = false;
-    let fixture = fixture_parking(
-        pooled,
-        true,
-        MemorySource::new(content(), 3000),
-        SLOT,
-        SLOT,
-        Duration::from_millis(300),
-    )
-    .await;
+async fn lost_release_request_is_retried_while_healthy_lane_keeps_reading() {
+    let (fixture, secondary) =
+        lane_isolation::dual_lane_fixture_with_park(Duration::from_millis(300)).await;
     fixture
         .lost_read_releases
         .store(RELEASE_ATTEMPTS, Ordering::SeqCst);
-    let file = fixture
+    fixture
         .with_open(libc::O_RDONLY, |client, file| {
             assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
-            file
         })
         .await;
     fixture
@@ -1696,18 +1629,21 @@ async fn lost_release_request_is_retried_while_healthy_session_keeps_reading() {
     assert!(fixture.exports.active() > 0);
     assert_eq!(fixture.lost_read_releases.load(Ordering::SeqCst), 0);
 
-    // The connection has recovered. Foreground reads can keep choosing the
-    // second slot and need not revisit the first slot to send its release.
+    // Keep the primary lane independently busy once its original ticket has
+    // been replayed. Demand must keep making progress on the other lane.
     let recovered_at = Instant::now();
-    let crossing_ttl = Duration::from_secs(31);
+    fixture.wait_released().await;
     let pool = fixture.reader.home_pool("node-a").unwrap();
+    let primary = pool.slots[0].lock().await;
+    let crossing_ttl = Duration::from_secs(31);
     let mut completed = 0;
     while recovered_at.elapsed() < crossing_ttl {
         // Let the healthy slot's idle release finish before the next read.
         drop(pool.slots[1].lock().await);
-        let file = file.clone();
         let result = fixture
-            .with_client(move |client| read(&client, &file, SLOT as u64, 1000))
+            .with_open(libc::O_RDONLY, |client, file| {
+                read(&client, &file, SLOT as u64, 1000)
+            })
             .await;
         assert_eq!(
             result.unwrap_or_else(|error| panic!(
@@ -1720,9 +1656,19 @@ async fn lost_release_request_is_retried_while_healthy_session_keeps_reading() {
         completed += 1;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    drop(primary);
     fixture.home.expire().await.unwrap();
     assert_eq!(fixture.home_quarantines(), 0);
-    fixture.wait_released().await;
+    assert_eq!(secondary.exports.quarantines.load(Ordering::SeqCst), 0);
+    fixture
+        .wait_until("the healthy lane released its last window", |_| {
+            secondary.exports.active() == 0
+        })
+        .await;
+    assert!(completed > 1);
+    assert_eq!(secondary.batches.load(Ordering::SeqCst), completed);
+    assert_eq!(fixture.native_read_batches(), 1);
+    assert_eq!(fixture.negotiations(), 2);
     eprintln!(
         "kept reading after recovery for {:?}, {completed} reads, no Home quarantine",
         recovered_at.elapsed(),
@@ -1776,7 +1722,7 @@ async fn configured_session_idle_limit_replaces_an_idle_session() {
         MemorySource::new(content(), 3000),
         SLOT,
         SLOT,
-        Duration::from_secs(30),
+        RELEASE_PARK,
     )
     .await;
     let file = fixture
@@ -1786,8 +1732,22 @@ async fn configured_session_idle_limit_replaces_an_idle_session() {
         })
         .await;
     assert_eq!(fixture.negotiations(), 1);
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    pool.slots[0].try_lock().unwrap().touched = Some(Instant::now() - Duration::from_secs(2));
+    fixture.wait_released().await;
+    let client = fixture.client.cloned_client().unwrap();
+    let lease = fixture
+        .reader
+        .acquire_for(
+            "node-a",
+            &client,
+            &root_access(&grant()),
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Read,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    *lease.session.last_home_activity.lock().unwrap() = Instant::now() - Duration::from_secs(2);
+    drop(lease);
     let next = fixture
         .with_client(move |client| read(&client, &file, SLOT as u64, 1000).unwrap())
         .await;

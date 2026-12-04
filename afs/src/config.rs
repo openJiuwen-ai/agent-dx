@@ -41,7 +41,11 @@ pub(crate) use hixl::{
 };
 pub use tls::node_id_for_ipv4;
 #[cfg(test)]
+pub(crate) use hixl::MAX_OWNERFS_HIXL_WINDOWS_PER_HOME;
 pub use tls::read_certificate_der;
+
+/// Maximum in-flight OwnerFs read and buffered write windows per Home.
+pub(crate) const MAX_OWNERFS_HIXL_WINDOWS_PER_HOME: usize = 128;
 
 /// Whether `id` is safe to embed in filesystem paths and request keys.
 ///

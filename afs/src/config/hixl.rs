@@ -4,7 +4,7 @@
 //! other setting is merged, because its checks need the role, the enabled
 //! filesystems, the data mode and the TLS material.
 
-use super::{AuthMode, DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, Role, invalid};
+use super::{AuthMode, DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_WINDOWS_PER_HOME, Role, invalid};
 use crate::node::storage::MAX_TRANSFER_BYTES;
 use afs_error::Result;
 use afs_transport::hixl::{
@@ -110,11 +110,8 @@ pub struct HixlConfig {
     pub ownerfs_snapshot_reads: bool,
     /// Nodes explicitly trusted to share this runtime's registered HIXL slots.
     pub trusted_peers: Vec<String>,
-    /// Use one control session per device lane for reads and enabled buffered writes.
-    pub ownerfs_read_sessions_per_lane: bool,
-    /// Control sessions per Home, or the per-Home in-flight window budget in
-    /// per-lane mode. Defaults to 8 and sizes each lane's export pool in
-    /// both modes.
+    /// Total in-flight OwnerFs read and buffered write windows per Home across
+    /// all lanes. Defaults to 8 and sizes each lane's export pool.
     pub ownerfs_sessions_per_home: usize,
     /// Serves read-only opens of small files from directory batches: one Home
     /// prepare packs a run of files of one directory into the export slots.
@@ -129,17 +126,9 @@ const MAX_OWNERFS_HIXL_MIN_FILE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 pub(crate) const MAX_OWNERFS_HIXL_SLOTS_PER_POOL: usize =
     afs_transport::hixl::MAX_HOST_SLOTS_PER_POOL;
 
-/// Maximum number of pooled peer control sessions per Home.
+/// Maximum number of control sessions a Home accepts per peer.
+#[cfg(feature = "ownerfs")]
 pub(crate) const MAX_OWNERFS_HIXL_SESSIONS_PER_HOME: usize = 32;
-const MAX_SHARED_WINDOWS_PER_HOME: usize = 128;
-
-pub(crate) fn ownerfs_hixl_admission_limit(sessions_per_lane: bool) -> usize {
-    if sessions_per_lane {
-        MAX_SHARED_WINDOWS_PER_HOME
-    } else {
-        MAX_OWNERFS_HIXL_SESSIONS_PER_HOME
-    }
-}
 
 /// Files up to the OwnerFs OPEN prefetch limit arrive inside the OPEN reply.
 const MIN_OWNERFS_HIXL_BATCH_FILE_BYTES: u64 = 4096 + 1;
@@ -175,7 +164,6 @@ impl Default for HixlConfig {
             ownerfs_buffered_writes: false,
             ownerfs_snapshot_reads: false,
             trusted_peers: Vec::new(),
-            ownerfs_read_sessions_per_lane: false,
             ownerfs_sessions_per_home: 8,
             ownerfs_batch_read: true,
             ownerfs_batch_max_file_bytes: MAX_OWNERFS_HIXL_BATCH_FILE_BYTES,
@@ -251,10 +239,9 @@ impl HixlConfig {
     }
 
     fn checked_host_pool_slots(&self) -> Result<usize> {
-        let limit = ownerfs_hixl_admission_limit(self.ownerfs_read_sessions_per_lane);
-        if !(1..=limit).contains(&self.ownerfs_sessions_per_home) {
+        if !(1..=MAX_OWNERFS_HIXL_WINDOWS_PER_HOME).contains(&self.ownerfs_sessions_per_home) {
             return Err(invalid(format!(
-                "hixl.ownerfs_sessions_per_home must be 1..={limit}"
+                "hixl.ownerfs_sessions_per_home must be 1..={MAX_OWNERFS_HIXL_WINDOWS_PER_HOME}"
             )));
         }
         if !(1..=MAX_OWNERFS_HIXL_SLOTS_PER_POOL).contains(&self.receive_slots) {
@@ -345,9 +332,9 @@ impl HixlConfig {
         if data_mode == DataMode::Hixl && !cfg!(feature = "ownerfs") {
             return Err(invalid("HIXL requires an OwnerFs build"));
         }
-        if self.ownerfs_read_sessions_per_lane && self.ownerfs_sessions_per_home < lanes {
+        if self.ownerfs_sessions_per_home < lanes {
             return Err(invalid(format!(
-                "hixl.ownerfs_sessions_per_home must be at least the configured device count ({lanes}) when hixl.ownerfs_read_sessions_per_lane is enabled"
+                "hixl.ownerfs_sessions_per_home must be at least the configured device count ({lanes}) when HIXL is enabled"
             )));
         }
         self.validate_ownerfs()?;
@@ -750,44 +737,18 @@ mod hixl_config_tests {
     }
 
     #[test]
-    fn pooled_sessions_scale_export_slots_per_lane() {
-        assert_eq!(HixlConfig::default().ownerfs_sessions_per_home, 8);
+    fn per_home_window_budget_scales_each_lane_export_pool() {
         let mut config = valid_multi_device_config();
-        config.export_slots_per_session = 16;
-        for sessions in [8, 16, 32] {
-            config.ownerfs_sessions_per_home = sessions;
-            config.validate(Role::Node, ownerfs_deployment()).unwrap();
-            let lanes = config.runtime_options_per_device().unwrap();
-            assert!(lanes.len() > 1);
-            assert!(lanes.iter().all(|lane| {
-                lane.export_slots == 16 * sessions && lane.receive_slots == config.receive_slots
-            }));
-        }
-        config.ownerfs_sessions_per_home = 33;
-        let error = config
-            .validate(Role::Node, ownerfs_deployment())
-            .unwrap_err();
-        assert!(error.to_string().contains("ownerfs_sessions_per_home"));
-    }
-
-    #[test]
-    fn shared_read_window_limit_is_independent_of_control_session_quota() {
-        let mut config = valid_multi_device_config();
-        config.ownerfs_read_sessions_per_lane = true;
         config.export_slots_per_session = 8;
-        for windows in [64, 128] {
+        for windows in [8, 32, 33, 128] {
             config.ownerfs_sessions_per_home = windows;
             config.validate(Role::Node, ownerfs_deployment()).unwrap();
-            assert!(
-                config
-                    .runtime_options_per_device()
-                    .unwrap()
-                    .iter()
-                    .all(|lane| lane.export_slots == 8 * windows)
-            );
+            let lanes = config.runtime_options_per_device().unwrap();
+            assert_eq!(lanes.len(), 2);
+            assert!(lanes.iter().all(|lane| {
+                lane.export_slots == 8 * windows && lane.receive_slots == config.receive_slots
+            }));
         }
-        config.ownerfs_sessions_per_home = 129;
-        assert!(config.validate(Role::Node, ownerfs_deployment()).is_err());
     }
 
     #[test]

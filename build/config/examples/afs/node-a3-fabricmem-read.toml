@@ -27,8 +27,7 @@ transport = "hccs"
 buffer_pool = false
 fabric_mem = true
 ownerfs_buffered_writes = false
-ownerfs_read_sessions_per_lane = true
-# Total in-flight read windows across both lanes for this Reader/Home pair.
+# Total in-flight OwnerFs windows across both lanes for this Node/Home pair.
 ownerfs_sessions_per_home = 8
 
 [[hixl.devices]]

@@ -96,12 +96,14 @@ impl TransferRuntime for MemoryReadLanes {
 fn lane_policy() -> OwnerHixlPolicy {
     let mut policy = policy(DataMode::Hixl);
     policy.sessions_per_home = 2;
-    policy.read_sessions_per_lane = true;
-    policy.buffered_writes = false;
     policy
 }
 
 async fn dual_lane_fixture() -> (Fixture, Arc<MemoryReader>) {
+    dual_lane_fixture_with_park(RELEASE_PARK).await
+}
+
+pub(super) async fn dual_lane_fixture_with_park(park: Duration) -> (Fixture, Arc<MemoryReader>) {
     let primary = Arc::new(MemoryExports::new(SLOT, 8));
     let secondary = Arc::new(MemoryExports::new(SLOT, 8));
     let first = memory_reader(
@@ -123,7 +125,7 @@ async fn dual_lane_fixture() -> (Fixture, Arc<MemoryReader>) {
             Arc::new(MemoryExportLanes { primary, secondary }),
             Arc::new(MemoryReadLanes([first, second.clone()])),
         ),
-        RELEASE_PARK,
+        park,
         None,
     )
     .await;
@@ -132,10 +134,10 @@ async fn dual_lane_fixture() -> (Fixture, Arc<MemoryReader>) {
 
 /// Pauses just the first native read, even on a one-lane runtime. Always
 /// resume it before unwinding so Tokio can shut down its blocking workers.
-struct PauseFirstRead<'a>(&'a MemoryReader);
+pub(super) struct PauseFirstRead<'a>(&'a MemoryReader);
 
 impl<'a> PauseFirstRead<'a> {
-    fn new(lane: &'a MemoryReader) -> Self {
+    pub(super) fn new(lane: &'a MemoryReader) -> Self {
         lane.hold_read_at.store(1, Ordering::SeqCst);
         Self(lane)
     }

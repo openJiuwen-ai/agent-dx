@@ -85,7 +85,7 @@ impl OwnerReadSession {
                                 .is_some_and(|window| window.handle.opaque == handle)
                         {
                             let _ = guard.return_write_window(&session, reader.timeout).await;
-                            guard.clear_write_session_if_idle(&session);
+                            guard.clear_write_session_if_idle();
                         }
                     }
                 };
@@ -241,7 +241,7 @@ impl OwnerHixlReader {
         if !lease.session.reply.buffered_write_supported {
             return Ok(None);
         }
-        let (lane_id, remote, slot_bytes, slots) = self.read_lane(&request.home, &lease.session)?;
+        let (lane_id, remote, slot_bytes, slots) = self.read_lane(&lease.session)?;
         if request.bytes.len() > slot_bytes.saturating_mul(slots) {
             lease
                 .guard
@@ -428,7 +428,7 @@ impl OwnerHixlReader {
                     ) {
                         ticket.lease.guard.write_window = Some(window);
                     } else {
-                        if !ticket.finish.request_next && ticket.lease.session.lane.is_some() {
+                        if !ticket.finish.request_next {
                             ticket.lease.session.poisoned.store(true, Ordering::Release);
                         }
                         ticket.cancel_successor(self.timeout);
@@ -445,7 +445,7 @@ impl OwnerHixlReader {
             }
             Err(error) => (write_worker_error(error), true),
         };
-        if unknown && ticket.lease.session.lane.is_some() {
+        if unknown {
             ticket
                 .lease
                 .session
@@ -572,9 +572,8 @@ impl WriteWindow {
 }
 
 impl HomeSlot {
-    fn clear_write_session_if_idle(&mut self, session: &HomeSession) {
-        if session.lane.is_some() && self.write_window.is_none() && !self.has_pending_read_release()
-        {
+    fn clear_write_session_if_idle(&mut self) {
+        if self.write_window.is_none() && !self.has_pending_read_release() {
             self.session = None;
         }
     }
@@ -654,7 +653,7 @@ impl ParkedFlush {
                 .is_some_and(|window| window.token() == token && window.expires == expires)
         {
             let _ = guard.return_write_window(&session, self.timeout).await;
-            guard.clear_write_session_if_idle(&session);
+            guard.clear_write_session_if_idle();
         }
     }
 }
@@ -881,9 +880,8 @@ impl PendingWrite {
         )
         .await?;
         if !unknown {
-            if used_cached_window && self.lease.session.lane.is_some() {
+            if used_cached_window {
                 // Home deletes returned grants, but keeps fresh Abort tombstones.
-                // Legacy rotation still counts an attempted write of a cached grant.
                 self.current.refund();
             }
             self.resolved = true;
@@ -1134,7 +1132,7 @@ mod tests {
     async fn failed_window_abort_keeps_the_original_slot_session_and_credit() {
         let session = Arc::new(HomeSession {
             last_home_activity: Instant::now().into(),
-            lane: Some(0),
+            lane: 0,
             reply: super::super::OwnerNegotiateHixlReply {
                 session_id: 9,
                 ..Default::default()
@@ -1173,7 +1171,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        slot.clear_write_session_if_idle(&session);
+        slot.clear_write_session_if_idle();
         assert!(Arc::ptr_eq(slot.session.as_ref().unwrap(), &session));
         assert_eq!(
             slot.write_window.as_ref().unwrap().token(),
