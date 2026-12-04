@@ -84,10 +84,7 @@ impl OwnerHixlReader {
             }
             *current = None;
         }
-        let Some(session) = self
-            .establish(home, client, access, deadline, Some(lane))
-            .await?
-        else {
+        let Some(session) = self.establish(home, client, access, deadline, lane).await? else {
             return Ok(None);
         };
         let session = Arc::new(session);
@@ -108,10 +105,7 @@ impl OwnerHixlReader {
                 "OwnerFs HIXL Home table full",
             )
         })?;
-        let lanes = pool
-            .lanes
-            .as_ref()
-            .ok_or_else(|| protocol_error("missing HIXL lanes"))?;
+        let lanes = &pool.lanes;
         if pool.unsupported(&access.home_session_id) {
             return Ok(false);
         }
@@ -164,10 +158,7 @@ impl OwnerHixlReader {
         permit: OwnedSemaphorePermit,
         purpose: LeaseUse<'_>,
     ) -> Result<Option<HomeLease>> {
-        let lanes = pool
-            .lanes
-            .as_ref()
-            .ok_or_else(|| protocol_error("missing HIXL lanes"))?;
+        let lanes = &pool.lanes;
         let mut start = lanes.next.fetch_add(1, Ordering::Relaxed) % pool.slots.len();
         let mut failed_wires = vec![false; lanes.wires.len()];
         let mut last_error = None;
@@ -429,7 +420,7 @@ mod tests {
             OwnerFilesClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy());
         HomeSession {
             last_home_activity: Instant::now().into(),
-            lane: Some(0),
+            lane: 0,
             reply: OwnerNegotiateHixlReply {
                 home_session_id: access.home_session_id.clone(),
                 ..Default::default()

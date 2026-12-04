@@ -636,7 +636,11 @@ fn hixl_defaults_off_with_roce_transport_without_changing_existing_data_mode() {
     assert_eq!(printed["hixl"]["ownerfs_sessions_per_home"], 8);
     assert!(printed["hixl"].get("export_slots").is_none());
     assert!(printed["hixl"].get("device_listen_port").is_none());
-    assert_eq!(printed["hixl"]["ownerfs_read_sessions_per_lane"], false);
+    assert!(
+        printed["hixl"]
+            .get("ownerfs_read_sessions_per_lane")
+            .is_none()
+    );
     assert_eq!(printed["hixl"]["devices"], serde_json::json!([]));
     assert!(cfg.hixl.runtime_options_per_device().unwrap().is_empty());
 }
@@ -665,6 +669,17 @@ fn resolve_hixl_table(prefix: &str, table: &str) -> afs_error::Result<Config> {
         Role::Node,
         Cli::parse_from(["afs-node", "--config", path.to_str().unwrap()]),
     )
+}
+
+#[test]
+fn hixl_rejects_removed_ownerfs_read_sessions_per_lane_key() {
+    for value in ["true", "false"] {
+        let error = resolve_hixl_table("", &format!("ownerfs_read_sessions_per_lane={value}"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown field"), "{error}");
+        assert!(error.contains("ownerfs_read_sessions_per_lane"), "{error}");
+    }
 }
 
 #[test]
@@ -1174,7 +1189,8 @@ fn hixl_rejects_unbounded_pools_and_unknown_options() {
         "export_slots_per_session=0",
         "export_slots_per_session=513",
         "export_slots_per_session=9223372036854775807",
-        "ownerfs_sessions_per_home=33",
+        "ownerfs_sessions_per_home=0",
+        "ownerfs_sessions_per_home=129",
         "transport='hccs-fabric'",
         "[[hixl.devices]]\ndevice_id=-1\nengine_id='192.0.2.10:7920'",
         "window_byets=1024",
@@ -1256,7 +1272,7 @@ peer='/tmp/peer.pem'";
 
 #[cfg(feature = "ownerfs")]
 #[test]
-fn hixl_per_lane_sessions_validate_buffered_writes_and_device_capacity() {
+fn hixl_per_home_window_budget_validates_buffered_writes_and_device_capacity() {
     let prefix = "fs='ownerfs'
 data_mode='auto'
 grpc_listen='192.0.2.10:7500'
@@ -1273,17 +1289,12 @@ device_id=0
 device_id=1
 [[hixl.devices]]
 device_id=2";
-    let table = |options: &str| {
-        format!("trusted_peers=['peer']\nownerfs_read_sessions_per_lane=true\n{options}\n{devices}")
-    };
+    let table = |options: &str| format!("trusted_peers=['peer']\n{options}\n{devices}");
 
     let error = resolve_hixl_table(prefix, &table("ownerfs_sessions_per_home=2")).unwrap_err();
     assert!(error.message().contains("ownerfs_sessions_per_home"));
     let cfg = resolve_hixl_table(prefix, &table("ownerfs_sessions_per_home=3")).unwrap();
-    assert_eq!(
-        serde_json::to_value(&cfg).unwrap()["hixl"]["ownerfs_read_sessions_per_lane"],
-        true
-    );
+    assert_eq!(cfg.hixl.ownerfs_sessions_per_home, 3);
     for lane in cfg.hixl.runtime_options_per_device().unwrap() {
         assert_eq!(lane.export_slots, 96);
     }
@@ -1299,18 +1310,16 @@ device_id=2";
 
     let at_minimum = mixed("ownerfs_sessions_per_home=3");
     let cfg = resolve_hixl_table(prefix, &at_minimum).unwrap();
-    assert!(cfg.hixl.ownerfs_read_sessions_per_lane);
     assert!(cfg.hixl.ownerfs_buffered_writes);
     for lane in cfg.hixl.runtime_options_per_device().unwrap() {
         assert_eq!(lane.export_slots, 96);
     }
 
     let single_lane = format!(
-        "trusted_peers=['peer']\nownerfs_read_sessions_per_lane=true\nownerfs_buffered_writes=true\nownerfs_sessions_per_home=1\n{HIXL_DEVICE}"
+        "trusted_peers=['peer']\nownerfs_buffered_writes=true\nownerfs_sessions_per_home=1\n{HIXL_DEVICE}"
     );
     let cfg = resolve_hixl_table(prefix, &single_lane).unwrap();
     assert_eq!(cfg.hixl.ownerfs_sessions_per_home, 1);
-    assert!(cfg.hixl.ownerfs_read_sessions_per_lane);
     assert!(cfg.hixl.ownerfs_buffered_writes);
     let lanes = cfg.hixl.runtime_options_per_device().unwrap();
     assert_eq!(lanes.len(), 1);
@@ -1341,40 +1350,6 @@ device_id=2";
     )
     .unwrap_err();
     assert!(error.message().contains("times ownerfs_sessions_per_home"));
-}
-
-#[cfg(feature = "ownerfs")]
-#[test]
-fn hixl_buffered_writes_keep_pool_mode_compatible() {
-    let prefix = "fs='ownerfs'
-data_mode='auto'
-grpc_listen='192.0.2.10:7500'
-tls_encryption_enabled=true
-tls_ca_certificate='/tmp/ca.pem'
-tls_identity_certificate='/tmp/node.pem'
-tls_identity_private_key='/tmp/node.key'
-tls_server_name='node'
-[trusted_node_certs]
-peer='/tmp/peer.pem'";
-    let table = |sessions| {
-        format!(
-            "trusted_peers=['peer']\nownerfs_buffered_writes=true\nownerfs_sessions_per_home={sessions}\n{HIXL_DEVICE}"
-        )
-    };
-    let cfg = resolve_hixl_table(prefix, &table(32)).unwrap();
-    assert!(cfg.hixl.ownerfs_buffered_writes);
-    assert!(!cfg.hixl.ownerfs_read_sessions_per_lane);
-    assert_eq!(
-        cfg.hixl.runtime_options_per_device().unwrap()[0].export_slots,
-        1024
-    );
-
-    let error = resolve_hixl_table(prefix, &table(33)).unwrap_err();
-    assert!(
-        error
-            .message()
-            .contains("ownerfs_sessions_per_home must be 1..=32")
-    );
 }
 
 #[test]

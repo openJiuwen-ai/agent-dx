@@ -32,11 +32,11 @@ pub use outlet::{DEFAULT_MOUNT_OPTIONS, OutletConfig};
 
 pub use hixl::{HixlConfig, HixlDeviceConfig, HixlFabricMemUnfold, HixlTransport};
 #[cfg(feature = "ownerfs")]
-pub(crate) use hixl::{
-    MAX_OWNERFS_HIXL_SESSIONS_PER_HOME, MAX_OWNERFS_HIXL_SLOTS_PER_POOL,
-    ownerfs_hixl_admission_limit,
-};
+pub(crate) use hixl::{MAX_OWNERFS_HIXL_SESSIONS_PER_HOME, MAX_OWNERFS_HIXL_SLOTS_PER_POOL};
 pub use tls::read_certificate_der;
+
+/// Maximum in-flight OwnerFs read and buffered write windows per Home.
+pub(crate) const MAX_OWNERFS_HIXL_WINDOWS_PER_HOME: usize = 128;
 
 /// Whether `id` is safe to embed in filesystem paths and request keys.
 ///

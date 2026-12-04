@@ -25,6 +25,7 @@ impl WriteTicketBudget {
         self.count() == MAX_SESSION_WRITE_TICKETS
     }
 
+    #[cfg(test)]
     pub(super) fn has_tickets(&self) -> bool {
         self.count() != 0
     }

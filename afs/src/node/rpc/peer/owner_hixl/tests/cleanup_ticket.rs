@@ -85,11 +85,8 @@ async fn cleanup_preserves_both_the_prior_read_and_the_failed_prepare() {
 #[tokio::test]
 async fn shared_cleanup_recovers_after_prepare_and_release_reply_loss() {
     for reaped in [false, true] {
-        let mut shared = policy(DataMode::Hixl);
-        shared.read_sessions_per_lane = true;
-        shared.buffered_writes = false;
         let fixture = fixture_parking(
-            shared,
+            policy(DataMode::Hixl),
             true,
             MemorySource::new(content(), 3000),
             SLOT,
@@ -137,12 +134,125 @@ async fn shared_cleanup_recovers_after_prepare_and_release_reply_loss() {
 }
 
 #[tokio::test]
+async fn changing_home_generation_drains_both_windows_before_closing_the_shared_wire() {
+    let mut policy = policy(DataMode::Hixl);
+    policy.sessions_per_home = 2;
+    let fixture = fixture_parking(
+        policy,
+        true,
+        MemorySource::new(content(), 3000),
+        SLOT,
+        SLOT,
+        Duration::from_secs(10),
+    )
+    .await;
+    record_releases(&fixture);
+    let file = fixture
+        .with_client(|client| open(&client, libc::O_RDONLY))
+        .await;
+    for offset in [0, SLOT] {
+        let Fetched::Window(window) = fetch(&fixture, &file, offset as u64).await.unwrap() else {
+            panic!("expected a parked HIXL window at {offset}");
+        };
+        assert_eq!(window.bytes.as_ref(), &content()[offset..offset + SLOT]);
+    }
+    assert_eq!(fixture.exports.active(), 2);
+    assert_eq!(fixture.negotiations(), 1);
+    let pool = fixture.reader.home_pool("node-a").unwrap();
+    let mut tickets = Vec::new();
+    for slot in &pool.slots {
+        let slot = slot.lock().await;
+        tickets.push(
+            slot.parked
+                .as_ref()
+                .unwrap()
+                .release(HixlReleaseOutcome::Completed, true),
+        );
+    }
+    assert_eq!(tickets[0].session_id, tickets[1].session_id);
+    assert_ne!(tickets[0].read_id, tickets[1].read_id);
+    let original = tickets[0].session_id;
+    let mut route = grant();
+    let old_access = root_access(&route);
+    route.home_session_id = "home-session-b".to_owned();
+    let new_access = root_access(&route);
+    let client = fixture.client.cloned_client().unwrap();
+    let acquire = |access| {
+        fixture.reader.acquire_for(
+            "node-a",
+            &client,
+            access,
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Read,
+        )
+    };
+    fixture
+        .lost_read_release_session
+        .store(original, Ordering::SeqCst);
+    assert!(acquire(&new_access).await.is_err());
+    let failed = releases(&fixture);
+    assert!(tickets.iter().all(|ticket| failed.contains(ticket)));
+    assert!(failed.iter().all(|attempt| tickets.contains(attempt)));
+    assert_eq!(fixture.exports.active(), 2);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
+    assert_eq!(fixture.negotiations(), 1);
+
+    fixture.lost_read_release_session.store(0, Ordering::SeqCst);
+    let next = acquire(&new_access).await.unwrap().unwrap();
+    assert_eq!(next.session.lane, 0);
+    assert_eq!(
+        next.session.reply.home_session_id,
+        new_access.home_session_id
+    );
+    assert_ne!(next.session.reply.session_id, original);
+    let next_id = next.session.reply.session_id;
+    assert_eq!(fixture.exports.active(), 0);
+    let replayed = releases(&fixture);
+    assert!(
+        tickets
+            .iter()
+            .all(|ticket| replayed[failed.len()..].contains(ticket))
+    );
+    assert_eq!(operations(&fixture.registry, "close"), 1);
+    assert_eq!(fixture.negotiations(), 2);
+    drop(next);
+
+    let old_again = acquire(&old_access).await.unwrap().unwrap();
+    assert_eq!(
+        old_again.session.reply.home_session_id,
+        old_access.home_session_id
+    );
+    assert_ne!(old_again.session.reply.session_id, original);
+    assert_ne!(old_again.session.reply.session_id, next_id);
+    assert_eq!(operations(&fixture.registry, "close"), 2);
+    assert_eq!(fixture.negotiations(), 3);
+    assert_eq!(fixture.home_quarantines(), 0);
+    drop(old_again);
+    assert_eq!(pool.permits.available_permits(), 2);
+}
+
+#[tokio::test]
 async fn unknown_dma_keeps_the_home_fenced_and_its_exports_pinned() {
     let fixture = parking_fixture(RELEASE_PARK).await;
     record_releases(&fixture);
     let file = fixture
         .with_client(|client| open(&client, libc::O_RDONLY))
         .await;
+    let client = fixture.client.cloned_client().unwrap();
+    let lease = fixture
+        .reader
+        .acquire_for(
+            "node-a",
+            &client,
+            &root_access(&grant()),
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Read,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let session = lease.session.clone();
+    drop(lease);
     fixture.native.unknown_read.store(true, Ordering::SeqCst);
     let error = fetch(&fixture, &file, 0).await.err().unwrap();
     assert_eq!(error.code(), afs_error::IO_TIMEOUT);
@@ -153,12 +263,13 @@ async fn unknown_dma_keeps_the_home_fenced_and_its_exports_pinned() {
         .await;
     let pinned = fixture.exports.active();
     assert!(pinned > 0);
+    *session.last_home_activity.lock().unwrap() = Instant::now() - HOME_POOL_IDLE;
+    drop(session);
     assert!(fetch(&fixture, &file, SLOT as u64).await.is_err());
     assert_eq!(fixture.negotiations(), 1);
     assert_eq!(operations(&fixture.registry, "close"), 0);
     assert_eq!(fixture.exports.active(), pinned);
     let pool = fixture.reader.home_pool("node-a").unwrap();
-    pool.slots[0].lock().await.touched = Some(Instant::now() - HOME_POOL_IDLE);
     assert!(!pool.is_idle());
     let attempts = releases(&fixture);
     assert!(!attempts.is_empty());

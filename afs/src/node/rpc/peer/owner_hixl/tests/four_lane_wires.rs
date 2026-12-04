@@ -80,7 +80,7 @@ impl TransferRuntime for FourReaders {
     }
 }
 
-async fn four_lane_fixture() -> Fixture {
+async fn four_lane_fixture(windows: usize) -> (Fixture, [Arc<MemoryReader>; LANES]) {
     let exports = HOME_ENGINES.map(|id| Arc::new(MemoryExports::with_info(engine(id, 7, SLOT), 8)));
     let readers: [_; LANES] = std::array::from_fn(|lane| {
         memory_reader(
@@ -90,22 +90,21 @@ async fn four_lane_fixture() -> Fixture {
         )
     });
     let mut policy = policy(DataMode::Hixl);
-    policy.buffered_writes = true;
-    policy.sessions_per_home = ADMISSION;
-    policy.read_sessions_per_lane = true;
-    fixture_with_runtime(
+    policy.sessions_per_home = windows;
+    let fixture = fixture_with_runtime(
         policy,
         true,
         MemorySource::new(content(), 3000),
         (exports[0].clone(), readers[0].clone()),
         (
             Arc::new(FourExports(exports)),
-            Arc::new(FourReaders(readers)),
+            Arc::new(FourReaders(readers.clone())),
         ),
         RELEASE_PARK,
         None,
     )
-    .await
+    .await;
+    (fixture, readers)
 }
 
 async fn borrow_leases(fixture: &Fixture, purpose: LeaseUse<'_>, count: usize) -> Vec<HomeLease> {
@@ -129,7 +128,7 @@ fn wire_ids(leases: &[HomeLease], per_lane: usize) -> [u64; LANES] {
     let mut counts = [0; LANES];
     let mut ids = [0; LANES];
     for lease in leases {
-        let lane = lease.session.lane.expect("lease should belong to a lane");
+        let lane = lease.session.lane;
         let id = lease.session.reply.session_id;
         assert_ne!(id, 0);
         if counts[lane] == 0 {
@@ -147,18 +146,85 @@ fn wire_ids(leases: &[HomeLease], per_lane: usize) -> [u64; LANES] {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn eight_concurrent_reads_share_four_lane_wires() {
-    let fixture = four_lane_fixture().await;
-    let leases = borrow_leases(&fixture, LeaseUse::Read, ADMISSION).await;
-    wire_ids(&leases, 2);
-    assert_eq!(fixture.negotiations(), 4);
+async fn nine_concurrent_windows_use_four_wires_and_split_each_lanes_exports() {
+    const WINDOWS: usize = ADMISSION + 1;
+    let (fixture, native) = four_lane_fixture(WINDOWS).await;
+    let file = fixture
+        .with_client(|client| open(&client, libc::O_RDONLY))
+        .await;
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut tasks = tokio::task::JoinSet::new();
+    for lane in &native {
+        lane.hold_read.store(true, Ordering::SeqCst);
+    }
+    for index in 0..WINDOWS {
+        let request = FetchRequest {
+            home: "node-a".to_owned(),
+            client: client.clone(),
+            access: access.clone(),
+            handle: file.handle.clone(),
+            offset: (index * SLOT) as u64,
+            size: 4 * SLOT,
+            deadline,
+        };
+        let reader = fixture.reader.clone();
+        tasks.spawn(async move { (index, reader.fetch(request, None).await) });
+    }
+    let entered = tokio::time::timeout(Duration::from_secs(10), async {
+        while native
+            .iter()
+            .map(|lane| lane.reads_started.load(Ordering::SeqCst))
+            .sum::<usize>()
+            < WINDOWS
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let active: [_; LANES] = std::array::from_fn(|lane| native[lane].exports.active());
+    for lane in &native {
+        lane.hold_read.store(false, Ordering::SeqCst);
+    }
+    entered.expect("all nine windows should reach native READ together");
+    // The extra admission belongs to lane 0: three two-slot windows there,
+    // and two four-slot windows on each of the other lanes.
+    assert_eq!(active, [6, 8, 8, 8]);
+    assert_eq!(fixture.negotiations(), LANES as u64);
+    let expected = content();
+    let mut short = 0;
+    while let Some(task) = tasks.join_next().await {
+        let (index, result) = task.unwrap();
+        let Fetched::Window(window) = result.unwrap() else {
+            panic!("window {index} must use HIXL");
+        };
+        let size = window.bytes.len();
+        assert!(size == 2 * SLOT || size == 4 * SLOT);
+        short += usize::from(size == 2 * SLOT);
+        assert_eq!(
+            window.bytes.as_ref(),
+            &expected[index * SLOT..index * SLOT + size]
+        );
+    }
+    assert_eq!(short, 3);
+    for lane in &native {
+        assert_eq!(lane.connects.load(Ordering::SeqCst), 1);
+    }
+    let pool = fixture.reader.home_pool("node-a").unwrap();
+    fixture
+        .wait_until("all four lanes returned their exports and permits", |_| {
+            native.iter().all(|lane| lane.exports.active() == 0)
+                && pool.permits.available_permits() == WINDOWS
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mixed_leases_share_four_sessions_and_eight_admissions() {
     use futures_util::FutureExt;
 
-    let fixture = four_lane_fixture().await;
+    let (fixture, _) = four_lane_fixture(ADMISSION).await;
     let mut reads = borrow_leases(&fixture, LeaseUse::Read, LANES).await;
     let read_ids = wire_ids(&reads, 1);
     assert_eq!(fixture.negotiations(), 4);
@@ -184,16 +250,16 @@ async fn mixed_leases_share_four_sessions_and_eight_admissions() {
     assert!(waiting_read.as_mut().now_or_never().is_none());
 
     let released = reads.pop().unwrap();
-    let lane = released.session.lane.unwrap();
+    let lane = released.session.lane;
     drop(released);
     let next_write = waiting_write.await.unwrap().unwrap();
-    assert_eq!(next_write.session.lane, Some(lane));
+    assert_eq!(next_write.session.lane, lane);
     assert_eq!(next_write.session.reply.session_id, write_ids[lane]);
     assert!(waiting_read.as_mut().now_or_never().is_none());
 
     drop(next_write);
     let next_read = waiting_read.await.unwrap().unwrap();
-    assert_eq!(next_read.session.lane, Some(lane));
+    assert_eq!(next_read.session.lane, lane);
     assert_eq!(next_read.session.reply.session_id, read_ids[lane]);
     assert_eq!(fixture.negotiations(), 4);
     drop((next_read, reads, writes));

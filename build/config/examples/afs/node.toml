@@ -187,14 +187,11 @@ node-a = "/opt/adx/config/afs/tls/node-a.pem"
 # receive_slots = 256
 # export_slots_per_session = 32
 # ownerfs_sessions_per_home = 8
-# ownerfs_sessions_per_home defaults to 8. In the default pool it is the
-# per-Home control session cap (1..=32), with one read at a time per session.
-# Opt in to shared reads with ownerfs_read_sessions_per_lane: one read control
-# session per device per Home. The same setting then caps total in-flight read
-# windows per Home (1..=128) and must be at least the local device count.
-# Shared reads cannot enable ownerfs_buffered_writes. A full 32 MiB read group
-# takes one window permit and uses eight 4 MiB slots in each participating pool.
-# ownerfs_read_sessions_per_lane = false
+# Each device reuses one read control session per Home. The budget above caps
+# the total in-flight read and buffered write windows per Home across all lanes
+# (1..=128, at least the local device count when HIXL is enabled).
+# A full 32 MiB read group takes one window permit and uses eight 4 MiB slots
+# in each participating pool.
 # For A3 multi-device FabricMem remote reads, see node-a3-fabricmem-read.toml.
 # ownerfs_read_group_bytes = 33554432 # default; up to 128 MiB and 64 descriptors per transfer
 # Separate process-wide read budget, default 1 GiB. Size for the in-flight groups.

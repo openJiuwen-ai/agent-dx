@@ -1405,7 +1405,7 @@ OwnerFs HIXL v1 要求双方显式提供 `memory_kind`；不要混部未上线�
 [A3 双卡 FabricMem 远端读模板](../../build/config/examples/afs/node-a3-fabricmem-read.toml)是可选的完整 Node 配置，
 适用于同一 super-pod 内的 A3 双卡 OwnerFs 节点。模板使用 `fs = "ownerfs"`、`data_mode = "hixl"`、
 HCCS（`transport = "hccs"`）和 `fabric_mem = true`，关闭中转池（`buffer_pool = false`）。
-模板开启按 lane 共享读会话（`ownerfs_read_sessions_per_lane = true`），关闭远端缓冲写（`ownerfs_buffered_writes = false`）。
+每条 lane 对同一 Home 复用一条控制会话；模板关闭远端缓冲写（`ownerfs_buffered_writes = false`）。
 每个 Reader 到同一 Home 的所有 lane 共用 8 个在途读窗口名额（`ownerfs_sessions_per_home = 8`），
 默认最多同时预热两条 lane。这里的只读仅指该远端 HIXL 数据路径，不表示整个文件系统只读。
 
@@ -1446,7 +1446,6 @@ ownerfs_read_group_host_budget_bytes = 1073741824
 ownerfs_min_file_bytes = 1048576
 ownerfs_min_write_bytes = 524288
 ownerfs_sessions_per_home = 8
-ownerfs_read_sessions_per_lane = false
 ownerfs_batch_read = true
 ownerfs_batch_max_file_bytes = 4194304
 
@@ -1480,10 +1479,9 @@ device_id = 1
   有效范围 `0..=1048576`。在发送 `PrepareWriteHixl` 或复用已授予的写槽之前比较；达到阈值才尝试 HIXL，
   小于阈值沿用普通 RDMA/gRPC 策略。`0` 对所有非空缓冲写尝试 HIXL。默认从 512 KiB 到单次写上限 1 MiB 均符合大小条件。
   显式 `data_mode = "hixl"` 不受此写阈值限制。
-- `ownerfs_sessions_per_home` 默认 `8`。在默认会话池模式下，范围为 `1..=32`，表示一个 Reader 为每个 Home 按需建立的控制会话上限，每条同时只准入一次取回。Home 对每个已认证 Reader 最多接受 32 条活跃会话，所有 Reader 合计最多 64 条。成功取回的释放由同一会话的下一次 Prepare 携带，空闲 10 ms 后单独发送。
-- `ownerfs_read_sessions_per_lane` 默认 `false`。设为 `true` 后，每张卡对每个 Home 复用一条控制会话。可同时启用 `ownerfs_buffered_writes`：读和缓冲写共用该卡的会话。`ownerfs_sessions_per_home` 限制两者合计的在途窗口数，范围为 `1..=128`；启用 HIXL 时不得小于本地设备数。
-  例如，四卡设为 `32` 时，每个 Reader 到同一 Home 最多四条读控制会话，共用 32 个在途读窗口名额。一次 32 MiB 满组取回消耗一个窗口名额，但需要所选 lane 的本地接收池和对端导出池各提供八个 4 MiB 槽。导出池仍按上述公式配置，实际并发还受可用槽数约束。
-  Reader 获得 Home 和访问授权后在后台预建链。共享读模式对同一 Home 最多同时预热两条 lane：一条建链较慢时，另一条就绪后即可服务前台。所有 lane 共用本轮截止时间；Home 明确报告不支持后不再发起新的协商，已发出的操作会收尾。预热使用现有同步 SDK 接口，无需 `ConnectAsync`。预热命中缓存不会给 Home 续期；会话复用时间以 Home 确认的协商、Prepare 或 Release 为准。前台扫描会跳过正在预热的 lane，并给其他 lane 留出时间，不会一直等待首条 lane 补发 Release。
+- `ownerfs_sessions_per_home` 默认 `8`，限制本节点到同一 Home 跨所有 lane 的在途读窗口与缓冲写窗口总数，范围为 `1..=128`；启用 HIXL 时不得小于本地设备数。每张卡对每个 Home 复用一条控制会话；启用 `ownerfs_buffered_writes` 时，缓冲写与读共用该会话，各自持有独立票据。
+  例如，四卡设为 `32` 时，本节点到同一 Home 最多四条控制会话，共用 32 个在途窗口名额。一次 32 MiB 满组取回消耗一个窗口名额，但需要所选 lane 的本地接收池和对端导出池各提供八个 4 MiB 槽。导出池仍按上述公式配置，实际并发还受可用槽数约束。
+  Reader 获得 Home 和访问授权后在后台预建链。对同一 Home 最多同时预热两条 lane：一条建链较慢时，另一条就绪后即可服务前台。所有 lane 共用本轮截止时间；Home 明确报告不支持后不再发起新的协商，已发出的操作会收尾。预热使用现有同步 SDK 接口，无需 `ConnectAsync`。预热命中缓存不会给 Home 续期；会话复用时间以 Home 确认的协商、Prepare 或 Release 为准。前台扫描会跳过正在预热的 lane，并给其他 lane 留出时间，不会一直等待首条 lane 补发 Release。
   Prepare 应答丢失且尚未提交 DMA 时，Reader 用原票据补发 `NotSubmitted`；对端确认释放或确认该会话已排空退役后，同一 Reader 可以继续读。原生 READ 完成状态不明，或会话过期仍有未确认的导出槽时，保留故障 lane 的资源，其他健康 lane 可继续读。隔离覆盖该设备上的所有用户；进程停机排空失败仍隔离整组。Home 明确答复不支持时，预建链与按需读取按 Home 代际共用 60 秒负缓存。
 - `session_idle_ms`：reader 复用空闲会话的期限，默认 20000，范围 1..=20000。Home 会话过期仍为 30 秒。
 - `ownerfs_batch_read`：默认 `true`，把只读打开的小文件按目录批量取回；`ownerfs_batch_max_file_bytes`

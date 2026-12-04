@@ -499,7 +499,7 @@ Commit 重试复用原会话及 `write_id`。设备 WRITE 完成后，Writer 用
 
 DFS 的 `ChunkTransfer` 和 `ReplicaDataPlane` 继续接入 gRPC/RDMA。
 
-OwnerFs 默认使用会话池：`ownerfs_sessions_per_home` 默认 `8`，范围 `1..=32`，限制一个 Reader 对同一 Home 的控制会话数，每条同时只准入一次取回。显式开启 `ownerfs_read_sessions_per_lane`（默认 `false`）后，每张卡对每个 Home 复用一条读控制会话；同一参数改为该 Reader 对该 Home 的在途读窗口总预算，范围 `1..=128`，且不得小于本地设备数。共享读与 HIXL 缓冲写互斥。 每条 lane 使用独立设备引擎和槽池。未知 READ 的隔离范围是故障 lane；Home 保留对应导出槽，其他 lane 仍可接受 Prepare。只有能够证明 DMA 完成或未提交的票据才能用于清理。
+OwnerFs 每条设备 lane 对同一 Home 按需建立并复用一条控制会话。读与启用的 HIXL 缓冲写共用该会话，各自持有独立票据。`ownerfs_sessions_per_home` 是本节点到同一 Home 跨所有 lane 的在途读写窗口总预算，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。每条 lane 使用独立设备引擎和槽池。未知 READ 的隔离范围是故障 lane；Home 保留对应导出槽，其他 lane 仍可接受 Prepare。只有能够证明 DMA 完成或未提交的票据才能用于清理。
 
 启用快照读后，预读组目标大小是 `ownerfs_read_group_bytes`。默认 32 MiB 满组取回占用一个在途窗口名额，本地接收池和所选对端 lane 的导出池各需八个 4 MiB 槽。Home 在协商中公布
 各 lane 的总导出槽数。每条 lane 的导出池按 `export_slots_per_session × ownerfs_sessions_per_home` 配置，
@@ -511,8 +511,7 @@ OwnerFs 默认使用会话池：`ownerfs_sessions_per_home` 默认 `8`，范围 
 认领四分之一后预取下一批。父目录路径失效时按已打开的文件句柄继续读取。驻留批量合计不超过
 `max(4 × ownerfs_read_group_bytes, ownerfs_read_group_host_budget_bytes / 2)`：空间不足时只淘汰
 1 秒内无人读取的批量或未被认领的预取批量，不挤掉其他目录正在读的批量；被丢弃的预取批量让其目录
-回到锚点重来。已发出的共享切片仍占用进程字节预算，直到最后一个引用释放。Reader 按 `session_idle_ms` 复用空闲会话。默认会话池中，取回校验通过后不立即单独发
-`ReleaseHixlRead`：释放停放在会话上，由该会话下一次 `PrepareReadHixl`／`PrepareBatchHixl` 的
+回到锚点重来。已发出的共享切片仍占用进程字节预算，直到最后一个引用释放。Reader 按 `session_idle_ms` 复用空闲会话。取回校验通过后，释放票据可暂存在该 lane 上，由同一会话的下一次 `PrepareReadHixl`／`PrepareBatchHixl` 的
 `prior_release` 携带，Home 在准入前先释放（被拒绝的 Prepare 同样生效，重放命中释放墓碑）。
 Home 发布导出槽时再次确认 read ID 的释放历史，回滚迟到重放自己占用的槽。
 10 ms 内没有下一次 Prepare，或会话要关闭时，reader 再单独发送。单独发送的已完成票据会保留到 Home 确认，同一代的会话在释放确认前不会因续用而关闭。传输失败、校验失败等路径仍立即
