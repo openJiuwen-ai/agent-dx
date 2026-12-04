@@ -107,7 +107,12 @@ Later capacity is added by POSTing `enroll-node` with the task identity,
 idempotent for that Pod and session. After a same-Pod restart, replay enrollment
 for an unverified worker, or use `rebind-session` for an already verified worker.
 The latter rechecks recovery capabilities without requiring running Sandboxes
-to exit. Run `quiesce` and `verify-node` for each first acceptance and `complete`
+to exit. If Kubernetes rebuilt an unverified Pod on the same worker, the executor
+must recheck its cloud instance, Node, DaemonSet, image and rootfs before replaying
+`enroll-node` with the new Pod UID and session. Replacement requires a task-owned
+isolated session, strict empty evidence and no outstanding ownership. It invalidates
+the old permit. A verified worker cannot change Pod UID through enrollment.
+Run `quiesce` and `verify-node` for each first acceptance and `complete`
 after all members are verified. An unknown node inventory in a control
 acknowledgement leaves the task active for replay. Verification and completion
 preserve an independent administrative pause. A scoped task accepts no migration, Pod deletion
@@ -293,12 +298,14 @@ remain unresolved. Cancellation is not successful migration: `migrate` rejects
 its replay, while abort may restore the original Pod and finish.
 
 With `session_rebind:true`, post `rebind-session` on the same active or Aborting
-task using the known Pod UID and the current session from Inspect. When the
-original Pod is already recorded as `draining` or `evacuating` and has no source
-migration receipt, retry the lost preparation or resume the Abort with this
-binding. The Coordinator reopens the original maintenance phase with grants from
-the current ownership generation and leaves new placement paused. Sources with
-recorded operations use the corresponding migration replay instead.
+task using the original Pod UID and the current session from Inspect. A source
+in `draining` or `evacuating` can rebind before its first migration or after all
+its previous source migrations reached `Completed`. The Coordinator checks that
+the old execution generations are fenced and issues grants for current owners.
+The next migration uses the new session, and earlier receipts remain replayable.
+During Abort, a cancelled migration may also rebind once the Coordinator confirms
+its original owner and generation or its deletion. Unsettled and deferred
+migrations retain their operation-specific replay path.
 
 A recorded `verified` replacement can use the same action after its adxlet
 restarts. The executor confirms the same DaemonSet-owned Pod UID, image, and

@@ -153,7 +153,10 @@ fn session_rebind_needed(
         || view.epoch != task.epoch
         || view.unknown
         || task.operations.values().any(|op| {
-            (source && op.source_node_id == *id)
+            (source
+                && op.source_node_id == *id
+                && op.phase != "Completed"
+                && !(task.phase == "Aborting" && op.phase == "Cancelled"))
                 || (!op.settled() && (op.source_node_id == *id || op.target_node_id == *id))
         })
     {
@@ -582,7 +585,7 @@ impl CoordinatorRpc {
                     let current = self.upgrade_node(&request.node_id).await?;
                     let observation = self.node_view(&current, "").await?;
                     if !self
-                        .rebind_restarted_source(&mut task, &request, &current, &observation)
+                        .rebind_restarted_source(&mut task, &request, &current, &observation, false)
                         .await?
                     {
                         let replacement =
@@ -737,10 +740,51 @@ impl CoordinatorRpc {
             let grants = if verified {
                 Vec::new()
             } else {
-                self.upgrade_session()
-                    .await
-                    .snapshot()
-                    .await?
+                let session = self.upgrade_session().await;
+                let snapshot = session.snapshot().await?;
+                // Freeze cancels a Prepared migration only on its original owner.
+                // Reopen that generation only after confirming it still owns the record.
+                for op in task
+                    .operations
+                    .values()
+                    .filter(|op| op.source_node_id == *id && op.phase == "Cancelled")
+                {
+                    match snapshot.environments.get(&op.environment_id) {
+                        Some(stored)
+                            if stored.result.as_ref().is_some_and(|record| {
+                                (record.state == EnvironmentState::Deleted
+                                    && !record.resources_held
+                                    && stored.assignment.generation >= op.source_generation)
+                                    || (record.state != EnvironmentState::Deleted
+                                        && !stored.invalidated
+                                        && record.assignment == stored.assignment
+                                        && stored.assignment.node_id == *id
+                                        && stored.assignment.generation == op.source_generation)
+                            }) => {}
+                        None if session
+                            .confirmed_deletion(&op.environment_id, op.source_generation)
+                            .await? => {}
+                        _ => return Err(Error::Conflict),
+                    }
+                }
+                // A completed transfer fences the old generation. Never reopen
+                // it if the durable receipt and the ownership snapshot disagree.
+                if task.operations.values().any(|op| {
+                    op.phase == "Completed"
+                        && op.source_node_id == *id
+                        && snapshot
+                            .environments
+                            .get(&op.environment_id)
+                            .is_some_and(|stored| {
+                                stored.assignment.generation <= op.source_generation
+                                    && stored.result.as_ref().is_none_or(|r| {
+                                        r.state != EnvironmentState::Deleted || r.resources_held
+                                    })
+                            })
+                }) {
+                    return Err(Error::Conflict);
+                }
+                snapshot
                     .environments
                     .values()
                     .filter(|stored| {
@@ -1165,7 +1209,7 @@ impl CoordinatorRpc {
         serde_json::to_value(session.save_upgrade(task, None).await?).map_err(|_| Error::Conflict)
     }
     /// The operator has checked the Kubernetes/ACK identity. Only bind its
-    /// current bootstrap-isolated adxlet, or replay the same Pod binding.
+    /// current isolated adxlet; a rebuilt, unverified worker must prove it is empty.
     async fn enroll_scoped_node(&self, task: &mut UpgradeTask, r: &Action) -> Result<()> {
         if !task.scoped_registration
             || task.phase != "Active"
@@ -1180,15 +1224,16 @@ impl CoordinatorRpc {
             return Err(Error::Conflict);
         }
         if let Some(entry) = task.nodes.get(&r.node_id) {
-            if entry.pod_uid != r.pod_uid {
-                return Err(Error::Conflict);
-            }
             if entry.node_session_id == session.id {
-                return Ok(());
+                return if entry.pod_uid == r.pod_uid {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                };
             }
             let observation = self.node_view(&current, "").await?;
             if !self
-                .rebind_restarted_source(task, r, &current, &observation)
+                .rebind_restarted_source(task, r, &current, &observation, true)
                 .await?
             {
                 return Err(Error::Conflict);
@@ -1277,12 +1322,19 @@ impl CoordinatorRpc {
         request: &Action,
         current: &StoredNode,
         observation: &pb::NodeUpgradeInspection,
+        scoped_enrollment: bool,
     ) -> Result<bool> {
         let Some(previous) = task.nodes.get(&request.node_id) else {
             return Ok(false);
         };
         let session = current.session.as_ref().ok_or(Error::Conflict)?;
-        if request.pod_uid != previous.pod_uid || session.id == previous.node_session_id {
+        let new_pod = request.pod_uid != previous.pod_uid;
+        if session.id == previous.node_session_id
+            || (new_pod
+                && !(scoped_enrollment
+                    && task.scoped_registration
+                    && matches!(previous.phase.as_str(), "pending" | "quiescing")))
+        {
             return Ok(false);
         }
         let original_pod = previous.pod_uid == previous.original_pod_uid;
@@ -1321,6 +1373,25 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
+        if new_pod {
+            // Local strict-empty evidence cannot see an unpublished Coordinator claim.
+            let inventory = self
+                .scaling_instances(crate::autoscaling::InstanceQuery {
+                    node_id: Some(request.node_id.clone()),
+                    tenant_id: None,
+                    instance_id: None,
+                    offset: 0,
+                    page_size: 1,
+                })
+                .await?;
+            if !observation.guarded_resume
+                || observation.may_have_executed
+                || inventory.count != 0
+                || inventory.node.is_none_or(|node| !node.scheduling_paused)
+            {
+                return Err(Error::Conflict);
+            }
+        }
         let snapshot = self.upgrade_session().await.snapshot().await?;
         if snapshot.environments.values().any(|stored| {
             stored.assignment.node_id == request.node_id
@@ -1334,6 +1405,11 @@ impl CoordinatorRpc {
             .nodes
             .get_mut(&request.node_id)
             .ok_or(Error::Conflict)?;
+        if new_pod {
+            entry.pod_uid.clone_from(&request.pod_uid);
+            entry.original_pod_uid.clone_from(&request.pod_uid);
+            entry.original_session_id.clone_from(&session.id);
+        }
         entry.node_session_id.clone_from(&session.id);
         entry.control_revision = observation.revision;
         entry.phase = "quiescing".into();
@@ -2891,7 +2967,7 @@ mod tests {
             ..request.clone()
         };
         assert_eq!(
-            rpc.rebind_restarted_source(&mut task, &delete_request, &current, &observation)
+            rpc.rebind_restarted_source(&mut task, &delete_request, &current, &observation, false)
                 .await,
             Err(Error::Conflict)
         );
@@ -2902,12 +2978,12 @@ mod tests {
             .unwrap()
             .delete_resource_version = Some("rv".into());
         assert_eq!(
-            rpc.rebind_restarted_source(&mut confirmed, &request, &current, &observation)
+            rpc.rebind_restarted_source(&mut confirmed, &request, &current, &observation, false)
                 .await,
             Err(Error::Conflict)
         );
         assert!(rpc
-            .rebind_restarted_source(&mut task, &request, &current, &observation)
+            .rebind_restarted_source(&mut task, &request, &current, &observation, false)
             .await
             .unwrap());
 
@@ -3067,10 +3143,18 @@ mod tests {
         let op = task.operations.get_mut("op").unwrap();
         op.source_node_id = "n".into();
         op.target_node_id = "peer".into();
-        assert_eq!(
-            session_rebind_needed(&task, &request, &current, &isolated),
-            Err(Error::Conflict)
-        );
+        for task_phase in ["Active", "Aborting"] {
+            task.phase = task_phase.into();
+            task.operations.get_mut("op").unwrap().phase = "Completed".into();
+            assert!(session_rebind_needed(&task, &request, &current, &isolated).unwrap());
+            for pending in ["Prepared", "Assigned", "Deferring", "Deferred"] {
+                task.operations.get_mut("op").unwrap().phase = pending.into();
+                assert_eq!(
+                    session_rebind_needed(&task, &request, &current, &isolated),
+                    Err(Error::Conflict)
+                );
+            }
+        }
     }
 
     #[test]
