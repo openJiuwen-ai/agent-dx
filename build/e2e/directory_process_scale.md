@@ -74,3 +74,31 @@ Evidence files:
 The driver and capture process consume resources too; their CPU/RSS are reported.
 The proxy and load generator share the driver process. Compare dispatch lag when
 interpreting tails. Do not describe synthetic node records as a 1,000-node deployment.
+
+## SDK retry acceptance
+
+Install `platform/sdk/environment/python` and add `--sdk-read-retries` to run real
+`Environment.list(page_size=100, timeout=10)` calls during each reconnect, alongside
+the unchanged raw HTTP background workload. The driver starts four calls per API
+at offsets 0, 0.5, 1 and 1.5 seconds after the shared disconnect (48 calls per
+round, at most 48 SDK worker threads). A 100,000-record run with three rounds
+therefore measures 144 logical SDK calls, each validating its returned page.
+
+`directory_sdk_reads.py` attaches HTTPX request/response event hooks to SDK-created
+clients for observation; it does not implement retries or alter responses. SDK
+calls use the production read retry implementation and normal connection pool.
+The request event records each attempt start; the response event records HTTP
+status and header receipt. Logical end time includes the full body, all attempts
+and all backoff. The short page responses retain no streaming state.
+
+- `sdk-reads-N.json`: each call's scheduled/start/end time, final result, error,
+  record count and underlying HTTP attempts.
+- `sdk-summary.json`: per-API final success counts, initial 503 counts, attempt
+  counts, total latency p95/p99/max and maximum dispatch lag.
+
+Acceptance requires every SDK call to succeed, at least one initial 503 per API,
+and at most 12 HTTP attempts per call. Permanent errors and exhausted budgets are
+covered by SDK unit tests. The raw HTTP status/latency report remains separate:
+a successful SDK retry does not mean the service returned no 503s or that the
+caller experienced no delay. This optional mode requires the SDK dependencies;
+the original raw HTTP mode still uses only the Python standard library.

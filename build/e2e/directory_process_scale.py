@@ -250,6 +250,7 @@ async def run(args):
     capture_stop, capture_ready = multiprocessing.Event(), multiprocessing.Event()
     capture_process = None
     samples, requests, phases, events = [], [], [], [[], [], []]
+    sdk_reads = []
     pids = {"driver": os.getpid()}
 
     def start(name, command, env=None):
@@ -381,6 +382,10 @@ async def run(args):
             start_time = time.monotonic()
             for proxy in proxies:
                 proxy.disconnect()
+            sdk_task = None
+            if args.sdk_read_retries:
+                from directory_sdk_reads import reconnect_reads
+                sdk_task = asyncio.create_task(reconnect_reads(api_ports, start_time, output, index + 1))
             current = await synchronized(metric_ports, previous)
             phases.append(
                 {
@@ -397,6 +402,8 @@ async def run(args):
             start_time = time.monotonic()
             await asyncio.sleep(args.seconds)
             phases.append({"name": f"steady-{index + 1}", "start": start_time, "end": time.monotonic()})
+            if sdk_task is not None:
+                sdk_reads.extend(await sdk_task)
         load_task.cancel()
         await asyncio.gather(load_task, return_exceptions=True)
         background.remove(load_task)
@@ -491,6 +498,9 @@ async def run(args):
                 "result": "passed",
             },
         )
+        if args.sdk_read_retries:
+            from directory_sdk_reads import summarize
+            summarize(sdk_reads, output)
         LOG.info("PASS: %s", output / "summary.json")
     finally:
         dump(output / "phases.json", phases)
@@ -525,6 +535,7 @@ def main():
     parser.add_argument("--redis", default="/usr/local/bin/redis-server")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--records", type=int, default=100000)
+    parser.add_argument("--sdk-read-retries", action="store_true", help="also measure real SDK list retries")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=10)
     parser.add_argument("--rate", type=float, default=50, help="requests/sec per endpoint per API process")
