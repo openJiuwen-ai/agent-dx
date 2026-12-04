@@ -512,25 +512,25 @@ Home 发布导出槽时再次确认 read ID 的释放历史，回滚迟到重放
 Home 在窗口和目录批量 Prepare 时，使用普通缓冲定位读，按文件偏移经页缓存填充导出槽。
 reader 仍通过 HIXL 拉取导出槽中的数据并校验槽摘要。
 
-所有启用 OwnerFs 或 DFS 权威能力的 Meta 都要求双向证书身份认证和
-`trusted_node_certs`。CA 只证明证书链可信；Meta 还把握手得到的叶证书 DER 精确
-映射到一个 Node ID，并校验 RPC 中声明的 caller／holder／owner 身份。DFS-only
-部署与 OwnerFs 部署执行同一身份绑定，不能用另一张同 CA 证书冒充目标 Node。
-读授权按单一信任域（M0）：DFS 元数据读、`Ping` 与 `LookupNode` 只要求受信 Node 证书，
+所有启用 OwnerFs 或 DFS 权威能力的 Meta 都要求非空 `cluster_nodes` 和一种节点身份模式。
+无证书 Plain 直接从实际 TCP 对端 IP 推导 Node ID；证书模式同时验证证书链和客户端证书
+IP SAN。DFS-only 部署与 OwnerFs 部署执行同一连接级身份绑定。
+读授权按单一信任域（M0）：DFS 元数据读、`Ping` 与 `LookupNode` 只要求已确认的 Node，
 不绑定调用者、会话或 namespace；REST 是只读本机运维面，只监听回环。
-Node 的 Meta、peer control 和 data 诊断请求复用同一生产认证及加密配置，诊断不绕过证书认证。
-这里的 Node ID 绑定发生在服务端对调用方的校验中；客户端仍按 CA 和
-`tls_server_name` 验证服务端，不承诺按目标 Node ID 对服务端证书逐一 pinning。
+Node 的 Meta、peer control 和 data 诊断请求复用同一生产认证及传输配置。
+证书模式由客户端按 CA、目标 IP 和服务端证书 IP SAN 验证服务端；三种模式都在拨号前
+拒绝 `cluster_nodes` 之外的目标地址。
 
-组件间 TCP/gRPC 统一使用 `tls_encryption_enabled`（默认 false）。配置完整证书时，
-false 保留真实 mTLS 身份握手，在受认证的 AFS1 模式协商和 ACK/GO 屏障后传输明文；
-true 在握手后继续使用标准 TLS。Node、Meta、读写、副本、控制和诊断复用公共
+enterprise 在 `security.certificate_path` 非空时渲染 `auth_mode="mtls"`、证书和
+`tls_encryption_enabled=true`。路径为空时渲染 `auth_mode="plain"` 并跳过证书准备。
+AFS 的 `auth_mode` 默认 `mtls`，因此缺少证书且未显式选择 Plain 时启动失败。
+Node、Meta、读写、副本、控制和诊断复用公共
 `afs-transport` 接线；模式不兼容不自动降级，切换配置需要重启。
-未配置身份的旧本地诊断模式不能通过现有权威能力启动检查。
 
-关闭持续加密也关闭后续消息的密码学完整性保护；正文、请求头、Meta及控制消息
-可被观察或主动修改。初始证书身份不等于明文流的持续防篡改，CRC不能替代该保护。
-默认模式适用于受控且无主动攻击者的网络；需要抵抗链路攻击时统一开启加密。
+`auth_mode="plain"` 要求无证书且 `tls_encryption_enabled=false`。
+`auth_mode="mtls"` 要求完整证书，`tls_encryption_enabled=false` 表示认证后 Plain。
+Plain 的正文、请求头、Meta 及控制消息可被观察或主动修改。无证书 Plain 的 Node ID
+仅来自实际 TCP 源 IP 和 `cluster_nodes`，不提供密码学身份认证。
 
 ### 持久格式与协议版本规则
 
@@ -1183,7 +1183,8 @@ workspace 创建按原始 mkdir 调用者授权：非 Home 入口通过 OwnerFil
 把调用者及其 umask、附加组转给 Home，Home 在挂载根上重做与本地 FUSE mkdir 相同的
 创建权限检查，默认由调用者推导 workspace 属主。非 root 调用者不得指定其他属主；
 root 调用者可显式指定属主，与 `chown(2)` 一致，供管理员启用的 Workspace API 为目标用户创建。
-节点间 mTLS 只认证发起请求的节点，调用者身份由入口节点转述；被攻陷的节点可以谎报本机用户，
+节点间传输只确认发起请求的 Node（Plain 按实际 TCP 源 IP，证书模式按 mTLS 身份），
+调用者身份由入口节点转述；被攻陷的节点可以谎报本机用户，
 此信任边界与其余 OwnerFiles 数据路径相同，防止该情形需要节点侧用户身份证明。
 检查失败时 Home 不创建目录，也不写 catalog 或 Meta。
 

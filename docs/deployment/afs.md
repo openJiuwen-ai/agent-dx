@@ -158,33 +158,41 @@ LocalLog锁绑定创建进程，不能把fork继承的对象当成新写者；�
 旧快照后端（整份快照单 key 的 etcd／Redis 适配）已移除；当前 redis／etcd 后端是操作日志后端，格式不同，不导入旧数据；不保留双写、旧格式导入或兼容feature。
 这些改动不表示已有 FUSE、物理掉电或性能验收自动适用于新格式。
 
-单机试用前先准备配置、数据、运行时、挂载目录和本机临时证书：
+单机试用前先准备配置、数据、运行时、挂载目录和本机临时证书。发布包提供
+`meta.toml`/`node.toml` 加密 mTLS 示例和 `meta-plain.toml`/`node-plain.toml`
+无证书 Plain 示例，部署时必须选择其中一种：
 
 ```sh
 sudo install -d -m 0755 /opt/adx/config/afs /opt/adx/run/afs /mnt/adx/ownerfs /mnt/adx/dfs
 sudo install -d -m 0700 /opt/adx/data/afs/meta /opt/adx/data/afs/node-a
 sudo cp /opt/adx/current/etc/examples/afs/meta.toml /opt/adx/config/afs/meta.toml
 sudo cp /opt/adx/current/etc/examples/afs/node.toml /opt/adx/config/afs/node.toml
-sudo /opt/adx/current/etc/examples/afs/prepare-local-tls.sh
 sudo cp /opt/adx/current/etc/examples/afs/deployment-ownerfs-local.yaml \
   /opt/adx/config/deployment.yaml
 sudo adxctl validate
 ```
 
-证书脚本只创建 30 天有效的本机隔离试用 CA、Meta 和 `node-a` 身份，并在已有
-任一目标文件时拒绝覆盖；它不分发固定私钥，也不适用于生产或多主机扩容。生产部署
-必须由自己的 CA 为每个 Node 签发独立身份，并在 Meta 和 peer 的
-`trusted_node_certs` 中把证书精确映射到该 Node ID。不要复制 Node 私钥到其他主机。
-证书绑定表不能替代 TLS 配置；启用 OwnerFs 或 DFS 权威的 Meta 缺少 mTLS 时，
-必须在监听端口和打开持久后端前拒绝启动。
+AFS 不签发、解密或分发证书。跨节点部署必须在 Meta 与 Node 配置中提供完整
+`cluster_nodes`，节点 ID 必须等于本机 IP 按 `node-<ip>` 规则生成的值。
+`auth_mode` 默认 `mtls`。没有证书且未显式设置 `auth_mode="plain"` 时启动失败。
+Plain 必须显式选择。
+证书准备、解密、开机恢复和续签属于 enterprise 部署证书生命周期；AFS 只消费
+部署侧在启动前放到配置路径的材料。
+配置完整证书时，证书必须包含实际节点 IP 的 IP SAN。OwnerFs 或 DFS 权威的 Meta
+可以运行无证书 Plain、证书认证后 Plain 或加密 mTLS 三种模式。无认证模式依据
+实际 TCP 对端 IP 和 `cluster_nodes` 绑定 Node ID，不提供密码学身份认证、
+机密性或完整性保护。任何能够以 `cluster_nodes` 中节点 IP 作为源地址访问 AFS
+的主体，包括同机 hostNetwork 工作负载，都会获得该节点的 AFS 权限；Plain 只应
+用于节点内工作负载可信、网络源地址受控的环境。
 
-**Meta 读授权模型（M0，单一信任域）**：一个 AFS 集群就是一个信任域，任何受信 Node
-（证书能映射到 `trusted_node_certs` 中某个 Node）都可以读全部 DFS 元数据。
-Meta 的每个 gRPC 都要求这样的证书：写类与授权类 RPC 还校验请求中声明的
-caller／holder／owner 等于证书对应的 Node；DFS 读 RPC（`Lookup`、`ReadDir`、`ReadLink`、
-`GetInode`、`GetFileVersion`、`GetXattr`、`ListXattr`）以及 `Ping`、`LookupNode` 只校验证书
-属于受信 Node，不绑定请求里的调用者或会话，也不按 namespace 授权。同一 CA 签发但不在
-该表中的证书会收到 permission denied（单测 `meta_read_authz`）。`GetXattr`／`ListXattr`
+**Meta 读授权模型（M0，单一信任域）**：一个 AFS 集群就是一个信任域，任何
+`cluster_nodes` 中的 Node 都可以读全部 DFS 元数据。证书模式还要求实际 TCP 对端 IP
+同时出现在证书 IP SAN 中。
+Meta 的每个 gRPC 都要求已认证的 Node 身份：写类与授权类 RPC 还校验请求中声明的
+caller／holder／owner 等于连接上下文中的 Node；DFS 读 RPC（`Lookup`、`ReadDir`、`ReadLink`、
+`GetInode`、`GetFileVersion`、`GetXattr`、`ListXattr`）以及 `Ping`、`LookupNode` 只校验
+Node 身份，不绑定请求里的调用者或会话，也不按 namespace 授权。证书模式中同一 CA 签发但不在
+`cluster_nodes` 中的节点会收到 permission denied（单测 `meta_read_authz`）。`GetXattr`／`ListXattr`
 按请求中的 uid／gid 做 POSIX 权限判断，这些值由调用 Node 自报，Meta 不能验证，节点内用户身份
 由 Node 负责。多租户（按 Node／会话或 namespace 授权）不在当前范围，引入前必须另行设计。
 
@@ -192,18 +200,31 @@ Meta 与 Node 的 REST 端口（`rest_listen`，默认 `127.0.0.1:7401`／`127.0
 明文 HTTP、无鉴权，暴露健康、指标、Store 统计、root 位置与 chunk 副本状态等只读信息。
 **只应监听回环地址**；确需从其他主机访问时，须在前面放置有鉴权的代理，不能直接监听公网或集群网段。
 
-组件间持续传输加密统一由顶层 `tls_encryption_enabled` 控制，Node／Meta默认均为
-false；可在TOML或CLI（`--tls-encryption-enabled true|false`）覆盖。false仍需要
-原CA、证书、私钥、服务端名称及受信节点映射：连接先完成双向证书认证，再按AFS1
-协议切换明文；true持续使用标准TLS。读、写、副本、Meta、控制和内部诊断使用同一
-公共策略；UDS、RDMA及原REST入口不因该开关新增TLS。
+组件间 TCP/gRPC 支持三种模式。`auth_mode="plain"` 禁止证书字段并要求
+`tls_encryption_enabled=false`，连接为 Plain，Node ID 来自实际 TCP 对端 IP。
+`auth_mode="mtls"` 要求完整证书；省略 `tls_encryption_enabled` 时默认持续加密，
+显式 `false` 时才选择 mTLS 认证后 Plain。客户端在三种模式下都拒绝
+`cluster_nodes` 之外的目标地址。
 
-关闭加密后，后续正文、请求头和Meta／控制消息不受链路保密及密码学防篡改保护。
+| `auth_mode` | `tls_encryption_enabled` | 证书配置 | 最终传输 |
+| --- | --- | --- | --- |
+| `"mtls"` 或省略 | 省略 | 三项完整 | 全程加密 mTLS，安全默认 |
+| `"mtls"` | `true` | 三项完整 | 全程加密 mTLS |
+| `"mtls"` | `false` | 三项完整 | mTLS 认证后 Plain，必须显式选择 |
+| `"mtls"` | 任意 | 缺失或不完整 | 启动失败 |
+| `"plain"` | 省略或 `false` | 必须为空 | 无证书 Plain |
+| `"plain"` | `true` | 任意 | 启动失败 |
+
+读、写、副本、Meta、控制和内部诊断使用同一公共策略；UDS、RDMA及原REST入口
+不因该开关新增TLS。
+
+证书模式关闭加密后，后续正文、请求头和Meta／控制消息不受链路保密及密码学防篡改保护。
 初始证书认证和CRC不能替代持续保护。受控且无主动攻击者的网络可使用默认模式，
 其他网络应统一开启加密。模式不兼容明确失败，不自动降级，修改配置后重启生效。
 
-与旧节点或grpcurl等标准TLS客户端互通时，新节点显式开启加密；旧版仍沿用原TLS
-配置，不向旧版下发它不认识的新字段。全部升级后再统一切换为false并重启。
+AFS 不支持新旧版本混跑，也不支持滚动切换认证模型。升级或更换证书模式时，必须
+停止全部 Node 和 Meta，使用同一版本的二进制、完整 `cluster_nodes` 和匹配证书后
+再启动。外部标准 TLS 客户端只连接显式开启加密的新节点。
 
 示例 Node 配置使用 mTLS `https://` endpoint、`/opt/adx/data/afs/node-a` 和
 `/opt/adx/run/afs/node-a.sock`。前台运行 `sudo adxctl run` 后，在另一终端用
@@ -286,7 +307,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 |---|---|---|---|---|
 | `config` | 产品差异 | 两者 | 无 | TOML 配置文件路径；不传则全部用默认值。仅 CLI |
 | `id` | 产品差异 | 两者 | Meta `meta`；Node `node` | 进程身份；1..128 个字母、数字、`_`、`-` |
-| `grpc_listen` | 产品差异 | 两者 | Meta `127.0.0.1:7400`；Node `127.0.0.1:7500` | gRPC 监听地址 |
+| `grpc_listen` | 产品差异 | 两者 | Meta `127.0.0.1:7400`；Node `127.0.0.1:7500` | gRPC 监听地址；Meta 使用具体地址时必须等于 `AFS_NODE_ID` 对应的节点身份 IP，Node 监听通配地址时必须配置 `advertise_endpoint` |
 | `rest_listen` | 产品差异 | 两者 | Meta `127.0.0.1:7401`；Node `127.0.0.1:7501` | REST 监听地址（健康、指标、诊断） |
 | `meta_endpoint` | 产品差异 | Node | 无 | Meta 的 gRPC URI；Node 启用文件系统时需要 |
 | `meta_store` | 产品差异 | Meta | `etcd` | Meta 权威存储：`local-file`、`redis`、`etcd` 或 `memory`；`memory` 属测试专用取值，见表后说明 |
@@ -294,13 +315,13 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `meta_etcd_endpoints` | 产品差异 | Meta | 无 | `etcd` 后端的 endpoint 列表（CLI 逗号分隔），仅且必须与 `meta_store = "etcd"` 同用 |
 | `meta_etcd_max_request_bytes` | 产品差异 | Meta | `1572864` | 与 etcd 服务端 `--max-request-bytes` 一致；限制单次原子追加、checkpoint 分块与大记录分段，256KiB..=1GiB |
 | `meta_store_prefix` | 产品差异 | Meta | `afs/meta` | `redis`／`etcd` 后端的 key 前缀，1..=128 个可打印 ASCII，不含空格、`*?[]\\`，不以 `/` 结尾 |
-| `advertise_endpoint` | 产品差异 | Node | 无 | 对外发布的本 Node gRPC URI，必须带 scheme。开启 `tls_encryption_enabled` 时用 `https://`：对端按这个地址拨号，而 scheme 决定是否真的握手；未设时由 `grpc_listen` 推导，监听 `0.0.0.0` 时必须显式指定 |
-| `tls_encryption_enabled` | 产品差异 | 两者 | `false` | mTLS 认证之后是否加密内部流量 |
-| `tls_ca_certificate` | 产品差异 | 两者 | 无 | 内部 mTLS 的 CA 证书路径 |
-| `tls_identity_certificate` | 产品差异 | 两者 | 无 | 本进程身份证书路径 |
-| `tls_identity_private_key` | 产品差异 | 两者 | 无 | 本进程身份私钥路径 |
-| `tls_server_name` | 产品差异 | 两者 | 无 | 校验对端证书用的服务名 |
-| `trusted_node_certs` | 产品差异 | 两者 | `{}` | Node ID 到证书的绑定表。仅 TOML |
+| `advertise_endpoint` | 产品差异 | Node | 无 | 对外发布的本 Node gRPC URI；未配置时从具体 `grpc_listen` 推导并在 `--print-config` 与注册前校验。无证书 Plain 使用 `http://`，加密 mTLS 使用 `https://` |
+| `auth_mode` | 产品差异 | 两者 | `mtls` | `plain` 必须显式选择并禁止证书字段；`mtls` 要求完整证书 |
+| `tls_encryption_enabled` | 产品差异 | 两者 | 条件默认：mTLS `true`，Plain `false` | 证书认证之后是否持续加密内部流量；mTLS 省略时为 `true`，认证后 Plain 必须显式 `false` |
+| `tls_ca_certificate` | 产品差异 | 两者 | 无 | 证书模式下统一 Root CA 路径；无证书 Plain 不配置 |
+| `tls_identity_certificate` | 产品差异 | 两者 | 无 | 证书模式下的本进程证书链路径；无证书 Plain 不配置 |
+| `tls_identity_private_key` | 产品差异 | 两者 | 无 | 证书模式下的本进程私钥路径；无证书 Plain 不配置 |
+| `cluster_nodes` | 产品差异 | 两者 | 无 | 运行时必须非空的非回环节点 IPv4 列表；三种模式均按实际 TCP 对端 IP 绑定 Node ID |
 | `fs` | 产品差异 | 两者 | 全部已编译后端 | `ownerfs`、`dfs` 或 `all`；`--print-config` 把它展开成 `ownerfs`、`dfs` 两个布尔值 |
 | `data_mode` | 产品差异 | Node | `grpc` | Node 间正文通道，取值 `grpc`、`rdma`、`hixl`、`auto`。显式设备模式要求对应的编译 feature |
 | `rdma_device` | 产品差异 | Node | 无 | RDMA 设备名；OwnerFs 的 `rdma` 模式必填 |
@@ -388,7 +409,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_workspace_bind` | 测试专用 | Node | 无 | workspace 名，只校验不读取。仅 TOML |
 | `peer_endpoint` | 诊断 | Node | 无 | REST `diagnose` 探测的对端，数据面不读；不在 `--help` 中显示，设置时打 WARN |
 | `dfs_read_diagnostics_enabled` | 诊断 | Node | `false` | [原生读粗粒度诊断](#原生读粗粒度诊断)开关；不在 `--help` 中显示，启用时打 WARN |
-| `print_config` | 诊断 | 两者 | `false` | 打印合并后的配置并退出，不创建监听或挂载。CLI 写作 `--print-config`，仅 CLI |
+| `print_config` | 诊断 | 两者 | `false` | 打印合并后的配置并退出，不创建监听或挂载。mTLS 模式还会执行与启动相同的证书链、EKU、私钥匹配和本机 IP SAN 校验。CLI 写作 `--print-config`，仅 CLI |
 <!-- afs-config-table:end -->
 
 **启动时的 WARN**。下列选项启用时，进程在日志初始化后为每个选项打一条 `config.test_only_option_enabled`，字段 `option` 是选项名，`category` 是 `test-only` 或 `diagnostic`；`--print-config` 不打：
@@ -1339,8 +1360,8 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 | `auto` | 符合文件策略时优先 HIXL，其后为 RDMA、gRPC | 默认 RDMA、gRPC。两端启用缓冲写且达到阈值时优先 HIXL | RDMA、gRPC |
 
 `rdma` 需要 `rdma` feature 和 `rdma_device`。`hixl` 需要 `hixl` feature、`fs = "ownerfs"`
-和显式的 `[hixl].engine_id`。HIXL 要求 mTLS，并要求在 `[hixl].trusted_peers` 中列出
-允许使用同一注册内存池的节点 ID。每个 ID 都须出现在 `trusted_node_certs`。两端分别配置对端，
+和显式的 `[hixl].engine_id`。HIXL 要求加密 mTLS，并要求在 `[hixl].trusted_peers` 中列出
+允许使用同一注册内存池的节点 ID。每个 ID 都必须由 `cluster_nodes` 中的 IP 推导。两端分别配置对端，
 设备网络只向这些受信节点开放。普通 Release 只释放软件槽位占用，native 注册仍在。
 在双机验证超时隔绝、保留与槽复用前保持生产 HIXL 关闭。`auto` 仅尝试配置了设备且支持对应文件操作的候选。
 本地或对端明确报告不支持时可以选择下一候选。鉴权、协议、校验失败、临时资源不足和提交结果未知
@@ -1418,7 +1439,7 @@ export HCCL_INTER_HCCS_DISABLE=TRUE
 
 HCCS 中转池要求 `HCCL_INTER_HCCS_DISABLE` 未设置或为 `FALSE`，且 `HCCL_INTRA_ROCE_ENABLE` 未设置或为 `0`。使用服务管理器启动 Node 时，将变量设置在服务进程环境中。
 
-以下示例在已配置 mTLS 和 `trusted_node_certs` 的 Node 上设置 Auto。将 `engine_id` 替换为本 Node
+以下示例在已配置加密 mTLS 和 `cluster_nodes` 的 Node 上设置 Auto。将 `engine_id` 替换为本 Node
 可达地址。
 
 ```toml
@@ -1426,7 +1447,7 @@ data_mode = "auto"
 
 [hixl]
 engine_id = "192.0.2.10:7920"
-trusted_peers = ["node-b"] # 已登记证书的对端 ID
+trusted_peers = ["node-10-0-0-12"] # 由 cluster_nodes 推导的对端 ID
 transport = "roce"
 buffer_pool = false
 window_bytes = 4194304

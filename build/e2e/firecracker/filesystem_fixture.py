@@ -6,7 +6,6 @@ import re
 import shutil
 import socket
 import subprocess
-import urllib.request
 from pathlib import Path
 
 from host_tools import executable
@@ -105,7 +104,12 @@ class FilesystemFixture:
         import time
         from storage_gc import GcProbe, reclaimed, close_fenced_descriptor
 
-        probe = GcProbe(self.core.run.root, self.meta_port, self.evidence)
+        probe = GcProbe(
+            self.core.run.root,
+            self.meta_port,
+            self.evidence,
+            fetch=lambda path: self.core.run.network.http("meta", self.meta_port, path)[1],
+        )
         mounts = {
             role: Path(storage_config(self.core.run.root, role, "unused")["mount_root"])
             for role in ("node1", "node2", "coordinator")
@@ -192,14 +196,13 @@ class FilesystemFixture:
 
     def metrics(self, phase):
         values = {}
-        for name, address in [
-            ("node-a", "127.0.0.2"),
-            ("node-b", "127.0.0.3"),
-            ("node-c", "127.0.0.4"),
-        ]:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(f"http://{address}:{self.metrics_port}/metrics", timeout=5) as reply:
-                values[name] = reply.read().decode()
+        for name in ("node-a", "node-b", "node-c"):
+            status, body = self.core.run.network.http(
+                name, self.metrics_port, "/metrics"
+            )
+            if status != 200:
+                raise RuntimeError((name, status, body[:1000]))
+            values[name] = body
             (self.evidence / f"afs-{phase}-{name}.prom").write_text(values[name])
         return values
 

@@ -10,7 +10,7 @@
 //! scenario; without them the FUSE stages are skipped with a printed notice.
 
 use std::{
-    net::{SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -140,15 +140,17 @@ fn try_scenario(fs: &str, stalled_seed: bool) -> Result<(), String> {
     }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    generate_certificates(root);
+    let peer_ip = host_ipv4();
+    let node_id = crate::config::node_id_for_ipv4(peer_ip);
+    generate_certificates(root, peer_ip);
 
-    let [meta_grpc, meta_rest, node_grpc, node_rest] = free_addresses();
+    let [meta_grpc, meta_rest, node_grpc, node_rest] = free_addresses(peer_ip);
     let meta_config = root.join("meta.toml");
-    let tls = tls_section(root);
+    let tls = tls_section(root, peer_ip);
     std::fs::write(
         &meta_config,
         format!(
-            "id = \"meta\"\nfs = \"{fs}\"\ngrpc_listen = \"{meta_grpc}\"\n\
+            "id = \"{node_id}\"\nfs = \"{fs}\"\ngrpc_listen = \"{meta_grpc}\"\n\
              rest_listen = \"{meta_rest}\"\nmeta_store = \"local-file\"\n\
              data_dir = \"{}\"\n{}",
             root.join("meta").display(),
@@ -178,14 +180,14 @@ fn try_scenario(fs: &str, stalled_seed: bool) -> Result<(), String> {
     std::fs::write(
         &node_config,
         format!(
-            "id = \"node-a\"\nfs = \"{fs}\"\ngrpc_listen = \"{node_grpc}\"\n\
+            "id = \"{node_id}\"\nfs = \"{fs}\"\ngrpc_listen = \"{node_grpc}\"\n\
              rest_listen = \"{node_rest}\"\nmeta_endpoint = \"https://{meta_grpc}\"\n\
              peer_endpoint = \"https://{node_grpc}\"\ndata_mode = \"grpc\"\n\
              data_dir = \"{}\"\nuds_path = \"{}\"\n{mounts}{}\n\
              [dfs_peer_cache]\ndirectory = \"{}\"\ncapacity_bytes = 268435456\n",
             root.join("node").display(),
             root.join("n.sock").display(),
-            tls("node-a"),
+            tls("node"),
             peer_cache.display(),
         ),
     )
@@ -240,7 +242,8 @@ fn try_scenario(fs: &str, stalled_seed: bool) -> Result<(), String> {
         std::fs::write(dfs_mount.join("written"), vec![7_u8; 64 * 1024]).unwrap();
     }
     // Keep the upstream connection open without ever answering the manifest GET.
-    let _stalled_origin = registry.map(|listener| start_stalled_seed(node_rest, listener));
+    let _stalled_origin =
+        registry.map(|listener| start_stalled_seed(node_rest, listener, &node_id));
 
     let pid = node.0.id().to_string();
     let started = Instant::now();
@@ -269,7 +272,11 @@ fn try_scenario(fs: &str, stalled_seed: bool) -> Result<(), String> {
 
 const MANAGEMENT_TOKEN: &str = "test-only-nydus-management-token";
 
-fn start_stalled_seed(node_rest: SocketAddr, registry: TcpListener) -> std::net::TcpStream {
+fn start_stalled_seed(
+    node_rest: SocketAddr,
+    registry: TcpListener,
+    node_id: &str,
+) -> std::net::TcpStream {
     use std::io::{BufRead, BufReader};
 
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -290,7 +297,7 @@ fn start_stalled_seed(node_rest: SocketAddr, registry: TcpListener) -> std::net:
                 serde_json::json!({
                     "source": "lab",
                     "manifest_digest": format!("sha256:{}", "a".repeat(64)),
-                    "node_ids": ["node-a"],
+                    "node_ids": [node_id],
                     "request_id": "11111111-1111-4111-8111-111111111111",
                 })
                 .to_string(),
@@ -375,27 +382,37 @@ fn logs(root: &Path) -> String {
         .collect()
 }
 
-fn free_addresses() -> [SocketAddr; 4] {
+fn host_ipv4() -> Ipv4Addr {
+    let output = Command::new("hostname").arg("-I").output().unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter_map(|value| value.parse::<IpAddr>().ok())
+        .find_map(|ip| match ip {
+            IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+            _ => None,
+        })
+        .expect("shutdown order tests require a non-loopback IPv4 address")
+}
+
+fn free_addresses(ip: Ipv4Addr) -> [SocketAddr; 4] {
     // Held together so the four ports differ; released right before the children bind.
-    let listeners: [TcpListener; 4] =
-        std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let listeners: [TcpListener; 4] = std::array::from_fn(|_| TcpListener::bind((ip, 0)).unwrap());
     listeners.map(|listener| listener.local_addr().unwrap())
 }
 
-fn tls_section(root: &Path) -> impl Fn(&str) -> String + '_ {
+fn tls_section(root: &Path, peer_ip: Ipv4Addr) -> impl Fn(&str) -> String + '_ {
     move |name| {
         format!(
-            "tls_encryption_enabled = false\ntls_ca_certificate = \"{0}/ca.pem\"\n\
+            "auth_mode = \"mtls\"\ntls_encryption_enabled = true\ntls_ca_certificate = \"{0}/ca.pem\"\n\
              tls_identity_certificate = \"{0}/{name}.pem\"\n\
              tls_identity_private_key = \"{0}/{name}.key\"\n\
-             tls_server_name = \"localhost\"\n\
-             [trusted_node_certs]\nnode-a = \"{0}/node-a.pem\"\n",
-            root.display()
+             cluster_nodes = [\"{peer_ip}\"]\n",
+            root.display(),
         )
     }
 }
 
-fn generate_certificates(dir: &Path) {
+fn generate_certificates(dir: &Path, peer_ip: Ipv4Addr) {
     let openssl = |args: &[&str]| {
         let output = Command::new("openssl")
             .current_dir(dir)
@@ -416,15 +433,17 @@ fn generate_certificates(dir: &Path) {
     .unwrap();
     std::fs::write(
         dir.join("leaf.ext"),
-        "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n\
-         extendedKeyUsage=serverAuth,clientAuth\n",
+        format!(
+            "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost,IP:{peer_ip}\n\
+             extendedKeyUsage=serverAuth,clientAuth\n"
+        ),
     )
     .unwrap();
     openssl(&[
         "req", "-config", "ca.cnf", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
         "-keyout", "ca.key", "-out", "ca.pem",
     ]);
-    for (serial, name) in ["meta", "node-a"].into_iter().enumerate() {
+    for (serial, name) in ["meta", "node"].into_iter().enumerate() {
         let (key, csr, pem) = (
             format!("{name}.key"),
             format!("{name}.csr"),
