@@ -62,6 +62,9 @@ impl OwnerHixlReader {
     ) -> Result<Option<Arc<HomeSession>>> {
         if let Some(active) = current.as_ref() {
             let has_leases_or_tickets = Arc::strong_count(active) > 1;
+            // An authorization change does not reset the native lane or prove
+            // DMA completion. Leave the wire fenced; its slots may still replay
+            // cleanup on the original grant without freeing unknown DMA memory.
             if active.unresolved_io.load(Ordering::Acquire) {
                 return Err(lane_unavailable());
             }
@@ -70,8 +73,8 @@ impl OwnerHixlReader {
             {
                 return Ok(Some(active.clone()));
             }
-            // No Close while any slot or in-flight recovery still owns the grant.
-            // A generation change follows the same drain rule as other rotations.
+            // Recoverable poison and a change of Home authorization both
+            // require draining all slots and in-flight recovery before Close.
             if has_leases_or_tickets {
                 return Err(lane_unavailable());
             }
