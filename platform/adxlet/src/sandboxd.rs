@@ -1792,26 +1792,26 @@ impl Sandboxd {
 }
 
 fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::RuntimeFailure {
+    use adx_core::RuntimeFailureReason::{Exited, OomKilled, RuntimeStopped};
     let result = response.get_ref();
-    let oom = match response.metadata().get("sandboxd-exit-reason") {
-        Some(value) => value == "oom_killed",
-        None => {
-            result.message == "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)"
+    let (reason, message) = match response.metadata().get("sandboxd-exit-reason") {
+        Some(value) if value == "runtime_stopped" => (
+            RuntimeStopped,
+            "environment backend stopped before reporting the workload exit status",
+        ),
+        Some(value) if value == "oom_killed" => (OomKilled, "environment backend was OOM-killed"),
+        None if result.message
+            == "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)" =>
+        {
+            (OomKilled, "environment backend was OOM-killed")
         }
+        _ => (Exited, "environment backend exited"),
     };
     adx_core::RuntimeFailure {
         probe_failure: None,
-        reason: if oom {
-            adx_core::RuntimeFailureReason::OomKilled
-        } else {
-            adx_core::RuntimeFailureReason::Exited
-        },
+        reason,
         exit_code: Some(result.exit_code),
-        message: if oom {
-            "environment backend was OOM-killed".into()
-        } else {
-            "environment backend exited".into()
-        },
+        message: message.into(),
     }
 }
 

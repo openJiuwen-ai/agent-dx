@@ -56,7 +56,7 @@ contains an `EnvironmentFailure(reason="OomKilled", exit_code=..., message=...)`
 after the terminal state is committed. A failed direct invocation can raise
 `EnvironmentError` with `code="ENVIRONMENT_OOM"`, `retry="never"`, `outcome="terminal"`
 and `failure` details. A committed Failed record with another structured reason
-raises `ENVIRONMENT_FAILED` with the same terminal contract. These exceptions
+raises `ENVIRONMENT_FAILED` with the same terminal contract. A backend that stops before reporting the workload status yields `failure.reason="RuntimeStopped"` and preserves the backend code. These exceptions
 retain `request_id`, `operation_id`, `environment_id` and `first_error` (the first
 transport failure). An unavailable route known not to have accepted the operation
 raises `ENVIRONMENT_UNAVAILABLE` / `same_operation` / `not_started`. Otherwise,

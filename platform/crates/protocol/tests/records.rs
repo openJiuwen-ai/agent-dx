@@ -241,6 +241,12 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
     );
     let wire = control::EnvironmentRecord::try_from(r.clone()).unwrap();
     assert_eq!(EnvironmentRecord::try_from(wire.clone()).unwrap(), r);
+    let mut stopped = r.clone();
+    let failure = stopped.failure.as_mut().unwrap();
+    failure.reason = adx_core::RuntimeFailureReason::RuntimeStopped;
+    failure.message = "backend stopped".into();
+    let wire_stopped = control::EnvironmentRecord::try_from(stopped.clone()).unwrap();
+    assert_eq!(EnvironmentRecord::try_from(wire_stopped).unwrap(), stopped);
     let mut invalid = wire.clone();
     invalid.state = 0;
     assert!(EnvironmentRecord::try_from(invalid).is_err());

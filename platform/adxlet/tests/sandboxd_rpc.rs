@@ -1749,14 +1749,14 @@ async fn stateful_policy_keeps_execd_replies_independent_of_conntrack_generation
 
 #[tokio::test]
 async fn exited_backend_uses_wait_reason_before_deletion_and_not_exit_code_alone() {
-    use adx_core::RuntimeFailureReason::{Exited, OomKilled};
     let legacy = "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)";
     for (message, exit_reason, reason) in [
-        (legacy, None, OomKilled),
-        ("", None, Exited),
-        ("new wording", Some("oom_killed"), OomKilled),
-        (legacy, Some("exited"), Exited),
-        (legacy, Some("future"), Exited),
+        (legacy, None, "OomKilled"),
+        ("", None, "Exited"),
+        ("new wording", Some("oom_killed"), "OomKilled"),
+        (legacy, Some("exited"), "Exited"),
+        (legacy, Some("runtime_stopped"), "RuntimeStopped"),
+        (legacy, Some("future"), "Exited"),
     ] {
         let server = Server {
             exit_reason,
@@ -1778,7 +1778,7 @@ async fn exited_backend_uses_wait_reason_before_deletion_and_not_exit_code_alone
         let status = adapter.observe("i-1").await.unwrap();
         assert!(!status.running);
         let failure = status.failure.unwrap();
-        assert_eq!(failure.reason, reason);
+        assert_eq!(serde_json::to_value(failure.reason).unwrap(), reason);
         assert_eq!(failure.exit_code, Some(137));
         assert!(server
             .requests

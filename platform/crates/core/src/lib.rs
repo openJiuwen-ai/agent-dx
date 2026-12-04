@@ -381,6 +381,7 @@ pub struct RuntimeFailure {
 pub enum RuntimeFailureReason {
     OomKilled,
     Exited,
+    RuntimeStopped,
     Missing,
     ProbeFailed,
     DeadlineExceeded,
