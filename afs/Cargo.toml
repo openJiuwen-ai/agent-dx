@@ -67,6 +67,7 @@ etcd-client = { version = "=0.21.1", optional = true }
 
 # Meta 服务端 RPC 计数层（`meta/rpc_metrics.rs`）。
 tower = { version = "0.5", features = ["util"] }
+http-body = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7.12", optional = true }

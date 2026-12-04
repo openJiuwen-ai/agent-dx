@@ -231,7 +231,7 @@ impl RecentNames {
         self
     }
 
-    fn enabled(&self) -> bool {
+    pub(super) fn enabled(&self) -> bool {
         !self.entry_ttl.is_zero()
     }
 

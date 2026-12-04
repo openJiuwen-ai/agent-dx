@@ -142,6 +142,7 @@ const OWNER_HANDLE_REAP_MAX_PEERS: usize = 64;
 pub struct DistributedFs {
     identity: Arc<NodeIdentity>,
     inode_map: InodeMap,
+    attr_coalesce_window: Duration,
     versions: VersionCache,
     gc: GcCoordinator,
     writes: InodeWriteTable,
@@ -192,6 +193,11 @@ impl DistributedFs {
         self.read_engine.start_distributed_cache(services);
     }
 
+    pub(crate) fn with_attr_coalesce_window(mut self, window: Duration) -> Self {
+        self.attr_coalesce_window = window;
+        self
+    }
+
     pub fn new(
         namespace_id: NamespaceId,
         node_id: impl Into<String>,
@@ -208,6 +214,7 @@ impl DistributedFs {
             write_coordinator: WriteCoordinator::new(identity.clone(), meta.clone()),
             identity,
             inode_map: InodeMap::default(),
+            attr_coalesce_window: Duration::ZERO,
             versions: VersionCache::default(),
             gc: GcCoordinator::default(),
             writes: InodeWriteTable::default(),

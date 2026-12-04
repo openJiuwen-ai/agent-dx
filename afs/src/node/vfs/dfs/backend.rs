@@ -154,7 +154,14 @@ impl Backend for DistributedFs {
             {
                 let opened = snapshot.opened_inode.as_ref();
                 let (size, blocks) = self.inode_size_and_blocks(opened)?;
-                return Ok(attributes(opened, size, blocks));
+                // The descriptor pins bytes; the kernel can also use this reply for permissions.
+                let current =
+                    self.validate_inode(self.meta.get_inode(&snapshot.inode_id).inspect_err(
+                        |error| {
+                            self.invalidate_native_inode_views_on_error(&snapshot.inode_id, error);
+                        },
+                    )?)?;
+                return Ok(attributes(&current, size, blocks));
             }
             if let Some(remote) = self.remote_provider_visible_for_reads(&snapshot.inode_id)? {
                 return self
@@ -1213,7 +1220,7 @@ impl Backend for DistributedFs {
         afs_logging::info!("dfs.cow_range_committed";
             "source_inode" => source.inode_id.0,
             "source_version" => source_version.id.0,
-            "destination_inode" => destination.inode_id.0,
+            "destination_inode" => &destination.inode_id.0,
             "source_offset" => range.source_offset,
             "destination_offset" => range.destination_offset,
             "length" => length);
@@ -1608,7 +1615,7 @@ impl Backend for DistributedFs {
                 caller_id: self.identity.node_id.clone(),
                 operation_id: self.identity.operation_id("setxattr"),
                 caller: caller_context(ctx),
-                inode_id,
+                inode_id: inode_id.clone(),
                 expected_inode_revision: current.revision,
                 name: name.as_encoded_bytes().to_vec(),
                 value: value.to_vec(),
@@ -1628,7 +1635,7 @@ impl Backend for DistributedFs {
                 caller_id: self.identity.node_id.clone(),
                 operation_id: self.identity.operation_id("removexattr"),
                 caller: caller_context(ctx),
-                inode_id,
+                inode_id: inode_id.clone(),
                 expected_inode_revision: current.revision,
                 name: name.as_encoded_bytes().to_vec(),
             })?,

@@ -93,6 +93,7 @@ fn method_label(path: &str) -> &'static str {
 #[derive(Clone)]
 pub(crate) struct MetaRpcCountLayer {
     calls: afs_metrics::IntCounterVec,
+    duration: afs_metrics::HistogramVec,
 }
 
 impl MetaRpcCountLayer {
@@ -107,7 +108,12 @@ impl MetaRpcCountLayer {
             &["method"],
         )?;
         afs_metrics::register_collector(registry, &calls)?;
-        Ok(Self { calls })
+        let duration = crate::meta_call_metrics::register(
+            registry,
+            "afs_meta_rpc_duration_seconds",
+            "Meta service time from request acceptance through response body completion or cancellation.",
+        )?;
+        Ok(Self { calls, duration })
     }
 }
 
@@ -118,6 +124,7 @@ impl<S> Layer<S> for MetaRpcCountLayer {
         MetaRpcCountService {
             inner,
             calls: self.calls.clone(),
+            duration: self.duration.clone(),
         }
     }
 }
@@ -125,26 +132,69 @@ impl<S> Layer<S> for MetaRpcCountLayer {
 #[derive(Clone)]
 pub(crate) struct MetaRpcCountService<S> {
     inner: S,
+    duration: afs_metrics::HistogramVec,
     calls: afs_metrics::IntCounterVec,
 }
 
 impl<S, B> Service<Request<B>> for MetaRpcCountService<S>
 where
-    S: Service<Request<B>>,
+    S: Service<Request<B>, Response = tonic::codegen::http::Response<tonic::body::Body>>,
+    S::Future: Send + 'static,
 {
     type Response = S::Response;
     type Error = S::Error;
-    type Future = S::Future;
+    type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.inner.poll_ready(context)
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
-        self.calls
-            .with_label_values(&[method_label(request.uri().path())])
-            .inc();
-        self.inner.call(request)
+        let method = method_label(request.uri().path());
+        self.calls.with_label_values(&[method]).inc();
+        let timer = self.duration.with_label_values(&[method]).start_timer();
+        let future = self.inner.call(request);
+        Box::pin(async move {
+            let response = future.await?;
+            Ok(response.map(|inner| {
+                if http_body::Body::is_end_stream(&inner) {
+                    return inner;
+                }
+                tonic::body::Body::new(TimedBody {
+                    inner,
+                    timer: Some(timer),
+                })
+            }))
+        })
+    }
+}
+
+/// A cancelled stream records its sample when the response body is dropped.
+struct TimedBody {
+    inner: tonic::body::Body,
+    timer: Option<afs_metrics::HistogramTimer>,
+}
+
+impl http_body::Body for TimedBody {
+    type Data = <tonic::body::Body as http_body::Body>::Data;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(&frame, Poll::Ready(None | Some(Err(_)))) || self.inner.is_end_stream() {
+            self.timer.take();
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -184,7 +234,9 @@ mod tests {
         let registry = afs_metrics::Registry::new();
         let layer = MetaRpcCountLayer::register(&registry).unwrap();
         let mut service = layer.layer(tower::service_fn(|_request: Request<()>| async {
-            Ok::<_, std::convert::Infallible>(())
+            Ok::<_, std::convert::Infallible>(tonic::codegen::http::Response::new(
+                tonic::body::Body::empty(),
+            ))
         }));
         for path in [
             "/afs.meta.v1.DfsMeta/GetInode",
@@ -209,5 +261,40 @@ mod tests {
                 .get(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod duration_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn t9_meta_duration_counts_success_failure_and_cancellation() {
+        let registry = afs_metrics::Registry::new();
+        let layer = MetaRpcCountLayer::register(&registry).unwrap();
+        let mut service = layer.layer(tower::service_fn(|request: Request<u8>| async move {
+            match *request.body() {
+                0 => Ok(tonic::codegen::http::Response::new(
+                    tonic::body::Body::empty(),
+                )),
+                1 => Err(()),
+                _ => std::future::pending().await,
+            }
+        }));
+        let request = |outcome| {
+            Request::builder()
+                .uri("/afs.meta.v1.DfsMeta/GetInode")
+                .body(outcome)
+                .unwrap()
+        };
+        assert!(service.call(request(0)).await.is_ok());
+        assert!(service.call(request(1)).await.is_err());
+        let mut cancelled = Box::pin(service.call(request(2)));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        let metrics = afs_metrics::encode_text(&registry).unwrap();
+        assert!(metrics.lines().any(|line| line ==
+            r#"afs_meta_rpc_duration_seconds_count{method="afs.meta.v1.DfsMeta/GetInode"} 3"#),
+            "expected one duration sample per completed, failed or cancelled request");
     }
 }

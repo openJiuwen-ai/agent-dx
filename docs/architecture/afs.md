@@ -366,6 +366,8 @@ Meta 的 `GET /v1/store` 给出实体计数、历史水位与 GC 摘要（含 `g
 | 阶段 | 指标 | 进程 | 含义 |
 | --- | --- | --- | --- |
 | S1 | `afs_meta_rpc_requests_total{method}` | Meta | 按 gRPC 方法计数（结构成本） |
+| S1 | `afs_meta_rpc_duration_seconds{method}` | Meta | 从接收请求到响应体结束或取消的耗时 |
+| S1 | `afs_dfs_meta_call_seconds{method}` | DFS Node | 一次 Meta 调用的经过时间，包含通道等待与回复解码。两端的桶均覆盖 10 µs 至 1 s，失败与取消也计入 |
 | S1 | `afs_dfs_inode_lock_contended_total`、`afs_dfs_inode_lock_wait_nanoseconds_total` | Node | inode 写状态锁的等待次数与累计时长 |
 | S2（R55） | `afs_meta_dfs_gc_generation`、`_waiting_nodes`、`_pending_chunks`、`_generation_age_seconds`、`_dropped_nodes_total`、`_retired_references_total`（前缀 `afs_meta_dfs_gc`） | Meta | 当前代、等待节点、待删 chunk、等待时长、剔除节点与退休引用 |
 | S2（R59） | `afs_dfs_peer_read_events_total` 的 `suspect_copy_invalid`、`suspect_copy_not_confirmed` | Node | 持有方复核确认坏副本／未确认（后者持续增长说明链路有问题） |
@@ -1124,9 +1126,11 @@ flush、fsync及release仍为排他屏障，后续READ不能越过。OwnerFs、S
 官方fuser默认协商buffered异步READ；本次没有额外启用ASYNC_DIO，不能将并发单测
 外推为O_DIRECT单流或整体E2E提速。
 
+DFS 挂载启用 `default_permissions`。Linux 用同一种 GETATTR 查询文件状态和检查权限，每次查询都从 Meta 获取当前 inode 的权限位、所有者和组。已打开的只读句柄继续从钉住的版本计算长度和块数。`dfs_attr_coalesce_ms` 默认 0，可配置为 1 至 1000 毫秒以复用同一不可变布局的已分配块数。新版本使用自己的布局，本地脏写仍按当前写状态计算。
+
 DFS普通I/O沿用cached write-through，不启用writeback。内核目录项TTL（所有类型）与目录属性TTL由
 `dfs_kernel_cache_ttl_ms`决定（默认1000毫秒，0为不缓存），负查找不缓存；**普通文件、符号链接与特殊文件的
-属性不缓存**：不带文件句柄的stat只能按head版本回答，而每个打开的句柄读它打开时固定的版本，内核却按inode
+内核属性 TTL 为 0**：不带文件句柄的stat只能按head版本回答，而每个打开的句柄读它打开时固定的版本，内核却按inode
 共享一个`i_size`——缓存head长度会让固定版本句柄的READ短读、页缓存补零；属性不缓存时读路径会带句柄刷新
 长度（与不缓存时相同）。同一inode同一时间只有一个固定版本进入页缓存（`ActiveCachedViews`，版本不同的
 后来者走direct_io）；该版本有句柄打开期间，LOOKUP、GETATTR（带或不带句柄）、LINK与不改长度的SETATTR回复里的

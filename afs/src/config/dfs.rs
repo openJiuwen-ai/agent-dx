@@ -249,6 +249,7 @@ pub(super) struct DfsTuning {
     pub(super) dfs_scrub_start_delay_seconds: u64,
     pub(super) dfs_scrub_round_interval_seconds: u64,
     pub(super) dfs_kernel_cache_ttl_ms: u64,
+    pub(super) dfs_attr_coalesce_ms: u64,
 }
 
 pub(super) fn resolve_tuning(cli: &Cli, file: &FileConfig) -> Result<DfsTuning> {
@@ -399,6 +400,15 @@ pub(super) fn resolve_tuning(cli: &Cli, file: &FileConfig) -> Result<DfsTuning> 
     if !(1..=2_592_000).contains(&dfs_scrub_round_interval_seconds) {
         return Err(invalid("DFS scrub round interval must be 1..=2592000 s"));
     }
+    let dfs_attr_coalesce_ms = cli
+        .dfs_attr_coalesce_ms
+        .or(file.dfs_attr_coalesce_ms)
+        .unwrap_or(super::DEFAULT_DFS_ATTR_COALESCE_MS);
+    if dfs_attr_coalesce_ms > 1000 {
+        return Err(invalid(
+            "DFS attribute coalescing window must be 0..=1000 ms",
+        ));
+    }
     let dfs_kernel_cache_ttl_ms = cli
         .dfs_kernel_cache_ttl_ms
         .or(file.dfs_kernel_cache_ttl_ms)
@@ -427,6 +437,7 @@ pub(super) fn resolve_tuning(cli: &Cli, file: &FileConfig) -> Result<DfsTuning> 
         dfs_scrub_start_delay_seconds,
         dfs_scrub_round_interval_seconds,
         dfs_kernel_cache_ttl_ms,
+        dfs_attr_coalesce_ms,
     })
 }
 

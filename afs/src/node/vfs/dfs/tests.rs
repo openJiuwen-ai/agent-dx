@@ -1932,3 +1932,161 @@ mod view_references;
 mod write_pipeline_ops;
 mod write_semantics;
 mod write_state;
+
+#[test]
+fn t3_local_mutations_force_the_next_getattr_to_refresh() {
+    let (_temp, meta, fs) = test_fs();
+    let root = fs.root_inode();
+    let name = OsStr::new("file");
+    let inode = fs.lookup(&context(), root, name).unwrap().inode;
+    let writer = fs.open(&context(), inode, libc::O_RDWR).unwrap();
+    let warm = || {
+        fs.lookup(&context(), root, name).unwrap();
+        let before = meta.get_inode_call_count();
+        fs.getattr(&context(), inode, None).unwrap();
+        assert_eq!(
+            meta.get_inode_call_count(),
+            before + 1,
+            "warm lookup must still refresh permissions"
+        );
+    };
+    let refresh = || {
+        let before = meta.get_inode_call_count();
+        let attr = fs.getattr(&context(), inode, None).unwrap();
+        assert_eq!(
+            meta.get_inode_call_count(),
+            before + 1,
+            "local mutation must invalidate"
+        );
+        attr
+    };
+    warm();
+    fs.write(&context(), writer, 0, b"content").unwrap();
+    assert_eq!(refresh().size, 7);
+    warm();
+    fs.setattr(
+        &context(),
+        inode,
+        Some(writer),
+        &AttributeChange {
+            size: Some(3),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(refresh().size, 3);
+    warm();
+    fs.release(&context(), writer).unwrap();
+    assert_eq!(refresh().size, 3);
+    warm();
+    fs.setattr(
+        &context(),
+        inode,
+        None,
+        &AttributeChange {
+            mode: Some(0o600),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(refresh().mode & 0o777, 0o600);
+    warm();
+    fs.rename(
+        &context(),
+        root,
+        name,
+        root,
+        OsStr::new("moved"),
+        RenameFlags(0),
+    )
+    .unwrap();
+    refresh();
+    warm();
+    fs.unlink(&context(), root, OsStr::new("moved")).unwrap();
+    refresh();
+}
+
+#[test]
+fn t7_disabled_attribute_window_reaches_meta_on_every_getattr() {
+    let (_temp, meta, fs) = test_fs();
+    let fs = fs.with_attr_coalesce_window(Duration::ZERO);
+    let entry = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let before = meta.get_inode_call_count();
+    for uid in [51, 52] {
+        meta.inode.lock().unwrap().attributes.uid = uid;
+        assert_eq!(fs.getattr(&context(), entry.inode, None).unwrap().uid, uid);
+    }
+    assert_eq!(meta.get_inode_call_count() - before, 2);
+}
+
+#[test]
+fn directory_permission_ttl_does_not_gain_a_second_attribute_window() {
+    let (_temp, meta, fs) = test_fs();
+    let fs = fs
+        .with_open_name_check(Duration::from_secs(1), None)
+        .unwrap();
+    meta.inode.lock().unwrap().kind = InodeKind::Directory;
+    let dir = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("dir"))
+        .unwrap();
+    meta.inode.lock().unwrap().attributes.mode = libc::S_IFDIR | 0o700;
+    let before = meta.get_inode_call_count();
+    assert_eq!(
+        fs.getattr(&context(), dir.inode, None).unwrap().mode & 0o777,
+        0o700
+    );
+    assert_eq!(meta.get_inode_call_count() - before, 1);
+}
+
+fn chmod_by_peer(meta: &RecordingMeta, permission: u32) {
+    let mut inode = meta.inode.lock().unwrap();
+    inode.attributes.mode = inode.attributes.mode & !0o777 | permission;
+    inode.revision += 1;
+}
+
+/// P1 (!347), `dfs_kernel_cache_ttl_ms = 0` with a positive attribute window:
+/// the kernel asks for a directory's attributes on each search permission
+/// check, and nothing after the check returns to the Node to re-verify it.
+#[test]
+fn p1_directory_attributes_never_take_the_window_without_a_kernel_ttl() {
+    let (_temp, meta, fs) = test_fs();
+    {
+        let mut inode = meta.inode.lock().unwrap();
+        inode.kind = InodeKind::Directory;
+        inode.attributes.mode = libc::S_IFDIR | 0o755;
+    }
+    let dir = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("dir"))
+        .unwrap();
+    chmod_by_peer(&meta, 0o700);
+    let before = meta.get_inode_call_count();
+    assert_eq!(
+        fs.getattr(&context(), dir.inode, None).unwrap().mode & 0o777,
+        0o700
+    );
+    assert_eq!(meta.get_inode_call_count() - before, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn getattr_window_always_returns_the_current_authorization_fields() {
+    let (_temp, meta, fs) = test_fs();
+    let fs = fs.with_attr_coalesce_window(Duration::from_millis(1000));
+    let entry = fs
+        .lookup(&context(), fs.root_inode(), OsStr::new("file"))
+        .unwrap();
+    let before = meta.get_inode_call_count();
+    for (mode, uid, gid) in [(0o106440, 50, 60), (0o100600, 51, 61)] {
+        {
+            let mut inode = meta.inode.lock().unwrap();
+            inode.attributes.mode = mode;
+            inode.attributes.uid = uid;
+            inode.attributes.gid = gid;
+            inode.revision += 1;
+        }
+        let attr = fs.getattr(&context(), entry.inode, None).unwrap();
+        assert_eq!((attr.mode, attr.uid, attr.gid), (mode, uid, gid));
+    }
+    assert_eq!(meta.get_inode_call_count() - before, 2);
+}
