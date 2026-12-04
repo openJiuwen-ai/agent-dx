@@ -1011,6 +1011,11 @@ existing ten-second interval and caller deadline; the next wait interval can
 reconnect the shared watch. A watch outage never resubmits or kills the command,
 and HTTP registry errors retain their normal retry and failure semantics.
 
+Subscriptions on the shared watch initialize independently. A stalled environment
+handshake does not delay other environments' subscriptions or state notifications
+on that connection. Unsubscribing cancels pending initialization, and disconnecting
+releases the connection's pending and active subscriptions.
+
 
 ### Placement
 

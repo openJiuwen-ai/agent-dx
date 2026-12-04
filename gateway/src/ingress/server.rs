@@ -2061,6 +2061,7 @@ impl Ingress {
                             websocket,
                             identity.tenant_id,
                             identity.expires_at_unix,
+                            EXECD_COMMAND_PORT,
                         )
                         .await
                     {
@@ -2085,6 +2086,7 @@ impl Ingress {
         mut websocket: tokio_tungstenite::WebSocketStream<S>,
         tenant_id: String,
         expires_at_unix: Option<i64>,
+        command_port: u16,
     ) -> Result<(), BoxError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -2111,7 +2113,7 @@ impl Ingress {
             websocket.close(None).await?;
             return Ok(());
         }
-        let mut subscriptions: HashMap<(String, String), ExternalSubscription> = HashMap::new();
+        let mut subscriptions = ExternalSubscriptions::default();
         let mut version_negotiated = false;
         let expiry = expires_at_unix.map(|expires_at| {
             let remaining = expires_at.saturating_sub(
@@ -2175,26 +2177,18 @@ impl Ingress {
                             for command in message.commands {
                                 let key = (command.environment_id.clone(), command.command_id.clone());
                                 match message.op.as_str() {
-                                    "subscribe" if !subscriptions.contains_key(&key) => {
-                                        if subscriptions.len() >= self.command_watch_config.max_subscriptions_per_connection {
-                                            outbound_tx.send(WatchState::rejected(command, "command watch subscription limit reached".into())).await?;
+                                    "subscribe" if !subscriptions.entries.contains_key(&key) => {
+                                        // Pending initialization and cleanup retain admission slots.
+                                        if subscriptions.tasks.len() >= self.command_watch_config.max_subscriptions_per_connection {
+                                            let state = WatchState::rejected(command, "command watch subscription limit reached".into());
+                                            // This loop is also the outbound queue's only consumer.
+                                            websocket.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&state)?)).await?;
                                             continue;
                                         }
-                                        match self.subscribe_external_command(&tenant_id, &command, outbound_tx.clone()).await {
-                                            Ok(subscription) => {
-                                                self.command_watch_metrics.subscriptions.fetch_add(1, Ordering::Relaxed);
-                                                subscriptions.insert(key, subscription);
-                                            }
-                                            Err(error) => {
-                                                outbound_tx.send(WatchState::subscription_failure(command, error)).await?;
-                                            }
-                                        }
+                                        subscriptions.start(self.clone(), tenant_id.clone(), command, outbound_tx.clone(), command_port);
                                     }
                                     "unsubscribe" => {
-                                        if let Some(subscription) = subscriptions.remove(&key) {
-                                            subscription.stop().await;
-                                            self.command_watch_metrics.subscriptions.fetch_sub(1, Ordering::Relaxed);
-                                        }
+                                        subscriptions.cancel(&key);
                                     }
                                     "subscribe" => {}
                                     _ => return Err("unsupported command watch operation".into()),
@@ -2206,6 +2200,20 @@ impl Ingress {
                         }
                         tokio_tungstenite::tungstenite::Message::Close(_) => break,
                         _ => {}
+                    }
+                }
+                Some(completed) = subscriptions.tasks.join_next_with_id() => {
+                    let (id, (command, error)) = completed?;
+                    if subscriptions.finish(id, &command) {
+                        if let Some(error) = error {
+                            let state = WatchState::subscription_failure(command, error);
+                            let reconnect = state.status == "RECONNECT";
+                            websocket.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&state)?)).await?;
+                            if reconnect {
+                                websocket.close(None).await?;
+                                break;
+                            }
+                        }
                     }
                 }
                 Some(state) = outbound_rx.recv() => {
@@ -2236,12 +2244,6 @@ impl Ingress {
                 }
             }
         }
-        for (_, subscription) in subscriptions {
-            subscription.stop().await;
-            self.command_watch_metrics
-                .subscriptions
-                .fetch_sub(1, Ordering::Relaxed);
-        }
         Ok(())
     }
 
@@ -2249,12 +2251,12 @@ impl Ingress {
         &self,
         tenant_id: &str,
         command: &WatchCommandRef,
-        outbound: mpsc::Sender<WatchState>,
-    ) -> Result<ExternalSubscription, IngressOpenError> {
+        command_port: u16,
+    ) -> Result<HubSubscription, IngressOpenError> {
         let route = self
             .resolve_route(
                 &command.environment_id,
-                EXECD_COMMAND_PORT,
+                command_port,
                 AccessKind::Direct,
                 Uuid::new_v4().to_string(),
             )
@@ -2265,54 +2267,67 @@ impl Ingress {
                 .fetch_add(1, Ordering::Relaxed);
             return Err(error);
         }
-        let mut subscription = self
-            .command_watch
+        self.command_watch
             .subscribe(self, route, command.command_id.clone(), tenant_id)
             .await
-            .map_err(IngressOpenError::Connect)?;
-        let environment_id = command.environment_id.clone();
-        let command_id = command.command_id.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                match subscription.events.recv().await {
-                    Ok(state) if state.command_id == command_id => {
-                        let _ = outbound.send(state.with_environment(&environment_id)).await;
+            .map_err(IngressOpenError::Connect)
+    }
+
+    async fn run_external_command_subscription(
+        &self,
+        tenant_id: &str,
+        command: &WatchCommandRef,
+        outbound: mpsc::Sender<WatchState>,
+        mut cancelled: tokio::sync::oneshot::Receiver<()>,
+        command_port: u16,
+    ) -> Option<IngressOpenError> {
+        let subscription = tokio::select! {
+            biased;
+            _ = &mut cancelled => return None,
+            result = self.subscribe_external_command(tenant_id, command, command_port) => result,
+        };
+        let mut subscription = match subscription {
+            Ok(subscription) => subscription,
+            Err(error) => return Some(error),
+        };
+        let _active = AtomicMetricGuard::new(&self.command_watch_metrics.subscriptions);
+        loop {
+            let state = tokio::select! {
+                biased;
+                _ = &mut cancelled => break,
+                state = subscription.events.recv() => match state {
+                    Ok(state) if state.command_id == command.command_id => state,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_) | broadcast::error::RecvError::Closed) => {
+                        WatchState {
+                            op: "state",
+                            environment_id: String::new(),
+                            command_id: command.command_id.clone(),
+                            status: "RECONNECT".into(),
+                            state_version: 0,
+                            error: None,
+                        }
                     }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = outbound
-                            .send(WatchState {
-                                op: "state",
-                                environment_id: environment_id.clone(),
-                                command_id: command_id.clone(),
-                                status: "RECONNECT".into(),
-                                state_version: 0,
-                                error: None,
-                            })
-                            .await;
-                        break;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let _ = outbound
-                            .send(WatchState {
-                                op: "state",
-                                environment_id: environment_id.clone(),
-                                command_id: command_id.clone(),
-                                status: "RECONNECT".into(),
-                                state_version: 0,
-                                error: None,
-                            })
-                            .await;
-                        break;
-                    }
-                }
+                },
+            };
+            let reconnect = state.status == "RECONNECT";
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => break,
+                result = outbound.send(state.with_environment(&command.environment_id)) => {
+                    if result.is_err() { break; }
+                },
             }
-        });
-        Ok(ExternalSubscription {
-            control: subscription.control,
-            command_id: command.command_id.clone(),
-            task,
-        })
+            if reconnect {
+                break;
+            }
+        }
+        // Backpressure from this environment's cleanup must not stall the frontend.
+        let _ = subscription
+            .control
+            .send(HubControl::Remove(command.command_id.clone()))
+            .await;
+        None
     }
 
     async fn handle_connect(
@@ -3384,15 +3399,76 @@ impl Drop for AtomicMetricGuard<'_> {
 }
 
 struct ExternalSubscription {
-    control: mpsc::Sender<HubControl>,
-    command_id: String,
-    task: tokio::task::JoinHandle<()>,
+    task_id: tokio::task::Id,
+    cancel: tokio::sync::oneshot::Sender<()>,
 }
 
-impl ExternalSubscription {
-    async fn stop(self) {
-        self.task.abort();
-        let _ = self.control.send(HubControl::Remove(self.command_id)).await;
+#[derive(Default)]
+struct ExternalSubscriptions {
+    entries: HashMap<(String, String), ExternalSubscription>,
+    tasks: tokio::task::JoinSet<(WatchCommandRef, Option<IngressOpenError>)>,
+}
+
+impl ExternalSubscriptions {
+    fn start(
+        &mut self,
+        gateway: Arc<Ingress>,
+        tenant_id: String,
+        command: WatchCommandRef,
+        outbound: mpsc::Sender<WatchState>,
+        command_port: u16,
+    ) {
+        let key = (command.environment_id.clone(), command.command_id.clone());
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let task = self.tasks.spawn(async move {
+            let error = gateway
+                .run_external_command_subscription(
+                    &tenant_id,
+                    &command,
+                    outbound,
+                    cancelled,
+                    command_port,
+                )
+                .await;
+            (command, error)
+        });
+        self.entries.insert(
+            key,
+            ExternalSubscription {
+                task_id: task.id(),
+                cancel,
+            },
+        );
+    }
+
+    fn cancel(&mut self, key: &(String, String)) {
+        if let Some(subscription) = self.entries.remove(key) {
+            let _ = subscription.cancel.send(());
+        }
+    }
+
+    fn finish(&mut self, task_id: tokio::task::Id, command: &WatchCommandRef) -> bool {
+        let key = (command.environment_id.clone(), command.command_id.clone());
+        // A cancelled task may finish after this command was subscribed again.
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.task_id == task_id)
+        {
+            self.entries.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for ExternalSubscriptions {
+    fn drop(&mut self) {
+        // Dropping the senders cancels pending connects and active forwarding on
+        // every exit path. Let workers finish their downstream unsubscribe.
+        self.entries.clear();
+        self.tasks.detach_all();
     }
 }
 
@@ -4806,7 +4882,7 @@ mod command_watch_drain_tests {
         let gateway = Arc::clone(gateway);
         let task = tokio::spawn(async move {
             gateway
-                .run_external_command_watch(server, "tenant".into(), None)
+                .run_external_command_watch(server, "tenant".into(), None, EXECD_COMMAND_PORT)
                 .await
         });
         (frontend, task)

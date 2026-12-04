@@ -1137,6 +1137,8 @@ tenant-scoped Agent management action.
 
 后端 command-watch 连接按 Environment 复用并独立初始化。共享注册表的锁只用于查找和登记，不覆盖认证、网络建连、WebSocket 握手或控制队列等待；一个 Environment 的后端阻塞不会阻止其他 Environment 建立订阅。同一 Environment 的并发订阅共享一次建连，失败或取消的初始化允许后续重试。
 
+同一条客户端 WebSocket 内的命令订阅也独立推进：一个 Environment 的建连或握手等待不会堵住其他 Environment 的订阅和状态通知，Ping、退订与连接 drain 继续处理。退订会取消尚未完成的初始化；连接退出会取消该连接的全部订阅，并释放已建立的下游订阅引用。正在初始化、已建立和正在清理的订阅任务共同受现有单连接订阅数量上限约束；重复订阅同一命令不会额外占用名额。
+
 
 ### Explicit HTTP E2B deployments
 
