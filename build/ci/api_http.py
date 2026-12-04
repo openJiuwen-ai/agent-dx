@@ -3,13 +3,17 @@
 
 import base64
 import json
+import logging
 import os
 import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+logging.basicConfig(level=logging.INFO, format='%(message)s', stream=sys.stdout)
 
 endpoint = os.environ['ADX_TEST_API_ENDPOINT']
 context = ssl.create_default_context(cafile=str(Path(os.environ['ADX_TEST_TLS_DIR']) / 'ca.pem'))
@@ -90,7 +94,7 @@ code, body = call(
 )
 if not (code == 404):
     raise AssertionError((code, body))
-print(('Public HTTPS create, credential/tenant checks, deletion and retired-instance absence'))
+logging.info(('Public HTTPS create, credential/tenant checks, deletion and retired-instance absence'))
 
 # Real HTTPS -> authenticated API Server -> mTLS Coordinator -> Redis key lifecycle.
 admin = 'd' * 40
@@ -128,7 +132,7 @@ for _ in range(40):
     time.sleep(0.05)
 else:
     raise AssertionError(('resumed node did not reopen admission', code, resumed))
-print('Scheduler resource alias, admin queue query and persistent node pause/resume passed')
+logging.info('Scheduler resource alias, admin queue query and persistent node pause/resume passed')
 
 code, _ = call('POST', '/api/admin/v1/keys', {'tenantId': 'managed'})
 if not (code == 403):
@@ -164,7 +168,7 @@ else:
 code, _ = call('POST', '/api/admin/v1/keys', {'tenantId': 'managed', 'expiresAtUnixSeconds': 1}, key=admin)
 if not (code == 400):
     raise AssertionError(code)
-print(
+logging.info(
     (
         'Public HTTPS tenant key creation, admin-only listing/revocat'
         'ion, repeated revoke, cache expiry and invalid expiry passed'
@@ -225,7 +229,7 @@ code, body = call(
 )
 if not (code == 400):
     raise AssertionError((code, body))
-print(('Public HTTPS peer OR, labels, weighted anti-affinity, ordered node preferences and validation passed'))
+logging.info(('Public HTTPS peer OR, labels, weighted anti-affinity, ordered node preferences and validation passed'))
 
 # JSON and SSE share the same HTTP compatibility contract, including replay.
 request_id = 'http-replay-fixed'
@@ -238,14 +242,19 @@ for _ in range(2):
     created.append(json.loads(base64.b64decode(value['data']))['environmentId'])
 if not (created[0] == created[1]):
     raise AssertionError()
-code, _ = call(
+# Request identity resolves its original Env even if valid retry arguments differ.
+# It must not create the newly requested name or rewrite the original lifetime.
+code, value = call(
     'POST',
     '/api/environment/v1/environments',
     dict(request, name='changed'),
     extra={'X-Request-Id': request_id},
 )
-if not (code == 409):
-    raise AssertionError(code)
+if not (code == 200):
+    raise AssertionError((code, value))
+replayed = json.loads(base64.b64decode(value['data']))
+if not (replayed['environmentId'] == created[0] and replayed['requestId'] == request_id):
+    raise AssertionError(replayed)
 code, value = call('POST', '/api/environment/v1/environments', request, extra={'X-Request-Id': 'another-request'})
 if not (code == 200):
     raise AssertionError((code, value))
@@ -284,7 +293,7 @@ if not (identity == 't-http-old-path'):
     raise AssertionError()
 if not (call('DELETE', '/api/environment/' + identity)[0] == 200):
     raise AssertionError()
-print('HTTP request replay/conflict, named duplicate rejection, SSE and legacy path response passed')
+logging.info('HTTP identity replay, named reuse, SSE and legacy path response passed')
 
 # Real HTTPS lifecycle round trips with local checkpoint bytes and Redis metadata.
 identity = create_placement('http-lifecycle')
@@ -354,7 +363,7 @@ if not (
     == 200
 ):
     raise AssertionError()
-print(('HTTPS pause/resume retries, snapshot create/get/list/delete, tenant isolation and clone passed'))
+logging.info(('HTTPS pause/resume retries, snapshot create/get/list/delete, tenant isolation and clone passed'))
 
 # Agent streaming remains an upper-layer service, reached through the API boundary.
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -428,7 +437,7 @@ try:
         if method == 'POST':
             if not (json.loads(value['body']) == {'input': 'unchanged'}):
                 raise AssertionError(value)
-    print('Nine Agent routes: chunked forwarding, verified tenant, method/query/body preservation passed')
+    logging.info('Nine Agent routes: chunked forwarding, verified tenant, method/query/body preservation passed')
 finally:
     server.shutdown()
     server.server_close()
@@ -440,15 +449,31 @@ identity = create_placement('http space+percent%')
 code, value = call('DELETE', '/api/environment/' + quote(identity, safe=''))
 if not (code == 200):
     raise AssertionError((code, value))
-print('Escaped instance ID deletion passed')
+logging.info('Escaped instance ID deletion passed')
 
 # Exercise the public wire protocols against the real Coordinator/Redis fixture.
 import uuid
 
-code, baseline = call('GET', '/api/environment/v1/resources')
-if code != 200:
-    raise AssertionError((code, baseline))
-workers = baseline['items']
+# This endpoint reads the subscribed Node view. A confirmed DELETE can precede
+# its capacity notification, so require convergence before capturing the baseline.
+# A persistent leak still fails instead of being accepted as a smaller baseline.
+settled_by = time.monotonic() + 3
+while True:
+    code, baseline = call('GET', '/api/environment/v1/resources')
+    if code != 200:
+        raise AssertionError((code, baseline))
+    workers = baseline['items']
+    idle = bool(workers)
+    for worker in workers:
+        capacity = worker['capacity']
+        if capacity['CPU'] <= 0 or capacity['Memory'] <= 0 or worker['allocatable'] != capacity:
+            idle = False
+            break
+    if idle:
+        break
+    if time.monotonic() >= settled_by:
+        raise AssertionError(('resource view did not converge after confirmed deletions', baseline))
+    time.sleep(0.02)
 max_cpu = max(worker['capacity']['CPU'] for worker in workers)
 max_memory = max(worker['capacity']['Memory'] for worker in workers)
 for resource, reason in [('cpu', 'insufficient_cpu'), ('memory', 'insufficient_memory')]:
@@ -504,4 +529,7 @@ if code != 200 or after != baseline:
 code, queue = call('GET', '/global-scheduler/scheduling_queue', key=admin)
 if code != 200 or queue != {'count': 0, 'instanceInfos': []}:
     raise AssertionError((code, queue))
-print('Raw JSON/SSE CPU and memory non-fit: bounded wait, diagnosis, known cancellation and resource baseline passed')
+logging.info(
+    'Raw JSON/SSE CPU and memory non-fit: bounded wait, diagnosis, '
+    'known cancellation and resource baseline passed'
+)

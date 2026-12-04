@@ -117,7 +117,22 @@ impl Session {
             command.arg(0);
         }
         let mut committed = inventory.take();
-        match self.store.query::<u64>(command).await {
+        let header_write = if header.is_some() {
+            Some(
+                self.store
+                    .publication_write(self.epoch, vec![HEADER.into()])
+                    .await,
+            )
+        } else {
+            None
+        };
+        let outcome = self.store.query::<u64>(command).await;
+        if outcome.is_ok() {
+            if let Some(write) = header_write {
+                write.finish(false, vec![]);
+            }
+        }
+        match outcome {
             Ok(1) => {
                 if let Some(inventory) = committed.as_mut() {
                     inventory.snapshots.insert(id.into(), next.clone());

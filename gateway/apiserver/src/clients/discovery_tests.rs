@@ -116,8 +116,9 @@ impl Fixture {
         tokio::time::timeout(Duration::from_secs(1), async {
             while clients
                 .environments
-                .lock()
+                .read()
                 .await
+                .unwrap()
                 .get("absent")
                 .unwrap_err()
                 .code()
@@ -140,7 +141,11 @@ impl Fixture {
     async fn expire_endpoint(&self) {
         // Force the same endpoint-cache miss as an idle request, without a real
         // sleep that would let the background watcher warm discovery first.
-        *self.clients.endpoint.lock().await = Cache::new(1);
+        self.clients
+            .endpoint
+            .with(|cache| *cache = Cache::new(1))
+            .await
+            .unwrap();
     }
 
     async fn request(&self, key: &str) -> hyper::Response<Vec<u8>> {

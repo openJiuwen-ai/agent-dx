@@ -120,77 +120,125 @@ fn checkpoint_placement(
 
 impl CoordinatorRpc {
     pub async fn recover_environments(&self) -> Result<usize> {
+        let view = self.0.lifecycle.recovery_view()?;
+        if !view.healthy {
+            return Err(Error::Unavailable("Coordinator recovery pending".into()));
+        }
+        let session = self.0.session.clone();
+        let coordinator_epoch = view.epoch;
+        let recovery_generation = view.generation;
+        if session.epoch() != coordinator_epoch {
+            return Err(Error::Conflict);
+        }
+        let upgrade = session.upgrade_task().await?;
+        let upgrade_owned = |id: &str| {
+            upgrade.as_ref().is_some_and(|task| {
+                task.active()
+                    && task
+                        .operations
+                        .values()
+                        .any(|op| op.environment_id == id && !op.settled())
+            })
+        };
+        let now = now()?;
+        let candidates = self
+            .maintenance_candidates(
+                maintenance::Cursor::RecoveryAdmission,
+                coordinator_epoch,
+                recovery_generation,
+                |record| !upgrade_owned(&record.spec.id) && record.recovery_point(now).is_some(),
+            )
+            .await?;
         let mut blocked = None;
-        let (work, coordinator_epoch) = {
-            let mut state = self.0.state.lock().await;
-            state.healthy()?;
-            let coordinator_epoch = state.session.epoch();
-            let now = now()?;
-            let upgrade = state.session.upgrade_task().await?;
-            let upgrade_owned = |id: &str| {
-                upgrade.as_ref().is_some_and(|task| {
-                    task.active()
-                        && task
-                            .operations
-                            .values()
-                            .any(|op| op.environment_id == id && !op.settled())
-                })
+        for stored in candidates {
+            let point = stored.recovery_point(now).ok_or(Error::Conflict)?;
+            let point = session.ordinary_recovery_point(&stored.spec, point);
+            let spec = match checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None) {
+                Ok(spec) => spec,
+                Err(error @ Error::Invalid(_)) => {
+                    blocked.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
-            // v2 extension point — pressure evacuation trigger. The filter
-            // below enumerates failure recovery only (invalidated && Failed
-            // via recovery_point). Pressure evacuation adds a second
-            // predicate over the same execution path (constraint injection,
-            // submit_recovery, reserve_recovery CAS, recover_environment
-            // RPC — all unchanged):
-            //   assignment.node_id in nodes whose live report sets
-            //     pressure_disposition == NODE_PRESSURE_DISPOSITION_RELOCATION
-            //   && state == Paused && !resources_held
-            //   && checkpoint.artifact.storage != "local" && !checkpoint.expired(now)
-            // v1: the coordinator never reads RegisterNodeRequest.pressure_disposition.
-            let candidates: Vec<_> = state
-                .environments
-                .values()
-                .filter(|i| !upgrade_owned(&i.spec.id) && i.recovery_point(now).is_some())
-                .cloned()
-                .collect();
-            for stored in candidates {
-                let domains = self.volume_domains(&state)?;
-                state.prepare_volumes(&stored.spec, &domains).await?;
-                let point = stored.recovery_point(now).ok_or(Error::Conflict)?;
-                let point = state.session.ordinary_recovery_point(&stored.spec, point);
-                let spec =
-                    match checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None) {
-                        Ok(spec) => spec,
-                        Err(error @ Error::Invalid(_)) => {
-                            adx_observability::warn!(environment_id=%stored.spec.id, error=%error,
-                            "checkpoint recovery admission blocked");
-                            blocked.get_or_insert(error);
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                state.scheduler.submit_recovery(spec)?;
-            }
-            // Each ShardScheduler round already has its own attempt/time budget.
-            for _ in 0..state.scheduler.shards.len() {
-                if state.drive().await? {
-                    self.0.changed.notify_waiters();
+            let publication = self
+                .create_guard(format!("publication:{}", stored.spec.id))
+                .await;
+            {
+                let state = self.0.state.lock().await;
+                state.healthy()?;
+                if state.session.epoch() != coordinator_epoch
+                    || state.recovery_generation != recovery_generation
+                    || !state
+                        .lifecycle
+                        .environments
+                        .get(&stored.spec.id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &stored))
+                {
+                    continue;
                 }
             }
-            let cursor = state.recovery_cursor.clone().unwrap_or_default();
-            let work: Vec<_> = state
-                .environments
-                .values()
-                .filter(|i| i.spec.id > cursor)
-                .chain(state.environments.values().filter(|i| i.spec.id <= cursor))
-                .filter(|i| {
-                    !upgrade_owned(&i.spec.id)
-                        && !i.invalidated
-                        && i.recovery.as_ref().is_some_and(|r| r.pending)
-                })
-                .filter_map(|i| {
-                    let node = state.nodes.get(&i.assignment.node_id)?;
-                    let live = state.live.get(&i.assignment.node_id)?;
+            let volumes = if crate::storage::has_volumes(&stored.spec) {
+                Some(
+                    self.prepare_volumes_locked(&stored.spec, &publication)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let mut state = self.0.state.lock().await;
+            state.healthy()?;
+            if state.session.epoch() != coordinator_epoch
+                || state.recovery_generation != recovery_generation
+                || !state
+                    .lifecycle
+                    .environments
+                    .get(&stored.spec.id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &stored))
+            {
+                continue;
+            }
+            if let Some(evidence) = volumes {
+                evidence.validate(&state)?;
+            }
+            state.scheduler.submit_recovery(spec)?;
+        }
+        let rounds = { self.0.state.lock().await.scheduler.shards.len() };
+        for _ in 0..rounds {
+            self.drive_scheduling().await?;
+        }
+        let candidates = self
+            .maintenance_candidates(
+                maintenance::Cursor::RecoveryExecution,
+                coordinator_epoch,
+                recovery_generation,
+                |record| {
+                    !upgrade_owned(&record.spec.id)
+                        && !record.invalidated
+                        && record
+                            .recovery
+                            .as_ref()
+                            .is_some_and(|recovery| recovery.pending)
+                },
+            )
+            .await?;
+        let work = {
+            let state = self.0.state.lock().await;
+            state.healthy()?;
+            if state.session.epoch() != coordinator_epoch
+                || state.recovery_generation != recovery_generation
+            {
+                return Err(Error::Conflict);
+            }
+            candidates
+                .into_iter()
+                .filter_map(|record| {
+                    let current = state.lifecycle.environments.get(&record.spec.id)?;
+                    if !Arc::ptr_eq(&current, &record) {
+                        return None;
+                    }
+                    let node = state.nodes.get(&record.assignment.node_id)?;
+                    let live = state.live.get(&record.assignment.node_id)?;
                     if !live.inspected
                         || live.report.reconciling
                         || live.expired
@@ -200,16 +248,14 @@ impl CoordinatorRpc {
                     }
                     Some((
                         node.clone(),
-                        i.result.clone()?,
-                        i.resume
+                        record.result.clone()?,
+                        record
+                            .resume
                             .as_ref()
                             .and_then(|intent| intent.run_timeout_seconds),
                     ))
                 })
-                .take(16)
-                .collect();
-            state.recovery_cursor = work.last().map(|(_, record, _)| record.spec.id.clone());
-            (work, coordinator_epoch)
+                .collect::<Vec<_>>()
         };
         let results = stream::iter(work.into_iter().map(|(node, record, timeout)| {
             self.recover_record(
@@ -224,7 +270,7 @@ impl CoordinatorRpc {
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
-        let completed = results.iter().filter(|r| r.is_ok()).count();
+        let completed = results.iter().filter(|result| result.is_ok()).count();
         if let Some(error) = results.into_iter().find_map(Result::err).or(blocked) {
             return Err(error);
         }
@@ -592,7 +638,9 @@ mod tests {
                 state.invalidate_node("source").await.unwrap();
             }
             for _ in 0..state.scheduler.shards.len() {
-                state.drive().await.unwrap();
+                state.drive().await.unwrap_or_else(|error| {
+                    panic!("planned transfer resume={resume}, fault={fault}: {error:?}")
+                });
             }
             let current = session.get("move").await.unwrap();
             if fault == "none" {
@@ -775,6 +823,7 @@ mod tests {
                     last_seen: tokio::time::Instant::now(),
                     inspected: false,
                     report: pb::RegisterNodeRequest::default(),
+                    create_channel: Default::default(),
                 },
             );
         }

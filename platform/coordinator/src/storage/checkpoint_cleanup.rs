@@ -67,15 +67,20 @@ impl Session {
                     .cloned(),
             );
         }
+        if artifacts.is_empty() {
+            return Ok(None);
+        }
         // Shared artifacts already registered by normal lifecycle publication are
         // reclaimed by the existing registry/GC, including refs and execution holds.
-        let registered = self.shared_artifacts().await?;
-        artifacts.retain(|artifact| {
-            artifact.storage == "local"
-                || !registered
-                    .iter()
-                    .any(|registered| registered.aliases(artifact))
-        });
+        if artifacts.iter().any(|artifact| artifact.storage != "local") {
+            let registered = self.shared_artifacts().await?;
+            artifacts.retain(|artifact| {
+                artifact.storage == "local"
+                    || !registered
+                        .iter()
+                        .any(|registered| registered.aliases(artifact))
+            });
+        }
         let artifacts = normalized_artifacts(&artifacts);
         if artifacts.is_empty() {
             return Ok(None);
@@ -161,7 +166,14 @@ impl Session {
                 .arg(encode(&header)?)
                 .arg(task.id())
                 .arg(encode(task)?);
-            match self.store.query::<u8>(command).await? {
+            let write = self
+                .store
+                .publication_write(self.epoch, vec![HEADER.into()])
+                .await;
+            let outcome = self.store.query::<u8>(command).await?;
+            // The lifecycle directory is unchanged; only release the header fence.
+            write.finish(false, vec![]);
+            match outcome {
                 1 => return Ok(()),
                 2 => return Err(Error::Conflict),
                 _ => (),

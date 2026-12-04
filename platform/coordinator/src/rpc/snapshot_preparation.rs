@@ -1070,7 +1070,7 @@ impl SnapshotPreparationService for CoordinatorRpc {
                 .collect();
             {
                 let state = self.0.state.lock().await;
-                if state.environments.values().any(|stored| {
+                if state.lifecycle.environments.values().any(|stored| {
                     stored
                         .spec
                         .snapshot_id

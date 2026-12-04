@@ -10,6 +10,7 @@ impl State {
             return Ok(false);
         };
         if self
+            .lifecycle
             .environments
             .values()
             .any(|e| e.assignment.node_id == id)
@@ -23,7 +24,7 @@ impl State {
             return Ok(false);
         }
         let session_id = session.id.clone();
-        self.needs_recovery = true;
+        self.set_recovery(true);
         let retired = self
             .session
             .retire_expired_node(id, &session_id, now, retention)
@@ -33,8 +34,9 @@ impl State {
             self.nodes.remove(id);
             self.live.remove(id);
             self.recovering.remove(id);
+            self.metrics.remove_node(id);
         }
-        self.needs_recovery = false;
+        self.set_recovery(false);
         Ok(retired)
     }
 }
@@ -64,9 +66,10 @@ impl CoordinatorRpc {
         }
         // Scan Environment references once, rather than once per offline node.
         let referenced: BTreeSet<_> = state
+            .lifecycle
             .environments
             .values()
-            .map(|e| e.assignment.node_id.as_str())
+            .map(|e| e.assignment.node_id.clone())
             .collect();
         let candidates: Vec<_> = eligible
             .into_iter()

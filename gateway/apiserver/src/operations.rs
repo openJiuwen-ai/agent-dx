@@ -153,15 +153,23 @@ impl Operations {
         } else {
             None
         };
-        self.execute_inner(
+        // Keep the large lifecycle future out of the by-value tracing wrappers
+        // and the caller's polling frame. It remains in this task for cancellation.
+        let operation = Box::pin(self.execute_inner(
             kind,
             id,
             request_id,
             OperationInput { body, network },
             caller,
             None,
-        )
-        .await
+        ));
+        if kind == Kind::Delete {
+            let trace = trace::Trace::child("apiserver.delete_operation");
+            trace.attribute("environment.id", id.to_owned());
+            trace.run_result(operation).await
+        } else {
+            operation.await
+        }
     }
 
     /// Update a typed policy only if a fresh lookup still has `required_revision`.
@@ -237,13 +245,17 @@ impl Operations {
         let clients = &self.clients;
         // Workload checkpoint acknowledges publication before the directory watch
         // necessarily catches up. Reload must start from the committed revision.
-        let mut owner = clients
-            .owner(
-                id,
-                caller,
-                matches!(kind, Kind::Stop | Kind::Reload) || required_revision.is_some(),
-            )
-            .await?;
+        let mut owner = if kind == Kind::Delete {
+            Box::pin(clients.delete_owner(id, caller)).await?
+        } else {
+            clients
+                .owner(
+                    id,
+                    caller,
+                    matches!(kind, Kind::Stop | Kind::Reload) || required_revision.is_some(),
+                )
+                .await?
+        };
         if kind == Kind::Delete
             && owner
                 .record
@@ -270,7 +282,9 @@ impl Operations {
                 }
                 Err(error) if error.code() == Code::NotFound => return Ok(Value::Null),
                 Err(error) if error.code() == Code::FailedPrecondition => {
-                    owner = clients.owner(id, caller, true).await?;
+                    owner = trace::Trace::child("apiserver.delete_owner_refresh")
+                        .run_result(clients.owner(id, caller, true))
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -563,7 +577,14 @@ impl Operations {
                         updated.creation_generation = previous.creation_generation;
                     }
                     owner.record = record;
-                    clients.put_owner(owner).await?;
+                    let update = clients.put_owner(owner);
+                    if kind == Kind::Delete {
+                        trace::Trace::child("apiserver.delete_directory_update")
+                            .run_result(update)
+                            .await?;
+                    } else {
+                        update.await?;
+                    }
                     self.forget_pending(key.as_ref()).await;
                     return Ok(value);
                 }
@@ -582,7 +603,14 @@ impl Operations {
                     if attempt == 1 {
                         return Err(error);
                     }
-                    owner = clients.owner(id, caller, true).await?;
+                    let lookup = clients.owner(id, caller, true);
+                    owner = if kind == Kind::Delete {
+                        trace::Trace::child("apiserver.delete_owner_refresh")
+                            .run_result(lookup)
+                            .await?
+                    } else {
+                        lookup.await?
+                    };
                     if owner
                         .record
                         .as_ref()

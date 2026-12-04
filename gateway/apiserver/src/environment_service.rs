@@ -7,6 +7,7 @@ use crate::{
     ownership::Cache,
     workspace_affinity,
 };
+use adx_observability::trace;
 use adx_protocol::control as pb;
 use adx_transport::deadline::Deadline;
 use serde_json::{json, Value};
@@ -18,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
+
 use tonic::{Code, Status};
 
 type CreateKey = (String, String);
@@ -157,7 +159,9 @@ impl EnvironmentService {
     }
 
     pub fn metrics(&self) -> String {
-        self.creation_metrics.render()
+        let mut output = self.creation_metrics.render();
+        output.push_str(&self.clients.environment_directory_metrics());
+        output
     }
 
     /// Embedded Activator operations currently executing (see the field
@@ -380,7 +384,13 @@ impl EnvironmentService {
         let environment_id = spec.id.clone();
         let mut attempt = self.creation_metrics.attempt();
         let result = trace
-            .scope_result(self.create_inner(spec, input, request_id, caller, &mut attempt))
+            .scope_result(Box::pin(self.create_inner(
+                spec,
+                input,
+                request_id,
+                caller,
+                &mut attempt,
+            )))
             .await;
         attempt.finish(&result);
         outcome_guard.finish(attempt.outcome());
@@ -555,7 +565,10 @@ impl EnvironmentService {
         });
         #[cfg(test)]
         self.cleanup_started[0].notify_one();
-        self.names.lock().await.remove(&operation.spec.id);
+        {
+            let mut names = self.names.lock().await;
+            names.remove(&operation.spec.id);
+        }
         self.finish_create(&create_key, &mut operation, &result)
             .await;
         result
@@ -598,7 +611,13 @@ impl EnvironmentService {
         let expected_assignment = &mut operation.assignment;
         // A pending retry bypasses a potentially stale subscription. Absence
         // still retries the same identity through atomic ownership, never a new ID.
-        match self.clients.owner(&spec.id, caller, retry_pending).await {
+        let (owner, seed_fence) = trace::Trace::child("apiserver.create.owner_lookup")
+            .run(
+                self.clients
+                    .create_owner_before_dispatch(&spec.id, caller, retry_pending),
+            )
+            .await;
+        match owner {
             Ok(owner) => {
                 let record = owner
                     .record
@@ -651,6 +670,12 @@ impl EnvironmentService {
         if result.durability != pb::Durability::Published as i32 {
             return Err(Status::unavailable("create is not durably confirmed"));
         }
+        let allow_seed = source == "central"
+            && !retry_pending
+            && record
+                .spec
+                .as_ref()
+                .is_some_and(|value| value.id == spec.id);
         let source = if retry_pending { "replay" } else { source };
         write_create_target(&record, source);
         write_retry_result_attributes(&result);
@@ -659,6 +684,25 @@ impl EnvironmentService {
         // This bit comes from the node's creation result, never requestId echo
         // or a pre-create existence query. Cached retries retain the same bit.
         response["newlyCreated"] = Value::Bool(result.newly_created);
+
+        let seed = seed_fence
+            .zip(result.directory_seed.as_ref())
+            .filter(|_| allow_seed);
+        let seeded = match seed {
+            Some((fence, seed)) => {
+                trace::Trace::child("apiserver.create.seed_directory")
+                    .run_result(self.clients.seed_create_owner(&record, seed, fence))
+                    .await?
+            }
+            None => false,
+        };
+        if seeded {
+            adx_observability::trace::attribute("create.owner_from_result", "true".into());
+            if result.newly_created {
+                attempt.successful_create(attempt.elapsed());
+            }
+            return Ok(response);
+        }
 
         // Node-local success seeds the versioned in-memory directory from the
         // trusted node result. Central fallback and startup races use one
@@ -833,7 +877,7 @@ fn write_retry_status_attributes(status: &Status) {
     }
 }
 
-fn owner_covers_create(
+pub(super) fn owner_covers_create(
     owner: &pb::GetEnvironmentResponse,
     created: &pb::EnvironmentRecord,
 ) -> Result<bool, Status> {
