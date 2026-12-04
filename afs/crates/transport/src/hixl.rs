@@ -1170,33 +1170,40 @@ impl<B: NativeBackend> RuntimeCore<B> {
 
     fn release_receives(&mut self, slots: &[usize]) -> Result<(), HixlError> {
         self.ensure_running(HixlPhase::CompleteRead)?;
-        let pinned = slots.iter().all(|&slot_id| {
-            self.receives
-                .get(slot_id)
-                .is_some_and(|slot| slot.state == SlotState::Active)
-        });
-        if !pinned {
+        let mut seen = HashSet::new();
+        if slots.is_empty()
+            || !slots.iter().all(|&id| {
+                self.receives
+                    .get(id)
+                    .is_some_and(|slot| slot.state == SlotState::Active)
+                    && seen.insert(id)
+            })
+        {
             return Err(HixlError::new(
                 HixlPhase::CompleteRead,
                 HixlErrorKind::InvalidArgument,
                 None,
-                "receive slot is not pinned",
+                "expected distinct pinned receive slots",
             ));
         }
-        let slot_ids = slots
-            .iter()
-            .map(|&slot_id| slot_id as u64)
-            .collect::<Vec<_>>();
-        if let Err(error) = self.backend.release_receives(&slot_ids) {
-            self.quarantine_receives(slots);
-            return Err(HixlError::new(
-                HixlPhase::CompleteRead,
-                HixlErrorKind::EnginePoisoned,
-                error.status,
-                error.message,
-            ));
+        // Several completed reads may be returned together. Acknowledge each
+        // native batch before reusing its slots; never quarantine a freed batch.
+        let mut remaining = slots;
+        while !remaining.is_empty() {
+            let (batch, rest) = remaining.split_at(remaining.len().min(MAX_BATCH_WINDOWS));
+            let ids = batch.iter().map(|&id| id as u64).collect::<Vec<_>>();
+            if let Err(error) = self.backend.release_receives(&ids) {
+                self.quarantine_receives(remaining);
+                return Err(HixlError::new(
+                    HixlPhase::CompleteRead,
+                    HixlErrorKind::EnginePoisoned,
+                    error.status,
+                    error.message,
+                ));
+            }
+            self.free_receives(batch);
+            remaining = rest;
         }
-        self.free_receives(slots);
         Ok(())
     }
 
