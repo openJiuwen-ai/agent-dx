@@ -5,6 +5,9 @@ use std::{
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
+mod node_index;
+pub(super) use node_index::EnvironmentCatalog;
+
 const SHARDS: usize = 16;
 
 /// One bounded round over all shards. Inserts before a shard's cursor are
@@ -93,6 +96,7 @@ impl<T> Catalog<T> {
         write(self.shard(id)).remove(id)
     }
 
+    #[cfg(test)]
     pub(super) fn update<R>(&self, id: &str, f: impl FnOnce(Option<&mut Arc<T>>) -> R) -> R {
         f(write(self.shard(id)).get_mut(id))
     }
@@ -121,6 +125,7 @@ impl<T> Catalog<T> {
     }
 
     /// Ordered full view sharing record payloads. Bounded readers use `scan`.
+    #[cfg(test)]
     pub(super) fn values(&self) -> impl Iterator<Item = Arc<T>> {
         self.snapshot().into_values()
     }
@@ -163,6 +168,7 @@ impl<T> Catalog<T> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn replace(&self, values: BTreeMap<String, T>) {
         for shard in &self.shards {
             write(shard).clear();
@@ -199,7 +205,7 @@ pub(super) struct RecoveryView {
 #[derive(Default)]
 pub(super) struct Lifecycle {
     recovery_view: RwLock<RecoveryView>,
-    pub(super) environments: Catalog<StoredEnvironment>,
+    pub(super) environments: EnvironmentCatalog,
     pub(super) requests: Catalog<BTreeSet<String>>,
     pub(super) deadlines: Catalog<(adx_core::Assignment, tokio::time::Instant)>,
     // Even versions admit independent writes. All global repairs mark an

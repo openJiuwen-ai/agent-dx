@@ -22,6 +22,7 @@ mod inspect_node_tests;
 mod lifecycle;
 mod maintenance;
 mod metrics;
+mod node_directory;
 mod node_retirement;
 mod observation;
 mod recovery;
@@ -595,6 +596,7 @@ struct Inner {
     commit_applies: mpsc::Sender<commit_apply::Pending>,
     worker_releases: worker_release::Releases,
     changed: Notify,
+    node_directory: watch::Sender<Option<node_directory::Published>>,
     closing: watch::Sender<bool>,
     draining: watch::Sender<bool>,
     peers: Peers,
@@ -942,6 +944,7 @@ impl CoordinatorRpc {
             commit_preflights,
             commit_applies,
             changed: Notify::new(),
+            node_directory: watch::channel(None).0,
             closing: watch::channel(false).0,
             draining: watch::channel(false).0,
             peers,
@@ -955,6 +958,7 @@ impl CoordinatorRpc {
             .0
             .lifecycle
             .publish_recovery_view(service.0.session.epoch(), 0, true);
+        node_directory::start(Arc::downgrade(&service.0));
         release_lanes.start(Arc::downgrade(&service.0));
         tokio::spawn(commit_apply::run(Arc::downgrade(&service.0), apply_queue));
         tokio::spawn(central_batch::run(
@@ -2092,93 +2096,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         if self.0.peers.authenticate(&request)? != Principal::ApiServer {
             return Err(Status::permission_denied("API Server required"));
         }
-        let mut closing = self.0.closing.subscribe();
-        if *closing.borrow() {
-            return Err(Status::unavailable("Coordinator shutting down"));
-        }
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let service = self.clone();
-        tokio::spawn(async move {
-            let forward = async {
-                loop {
-                    let frame =
-                        {
-                            let state = service.0.state.lock().await;
-                            state.healthy().map_err(status).map(|()| pb::NodeDirectory {
-                                epoch: state.session.epoch(),
-                                valid_for_millis: 2500,
-                                nodes: state
-                                    .nodes
-                                    .values()
-                                    .filter(|n| {
-                                        n.session.as_ref().is_some_and(|session| {
-                                            state
-                                                .live_claimant(
-                                                    &n.node.id,
-                                                    &session.id,
-                                                    service.0.heartbeat_timeout,
-                                                )
-                                                .is_ok()
-                                        })
-                                    })
-                                    .filter_map(|n| {
-                                        let (capacity, allocatable) =
-                                            state.scheduler.node_resources(&n.node.id)?;
-                                        let (capacity_devices, allocatable_devices) =
-                                            state.scheduler.node_devices(&n.node.id)?;
-                                        Some(pb::NodeEndpoint {
-                                    node_id: n.node.id.clone(),
-                                    address: n.address.clone(),
-                                    relay_address: n.proxy_address.clone(),
-                                    session_id: n
-                                        .session
-                                        .as_ref()
-                                        .expect("node directory filters entries without a session")
-                                        .id
-                                        .clone(),
-                                    capacity: Some(capacity.into()),
-                                    allocatable: Some(allocatable.into()),
-                                    labels: n.node.labels.clone().into_iter().collect(),
-                                    accepting_allocations: n.node.available,
-                                    capacity_devices: capacity_devices
-                                        .into_iter()
-                                        .map(Into::into)
-                                        .collect(),
-                                    allocatable_devices: allocatable_devices
-                                        .into_iter()
-                                        .map(Into::into)
-                                        .collect(),
-                                })
-                                    })
-                                    .collect(),
-                            })
-                        };
-                    let failed = frame.is_err();
-                    if tx.send(frame).await.is_err() || failed {
-                        break;
-                    }
-                    let next_frame = tokio::time::Instant::now() + Duration::from_millis(100);
-                    tokio::select! {
-                        _ = tx.closed() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => (),
-                        _ = service.0.changed.notified() => (),
-                    }
-                    // Rebuild after the interval so intervening node changes
-                    // are included in the same snapshot.
-                    tokio::select! {
-                        _ = tx.closed() => break,
-                        _ = tokio::time::sleep_until(next_frame) => (),
-                    }
-                }
-            };
-            tokio::select! {
-                _ = closing.wait_for(|value| *value) => {},
-                _ = forward => {},
-            }
-        });
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+        node_directory::subscribe(&self.0).map_err(|error| *error)
     }
     async fn get_scheduling_queue(
         &self,
@@ -2387,11 +2305,13 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     "node session changed during inspection",
                 ));
             }
-            // Keep the authoritative snapshot point under State. This still
-            // copies O(N) keys/Arc handles, but no record payload or RPC value.
-            let environments = state.lifecycle.environments.snapshot();
+            // Capture only this node's shared records under the identity fence.
+            // The change token is checked again before authorizing inspection.
+            let node_records = state.lifecycle.environments.node_records(&r.node_id);
+            let node_version = node_records.version;
+            let captured_owners = node_records.records.clone();
+            let artifact_catalog = Arc::clone(&lifecycle);
             let coordinator_epoch = session.epoch();
-            let node_id = r.node_id.clone();
             drop(state);
             // Periodic Worker reconciliation fixes its controller/runtime basis
             // before InspectNode; post-snapshot creates are not orphan candidates.
@@ -2408,7 +2328,13 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                             *entry = artifact.clone();
                         }
                     };
-                    for environment in environments.values() {
+                    // Shared artifact retention still needs the global view.
+                    // Task 03 replaces this scan; it must not run under State.
+                    for environment in artifact_catalog
+                        .environments
+                        .values()
+                        .chain(node_records.records.iter().cloned())
+                    {
                         if let Some(record) = &environment.result {
                             for point in record
                                 .checkpoint
@@ -2428,11 +2354,10 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         }
                     }
                     let retained_artifacts = retained.into_values().map(Into::into).collect();
-                    let records = environments
-                        .values()
-                        .filter(|i| {
-                            i.assignment.node_id == node_id && requires_node_reconciliation(i)
-                        })
+                    let records = node_records
+                        .records
+                        .iter()
+                        .filter(|i| requires_node_reconciliation(i))
                         .map(|stored| stored.as_ref().try_into())
                         .collect::<Result<Vec<_>>>()?;
                     let snapshots = cached_snapshots
@@ -2465,6 +2390,15 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             {
                 return Err(Status::failed_precondition(
                     "node session changed during inspection",
+                ));
+            }
+            if !lifecycle.environments.node_owners_current(
+                &r.node_id,
+                &node_version,
+                &captured_owners,
+            ) {
+                return Err(Status::failed_precondition(
+                    "node environments changed during inspection",
                 ));
             }
             state
