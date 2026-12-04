@@ -81,12 +81,17 @@ class ResumableUploadTest(unittest.TestCase):
         self.assertEqual((error.environment_id, error.request_id), ("env", calls[-1][1]))
 
     def test_malformed_offsets_cannot_advance_or_commit(self):
-        for phase in ("initial", "recovery", "ack"):
+        cases = (
+            ("initial", ["status"]),
+            ("recovery", ["status", "upload", "status"]),
+            ("ack", ["status", "upload"]),
+        )
+        for phase, expected_calls in cases:
             for payload in ({}, [], {"offset": False}, {"offset": 1.9}, {"offset": "1"}, {"offset": -1}, {"offset": 9}):
                 with self.subTest(phase=phase, payload=payload):
-                    self.check_offset(phase, payload)
+                    self.check_offset(phase, payload, expected_calls)
 
-    def check_offset(self, failed_phase, payload):
+    def check_offset(self, failed_phase, payload, expected_calls):
         calls = []
 
         def handler(request):
@@ -100,7 +105,6 @@ class ResumableUploadTest(unittest.TestCase):
 
         with self.assertRaises(SDKEnvironmentError) as caught:
             self.upload(handler)
-        expected = {"initial": ["status"], "recovery": ["status", "upload", "status"], "ack": ["status", "upload"]}
-        self.assertEqual(calls, expected[failed_phase])
+        self.assertEqual(calls, expected_calls)
         self.assertEqual(caught.exception.code, "INVALID_UPLOAD_RESPONSE")
         self.assertEqual(caught.exception.environment_id, "env")
