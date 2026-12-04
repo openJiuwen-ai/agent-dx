@@ -1034,14 +1034,31 @@ mod hixl_config_tests {
     }
 
     #[test]
+    fn off_configuration_accepts_an_unresolved_engine_address() {
+        let config: HixlConfig = toml::from_str("devices = [{ device_id = 0 }]").unwrap();
+        assert!(config.devices[0].engine_id.is_empty());
+        validate_hixl_disabled(&config).unwrap();
+    }
+
+    #[test]
+    fn explicitly_empty_engine_address_is_rejected_by_toml() {
+        let error = toml::from_str::<HixlConfig>("devices = [{ device_id = 0, engine_id = '' }]")
+            .unwrap_err();
+        assert!(error.to_string().contains("engine_id must not be empty"));
+    }
+
+    #[test]
     fn off_configuration_still_rejects_invalid_nonempty_engine_addresses() {
-        for address in ["", "not-an-ip-port", "224.0.0.1:7920", "127.0.0.1:0"] {
+        for (address, expected) in [
+            ("not-an-ip-port", "explicit IP:port"),
+            ("0.0.0.0:7920", "non-zero unicast IP:port"),
+            ("224.0.0.1:7920", "non-zero unicast IP:port"),
+            ("127.0.0.1:0", "non-zero unicast IP:port"),
+        ] {
             let mut config = ownerfs_config();
             config.devices[0].engine_id = address.into();
-            assert!(
-                validate_hixl_disabled(&config).is_err(),
-                "off mode must still reject {address}"
-            );
+            let error = validate_hixl_disabled(&config).unwrap_err();
+            assert!(error.message().contains(expected), "{address}: {error}");
         }
     }
 }
