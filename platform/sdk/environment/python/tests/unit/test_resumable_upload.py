@@ -86,8 +86,13 @@ class ResumableUploadTest(unittest.TestCase):
             ("recovery", ["status", "upload", "status"]),
             ("ack", ["status", "upload"]),
         )
+        # Offset 4 fits the eight-byte file, but the first upload sent only three bytes.
+        invalid_payloads = (
+            {}, [], {"offset": False}, {"offset": 1.9}, {"offset": "1"},
+            {"offset": -1}, {"offset": 4}, {"offset": 9},
+        )
         for phase, expected_calls in cases:
-            for payload in ({}, [], {"offset": False}, {"offset": 1.9}, {"offset": "1"}, {"offset": -1}, {"offset": 9}):
+            for payload in invalid_payloads:
                 with self.subTest(phase=phase, payload=payload):
                     self.check_offset(phase, payload, expected_calls)
 
