@@ -67,6 +67,7 @@ impl RequestBody {
 
 #[derive(Default)]
 struct CopyStats {
+    write_error: Option<std::io::Error>,
     bytes: usize,
     reads: usize,
     writes: usize,
@@ -76,6 +77,13 @@ struct CopyStats {
 }
 
 impl CopyStats {
+    // Drain the request body after a destination failure so HTTP/1 clients
+    // can read the error response and safely reuse the connection.
+    async fn write<W: AsyncWrite + Unpin>(&mut self, writer: &mut W, data: &[u8]) {
+        if self.write_error.is_none() {
+            self.write_error = writer.write_all(data).await.err();
+        }
+    }
     fn record_initial_write(&mut self, bytes: usize, write_ms: u128) {
         if bytes == 0 {
             return;
@@ -994,6 +1002,7 @@ async fn execute_invoke(
                     "COMMAND_CONFLICT" => 409,
                     "DEADLINE_EXCEEDED" => 408,
                     "RESOURCE_EXHAUSTED" => 429,
+                    "FILESYSTEM_NO_SPACE" | "FILESYSTEM_QUOTA_EXCEEDED" => 507,
                     "UNSUPPORTED_FEATURE" => 501,
                     _ if normalized_action == Some("cmd_start") => 400,
                     _ => 400,
@@ -1093,21 +1102,16 @@ async fn handle_file_upload(
         )
         .await;
     }
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
     let open_started = Instant::now();
-    let mut file = tokio::fs::File::create(path).await?;
+    let opened = open_upload_file(Path::new(path), false).await;
     let open_ms = open_started.elapsed().as_millis();
     let copy_started = Instant::now();
-    let stats = copy_request_body(sock, body_mode, initial_body, tmp, &mut file).await?;
-    let copy_ms = copy_started.elapsed().as_millis();
-    let flush_started = Instant::now();
-    file.flush().await?;
-    let flush_ms = flush_started.elapsed().as_millis();
+    let Some((stats, flush_ms)) =
+        receive_file(sock, path, body_mode, initial_body, tmp, opened).await?
+    else {
+        return Ok(());
+    };
+    let copy_ms = copy_started.elapsed().as_millis().saturating_sub(flush_ms);
     execd_info!(
         "[execd-http] upload type=file path={} bytes={} body_mode={} content_len={} initial_body={} open_ms={} copy_ms={} read_ms={} write_ms={} flush_ms={} reads={} writes={} first_byte_ms={} total_ms={} trace={}",
         path,
@@ -1169,18 +1173,21 @@ async fn handle_file_upload_chunk(
     started: Instant,
     trace_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let part = upload_part_path(path, upload_id);
     let offset = query_param(raw_path, "offset")
         .and_then(|v| percent_decode(&v))
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
-    let current = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let current = match std::fs::metadata(&part) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => {
+            copy_request_body(sock, body_mode, initial_body, tmp, &mut tokio::io::sink()).await?;
+            return file_error_response(sock, path, "stat", &error).await;
+        }
+    };
     if offset != current {
+        copy_request_body(sock, body_mode, initial_body, tmp, &mut tokio::io::sink()).await?;
         let body = serde_json::json!({
             "error": "offset mismatch",
             "path": path,
@@ -1192,13 +1199,11 @@ async fn handle_file_upload_chunk(
         return write_resp(sock, 409, &body).await;
     }
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&part)
-        .await?;
-    let stats = copy_request_body(sock, body_mode, initial_body, tmp, &mut file).await?;
-    file.flush().await?;
+    let opened = open_upload_file(&part, true).await;
+    let Some((stats, _)) = receive_file(sock, path, body_mode, initial_body, tmp, opened).await?
+    else {
+        return Ok(());
+    };
     let new_offset = current + stats.bytes as u64;
     execd_info!(
         "[execd-http] upload chunk path={} upload_id={} offset={} bytes={} new_offset={} total_ms={} trace={}",
@@ -1223,6 +1228,64 @@ async fn handle_file_upload_chunk(
     write_resp(sock, 200, &body).await
 }
 
+async fn open_upload_file(path: &Path, append: bool) -> std::io::Result<tokio::fs::File> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(append)
+        .truncate(!append)
+        .open(path)
+        .await
+}
+
+async fn file_error_response(
+    sock: &mut tokio::net::TcpStream,
+    path: &str,
+    operation: &str,
+    error: &std::io::Error,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let status = match error.raw_os_error() {
+        Some(libc::ENOSPC | libc::EDQUOT) => 507,
+        Some(libc::ENOENT) => 404,
+        Some(libc::EACCES | libc::EPERM) => 403,
+        _ => 400,
+    };
+    let detail = super::fs::io_failure(operation, Path::new(path), error, vec![]);
+    write_resp(sock, status, &rmpv_to_json(&detail).to_string()).await
+}
+
+async fn receive_file(
+    sock: &mut tokio::net::TcpStream,
+    path: &str,
+    body_mode: RequestBody,
+    initial: &[u8],
+    buffer: &mut [u8],
+    opened: std::io::Result<tokio::fs::File>,
+) -> Result<Option<(CopyStats, u128)>, Box<dyn std::error::Error>> {
+    let mut file = match opened {
+        Ok(file) => file,
+        Err(error) => {
+            copy_request_body(sock, body_mode, initial, buffer, &mut tokio::io::sink()).await?;
+            file_error_response(sock, path, "open", &error).await?;
+            return Ok(None);
+        }
+    };
+    let mut stats = copy_request_body(sock, body_mode, initial, buffer, &mut file).await?;
+    if let Some(error) = stats.write_error.take() {
+        file_error_response(sock, path, "write", &error).await?;
+        return Ok(None);
+    }
+    let started = Instant::now();
+    if let Err(error) = file.flush().await {
+        file_error_response(sock, path, "flush", &error).await?;
+        return Ok(None);
+    }
+    Ok(Some((stats, started.elapsed().as_millis())))
+}
+
 async fn handle_upload_status(
     sock: &mut tokio::net::TcpStream,
     raw_path: &str,
@@ -1236,13 +1299,18 @@ async fn handle_upload_status(
         _ => return write_resp(sock, 400, "{\"error\":\"missing uploadId\"}").await,
     };
     let part = upload_part_path(&path, &upload_id);
-    let offset = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let metadata = match std::fs::metadata(&part) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return file_error_response(sock, &path, "stat", &error).await,
+    };
+    let offset = metadata.as_ref().map_or(0, |m| m.len());
     let body = serde_json::json!({
         "error": null,
         "path": path,
         "uploadId": upload_id,
         "offset": offset,
-        "exists": offset > 0,
+        "exists": metadata.is_some(),
     })
     .to_string();
     write_resp(sock, 200, &body).await
@@ -1266,7 +1334,7 @@ async fn handle_upload_commit(
     let part = upload_part_path(&path, &upload_id);
     let meta = match std::fs::metadata(&part) {
         Ok(m) => m,
-        Err(_) => return write_resp(sock, 404, &err_json("upload part not found")).await,
+        Err(error) => return file_error_response(sock, &path, "stat", &error).await,
     };
     if let Some(total) = total_size {
         if meta.len() != total {
@@ -1283,11 +1351,15 @@ async fn handle_upload_commit(
     }
     if let Some(parent) = Path::new(&path).parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                return file_error_response(sock, &path, "mkdir", &error).await;
+            }
         }
     }
-    std::fs::rename(&part, &path)?;
-    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if let Err(error) = std::fs::rename(&part, &path) {
+        return file_error_response(sock, &path, "commit", &error).await;
+    }
+    let size = meta.len();
     let body = serde_json::json!({
         "error": null,
         "name": Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(""),
@@ -1311,7 +1383,10 @@ async fn handle_tar_upload(
     started: Instant,
     trace_id: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(path)?;
+    if let Err(error) = std::fs::create_dir_all(path) {
+        copy_request_body(sock, body_mode, initial_body, tmp, &mut tokio::io::sink()).await?;
+        return file_error_response(sock, path, "mkdir", &error).await;
+    }
     let mut child = Command::new("tar");
     child
         .arg("--no-same-owner")
@@ -1329,14 +1404,18 @@ async fn handle_tar_upload(
     let stats = copy_request_body(sock, body_mode, initial_body, tmp, &mut stdin).await?;
     let copy_ms = copy_started.elapsed().as_millis();
     let shutdown_started = Instant::now();
-    stdin.shutdown().await?;
+    let input_error = stats.write_error.or(stdin.shutdown().await.err());
     let stdin_shutdown_ms = shutdown_started.elapsed().as_millis();
     drop(stdin);
     let wait_started = Instant::now();
     let status = child.wait().await?;
     let tar_wait_ms = wait_started.elapsed().as_millis();
-    if !status.success() {
-        return write_resp(sock, 400, &err_json("tar extract failed")).await;
+    if !status.success() || input_error.is_some() {
+        let detail = serde_json::json!({
+            "error": "tar extract failed", "error_code": "ARCHIVE_EXTRACTION_FAILED",
+            "exit_code": status.code(), "retry": "never", "outcome": "terminal",
+        });
+        return write_resp(sock, 400, &detail.to_string()).await;
     }
     execd_info!(
         "[execd-http] upload type=tar path={} bytes={} body_mode={} content_len={} initial_body={} copy_ms={} read_ms={} write_ms={} stdin_shutdown_ms={} tar_wait_ms={} reads={} writes={} first_byte_ms={} total_ms={} trace={}",
@@ -1410,7 +1489,7 @@ async fn copy_content_length_body<W: AsyncWrite + Unpin>(
     let first = initial_body.len().min(remaining);
     if first > 0 {
         let write_started = Instant::now();
-        writer.write_all(&initial_body[..first]).await?;
+        stats.write(writer, &initial_body[..first]).await;
         stats.record_initial_write(first, write_started.elapsed().as_millis());
         remaining -= first;
     }
@@ -1424,7 +1503,7 @@ async fn copy_content_length_body<W: AsyncWrite + Unpin>(
         stats.record_read(n, read_ms, started.elapsed().as_millis());
         let take = n.min(remaining);
         let write_started = Instant::now();
-        writer.write_all(&tmp[..take]).await?;
+        stats.write(writer, &tmp[..take]).await;
         stats.record_write(take, write_started.elapsed().as_millis());
         remaining -= take;
     }
@@ -1468,7 +1547,7 @@ async fn copy_chunked_body<W: AsyncWrite + Unpin>(
         let chunk = reader.read_exact_vec(chunk_size).await?;
         stats.record_read(chunk.len(), 0, started.elapsed().as_millis());
         let write_started = Instant::now();
-        writer.write_all(&chunk).await?;
+        stats.write(writer, &chunk).await;
         stats.record_write(chunk.len(), write_started.elapsed().as_millis());
         let crlf = reader.read_exact_vec(2).await?;
         if crlf.as_slice() != b"\r\n" {
@@ -1796,6 +1875,8 @@ async fn write_resp(
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
+        507 => "Insufficient Storage",
         404 => "Not Found",
         409 => "Conflict",
         410 => "Gone",
@@ -2735,6 +2816,49 @@ mod tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    #[tokio::test]
+    async fn full_filesystem_drains_each_upload_and_preserves_the_connection() {
+        let listener = bind(0).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            handle_conn(&mut stream, None).await.unwrap();
+        });
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        let data = vec![b'x'; 128 * 1024];
+        for chunked in [false, true] {
+            let framing = if chunked {
+                format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n", data.len())
+            } else {
+                format!("Content-Length: {}\r\n\r\n", data.len())
+            };
+            client.write_all(format!("POST /upload?path=/dev/full&type=file HTTP/1.1\r\nHost: localhost\r\n{framing}").as_bytes()).await.unwrap();
+            client.write_all(&data).await.unwrap();
+            if chunked {
+                client.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            }
+            let (head, body) = read_http_response(&mut client).await;
+            assert!(
+                head.starts_with("HTTP/1.1 507 Insufficient Storage"),
+                "{head}"
+            );
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["error_code"], "FILESYSTEM_NO_SPACE");
+            assert_eq!(error["filesystem"]["errno"], libc::ENOSPC);
+            assert_eq!(error["outcome"], "terminal");
+        }
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(read_http_response(&mut client)
+            .await
+            .0
+            .starts_with("HTTP/1.1 200"));
+        drop(client);
+        server.await.unwrap();
     }
 
     #[tokio::test]

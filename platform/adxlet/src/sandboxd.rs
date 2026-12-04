@@ -706,8 +706,7 @@ impl Sandboxd {
                     .clone()
                     .wait(self.request(proto::WaitRequest { id: physical }))
                     .await
-                    .map_err(unavailable)?
-                    .into_inner();
+                    .map_err(unavailable)?;
                 Ok(crate::RuntimeStatus {
                     running: false,
                     failure: Some(runtime_failure(result)),
@@ -1607,8 +1606,7 @@ impl RuntimeDriver for Sandboxd {
             .clone()
             .wait(Request::new(proto::WaitRequest { id }))
             .await
-            .map_err(unavailable)?
-            .into_inner();
+            .map_err(unavailable)?;
         Ok(runtime_failure(result))
     }
     async fn observe(&self, runtime_id: &str) -> Result<crate::RuntimeStatus> {
@@ -1793,10 +1791,14 @@ impl Sandboxd {
     }
 }
 
-fn runtime_failure(result: proto::WaitResponse) -> adx_core::RuntimeFailure {
-    let oom = result
-        .message
-        .contains("sandbox was oom-killed by the kernel");
+fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::RuntimeFailure {
+    let result = response.get_ref();
+    let oom = match response.metadata().get("sandboxd-exit-reason") {
+        Some(value) => value == "oom_killed",
+        None => {
+            result.message == "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)"
+        }
+    };
     adx_core::RuntimeFailure {
         probe_failure: None,
         reason: if oom {

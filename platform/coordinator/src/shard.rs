@@ -3,7 +3,7 @@ use crate::{
     queue::{Entry, TenantQueue},
     SchedulerConfig, VolumePlacement,
 };
-use adx_core::scheduling::{select_devices, Device, DeviceLedger};
+use adx_core::scheduling::{select_devices, Device, DeviceLedger, DeviceRequest};
 use adx_core::{Assignment, EnvironmentSpec, Error, ResourceLedger, Result};
 use adx_scheduling::{query::Prepared, Candidate, Framework, Node, Snapshot};
 use std::{
@@ -11,6 +11,39 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
+
+fn device_rejection(requests: &[DeviceRequest], inventory: &[Device]) -> &'static str {
+    if select_devices(requests, inventory).is_ok() {
+        "devices_reserved"
+    } else if requests
+        .iter()
+        .any(|r| !inventory.iter().any(|d| d.kind == r.kind))
+    {
+        "device_kind_unavailable"
+    } else if requests.iter().any(|r| {
+        r.model
+            .as_ref()
+            .is_some_and(|m| !inventory.iter().any(|d| d.kind == r.kind && &d.model == m))
+    }) {
+        "device_model_unavailable"
+    } else {
+        let mut installed = inventory.to_vec();
+        for device in &mut installed {
+            device.healthy = true;
+        }
+        if select_devices(requests, &installed).is_ok() {
+            "devices_unhealthy"
+        } else {
+            "insufficient_devices"
+        }
+    }
+}
+
+fn update_max(max: &mut adx_core::Resources, value: adx_core::Resources) {
+    max.cpu_millis = max.cpu_millis.max(value.cpu_millis);
+    max.memory_bytes = max.memory_bytes.max(value.memory_bytes);
+    max.disk_bytes = max.disk_bytes.max(value.disk_bytes);
+}
 
 struct NodeState {
     node: Node,
@@ -153,14 +186,9 @@ impl ShardScheduler {
         for state in self.nodes.values() {
             failure.node_count += 1;
             let available = state.scalar.available();
-            for (max, value) in [
-                (&mut failure.max_capacity, state.scalar.capacity()),
-                (&mut failure.max_available, available),
-            ] {
-                max.cpu_millis = max.cpu_millis.max(value.cpu_millis);
-                max.memory_bytes = max.memory_bytes.max(value.memory_bytes);
-                max.disk_bytes = max.disk_bytes.max(value.disk_bytes);
-            }
+            let capacity = state.scalar.capacity();
+            update_max(&mut failure.max_capacity, capacity);
+            update_max(&mut failure.max_available, available);
             let mut reasons = self.framework.rejections(
                 spec,
                 &Candidate {
@@ -180,6 +208,24 @@ impl ShardScheduler {
             }
             if reasons.is_empty() {
                 failure.eligible_nodes += 1;
+            }
+            if reasons.iter().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "insufficient_cpu" | "insufficient_memory" | "insufficient_disk"
+                )
+            }) {
+                if let Some(compatible) = failure.compatible_resources.as_mut() {
+                    compatible.node_count += 1;
+                    compatible.fits_capacity_nodes += u64::from(spec.resources.fits(&capacity));
+                    update_max(&mut compatible.max_capacity, capacity);
+                    update_max(&mut compatible.max_available, available);
+                }
+            }
+            if reasons.iter().any(|reason| reason == "device_fit") {
+                reasons.push(
+                    device_rejection(&spec.scheduling.devices, state.devices.inventory()).into(),
+                );
             }
             for reason in reasons {
                 *failure.rejections.entry(reason).or_default() += 1;

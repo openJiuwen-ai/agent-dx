@@ -817,6 +817,8 @@ pub fn cmd_start(kw: &BTreeMap<String, Value>) -> Value {
             ("pid", Value::from(-1i64)),
             ("error_code", Value::from("RESOURCE_EXHAUSTED")),
             ("error", Value::from("command registry capacity is full")),
+            ("retry", Value::from("after_backoff")),
+            ("outcome", Value::from("not_started")),
         ]);
     }
     let command_activity = Arc::new(super::activity::enter_command());

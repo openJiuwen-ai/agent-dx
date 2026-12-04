@@ -429,6 +429,7 @@ impl Coordinator {
         let mut failure = adx_core::scheduling::SchedulingFailure {
             snapshot_revision: self.snapshot.revision,
             requested: spec.resources,
+            compatible_resources: Some(Default::default()),
             ..Default::default()
         };
         for shard in &self.shards {

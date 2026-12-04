@@ -101,6 +101,14 @@ fn scheduling_diagnosis_distinguishes_total_capacity_and_held_reservations() {
     let failure = coordinator.scheduling_failure(&request).unwrap();
     assert_eq!(failure.node_count, 2);
     assert_eq!(failure.eligible_nodes, 0);
+    assert_eq!(
+        failure
+            .compatible_resources
+            .as_ref()
+            .unwrap()
+            .fits_capacity_nodes,
+        0
+    );
     assert_eq!(failure.requested.cpu_millis, 101);
     assert_eq!(failure.max_capacity.cpu_millis, 100);
     assert_eq!(failure.max_available.cpu_millis, 100);
@@ -111,6 +119,7 @@ fn scheduling_diagnosis_distinguishes_total_capacity_and_held_reservations() {
     request.resources.memory_bytes = 1;
     let busy = coordinator.scheduling_failure(&request).unwrap();
     assert_eq!(busy.eligible_nodes, 1);
+    assert_eq!(busy.compatible_resources.unwrap().fits_capacity_nodes, 2);
     assert_eq!(busy.rejections["insufficient_cpu"], 1);
     coordinator.release(&assignment).unwrap();
     assert_eq!(
@@ -149,10 +158,82 @@ fn scheduling_diagnosis_keeps_unavailable_runtime_affinity_and_device_reasons() 
         "runtime_fit",
         "node_affinity",
         "device_fit",
+        "device_kind_unavailable",
     ] {
         assert_eq!(failure.rejections[reason], 1, "{reason}");
     }
     assert!(!failure.rejections.contains_key("insufficient_cpu"));
+}
+
+#[test]
+fn compatible_capacity_requires_all_dimensions_on_one_worker() {
+    let mut coordinator = Coordinator::new(2, Placement::Pack).unwrap();
+    let mut cpu = node("cpu", "a");
+    cpu.capacity.memory_bytes = 5;
+    let mut memory = node("memory", "a");
+    memory.capacity.cpu_millis = 5;
+    let other_zone = node("large", "b");
+    for n in [cpu, memory, other_zone] {
+        coordinator.register(n).unwrap();
+    }
+    let mut request = spec("fragmented");
+    request.scheduling.required_node = vec![selector("zone", "a")];
+    request.resources.cpu_millis = 10;
+    request.resources.memory_bytes = 10;
+    let diagnosis = coordinator.scheduling_failure(&request).unwrap();
+    assert_eq!(diagnosis.eligible_nodes, 0);
+    let fit = diagnosis.compatible_resources.unwrap();
+    assert_eq!((fit.node_count, fit.fits_capacity_nodes), (2, 0));
+    assert!(request.resources.fits(&fit.max_capacity));
+
+    request.resources.cpu_millis = 100;
+    request.resources.memory_bytes = 5;
+    coordinator.submit(request.clone()).unwrap();
+    let occupied = coordinator.schedule(0).unwrap().unwrap();
+    let busy = coordinator.scheduling_failure(&request).unwrap();
+    assert_eq!(busy.eligible_nodes, 0);
+    assert_eq!(busy.compatible_resources.unwrap().fits_capacity_nodes, 1);
+    coordinator.release(&occupied).unwrap();
+    assert_eq!(
+        coordinator
+            .scheduling_failure(&request)
+            .unwrap()
+            .eligible_nodes,
+        1
+    );
+}
+
+#[test]
+fn device_diagnosis_distinguishes_inventory_health_count_and_reservations() {
+    let mut coordinator = Coordinator::new(1, Placement::Pack).unwrap();
+    let mut n = node("worker", "z");
+    let mut broken = card(1, DeviceKind::Gpu, "b");
+    broken.healthy = false;
+    n.devices = vec![card(0, DeviceKind::Gpu, "a"), broken];
+    coordinator.register(n).unwrap();
+    let mut request = spec("accelerator");
+    for (model, count, reason) in [
+        ("c", 1, "device_model_unavailable"),
+        ("b", 1, "devices_unhealthy"),
+        ("a", 2, "insufficient_devices"),
+    ] {
+        request.scheduling.devices = vec![DeviceRequest {
+            kind: DeviceKind::Gpu,
+            model: Some(model.into()),
+            count,
+        }];
+        let failure = coordinator.scheduling_failure(&request).unwrap();
+        assert_eq!(failure.rejections[reason], 1);
+        assert_eq!(failure.compatible_resources.unwrap().node_count, 0);
+    }
+    request.scheduling.devices[0].count = 1;
+    coordinator.submit(request.clone()).unwrap();
+    let allocation = coordinator.schedule(0).unwrap().unwrap();
+    assert_eq!(
+        coordinator.scheduling_failure(&request).unwrap().rejections["devices_reserved"],
+        1
+    );
+    coordinator.release(&allocation).unwrap();
 }
 
 #[test]

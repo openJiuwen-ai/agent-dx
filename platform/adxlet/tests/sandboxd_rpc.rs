@@ -37,6 +37,7 @@ struct Server {
     settled_error_after_start: bool,
     retain_after_delete: bool,
     exit_message: Option<String>,
+    exit_reason: Option<&'static str>,
     start_timeout: Option<String>,
     list_unavailable: Arc<std::sync::atomic::AtomicBool>,
     wait_pending: bool,
@@ -64,6 +65,7 @@ impl Default for Server {
             settled_error_after_start: false,
             retain_after_delete: false,
             exit_message: None,
+            exit_reason: None,
             start_timeout: None,
             list_unavailable: Arc::default(),
             wait_pending: false,
@@ -227,11 +229,17 @@ impl sandbox_service_server::SandboxService for Server {
             .lock()
             .unwrap()
             .push(format!("wait:{}", request.into_inner().id));
-        Ok(Response::new(WaitResponse {
+        let mut response = Response::new(WaitResponse {
             status: 0,
             exit_code: 137,
             message: self.exit_message.clone().unwrap_or_default(),
-        }))
+        });
+        if let Some(reason) = self.exit_reason {
+            response
+                .metadata_mut()
+                .insert("sandboxd-exit-reason", reason.parse().unwrap());
+        }
+        Ok(response)
     }
     async fn list_available_runtimes(
         &self,
@@ -1741,14 +1749,17 @@ async fn stateful_policy_keeps_execd_replies_independent_of_conntrack_generation
 
 #[tokio::test]
 async fn exited_backend_uses_wait_reason_before_deletion_and_not_exit_code_alone() {
-    for (message, reason) in [
-        (
-            "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)",
-            adx_core::RuntimeFailureReason::OomKilled,
-        ),
-        ("", adx_core::RuntimeFailureReason::Exited),
+    use adx_core::RuntimeFailureReason::{Exited, OomKilled};
+    let legacy = "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)";
+    for (message, exit_reason, reason) in [
+        (legacy, None, OomKilled),
+        ("", None, Exited),
+        ("new wording", Some("oom_killed"), OomKilled),
+        (legacy, Some("exited"), Exited),
+        (legacy, Some("future"), Exited),
     ] {
         let server = Server {
+            exit_reason,
             exit_message: Some(message.into()),
             ..Default::default()
         };

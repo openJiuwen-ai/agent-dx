@@ -1432,6 +1432,62 @@ def test_copy_from_local_file_uses_resumable_direct_upload_above_threshold():
     print("ok: copy_from_local large file uses resumable upload ->", calls)
 
 
+def test_resumable_upload_reads_from_confirmed_offset_after_partial_write(tmp_path):
+    source = tmp_path / "file"
+    source.write_bytes(b"abcDEF12")
+    uploaded = bytearray()
+    offsets = []
+
+    def handler(request):
+        if request.url.path.endswith("/status"):
+            return httpx.Response(200, json={"offset": len(uploaded)})
+        if request.url.path.endswith("/commit"):
+            return httpx.Response(200, json={"committed": True})
+        offset = int(request.url.params["offset"])
+        assert offset == len(uploaded)
+        offsets.append(offset)
+        if len(offsets) == 1:
+            uploaded.extend(request.content[:2])
+            raise httpx.ReadError("incomplete response", request=request)
+        uploaded.extend(request.content)
+        return httpx.Response(200, json={"offset": len(uploaded)})
+
+    client = _make_client(handler)
+    client._resume_chunk_size = 3
+    try:
+        assert client._upload_file_resumable("env", str(source), "/remote")["committed"]
+    finally:
+        client.close()
+    assert bytes(uploaded) == source.read_bytes()
+    assert offsets == [0, 2, 5]
+
+
+def test_resumable_upload_preserves_terminal_filesystem_response(tmp_path):
+    source = tmp_path / "file"
+    source.write_bytes(b"abc")
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith("/status"):
+            return httpx.Response(200, json={"offset": 0})
+        return httpx.Response(507, json={"error_code": "FILESYSTEM_QUOTA_EXCEEDED", "filesystem": {"errno": 122},
+                                        "error": "quota", "retry": "never", "outcome": "terminal"})
+
+    client = _make_client(handler)
+    try:
+        try:
+            client._upload_file_resumable("env", str(source), "/remote")
+        except EnvironmentHTTPError as error:
+            assert error.code == "FILESYSTEM_QUOTA_EXCEEDED"
+            assert (error.status_code, error.filesystem) == (507, {"errno": 122})
+        else:
+            raise AssertionError("expected quota failure")
+    finally:
+        client.close()
+    assert len(calls) == 2
+
+
 def test_files_read_uses_direct_download():
     calls = []
 

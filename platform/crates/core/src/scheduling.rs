@@ -530,4 +530,17 @@ pub struct SchedulingFailure {
     pub max_capacity: Resources,
     pub max_available: Resources,
     pub rejections: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compatible_resources: Option<CompatibleResources>,
+}
+
+/// Scalar budgets for nodes passing every non-scalar placement constraint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompatibleResources {
+    pub node_count: u64,
+    /// Number whose total capacity fits the entire request on the same node.
+    pub fits_capacity_nodes: u64,
+    pub max_capacity: Resources,
+    pub max_available: Resources,
 }

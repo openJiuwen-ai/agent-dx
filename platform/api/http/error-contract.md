@@ -83,7 +83,7 @@ E2B 管理入口使用自己的协议错误响应。`POST /v2/sandboxes` 调用�
 
 创建超时使用 HTTP 504 和 `DEADLINE_EXCEEDED`。节点确认该创建已失败时，返回
 `retry=never`、`outcome=terminal`；`message` 指明 `backend preparation/runtime start`、
-`Execd readiness` 或 `route activation`，不增加公开 `stage` 字段。后端准备和运行时启动
+`Execd readiness` 或 `route activation`。生产方提供结构化阶段时，JSON 和 SSE 都返回可选的 `error.stage`。支持 `scheduling`、`runtime_prepare`、`runtime_start`、`readiness`、`route_activation`、`state_publish` 和 `unknown`。后端准备和运行时启动
 属于同一次 sandboxd Start。后端明确返回的内部超时保留 `image pull (rootfs)`、
 `image pull (volume <target>)` 或 `runtime start (<runtime>)` 及原始原因，即使创建总期限尚未到。
 只有外层计时器先到且未收到后端阶段结果时，才使用合并的准备/启动阶段文案。
@@ -124,6 +124,8 @@ sandboxd Start 的 gRPC 错误消息同样进入 HTTP `message`。创建完成�
 
 - `snapshotRevision`、`nodeCount`、`eligibleNodes`：快照版本、已知 worker 数、当前通过全部硬过滤器的 worker 数。
 - `requested`、`maxCapacity`、`maxAvailable`：请求资源、逐维最大 worker 总容量、逐维最大可用资源。资源字段为 `cpu_millis`、`memory_bytes`、`disk_bytes`；可用量已扣除预留，最大值可能来自不同 worker，不能拼成一台可用机器。
+- `compatibleResources` 为可选字段。其 `nodeCount`、`maxCapacity`、`maxAvailable` 只统计通过全部非标量硬约束的 worker。`fitsCapacityNodes` 统计在同一台 worker 的总容量上同时满足完整请求的数量。当前没有 eligible worker 且有标量不足、至少一台兼容时，零表示请求超过兼容机器总容量，正数表示已有预留阻碍放置。
+- `device_fit` 可附加 `devices_reserved`、`device_kind_unavailable`、`device_model_unavailable`、`devices_unhealthy` 或 `insufficient_devices`，计数按 worker 聚合。
 - `rejections`：各失败条件的节点计数，可重叠。标量不足使用 `insufficient_cpu`、`insufficient_memory`、`insufficient_disk`；其他键为失败过滤器名的下划线形式，如 `node_available`、`runtime_fit`、`device_fit`、`node_affinity`、`placement_groups`、`environment_affinity`、`topology_spread`。Volume 检查增加 `waiting_for_volume`（卷被占用）和 `volume_topology`（节点不可访问相关存储域）；同卷等待不阻塞其他请求，没有严格 FIFO。没有 worker 时为 `no_workers=1`。
 
 诊断不包含节点 ID、标签、其他租户的实例或内部地址。它描述到期时的集群状态，
@@ -214,12 +216,26 @@ Ingress 的无标记 504 时，均沿用未知结果路径。
 OOM 分为命令级与 Environment 级，不由 HTTP 502/503 或 exit_code=137 推断。
 
 - **用户进程**：Execd 只保留命令退出结果，不观测或判断 OOM。SDK `CommandResult.exit_signal` / `CommandInfo.exit_signal` 表示命令实际终止信号（如 SIGKILL=9），没有普通退出码时继续保留原来的 `exit_code=-1`。用户进程退出而 Execd/后端仍 Running 时，只是命令失败；普通 SIGKILL 不能证明 OOM。当前 sandboxd 接口没有单独的用户进程 OOM 事件，不提供 `PROCESS_OOM` 之类推断码。
-- **整个运行环境**：Adxlet 观察到后端 Exited 后、删除前调用 sandboxd `Wait`，仅将后端提供的 OOM message 转换为 `failure.reason=OomKilled`，同时保留后端 `exit_code`。原因与同一个 Environment 记录一起持久化、发布到订阅目录。`GET /api/instances?instance_id=...` 和 SDK `get_info().failure` 可读取；成功启动/恢复的新执行清除旧原因。
+- **整个运行环境**：Adxlet 观察到后端 Exited 后、删除前调用 sandboxd `Wait`，优先读取成功 RPC 的 `sandboxd-exit-reason` 元数据（`oom_killed` 或 `exited`）。旧 sandboxd 未返回该字段时才识别其固定的完整 OOM 消息，将已确认 OOM 转换为 `failure.reason=OomKilled`，同时保留后端 `exit_code`。原因与同一个 Environment 记录一起持久化、发布到订阅目录。`GET /api/instances?instance_id=...` 和 SDK `get_info().failure` 可读取；成功启动/恢复的新执行清除旧原因。
 - SDK direct invoke 的普通传输重试耗尽后，在原 deadline 剩余时间内进行一次最长 2 秒的认证目录查询。仅当目录已经提交 `status=failed` 且 `failure.reason=OomKilled` 时返回 `EnvironmentError(code=ENVIRONMENT_OOM, retry=never, outcome=terminal)`，`failure` 属性保留详情。这是 SDK 对已确认 Environment 终态的分类，不是新的管理面 gRPC 状态，也不改变数据网关的通用 502/503 响应。
 - 当目录已提交 `status=failed` 且存在其他结构化 `failure` 时，返回 `ENVIRONMENT_FAILED / never / terminal`，不把普通退出猜测成 OOM。异常保留 `request_id`、`operation_id`、`environment_id`、`failure` 与首次数据路径错误 `first_error`。
 - 网关直接拒绝 `ENV_UNAVAILABLE / never` 时，也会在剩余 deadline 内查询一次目录以补全已提交的后端失败原因，不重试被拒绝的操作。若目录没有确认后端失败，保持网关原错误及其 retry/outcome 语义。
 - 原因尚未提交或目录 API 暂不可用时，不自动重放到不支持 invoke 的控制面接口，也不永久禁用后续 direct 调用。仅有已确认未发送的连接错误、连接池超时或缺失路由时，返回 `ENVIRONMENT_UNAVAILABLE / same_operation / not_started`；存在执行歧义时继续保留 `OUTCOME_UNKNOWN / same_operation / unknown`。失败查询不会刷新 deadline。之后可用 `get_info()` 确认原因，普通成功调用不会增加目录查询。
 - 普通退出记录 `failure.reason=Exited`；后端已消失且没有可读取退出记录时为 `Missing`，不猜测 OOM。SDK 未知结果查询的权限与普通实例查询相同，不能跨租户读取原因。
+
+### Guest file and command capacity
+
+Direct uploads and file actions return HTTP 507 on ENOSPC
+(`FILESYSTEM_NO_SPACE`) or EDQUOT (`FILESYSTEM_QUOTA_EXCEEDED`). Their flat JSON
+contains `error_code`, `retry=never`, `outcome=terminal` and a `filesystem`
+object with `scope=filesystem`, `operation` and optional numerical `errno`.
+ENOSPC can include `available_bytes` and `available_inodes` sampled after the
+operation. Filesystems may omit or change either counter. An upload can leave
+partial data. An external tar extraction failure carries its own
+`ARCHIVE_EXTRACTION_FAILED` code. A connection loss carries no errno evidence.
+
+A full tracked-command registry rejects a new start before spawn with HTTP 429,
+`RESOURCE_EXHAUSTED / after_backoff / not_started` and the submitted command ID.
 
 ### Confirmed creation failures
 

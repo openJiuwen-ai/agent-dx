@@ -1142,3 +1142,9 @@ stored Environment specification. Unmarked mounts and other runtimes are unchang
 Source observation failure or an unresolved autofs mount fails creation/restore;
 the node and sandboxd must share the same source-path mount view. Existing snapshots
 retain their captured options and must be checked before changing their mount policy.
+
+### Filesystem and command capacity errors
+
+A direct filesystem failure exposes `EnvironmentHTTPError.code` and `filesystem`. HTTP 507 carries `FILESYSTEM_NO_SPACE` or `FILESYSTEM_QUOTA_EXCEEDED` with the reported errno and operation. ENOSPC may include sampled available bytes and inodes. A failed upload may have written part of its destination. Resumable uploads honor a terminal error and restart reads at the server's confirmed offset after a lost response. A full command registry reports its request, environment and command IDs, HTTP 429, and the service's retry and outcome fields on `ResourceExhausted`.
+
+Create failures can include `EnvironmentHTTPError.stage`. Scheduling diagnostics in `scheduling_failure["compatibleResources"]` include the count of workers that fit the whole request at total capacity after non-scalar placement filtering.

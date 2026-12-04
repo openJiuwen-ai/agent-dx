@@ -2074,6 +2074,7 @@ mod error_contract_tests {
         assert_eq!(streamed_detail["retry"], "never");
         assert_eq!(streamed_detail["outcome"], "not_started");
         assert_eq!(streamed_detail["schedulingFailure"], diagnosis);
+        assert_eq!(streamed_detail["stage"], "scheduling");
         let response = error_response(status, "create-a", None, Some("env-a"), true);
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         let value = error_body(response).await;

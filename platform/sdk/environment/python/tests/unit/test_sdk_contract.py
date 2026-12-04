@@ -20,6 +20,7 @@ from adx_environment.commands import (
     CommandNotFound,
     Commands,
     CommandSubmissionError,
+    ResourceExhausted,
 )
 from adx_environment.shell import Shells
 from adx_environment.shell.shell import Shell
@@ -478,6 +479,23 @@ class SDKContractTests(unittest.TestCase):
         self.assertEqual(missing.exception.environment_id, "environment-1")
         self.assertEqual(missing.exception.command_id, "missing-id")
         self.assertEqual(missing.exception.request_id, "request-missing")
+
+    def test_registry_rejection_preserves_full_response_context(self):
+        class _FullClient(_FakeClient):
+            def invoke(self, environment_id, action, args, **kwargs):
+                if action == "process.start":
+                    raise EnvironmentHTTPError(429, {
+                        "error_code": "RESOURCE_EXHAUSTED", "error": "registry full",
+                        "retry": "after_backoff", "outcome": "not_started",
+                    }, "full", request_id="request")
+                return super().invoke(environment_id, action, args, **kwargs)
+
+        with self.assertRaises(ResourceExhausted) as caught:
+            Commands(_FullClient(), "env").run("true", background=True)
+        error = caught.exception
+        self.assertTrue(error.command_id)
+        self.assertEqual((error.status_code, error.code, error.request_id), (429, "RESOURCE_EXHAUSTED", "request"))
+        self.assertEqual((error.retry, error.outcome), ("after_backoff", "not_started"))
 
     def test_expired_command_cannot_be_started_again(self):
         class _ExpiredClient(_FakeClient):
