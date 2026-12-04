@@ -117,10 +117,11 @@ Run `quiesce` and `verify-node` for each first acceptance. While the task shows
 `verifying`, the permit has been consumed and the worker remains paused for
 scheduling. For the same Pod and session, retry `verify-node` to replay the
 saved control revision. If the session changes, enroll the current binding and
-obtain a fresh empty permit. The Coordinator records `verified` after the bound
-session acknowledges the control with a known inventory. A verified worker
-remains pinned to its Pod UID. This also applies to `verified` records written by
-older Coordinators, whose records cannot distinguish intent from confirmation.
+obtain a fresh empty permit. After the bound session acknowledges the control
+with a known inventory, the Coordinator records `verified` and releases the
+task's scheduling pause in one write. A lost response can be reconciled by
+reading the same task. A verified worker remains pinned to its Pod UID,
+including workers marked `verified` by earlier Coordinator versions.
 Run `complete` after all members are verified. Verification and completion
 preserve an independent administrative pause. A scoped task accepts no migration, Pod deletion
 or in-place rollback actions. Keep serving workers running and retry the same

@@ -698,17 +698,24 @@ impl CoordinatorRpc {
                             vec![],
                         )
                         .await?;
-                        task.nodes
-                            .get_mut(&request.node_id)
-                            .ok_or(Error::Conflict)?
-                            .phase = "verified".into();
-                        task = self.save_task(task).await?;
+                        let mut state = self.0.state.lock().await;
+                        let result = state
+                            .session
+                            .confirm_scoped_verification(&task, &request.node_id)
+                            .await;
+                        let (confirmed, node) = result.inspect_err(|error| {
+                            if matches!(error, Error::Unavailable(_)) {
+                                state.set_recovery(true);
+                            }
+                        })?;
+                        self.publish_upgrade_scheduling(&mut state, &request.node_id, node)?;
+                        task = confirmed;
                     } else {
                         self.control(&mut task, &request.node_id, "verified", vec![])
                             .await?;
+                        self.set_upgrade_scheduling(&task, &request.node_id, false)
+                            .await?;
                     }
-                    self.set_upgrade_scheduling(&task, &request.node_id, false)
-                        .await?;
                 }
                 "complete" => {
                     if task.phase != "Active"
@@ -1542,6 +1549,10 @@ impl CoordinatorRpc {
     ) -> Result<()> {
         let mut state = self.0.state.lock().await;
         if !closed {
+            if task.scoped_registration {
+                // A scoped confirmation can commit before its Redis response is lost.
+                state.recover_authoritative_state().await?;
+            }
             let expected = &task.nodes.get(id).ok_or(Error::Conflict)?.node_session_id;
             // Registration also holds this state lock. Do not release a pause
             // acquired by a successor after the previous adxlet acknowledged.
@@ -1563,6 +1574,14 @@ impl CoordinatorRpc {
         if closed {
             state.session.claim_barrier().await?;
         }
+        self.publish_upgrade_scheduling(&mut state, id, node)
+    }
+    fn publish_upgrade_scheduling(
+        &self,
+        state: &mut State,
+        id: &str,
+        node: StoredNode,
+    ) -> Result<()> {
         state.scheduler.register(node.node.clone())?;
         state.nodes.insert(id.into(), node);
         state.observe_metric_node(id);

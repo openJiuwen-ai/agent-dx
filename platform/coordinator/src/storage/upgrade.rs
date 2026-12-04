@@ -297,6 +297,82 @@ impl Session {
         self.header(&raw)?;
         value.as_deref().map(decode::<UpgradeTask>).transpose()
     }
+    /// Commit the acknowledged scoped binding and release its scheduling pause together.
+    pub(crate) async fn confirm_scoped_verification(
+        &self,
+        task: &UpgradeTask,
+        id: &str,
+    ) -> Result<(UpgradeTask, StoredNode)> {
+        let binding = task.nodes.get(id).ok_or(Error::Conflict)?;
+        if !task.scoped_registration || task.phase != "Active" || binding.phase != "verifying" {
+            return Err(Error::Conflict);
+        }
+        let mut confirmed = task.clone();
+        confirmed.nodes.get_mut(id).ok_or(Error::Conflict)?.phase = "verified".into();
+        confirmed.revision = task.revision.checked_add(1).ok_or(Error::Conflict)?;
+        let next_task = encode(&confirmed)?;
+        let field = format!("node:{id}");
+        let token = format!("node-session:{id}");
+        for _ in 0..ATTEMPTS {
+            let [header_value, task_value, node_value, session] = self
+                .store
+                .fields([HEADER.into(), UPGRADE.into(), field.clone(), token.clone()])
+                .await?;
+            let mut header = self.header(&header_value)?;
+            let journal = task_value.as_deref().ok_or(Error::Conflict)?;
+            let raw_node = node_value.as_deref().ok_or(Error::Conflict)?;
+            let stored: StoredNode = decode(raw_node)?;
+            if decode::<UpgradeTask>(journal)? != *task
+                || session.as_deref() != Some(&binding.node_session_id)
+                || !task.owns_upgrade_pause(&stored)
+            {
+                return Err(Error::Conflict);
+            }
+            // Keep heartbeat capacity and liveness, but release only the durable task pause.
+            let mut node = self.get_node(id).await?;
+            if node
+                .session
+                .as_ref()
+                .is_none_or(|s| s.id != binding.node_session_id || !s.routable)
+            {
+                return Err(Error::Conflict);
+            }
+            node.scheduling_paused = original_pause(&stored, &task.task_id, task.epoch)?;
+            node.upgrade_pause = None;
+            node.node.available = !node.scheduling_paused;
+            header.advance()?;
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(r#"
+                if redis.call('HGET',KEYS[1],'header') ~= ARGV[1]
+                    or redis.call('HGET',KEYS[1],'node-upgrade') ~= ARGV[2]
+                    or redis.call('HGET',KEYS[1],ARGV[3]) ~= ARGV[4]
+                    or redis.call('HGET',KEYS[1],ARGV[5]) ~= ARGV[6] then return 0 end
+                redis.call('HSET',KEYS[1],'header',ARGV[7],'node-upgrade',ARGV[8],ARGV[3],ARGV[9]); return 1
+            "#).arg(1).arg(&self.store.key)
+                .arg(header_value.as_deref().ok_or(Error::Conflict)?).arg(journal)
+                .arg(&field).arg(raw_node).arg(&token).arg(&binding.node_session_id)
+                .arg(encode(&header)?).arg(&next_task).arg(encode(&node)?);
+            let write = self
+                .store
+                .publication_write(self.epoch, vec![field.clone()])
+                .await;
+            let applied = self.store.query::<u8>(cmd).await? == 1;
+            write.finish(
+                applied,
+                vec![PublicationValue::Node(
+                    id.into(),
+                    Some(Arc::new(node.clone())),
+                )],
+            );
+            if applied {
+                return Ok((confirmed, node));
+            }
+        }
+        Err(Error::Unavailable(
+            "concurrent worker verification; retry request".into(),
+        ))
+    }
+
     pub async fn save_upgrade(
         &self,
         task: UpgradeTask,
@@ -421,6 +497,13 @@ impl Session {
                         && (task.has_rebound_source(id)
                             || (old.phase == "verified" && node.phase == "verified"))
                 });
+                if task.scoped_registration
+                    && node.phase == "verified"
+                    && previous.is_some_and(|old| old.phase == "verifying")
+                {
+                    // This transition must release scheduling in the same write.
+                    return Err(Error::Conflict);
+                }
                 let verifies = task.scoped_registration
                     && previous.is_some_and(|old| {
                         (old.phase == "quiescing" && node.phase == "verifying")

@@ -447,13 +447,52 @@ async fn scoped_worker_rebuild_can_resume_an_undelivered_verify_intent() {
                 409
             );
             action["permit_id"] = json!("");
-            let confirmed = post_upgrade(address, verify, action.clone()).await;
+            // Lose the Redis reply after publishing confirmation. A reader must
+            // never see a pinned Pod whose scheduling pause still belongs to this task.
+            proxy.hold_matching_response(br#""phase":"verified""#);
+            let request = action.to_string();
+            let confirming =
+                tokio::spawn(
+                    async move { upgrade_response(address, "POST", verify, request).await },
+                );
+            timeout(Duration::from_secs(5), proxy.gate.reached.notified())
+                .await
+                .unwrap();
+            let [task, node]: [String; 2] = redis::cmd("HMGET")
+                .arg("adx:{test}:control:v1")
+                .arg("node-upgrade")
+                .arg("node:c")
+                .query_async(&mut direct)
+                .await
+                .unwrap();
+            let confirmed: serde_json::Value = serde_json::from_str(&task).unwrap();
+            let node: adx_coordinator::storage::StoredNode = serde_json::from_str(&node).unwrap();
             assert_eq!(confirmed["nodes"]["c"]["phase"], "verified");
             assert_eq!(
                 confirmed["nodes"]["c"]["control_revision"],
                 applied.revision
             );
-            assert!(old.manager.accepting_allocations());
+            assert!(
+                node.upgrade_pause.is_none(),
+                "confirmed while still task-paused"
+            );
+            assert!(!node.scheduling_paused);
+            let (status, error) = timeout(Duration::from_secs(8), confirming)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status, 503, "{error}");
+            proxy.release();
+            post_upgrade(address, verify, action.clone()).await;
+            report(&mut old, &rig.address, period).await.unwrap();
+            let admission = upgrade_request(
+                address,
+                "GET",
+                "/instance-manager/query-tenant-instances?node_id=c",
+                String::new(),
+            )
+            .await;
+            assert_eq!(admission["node"]["accepting_allocations"], true);
         } else {
             let (status, error) = timeout(Duration::from_secs(8), pending)
                 .await
