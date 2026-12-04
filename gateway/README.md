@@ -1135,6 +1135,8 @@ tenant-scoped Agent management action.
 
 命令状态订阅 `/api/environment/v1/commands/watch` 在已配置 Execd access 时，会在后端 WebSocket 握手前检查 Environment 归属并注入服务端 Execd 令牌；调用方的业务凭据不会转发给 Execd。该认证与 `/direct` HTTP 路径共用同一配置。
 
+后端 command-watch 连接按 Environment 复用并独立初始化。共享注册表的锁只用于查找和登记，不覆盖认证、网络建连、WebSocket 握手或控制队列等待；一个 Environment 的后端阻塞不会阻止其他 Environment 建立订阅。同一 Environment 的并发订阅共享一次建连，失败或取消的初始化允许后续重试。
+
 
 ### Explicit HTTP E2B deployments
 

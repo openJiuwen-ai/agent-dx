@@ -211,14 +211,17 @@ class _CommandWaitManager:
                 ) as websocket:
                     await self._watch_socket(websocket, changed)
                     return
-            except Exception as error:
+            except Exception:
                 increment("command_wait_reconnect_total")
                 if self._runtime_observed:
                     unavailable_since = None
                 unavailable_since = unavailable_since or time.monotonic()
                 if time.monotonic() - unavailable_since >= reconnect_budget:
                     for key in self._desired():
-                        self._notify(key, f"command watch unavailable: {error}")
+                        # A lost notification transport says nothing about the
+                        # command. Wake wait() to read its authoritative HTTP
+                        # state; the next interval can reconnect this watch.
+                        self._notify(key)
                     return
                 await asyncio.sleep(0.2)
 

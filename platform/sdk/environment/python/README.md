@@ -1005,6 +1005,11 @@ reconnect the watch for the same command, without starting it again. The SDK
 uses a 30-second continuous-outage budget; an Ingress WebSocket handshake alone
 does not reset it. Receipt of an actual PENDING/RUNNING or terminal command state
 resets the budget. Authorization and permanent subscription errors fail directly.
+When that transport budget expires, the SDK wakes every waiting command to read
+its HTTP registry state instead of failing the waits. Periodic reads keep their
+existing ten-second interval and caller deadline; the next wait interval can
+reconnect the shared watch. A watch outage never resubmits or kills the command,
+and HTTP registry errors retain their normal retry and failure semantics.
 
 
 ### Placement

@@ -3061,9 +3061,43 @@ struct WatchKey {
 
 #[derive(Clone)]
 struct CommandWatchHub {
-    entries: Arc<tokio::sync::Mutex<HashMap<WatchKey, WatchEntry>>>,
+    entries: Arc<WatchEntries>,
     config: CommandWatchConfig,
     metrics: Arc<CommandWatchMetrics>,
+}
+
+type WatchEntries = Mutex<HashMap<WatchKey, std::sync::Weak<WatchSlot>>>;
+
+/// Only subscribers and the downstream task retain a slot. Failed or cancelled
+/// initialization releases it, while OnceCell serializes connects for this environment.
+struct WatchSlot {
+    entry: tokio::sync::OnceCell<WatchEntry>,
+    key: WatchKey,
+    entries: std::sync::Weak<WatchEntries>,
+}
+
+impl WatchSlot {
+    fn retire(&self) {
+        let Some(entries) = self.entries.upgrade() else {
+            return;
+        };
+        let Ok(mut entries) = entries.lock() else {
+            return;
+        };
+        // A retired socket may finish closing after its replacement is registered.
+        if entries
+            .get(&self.key)
+            .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), self))
+        {
+            entries.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for WatchSlot {
+    fn drop(&mut self) {
+        self.retire();
+    }
 }
 
 impl Default for CommandWatchHub {
@@ -3094,7 +3128,7 @@ struct HubSubscription {
 impl CommandWatchHub {
     fn new(config: CommandWatchConfig, metrics: Arc<CommandWatchMetrics>) -> Self {
         Self {
-            entries: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            entries: Arc::new(Mutex::new(HashMap::new())),
             config,
             metrics,
         }
@@ -3109,63 +3143,29 @@ impl CommandWatchHub {
         let key = WatchKey {
             environment_id: route.target.instance_id.clone(),
         };
-        let mut entries = self.entries.lock().await;
-        let entry = if let Some(entry) = entries.get(&key) {
-            entry.clone()
-        } else {
-            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-            let request = "ws://execd/commands/watch"
-                .into_client_request()
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            #[cfg(feature = "agent-api")]
-            let request = {
-                let mut request = request;
-                if let Some(access) = &gateway.execd_access {
-                    access
-                        .apply(_tenant_id, &route.target.instance_id, &mut request)
-                        .await
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "Environment runtime access unavailable",
-                            )
-                        })?;
-                }
-                request
-            };
-            let stream = gateway
-                .open_authorized_stream_with_activity(route, true)
-                .await?;
-            let (websocket, _) = tokio_tungstenite::client_async(request, stream)
-                .await
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            let (control, controls) = mpsc::channel(self.config.queue_capacity);
-            let (events, _) = broadcast::channel(self.config.queue_capacity);
-            let entry = WatchEntry {
-                control,
-                events: events.clone(),
-            };
-            entries.insert(key.clone(), entry.clone());
-            self.metrics.environments.fetch_add(1, Ordering::Relaxed);
-            self.metrics
-                .downstream_streams
-                .fetch_add(1, Ordering::Relaxed);
-            let all_entries = Arc::clone(&self.entries);
-            let metrics = Arc::clone(&self.metrics);
-            let ping_interval = self.config.ping_interval;
-            tokio::spawn(async move {
-                // Retire the shared entry before waiting for a close reply so
-                // a new subscriber never joins a socket already shutting down.
-                let retire = async {
-                    all_entries.lock().await.remove(&key);
-                    metrics.environments.fetch_sub(1, Ordering::Relaxed);
-                    metrics.downstream_streams.fetch_sub(1, Ordering::Relaxed);
-                    metrics.reconnects.fetch_add(1, Ordering::Relaxed);
-                };
-                run_downstream_watch(websocket, controls, events, ping_interval, retire).await;
-            });
-            entry
+        let slot = {
+            let mut entries = self
+                .entries
+                .lock()
+                .map_err(|_| io::Error::other("command watch registry lock poisoned"))?;
+            if let Some(slot) = entries.get(&key).and_then(std::sync::Weak::upgrade) {
+                slot
+            } else {
+                let slot = Arc::new(WatchSlot {
+                    entry: tokio::sync::OnceCell::new(),
+                    key: key.clone(),
+                    entries: Arc::downgrade(&self.entries),
+                });
+                entries.insert(key, Arc::downgrade(&slot));
+                slot
+            }
         };
+        // Initialization, authentication and queue backpressure are independent
+        // for each environment; the registry lock never covers an await.
+        let entry = slot
+            .entry
+            .get_or_try_init(|| self.connect(gateway, route, _tenant_id, slot.clone()))
+            .await?;
         let receiver = entry.events.subscribe();
         entry
             .control
@@ -3173,9 +3173,68 @@ impl CommandWatchHub {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "command watch closed"))?;
         Ok(HubSubscription {
-            control: entry.control,
+            control: entry.control.clone(),
             events: receiver,
         })
+    }
+
+    async fn connect(
+        &self,
+        gateway: &Ingress,
+        route: RouteHandle,
+        _tenant_id: &str,
+        slot: Arc<WatchSlot>,
+    ) -> io::Result<WatchEntry> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let request = "ws://execd/commands/watch"
+            .into_client_request()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        #[cfg(feature = "agent-api")]
+        let request = {
+            let mut request = request;
+            if let Some(access) = &gateway.execd_access {
+                access
+                    .apply(_tenant_id, &route.target.instance_id, &mut request)
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Environment runtime access unavailable",
+                        )
+                    })?;
+            }
+            request
+        };
+        let stream = gateway
+            .open_authorized_stream_with_activity(route, true)
+            .await?;
+        let (websocket, _) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let (control, controls) = mpsc::channel(self.config.queue_capacity);
+        let (events, _) = broadcast::channel(self.config.queue_capacity);
+        let entry = WatchEntry {
+            control,
+            events: events.clone(),
+        };
+        self.metrics.environments.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .downstream_streams
+            .fetch_add(1, Ordering::Relaxed);
+        let metrics = Arc::clone(&self.metrics);
+        let ping_interval = self.config.ping_interval;
+        tokio::spawn(async move {
+            // Retire before waiting for a close reply so new subscribers use a
+            // fresh slot. Old subscribers cannot remove that replacement.
+            let retire = async {
+                slot.retire();
+                metrics.environments.fetch_sub(1, Ordering::Relaxed);
+                metrics.downstream_streams.fetch_sub(1, Ordering::Relaxed);
+                metrics.reconnects.fetch_add(1, Ordering::Relaxed);
+            };
+            run_downstream_watch(websocket, controls, events, ping_interval, retire).await;
+        });
+        Ok(entry)
     }
 }
 
@@ -4707,6 +4766,9 @@ mod processing_tests;
 
 #[cfg(test)]
 mod access_policy_tests;
+#[cfg(all(test, feature = "mock-e2e"))]
+#[path = "server/command_watch_tests.rs"]
+mod command_watch_tests;
 #[cfg(test)]
 mod command_watch_drain_tests {
     use super::*;
