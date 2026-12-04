@@ -176,15 +176,18 @@ impl Controller {
             }
         } else if self.record.state == EnvironmentState::Failed {
             let held = self.record.resources_held;
+            let input_count = self.record.execution_artifacts.len();
             // Failed creates release capacity independently of backend cleanup.
             // Retrying cleanup must not delay publication of that released ledger.
             let cleanup = self.cleanup().await;
-            let released = held && !self.record.resources_held;
-            if released {
+            let record_changed = held != self.record.resources_held
+                || input_count != self.record.execution_artifacts.len();
+            if record_changed {
                 self.record.revision =
                     self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+                self.durability = None;
             }
-            if released || self.durability != Some(crate::Durability::Published) {
+            if self.durability != Some(crate::Durability::Published) {
                 self.sync().await?;
             }
             cleanup?;

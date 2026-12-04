@@ -2097,6 +2097,61 @@ async fn golden_clone_uses_the_same_restore_references_and_collection() {
 }
 
 #[tokio::test]
+async fn failed_snapshot_clone_publishes_input_release_once_on_cleanup_retry() {
+    use adx_core::snapshots::{Reference, SnapshotKind};
+
+    let (_temp, backend, node, mut spec, mut assignment) = fixture();
+    let source = node.environment(spec.clone(), assignment.clone()).unwrap();
+    let running = source.create().await.unwrap();
+    let mut snapshot = source
+        .snapshot(adxlet::checkpoint::SnapshotRequest {
+            kind: SnapshotKind::Regular,
+            operation_id: "cleanup-retry".into(),
+            expected_revision: running.record.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        })
+        .await
+        .unwrap()
+        .snapshot;
+    source.delete().await.unwrap();
+    spec.id = "clone".into();
+    spec.snapshot_id = Some(snapshot.id.clone());
+    assignment.environment_id = spec.id.clone();
+    snapshot
+        .acquire(
+            "tenant",
+            Reference::Restore {
+                environment_id: spec.id.clone(),
+            },
+        )
+        .unwrap();
+    let clone = node.environment(spec, assignment).unwrap();
+    *backend.fail_restore.lock().unwrap() = true;
+    *backend.fail_remove.lock().unwrap() = true;
+    assert!(clone.create_from_snapshot(snapshot).await.is_err());
+    let failed = clone.sync().await.unwrap().record;
+    assert!(!failed.resources_held);
+    assert!(!failed.execution_artifacts.is_empty());
+
+    *backend.fail_remove.lock().unwrap() = false;
+    *backend.unavailable_commit.lock().unwrap() = true;
+    assert!(clone.tick().await.is_err());
+    assert_eq!(backend.committed_records.lock().unwrap()["clone"], failed);
+
+    *backend.unavailable_commit.lock().unwrap() = false;
+    clone.tick().await.unwrap();
+    let published = backend.committed_records.lock().unwrap()["clone"].clone();
+    assert!(published.execution_artifacts.is_empty());
+    assert_eq!(published.revision, failed.revision + 1);
+    clone.tick().await.unwrap();
+    assert_eq!(
+        backend.committed_records.lock().unwrap()["clone"],
+        published
+    );
+}
+
+#[tokio::test]
 async fn failed_snapshot_copy_publishes_failure_without_booting_an_image() {
     use adx_core::snapshots::{Reference, Snapshot};
     let (temp, backend, node, mut spec, mut assignment) = fixture();
