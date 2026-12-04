@@ -663,7 +663,7 @@ class Commands:
                         command_id=stable_id,
                         request_id=error.request_id,
                     ) from error
-                if error.status_code in (429, 503):
+                if error.code == "RESOURCE_EXHAUSTED" and error.status_code in (429, 503):
                     raise ResourceExhausted(
                         str(error.payload.get("error", error)),
                         response=error,
@@ -678,7 +678,7 @@ class Commands:
                         command_id=stable_id,
                         request_id=error.request_id,
                     ) from error
-                raise RuntimeError(str(error.payload.get("error", error))) from error
+                raise error
             except Exception as error:
                 if (
                     isinstance(error, EnvironmentError)

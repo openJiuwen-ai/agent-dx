@@ -1147,4 +1147,6 @@ retain their captured options and must be checked before changing their mount po
 
 A direct filesystem failure exposes `EnvironmentHTTPError.code` and `filesystem`. HTTP 507 carries `FILESYSTEM_NO_SPACE` or `FILESYSTEM_QUOTA_EXCEEDED` with the reported errno and operation. ENOSPC may include sampled available bytes and inodes. A failed upload may have written part of its destination. Resumable uploads honor a terminal error and restart reads at the server's confirmed offset after a lost response. A full command registry reports its request, environment and command IDs, HTTP 429, and the service's retry and outcome fields on `ResourceExhausted`.
 
+Resumable uploads require a nonnegative integer offset in each status reply and chunk acknowledgement. If the value is missing, malformed or outside the attempted byte range, the SDK stops before commit with `INVALID_UPLOAD_RESPONSE` and exposes the upload ID as `operation_id`. Other command-start service errors retain their HTTP status and code, including rate limiting and service unavailability.
+
 Create failures can include `EnvironmentHTTPError.stage`. Scheduling diagnostics in `scheduling_failure["compatibleResources"]` include the count of workers that fit the whole request at total capacity after non-scalar placement filtering.

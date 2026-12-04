@@ -80,6 +80,16 @@ class _IncompleteDownloadResponse(EnvironmentError):
     """A complete HTTP response ended before the expected file bytes arrived."""
 
 
+def _checked_upload_offset(payload: object, minimum: int, maximum: int, environment_id: str, upload_id: str) -> int:
+    offset = payload.get("offset") if isinstance(payload, dict) else None
+    if isinstance(offset, bool) or not isinstance(offset, int) or not minimum <= offset <= maximum:
+        raise EnvironmentError(
+            f"invalid upload offset, expected an integer in [{minimum}, {maximum}]",
+            code="INVALID_UPLOAD_RESPONSE", outcome="unknown", environment_id=environment_id, operation_id=upload_id,
+        )
+    return offset
+
+
 class EnvironmentNotFound(EnvironmentError):
     def __init__(self, environment_id: str, message: Optional[str] = None):
         super().__init__(
@@ -1011,9 +1021,8 @@ class EnvironmentClient:
                     first_error=first_error or exc,
                 ) from exc
             else:
-                error = self._http_error(resp, request_id=request_id) if resp.status_code >= 400 else None
-                if error is not None and error.environment_id is None:
-                    error.environment_id = environment_id
+                error = (self._http_error(resp, request_id=request_id, environment_id=environment_id)
+                         if resp.status_code >= 400 else None)
                 if resp.status_code == 404 and error is not None and error.code != _RELAY_CONNECT_TIMEOUT:
                     if error.payload.get("error_code"):
                         # EXECD uses 404 for an operation-level missing command.
@@ -1216,6 +1225,7 @@ class EnvironmentClient:
         url: str,
         timeout: Optional[float],
         *,
+        environment_id: str,
         stream=False,
         deadline: Optional[float] = None,
         read_idle_timeout: Optional[float] = None,
@@ -1282,7 +1292,7 @@ class EnvironmentClient:
                     else:
                         content = b"".join(self.download_chunks(response.iter_raw(), deadline))
                         response = httpx.Response(response.status_code, headers=response.headers, content=content)
-                error = self._http_error(response, request_id=request_id)
+                error = self._http_error(response, request_id=request_id, environment_id=environment_id)
                 resuming = self._is_resuming(response, error, request_id)
                 retryable_download = retry_download_status and method == "GET" and not resuming
                 retryable_error = (
@@ -1376,9 +1386,7 @@ class EnvironmentClient:
         if total == 0:
             return self.upload_bytes_direct(environment_id, b"", remote_path, rpc_timeout)
         upload_id = self._new_request_id("upload")
-        offset = self._upload_status(environment_id, remote_path, upload_id, rpc_timeout)
-        if offset != 0:
-            raise EnvironmentError("new upload has a nonzero offset", code="INVALID_UPLOAD_RESPONSE")
+        offset = self._upload_status(environment_id, remote_path, upload_id, rpc_timeout, minimum=0, maximum=0)
         attempts = 0
         with open(local_path, "rb") as f:
             while offset < total:
@@ -1396,22 +1404,15 @@ class EnvironmentClient:
                     )
                 except EnvironmentError as error:
                     if error.retry == "never" or error.outcome == "terminal" or attempts >= self._resume_max_retries:
-                        raise
+                        raise error
                     attempts += 1
-                    confirmed = self._upload_status(environment_id, remote_path, upload_id, rpc_timeout)
-                    if not offset <= confirmed <= end:
-                        raise EnvironmentError(
-                            "invalid resume offset", code="INVALID_UPLOAD_RESPONSE", outcome="unknown",
-                        ) from error
                     # Re-read from the acknowledged offset even if only part of
                     # the chunk was written before its response was lost.
-                    offset = confirmed
-                    continue
-                if type(result.get("offset")) is not int or result["offset"] != end:
-                    raise EnvironmentError(
-                        "invalid upload acknowledgement offset", code="INVALID_UPLOAD_RESPONSE", outcome="unknown",
+                    offset = self._upload_status(
+                        environment_id, remote_path, upload_id, rpc_timeout, minimum=offset, maximum=end,
                     )
-                offset = end
+                    continue
+                offset = _checked_upload_offset(result, end, end, environment_id, upload_id)
                 attempts = 0
         return self._upload_commit(environment_id, remote_path, upload_id, total, rpc_timeout)
 
@@ -1421,21 +1422,32 @@ class EnvironmentClient:
         remote_path: str,
         upload_id: str,
         rpc_timeout: Optional[float],
+        *,
+        minimum: int,
+        maximum: int,
     ) -> int:
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/upload/status"
+        request_id = self._new_request_id("upload-status")
         try:
-            with self._data_response("GET", url, rpc_timeout,
+            with self._data_response(
+                "GET", url, rpc_timeout, environment_id=environment_id,
                 params={"path": remote_path, "uploadId": upload_id},
-
+                headers={"X-ADX-Request-ID": request_id},
             ) as resp:
                 pass
         except httpx.RequestError as e:
-            raise EnvironmentError(f"direct upload status {environment_id} failed: {e}") from e
+            raise EnvironmentError(
+                f"direct upload status {environment_id} failed: {e}", environment_id=environment_id,
+                operation_id=upload_id, request_id=request_id,
+            ) from e
         try:
-            parsed = resp.json()
+            payload = resp.json()
         except ValueError as e:
-            raise EnvironmentError("direct upload status returned non-JSON body") from e
-        return int(parsed.get("offset", 0))
+            raise EnvironmentError(
+                "direct upload status returned non-JSON body", code="INVALID_UPLOAD_RESPONSE", outcome="unknown",
+                environment_id=environment_id, operation_id=upload_id, request_id=request_id,
+            ) from e
+        return _checked_upload_offset(payload, minimum, maximum, environment_id, upload_id)
 
     def _upload_commit(
         self,
@@ -1448,7 +1460,7 @@ class EnvironmentClient:
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/upload/commit"
         request_id = self._new_request_id("upload-commit")
         try:
-            with self._data_response("POST", url, rpc_timeout,
+            with self._data_response("POST", url, rpc_timeout, environment_id=environment_id,
                 params={
                     "path": remote_path,
                     "uploadId": upload_id,
@@ -1522,16 +1534,12 @@ class EnvironmentClient:
             params = {"path": remote_path, "type": upload_type}
             if extra_params:
                 params.update(extra_params)
-            with self._data_response("POST", url, rpc_timeout,
+            with self._data_response("POST", url, rpc_timeout, environment_id=environment_id,
                 params=params,
                 content=content,
                 headers=headers,
             ) as resp:
                 pass
-        except EnvironmentHTTPError as error:
-            if error.environment_id is None:
-                error.environment_id = environment_id
-            raise
         except httpx.RequestError as e:
             raise EnvironmentError(
                 f"direct upload {environment_id} failed: {e}", code="OUTCOME_UNKNOWN",
@@ -1572,7 +1580,7 @@ class EnvironmentClient:
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/download"
         try:
             with self._data_response(
-                "GET", url, rpc_timeout, stream=True,
+                "GET", url, rpc_timeout, environment_id=environment_id, stream=True,
                 params={"path": remote_path, "type": download_type},
             ) as resp:
                 self._write_stream_to_file(resp, local_path, append=False)
@@ -1623,7 +1631,7 @@ class EnvironmentClient:
             try:
                 with self._data_response(
                     "GET", url, total_timeout, stream=True, deadline=deadline, read_idle_timeout=idle_timeout,
-                    retry_download_status=True,
+                    retry_download_status=True, environment_id=environment_id,
                     params={"path": remote_path, "type": "file"},
                     headers=headers,
                 ) as resp:
@@ -1686,7 +1694,7 @@ class EnvironmentClient:
             try:
                 with self._data_response(
                     "GET", url, total_timeout, stream=True, deadline=deadline, read_idle_timeout=idle_timeout,
-                    retry_download_status=True, stream_control=stream_control,
+                    retry_download_status=True, stream_control=stream_control, environment_id=environment_id,
                     params={"path": remote_path, "type": "file"}, headers=headers,
                 ) as response:
                     if offset and response.status_code != 206:
@@ -1821,9 +1829,8 @@ class EnvironmentClient:
         """Download bytes over the required /direct binary data path."""
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/download"
         try:
-            with self._data_response("GET", url, rpc_timeout,
+            with self._data_response("GET", url, rpc_timeout, environment_id=environment_id,
                 params={"path": remote_path, "type": "file"},
-
             ) as resp:
                 pass
         except httpx.RequestError as e:
@@ -1873,7 +1880,9 @@ class EnvironmentClient:
     # ── internal ───────────────────────────────────────────────────────
 
     @staticmethod
-    def _http_error(resp: httpx.Response, *, request_id: Optional[str] = None) -> EnvironmentHTTPError:
+    def _http_error(
+        resp: httpx.Response, *, request_id: Optional[str] = None, environment_id: Optional[str] = None,
+    ) -> EnvironmentHTTPError:
         try:
             payload = resp.json()
         except (AttributeError, ValueError):
@@ -1899,7 +1908,7 @@ class EnvironmentClient:
             retry=detail.get("retry"),
             outcome=detail.get("outcome"),
             operation_id=detail.get("operationId"),
-            environment_id=detail.get("environmentId"),
+            environment_id=detail.get("environmentId") or environment_id,
             scheduling_failure=detail.get("schedulingFailure"),
             probe_failure=detail.get("probeFailure"),
             request_forwarded=detail.get("requestForwarded")

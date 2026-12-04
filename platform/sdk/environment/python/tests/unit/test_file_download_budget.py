@@ -100,6 +100,24 @@ def _file_stat(size, *, entry_type="file"):
     })
 
 
+def test_download_propagates_filesystem_evidence_and_request_identity(client_for):
+    requests = []
+
+    def handler(request):
+        requests.append(request.headers["x-adx-request-id"])
+        return httpx.Response(404, json={
+            "error": "file not found", "error_code": "FILE_NOT_FOUND",
+            "retry": "never", "outcome": "terminal", "filesystem": {"operation": "open", "errno": 2},
+        })
+
+    with pytest.raises(_transport.EnvironmentHTTPError) as caught:
+        client_for(handler).download_bytes_direct("env", "/missing")
+    error = caught.value
+    assert (error.code, error.status_code, error.environment_id) == ("FILE_NOT_FOUND", 404, "env")
+    assert requests == [error.request_id]
+    assert error.filesystem == {"operation": "open", "errno": 2}
+
+
 def _chunked_file(body, clock):
     return httpx.Response(
         200, headers={"Transfer-Encoding": "chunked"}, stream=TimedStream(clock, [(0, body)]),
