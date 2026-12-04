@@ -29,6 +29,8 @@ mod publication_regressions;
 mod receipt_expiry;
 #[path = "support/recovery_profile.rs"]
 mod recovery_profile;
+#[path = "common/redis_proxy.rs"]
+pub mod redis_proxy;
 #[path = "storage/snapshot_preparation.rs"]
 mod snapshot_preparation;
 #[path = "storage/standby.rs"]

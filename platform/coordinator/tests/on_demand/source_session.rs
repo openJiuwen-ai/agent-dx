@@ -364,6 +364,159 @@ async fn replace_unverified_pod(quiesced: bool) {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn scoped_worker_rebuild_can_resume_an_undelivered_verify_intent() {
+    for retry_original in [false, true] {
+        let redis = common::Redis::new().await;
+        let proxy = crate::redis_proxy::Proxy::new(&redis.url).await;
+        let store = adx_coordinator::storage::RedisStore::connect(
+            &proxy.url,
+            "test",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let session = store.begin(1).await.unwrap();
+        let rig = Rig::with_session(Duration::from_secs(2), 3600, spec(), redis, session).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(adx_coordinator::autoscaling::serve(
+            listener,
+            rig.rpc.clone(),
+        ));
+        let period = Duration::from_secs(60);
+        let mut old = worker("c", &rig.address, rig.remote.clone(), None).await;
+        old.manager.isolate_upgrade_bootstrap().unwrap();
+        report(&mut old, &rig.address, period).await.unwrap();
+        let mut action = json!({"task_id":"group","epoch":1,"operation_id":"validate","node_id":"c",
+            "pod_uid":"old-pod","node_session_id":old.report.session_id});
+        post_upgrade(
+            address,
+            "tasks",
+            json!({"task_id":"group","epoch":1,"namespace":"test","daemonset_uid":"ds",
+            "target_image":format!("image@sha256:{}", "e".repeat(64)), "scoped_registration":true,
+            "nodes":[{"node_id":"c","pod_uid":"old-pod","node_session_id":old.report.session_id}]}),
+        )
+        .await;
+        let quiesce = "tasks/group/quiesce";
+        let verify = "tasks/group/verify-node";
+        let permit = post_upgrade(address, quiesce, action.clone()).await;
+        action["permit_id"] = permit["permit_id"].clone();
+
+        // Redis executes the real verification CAS but never returns its reply
+        // to the Coordinator. Its next instruction, the worker control RPC, cannot run.
+        proxy.hold_matching_response(br#""phase":"verif"#);
+        let request = action.to_string();
+        let pending =
+            tokio::spawn(async move { upgrade_response(address, "POST", verify, request).await });
+        timeout(Duration::from_secs(5), proxy.gate.reached.notified())
+            .await
+            .unwrap();
+        let client = redis::Client::open(rig._redis.url.as_str()).unwrap();
+        let mut direct = client.get_multiplexed_async_connection().await.unwrap();
+        let raw: String = redis::cmd("HGET")
+            .arg("adx:{test}:control:v1")
+            .arg("node-upgrade")
+            .query_async(&mut direct)
+            .await
+            .unwrap();
+        let task: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let observed = old.manager.inspect_upgrade().await.unwrap();
+        assert_eq!(observed.phase, "quiescing");
+        assert_eq!(observed.revision, permit["revision"].as_u64().unwrap());
+        assert!(task["nodes"]["c"]["control_revision"].as_u64().unwrap() > observed.revision);
+        assert!(!old.manager.accepting_allocations());
+        if retry_original {
+            // Let the intent reply through; the worker applies the control but
+            // cannot provide known inventory in its acknowledgement.
+            old.backend.fail_inventory.store(true, Ordering::SeqCst);
+            proxy.release();
+            let (status, error) = timeout(Duration::from_secs(5), pending)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status, 409, "{error}");
+            old.backend.fail_inventory.store(false, Ordering::SeqCst);
+            let applied = old.manager.inspect_upgrade().await.unwrap();
+            assert_eq!(applied.phase, "verified");
+            assert_eq!(task["nodes"]["c"]["control_revision"], applied.revision);
+            assert!(rig.session.snapshot().await.unwrap().nodes["c"].scheduling_paused);
+            assert_eq!(
+                upgrade_response(address, "POST", "tasks/group/complete", action.to_string())
+                    .await
+                    .0,
+                409
+            );
+            action["permit_id"] = json!("");
+            let confirmed = post_upgrade(address, verify, action.clone()).await;
+            assert_eq!(confirmed["nodes"]["c"]["phase"], "verified");
+            assert_eq!(
+                confirmed["nodes"]["c"]["control_revision"],
+                applied.revision
+            );
+            assert!(old.manager.accepting_allocations());
+        } else {
+            let (status, error) = timeout(Duration::from_secs(8), pending)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(status, 503, "{error}");
+            proxy.release();
+            assert_eq!(
+                old.manager.inspect_upgrade().await.unwrap().revision,
+                observed.revision
+            );
+        }
+
+        old.task.abort();
+        let _ = (&mut old.task).await;
+        let mut next = worker(
+            "c",
+            &rig.address,
+            rig.remote.clone(),
+            Some(&old.report.node_address),
+        )
+        .await;
+        next.manager.isolate_upgrade_bootstrap().unwrap();
+        report(&mut next, &rig.address, period).await.unwrap();
+        action["pod_uid"] = "new-pod".into();
+        action["node_session_id"] = next.report.session_id.clone().into();
+        let (status, enrolled) = upgrade_response(
+            address,
+            "POST",
+            "tasks/group/enroll-node",
+            action.to_string(),
+        )
+        .await;
+        if retry_original {
+            assert_eq!(status, 409, "{enrolled}");
+            assert_eq!(
+                rig.session.upgrade_task().await.unwrap().unwrap().nodes["c"].pod_uid,
+                "old-pod"
+            );
+        } else {
+            assert_eq!(status, 200, "{enrolled}");
+            assert_eq!(enrolled["nodes"]["c"]["pod_uid"], "new-pod");
+            let fresh = post_upgrade(address, quiesce, action.clone()).await;
+            assert_ne!(fresh["permit_id"], permit["permit_id"]);
+            assert_eq!(
+                upgrade_response(address, "POST", verify, action.to_string())
+                    .await
+                    .0,
+                409
+            );
+            action["permit_id"] = fresh["permit_id"].clone();
+            post_upgrade(address, verify, action.clone()).await;
+            assert_eq!(
+                post_upgrade(address, "tasks/group/complete", action).await["phase"],
+                "Completed"
+            );
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn abort_rebinds_an_empty_late_original_pod_before_release() {
     abort_rebinds_late_original(false).await;
 }

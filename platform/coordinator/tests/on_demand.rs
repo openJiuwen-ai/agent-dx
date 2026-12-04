@@ -4,6 +4,8 @@ mod common;
 mod mounts;
 #[path = "support/recovery_profile.rs"]
 mod recovery_profile;
+#[path = "common/redis_proxy.rs"]
+pub mod redis_proxy;
 #[path = "on_demand/retarget.rs"]
 mod retarget;
 #[path = "on_demand/source_session.rs"]
@@ -540,6 +542,15 @@ impl Rig {
     ) -> Self {
         let redis = common::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
+        Self::with_session(timeout, ttl_seconds, specification, redis, session).await
+    }
+    async fn with_session(
+        timeout: Duration,
+        ttl_seconds: u64,
+        specification: EnvironmentSpec,
+        redis: common::Redis,
+        session: Session,
+    ) -> Self {
         let rpc = CoordinatorRpc::new(
             session.clone(),
             Placement::Pack,

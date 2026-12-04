@@ -111,16 +111,24 @@ to exit. If Kubernetes rebuilt an unverified Pod on the same worker, the executo
 must recheck its cloud instance, Node, DaemonSet, image and rootfs before replaying
 `enroll-node` with the new Pod UID and session. Replacement requires a task-owned
 isolated session, strict empty evidence and no outstanding ownership. It invalidates
-the old permit. A verified worker cannot change Pod UID through enrollment.
-Run `quiesce` and `verify-node` for each first acceptance and `complete`
-after all members are verified. An unknown node inventory in a control
-acknowledgement leaves the task active for replay. Verification and completion
+the old permit.
+
+Run `quiesce` and `verify-node` for each first acceptance. While the task shows
+`verifying`, the permit has been consumed and the worker remains paused for
+scheduling. For the same Pod and session, retry `verify-node` to replay the
+saved control revision. If the session changes, enroll the current binding and
+obtain a fresh empty permit. The Coordinator records `verified` after the bound
+session acknowledges the control with a known inventory. A verified worker
+remains pinned to its Pod UID. This also applies to `verified` records written by
+older Coordinators, whose records cannot distinguish intent from confirmation.
+Run `complete` after all members are verified. Verification and completion
 preserve an independent administrative pause. A scoped task accepts no migration, Pod deletion
 or in-place rollback actions. Keep serving workers running and retry the same
 task if verification or finalization is interrupted.
-Deploy scoped-registration support on every Coordinator replica before enabling
-this mode. Older Coordinators reject its persisted task field, including after
-completion while that task remains the latest record.
+Upgrade every Coordinator replica before starting scoped validation. Keep all
+writers on a version that recognizes `verifying` until the task completes.
+Coordinators predating scoped registration reject its persisted task field,
+including after completion while that task remains the latest record.
 
 `register_source:true` explicitly adds a late source with its current Pod UID and
 process session. It is accepted by Active `prepare-node` or `drain-node`, or by Aborting

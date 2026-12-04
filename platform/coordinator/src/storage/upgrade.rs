@@ -16,6 +16,15 @@ pub struct UpgradeNode {
     pub delete_resource_version: Option<String>,
 }
 
+impl UpgradeNode {
+    fn fences_resume(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "evacuating" | "quiescing" | "verifying"
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpgradeOperation {
     pub environment_id: String,
@@ -136,6 +145,13 @@ impl UpgradeTask {
     pub(crate) fn isolates_registration(&self, id: &str) -> bool {
         self.active() && (!self.scoped_registration || self.nodes.contains_key(id))
     }
+    pub(crate) fn owns_upgrade_pause(&self, node: &StoredNode) -> bool {
+        node.scheduling_paused
+            && node
+                .upgrade_pause
+                .as_ref()
+                .is_some_and(|owner| owner.task_id == self.task_id && owner.epoch == self.epoch)
+    }
     pub fn active(&self) -> bool {
         !matches!(self.phase.as_str(), "Completed" | "Aborted")
     }
@@ -219,7 +235,7 @@ impl UpgradeTask {
                     .nodes
                     .get(&stored.assignment.node_id)
                     .is_some_and(|node| {
-                        matches!(node.phase.as_str(), "evacuating" | "quiescing")
+                        node.fences_resume()
                         // Freeze new demand while the existing intents settle before evacuation.
                         || (node.phase == "draining"
                             && self.phase == "Aborting"
@@ -405,7 +421,27 @@ impl Session {
                         && (task.has_rebound_source(id)
                             || (old.phase == "verified" && node.phase == "verified"))
                 });
-                if !enrolls_session && !confirms_delete && !restores_original && !rebinds_session {
+                let verifies = task.scoped_registration
+                    && previous.is_some_and(|old| {
+                        (old.phase == "quiescing" && node.phase == "verifying")
+                            || (old.phase == "verifying" && node.phase != "verifying")
+                    });
+                if verifies {
+                    // Registration or a pause change cannot race a verification acknowledgement.
+                    let field = format!("node:{id}");
+                    let [value] = self.store.fields([field.clone()]).await?;
+                    let current: StoredNode = decode(value.as_deref().ok_or(Error::Conflict)?)?;
+                    if !task.owns_upgrade_pause(&current) {
+                        return Err(Error::Conflict);
+                    }
+                    checks.push((field, value));
+                }
+                if !enrolls_session
+                    && !confirms_delete
+                    && !restores_original
+                    && !rebinds_session
+                    && !verifies
+                {
                     continue;
                 }
                 // Registration does not update this task. Fence DELETE
@@ -419,12 +455,10 @@ impl Session {
             }
             let new_fence = task.active()
                 && (task.nodes.iter().any(|(id, node)| {
-                    matches!(node.phase.as_str(), "evacuating" | "quiescing")
+                    node.fences_resume()
                         && old_active
                             .and_then(|old| old.nodes.get(id))
-                            .is_none_or(|old| {
-                                !matches!(old.phase.as_str(), "evacuating" | "quiescing")
-                            })
+                            .is_none_or(|old| !old.fences_resume())
                 }) || task.operations.iter().any(|(id, operation)| {
                     !operation.settled()
                         && old_active
@@ -593,6 +627,35 @@ mod drain_tests {
                 allowed,
                 "{phase} {session} {original_paused}"
             );
+        }
+    }
+
+    #[test]
+    fn pending_verification_keeps_the_resume_fence_until_acknowledged() {
+        let stored: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "creation_generation":1,
+            "spec":{"id":"env","tenant_id":"test","image":"image","runtime_class":"runsc","priority":0,
+                    "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}},
+            "assignment":{"environment_id":"env","node_id":"n","shard_id":0,"generation":1,"devices":[]}
+        })).unwrap();
+        let mut task = UpgradeTask {
+            phase: "Active".into(),
+            scoped_registration: true,
+            ..Default::default()
+        };
+        for (phase, blocked) in [
+            ("quiescing", true),
+            ("verifying", true),
+            ("verified", false),
+        ] {
+            task.nodes.insert(
+                "n".into(),
+                UpgradeNode {
+                    phase: phase.into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(task.blocks_resume(&stored), blocked, "{phase}");
         }
     }
 

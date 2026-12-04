@@ -337,13 +337,15 @@ impl CoordinatorRpc {
             return Err(Error::Conflict);
         }
         // Persist revocation/authorization intent before it can affect execution.
-        entry.control_revision = entry
-            .control_revision
-            .checked_add(1)
-            .ok_or(Error::Conflict)?;
-        entry.phase = workflow_phase.into();
-        entry.permit_id = None;
-        *task = self.save_task(task.clone()).await?;
+        if workflow_phase != "verifying" || entry.phase != "verifying" {
+            entry.control_revision = entry
+                .control_revision
+                .checked_add(1)
+                .ok_or(Error::Conflict)?;
+            entry.phase = workflow_phase.into();
+            entry.permit_id = None;
+            *task = self.save_task(task.clone()).await?;
+        }
         let entry = task.nodes.get(id).ok_or(Error::Conflict)?;
         let control = pb::NodeUpgradeControl {
             task_id: task.task_id.clone(),
@@ -566,10 +568,9 @@ impl CoordinatorRpc {
                 }
                 "quiesce" => {
                     if (task.scoped_registration
-                        && task
-                            .nodes
-                            .get(&request.node_id)
-                            .is_some_and(|node| node.phase == "verified"))
+                        && task.nodes.get(&request.node_id).is_some_and(|node| {
+                            matches!(node.phase.as_str(), "verifying" | "verified")
+                        }))
                         || (request.rollback && task.phase != "Aborting")
                     {
                         return Err(Error::Conflict);
@@ -657,7 +658,27 @@ impl CoordinatorRpc {
                     let inspection = self.node_view(&target, "").await?;
                     require_verified_node(&target, &inspection)?;
                     let node = task.nodes.get(&request.node_id).ok_or(Error::Conflict)?;
-                    if node.phase != "verified" {
+                    let scoped_verification = task.scoped_registration && node.phase != "verified";
+                    if scoped_verification && !task.owns_upgrade_pause(&target) {
+                        return Err(Error::Conflict);
+                    }
+                    if scoped_verification && node.phase == "verifying" {
+                        // The first attempt consumed the permit before sending its control.
+                        // Replay exactly that revision, whether it reached this session or not.
+                        if inspection.task_id != task.task_id
+                            || inspection.epoch != task.epoch
+                            || !inspection.guarded_resume
+                            || !inspection.grants.is_empty()
+                            || !((inspection.phase == "verified"
+                                && inspection.revision == node.control_revision)
+                                || (inspection.phase == "quiescing"
+                                    && inspection.strict_empty
+                                    && inspection.revision.checked_add(1)
+                                        == Some(node.control_revision)))
+                        {
+                            return Err(Error::Conflict);
+                        }
+                    } else if node.phase != "verified" {
                         if node.permit_id.as_deref() != Some(&request.permit_id)
                             || node.phase != "quiescing"
                         {
@@ -668,8 +689,24 @@ impl CoordinatorRpc {
                             return Err(Error::Conflict);
                         }
                     }
-                    self.control(&mut task, &request.node_id, "verified", vec![])
+                    if scoped_verification {
+                        self.control_with_phase(
+                            &mut task,
+                            &request.node_id,
+                            "verified",
+                            "verifying",
+                            vec![],
+                        )
                         .await?;
+                        task.nodes
+                            .get_mut(&request.node_id)
+                            .ok_or(Error::Conflict)?
+                            .phase = "verified".into();
+                        task = self.save_task(task).await?;
+                    } else {
+                        self.control(&mut task, &request.node_id, "verified", vec![])
+                            .await?;
+                    }
                     self.set_upgrade_scheduling(&task, &request.node_id, false)
                         .await?;
                 }
@@ -1333,7 +1370,10 @@ impl CoordinatorRpc {
             || (new_pod
                 && !(scoped_enrollment
                     && task.scoped_registration
-                    && matches!(previous.phase.as_str(), "pending" | "quiescing")))
+                    && matches!(
+                        previous.phase.as_str(),
+                        "pending" | "quiescing" | "verifying"
+                    )))
         {
             return Ok(false);
         }
@@ -1345,6 +1385,7 @@ impl CoordinatorRpc {
             "pending" => (rollback || task.scoped_registration) && original_pod,
             "evacuating" | "draining" => original_pod,
             "quiescing" => original_pod || rollback,
+            "verifying" => task.scoped_registration && scoped_enrollment && original_pod,
             _ => false,
         };
         if !eligible
@@ -1373,7 +1414,7 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
-        if new_pod {
+        if new_pod || previous.phase == "verifying" {
             // Local strict-empty evidence cannot see an unpublished Coordinator claim.
             let inventory = self
                 .scaling_instances(crate::autoscaling::InstanceQuery {
