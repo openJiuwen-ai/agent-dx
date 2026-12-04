@@ -1541,7 +1541,7 @@ components:
       additionalProperties: false
       required: [reason, exit_code, message]
       properties:
-        reason: {type: string, enum: [OomKilled, Exited, Missing, ProbeFailed, DeadlineExceeded]}
+        reason: {type: string, enum: [OomKilled, Exited, RuntimeStopped, Missing, ProbeFailed, DeadlineExceeded]}
         exit_code: {type: [integer, "null"], format: int32}
         message: {type: string}
         probe_failure: {$ref: "#/components/schemas/ProbeFailure"}
@@ -1770,6 +1770,27 @@ components:
       type: object
       required: [code, retry, outcome, requestId]
       properties:
+        stage:
+          type: string
+          enum: [scheduling, runtime_prepare, runtime_start, readiness, route_activation, state_publish, unknown]
+        probeFailure: {type: object, additionalProperties: true}
+        schedulingFailure:
+          type: object
+          additionalProperties: true
+          properties:
+            nodeCount: {type: integer, minimum: 0}
+            eligibleNodes: {type: integer, minimum: 0}
+            rejections:
+              type: object
+              additionalProperties: {type: integer, minimum: 0}
+            compatibleResources:
+              type: object
+              required: [nodeCount, fitsCapacityNodes, maxCapacity, maxAvailable]
+              properties:
+                nodeCount: {type: integer, minimum: 0}
+                fitsCapacityNodes: {type: integer, minimum: 0, description: Workers fitting the entire request at total capacity after non-scalar filters}
+                maxCapacity: {type: object, additionalProperties: {type: integer, minimum: 0}}
+                maxAvailable: {type: object, additionalProperties: {type: integer, minimum: 0}}
         code: {type: string, description: Stable symbolic ADX error code}
         retry: {type: string, enum: [never, same_operation, after_backoff]}
         outcome: {type: string, enum: [not_started, terminal, unknown]}

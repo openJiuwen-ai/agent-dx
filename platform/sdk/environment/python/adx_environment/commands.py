@@ -141,7 +141,7 @@ class UnsupportedFeature(RuntimeError):
         self.request_id = request_id
 
 
-class ResourceExhausted(RuntimeError):
+class ResourceExhausted(EnvironmentError):
     def __init__(
         self,
         message: str,
@@ -149,11 +149,18 @@ class ResourceExhausted(RuntimeError):
         environment_id: str = "",
         command_id: str = "",
         request_id: Optional[str] = None,
+        response: Optional[EnvironmentHTTPError] = None,
     ):
-        super().__init__(message)
-        self.environment_id = environment_id
+        super().__init__(
+            message, environment_id=environment_id, request_id=request_id,
+            code=response.code if response is not None else "RESOURCE_EXHAUSTED",
+            retry=response.retry if response is not None else None,
+            outcome=response.outcome if response is not None else None,
+            operation_id=response.operation_id if response is not None else None,
+            request_forwarded=response.request_forwarded if response is not None else None,
+        )
+        self.status_code = response.status_code if response is not None else None
         self.command_id = command_id
-        self.request_id = request_id
 
 
 def _validate_command_id(command_id: str) -> str:
@@ -656,9 +663,10 @@ class Commands:
                         command_id=stable_id,
                         request_id=error.request_id,
                     ) from error
-                if error.status_code in (429, 503):
+                if error.code == "RESOURCE_EXHAUSTED" and error.status_code in (429, 503):
                     raise ResourceExhausted(
                         str(error.payload.get("error", error)),
+                        response=error,
                         environment_id=self._sid,
                         command_id=stable_id,
                         request_id=error.request_id,
@@ -670,7 +678,7 @@ class Commands:
                         command_id=stable_id,
                         request_id=error.request_id,
                     ) from error
-                raise RuntimeError(str(error.payload.get("error", error))) from error
+                raise error
             except Exception as error:
                 if (
                     isinstance(error, EnvironmentError)

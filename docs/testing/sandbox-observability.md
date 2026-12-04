@@ -109,7 +109,7 @@ adxlet 在准备、启动、readiness、路由及发布阶段更新 `observation
 `adx-create-stage`、`adx-create-reason`。只有已确认发布的终态 Failed 才设置 `adx-create-terminal`。
 普通 Unavailable/DeadlineExceeded 不因为错误码相同就升级为确定创建失败。
 
-运行中断 reason：oom、runtime_exit、probe_failed、execution_missing、node_unreachable、
+运行中断 reason：oom、runtime_exit、runtime_stopped、probe_failed、execution_missing、node_unreachable、
 control_unhealthy、unknown。保留原退出码，不按 137 等单一退出码推断 OOM；用户命令非零退出
 不属于 runtime 退出。runtime_class 只有 runsc、firecracker、runc、other。
 现有 sandboxd adapter 的 OOM 分类依赖 backend 明确的 OOM 消息；没有这份证据时保留一般退出分类。

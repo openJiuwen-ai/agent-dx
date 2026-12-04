@@ -56,7 +56,7 @@ contains an `EnvironmentFailure(reason="OomKilled", exit_code=..., message=...)`
 after the terminal state is committed. A failed direct invocation can raise
 `EnvironmentError` with `code="ENVIRONMENT_OOM"`, `retry="never"`, `outcome="terminal"`
 and `failure` details. A committed Failed record with another structured reason
-raises `ENVIRONMENT_FAILED` with the same terminal contract. These exceptions
+raises `ENVIRONMENT_FAILED` with the same terminal contract. A backend that stops before reporting the workload status yields `failure.reason="RuntimeStopped"` and preserves the backend code. These exceptions
 retain `request_id`, `operation_id`, `environment_id` and `first_error` (the first
 transport failure). An unavailable route known not to have accepted the operation
 raises `ENVIRONMENT_UNAVAILABLE` / `same_operation` / `not_started`. Otherwise,
@@ -1152,3 +1152,11 @@ stored Environment specification. Unmarked mounts and other runtimes are unchang
 Source observation failure or an unresolved autofs mount fails creation/restore;
 the node and sandboxd must share the same source-path mount view. Existing snapshots
 retain their captured options and must be checked before changing their mount policy.
+
+### Filesystem and command capacity errors
+
+A direct filesystem failure exposes `EnvironmentHTTPError.code` and `filesystem`. HTTP 507 carries `FILESYSTEM_NO_SPACE` or `FILESYSTEM_QUOTA_EXCEEDED` with the reported errno and operation. ENOSPC may include sampled available bytes and inodes. A failed upload may have written part of its destination. Resumable uploads honor a terminal error and restart reads at the server's confirmed offset after a lost response. A full command registry reports its request, environment and command IDs, HTTP 429, and the service's retry and outcome fields on `ResourceExhausted`.
+
+Resumable uploads require a nonnegative integer offset in each status reply and chunk acknowledgement. If the value is missing, malformed or outside the attempted byte range, the SDK stops before commit with `INVALID_UPLOAD_RESPONSE` and exposes the upload ID as `operation_id`. Other command-start service errors retain their HTTP status and code, including rate limiting and service unavailability.
+
+Create failures can include `EnvironmentHTTPError.stage`. Scheduling diagnostics in `scheduling_failure["compatibleResources"]` include the count of workers that fit the whole request at total capacity after non-scalar placement filtering.

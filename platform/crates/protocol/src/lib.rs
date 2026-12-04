@@ -773,6 +773,7 @@ impl TryFrom<control::RuntimeFailure> for adx_core::RuntimeFailure {
         let reason = match Wire::try_from(value.reason) {
             Ok(Wire::OomKilled) => Reason::OomKilled,
             Ok(Wire::Exited) => Reason::Exited,
+            Ok(Wire::RuntimeStopped) => Reason::RuntimeStopped,
             Ok(Wire::Missing) => Reason::Missing,
             Ok(Wire::ProbeFailed) => Reason::ProbeFailed,
             Ok(Wire::DeadlineExceeded) => Reason::DeadlineExceeded,
@@ -799,6 +800,7 @@ impl From<adx_core::RuntimeFailure> for control::RuntimeFailure {
         let reason = match value.reason {
             Reason::OomKilled => Wire::OomKilled,
             Reason::Exited => Wire::Exited,
+            Reason::RuntimeStopped => Wire::RuntimeStopped,
             Reason::Missing => Wire::Missing,
             Reason::ProbeFailed => Wire::ProbeFailed,
             Reason::DeadlineExceeded => Wire::DeadlineExceeded,
