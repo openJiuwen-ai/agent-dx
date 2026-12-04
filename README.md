@@ -257,7 +257,6 @@ The SDK distribution is `adx-environment`, its Python import is `adx_environment
 - [Deployment configuration](docs/deployment/adxctl.md) and [examples](build/config/examples/README.md)
 - [Remote cluster administration](docs/deployment/adxadmin.md) and [API Key management](docs/testing/api-key-management.md)
 - [Scheduling](docs/testing/scheduling-performance.md), [node lifecycle](docs/testing/node-lifecycle.md), and [route publication](docs/testing/route-publication.md)
-- [Scheduling benchmark results and reproduction steps](docs/testing/scheduling-baseline-comparison.md)
 - [Checkpoint and snapshot storage](docs/testing/snapshot-storage.md)
 - [Runtime stdout/stderr and retention](docs/testing/runtime-logs.md)
 - [Failed Environment GC](docs/testing/failed-environment-gc.md)
