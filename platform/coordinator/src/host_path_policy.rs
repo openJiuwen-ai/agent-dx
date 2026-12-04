@@ -88,6 +88,13 @@ fn validate_text(value: &str) -> Result<()> {
     if value.len() > MAX_TEXT_BYTES {
         return Err(Error::Invalid("denied host path text is too long".into()));
     }
+    // The text is emitted verbatim into structured logs; a control character
+    // would forge or split a log record.
+    if value.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "denied host path text contains a control character".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -330,6 +337,30 @@ mod tests {
             }),
             Err(Error::Invalid(_))
         ));
+        for text in ["line\nbreak", "tab\there", "escape\u{1b}[0m"] {
+            assert!(
+                matches!(
+                    policy.add(DeniedHostPathInput {
+                        path: "/mnt/w".into(),
+                        reason: text.into(),
+                        comment: String::new(),
+                    }),
+                    Err(Error::Invalid(_))
+                ),
+                "reason {text:?}"
+            );
+            assert!(
+                matches!(
+                    policy.add(DeniedHostPathInput {
+                        path: "/mnt/w".into(),
+                        reason: String::new(),
+                        comment: text.into(),
+                    }),
+                    Err(Error::Invalid(_))
+                ),
+                "comment {text:?}"
+            );
+        }
         assert!(matches!(policy.remove("relative"), Err(Error::Invalid(_))));
         assert_eq!(policy.list(), (Vec::new(), 1));
     }
