@@ -68,3 +68,52 @@ It asserts the 256-entry budget on every call and checks the exact final byte
 count. Its reported maximum includes lock acquisition and bookkeeping, so it is
 a conservative upper bound on shard lock hold time, not an isolated hold-time
 measurement. Run it explicitly with `--ignored --nocapture --test-threads=1`.
+
+## Isolate background sampling overhead
+
+`traffic_sampler_ab` uses the same `MeteredIo` byte-update implementation for
+three test-only modes. `counters` retains connection-local atomic byte counters
+but skips registry insertion/removal and aggregation; `registered` retains the
+registry and final close aggregation without starting the sampler; `sampled`
+runs the production sampler. No mode switch exists in production builds.
+
+Build the gateway library tests with `cargo test --locked --release -p
+data-plane-gateway --features mock-e2e --lib -j 2 --no-run`, then pass the compiled
+**test executable** to:
+
+```sh
+bash build/bench/traffic_sampler.sh /absolute/path/to/data_plane_gateway-test /absolute/path/to/new-results
+```
+
+The runner uses one binary, separate processes, all six mode orderings, and
+alternates background sizes 0 and 100000. Each process warms up for two seconds
+and measures for eight. The background entries are registered atomics, not
+100000 open sockets. The simultaneous loopback workload has four 64-KiB bulk
+clients, two 1-KiB request-latency clients, two clients repeatedly connecting,
+exchanging 64 bytes and gracefully closing, and four metric readers. Small
+request clients pause one millisecond and churn clients pause ten milliseconds
+between operations; readers scrape every 100 milliseconds. The churn pause
+keeps repeated runs below the local ephemeral-port/TIME_WAIT capacity without
+changing host network settings. Four Tokio workers run clients, proxy and echo
+backend in one process.
+
+`SAMPLER_AB` JSON records throughput, RTT P50/P95/P99, TCP connect time,
+connect-to-first-reply time (which includes proxy admission), shutdown-to-EOF
+time, server-side `MeteredIo` construction/drop time, and process CPU consumed
+inside the measurement window. The drop measurement includes the stream and
+registry teardown. CPU includes client and echo tasks as well as the proxy;
+CPU seconds per GiB is reported because throughput can differ. `/usr/bin/time`
+adds full-process CPU/RSS, including setup and teardown. Neither TCP connect
+alone nor receiving EOF proves that all server-side cleanup has completed, so
+server construction/drop is also measured.
+
+Every completed proxy connection checks its local byte counters against the
+actual forwarded byte counts. After all connections and fixture entries close,
+registered/sampled modes must match the exact aggregate byte total. The sampler
+must perform batches in sampled mode and zero batches in the other two modes.
+This experiment isolates metric overhead; it does not exercise HTTP routing,
+TLS, the Relay H2 implementation, or runtime creation.
+
+For a direct invocation, `ADX_SAMPLER_BENCH_INTERVAL_MS` overrides the sampling
+interval in test builds only; omission uses the production constant. The JSON
+records the effective interval, allowing frequency comparisons with one binary.

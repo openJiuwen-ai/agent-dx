@@ -46,8 +46,21 @@ struct Shard {
     active: BTreeMap<u64, ActiveConnection>,
     cursor: Option<u64>,
 }
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BenchmarkMode {
+    CountersOnly,
+    Registered,
+    #[default]
+    Sampled,
+}
+
 #[derive(Default)]
 pub(crate) struct TrafficMeter {
+    #[cfg(test)]
+    benchmark_mode: BenchmarkMode,
+    #[cfg(test)]
+    benchmark_interval: Option<std::time::Duration>,
     shards: [Mutex<Shard>; SHARDS],
     completed_sweep_ms: [AtomicU64; SHARDS],
     next_id: AtomicU64,
@@ -59,6 +72,17 @@ pub(crate) struct TrafficMeter {
 }
 impl TrafficMeter {
     pub fn register(self: &Arc<Self>, counters: ByteCounters) -> Registration {
+        // Test-only control: use the identical MeteredIo byte-update path while
+        // measuring the registry and sampler as separate costs.
+        #[cfg(test)]
+        if self.benchmark_mode == BenchmarkMode::CountersOnly {
+            return Registration {
+                owner: self.clone(),
+                key: 0,
+                shard: 0,
+                counters,
+            };
+        }
         self.start_sampler();
         // Unlike pointer-derived shard numbers, consecutive IDs distribute
         // registrations even when allocators align every counter identically.
@@ -87,16 +111,23 @@ impl TrafficMeter {
         }
     }
     fn start_sampler(self: &Arc<Self>) {
+        #[cfg(test)]
+        if self.benchmark_mode != BenchmarkMode::Sampled {
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
         if self.sampler_started.swap(true, Ordering::Relaxed) {
             return;
         }
+        let interval = SAMPLE_INTERVAL;
+        #[cfg(test)]
+        let interval = self.benchmark_interval.unwrap_or(interval);
         let weak = Arc::downgrade(self);
         runtime.spawn(async move {
             loop {
-                tokio::time::sleep(SAMPLE_INTERVAL).await;
+                tokio::time::sleep(interval).await;
                 let Some(meter) = weak.upgrade() else { return };
                 meter.sample_batch();
             }
@@ -178,6 +209,10 @@ pub(crate) struct Registration {
 }
 impl Drop for Registration {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.owner.benchmark_mode == BenchmarkMode::CountersOnly {
+            return;
+        }
         let mut shard = self.owner.shards[self.shard]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -286,3 +321,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for MeteredIo<T> {
 #[cfg(test)]
 #[path = "traffic_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "traffic_sampling_bench.rs"]
+mod sampling_bench;
