@@ -32,6 +32,7 @@ import re
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, Iterable, Optional
 
 import httpx
@@ -244,6 +245,10 @@ _DELETE_MAX_ATTEMPTS = 3
 _DELETE_RETRY_BACKOFF_SECONDS = 0.1
 _LIFECYCLE_MAX_ATTEMPTS = 3
 _LIFECYCLE_RETRY_BACKOFF_SECONDS = 0.1
+_CONTROL_READ_MAX_ATTEMPTS = 12
+_CONTROL_READ_RETRY_BUDGET_SECONDS = 10.0
+_CONTROL_READ_STATUS_CODES = frozenset((429, 502, 503, 504))
+_CONTROL_READ_ERRORS = _DIRECT_SAFE_FALLBACK_ERRORS + _DIRECT_UNKNOWN_OUTCOME_ERRORS
 
 
 class EnvironmentClient:
@@ -307,6 +312,61 @@ class EnvironmentClient:
         self._resume_max_retries = int(os.environ.get("ADX_RESUME_MAX_RETRIES", "3"))
         self._resume_min_size = int(os.environ.get("ADX_RESUME_MIN_SIZE", str(64 * 1024 * 1024)))
 
+    def _control_read_get(self, url: str, *, timeout: float, **kwargs: Any) -> httpx.Response:
+        """Retry an explicit control-plane read; writes and streams never enter here.
+
+        One monotonic budget covers attempts and backoff. HTTPX receives the
+        remaining budget as its per-phase network timeout on every attempt.
+        """
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("control read timeout must be finite and greater than zero")
+        deadline = time.monotonic() + min(timeout, _CONTROL_READ_RETRY_BUDGET_SECONDS)
+        first_error = None
+        last_error = None
+        attempt = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if last_error is not None:
+                    raise last_error
+                raise httpx.ReadTimeout("control read budget exhausted")
+            attempt += 1
+            retry_after = 0.0
+            try:
+                response = self._http.get(url, timeout=remaining, **kwargs)
+            except _CONTROL_READ_ERRORS as error:
+                last_error = error
+            else:
+                if response.status_code not in _CONTROL_READ_STATUS_CODES:
+                    return response
+                last_error = self._http_error(response)
+                last_error.first_error = first_error
+                response.close()
+                if last_error.retry == "never" or last_error.outcome == "terminal":
+                    raise last_error
+                value = response.headers.get("Retry-After")
+                if value is not None:
+                    try:
+                        retry_after = float(value)
+                    except ValueError:
+                        try:
+                            retry_after = parsedate_to_datetime(value).timestamp() - time.time()
+                        except (TypeError, ValueError, OverflowError):
+                            retry_after = 0.0
+                    if not math.isfinite(retry_after) or retry_after < 0:
+                        retry_after = 0.0
+            if first_error is None:
+                first_error = last_error
+            remaining = deadline - time.monotonic()
+            if attempt >= _CONTROL_READ_MAX_ATTEMPTS or remaining <= 0:
+                raise last_error
+            cap = min(0.2 * 2 ** (attempt - 1), 2.0)
+            delay = max(random.uniform(cap / 2, cap), retry_after)
+            if delay >= remaining:
+                raise last_error
+            logger.debug("control read retry attempt=%d delay=%.3fs error=%s", attempt, delay, last_error)
+            time.sleep(delay)
+
     # ── lifecycle ──────────────────────────────────────────────────────
 
     def require_workload_probes(self) -> None:
@@ -319,7 +379,7 @@ class EnvironmentClient:
 
     def _require_capability(self, name: str, description: str) -> None:
         headers = {"X-Auth": self._token} if self._token else {}
-        response = self._http.get(f"{self._base}/capabilities", headers=headers, timeout=10)
+        response = self._control_read_get(f"{self._base}/capabilities", headers=headers, timeout=10)
         if response.status_code in (404, 405, 501):
             raise EnvironmentError(
                 f"server does not support {description}", code="UNSUPPORTED", retry="never", outcome="not_started"
@@ -351,13 +411,13 @@ class EnvironmentClient:
 
     def resources(self) -> Dict[str, Any]:
         """Query the public Environment node-resource endpoint."""
-        resp = self._http.get(
+        resp = self._control_read_get(
             f"{self._base}/resources",
             headers={"Accept": "application/json"},
             timeout=60,
         )
         if resp.status_code >= 400:
-            raise EnvironmentError(f"resource query failed: HTTP {resp.status_code} {resp.text}")
+            raise self._http_error(resp)
         try:
             payload = resp.json()
         except ValueError as exc:
@@ -664,7 +724,7 @@ class EnvironmentClient:
 
     def get_volume(self, volume_id: str) -> Dict[str, Any]:
         return self._json(
-            self._http.get(
+            self._control_read_get(
                 f"{self._base}/volumes/{quote(volume_id, safe='')}",
                 timeout=ADX_GET_DEFAULT_TIMEOUT + self._connection.communication_margin_seconds,
             )
@@ -677,7 +737,7 @@ class EnvironmentClient:
         if page_size is not None:
             params["pageSize"] = page_size
         return self._json(
-            self._http.get(
+            self._control_read_get(
                 f"{self._base}/volumes",
                 params=params,
                 timeout=ADX_GET_DEFAULT_TIMEOUT + self._connection.communication_margin_seconds,
@@ -693,7 +753,7 @@ class EnvironmentClient:
         )
 
     def get_snapshot(self, snapshot_id: str) -> Dict[str, Any]:
-        resp = self._http.get(
+        resp = self._control_read_get(
             f"{self._base}/snapshots/{snapshot_id}",
             timeout=ADX_GET_DEFAULT_TIMEOUT + self._connection.communication_margin_seconds,
         )
@@ -716,7 +776,7 @@ class EnvironmentClient:
             params["pageToken"] = page_token
         if page_size is not None:
             params["pageSize"] = page_size
-        resp = self._http.get(
+        resp = self._control_read_get(
             f"{self._base}/snapshots",
             params=params,
             timeout=ADX_GET_DEFAULT_TIMEOUT + self._connection.communication_margin_seconds,
@@ -840,9 +900,29 @@ class EnvironmentClient:
             environment_id=environment_id,
         ) from last_error
 
+    def list_environments(
+        self, *, page_token: Optional[str] = None, page_size: Optional[int] = None, timeout: float = 60,
+    ) -> Dict[str, Any]:
+        """Read one complete directory page; retain the same cursor across retries."""
+        params = {}
+        if page_token:
+            params["pageToken"] = page_token
+        if page_size is not None:
+            params["pageSize"] = page_size
+        response = self._control_read_get(f"{self._origin}/api/instances", params=params, timeout=timeout)
+        if response.status_code >= 400:
+            raise self._http_error(response)
+        try:
+            page = response.json()
+        except ValueError as exc:
+            raise EnvironmentError("environment list returned invalid JSON") from exc
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            raise EnvironmentError("environment list returned an invalid response")
+        return page
+
     def environment_info(self, environment_id: str, *, timeout: float = 60) -> Dict[str, Any]:
         """Return one Environment through the directory's instance_id query."""
-        resp = self._http.get(
+        resp = self._control_read_get(
             f"{self._origin}/api/instances",
             params={"instance_id": environment_id},
             timeout=timeout,

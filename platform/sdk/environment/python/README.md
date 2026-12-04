@@ -44,6 +44,42 @@ On sandboxd, a custom OCI image supplies its own `PATH`. Pass
 `env={"PATH": "/opt/tools/bin:/usr/bin:/bin"}` when creating an Environment to
 set the request's `PATH` explicitly.
 
+## Read-only control queries and retries
+
+Control-plane GET queries for Environment details, resource capacity, capabilities,
+Volumes and Snapshots retry transient connection/read/write failures and HTTP
+429/502/503/504. A response with `retry="never"` or `outcome="terminal"` stops
+immediately; other HTTP errors, including authentication and not-found errors,
+are not retried. Mutations, command execution and file streams keep their own
+existing retry policies.
+
+Reads allow at most **12 attempts** within a **10-second retry window**, shortened
+by a smaller caller timeout. Attempts and sleeps share the same monotonic budget;
+each HTTPX network phase receives the remaining time as its timeout. This is a
+retry budget, not a hard wall-clock cancellation of a blocking HTTP request.
+Backoff starts at 0.1–0.2 seconds, doubles to a maximum of 1–2 seconds, and uses
+random jitter. Numeric and HTTP-date `Retry-After` values are respected; if the
+requested delay cannot fit the remaining budget, the current error is returned
+without another attempt. Exhausted HTTP retries preserve the final status,
+request ID, retry/outcome fields and `first_error`; exhausted transport errors
+retain their original HTTPX exception type.
+
+`Environment.list()` reads one directory page through the same retry policy:
+
+```python
+items, token = Environment.list(page_size=100, timeout=10)
+while token:
+    next_items, token = Environment.list(page_size=100, page_token=token, timeout=10)
+    items.extend(next_items)
+```
+
+The result is `(list[EnvironmentInfo], next_page_token)`. `page_size` is 1–1000;
+pass `connection=ConnectionConfig(...)` for an explicit endpoint. Retries preserve
+the page cursor. Each page has its own budget; pagination is not a transaction
+across directory revisions. During Coordinator reconnect, a 503 for an invalid
+local directory can be retried until a complete snapshot is available. A lasting
+outage still surfaces as an error; successful retries increase end-to-end latency.
+
 ## OOM diagnostics
 
 Command results and background-command info preserve `exit_signal`, such as

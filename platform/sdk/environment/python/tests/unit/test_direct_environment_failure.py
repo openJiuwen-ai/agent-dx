@@ -110,9 +110,16 @@ def test_terminal_route_after_unknown_attempt_preserves_logical_outcome(
         direct = [request for request in calls if request.method == "POST"]
         assert len(direct) == 2
         assert {json.loads(request.content)["requestId"] for request in direct} == {error.request_id}
-        assert [request.url.path for request in calls] == [
-            "/direct/owned/invoke", "/direct/owned/invoke", "/api/instances"
+        assert [request.url.path for request in calls[:2]] == [
+            "/direct/owned/invoke", "/direct/owned/invoke"
         ]
+        reads = calls[2:]
+        assert all(request.method == "GET" and request.url.path == "/api/instances" for request in reads)
+        if catalog == "outage":
+            assert 1 < len(reads) <= 12
+            assert all(request.extensions["timeout"]["read"] <= 2 for request in reads)
+        else:
+            assert len(reads) == 1
     finally:
         client.close()
 
