@@ -179,8 +179,7 @@ impl CoordinatorRpc {
         &self,
         request: pb::GetEnvironmentRequest,
     ) -> std::result::Result<pb::EnvironmentResult, Status> {
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         let stored = state
             .session
             .get(&request.environment_id)
@@ -228,8 +227,7 @@ impl CoordinatorRpc {
         })
     }
     pub async fn expire_dormant(&self) -> Result<usize> {
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
+        let mut state = self.0.recovered_state().await?;
         let now = recovery::now()?;
         let candidates = state
             .lifecycle

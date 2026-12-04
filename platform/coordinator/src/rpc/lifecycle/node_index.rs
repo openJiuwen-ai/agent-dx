@@ -210,13 +210,25 @@ impl EnvironmentCatalog {
     /// Build before taking the publication lock; readers see one complete
     /// directory. Recovery callers retain their existing recovery fence.
     pub(in super::super) fn replace(&self, values: BTreeMap<String, StoredEnvironment>) {
+        drop(self.install(Self::build(values)));
+    }
+
+    pub(in super::super) fn build(values: BTreeMap<String, StoredEnvironment>) -> Self {
         let next = Self::default();
         for (id, value) in values {
             next.insert(id, value);
         }
-        let next = std::mem::take(&mut *write(&next.directory));
-        let retired = std::mem::replace(&mut *write(&self.directory), next);
-        drop(retired);
+        next
+    }
+
+    /// Prepared is private to the recovery owner. Return the old directory so
+    /// its records are destroyed only after the caller releases State.
+    pub(in super::super) fn install(&self, prepared: Self) -> Self {
+        std::mem::swap(
+            &mut *write(&self.directory),
+            &mut *write(&prepared.directory),
+        );
+        prepared
     }
 
     /// O(log(nodes) + members): an empty node never visits the global catalog.

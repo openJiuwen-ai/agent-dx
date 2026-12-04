@@ -25,8 +25,8 @@ protobuf fields, Redis node membership, nor EnvironmentDirectory chunking.
   interpret every catalog insertion as a new successful durable creation.
 - `replace` builds a complete separate directory before acquiring the directory
   publication write lock, then swaps it atomically. Old readers retain their
-  captured records and identity. Existing authoritative recovery fences remain
-  necessary; this does not remove the surrounding State recovery workflow.
+  captured records and identity. `build` constructs a private replacement;
+  `install` swaps it and returns the old catalog for retirement outside State.
 - RoutePublisher separately owns `View::node_members`. `replace_source` and
   `remove_source` update it from the same committed changes as routes; full repair
   builds it before acquiring the view publication lock.
@@ -46,8 +46,25 @@ logical index payload bytes separately from unmeasured BTree allocator overhead.
 
 InspectNode still scans shared artifact references and reads Snapshot/hold
 inventory. Its shared-artifact scan runs outside State, but remains O(all
-Environments). Full authoritative recovery retains its existing State lock and
-full-record restoration work. These are not node-query scale results.
+Environments). Reference and Snapshot/hold indexing belongs to implementation
+package 03; the complete InspectNode cost is not yet O(local members).
+
+`Inner::recovered_state` serializes authoritative recovery with a separate recovery
+mutex. It marks State unhealthy and detaches its input maps under a short State
+lock. An owned task then performs the claim barrier, inspection refresh, durable
+snapshot read, volume-owner read, scheduler restoration and index construction
+outside State. The scheduler/index build runs on the blocking pool. Cancelling
+the requesting RPC does not cancel this owner or lose queued specifications.
+
+Publication reacquires State, checks epoch, recovery generation and Lifecycle
+identity, then holds the storage publication cursor stable while checking its
+revision, transport generation, active epoch and dirty set. Only prepared maps
+and handles are swapped at publication. Replaced schedulers, records, indices
+and metrics are destroyed after State unlock. Failed reads or stale evidence
+restore the detached inputs, keep authority unhealthy and use the existing
+recovery backoff. Normal state mutations and independent Running publications
+remain fenced during recovery. Full restoration is still O(all records), but
+that work no longer occupies State.
 
 ## Verification
 
@@ -72,4 +89,8 @@ while querying one node to detect accidental global-catalog access. RPC tests
 hold the response builder to exercise migration and existing recovery/session
 fences. The route test uses 1,000 nodes and 100,000 records and verifies address
 updates, routability revocations, migration, and node deletion. WatchNodes tests
-check shared frame identity and delivery while State is held.
+check shared frame identity and delivery while State is held. Authoritative
+recovery tests pause storage reads and prepared builds, assert State is available,
+cancel the requester, replace the recovery generation or durable node session,
+and fail/reconnect Redis. They verify that stale views are rejected and pending
+inputs survive both failed recovery and caller cancellation.

@@ -216,8 +216,7 @@ fn retry_preparation_error(error: &Error) -> bool {
 
 impl CoordinatorRpc {
     async fn preparation_session(&self) -> Result<Session> {
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
+        let state = self.0.recovered_state().await?;
         state.healthy()?;
         Ok(state.session.clone())
     }

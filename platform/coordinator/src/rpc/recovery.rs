@@ -637,11 +637,14 @@ mod tests {
                 session.commit(failed).await.unwrap();
                 state.invalidate_node("source").await.unwrap();
             }
-            for _ in 0..state.scheduler.shards.len() {
-                state.drive().await.unwrap_or_else(|error| {
+            let rounds = state.scheduler.shards.len();
+            drop(state);
+            for _ in 0..rounds {
+                rpc.drive_scheduling().await.unwrap_or_else(|error| {
                     panic!("planned transfer resume={resume}, fault={fault}: {error:?}")
                 });
             }
+            let mut state = rpc.0.state.lock().await;
             let current = session.get("move").await.unwrap();
             if fault == "none" {
                 assert_eq!(current.assignment.node_id, "target");

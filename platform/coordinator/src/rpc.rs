@@ -4,6 +4,9 @@ use adx_transport::rpc::RpcClient;
 type RpcFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
 
 mod artifacts;
+mod authoritative_recovery;
+#[cfg(test)]
+mod authoritative_recovery_tests;
 mod autoscaling;
 mod central_batch;
 mod checkpoint_cleanup;
@@ -580,6 +583,9 @@ struct Inner {
     business_fenced: Arc<std::sync::atomic::AtomicBool>,
     volume_domains: std::sync::RwLock<BTreeMap<String, adx_core::volumes::StorageDomain>>,
     upgrade_lock: Mutex<()>,
+    recovery_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    recovery_build_pause: StdMutex<Option<Arc<authoritative_recovery_tests::BuildPause>>>,
     created: std::sync::atomic::AtomicU64,
     reclaimers: std::sync::RwLock<adx_checkpoint_storage::reclaim::Reclaimers>,
     resume_admission: Arc<tokio::sync::Semaphore>,
@@ -892,6 +898,9 @@ impl CoordinatorRpc {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
             upgrade_lock: Mutex::new(()),
+            recovery_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            recovery_build_pause: Default::default(),
             created: Default::default(),
             create_locks: Default::default(),
             create_inspections: create_inspection::Inspections::start(session.clone()),
@@ -1085,8 +1094,7 @@ impl CoordinatorRpc {
     pub async fn expire_nodes(&self) -> Result<usize> {
         let mut invalidated = 0;
         let unconfirmed: Vec<_> = {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await?;
+            let mut state = self.0.recovered_state().await?;
             state.healthy()?;
             let expired: Vec<_> = state
                 .nodes
@@ -1200,6 +1208,7 @@ impl CoordinatorRpc {
         for (id, assignment) in expired {
             let _publication = self.create_guard(format!("publication:{id}")).await;
             let mut state = self.0.state.lock().await;
+            state.healthy()?;
             if state
                 .lifecycle
                 .deadlines
@@ -1501,8 +1510,7 @@ impl CoordinatorRpc {
         let session = self.0.session.clone();
         if !session.inspection_ready().await || session.missing_publication_hint(&raw.id).is_none()
         {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
+            let state = self.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
         }
         let inspection_result = if self.ordinary_create_known_missing(&raw, &request_id) {
@@ -1583,6 +1591,7 @@ impl CoordinatorRpc {
             };
         if schedule_deadline.is_none() {
             let mut state = self.0.state.lock().await;
+            state.healthy().map_err(status)?;
             if inspection.is_some()
                 && missing
                 && state
@@ -1868,8 +1877,7 @@ impl CoordinatorRpc {
         spec: &EnvironmentSpec,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<Option<adx_core::scheduling::SchedulingFailure>, Status> {
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         if state.claims_in_flight.contains_key(&spec.id) {
             return Err(Status::deadline_exceeded(
@@ -1957,7 +1965,7 @@ impl CoordinatorRpc {
             // Retire an optional pending Claim as well as the memory reservation;
             // unsuccessful initial attempts have no durable creation result.
             session.abandon_initial(&record.assignment).await?;
-            let mut state = self.0.state.lock().await;
+            let mut state = self.0.recovered_state().await?;
             if state
                 .lifecycle
                 .environments
@@ -2127,8 +2135,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         if r.node_id.trim().is_empty() {
             return Err(Status::invalid_argument("node_id required"));
         }
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         let locally_accepting = state
             .live
@@ -2232,8 +2239,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         };
         let request = request.into_inner();
         {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
+            let state = self.0.recovered_state().await.map_err(status)?;
             state
                 .live_claimant(&node, &request.node_session_id, self.0.heartbeat_timeout)
                 .map_err(status)?;
@@ -2263,8 +2269,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             if principal != Principal::Node(r.node_id.clone()) {
                 return Err(Status::permission_denied("node identity mismatch"));
             }
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
+            let state = self.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
             let live = state.live.get(&r.node_id).ok_or_else(|| {
                 Status::failed_precondition("register node before reconciliation")
@@ -2472,8 +2477,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         let service = self.clone();
         tokio::spawn(async move {
             let predecessor = service.replacement_predecessor(&r).await;
-            let mut state = service.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
+            let mut state = service.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
             if state.nodes.get(&r.node_id).is_some_and(|n| {
                 n.retirement.as_ref().is_some_and(|r| r.unregistered)

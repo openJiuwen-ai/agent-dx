@@ -331,8 +331,7 @@ impl CoordinatorRpc {
         record: &EnvironmentRecord,
         session: &str,
     ) -> Result<Session> {
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
+        let mut state = self.0.recovered_state().await?;
         state.healthy()?;
         let node = &record.assignment.node_id;
         if state.heartbeat_expired(node, self.0.heartbeat_timeout) {
@@ -382,8 +381,7 @@ impl pb::volume_execution_service_server::VolumeExecutionService for Coordinator
                         "only owning node may authorize execution",
                     ));
                 }
-                let mut state = self.0.state.lock().await;
-                state.recover_authoritative_state().await.map_err(status)?;
+                let mut state = self.0.recovered_state().await.map_err(status)?;
                 state.healthy().map_err(status)?;
                 state
                     .live_claimant(
@@ -588,8 +586,7 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
                 }
                 let request = request.into_inner();
                 tenant(request.caller.as_ref(), &request.tenant_id)?;
-                let mut state = self.0.state.lock().await;
-                state.recover_authoritative_state().await.map_err(status)?;
+                let mut state = self.0.recovered_state().await.map_err(status)?;
                 state.healthy().map_err(status)?;
                 if let Some(spec) = state.specs.get(&request.owner_id) {
                     tenant(request.caller.as_ref(), &spec.tenant_id)?;

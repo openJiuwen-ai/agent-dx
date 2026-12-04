@@ -78,8 +78,8 @@ fn creation_future_layouts_leave_room_on_the_default_thread_stack() {
             future_size(|state: &'static mut State| state.drive()),
         ),
         (
-            "state.recover_authoritative_state",
-            future_size(|state: &'static mut State| state.recover_authoritative_state()),
+            "inner.recovered_state",
+            future_size(|owner: &'static Arc<Inner>| owner.recovered_state()),
         ),
     ];
     // Several nested constructor/poll temporaries can coexist in debug builds.

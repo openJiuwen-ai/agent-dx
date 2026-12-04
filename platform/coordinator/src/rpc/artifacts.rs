@@ -8,8 +8,7 @@ const SHARED_ARTIFACTS_PER_SWEEP: usize = 16;
 impl CoordinatorRpc {
     pub async fn collect_shared_artifacts(&self) -> Result<usize> {
         let session = {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await?;
+            let state = self.0.recovered_state().await?;
             state.healthy()?;
             state.session.clone()
         };

@@ -288,16 +288,7 @@ impl State {
         let mut fenced = BTreeSet::new();
         for reservation in round.reservations {
             let result = Box::pin(reservation.persist(&self.session)).await;
-            let rejected_reserve =
-                matches!(&result, Err(Error::Conflict)) && reservation.valid(self, &fenced);
-            match reservation.apply(self, result, &mut fenced) {
-                Ok(()) => (),
-                Err(Error::Conflict) if rejected_reserve => {
-                    self.recover_authoritative_state().await?;
-                    return Ok(true);
-                }
-                Err(error) => return Err(error),
-            }
+            reservation.apply(self, result, &mut fenced)?;
         }
         if let Some(error) = round.error {
             return Err(error);
@@ -375,10 +366,9 @@ impl CoordinatorRpc {
                 Some(Error::Conflict) if rejected_reserve.load(Ordering::Relaxed) => {
                     // Preserve the original rejected-reserve recovery contract.
                     // Ordinary persistence never retains State; only this
-                    // explicit global rebuild is exclusive, with the lifecycle
+                    // recovery owner rebuilds outside State, with the lifecycle
                     // recovery fence rejecting independent stale commits.
-                    let mut state = service.0.state.lock().await;
-                    state.recover_authoritative_state().await?;
+                    drop(service.0.recovered_state().await?);
                     service.0.changed.notify_waiters();
                     Ok(true)
                 }

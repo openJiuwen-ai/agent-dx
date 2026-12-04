@@ -19,8 +19,7 @@ impl CoordinatorRpc {
     pub async fn collect_failed(&self, retention: Duration) -> Result<usize> {
         let now = recovery::now()?;
         let work = {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await?;
+            let mut state = self.0.recovered_state().await?;
             state.healthy()?;
             let cursor = state.collection_cursor.clone().unwrap_or_default();
             let ids: Vec<_> = state
