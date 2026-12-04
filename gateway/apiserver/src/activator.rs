@@ -30,6 +30,26 @@ impl Drop for EmbeddedOperationGuard {
 
 #[async_trait]
 impl EnvironmentApplication for EnvironmentService {
+    async fn observe_environment_request(
+        &self,
+        tenant: &str,
+        id: &str,
+        owner: &str,
+        operation: adx_core::environment_lifecycle::ObservationOperation,
+        allow_pending: bool,
+    ) -> Result<adx_core::environment_lifecycle::EnvironmentLifecycle, EnvironmentError> {
+        EnvironmentService::observe_environment(
+            self,
+            id,
+            owner,
+            operation,
+            allow_pending,
+            &caller(tenant),
+        )
+        .await
+        .map_err(map_volume_status)
+    }
+
     async fn update_snapshot_reference_request(
         &self,
         tenant: &str,

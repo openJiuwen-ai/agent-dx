@@ -39,6 +39,156 @@ fn record(id: &str, generation: u64) -> EnvironmentRecord {
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; run storage suite"]
+async fn paused_rebuild_initial_publication_fences_retired_identity_but_replays_receipts() {
+    let mut rig = common::Redis::new().await;
+    rig.store()
+        .await
+        .begin(1)
+        .await
+        .unwrap()
+        .observe_environment("tenant", "retired", "owner", 2, false)
+        .await
+        .unwrap();
+    rig.crash();
+    rig.start().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    assert_eq!(
+        session
+            .publish_initial(record("retired", 1), "late", "")
+            .await,
+        Err(Error::Conflict)
+    );
+    assert_eq!(session.get("retired").await, Err(Error::NotFound));
+    assert_eq!(
+        session.published_request("tenant", "late").await.unwrap(),
+        None
+    );
+
+    let original = record("original", 2);
+    session
+        .publish_initial(original.clone(), "retained-request", "")
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .publish_initial(record("retired", 3), "retained-request", "")
+            .await
+            .unwrap(),
+        original
+    );
+    assert_eq!(session.get("retired").await, Err(Error::NotFound));
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn paused_rebuild_initial_publication_checks_managed_observation_before_writes() {
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let mut connection = redis::Client::open(rig.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    for (index, case) in [
+        "missing",
+        "owner",
+        "tenant",
+        "malformed",
+        "unmanaged",
+        "retired",
+        "allocated",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut candidate = record(case, index as u64 + 1);
+        if !matches!(case, "unmanaged" | "allocated") {
+            candidate.spec.allocation_owner = Some("owner".into());
+        }
+        if case == "allocated" {
+            session
+                .reserve(candidate.spec.clone(), candidate.assignment.clone())
+                .await
+                .unwrap();
+        }
+        if case != "missing" {
+            session
+                .observe_environment(
+                    if case == "tenant" {
+                        "foreign"
+                    } else {
+                        "tenant"
+                    },
+                    case,
+                    if case == "owner" { "foreign" } else { "owner" },
+                    if case == "retired" { 2 } else { 1 },
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        if case == "malformed" {
+            redis::cmd("SET")
+                .arg(format!("adx:{{test}}:control:v1:observation:{case}"))
+                .arg("{")
+                .query_async::<()>(&mut connection)
+                .await
+                .unwrap();
+        }
+        if case == "allocated" {
+            assert_eq!(
+                session
+                    .publish_initial(candidate.clone(), case, "")
+                    .await
+                    .unwrap(),
+                candidate,
+                "retaining a durable allocation must not block first Running publication"
+            );
+            continue;
+        }
+        assert!(
+            session.publish_initial(candidate, case, "").await.is_err(),
+            "{case} must not bypass observation checks in initial publication Lua"
+        );
+        assert_eq!(session.get(case).await, Err(Error::NotFound));
+        assert_eq!(
+            session.published_request("tenant", case).await.unwrap(),
+            None
+        );
+    }
+    session
+        .observe_environment("tenant", "valid", "owner", 1, true)
+        .await
+        .unwrap();
+    let mut valid = record("valid", 10);
+    valid.spec.allocation_owner = Some("owner".into());
+    assert_eq!(
+        session
+            .publish_initial(valid.clone(), "valid", "")
+            .await
+            .unwrap(),
+        valid
+    );
+    redis::cmd("SET")
+        .arg("adx:{test}:control:v1:observation:valid")
+        .arg("{")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .publish_initial(valid.clone(), "valid-alias", "")
+            .await
+            .unwrap(),
+        valid,
+        "published identity replay precedes observation validation"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
 async fn publication_reset_after_event_overflow_uses_committed_memory_without_redis() {
     let mut rig = common::Redis::new().await;
     let session = rig.store().await.begin(1).await.unwrap();
@@ -295,11 +445,22 @@ async fn failed_initial_publication_read_keeps_committed_catalog_available() {
         .unwrap();
     let publisher = RoutePublisher::new(session.clone(), Peers::network());
     publisher.refresh().await.unwrap();
+    // Artifact publication requires a read before entering the write path;
+    // ordinary fresh publication may now attempt EVAL from cached facts.
+    let mut unwritten = record("unwritten", 2);
+    unwritten
+        .execution_artifacts
+        .push(adx_core::CheckpointArtifact {
+            storage: "local".into(),
+            scope: String::new(),
+            location: "unwritten-artifact".into(),
+            size_bytes: 1,
+        });
     rig.crash();
-    assert!(session
-        .publish_initial(record("unwritten", 2), "", "")
-        .await
-        .is_err());
+    assert!(matches!(
+        session.publish_initial(unwritten, "", "").await,
+        Err(Error::Unavailable(_))
+    ));
     // Preparation only read Redis. With no EVAL attempted, a new directory
     // snapshot remains available from the already committed in-memory catalog.
     publisher.refresh().await.unwrap();

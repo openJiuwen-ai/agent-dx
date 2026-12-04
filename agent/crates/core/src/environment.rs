@@ -132,6 +132,8 @@ impl ExecutionSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateEnvironment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_owner: Option<String>,
     pub id: String,
     pub tenant: String,
     pub execution: ExecutionSpec,
@@ -215,6 +217,32 @@ pub enum SnapshotChange {
 }
 #[async_trait]
 pub trait Environment: Send + Sync {
+    /// Retain/query an allocation result using an opaque lifecycle owner.
+    async fn observe_environment(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _owner: &str,
+        _operation: adx_core::environment_lifecycle::ObservationOperation,
+        _allow_pending: bool,
+    ) -> Result<adx_core::environment_lifecycle::EnvironmentLifecycle, EnvironmentError> {
+        Err(EnvironmentError::Unsupported(
+            "Environment lifecycle observations unavailable".into(),
+        ))
+    }
+    /// Retain an existing volume without recreating a missing identity.
+    async fn retain_volume(
+        &self,
+        _tenant: &str,
+        _owner: &str,
+        _spec: &crate::volumes::VolumeSpec,
+        _uid: &str,
+    ) -> Result<(), EnvironmentError> {
+        Err(EnvironmentError::Unsupported(
+            "fixed Volume retention unavailable".into(),
+        ))
+    }
+
     async fn snapshot_revision(&self, _tenant: &str, _id: &str) -> Result<u64, EnvironmentError> {
         Err(EnvironmentError::Unsupported(
             "snapshot revision unavailable".into(),

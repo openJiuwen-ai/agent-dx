@@ -284,6 +284,7 @@ struct State {
     collection_cursor: Option<String>,
     volume_reference_cursor: u64,
     checkpoint_cleanup_cursor: Option<String>,
+    observation_cleanup_cursor: u64,
     live: BTreeMap<String, LiveNode>,
     recovering: BTreeMap<String, RecoveryWatch>,
     retired_sessions: BTreeSet<(String, String)>,
@@ -928,6 +929,7 @@ impl CoordinatorRpc {
                 collection_cursor: None,
                 volume_reference_cursor: 0,
                 checkpoint_cleanup_cursor: None,
+                observation_cleanup_cursor: 0,
                 live: BTreeMap::new(),
                 recovering,
                 retired_sessions: departed_sessions,
@@ -1501,21 +1503,18 @@ impl CoordinatorRpc {
             state.recover_authoritative_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
         }
-        let inspection_result = if self.ordinary_create_known_missing(&raw, &request_id) {
-            crate::storage::CreateInspection::Current(None)
-        } else if request_id.is_empty() {
-            match session.get(&raw.id).await {
-                Ok(stored) => crate::storage::CreateInspection::Current(Some(stored)),
-                Err(Error::NotFound) => crate::storage::CreateInspection::Current(None),
-                Err(error) => return Err(status(error)),
-            }
-        } else {
-            self.0
-                .create_inspections
-                .inspect(&raw.tenant_id, &request_id, &raw.id)
-                .await
-                .map_err(status)?
-        };
+        let inspection_result = self
+            .0
+            .create_inspections
+            .inspect(
+                &raw.tenant_id,
+                &request_id,
+                &raw.id,
+                raw.allocation_owner.as_deref(),
+                self.ordinary_create_known_missing(&raw, &request_id),
+            )
+            .await
+            .map_err(status)?;
         let environment = match inspection_result {
             crate::storage::CreateInspection::Current(environment) => environment,
             crate::storage::CreateInspection::Replay(record) => {
@@ -1558,9 +1557,9 @@ impl CoordinatorRpc {
         // snapshot can already be gone when the same request is retried.
         let spec = cloning::normalize(&session, raw).await.map_err(status)?;
         *prepared_spec = Some(spec.clone());
-        let (inspection, mut schedule_deadline, prepared_dispatch) =
+        let (mut inspection, mut schedule_deadline, prepared_dispatch) =
             if missing && spec.snapshot_id.is_none() && !crate::storage::has_volumes(&spec) {
-                let (deadline, plan) = self
+                let (deadline, plan, inspection) = self
                     .0
                     .batch_admit(
                         central_batch::Admission {
@@ -1573,7 +1572,7 @@ impl CoordinatorRpc {
                         inspection,
                     )
                     .await?;
-                (None, deadline, plan)
+                (inspection, deadline, plan)
             } else {
                 (Some(inspection), None, None)
             };
@@ -1640,7 +1639,6 @@ impl CoordinatorRpc {
                     ids.insert(request_id);
                 });
         }
-        drop(inspection);
         if let Some(plan) = prepared_dispatch {
             if let Some(result) = self
                 .dispatch_prepared(
@@ -1664,12 +1662,16 @@ impl CoordinatorRpc {
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let volume_publication = if crate::storage::has_volumes(&spec) {
+            let volume_publication = if let Some(guard) = inspection.take() {
+                Some(guard)
+            } else if crate::storage::has_volumes(&spec) {
                 Some(self.create_guard(format!("publication:{}", spec.id)).await)
             } else {
                 None
             };
-            let volume_evidence = if let Some(guard) = &volume_publication {
+            let volume_evidence = if let (true, Some(guard)) =
+                (crate::storage::has_volumes(&spec), &volume_publication)
+            {
                 Some(
                     self.prepare_volumes_locked(&spec, guard)
                         .await
@@ -2027,6 +2029,111 @@ impl CoordinatorRpc {
 }
 #[tonic::async_trait]
 impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
+    async fn claim_pause_expiry(
+        &self,
+        request: Request<pb::CommitEnvironmentRequest>,
+    ) -> std::result::Result<Response<pb::CommitEnvironmentResponse>, Status> {
+        let principal = self.0.peers.authenticate(&request)?;
+        let request = request.into_inner();
+        let record: EnvironmentRecord = request
+            .record
+            .ok_or_else(|| Status::invalid_argument("record required"))?
+            .try_into()
+            .map_err(status)?;
+        if principal != Principal::Node(record.assignment.node_id.clone()) {
+            return Err(Status::permission_denied("owning node required"));
+        }
+        let mut state = self.0.state.lock().await;
+        state.recover_authoritative_state().await.map_err(status)?;
+        state.healthy().map_err(status)?;
+        state
+            .live_claimant(
+                &record.assignment.node_id,
+                &request.node_session_id,
+                self.0.heartbeat_timeout,
+            )
+            .map_err(status)?;
+        state
+            .session
+            .claim_pause_expiry(&record, recovery::now().map_err(status)?)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(pb::CommitEnvironmentResponse {
+            record: Some(record.try_into().map_err(status)?),
+        }))
+    }
+
+    async fn observe_environment(
+        &self,
+        request: Request<pb::ObserveEnvironmentRequest>,
+    ) -> std::result::Result<Response<pb::EnvironmentLifecycleView>, Status> {
+        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+            return Err(Status::permission_denied("API Server required"));
+        }
+        let request = request.into_inner();
+        let caller = request
+            .caller
+            .as_ref()
+            .ok_or_else(|| Status::unauthenticated("caller required"))?;
+        // Serialize mutation with inspection/admission, not just durable writes.
+        let _publication = if request.operation != 0 {
+            Some(
+                self.create_guard(format!("publication:{}", request.environment_id))
+                    .await,
+            )
+        } else {
+            None
+        };
+        let state = self.0.state.lock().await;
+        state.healthy().map_err(status)?;
+        if request.operation != 0 {
+            let pending = state
+                .lifecycle
+                .environments
+                .get(&request.environment_id)
+                .map_or_else(
+                    || state.specs.contains_key(&request.environment_id),
+                    |stored| stored.result.is_none(),
+                )
+                || state.claims_in_flight.contains_key(&request.environment_id);
+            if pending {
+                match state.session.get(&request.environment_id).await {
+                    Ok(_) => (),
+                    Err(Error::NotFound) => {
+                        return Err(Status::aborted("Environment admission is still pending"))
+                    }
+                    Err(error) => return Err(status(error)),
+                }
+            }
+        }
+        let view = state
+            .session
+            .observe_environment(
+                &caller.tenant_id,
+                &request.environment_id,
+                &request.owner,
+                request.operation,
+                request.allow_pending,
+            )
+            .await
+            .map_err(status)?;
+        use adx_core::environment_lifecycle::Availability;
+        let availability = match view.availability {
+            Availability::Pending => 0,
+            Availability::Live => 1,
+            Availability::Retired => 2,
+            Availability::Retiring => 3,
+        };
+        Ok(Response::new(pb::EnvironmentLifecycleView {
+            tenant_id: view.tenant_id,
+            environment_id: view.environment_id,
+            availability,
+            generation: view.generation,
+            revision: view.revision,
+            pause_retention_expired: view.pause_retention_expired,
+        }))
+    }
+
     async fn retire_dormant(
         &self,
         request: Request<pb::GetEnvironmentRequest>,
@@ -2998,6 +3105,7 @@ mod reconciliation_tests {
             devices: vec![],
         };
         let mut environment = StoredEnvironment {
+            expiring_checkpoint: None,
             creation_generation: assignment.generation,
             creation: None,
             last_interruption: None,

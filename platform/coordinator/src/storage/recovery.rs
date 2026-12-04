@@ -147,7 +147,7 @@ pub(crate) fn validate_checkpoint_target(
 }
 
 impl StoredEnvironment {
-    pub fn resume_point(&self, now: u64) -> Option<&adx_core::RestorePoint> {
+    pub fn resume_point(&self, _now: u64) -> Option<&adx_core::RestorePoint> {
         let record = self.result.as_ref()?;
         if record.state != EnvironmentState::Paused
             || record.resources_held
@@ -160,7 +160,8 @@ impl StoredEnvironment {
             .checkpoint
             .as_ref()
             .or(record.snapshot_source.as_ref())
-            .filter(|cp| cp.artifact.storage != "local" && !cp.expired(now))
+            // Accepted demand pins this point until the operation settles.
+            .filter(|cp| cp.artifact.storage != "local")
     }
     pub fn recovery_point(&self, now: u64) -> Option<&adx_core::RestorePoint> {
         if !self.invalidated {

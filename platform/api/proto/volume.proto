@@ -35,7 +35,7 @@ message VolumeInitializationResponse {
   bool verify_existing = 2;
 }
 message CompleteVolumeInitializationRequest { VolumeInitializationRequest execution = 1; bool success = 2; string error = 3; }
-message EnsureVolumeRequest { VolumeSpec spec = 1; CallerContext caller = 2; string owner_id = 3; }
+message EnsureVolumeRequest { VolumeSpec spec = 1; CallerContext caller = 2; string owner_id = 3; string expected_uid = 4; }
 message ReleaseVolumeOwnerRequest { string tenant_id = 1; string owner_id = 2; CallerContext caller = 3; }
 message GetVolumeRequest { string tenant_id = 1; string id = 2; CallerContext caller = 3; }
 enum VolumeInitializationState {

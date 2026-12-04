@@ -11,6 +11,7 @@ fn resources(cpu: u64) -> Resources {
 
 fn spec(id: &str, tenant: &str, priority: i32) -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

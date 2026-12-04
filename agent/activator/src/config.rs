@@ -15,6 +15,8 @@ const REDIS_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivatorConfig {
+    #[serde(default)]
+    pub paused_rebuild_enabled: bool,
     pub redis_url: String,
     pub namespace: String,
     pub egress_isolation: Option<PlatformEgress>,
@@ -48,6 +50,7 @@ impl ActivatorConfig {
             environment,
             self.binding_cache,
         )?;
+        activator.paused_rebuild_enabled = self.paused_rebuild_enabled;
         activator.image_resolver = self
             .image_registry_auth_file
             .as_deref()

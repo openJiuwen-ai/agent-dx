@@ -2,6 +2,7 @@ use adx_coordinator::{Coordinator, Node, Placement};
 use adx_core::{EnvironmentSpec, Error, Resources};
 fn spec() -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

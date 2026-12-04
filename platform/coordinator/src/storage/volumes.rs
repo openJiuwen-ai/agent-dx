@@ -777,6 +777,7 @@ impl Session {
         let mut references = Vec::new();
         let mut memberships = Vec::new();
         let mut sessions = Vec::new();
+        let mut observation_checks = BTreeMap::new();
         for (field, value) in fields {
             checks.insert(
                 field.clone(),
@@ -784,6 +785,13 @@ impl Session {
             );
             if field.starts_with("environment:") {
                 let record: StoredEnvironment = decode(value)?;
+                if !catalog.control.contains_key(field) {
+                    if let Some((key, raw)) =
+                        self.store.allocation_observation(&record.spec).await?
+                    {
+                        observation_checks.insert(key, raw);
+                    }
+                }
                 for key in [
                     format!("node:{}", record.assignment.node_id),
                     format!("node-session:{}", record.assignment.node_id),
@@ -822,11 +830,17 @@ impl Session {
         command.arg(r#"
             if redis.call('HGET',KEYS[1],'header') ~= ARGV[1] then return 0 end
             local expected=cjson.decode(ARGV[3])
-            for field,value in pairs(expected) do if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end end
+            for field,value in pairs(expected) do
+                if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end
+                if value == '' and string.sub(field,1,12) == 'environment:' and redis.call('HEXISTS',KEYS[5],string.sub(field,13)) ~= 0 then return 2 end
+            end
             local facts=cjson.decode(ARGV[4])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[4],facts[1]) or '') ~= facts[2] then return 0 end
-            local cursor=6
-            for _=1,tonumber(ARGV[5]) do redis.call('HSET',KEYS[1],ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
+            for key,value in pairs(cjson.decode(ARGV[5])) do
+                if (redis.call('GET',key) or '') ~= value then return 2 end
+            end
+            local cursor=7
+            for _=1,tonumber(ARGV[6]) do redis.call('HSET',KEYS[1],ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
             local count=tonumber(ARGV[cursor]); cursor=cursor+1
             for _=1,count do
                 if ARGV[cursor+1] == '' then redis.call('HDEL',KEYS[2],ARGV[cursor])
@@ -840,11 +854,11 @@ impl Session {
             for field,value in pairs(cjson.decode(ARGV[cursor])) do redis.call('HSET',KEYS[1],field,value) end
             for i=cursor+1,#ARGV,2 do redis.call('HSET',KEYS[3],ARGV[i],ARGV[i+1]) end
             return 1
-        "#).arg(4).arg(&self.store.key).arg(self.volumes_key())
-            .arg(format!("{}:artifacts",self.store.key)).arg(format!("{}:business",self.store.key))
+        "#).arg(5).arg(&self.store.key).arg(self.volumes_key())
+            .arg(format!("{}:artifacts",self.store.key)).arg(format!("{}:business",self.store.key)).arg(format!("{}:retired-allocations",self.store.key))
             .arg(expected).arg(encode(header)?).arg(encode(&checks)?)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
-            .arg(fields.len());
+            .arg(encode(&observation_checks)?).arg(fields.len());
         for (field, value) in fields {
             command.arg(field).arg(value);
         }
@@ -864,9 +878,12 @@ impl Session {
             .store
             .publication_write(self.epoch, fields.iter().map(|(f, _)| f.clone()).collect())
             .await;
-        let applied = self.store.query::<u8>(command).await? == 1;
-        write.finish_with_fields(applied, values, catalog.change_fields().collect());
-        Ok(applied)
+        let result = self.store.query::<u8>(command).await?;
+        write.finish_with_fields(result == 1, values, catalog.change_fields().collect());
+        if result == 2 {
+            return Err(Error::Conflict);
+        }
+        Ok(result == 1)
     }
 
     pub(super) fn volumes_key(&self) -> String {
@@ -1002,6 +1019,17 @@ impl Session {
         writes: Vec<(String, Option<StoredVolume>)>,
         reference: Option<(&str, FixedReferences)>,
     ) -> Result<bool> {
+        self.volume_cas_owner(catalog, writes, reference, None)
+            .await
+    }
+
+    async fn volume_cas_owner(
+        &self,
+        catalog: &Catalog,
+        writes: Vec<(String, Option<StoredVolume>)>,
+        reference: Option<(&str, FixedReferences)>,
+        owner: Option<(&str, &str, bool)>,
+    ) -> Result<bool> {
         let mut header = catalog.header.clone();
         header.advance()?;
         let mut command = redis::cmd("EVAL");
@@ -1009,6 +1037,8 @@ impl Session {
             if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
             local reference = 4 + 2 * tonumber(ARGV[3])
             if ARGV[reference + 2] == '1' and redis.call('EXISTS', KEYS[4]) == 1 then return 2 end
+            if ARGV[reference + 3] == 'retain' and redis.call('EXISTS', KEYS[5]) == 1 then return 2 end
+            if ARGV[reference + 3] == 'release' then redis.call('SET', KEYS[5], '1', 'PX', ARGV[reference + 4]) end
             local cursor = 4
             for _ = 1, tonumber(ARGV[3]) do
                 if ARGV[cursor + 1] == '' then redis.call('HDEL', KEYS[2], ARGV[cursor])
@@ -1018,8 +1048,9 @@ impl Session {
             if ARGV[cursor] ~= '' then redis.call('HSET', KEYS[3], ARGV[cursor], ARGV[cursor + 1]) end
             redis.call('HSET', KEYS[1], 'header', ARGV[2])
             return 1
-        "#).arg(4).arg(&self.store.key).arg(self.volumes_key()).arg(self.volume_references_key())
+        "#).arg(5).arg(&self.store.key).arg(self.volumes_key()).arg(self.volume_references_key())
             .arg(self.store.deleted_receipt_key(reference.as_ref().map_or("", |(id, _)| id)))
+            .arg(owner.map_or_else(|| format!("{}:unused-owner-fence", self.store.key), |(tenant, id, _)| format!("{}:released-volume-owner:{}:{tenant}:{id}", self.store.key, tenant.len())))
             .arg(&catalog.header_value).arg(encode(&header)?).arg(writes.len());
         let changed = writes
             .iter()
@@ -1041,6 +1072,12 @@ impl Session {
                 command.arg("").arg("").arg(0);
             }
         }
+        command
+            .arg(owner.map_or(
+                "",
+                |(_, _, release)| if release { "release" } else { "retain" },
+            ))
+            .arg(DELETED_RECEIPT_TTL.as_millis() as u64);
         let write = self
             .store
             .publication_write(self.epoch, vec![HEADER.into()])
@@ -1075,11 +1112,26 @@ impl Session {
         domains: &BTreeMap<String, StorageDomain>,
         owner: &str,
     ) -> Result<Volume> {
+        self.ensure_volume_for_owner_checked(spec, domains, owner, None)
+            .await
+    }
+
+    /// A fixed UID permits only retaining that existing identity, including on retry.
+    pub async fn ensure_volume_for_owner_checked(
+        &self,
+        spec: VolumeSpec,
+        domains: &BTreeMap<String, StorageDomain>,
+        owner: &str,
+        expected_uid: Option<&str>,
+    ) -> Result<Volume> {
         validate_owner(owner, true)?;
         let key = volume_key(&spec.tenant_id, &spec.id)?;
         for _ in 0..ATTEMPTS {
             let catalog = self.volume_entry(&key).await?;
             if let Some(existing) = catalog.volumes.get(&key) {
+                if expected_uid.is_some_and(|uid| uid != existing.volume.uid) {
+                    return Err(Error::Conflict);
+                }
                 if owner.is_empty() || existing.owner_ids.contains(owner) {
                     return Ok(existing.volume.clone());
                 }
@@ -1087,12 +1139,20 @@ impl Session {
                 record.owner_ids.insert(owner.into());
                 record.delete_when_unused = false;
                 if self
-                    .volume_cas(&catalog, vec![(key.clone(), Some(record))], None)
+                    .volume_cas_owner(
+                        &catalog,
+                        vec![(key.clone(), Some(record))],
+                        None,
+                        expected_uid.map(|_| (spec.tenant_id.as_str(), owner, false)),
+                    )
                     .await?
                 {
                     return Ok(existing.volume.clone());
                 }
                 continue;
+            }
+            if expected_uid.is_some() {
+                return Err(Error::NotFound);
             }
             let catalog = self.volume_catalog().await?;
             if catalog.volumes.contains_key(&key) {
@@ -1387,10 +1447,10 @@ impl Session {
                 fixed.active = false;
                 (owner, fixed)
             });
-            if writes.is_empty() && reference.is_none() {
-                return Ok(());
-            }
-            if self.volume_cas(&catalog, writes, reference).await? {
+            if self
+                .volume_cas_owner(&catalog, writes, reference, Some((tenant, owner, true)))
+                .await?
+            {
                 return Ok(());
             }
         }

@@ -93,6 +93,7 @@ impl StateSink for Dependencies {
 
 fn spec() -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

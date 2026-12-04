@@ -49,6 +49,7 @@ fn record() -> EnvironmentRecord {
         restart_attempts: 0,
         restart_pending: false,
         spec: EnvironmentSpec {
+            allocation_owner: None,
             run_policy: None,
             envd: None,
             compatibility: None,

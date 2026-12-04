@@ -30,6 +30,7 @@ fn node(i: usize, capacity: u64, revision: usize) -> Node {
 }
 fn spec(i: usize) -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

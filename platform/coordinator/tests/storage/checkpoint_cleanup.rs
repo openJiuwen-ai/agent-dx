@@ -59,6 +59,70 @@ fn deleted(mut record: EnvironmentRecord) -> EnvironmentRecord {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn paused_rebuild_observation_gc_failure_does_not_block_checkpoint_cleanup() {
+    use adx_checkpoint_storage::reclaim::{ArtifactReclaimer, Reclaimers};
+    use adx_protocol::auth::{Peers, Principal};
+    use adx_transport::rpc::RpcClient;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct Reclaimer(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl ArtifactReclaimer for Reclaimer {
+        fn storage_alias(&self) -> &str {
+            "shared"
+        }
+        async fn remove(&self, _: &CheckpointArtifact) -> adx_core::Result<()> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let record = deleted(create(&session, 1).await);
+    session
+        .commit_with_cleanup(record, &[artifact("unregistered-capture")])
+        .await
+        .unwrap();
+    assert_eq!(session.checkpoint_cleanups().await.unwrap().len(), 1);
+    let removed = Arc::new(AtomicUsize::new(0));
+    let mut reclaimers = Reclaimers::default();
+    reclaimers
+        .insert(Arc::new(Reclaimer(removed.clone())))
+        .unwrap();
+    let rpc = adx_coordinator::rpc::CoordinatorRpc::new(
+        session.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap()
+    .with_reclaimers(reclaimers);
+    let mut connection = redis::Client::open(rig.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    redis::cmd("SET")
+        .arg("adx:{test}:control:v1:retired-allocations")
+        .arg("wrong-type-for-observation-hscan")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+
+    assert_eq!(rpc.collect_checkpoint_cleanups().await, Ok(1));
+    assert_eq!(removed.load(Ordering::SeqCst), 1);
+    assert!(session.checkpoint_cleanups().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn local_cleanup_outbox_survives_restart_and_ack_is_payload_fenced() {
     let rig = common::Redis::new().await;
     let db = rig.store().await;

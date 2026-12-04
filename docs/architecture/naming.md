@@ -37,7 +37,7 @@ Coordinator 保存集群状态，内嵌 Global 轮转与 ShardScheduler。adxlet
 
 ## Agent 与公开 Environment 边界
 
-Agent 层的 `adx_agent_core::AgentBinding` 表示 `(tenant, template, version, binding_id)` 到稳定 `environment_id` 的业务绑定，由 Activator 管理元数据、绑定代次与删除意图。`environment_id` 即 Platform Environment ID；平台 `adx_core::EnvironmentRecord` 独占调度和执行生命周期。Environment 专指平台运行环境，AgentBinding 不复制平台运行状态。
+Agent 层的 `adx_agent_core::AgentBinding` 表示 `(tenant, template, version, binding_id)` 到当前分配 `environment_id` 的业务绑定，由 Activator 管理元数据、绑定代次与删除意图。`environment_id` 即 Platform Environment ID；平台 `adx_core::EnvironmentRecord` 独占调度和执行生命周期。Environment 专指平台运行环境，AgentBinding 不复制平台运行状态。
 
 公开 Python 包为 `adx-environment`，导入命名空间为 `adx_environment`，CLI 为 `adx-environment`，用户通过 `Environment` 操作运行环境。生命周期管理使用 `/api/environment/v1/environments`，响应身份字段为 `environmentId`，SDK 属性和 AgentBinding 字段为 `environment_id`。资源查询与命令订阅位于同一 `/api/environment/v1` 前缀。`/api/instances` 保留为现有目录查询入口，其 `instance_id` 查询参数不属于 SDK 生命周期返回契约。
 

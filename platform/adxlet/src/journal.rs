@@ -268,6 +268,11 @@ impl JournalSink {
 
 #[async_trait]
 impl StateSink for JournalSink {
+    async fn claim_pause_expiry(&self, record: &EnvironmentRecord) -> Result<()> {
+        // Expiry admission must reach authority; a local journal cannot grant it.
+        self.upstream.claim_pause_expiry(record).await
+    }
+
     async fn commit(&self, record: &EnvironmentRecord) -> Result<Durability> {
         self.commit_releasing(record, &[]).await
     }

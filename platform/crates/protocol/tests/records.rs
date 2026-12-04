@@ -154,6 +154,7 @@ fn environment_roundtrip_preserves_oci_source() {
 #[test]
 fn record_roundtrip_preserves_identity_state_and_ownership() {
     let spec = EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

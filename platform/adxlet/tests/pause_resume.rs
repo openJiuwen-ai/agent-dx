@@ -52,6 +52,7 @@ struct Backend {
     events: Mutex<Vec<String>>,
     unavailable_commit: Mutex<bool>,
     unavailable_state: Mutex<Option<EnvironmentState>>,
+    journaled_state: Mutex<Option<EnvironmentState>>,
     fail_restore: Mutex<bool>,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     restore_entered: tokio::sync::Notify,
@@ -471,6 +472,8 @@ impl StateSink for Backend {
                 .is_none_or(|state| state == r.state)
         {
             Err(Error::Unavailable("Coordinator unavailable".into()))
+        } else if *self.journaled_state.lock().unwrap() == Some(r.state) {
+            Ok(Durability::Journaled)
         } else {
             self.committed_records
                 .lock()
@@ -529,6 +532,7 @@ fn fixture() -> (
     node.update_capacity(resources, Duration::from_secs(300))
         .unwrap();
     let spec = EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,
@@ -2380,6 +2384,14 @@ async fn shared_recovery_fixture() -> (
         restart_pending: false,
     };
     (temp, backend, node, seed, remote)
+}
+
+#[tokio::test]
+async fn admitted_recovery_keeps_its_restore_point_after_retention_deadline() {
+    let (_temp, _backend, node, mut seed, _) = shared_recovery_fixture().await;
+    seed.checkpoint.as_mut().unwrap().expires_at_unix_seconds = Some(1);
+    let running = node.recover_environment(seed).await.unwrap();
+    assert_eq!(running.record.state, EnvironmentState::Running);
 }
 
 #[tokio::test]
@@ -4611,4 +4623,110 @@ async fn a_paused_record_without_a_restorable_checkpoint_fails_individually() {
         "the environment itself must fail: {:?}",
         *backend.events.lock().unwrap()
     );
+}
+
+#[tokio::test]
+async fn shared_pause_cache_retirement_waits_for_publication_and_live_pins() {
+    use adxlet::checkpoint::{CheckpointAccess, ObjectCheckpointStore};
+    use object_store::{ObjectStore, ObjectStoreExt};
+    for (journaled, pinned) in [(false, false), (true, false), (false, true)] {
+        let (root, backend, _, mut spec, assignment) = fixture();
+        spec.runtime_class = "runsc".into();
+        let remote: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let store = Arc::new(
+            ObjectCheckpointStore::new(
+                "shared".into(),
+                remote.clone(),
+                "test".into(),
+                root.path().into(),
+                64 * 1024 * 1024,
+            )
+            .unwrap(),
+        );
+        let node = Adxlet::new(
+            "node".into(),
+            backend.clone(),
+            backend.clone(),
+            backend.clone(),
+            backend.clone(),
+        )
+        .with_checkpointing(store.clone(), backend.clone())
+        .unwrap();
+        node.update_capacity(spec.resources, Duration::from_secs(300))
+            .unwrap();
+        let h = node.environment(spec, assignment).unwrap();
+        let created = h.create().await.unwrap();
+        let first = h.pause(pause(created.record.revision)).await.unwrap();
+        let running = h.resume(resume(first.record.revision)).await.unwrap();
+        let mut request = pause(running.record.revision);
+        request.operation_id = "pause-cache-retirement".into();
+        let paused = h.pause(request).await.unwrap();
+        let artifact = paused.record.checkpoint.unwrap().artifact;
+        let paths = [
+            root.path().join("staging").join(&artifact.location),
+            root.path().join("cache").join(&artifact.location),
+            root.path()
+                .join("cache-index")
+                .join(format!("{}.json", artifact.location)),
+        ];
+        assert!(paths[0].join("memory").exists());
+        assert!(paths[2].exists());
+        let hold = if pinned {
+            Some(store.prepare_restore(&artifact).await.unwrap())
+        } else {
+            None
+        };
+        if journaled {
+            *backend.journaled_state.lock().unwrap() = Some(EnvironmentState::Deleted);
+        }
+        let deletion = h.delete().await;
+        if journaled {
+            assert_eq!(deletion.unwrap().durability, Durability::Journaled);
+            assert!(
+                paths[0].exists(),
+                "journal-only deletion must retain node files"
+            );
+            *backend.journaled_state.lock().unwrap() = None;
+        } else if pinned {
+            assert_eq!(deletion, Err(Error::Conflict));
+            assert!(
+                paths[0].exists(),
+                "another execution input must remain readable"
+            );
+        } else {
+            assert_eq!(deletion.unwrap().durability, Durability::Published);
+        }
+        drop(hold);
+        h.sync().await.unwrap();
+        assert!(
+            paths.iter().all(|p| !p.exists()),
+            "published retirement must remove cache, staging and index even below quota"
+        );
+        let key =
+            object_store::path::Path::from(format!("test/{}/manifest.json", artifact.location));
+        assert!(
+            remote.head(&key).await.is_ok(),
+            "node release must leave shared objects to Coordinator"
+        );
+    }
+}
+
+#[tokio::test]
+async fn disabled_checkpoint_backend_does_not_block_published_deletion_replay() {
+    let (_root, backend, _source, seed, _remote) = shared_recovery_fixture().await;
+    let node = Adxlet::new(
+        "node".into(),
+        backend.clone(),
+        backend.clone(),
+        backend.clone(),
+        backend.clone(),
+    );
+    node.update_capacity(seed.spec.resources, Duration::from_secs(60))
+        .unwrap();
+    node.reconcile(vec![seed.clone()]).await.unwrap();
+    let handle = node.environment(seed.spec, seed.assignment).unwrap();
+    let deleted = handle.delete().await.unwrap();
+    assert_eq!(deleted.record.state, EnvironmentState::Deleted);
+    let replay = handle.delete().await.unwrap();
+    assert_eq!(replay.record, deleted.record);
 }

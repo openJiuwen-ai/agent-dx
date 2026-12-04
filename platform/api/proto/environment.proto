@@ -26,6 +26,8 @@ service CoordinatorService {
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
   rpc InspectNode(InspectNodeRequest) returns (InspectNodeResponse);
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (EnvironmentResult);
+  rpc ClaimPauseExpiry(CommitEnvironmentRequest) returns (CommitEnvironmentResponse);
+  rpc ObserveEnvironment(ObserveEnvironmentRequest) returns (EnvironmentLifecycleView);
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
   rpc EnsureRunning(EnsureRunningRequest) returns (GetEnvironmentResponse);
   // Retire a dormant Environment whose original execution ownership is invalidated.
@@ -390,4 +392,23 @@ message NodeUpgradeInspection {
   // Explicit maintenance protocol, including DeleteEnvironmentRequest field allocation.
   uint32 protocol_version = 17;
   bool guarded_resume = 18;
+}
+
+// Durable observation of an allocation, independent of its live routing record.
+message ObserveEnvironmentRequest {
+  string environment_id = 1;
+  CallerContext caller = 2;
+  string owner = 3;
+  enum Operation { QUERY = 0; RETAIN = 1; RELEASE = 2; }
+  Operation operation = 4;
+  bool allow_pending = 5;
+}
+message EnvironmentLifecycleView {
+  string tenant_id = 1;
+  string environment_id = 2;
+  enum Availability { PENDING = 0; LIVE = 1; RETIRED = 2; RETIRING = 3; }
+  Availability availability = 3;
+  uint64 generation = 4;
+  uint64 revision = 5;
+  bool pause_retention_expired = 6;
 }

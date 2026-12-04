@@ -14,6 +14,8 @@ pub(super) struct Lease {
 pub(super) struct CreateInspectionFacts {
     pub(super) control: Vec<Option<String>>,
     pub(super) receipts: Vec<Result<Option<String>>>,
+    pub(super) retired: Vec<Result<Option<String>>>,
+    pub(super) observations: Vec<Result<Option<String>>>,
 }
 
 enum Operation {
@@ -183,26 +185,89 @@ impl RedisStore {
 
     pub(super) async fn create_inspection_facts(
         &self,
-        fields: &[String],
+        identities: &[CreateIdentity<'_>],
         receipt_keys: &[String],
     ) -> Result<CreateInspectionFacts> {
+        if identities.len() != receipt_keys.len() {
+            return Err(unavailable());
+        }
+        let cached: Vec<_> = identities
+            .iter()
+            .map(|identity| identity.cached_absence && identity.allocation_owner.is_none())
+            .collect();
+        let fields: Vec<_> = identities
+            .iter()
+            .zip(&cached)
+            .filter(|(_, cached)| !**cached)
+            .map(|(identity, _)| format!("environment:{}", identity.environment))
+            .collect();
         let mut pipeline = redis::pipe();
         pipeline.atomic().ignore_errors();
         pipeline.cmd("HMGET").arg(&self.key).arg(HEADER).arg(fields);
+        pipeline
+            .cmd("HMGET")
+            .arg(format!("{}:retired-allocations", self.key))
+            .arg(
+                identities
+                    .iter()
+                    .map(|identity| identity.environment)
+                    .collect::<Vec<_>>(),
+            );
         // GET preserves wrong-type errors rather than treating them as misses.
-        for key in receipt_keys {
-            pipeline.cmd("GET").arg(key);
+        for (key, cached) in receipt_keys.iter().zip(&cached) {
+            if !cached {
+                pipeline.cmd("GET").arg(key);
+            }
+        }
+        for identity in identities {
+            pipeline
+                .cmd("GET")
+                .arg(self.observation_key(identity.environment));
         }
         let responses: Vec<redis::Value> = self
             .exchange(&Operation::ReadPipeline(pipeline), true)
             .await?;
         let mut responses = responses.into_iter();
-        let control = responses.next().ok_or_else(unavailable)?;
+        let control: Vec<Option<String>> =
+            redis::from_redis_value(responses.next().ok_or_else(unavailable)?)
+                .map_err(|_| unavailable())?;
+        if control.len() != cached.iter().filter(|cached| !**cached).count() + 1 {
+            return Err(unavailable());
+        }
+        let mut control = control.into_iter();
+        let mut expanded_control = vec![control.next().flatten()];
+        expanded_control.extend(cached.iter().map(|cached| {
+            if *cached {
+                None
+            } else {
+                control.next().flatten()
+            }
+        }));
+        let retired = match redis::from_redis_value::<Vec<Option<String>>>(
+            responses.next().ok_or_else(unavailable)?,
+        ) {
+            Ok(values) if values.len() == identities.len() => values.into_iter().map(Ok).collect(),
+            _ => vec![Err(unavailable()); identities.len()],
+        };
+        let receipts = cached
+            .iter()
+            .map(|cached| {
+                if *cached {
+                    Ok(None)
+                } else {
+                    redis::from_redis_value(responses.next().ok_or_else(unavailable)?)
+                        .map_err(|_| unavailable())
+                }
+            })
+            .collect();
+        let observations = responses
+            .map(|value| redis::from_redis_value(value).map_err(|_| unavailable()))
+            .collect();
         Ok(CreateInspectionFacts {
-            control: redis::from_redis_value(control).map_err(|_| unavailable())?,
-            receipts: responses
-                .map(|value| redis::from_redis_value(value).map_err(|_| unavailable()))
-                .collect(),
+            control: expanded_control,
+            receipts,
+            retired,
+            observations,
         })
     }
 

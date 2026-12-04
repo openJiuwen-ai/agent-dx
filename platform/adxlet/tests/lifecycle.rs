@@ -179,6 +179,7 @@ fn resources() -> Resources {
 }
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         run_policy: None,
         envd: None,
         compatibility: None,

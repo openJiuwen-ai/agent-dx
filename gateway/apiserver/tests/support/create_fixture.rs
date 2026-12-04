@@ -307,6 +307,8 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
     inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    claim_pause_expiry(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    observe_environment(ObserveEnvironmentRequest) -> EnvironmentLifecycleView,
     retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
 ]);
 

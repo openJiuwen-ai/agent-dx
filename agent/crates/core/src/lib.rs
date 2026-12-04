@@ -488,18 +488,26 @@ pub struct CreationAttempt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvironmentRef {
+    /// Registration intent before the first Platform side effect. Legacy records default closed.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub observation_pending: bool,
+    /// Durable retention intent; external enrollment is retried before this reference is used.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub observation_retained: bool,
     pub version: String,
     pub environment_id: String,
     /// Durable allocation intent until Catalog acknowledges this exact owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_snapshot_id: Option<String>,
-    /// Fixed by the first committed start decision. Later lifecycle moves default to cold.
+    /// Fixed startup snapshot decision, preserved across allocation replacement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<String>,
 }
 impl EnvironmentRef {
     pub fn new(version: String, environment_id: String) -> Self {
         Self {
+            observation_pending: true,
+            observation_retained: false,
             version,
             environment_id,
             pending_snapshot_id: None,
@@ -515,9 +523,25 @@ pub enum SecondaryIntent {
     Retiring,
 }
 
+/// Product intent for the saved candidate allocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidatePurpose {
+    #[default]
+    VersionChange,
+    PausedRebuild,
+}
+impl CandidatePurpose {
+    pub fn is_version_change(&self) -> bool {
+        *self == Self::VersionChange
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecondaryEnv {
+    #[serde(default, skip_serializing_if = "CandidatePurpose::is_version_change")]
+    pub purpose: CandidatePurpose,
     pub environment: EnvironmentRef,
     pub intent: SecondaryIntent,
 }
@@ -525,3 +549,7 @@ pub struct SecondaryEnv {
 pub mod alias;
 
 pub mod discovery;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}

@@ -610,3 +610,15 @@ supporting these options is required before templates use them; this behavior ha
 Instance summaries include runtime_id, sandbox_ip, node_id, generation and node_ip from the current assignment and runtime. These fields describe observed placement; they do not include execution environment variables or credentials.
 
 Administrator queries by ID include selected configuration fields; list responses and ordinary tenant queries omit them.
+
+## Retained allocation observations
+
+Trusted Activators use `POST /api/environment/v1/environment-observations/{environmentID}` with the deployment's tenant authentication (when enabled) and Activator service identity (`x-adx-agent-authorization: Bearer <ADX_ACTIVATOR_SERVICE_TOKEN>`). A missing or invalid service identity returns PermissionDenied before observation access. The request body is `{"owner":"binding-<generation>","operation":"retain","allow_pending":true}`. `operation` is `retain`, `query`, or `release`; `allow_pending` defaults to false and only permits registration before initial Create. Legacy allocations can enroll only while their Environment still exists. Responses use the normal base64 JSON envelope; decoded data contains `tenant_id`, `environment_id`, `availability` (`pending`, `live`, `retiring`, `retired`), `generation`, `revision`, and `pause_retention_expired`.
+
+Observation identity is isolated by tenant and opaque owner. Missing or mismatched observations return NotFound, not retirement. Release requires the live record to be absent. The retained retirement result survives the short Delete replay window. Release keeps a 600-second fence; late Retain does not remove its expiry. Managed Create can supply `allocationOwner`; allocation requires the exact retained tenant/owner observation and cannot reuse a retired identity.
+
+Expired pause retention or in-progress expiry admission returns retryable Unavailable on Resume. A missing checkpoint remains an invalid request. A Resume accepted before expiry keeps its existing operation and restore point while capacity or volume admission waits. Direct Environment Resume addresses the original ID; Binding reconstruction is an Activator operation and returns a new Environment ID only after confirmed pause-retention retirement.
+
+Volume ensure accepts optional nonempty `expected_uid` alongside `owner_id`. It retains only that existing UID: an absent definition returns NotFound and a changed UID returns Conflict. It does not create a replacement. Owner release fences late fixed-UID retention for the same lifecycle during the short replay window. Archived-volume restoration is not supplied by these APIs.
+
+If a node restarts without its checkpoint backend configured, a published Environment deletion still completes and replays successfully. The immutable retirement cleanup payload remains retained; node-private checkpoint copies are reconciled after the backend is configured again. A successful deletion in this configuration does not assert that the disabled local cache has been physically removed.

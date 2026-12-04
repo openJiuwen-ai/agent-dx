@@ -39,6 +39,7 @@ use tonic::transport::{Channel, Server};
 
 fn spec() -> EnvironmentSpec {
     let mut spec = EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         id: "sleep".into(),
         tenant_id: "tenant".into(),

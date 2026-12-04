@@ -906,7 +906,13 @@ async fn active_previous_environment_keeps_candidate_running_before_switch() {
     let switched = state.binding(&scope).await.unwrap().unwrap();
     assert_eq!(switched.generation, original.generation);
     assert_eq!(switched.current.version, "2");
-    assert_eq!(switched.current, candidate);
+    assert_eq!(
+        switched.current,
+        adx_agent_core::EnvironmentRef {
+            observation_pending: false,
+            ..candidate
+        }
+    );
     let observations = platform.observations.lock().unwrap();
     assert_eq!(
         observations[&("tenant".into(), switched.current.environment_id.clone())].phase,
@@ -988,7 +994,13 @@ async fn failed_previous_environment_takes_the_active_path_without_checkpointing
     assert!(!a.reconcile_binding(&scope, deadline).await.unwrap());
     let switched = state.binding(&scope).await.unwrap().unwrap();
     assert_eq!(switched.current.version, "2");
-    assert_eq!(switched.current, candidate);
+    assert_eq!(
+        switched.current,
+        adx_agent_core::EnvironmentRef {
+            observation_pending: false,
+            ..candidate
+        }
+    );
     let observations = platform.observations.lock().unwrap();
     assert_eq!(
         observations[&("tenant".into(), switched.current.environment_id.clone())].phase,
