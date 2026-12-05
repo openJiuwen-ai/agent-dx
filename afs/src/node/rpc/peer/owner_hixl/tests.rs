@@ -186,12 +186,7 @@ impl TransferRuntime for MemoryRuntime {
 struct AllowPeer;
 
 impl PeerAuthenticator for AllowPeer {
-    fn authenticate(
-        &self,
-        _metadata: &tonic::metadata::MetadataMap,
-        _remote_addr: Option<std::net::SocketAddr>,
-        _peer_cert_der: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok("node-b".to_owned())
     }
 }

@@ -1,13 +1,11 @@
-//! AFS 所有 gRPC 链路共用的明文与双向 TLS 策略。
+//! AFS 所有 gRPC 链路共用的 Plain、双向 TLS 与节点身份策略。
 //!
 //! `SecurityManager` shares authenticated socket setup and optional sustained encryption.
 //! Callers still own routing, connection pools, retries and business lifecycles.
 
-// 花括号 import 表示从同一个模块一次导入多个名字。
-use std::{fs, path::PathBuf};
+use std::{collections::HashSet, fs, net::Ipv4Addr, path::PathBuf, sync::Arc};
 
-// Certificate 表示受信 CA；Identity 是“证书 + 私钥”的本端身份。
-use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig};
+use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use crate::GrpcError;
 
@@ -19,6 +17,8 @@ use crate::GrpcError;
 pub enum TlsConfig {
     #[default]
     Disabled,
+    /// Plain TCP with Node identity derived from the actual peer IP.
+    Plain { allowed_node_ips: Vec<Ipv4Addr> },
     /// 双向 TLS：双方都要出示证书，并由同一个 CA 信任链校验。
     MutualTls {
         /// Continue encrypting application bytes after mutual certificate authentication.
@@ -29,63 +29,120 @@ pub enum TlsConfig {
         identity_certificate: PathBuf,
         /// 与本端证书配套的私钥 PEM。
         identity_private_key: PathBuf,
-        /// Client 校验 Server 证书时使用的 DNS 名称。
-        server_name: String,
+        /// Non-loopback cluster IPs accepted from verified peer certificates.
+        allowed_node_ips: Vec<Ipv4Addr>,
     },
 }
 
 /// 保存一份已经完成静态校验的安全策略。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SecurityManager {
-    // 字段私有，外部只能通过 `new` 创建，防止绕过校验。
     config: TlsConfig,
+    authenticated: Option<Arc<super::authenticated::AuthenticatedTransport>>,
+}
+
+impl std::fmt::Debug for SecurityManager {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SecurityManager")
+            .field("config", &self.config)
+            .field("authenticated", &self.authenticated.is_some())
+            .finish()
+    }
 }
 
 impl SecurityManager {
-    /// 校验并创建安全策略；这里不读取文件，也不发生网络 I/O。
+    /// 校验配置和本地证书材料，并创建安全策略；这里不发生网络 I/O。
     pub fn new(config: TlsConfig) -> Result<Self, GrpcError> {
-        // `if let` 只关心 MutualTls 分支；`&config` 是借用，避免把 config 移走。
-        // `&&` 后的 let-chain 让“匹配枚举”和“名称为空”写在一个条件里。
-        if let TlsConfig::MutualTls { server_name, .. } = &config
-            && server_name.trim().is_empty()
-        {
-            return Err(GrpcError::InvalidTlsConfiguration(
-                "server_name must not be empty when mutual TLS is enabled".to_string(),
-            ));
-        }
-        // 校验成功后把 config 的所有权移动进 SecurityManager。
-        Ok(Self { config })
+        Self::with_local_node_ip(config, None)
     }
 
-    /// 把客户端安全策略应用到 Endpoint。
-    pub fn configure_client(&self, endpoint: Endpoint) -> Result<Endpoint, GrpcError> {
-        if matches!(
-            self.config,
+    /// Validates the local identity against the node IP derived by AFS startup.
+    pub fn new_for_node(
+        config: TlsConfig,
+        local_node_ip: Option<Ipv4Addr>,
+    ) -> Result<Self, GrpcError> {
+        Self::with_local_node_ip(config, local_node_ip)
+    }
+
+    fn with_local_node_ip(
+        config: TlsConfig,
+        local_node_ip: Option<Ipv4Addr>,
+    ) -> Result<Self, GrpcError> {
+        let allowed_node_ips = match &config {
+            TlsConfig::Plain { allowed_node_ips }
+            | TlsConfig::MutualTls {
+                allowed_node_ips, ..
+            } => Some(allowed_node_ips),
+            TlsConfig::Disabled => None,
+        };
+        if let Some(allowed_node_ips) = allowed_node_ips {
+            if matches!(config, TlsConfig::Plain { .. }) && allowed_node_ips.is_empty() {
+                return Err(GrpcError::InvalidTlsConfiguration(
+                    "plain identity requires cluster node IPs".into(),
+                ));
+            }
+            let mut seen = HashSet::new();
+            for ip in allowed_node_ips {
+                if ip.is_unspecified() || !seen.insert(*ip) {
+                    return Err(GrpcError::InvalidTlsConfiguration(format!(
+                        "invalid or duplicate node IP: {ip}"
+                    )));
+                }
+            }
+            if let Some(local) = local_node_ip
+                && !allowed_node_ips.is_empty()
+                && !allowed_node_ips.contains(&local)
+            {
+                return Err(GrpcError::InvalidTlsConfiguration(format!(
+                    "local node IP {local} is not present in cluster node IPs"
+                )));
+            }
+        }
+        let authenticated = match &config {
+            TlsConfig::MutualTls { .. } => Some(Arc::new(
+                super::authenticated::AuthenticatedTransport::new(&config, local_node_ip)
+                    .map_err(|error| GrpcError::InvalidTlsConfiguration(error.to_string()))?,
+            )),
+            TlsConfig::Disabled | TlsConfig::Plain { .. } => None,
+        };
+        Ok(Self {
+            config,
+            authenticated,
+        })
+    }
+    /// Normalises a configured URI to match the transport's plain or encrypted mode.
+    pub fn endpoint_uri(&self, uri: &str) -> String {
+        match &self.config {
             TlsConfig::MutualTls {
                 encryption_enabled: false,
                 ..
             }
-        ) {
-            return Err(GrpcError::InvalidTlsConfiguration(
-                "authentication-only mode requires SecurityManager::connect/connect_lazy".into(),
-            ));
+            | TlsConfig::Plain { .. } => uri.replacen("https://", "http://", 1),
+            TlsConfig::Disabled => uri.to_owned(),
+            TlsConfig::MutualTls { .. } => uri.replacen("http://", "https://", 1),
         }
+    }
 
-        // `let PATTERN = value else { ... }` 表示：如果不是 MutualTls，就走 else。
-        // 这里 Disabled 直接返回原 Endpoint，不做多余包装。
+    fn configure_client(&self, endpoint: Endpoint) -> Result<Endpoint, GrpcError> {
         let TlsConfig::MutualTls {
             ca_certificate,
             identity_certificate,
             identity_private_key,
-            server_name,
+            allowed_node_ips,
             ..
         } = &self.config
         else {
             return Ok(endpoint);
         };
-
-        // MutualTls 下，Client 同时需要：信任 Server 的 CA，以及自己的证书身份。
-        // 每个 `?` 在失败时立即把 GrpcError 返回给调用者。
+        let server_name = endpoint.uri().host().ok_or_else(|| {
+            GrpcError::InvalidTlsConfiguration(
+                "peer endpoint host is required when mutual TLS is enabled".into(),
+            )
+        })?;
+        let allowed = allowed_node_ips.iter().copied().collect();
+        super::authenticated::validate_server_host(server_name, &allowed)
+            .map_err(|error| GrpcError::InvalidTlsConfiguration(error.to_string()))?;
         let tls = ClientTlsConfig::new()
             .ca_certificate(Certificate::from_pem(read_file(ca_certificate)?))
             .identity(Identity::from_pem(
@@ -93,111 +150,39 @@ impl SecurityManager {
                 read_file(identity_private_key)?,
             ))
             .domain_name(server_name);
-        // Tonic 还会检查 TLS 配置是否合法；成功后返回带 TLS 的新 Endpoint。
         Ok(endpoint.tls_config(tls)?)
     }
 
-    /// 把服务端安全策略应用到 Server builder。
-    pub fn configure_server(&self, server: Server) -> Result<Server, GrpcError> {
-        if matches!(
-            self.config,
-            TlsConfig::MutualTls {
-                encryption_enabled: false,
-                ..
-            }
-        ) {
-            return Err(GrpcError::InvalidTlsConfiguration(
-                "authentication-only mode requires SecurityManager::incoming".into(),
-            ));
-        }
-
-        let TlsConfig::MutualTls {
-            ca_certificate,
-            identity_certificate,
-            identity_private_key,
-            ..
-        } = &self.config
-        else {
-            return Ok(server);
-        };
-
-        // Server 的 `client_ca_root` 强制校验 Client 证书，因此这是 mTLS 而非单向 TLS。
-        let tls = ServerTlsConfig::new()
-            .client_ca_root(Certificate::from_pem(read_file(ca_certificate)?))
-            .identity(Identity::from_pem(
-                read_file(identity_certificate)?,
-                read_file(identity_private_key)?,
-            ));
-        Ok(server.tls_config(tls)?)
-    }
-    /// URI used only inside Tonic; advertised endpoints and verified server name stay unchanged.
-    /// Normalises a configured URI so its scheme agrees with the TLS policy.
-    ///
-    /// tonic only performs the handshake when the URI scheme is `https`; a
-    /// `http://` URI stays plaintext even with `tls_config` set (see
-    /// `transport::channel::service::Connector`). Peers are dialled at the
-    /// address Meta reports, and that address defaults to `http://<grpc_listen>`,
-    /// so the scheme is corrected here instead of at every call site — that is
-    /// what makes "there is no plaintext fallback" true rather than aspirational.
-    pub fn endpoint_uri(&self, uri: &str) -> String {
-        match &self.config {
-            TlsConfig::MutualTls {
-                encryption_enabled: false,
-                ..
-            } => uri.replacen("https://", "http://", 1),
-            // No TLS configured: the caller's scheme is the whole story.
-            TlsConfig::Disabled => uri.to_owned(),
-            // Encrypted: an http:// URI would send plaintext to a TLS-only port.
-            TlsConfig::MutualTls { .. } => uri.replacen("http://", "https://", 1),
-        }
-    }
-    fn authenticated(
-        &self,
-    ) -> Result<Option<std::sync::Arc<super::authenticated::AuthenticatedTransport>>, GrpcError>
-    {
-        match &self.config {
-            TlsConfig::Disabled => Ok(None),
-            _ => super::authenticated::AuthenticatedTransport::new(&self.config)
-                .map(std::sync::Arc::new)
-                .map(Some)
-                .map_err(|e| GrpcError::InvalidTlsConfiguration(e.to_string())),
-        }
-    }
-    /// One common client path for all AFS relations; there is no plaintext fallback.
+    /// One common client path for all AFS relations; there is no automatic mode fallback.
     pub fn connect_lazy(&self, endpoint: Endpoint) -> Result<tonic::transport::Channel, GrpcError> {
-        if matches!(
-            self.config,
+        match &self.config {
+            TlsConfig::Disabled => Ok(endpoint.connect_lazy()),
+            TlsConfig::Plain { allowed_node_ips } => {
+                validate_plain_endpoint(&endpoint, allowed_node_ips)?;
+                Ok(endpoint.connect_lazy())
+            }
             TlsConfig::MutualTls {
                 encryption_enabled: false,
                 ..
-            }
-        ) {
-            Ok(self
-                .authenticated()?
-                .ok_or_else(|| GrpcError::InvalidTlsConfiguration("mTLS identity absent".into()))?
-                .connect_lazy(endpoint))
-        } else {
-            Ok(self.configure_client(endpoint)?.connect_lazy())
+            } => Ok(self.authenticated()?.connect_lazy(endpoint)),
+            TlsConfig::MutualTls { .. } => Ok(self.configure_client(endpoint)?.connect_lazy()),
         }
     }
     pub async fn connect(
         &self,
         endpoint: Endpoint,
     ) -> Result<tonic::transport::Channel, GrpcError> {
-        if matches!(
-            self.config,
+        match &self.config {
+            TlsConfig::Disabled => Ok(endpoint.connect().await?),
+            TlsConfig::Plain { allowed_node_ips } => {
+                validate_plain_endpoint(&endpoint, allowed_node_ips)?;
+                Ok(endpoint.connect().await?)
+            }
             TlsConfig::MutualTls {
                 encryption_enabled: false,
                 ..
-            }
-        ) {
-            Ok(self
-                .authenticated()?
-                .ok_or_else(|| GrpcError::InvalidTlsConfiguration("mTLS identity absent".into()))?
-                .connect(endpoint)
-                .await?)
-        } else {
-            Ok(self.configure_client(endpoint)?.connect().await?)
+            } => Ok(self.authenticated()?.connect(endpoint).await?),
+            TlsConfig::MutualTls { .. } => Ok(self.configure_client(endpoint)?.connect().await?),
         }
     }
     /// Bounded concurrent handshakes: one slow client cannot block every accept.
@@ -213,16 +198,26 @@ impl SecurityManager {
         S: futures_util::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send + 'static,
     {
         use futures_util::StreamExt;
-        let authentication = self.authenticated()?;
+        let authentication = self.authenticated.clone();
+        let plain_node_ips = match &self.config {
+            TlsConfig::Plain { allowed_node_ips } => Some(std::sync::Arc::new(
+                allowed_node_ips.iter().copied().collect::<HashSet<_>>(),
+            )),
+            _ => None,
+        };
         Ok(incoming.map(move |socket| {
             let authentication = authentication.clone();
+            let plain_node_ips = plain_node_ips.clone();
             async move {
                 // Preserve listener errors; only a per-client handshake rejection
                 // may be skipped. Otherwise FD/socket failure could hot-loop.
                 let socket = match socket { Ok(socket) => socket, Err(error) => return Some(Err(error)) };
                 let accepted = match authentication {
                     Some(policy) => policy.accept(socket).await,
-                    None => super::AuthenticatedIo::plain(socket),
+                    None => match plain_node_ips {
+                        Some(allowed) => super::AuthenticatedIo::plain_identified(socket, &allowed),
+                        None => super::AuthenticatedIo::plain(socket),
+                    },
                 };
                 match accepted {
                     Ok(socket) => Some(Ok(socket)),
@@ -233,8 +228,30 @@ impl SecurityManager {
     }
 }
 
+impl SecurityManager {
+    fn authenticated(
+        &self,
+    ) -> Result<&Arc<super::authenticated::AuthenticatedTransport>, GrpcError> {
+        self.authenticated
+            .as_ref()
+            .ok_or_else(|| GrpcError::InvalidTlsConfiguration("mTLS identity absent".into()))
+    }
+}
+
+fn validate_plain_endpoint(
+    endpoint: &Endpoint,
+    allowed_node_ips: &[Ipv4Addr],
+) -> Result<(), GrpcError> {
+    let host = endpoint.uri().host().ok_or_else(|| {
+        GrpcError::InvalidTlsConfiguration("peer endpoint host is required in plain mode".into())
+    })?;
+    let allowed = allowed_node_ips.iter().copied().collect();
+    super::authenticated::validate_server_host(host, &allowed)
+        .map(|_| ())
+        .map_err(|error| GrpcError::InvalidTlsConfiguration(error.to_string()))
+}
+
 fn read_file(path: &PathBuf) -> Result<Vec<u8>, GrpcError> {
-    // `map_err` 保留原始 io::Error，同时补上哪个证书路径读取失败的上下文。
     fs::read(path).map_err(|source| GrpcError::ReadTlsFile {
         path: path.display().to_string(),
         source,
@@ -243,8 +260,22 @@ fn read_file(path: &PathBuf) -> Result<Vec<u8>, GrpcError> {
 
 #[cfg(test)]
 mod tests {
-    // `#[cfg(test)]` 使整个模块只在 `cargo test` 时编译，不进入正式二进制。
     use super::*;
+    use std::fs;
+
+    fn tls_files(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+        let ca = dir.join("ca.pem");
+        let cert = dir.join("client.pem");
+        let key = dir.join("client.key");
+        fs::write(&ca, super::super::authenticated::test_tls::CA_PEM).unwrap();
+        fs::write(
+            &cert,
+            super::super::authenticated::test_tls::CLIENT_CERT_PEM,
+        )
+        .unwrap();
+        fs::write(&key, super::super::authenticated::test_tls::CLIENT_KEY_PEM).unwrap();
+        (ca, cert, key)
+    }
 
     #[tokio::test]
     async fn unified_transport_preserves_listener_errors() {
@@ -263,38 +294,63 @@ mod tests {
         assert_eq!(item.err().unwrap().to_string(), "listener failed");
     }
     #[test]
-    fn mutual_tls_requires_server_name() {
-        // 本测试不需要真实证书，因为 `new` 应在读文件之前拒绝空 server_name。
+    fn mutual_tls_rejects_invalid_cluster_ips() {
         let error = SecurityManager::new(TlsConfig::MutualTls {
             encryption_enabled: true,
             ca_certificate: "ca.pem".into(),
             identity_certificate: "client.pem".into(),
             identity_private_key: "client.key".into(),
-            server_name: String::new(),
+            allowed_node_ips: vec![Ipv4Addr::UNSPECIFIED],
         })
-        .expect_err("empty server name must be rejected before connecting");
-        // `matches!` 只检查错误枚举分支，不绑定其中的字符串内容。
+        .expect_err("unspecified cluster identity must be rejected before connecting");
         assert!(matches!(error, GrpcError::InvalidTlsConfiguration(_)));
     }
 
     #[test]
-    fn http_uri_is_upgraded_when_encryption_is_on() {
-        // Meta 上报的节点地址默认是 `http://<grpc_listen>`；若原样交给 tonic，
-        // 握手不会发生，明文 h2c 打到 TLS 端口，对端只会看到
-        // "received corrupt message of type InvalidContentType"。
+    fn plain_mode_requires_cluster_ips_and_uses_http_endpoints() {
+        let security = SecurityManager::new(TlsConfig::Plain {
+            allowed_node_ips: vec![Ipv4Addr::new(10, 0, 0, 11)],
+        })
+        .unwrap();
+        assert_eq!(
+            security.endpoint_uri("https://10.0.0.11:7400"),
+            "http://10.0.0.11:7400"
+        );
+        let endpoint = Endpoint::from_shared("http://10.0.0.12:7400").unwrap();
+        assert!(security.connect_lazy(endpoint).is_err());
+        assert!(
+            SecurityManager::new(TlsConfig::Plain {
+                allowed_node_ips: vec![],
+            })
+            .is_err()
+        );
+        assert!(
+            SecurityManager::new_for_node(
+                TlsConfig::Plain {
+                    allowed_node_ips: vec![Ipv4Addr::new(10, 0, 0, 11)],
+                },
+                Some(Ipv4Addr::new(10, 0, 0, 12)),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn encrypted_endpoints_use_https() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, cert, key) = tls_files(dir.path());
         let security = SecurityManager::new(TlsConfig::MutualTls {
             encryption_enabled: true,
-            ca_certificate: "ca.pem".into(),
-            identity_certificate: "node.pem".into(),
-            identity_private_key: "node.key".into(),
-            server_name: "afs-cluster".into(),
+            ca_certificate: ca,
+            identity_certificate: cert,
+            identity_private_key: key,
+            allowed_node_ips: vec![],
         })
         .unwrap();
         assert_eq!(
             security.endpoint_uri("http://192.168.2.101:18310"),
             "https://192.168.2.101:18310"
         );
-        // 已经是 https 的不重复改写。
         assert_eq!(
             security.endpoint_uri("https://192.168.2.101:18310"),
             "https://192.168.2.101:18310"
@@ -303,18 +359,76 @@ mod tests {
 
     #[test]
     fn authentication_only_mode_keeps_the_socket_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, cert, key) = tls_files(dir.path());
         let security = SecurityManager::new(TlsConfig::MutualTls {
             encryption_enabled: false,
-            ca_certificate: "ca.pem".into(),
-            identity_certificate: "node.pem".into(),
-            identity_private_key: "node.key".into(),
-            server_name: "afs-cluster".into(),
+            ca_certificate: ca,
+            identity_certificate: cert,
+            identity_private_key: key,
+            allowed_node_ips: vec![],
         })
         .unwrap();
         assert_eq!(
             security.endpoint_uri("https://192.168.2.101:18310"),
             "http://192.168.2.101:18310"
         );
+    }
+
+    #[test]
+    fn mutual_tls_rejects_identity_without_client_auth_eku() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let cert = dir.path().join("server.pem");
+        let key = dir.path().join("server.key");
+        fs::write(&ca, super::super::authenticated::test_tls::CA_PEM).unwrap();
+        fs::write(
+            &cert,
+            super::super::authenticated::test_tls::SERVER_CERT_PEM,
+        )
+        .unwrap();
+        fs::write(&key, super::super::authenticated::test_tls::SERVER_KEY_PEM).unwrap();
+
+        let error = SecurityManager::new(TlsConfig::MutualTls {
+            encryption_enabled: true,
+            ca_certificate: ca,
+            identity_certificate: cert,
+            identity_private_key: key,
+            allowed_node_ips: vec![Ipv4Addr::LOCALHOST],
+        })
+        .expect_err("mTLS identity must allow client authentication");
+        assert!(error.to_string().contains("clientAuth"));
+    }
+
+    #[test]
+    fn mutual_tls_file_errors_include_the_configured_path() {
+        let error = SecurityManager::new(TlsConfig::MutualTls {
+            encryption_enabled: true,
+            ca_certificate: "/missing/ca.pem".into(),
+            identity_certificate: "/missing/node.pem".into(),
+            identity_private_key: "/missing/node.key".into(),
+            allowed_node_ips: vec![],
+        })
+        .expect_err("missing CA must fail during startup validation");
+        assert!(error.to_string().contains("/missing/ca.pem"));
+    }
+
+    #[test]
+    fn mutual_tls_rejects_identity_for_another_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ca, cert, key) = tls_files(dir.path());
+        let error = SecurityManager::new_for_node(
+            TlsConfig::MutualTls {
+                encryption_enabled: true,
+                ca_certificate: ca,
+                identity_certificate: cert,
+                identity_private_key: key,
+                allowed_node_ips: vec![],
+            },
+            Some(Ipv4Addr::new(10, 0, 0, 11)),
+        )
+        .expect_err("identity certificate must contain the local node IP");
+        assert!(error.to_string().contains("required IP 10.0.0.11"));
     }
 
     #[test]

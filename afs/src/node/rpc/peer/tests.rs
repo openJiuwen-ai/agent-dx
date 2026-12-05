@@ -1614,7 +1614,7 @@ async fn endpoint_client_applies_tls_policy_before_connecting() {
             ca_certificate: "missing-ca.pem".into(),
             identity_certificate: "missing-client.pem".into(),
             identity_private_key: "missing-client-key.pem".into(),
-            server_name: String::new(),
+            allowed_node_ips: vec![],
         },
     })
     .await;
@@ -1624,7 +1624,6 @@ async fn endpoint_client_applies_tls_policy_before_connecting() {
         Err(error) => error,
     };
     assert_eq!(error.code(), afs_error::CLIENT_ARGUMENT_INVALID);
-    assert!(error.to_string().contains("server_name"));
 }
 
 #[derive(Clone, Copy)]
@@ -2284,12 +2283,7 @@ struct AllowPeer;
 
 #[cfg(feature = "ownerfs")]
 impl PeerAuthenticator for AllowPeer {
-    fn authenticate(
-        &self,
-        _metadata: &tonic::metadata::MetadataMap,
-        _remote_addr: Option<std::net::SocketAddr>,
-        _peer_cert_der: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok("node-b".to_owned())
     }
 }

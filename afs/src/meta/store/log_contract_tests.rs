@@ -171,7 +171,7 @@ pub(super) fn etcd_tls() -> afs_transport::grpc::TlsConfig {
             ca_certificate: ca.into(),
             identity_certificate: cert.into(),
             identity_private_key: key.into(),
-            server_name: String::new(),
+            allowed_node_ips: Vec::new(),
         },
         _ => afs_transport::grpc::TlsConfig::Disabled,
     }

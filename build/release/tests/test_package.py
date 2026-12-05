@@ -275,6 +275,8 @@ class PackageTests(unittest.TestCase):
             self.assertIn("bin/afs-meta", afs_manifest["files"])
             self.assertIn("bin/afs-node", afs_manifest["files"])
             self.assertIn("etc/examples/afs/meta.toml", afs_manifest["files"])
+            self.assertIn("etc/examples/afs/meta-plain.toml", afs_manifest["files"])
+            self.assertIn("etc/examples/afs/node-plain.toml", afs_manifest["files"])
             self.assertIn("etc/examples/afs/deployment-ownerfs-local.yaml", afs_manifest["files"])
             self.assertIn("third_party/afs-source/LICENSE", afs_manifest["files"])
             self.assertIn("third_party/afs-source/NOTICE", afs_manifest["files"])
