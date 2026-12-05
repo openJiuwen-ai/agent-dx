@@ -864,10 +864,9 @@ fn buffer_reuse_backend_reply_holds_pool_owner_until_send_returns() {
             &self,
             _: &super::RequestContext,
             _: super::FileHandle,
-            _: u64,
-            size: usize,
+            read: crate::node::vfs::types::ReadRequest,
         ) -> super::Result<prost::bytes::Bytes> {
-            let mut out = self.pool.take(size, None)?;
+            let mut out = self.pool.take(read.size, None)?;
             out.fill(23);
             Ok(prost::bytes::Bytes::from_owner(out))
         }

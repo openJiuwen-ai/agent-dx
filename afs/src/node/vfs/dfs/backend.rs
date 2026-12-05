@@ -801,8 +801,7 @@ impl Backend for DistributedFs {
         }
         if let Some(data) = self.lazy_read(
             &snapshot,
-            offset,
-            out.len(),
+            &ReadRequest::new(offset, out.len()),
             Instant::now() + self.read_engine.read_pipeline_timeout(),
         )? {
             out[..data.len()].copy_from_slice(&data);
@@ -824,37 +823,6 @@ impl Backend for DistributedFs {
         )
     }
 
-    fn set_read_source_range(
-        &self,
-        _ctx: &RequestContext,
-        handle: FileHandle,
-        range: std::ops::Range<u64>,
-        deadline: Instant,
-    ) -> Result<()> {
-        if range.start > range.end {
-            return Err(invalid("source metadata range is reversed"));
-        }
-        if Instant::now() >= deadline {
-            return Err(unavailable("source metadata hint deadline exceeded"));
-        }
-        // Snapshot only: installing a hint must not retry a pending version,
-        // contact Meta, fill a hole, or replace the handle's existing GC pin.
-        let snapshot = self.handle_snapshot(handle)?;
-        if snapshot.flags & libc::O_ACCMODE == libc::O_WRONLY {
-            return Err(bad_file_descriptor("DFS handle was not opened for reading"));
-        }
-        let mut state = snapshot
-            .handle
-            .state
-            .lock()
-            .map_err(|_| unavailable("DFS handle state is poisoned"))?;
-        if snapshot.handle.closed.load(Ordering::Acquire) {
-            return Err(stale("DFS file handle is no longer open"));
-        }
-        state.read_source_range = Some(range);
-        Ok(())
-    }
-
     fn supports_async_reads(&self) -> bool {
         self.read_engine.async_read_enabled()
     }
@@ -863,21 +831,20 @@ impl Backend for DistributedFs {
         self: Arc<Self>,
         _ctx: RequestContext,
         handle: FileHandle,
-        offset: u64,
-        size: usize,
+        read: ReadRequest,
         deadline: Instant,
         lifetime: crate::node::read::admission::ReadLifetime,
     ) -> Result<Option<crate::node::read::admission::ReadReplyFuture>> {
-        self.prepare_native_async_read(handle, offset, size, deadline, lifetime)
+        self.prepare_native_async_read(handle, read, deadline, lifetime)
     }
 
     fn read_reply(
         &self,
         ctx: &RequestContext,
         handle: FileHandle,
-        offset: u64,
-        size: usize,
+        read: ReadRequest,
     ) -> Result<prost::bytes::Bytes> {
+        let (offset, size) = (read.offset, read.size);
         if self.read_engine.has_external_backend() {
             return self.read_owned(ctx, handle, offset, size).map(Into::into);
         }
@@ -887,8 +854,7 @@ impl Backend for DistributedFs {
         }
         if let Some(data) = self.lazy_read(
             &snapshot,
-            offset,
-            size,
+            &read,
             Instant::now() + self.read_engine.read_pipeline_timeout(),
         )? {
             return Ok(data);
@@ -909,8 +875,7 @@ impl Backend for DistributedFs {
         }
         if let Some(data) = self.lazy_read(
             &snapshot,
-            offset,
-            size,
+            &ReadRequest::new(offset, size),
             Instant::now() + self.read_engine.read_pipeline_timeout(),
         )? {
             return Ok(data.to_vec());

@@ -33,8 +33,8 @@ use super::{
     types::{
         AttributeChange, BackendInode, CreatedFile, DirectoryEntry, DirectoryHandle, Entry,
         FileAttributes, FileHandle, FileKind, FileLockConflict, FileLockKind, FileLockOwner,
-        FileLockType, FilesystemCapacity, OpenOptions, ReleaseKind, RenameFlags, RequestContext,
-        SetAttrOptions, SpecialFileKind, SyncMode, WriteOptions,
+        FileLockType, FilesystemCapacity, OpenOptions, ReadRequest, ReleaseKind, RenameFlags,
+        RequestContext, SetAttrOptions, SpecialFileKind, SyncMode, WriteOptions,
     },
 };
 use crate::node::storage::{
@@ -1492,10 +1492,10 @@ impl Backend for OwnerFs {
         &self,
         _: &RequestContext,
         handle: FileHandle,
-        offset: u64,
-        size: usize,
+        read: ReadRequest,
     ) -> Result<prost::bytes::Bytes> {
-        self.require_local()?.read_reply(handle, offset, size)
+        self.require_local()?
+            .read_reply(handle, read.offset, read.size)
     }
 
     fn write(
