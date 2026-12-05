@@ -158,6 +158,25 @@ pub(super) fn etcd_endpoints() -> Vec<String> {
 #[cfg(feature = "meta-etcd")]
 pub(super) const ETCD_TEST_MAX_REQUEST_BYTES: usize = 1536 * 1024;
 
+/// The identity the etcd suite presents. With `AFS_TEST_ETCD_CA`, `_CERT`
+/// and `_KEY` set, the suite runs against an etcd that requires client
+/// certificates and `AFS_TEST_ETCD_ENDPOINTS` must be `https://`; otherwise
+/// it connects in plaintext to an etcd that does not authenticate clients.
+#[cfg(feature = "meta-etcd")]
+pub(super) fn etcd_tls() -> afs_transport::grpc::TlsConfig {
+    let path = |suffix: &str| std::env::var(format!("AFS_TEST_ETCD_{suffix}")).ok();
+    match (path("CA"), path("CERT"), path("KEY")) {
+        (Some(ca), Some(cert), Some(key)) => afs_transport::grpc::TlsConfig::MutualTls {
+            encryption_enabled: true,
+            ca_certificate: ca.into(),
+            identity_certificate: cert.into(),
+            identity_private_key: key.into(),
+            server_name: String::new(),
+        },
+        _ => afs_transport::grpc::TlsConfig::Disabled,
+    }
+}
+
 /// A fresh key prefix per fixture: every fixture starts at term 1.
 #[cfg(any(feature = "meta-redis", feature = "meta-etcd"))]
 pub(super) fn unique_prefix() -> String {
@@ -231,6 +250,7 @@ fn etcd_fixture(limits: Option<CaseLimits>) -> Fixture<EtcdLog> {
                 &prefix,
                 ETCD_TEST_MAX_REQUEST_BYTES,
                 options,
+                &etcd_tls(),
             ))
             .unwrap()
         }
@@ -252,6 +272,7 @@ fn etcd_fixture(limits: Option<CaseLimits>) -> Fixture<EtcdLog> {
                     &endpoints,
                     &prefix,
                     ETCD_TEST_MAX_REQUEST_BYTES,
+                    &etcd_tls(),
                 )
                 .await
                 .unwrap()

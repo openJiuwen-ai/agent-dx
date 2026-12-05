@@ -27,11 +27,11 @@ AFS 使用自有 TOML 的 `trace_enabled`、`trace_endpoint`、`trace_sample_rat
 Meta 后端（`meta_store`）：
 
 1. `memory`：测试专用，重启不保留状态；
-2. `local-file`：默认与可靠性基线，中心节点可正常重启恢复；
+2. `local-file`：可靠性基线，需显式选择，中心节点可正常重启恢复；
 3. `redis`／`etcd`：只把操作日志与 checkpoint 存在外部服务里，Meta 仍是单进程，不提供高可用或多 Meta；
    持久性与性能边界见[Meta 操作日志的 Redis／etcd 后端](#meta-操作日志的-redisetcd-后端)。
 
-当前默认使用 `local-file`。发布包内 `etc/examples/afs/meta.toml` 已显式设置 `meta_store = "local-file"`，并把 Meta 状态放在 `/opt/adx/data/afs/meta`，固定可恢复路径身份。使用 `memory` 时，验收报告必须明确“Meta 重启后不保留状态”。
+当前默认使用 `etcd`，必须配置 `meta_etcd_endpoints`。需要 `local-file` 时显式设置 `meta_store = "local-file"`，此时 Meta 状态放在 `/opt/adx/data/afs/meta`，固定可恢复路径身份。发布包内 `etc/examples/afs/meta.toml` 的单机示例显式使用 `meta_store = "local-file"`，etcd endpoint 以注释形式给出。使用 `memory` 时，验收报告必须明确“Meta 重启后不保留状态”。
 
 ### Meta 操作日志与数据目录
 
@@ -258,13 +258,17 @@ Redis 7.2.5 在本机 ext4 上）：持续 `fsync` 写小文件时 `kill -9` Red
   Meta 启动时读取 etcd 的配额，低于“两份镜像 + 日志上限 + 1GiB”时打 WARN `meta.log.etcd_quota_low`（不拒绝启动）。
   后端不自行 compact，因为 compact 作用于整个 etcd，会影响共用它的其他应用；
 - 建议独占的 etcd；共用时用不同的 `meta_store_prefix`。
+- 生产部署中 AFS Meta 使用本机 mTLS 身份连接共享 etcd，因此 etcd 必须已开启 TLS 和客户端证书认证，双方 CA 可互信。已有明文 etcd 需由平台侧先完成 TLS 迁移并保留原 `data-dir` 和 `meta_store_prefix`，再把 `meta_etcd_endpoints` 配为 `https://`。AFS 不提供明文回退。
+- `meta_store_prefix` 只是 key 命名空间，不是权限边界；etcd 必须为 AFS Meta 的客户端身份仅授予该 prefix 的读写权限（不含管理员权限），共享 CA 不替代 etcd RBAC。
+- Meta 启动时会探测配置的 etcd endpoint，只使用可达地址；启动后新恢复的地址需要重启 Meta 才会重新参与。
+- `meta_etcd_endpoints` 目前使用 IPv4 地址或 DNS 名称；带方括号的 IPv6 字面量尚未支持。
 
 **性能边界**（adx-runtime 单 Node、native、4 线程，Redis／etcd 与 Meta 同机、同一块 ext4 盘、回环连接，3 轮中位数）：
 Redis 与 `local-file` 持平（create、rename、unlink、小文件写、txn fsync 为其 1.02–1.04 倍）；etcd 为其 0.84–0.88 倍
 （stat、readdir 持平）。每次追加是一次服务端请求（Redis 脚本或 etcd 事务）加服务端 fsync；跨机部署还要加一次网络往返，
 写延迟随之增加。这些数字只表示支持边界，不是性能承诺。
 
-两个后端当前都使用明文连接、不带认证配置（Redis URL 可带口令，打印配置时隐去），只应部署在受信网络中。
+Redis 使用明文连接、不带认证配置（URL 可带口令，打印配置时隐去），只应部署在受信网络中。etcd 在 Meta 配置了 mTLS 身份时以同一身份连接，endpoint 必须为 `https://`；没有配置身份时为明文 `http://`。
 
 ## 配置分类
 
@@ -285,7 +289,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `grpc_listen` | 产品差异 | 两者 | Meta `127.0.0.1:7400`；Node `127.0.0.1:7500` | gRPC 监听地址 |
 | `rest_listen` | 产品差异 | 两者 | Meta `127.0.0.1:7401`；Node `127.0.0.1:7501` | REST 监听地址（健康、指标、诊断） |
 | `meta_endpoint` | 产品差异 | Node | 无 | Meta 的 gRPC URI；Node 启用文件系统时需要 |
-| `meta_store` | 产品差异 | Meta | `local-file` | Meta 权威存储：`local-file`、`redis`、`etcd` 或 `memory`；`memory` 属测试专用取值，见表后说明 |
+| `meta_store` | 产品差异 | Meta | `etcd` | Meta 权威存储：`local-file`、`redis`、`etcd` 或 `memory`；`memory` 属测试专用取值，见表后说明 |
 | `meta_redis_url` | 产品差异 | Meta | 无 | `redis` 后端的 Redis URL，仅且必须与 `meta_store = "redis"` 同用；打印配置时隐去 URL 中的口令 |
 | `meta_etcd_endpoints` | 产品差异 | Meta | 无 | `etcd` 后端的 endpoint 列表（CLI 逗号分隔），仅且必须与 `meta_store = "etcd"` 同用 |
 | `meta_etcd_max_request_bytes` | 产品差异 | Meta | `1572864` | 与 etcd 服务端 `--max-request-bytes` 一致；限制单次原子追加、checkpoint 分块与大记录分段，256KiB..=1GiB |
@@ -422,7 +426,7 @@ OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 | Meta 被 fence（另一个 Meta 打开了同一份日志）或日志写结果未知 | Meta 失败关闭但进程不退出：在途请求得到 `META_LOG_FENCED`（应用 `EBUSY`），之后的请求得到 `IO_UNAVAILABLE`（应用 `EHOSTUNREACH`），`/health` 返回 503；追加失败时 `afs_meta_wal_failures_total` 加一。没有单独的日志事件 | 确认只有一个 Meta 应该运行，**重启它**；它服务的 Node 按上一行退出后重启 | `afs/src/meta/store/engine.rs`（`ensure_available`、`group_failure`）；`afs/src/error.rs` |
 | `local-file` Meta 目录 | 文件锁（`flock`）是写者互斥手段，term 只是兜底 | **目录必须在本机独占盘上**：不放 NFS 等网络文件系统，不让两台主机挂同一块盘或同一目录，运行中不删 `LOCK`。锁失效会丢失已确认的写，见上文"local-file 的写者互斥合同" | `afs/src/meta/store/local_log.rs` |
 | `redis` 后端 | Meta 启动时检查 `appendonly yes`、`appendfsync always`、`no-appendfsync-on-rewrite no`、`maxmemory-policy noeviction`，不满足拒绝启动 | 单实例 Redis 按上述配置；连接无 TLS 与认证，只部署在受信网络 | 见上文"Meta 操作日志的 Redis／etcd 后端" |
-| `etcd` 后端 | 配额低于"两份镜像 + 日志上限 + 1GiB"时 WARN `meta.log.etcd_quota_low`（读不到配额时 `meta.log.etcd_quota_unknown`），不拒绝启动；后端不自行 compact | `--quota-backend-bytes` 建议 8GiB，开启 `--auto-compaction-*`；`meta_etcd_max_request_bytes` 与服务端 `--max-request-bytes` 一致；连接无 TLS 与认证 | 同上 |
+| `etcd` 后端 | 配额低于"两份镜像 + 日志上限 + 1GiB"时 WARN `meta.log.etcd_quota_low`（读不到配额时 `meta.log.etcd_quota_unknown`），不拒绝启动；后端不自行 compact | `--quota-backend-bytes` 建议 8GiB，开启 `--auto-compaction-*`；`meta_etcd_max_request_bytes` 与服务端 `--max-request-bytes` 一致；配置了 mTLS 身份时 Meta 以同一身份连接 etcd，endpoint 必须为 `https://`；未配置身份时 endpoint 必须为 `http://`，只部署在受信网络 | 同上 |
 | GC 停滞 | 删除后空间不回收 | 告警 `afs_meta_dfs_gc_generation_age_seconds` 持续增长（一代一直不结束）与 `afs_meta_dfs_gc_stalled_seconds`（有死 key 却没有进展，越过 60 秒打 `dfs.gc_stalled`）；见[架构文档的观测一节](../architecture/afs.md#观测) | `afs/src/meta/dfs/gc/metrics.rs` |
 
 ### 协议与格式不兼容时的停机替换
@@ -431,6 +435,8 @@ AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集�
 
 - **集群线协议**：Node 注册带 `protocol_version`（当前 13，`afs_protocol::CLUSTER_PROTOCOL_VERSION`），Meta 严格比较，不符（含旧 Node 缺省的 0）返回 `META_NODE_PROTOCOL_VERSION`，Node 直接启动失败；Node 之间的通道不握手，依赖经 Meta 准入的同版本部署。
 - **持久格式**：Meta 数据目录（`CURRENT`、WAL 信封、记录决策、状态 image 等）、Redis／etcd key 布局、Node catalog、外部对象 key 前缀，版本不符一律 `STORAGE_FORMAT_INCOMPATIBLE`，不迁移、不自动删除（[规则](../architecture/afs.md#持久格式与协议版本规则)）。
+
+从默认值为 `local-file` 的旧版本升级时，如果部署没有显式写 `meta_store`，新版本会按默认选择 `etcd`，并在缺少 `meta_etcd_endpoints` 时拒绝启动。继续使用本地文件的部署必须在升级前显式设置 `meta_store = "local-file"`；改用 etcd 的部署需要提供 endpoint，并按下面的步骤新建元数据，旧的本地日志不会自动迁移。
 
 步骤：
 
@@ -561,7 +567,7 @@ credentials_file = "/opt/adx/config/afs/s3-credentials.json"
 权限、数据同步落盘及数据库持久配置由管理员在服务端保证；HTTP 成功本身
 不能证明物理持久性。产品包不部署或打包 SeaweedFS、PostgreSQL 或 JuiceFS。
 
-Meta 的 `meta_store` 是独立配置：默认 `local-file`，也可选择 `redis`、`etcd` 或易失的 `memory`。
+Meta 的 `meta_store` 是独立配置：默认 `etcd`，需要 `meta_etcd_endpoints`；也可显式选择 `local-file`、`redis` 或易失的 `memory`。
 本接入不增加 PostgreSQL Meta。旧的 `etcd_endpoint`／`redis_endpoint` 字段已退役，不再接受；旧数据需保留原二进制与原目录。
 对象 key 身份不允许变更后重新使用同一 Meta 数据目录；配置错误及 GET/PUT
 错误向调用方传播。正常停机仍需先排空工作负载和 FUSE 引用。
@@ -1019,7 +1025,7 @@ resource_exhausted，停止后不允许等待结果生成新的响应。RPC许�
 
 ## Meta 操作日志有限策略
 
-`meta_store` 默认 `local-file`；`memory` 仅用于可丢弃状态；`redis`／`etcd` 见上文专节。
+`meta_store` 默认 `etcd`，未配置 `meta_etcd_endpoints` 时 Meta 启动失败；`local-file` 需显式选择；`memory` 仅用于可丢弃状态；`redis`／`etcd` 见上文专节。
 旧字段 `etcd_endpoint`、`redis_endpoint` 不再接受，不静默回退。新二进制只打开新格式的
 `data_dir/meta-store`；旧快照目录不自动导入。回滚使用原二进制和匹配的原目录，
 不得让旧二进制打开新操作日志目录，也不得覆盖旧数据。

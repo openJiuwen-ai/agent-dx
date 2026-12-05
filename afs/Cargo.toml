@@ -20,7 +20,7 @@ diagnostics = []
 # Meta 操作日志的 Redis／etcd 后端（`meta/store/{redis,etcd}_log.rs`，R16）。
 # 未编入时配置 `meta_store = "redis"`／`"etcd"` 在 Meta 启动时报错。
 meta-redis = ["dep:redis"]
-meta-etcd = ["dep:etcd-client"]
+meta-etcd = ["dep:etcd-client", "etcd-client?/tls-ring"]
 hixl = ["ownerfs", "afs-transport/hixl"]
 # Disable only for allocator comparisons; only afs-node installs it globally.
 node-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]

@@ -208,7 +208,11 @@ async fn meta_startup_reports_the_format_code() {
     let root = dir.path().join("meta-store");
     store_with_one_record(&root).await;
     rewrite(&root.join(IDENTITY), |bytes| bytes[5] = 2);
-    let mut cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+    let mut cfg = Config::resolve(
+        Role::Meta,
+        Cli::parse_from(["afs-meta", "--meta-store", "local-file"]),
+    )
+    .unwrap();
     cfg.meta_store = MetaStoreBackend::LocalFile;
     cfg.data_dir = dir.path().to_owned();
     cfg.dfs = true;
