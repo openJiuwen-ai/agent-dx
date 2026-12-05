@@ -23,9 +23,11 @@ case "${ADX_ARTIFACT_TRANSPORT:-obs}" in
     done
     ;;
   buildkite)
-    for pattern in '*.tar.gz' '*.sha256' '*manifest.json' 'sdk/*' 'admin/*'; do
+    for pattern in '*.sha256' '*manifest.json' 'sdk/*' 'admin/*' 'transfer/*'; do
       buildkite-agent artifact download "$root/arm64/$pattern" . --step platform-build-arm64
     done
+    bash .buildkite/arm-archive-transfer.sh restore "$root/arm64"
+    rm -rf "$root/arm64/transfer"
     for item in "$root/arm64"/*; do mv "$item" "$root/"; done
     ;;
   *) echo 'ADX_ARTIFACT_TRANSPORT must be obs or buildkite' >&2; exit 2 ;;

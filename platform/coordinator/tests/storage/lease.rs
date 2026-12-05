@@ -77,8 +77,10 @@ async fn an_expired_lease_can_be_reacquired_but_not_resurrected_by_its_holder() 
     let a = lease(&redis);
     let b = lease(&redis);
 
+    // Keep setup alive across Redis/fsync scheduling; renew below starts
+    // the short lifetime whose actual server-time expiry this test checks.
     assert!(a
-        .acquire("primary-a", Duration::from_millis(100))
+        .acquire("primary-a", Duration::from_secs(5))
         .await
         .unwrap());
     assert!(a
