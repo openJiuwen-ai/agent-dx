@@ -17,6 +17,8 @@ pub mod rpc;
 mod rpc_metrics;
 pub mod store;
 mod watch;
+#[cfg(any(feature = "meta-redis", feature = "meta-etcd"))]
+use crate::config::Role;
 use crate::{
     config::{Config, MetaStoreBackend},
     runtime::{BoxError, Observability, Services, cancelled},
@@ -353,7 +355,7 @@ async fn open_kv_log(
     cfg: &Config,
     limits: &store::local_log::LocalLogOptions,
 ) -> Result<Arc<dyn store::journal::MetaLog>, BoxError> {
-    match cfg.meta_store_target()? {
+    match cfg.meta_store_target(Role::Meta, true)? {
         #[cfg(feature = "meta-redis")]
         crate::config::MetaStoreTarget::Redis { url, prefix } => {
             afs_logging::info!("meta.store.redis"; "instance" => &cfg.id, "prefix" => &prefix);
@@ -376,8 +378,14 @@ async fn open_kv_log(
             // (default 2 GiB): half the local bound.
             let options = kv_log_options(limits, store::ETCD_IMAGE_MAX_BYTES);
             Ok(Arc::new(
-                store::kv_log::EtcdLog::open_etcd(&endpoints, &prefix, max_request_bytes, options)
-                    .await?,
+                store::kv_log::EtcdLog::open_etcd(
+                    &endpoints,
+                    &prefix,
+                    max_request_bytes,
+                    options,
+                    &cfg.tls_config(),
+                )
+                .await?,
             ))
         }
         #[cfg(not(feature = "meta-redis"))]
@@ -622,7 +630,11 @@ mod tests {
     #[tokio::test]
     async fn p3_configured_local_store_uses_canonical_log() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+        let mut cfg = Config::resolve(
+            Role::Meta,
+            Cli::parse_from(["afs-meta", "--meta-store", "local-file"]),
+        )
+        .unwrap();
         cfg.dfs = true;
         cfg.meta_store = MetaStoreBackend::LocalFile;
         cfg.data_dir = dir.path().to_owned();
@@ -636,7 +648,11 @@ mod tests {
     }
 
     fn p3_config(dir: &std::path::Path, backend: MetaStoreBackend) -> Config {
-        let mut cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+        let mut cfg = Config::resolve(
+            Role::Meta,
+            Cli::parse_from(["afs-meta", "--meta-store", "local-file"]),
+        )
+        .unwrap();
         cfg.dfs = true;
         cfg.meta_store = backend;
         cfg.data_dir = dir.to_owned();
@@ -841,7 +857,11 @@ mod tests {
 
     #[test]
     fn dfs_authority_requires_exact_node_certificate_bindings() {
-        let mut cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+        let mut cfg = Config::resolve(
+            Role::Meta,
+            Cli::parse_from(["afs-meta", "--meta-store", "local-file"]),
+        )
+        .unwrap();
         cfg.ownerfs = false;
         cfg.dfs = true;
         cfg.trusted_node_certs.clear();
@@ -858,7 +878,11 @@ mod tests {
 
     #[tokio::test]
     async fn production_dfs_startup_rejects_ca_only_identity_before_backend_or_listeners() {
-        let mut cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+        let mut cfg = Config::resolve(
+            Role::Meta,
+            Cli::parse_from(["afs-meta", "--meta-store", "local-file"]),
+        )
+        .unwrap();
         cfg.ownerfs = false;
         cfg.dfs = true;
         cfg.trusted_node_certs.clear();
@@ -875,7 +899,11 @@ mod tests {
         std::fs::write(&cert, [1, 2, 3, 4]).unwrap();
         let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         for (ownerfs, dfs) in [(true, false), (false, true)] {
-            let mut cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+            let mut cfg = Config::resolve(
+                Role::Meta,
+                Cli::parse_from(["afs-meta", "--meta-store", "local-file"]),
+            )
+            .unwrap();
             cfg.ownerfs = ownerfs;
             cfg.dfs = dfs;
             cfg.grpc_listen = occupied.local_addr().unwrap();
@@ -897,7 +925,11 @@ mod tests {
         let cert = dir.path().join("node.der");
         std::fs::write(&cert, [1, 2, 3, 4]).unwrap();
         for (ownerfs, dfs) in [(true, false), (false, true)] {
-            let mut cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+            let mut cfg = Config::resolve(
+                Role::Meta,
+                Cli::parse_from(["afs-meta", "--meta-store", "local-file"]),
+            )
+            .unwrap();
             cfg.ownerfs = ownerfs;
             cfg.dfs = dfs;
             cfg.trusted_node_certs.insert("node-a".into(), cert.clone());

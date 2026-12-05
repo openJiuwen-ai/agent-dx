@@ -1,6 +1,6 @@
-use afs::config::{
-    Cli, Config, DataMode, DfsLocalCopy, DfsReplicaFailurePolicy, MetaStoreBackend, Role,
-};
+#[cfg(feature = "meta-etcd")]
+use afs::config::MetaStoreBackend;
+use afs::config::{Cli, Config, DataMode, DfsLocalCopy, DfsReplicaFailurePolicy, Role};
 use clap::{CommandFactory, Parser};
 
 const BACKEND_NOT_COMPILED: &str = "requested filesystem backend is not compiled in";
@@ -478,7 +478,7 @@ fn node_rejects_explicit_meta_placement_switch() {
 
 #[test]
 fn ownerfs_mkdir_load_balance_is_opt_in() {
-    let default = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+    let default = Config::resolve(Role::Meta, local_file_cli()).unwrap();
     let default = serde_json::to_value(default).unwrap();
     assert_eq!(
         default.get("ownerfs_mkdir_load_balance"),
@@ -491,7 +491,13 @@ fn ownerfs_mkdir_load_balance_is_opt_in() {
         std::fs::write(&path, format!("ownerfs_mkdir_load_balance = {enabled}\n")).unwrap();
         let configured = Config::resolve(
             Role::Meta,
-            Cli::parse_from(["afs-meta", "--config", path.to_str().unwrap()]),
+            Cli::parse_from([
+                "afs-meta",
+                "--config",
+                path.to_str().unwrap(),
+                "--meta-store",
+                "local-file",
+            ]),
         )
         .unwrap();
         assert_eq!(
@@ -503,6 +509,8 @@ fn ownerfs_mkdir_load_balance_is_opt_in() {
             Role::Meta,
             Cli::parse_from([
                 "afs-meta",
+                "--meta-store",
+                "local-file",
                 "--config",
                 path.to_str().unwrap(),
                 "--ownerfs-mkdir-load-balance",
@@ -1153,14 +1161,22 @@ fn invalid_limits_and_uncompiled_mode_fail() {
 }
 
 #[test]
-fn p3_settings_default_is_local_file_without_retired_endpoints() {
-    let cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
-    assert_eq!(cfg.meta_store, MetaStoreBackend::LocalFile);
+#[cfg(feature = "meta-etcd")]
+fn p3_settings_default_is_etcd_without_retired_endpoints() {
+    let cfg = Config::resolve(
+        Role::Meta,
+        Cli::parse_from(["afs-meta", "--meta-etcd-endpoints", "http://127.0.0.1:2379"]),
+    )
+    .unwrap();
+    assert_eq!(cfg.meta_store, MetaStoreBackend::Etcd);
     let output = serde_json::to_value(&cfg).unwrap();
     assert!(output.get("etcd_endpoint").is_none());
     assert!(output.get("redis_endpoint").is_none());
     assert_eq!(output["meta_redis_url"], serde_json::Value::Null);
-    assert_eq!(output["meta_etcd_endpoints"], serde_json::json!([]));
+    assert_eq!(
+        output["meta_etcd_endpoints"],
+        serde_json::json!(["http://127.0.0.1:2379"])
+    );
     assert_eq!(output["meta_store_prefix"], "afs/meta");
     assert_eq!(output["meta_etcd_max_request_bytes"], 1536 * 1024);
 }
@@ -1257,7 +1273,6 @@ fn r16_redis_and_etcd_backends_need_their_own_endpoint() {
             "redis://r:6379/0",
         ],
         &["--meta-redis-url", "redis://r:6379/0"],
-        &["--meta-etcd-endpoints", "http://e:2379"],
         &[
             "--meta-store",
             "etcd",
@@ -1323,14 +1338,25 @@ fn r16_redis_and_etcd_backends_need_their_own_endpoint() {
         &["--meta-redis-url", "redis://r:6379/0"][..],
         &["--meta-etcd-endpoints", "http://e:2379"],
         &["--meta-store-prefix", "p"],
+        // Naming a store that needs an endpoint is a Meta-only option; the
+        // etcd default itself needs no endpoint on a Node.
+        &["--meta-store", "redis"],
+        &["--meta-store", "etcd"],
     ] {
         let cli = Cli::parse_from(std::iter::once("afs-node").chain(args.iter().copied()));
         assert!(Config::resolve(Role::Node, cli).is_err(), "{args:?}");
     }
+    for store in ["local-file", "memory"] {
+        let cli = Cli::parse_from(["afs-node", "--meta-store", store]);
+        assert!(Config::resolve(Role::Node, cli).is_ok(), "{store}");
+    }
+    // No store named at all: the Node resolves with the etcd default.
+    let node = Config::resolve(Role::Node, Cli::parse_from(["afs-node"])).unwrap();
+    assert_eq!(node.meta_store, MetaStoreBackend::Etcd);
 }
 #[test]
 fn p3_settings_finite_policy_defaults_match_the_approved_plan() {
-    let cfg = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+    let cfg = Config::resolve(Role::Meta, local_file_cli()).unwrap();
     let output = serde_json::to_value(cfg).unwrap();
     for (key, value) in [
         ("meta_checkpoint_wal_bytes", 128 * 1024 * 1024_u64),
@@ -1371,7 +1397,13 @@ fn p3_settings_finite_policy_toml_cli_precedence_and_zero_rejection() {
         std::fs::write(&path, format!("{key}={value}\n")).unwrap();
         let cfg = Config::resolve(
             Role::Meta,
-            Cli::parse_from(["afs-meta", "--config", path.to_str().unwrap()]),
+            Cli::parse_from([
+                "afs-meta",
+                "--config",
+                path.to_str().unwrap(),
+                "--meta-store",
+                "local-file",
+            ]),
         )
         .unwrap();
         assert_eq!(
@@ -1384,6 +1416,8 @@ fn p3_settings_finite_policy_toml_cli_precedence_and_zero_rejection() {
             Role::Meta,
             Cli::try_parse_from([
                 "afs-meta",
+                "--meta-store",
+                "local-file",
                 "--config",
                 path.to_str().unwrap(),
                 &flag,
@@ -1400,7 +1434,13 @@ fn p3_settings_finite_policy_toml_cli_precedence_and_zero_rejection() {
         assert!(
             Config::resolve(
                 Role::Meta,
-                Cli::parse_from(["afs-meta", "--config", path.to_str().unwrap()])
+                Cli::parse_from([
+                    "afs-meta",
+                    "--config",
+                    path.to_str().unwrap(),
+                    "--meta-store",
+                    "local-file"
+                ])
             )
             .is_err(),
             "zero policy accepted: {key}"
@@ -1408,8 +1448,73 @@ fn p3_settings_finite_policy_toml_cli_precedence_and_zero_rejection() {
     }
 }
 #[test]
-fn meta_store_defaults_to_local_file_and_cli_overrides_toml() {
-    let default = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap();
+#[cfg(feature = "meta-etcd")]
+fn meta_etcd_endpoints_scheme_must_match_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.toml");
+    let mtls = format!(
+        "tls_ca_certificate='{d}/ca'\ntls_identity_certificate='{d}/cert'\n\
+         tls_identity_private_key='{d}/key'\ntls_server_name='afs'\n",
+        d = dir.path().display()
+    );
+    for (prefix, cases) in [
+        (
+            "",
+            [
+                ("['http://127.0.0.1:2379']", true),
+                ("['http://10.0.0.1:2379', 'http://10.0.0.2:2379']", true),
+                ("['https://127.0.0.1:2379']", false),
+                ("['127.0.0.1:2379']", false),
+                ("['http://10.0.0.1:2379', 'https://10.0.0.2:2379']", false),
+            ],
+        ),
+        (
+            &mtls,
+            [
+                ("['https://10.0.0.1:2379']", true),
+                ("['https://10.0.0.1:2379', 'https://10.0.0.2:2379']", true),
+                ("['http://10.0.0.1:2379']", false),
+                ("['10.0.0.1:2379']", false),
+                ("['https://10.0.0.1:2379', 'http://10.0.0.2:2379']", false),
+            ],
+        ),
+    ] {
+        for (endpoints, accepted) in cases {
+            std::fs::write(&path, format!("{prefix}meta_etcd_endpoints={endpoints}\n")).unwrap();
+            let result = Config::resolve(
+                Role::Meta,
+                Cli::parse_from(["afs-meta", "--config", path.to_str().unwrap()]),
+            );
+            assert_eq!(result.is_ok(), accepted, "{prefix}{endpoints}: {result:?}");
+        }
+    }
+}
+
+#[test]
+#[cfg(feature = "meta-etcd")]
+fn meta_etcd_endpoints_reject_comma_hidden_addresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.toml");
+    std::fs::write(
+        &path,
+        "meta_etcd_endpoints = ['http://10.0.0.1:2379,https://10.0.0.2:2379']\n",
+    )
+    .unwrap();
+    let error = Config::resolve(
+        Role::Meta,
+        Cli::parse_from(["afs-meta", "--config", path.to_str().unwrap()]),
+    )
+    .expect_err("a second address hidden in one element must be refused");
+    assert_eq!(error.code(), afs_error::CONFIG_INVALID);
+}
+
+#[test]
+#[cfg(feature = "meta-etcd")]
+fn meta_store_defaults_to_etcd_and_cli_overrides_toml() {
+    let error = Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"]))
+        .expect_err("the default etcd store without endpoints must be refused");
+    assert!(error.to_string().contains("meta_etcd_endpoints"), "{error}");
+    let default = Config::resolve(Role::Meta, local_file_cli()).unwrap();
     assert_eq!(default.meta_store, MetaStoreBackend::LocalFile);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("meta.toml");
@@ -1424,14 +1529,46 @@ fn meta_store_defaults_to_local_file_and_cli_overrides_toml() {
         Role::Meta,
         Cli::parse_from([
             "afs-meta",
-            "--config",
-            path.to_str().unwrap(),
             "--meta-store",
             "local-file",
+            "--config",
+            path.to_str().unwrap(),
         ]),
     )
     .unwrap();
     assert_eq!(cli.meta_store, MetaStoreBackend::LocalFile);
+}
+
+#[test]
+fn meta_wal_defaults_follow_the_process_role() {
+    let node = Config::resolve(
+        Role::Node,
+        Cli::parse_from(["afs-node", "--meta-wal-segment-bytes", "805306368"]),
+    )
+    .unwrap();
+    assert_eq!(node.meta_wal_max_bytes, 1024 * 1024 * 1024);
+    assert_eq!(node.meta_wal_segment_bytes, 805306368);
+
+    #[cfg(feature = "meta-etcd")]
+    {
+        let error = Config::resolve(
+            Role::Meta,
+            Cli::parse_from([
+                "afs-meta",
+                "--meta-etcd-endpoints",
+                "http://127.0.0.1:2379",
+                "--meta-wal-segment-bytes",
+                "805306368",
+            ]),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("must not exceed meta_wal_max_bytes"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -1445,7 +1582,7 @@ fn p3_log_limits_defaults_cli_override_and_invalid_bounds() {
     }
     let defaults = afs::meta::store::local_log::LocalLogOptions::default();
     assert_eq!(
-        limits(&Config::resolve(Role::Meta, Cli::parse_from(["afs-meta"])).unwrap()),
+        limits(&Config::resolve(Role::Meta, local_file_cli()).unwrap()),
         (
             defaults.record_max_bytes,
             defaults.batch_max_bytes,
@@ -1465,6 +1602,8 @@ fn p3_log_limits_defaults_cli_override_and_invalid_bounds() {
         Role::Meta,
         Cli::parse_from([
             "afs-meta",
+            "--meta-store",
+            "local-file",
             "--config",
             path.to_str().unwrap(),
             "--meta-record-max-bytes",
@@ -1488,7 +1627,13 @@ fn p3_log_limits_defaults_cli_override_and_invalid_bounds() {
         std::fs::write(&path, format!("meta_record_max_bytes={record}\nmeta_batch_max_bytes={batch}\nmeta_wal_max_bytes={wal}\n")).unwrap();
         let error = Config::resolve(
             Role::Meta,
-            Cli::parse_from(["afs-meta", "--config", path.to_str().unwrap()]),
+            Cli::parse_from([
+                "afs-meta",
+                "--config",
+                path.to_str().unwrap(),
+                "--meta-store",
+                "local-file",
+            ]),
         )
         .unwrap_err();
         assert_eq!(error.code(), afs_error::CONFIG_INVALID);
@@ -1498,9 +1643,17 @@ fn p3_log_limits_defaults_cli_override_and_invalid_bounds() {
 #[test]
 fn p3_settings_reject_segment_above_wal_and_excessive_timer() {
     for args in [
-        vec!["afs-meta", "--meta-wal-segment-bytes", "1073741825"],
         vec![
             "afs-meta",
+            "--meta-store",
+            "local-file",
+            "--meta-wal-segment-bytes",
+            "1073741825",
+        ],
+        vec![
+            "afs-meta",
+            "--meta-store",
+            "local-file",
             "--meta-checkpoint-interval-ms",
             "18446744073709551615",
         ],
@@ -2308,7 +2461,14 @@ fn c1b_owner_only_build_does_not_require_dfs_version_cache_storage() {
 fn c1b_meta_role_does_not_allocate_the_node_version_cache() {
     let config = Config::resolve(
         Role::Meta,
-        Cli::try_parse_from(["afs-meta", "--dfs-version-cache-bytes", "1"]).unwrap(),
+        Cli::try_parse_from([
+            "afs-meta",
+            "--meta-store",
+            "local-file",
+            "--dfs-version-cache-bytes",
+            "1",
+        ])
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(config.dfs_version_cache_bytes, 1);
@@ -2691,7 +2851,15 @@ fn tls_encryption_cli_file_precedence_and_identity_are_independent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tls.toml");
     for role in [Role::Node, Role::Meta] {
-        std::fs::write(&path, "tls_encryption_enabled=true\ntls_ca_certificate='ca'\ntls_identity_certificate='cert'\ntls_identity_private_key='key'\ntls_server_name='localhost'\n").unwrap();
+        let endpoints = match role {
+            Role::Node => "",
+            // Meta opens the log, so it needs a store this build can open.
+            Role::Meta if cfg!(feature = "meta-etcd") => {
+                "meta_etcd_endpoints=['https://127.0.0.1:2379']\n"
+            }
+            Role::Meta => "meta_store='local-file'\n",
+        };
+        std::fs::write(&path, format!("{endpoints}tls_encryption_enabled=true\ntls_ca_certificate='ca'\ntls_identity_certificate='cert'\ntls_identity_private_key='key'\ntls_server_name='localhost'\n")).unwrap();
         let cfg = Config::resolve(
             role,
             Cli::parse_from(["afs", "--config", path.to_str().unwrap()]),
@@ -2732,13 +2900,25 @@ fn tls_encryption_cli_file_precedence_and_identity_are_independent() {
     );
 }
 
+/// A Meta CLI pinned to `local-file`: these cases exercise DFS, cache and
+/// log-limit settings and must not depend on the etcd default.
+fn local_file_cli() -> Cli {
+    Cli::parse_from(["afs-meta", "--meta-store", "local-file"])
+}
+
 fn resolve_toml(role: Role, body: &str) -> afs_error::Result<Config> {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("config.toml");
     std::fs::write(&path, body).unwrap();
     Config::resolve(
         role,
-        Cli::parse_from(["afs", "--config", path.to_str().unwrap()]),
+        Cli::parse_from([
+            "afs",
+            "--config",
+            path.to_str().unwrap(),
+            "--meta-store",
+            "local-file",
+        ]),
     )
 }
 
@@ -2747,12 +2927,15 @@ fn data_mode_keeps_its_toml_cli_and_printed_names() {
     let auto = resolve_toml(Role::Meta, "data_mode = 'auto'\n").unwrap();
     assert_eq!(auto.data_mode, DataMode::Auto);
     assert_eq!(serde_json::to_value(&auto).unwrap()["data_mode"], "auto");
-    let grpc = Config::resolve(Role::Meta, Cli::parse_from(["afs", "--data-mode", "grpc"]));
+    let grpc = Config::resolve(
+        Role::Meta,
+        Cli::parse_from(["afs", "--data-mode", "grpc", "--meta-store", "local-file"]),
+    );
     assert_eq!(grpc.unwrap().data_mode, DataMode::Grpc);
-    let default = Config::resolve(Role::Meta, Cli::default()).unwrap();
+    let default = Config::resolve(Role::Meta, local_file_cli()).unwrap();
     assert_eq!(serde_json::to_value(default).unwrap()["data_mode"], "grpc");
 
-    let rdma = Cli::parse_from(["afs", "--data-mode", "rdma"]);
+    let rdma = Cli::parse_from(["afs", "--data-mode", "rdma", "--meta-store", "local-file"]);
     assert_eq!(rdma.data_mode, Some(DataMode::Rdma));
     let resolved = Config::resolve(Role::Meta, rdma);
     if cfg!(feature = "rdma") {
@@ -2780,7 +2963,7 @@ fn data_mode_keeps_its_toml_cli_and_printed_names() {
 
 #[test]
 fn dfs_replica_failure_policy_defaults_to_degrade_with_one_copy_and_bounds_the_floor() {
-    let default = Config::resolve(Role::Meta, Cli::default()).unwrap();
+    let default = Config::resolve(Role::Meta, local_file_cli()).unwrap();
     assert_eq!(
         default.dfs_replica_failure_policy,
         DfsReplicaFailurePolicy::Degrade
@@ -2800,7 +2983,13 @@ fn dfs_replica_failure_policy_defaults_to_degrade_with_one_copy_and_bounds_the_f
             serde_json::to_value(&file).unwrap()["dfs_replica_failure_policy"],
             name
         );
-        let cli = Cli::parse_from(["afs", "--dfs-replica-failure-policy", name]);
+        let cli = Cli::parse_from([
+            "afs",
+            "--dfs-replica-failure-policy",
+            name,
+            "--meta-store",
+            "local-file",
+        ]);
         assert_eq!(
             Config::resolve(Role::Meta, cli)
                 .unwrap()
@@ -2833,13 +3022,19 @@ fn dfs_local_copy_keeps_its_toml_cli_and_printed_names() {
         let file = resolve_toml(Role::Meta, &format!("dfs_local_copy = '{name}'\n")).unwrap();
         assert_eq!(file.dfs_local_copy, value);
         assert_eq!(serde_json::to_value(&file).unwrap()["dfs_local_copy"], name);
-        let cli = Cli::parse_from(["afs", "--dfs-local-copy", name]);
+        let cli = Cli::parse_from([
+            "afs",
+            "--dfs-local-copy",
+            name,
+            "--meta-store",
+            "local-file",
+        ]);
         assert_eq!(
             Config::resolve(Role::Meta, cli).unwrap().dfs_local_copy,
             value
         );
     }
-    let default = Config::resolve(Role::Meta, Cli::default()).unwrap();
+    let default = Config::resolve(Role::Meta, local_file_cli()).unwrap();
     assert_eq!(default.dfs_local_copy, DfsLocalCopy::Required);
 
     let error = resolve_toml(Role::Meta, "dfs_local_copy = 'always'\n").unwrap_err();
@@ -2887,7 +3082,7 @@ fn test_only_and_diagnostic_flags_are_accepted_but_hidden_from_help() {
 
 #[test]
 fn non_product_options_report_exactly_what_is_enabled() {
-    let default = Config::resolve(Role::Meta, Cli::default()).unwrap();
+    let default = Config::resolve(Role::Meta, local_file_cli()).unwrap();
     assert!(default.non_product_options().is_empty());
     let enabled = resolve_toml(
         Role::Meta,

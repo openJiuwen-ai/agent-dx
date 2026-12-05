@@ -13,6 +13,7 @@ use etcd_client::{
     Client, Compare, CompareOp, ConnectOptions, DeleteOptions, GetOptions, KvClient, Txn, TxnOp,
     TxnOpResponse,
 };
+use futures_util::future::join_all;
 
 use super::{
     journal::{invalid_log, unavailable},
@@ -42,6 +43,51 @@ fn etcd_error(error: etcd_client::Error) -> Error {
     unavailable(format!("etcd Meta log: {error}"))
 }
 
+/// Keep only endpoints that answer a read-only status request. The balanced
+/// channel gives no startup failover guarantee when one member is down.
+async fn reachable_endpoints(endpoints: &[String], options: &ConnectOptions) -> Vec<String> {
+    let probes = endpoints.iter().map(|endpoint| {
+        let endpoint = endpoint.clone();
+        let options = options.clone();
+        async move {
+            let client = Client::connect([endpoint.clone()], Some(options)).await.ok()?;
+            client.maintenance_client().status().await.ok()?;
+            Some(endpoint)
+        }
+    });
+    join_all(probes).await.into_iter().flatten().collect()
+}
+
+/// The mTLS identity Meta presents to etcd. The server name is left unset so
+/// that each endpoint's own host is verified (see `EtcdService::connect`).
+fn etcd_client_tls(
+    ca_certificate: &std::path::Path,
+    identity_certificate: &std::path::Path,
+    identity_private_key: &std::path::Path,
+) -> Result<etcd_client::TlsOptions> {
+    let read = |path: &std::path::Path, what: &str| {
+        std::fs::read(path).map_err(|source| {
+            Error::coded(
+                afs_error::CONFIG_INVALID,
+                format!(
+                    "failed to read etcd TLS {what} {}: {source}",
+                    path.display()
+                ),
+            )
+        })
+    };
+    let tls = etcd_client::TlsOptions::new()
+        .ca_certificate(etcd_client::Certificate::from_pem(read(
+            ca_certificate,
+            "CA",
+        )?))
+        .identity(etcd_client::Identity::from_pem(
+            read(identity_certificate, "certificate")?,
+            read(identity_private_key, "private key")?,
+        ));
+    Ok(tls)
+}
+
 /// The exclusive end of a prefix range (`prefix` with its last byte + 1).
 fn prefix_end(prefix: &str) -> Vec<u8> {
     let mut end = prefix.as_bytes().to_vec();
@@ -63,11 +109,13 @@ fn decimal(bytes: &[u8]) -> Result<u64> {
 
 impl EtcdService {
     /// Connect to `endpoints`. `max_request_bytes` is the server's
-    /// `--max-request-bytes`.
+    /// `--max-request-bytes`. Under `tls` Meta presents AFS's own identity,
+    /// and each endpoint's host is verified against the server certificate.
     pub async fn connect(
         endpoints: &[String],
         prefix: &str,
         max_request_bytes: usize,
+        tls: &afs_transport::grpc::TlsConfig,
     ) -> Result<Self> {
         if max_request_bytes <= 2 * REQUEST_OVERHEAD {
             return Err(Error::coded(
@@ -75,10 +123,30 @@ impl EtcdService {
                 "meta_etcd_max_request_bytes is too small",
             ));
         }
-        let options = ConnectOptions::new()
+        let mut options = ConnectOptions::new()
             .with_connect_timeout(std::time::Duration::from_secs(10))
             .with_timeout(super::kv_log::REQUEST_TIMEOUT);
-        let client = Client::connect(endpoints, Some(options))
+        if let afs_transport::grpc::TlsConfig::MutualTls {
+            ca_certificate,
+            identity_certificate,
+            identity_private_key,
+            ..
+        } = tls
+        {
+            options = options.with_tls(etcd_client_tls(
+                ca_certificate,
+                identity_certificate,
+                identity_private_key,
+            )?);
+        }
+        let reachable = reachable_endpoints(endpoints, &options).await;
+        if reachable.is_empty() {
+            return Err(unavailable(format!(
+                "etcd Meta log: no reachable endpoint in {}",
+                endpoints.join(", ")
+            )));
+        }
+        let client = Client::connect(reachable, Some(options))
             .await
             .map_err(etcd_error)?;
         let kv = client

@@ -330,8 +330,8 @@ pub struct Cli {
     pub rest_listen: Option<SocketAddr>,
     #[arg(long)]
     pub meta_endpoint: Option<String>,
-    /// Meta authority: local-file (default, new-format directory), redis, etcd
-    /// or volatile memory.
+    /// Meta authority: etcd (default, needs meta_etcd_endpoints), local-file,
+    /// redis or volatile memory.
     #[arg(long, value_enum)]
     pub meta_store: Option<MetaStoreBackend>,
     /// Redis URL of the `redis` Meta log (required with it, rejected otherwise).
@@ -961,7 +961,7 @@ impl Config {
         let fuse = fuse::resolve(&cli, &mut file)?;
         let version_cache = dfs::resolve_version_cache(role, &cli, &file)?;
         let tuning = dfs::resolve_tuning(&cli, &file)?;
-        let meta = meta::resolve(&cli, &file);
+        let meta = meta::resolve(role, &cli, &file);
         // Hoisted out of `merge` because the outlet layer advertises an NFS
         // address and derives its default from this node's own listen host.
         let grpc_listen: SocketAddr = cli.grpc_listen.or(file.grpc_listen).unwrap_or_else(|| {
@@ -983,6 +983,7 @@ impl Config {
             grpc_listen,
             outlet,
         };
+        let meta_store_named = cli.meta_store.is_some() || file.meta_store.is_some();
         let cfg = Self::merge(role, cli, file, resolved);
         dfs::validate_storage(role, &cfg)?;
         common::validate_process(&cfg)?;
@@ -992,7 +993,7 @@ impl Config {
         tls::validate(&cfg)?;
         cross::validate_read_crc(&cfg)?;
         cfg.meta_log_limits()?;
-        cfg.meta_store_target()?;
+        cfg.meta_store_target(role, meta_store_named)?;
         if cfg.connectors.enabled()
             && (role != Role::Node || !cfg.dfs || cfg.dfs_external_backend.is_some())
         {
@@ -1731,7 +1732,12 @@ mod crc_read_default_receiver_tests {
         #[cfg(not(feature = "ownerfs"))]
         let roles = [Role::Meta];
         for role in roles {
-            let cfg = Config::resolve(role, Cli::parse_from(["afs", "--fs", "ownerfs"])).unwrap();
+            // Meta selects the etcd default unless it names a store.
+            let mut args = vec!["afs", "--fs", "ownerfs"];
+            if role == Role::Meta {
+                args.extend(["--meta-store", "local-file"]);
+            }
+            let cfg = Config::resolve(role, Cli::parse_from(args)).unwrap();
             assert_eq!(cfg.dfs_read_crc_mode, DfsReadCrcMode::Both);
         }
         #[cfg(feature = "dfs")]

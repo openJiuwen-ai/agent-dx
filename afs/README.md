@@ -52,7 +52,7 @@ FUSE 依赖使用根工作区声明的官方固定 `fuser =0.18.0`。
 历史结果／watch 有界不表示全部权威实体有界：旧 NodeSession 拒绝记录、未完成及失败
 命令仍保留；安全回收范围和限制见上述部署合同。
 
-Meta 默认使用持久后端 `local-file`；也可把操作日志放在 Redis 或 etcd（`meta_store = "redis"`／`"etcd"`，Meta 仍单进程，
+Meta 默认把操作日志放在 etcd（需配置 `meta_etcd_endpoints`），也可显式选择 `local-file`、`redis`（`meta_store = "local-file"`／`"redis"`，Meta 仍单进程，
 持久性与性能边界见[部署说明](../docs/deployment/afs.md#meta-操作日志的-redisetcd-后端)）。`memory` 仅适合一次性演示；
 多 Meta/HA、完整 POSIX、跨节点文件锁、复杂故障矩阵和性能达标不在当前承诺内。
 Operator 负责创建 namespace/root grant、配置挂载和回收引用；Environment 创建尚不会
