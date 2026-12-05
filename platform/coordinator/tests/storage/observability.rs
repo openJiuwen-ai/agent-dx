@@ -482,6 +482,7 @@ async fn confirmed_creation_failure_and_timeout_are_not_runtime_interruptions() 
             exit_code: Some(1),
             message: "creation failed".into(),
             probe_failure: None,
+            quota: None,
         });
         session.commit(failed.clone()).await.unwrap();
         session.commit(failed).await.unwrap();

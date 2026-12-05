@@ -56,7 +56,7 @@ SSE 创建的 `final` 事件保留 `errorCode` 数值字段，并携带同一个
 |---|---|---:|---|---|---|
 | `INVALID_ARGUMENT` | `InvalidArgument`、`OutOfRange` | 400、413 | `never` | `not_started` | 请求格式、范围或不支持的字段组合无效 |
 | `UNAUTHENTICATED` | `Unauthenticated` | 401 | `never` | `not_started` | 凭据缺失、无效或过期 |
-| `PERMISSION_DENIED` | `PermissionDenied` | 403 | `never` | `not_started` | 已认证身份没有权限，包括创建请求的 host_path 不匹配 API Server 的 allowed_host_paths；实例接口可以为租户隔离映射成 404 |
+| `PERMISSION_DENIED` | `PermissionDenied` | 403 | `never` | `not_started` | 已认证身份没有权限，包括创建请求的 host_path 不匹配 API Server 的 `allowed_host_paths` 或命中 `denied_host_paths`；实例接口可以为租户隔离映射成 404 |
 | `NOT_FOUND` | `NotFound` | 404 | `never` | `terminal` | 权威状态确认资源不存在；删除接口可以将其视为幂等成功 |
 | `CONFLICT` | `AlreadyExists`、`FailedPrecondition`、`Aborted` | 409 | `never` | `not_started` | 身份、规格、代次、状态或操作参数冲突 |
 | `RESOURCE_EXHAUSTED` | `ResourceExhausted` | 429 | `after_backoff` / `never` | `not_started` / `terminal` | 准入、队列或资源暂时不足可退避；后端明确返回的创建限流失败为 terminal/never |
@@ -287,6 +287,36 @@ Volume 管理沿用上述错误结构。ensure 与删除应答未知时用相同
 Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点名额时，节点返回 `Unavailable`，保留已运行的执行和路由。Checkpoint 已落盘而 Paused 提交暂不可用时，节点在同一操作内有界重试提交。即使本地已保存制品，公开调用仍需以同一操作身份重试或查询，直到权威状态确认 Paused。
 
 恢复在节点明确返回容量不足或找不到本地执行时可换节点。自动跨节点恢复在后端 restore 之前的执行准入阶段对临时 `Unavailable`、`VolumeBusy`、`NoCapacity` 保留重试。相同错误若来自 checkpoint 读取或后端 restore/初始化/readiness/路由阶段，确认清理后进入 Failed。执行准入控制 RPC 的明确 `Unauthenticated`、`PermissionDenied` 保留认证/权限错误码及原因，清理确认后进入 Failed，不自动重试；`Internal` 保留诊断原因并沿用阶段重试策略。准入失败清理确认后保留 Paused、checkpoint 与待恢复计划；清理或结果发布未知时保留实际进度和必要占用。公开恢复请求等待超时仍使用原 `same_operation / unknown` 契约，不能从内部授权暂不可用推断 `never / not_started`，也不能换 Environment ID 重建。
+
+### Host path 黑名单准入
+
+创建请求的 Local 挂载源（包括 `create_if_missing` 触发的目录创建）在进入调度前按固定顺序判定：
+
+1. canonical 校验失败返回 `INVALID_ARGUMENT`；
+2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`，message 为 `host_path is denied by denied_host_paths`；
+3. 不匹配 `allowed_host_paths` 返回 403 `PERMISSION_DENIED / never / not_started`。
+
+黑名单优先于白名单，包括 `allowed_host_paths: ["*"]`；administrator 身份不豁免。判定作用于构建后的 `spec.execution.mounts`，因此覆盖 HTTP 原生创建、E2B `/v2/sandboxes`、Agent Activator 的共同创建路径，以及快照恢复继承和模板渲染产生的挂载。它只作用于创建准入：已运行沙箱不受影响，由运行中盘点与带原因终止处理。
+
+父目录挂载不因任何子目录被拉黑而被拒绝：黑名单只拒绝等于条目或位于条目之下的挂载源，不会因为查询或白名单里存在更深的条目而扩大到父路径。反过来，`allowed_host_paths` 必须收敛到工作区叶子目录，不能以 `*` 或父目录作为黑名单场景的基线；否则同一父目录下未被拉黑的兄弟子目录仍可通过挂载，准入只能依赖运行中反查兜底。按挂载路径反查只承诺“挂载点等于查询目录或位于查询目录之下”，不承诺从子目录查询反查出父目录挂载。
+
+黑名单的唯一权威是 Coordinator，API Server 只缓存其推送的完整帧并通过管理员接口转发写入（`/api/admin/v1/host-path-denylist`，见 [Environment OpenAPI](../openapi/environment.yaml)）：
+
+- 首帧未到（Coordinator 刚启动或 watch 不可达）时 **fail-open**：视为空集合放行，`adx_apiserver_host_path_policy_revision` 为 0，创建拒绝日志携带判定所用帧 revision，运维据此识别该窗口。窗口内新增条目不生效，由监控服务的"盘点 + 带原因终止"兜底。
+- 首帧到达后断流沿用最后已知帧；帧损坏或同 epoch 的 revision 回退时丢弃缓存，等待重连重发全量。
+- 每次变更写入审计日志（动作、path、reason、操作者租户、revision），不含凭据。
+
+### 配额终止与自动恢复
+
+带原因删除（`DELETE` 携带 `reason: WorkspaceQuotaExceeded` 请求体，administrator 专属，能力串 `workspace-quota-termination-v1`）把 Environment 终止为 `Failed` 并保留 `failure`（含结构化 `quota` 证据）：记录与名字一并保留，同名 create 持续 409，`GET /api/instances` 的视图带 `recovery_blocked: true`。空体保持普通删除语义完全不变。
+
+请求体校验失败（未知 `reason`、缺 `quota`、未知字段、`message` 超 256 字节、非法 `host_path`）返回 400 `INVALID_ARGUMENT / never / not_started`；非 administrator 携带 `reason` 返回 403 `PERMISSION_DENIED / never / not_started`。对已配额终止且清理已完成的记录重放同一请求返回 200 与当前记录（幂等成功，不重复停止）；若 `resources_held` 仍为 true 或仍保留 checkpoint，请求回到节点重试清理并可能返回 503，不能用 200 掩盖未释放的持有。对已 `Deleted` 的记录或 `NOT_FOUND` 沿删除幂等返回 200 空数据。
+
+自动恢复闸门：该记录存在期间，节点重启策略（`schedule_restart`）、Coordinator 恢复规划与自动 GC 全部关闭——失败记录的保留期 = 从终止到显式普通删除，由监控按恢复窗口驱动。`EnsureRunning` / resume 命中该记录时返回 409 `CONFLICT / never / not_started`（gRPC `FailedPrecondition`，details 携带 `RuntimeFailure` JSON，`adx_protocol::quota_recovery_blocked` 可分类），message 指明 `WorkspaceQuotaExceeded`；Agent/Activator 把该 409 视为终态拒绝，不得换新身份重建。清除顺序为：解禁黑名单 → 空体普通 DELETE 清记录释放名字 → 显式重建。
+
+同一 Environment 的普通 delete 与带原因终止并发时允许合并：普通 delete 先到会释放记录和名字，随后 terminate 不保证仍留下 `Failed` 留痕；调用方以记录/名字是否仍可观察为准，不能把 terminate 的 200 当作必然产生失败记录。
+
+停止/退出确认超时或应答丢失时，与普通删除一致返回 `OUTCOME_UNKNOWN / same_operation / unknown`（503/504）；删除屏障不撤销。请求未确认时由监控按同一 Environment ID 和操作重试收敛，节点不保证在重启后自动补写 `Failed` 记录；调用方应以重试后的权威记录为准。
 
 ### E2B HTTP admission
 

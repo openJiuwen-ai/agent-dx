@@ -52,11 +52,13 @@ impl Session {
         artifacts: &[CheckpointArtifact],
     ) -> Result<Option<(CheckpointCleanup, Vec<ArtifactDeletionGuard>)>> {
         let mut artifacts = artifacts.to_vec();
-        if let Some(cp) = old.result.as_ref().and_then(|r| r.checkpoint.as_ref()) {
-            artifacts.push(cp.artifact.clone());
-        }
-        if let Some(cp) = &result.checkpoint {
-            artifacts.push(cp.artifact.clone());
+        // A snapshot source is owned by the snapshot catalog entry and stays
+        // alive for other restores; only the Environment's own checkpoint is
+        // unreachable once this record leaves the catalog.
+        for record in old.result.iter().chain(std::iter::once(result)) {
+            if let Some(cp) = record.checkpoint.as_ref() {
+                artifacts.push(cp.artifact.clone());
+            }
         }
         for record in old.result.iter().chain(std::iter::once(result)) {
             artifacts.extend(

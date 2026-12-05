@@ -33,6 +33,8 @@ tags:
     description: Administrator compatibility surface for established scheduler operations.
   - name: API Keys
     description: Administrator-only tenant key creation, listing and revocation.
+  - name: Host path policy
+    description: Administrator-only maintenance of host paths that may not be mounted by new Environments.
   - name: Snapshots
     description: Tenant-scoped reusable checkpoint catalog.
 paths:
@@ -140,6 +142,117 @@ paths:
           $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
+  /api/admin/v1/host-path-denylist:
+    post:
+      tags:
+      - Host path policy
+      operationId: addDeniedHostPath
+      summary: Deny one host path for new Environments (administrator only)
+      description: |
+        The entry denies its own path and every component-level descendant; a
+        sibling that only shares a name prefix is unaffected. Creating a new
+        entry returns 201, overwriting an existing one returns 200 and keeps the
+        original createdAtUnixMillis. The response revision is the global policy
+        revision after this change and can be used to reconcile with
+        `adx_apiserver_host_path_policy_revision`. Entries are bounded; adding a
+        new path beyond the bound returns 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeniedHostPathInput'
+      responses:
+        '201':
+          description: Entry created; plain body without a lifecycle envelope.
+          headers:
+            Cache-Control:
+              description: Administrator responses must not be cached.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeniedHostPathEntry'
+        '200':
+          description: Existing entry overwritten; plain body without a lifecycle envelope.
+          headers:
+            Cache-Control:
+              description: Administrator responses must not be cached.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeniedHostPathEntry'
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+    get:
+      tags:
+      - Host path policy
+      operationId: listDeniedHostPaths
+      summary: List denied host paths (administrator only)
+      description: |
+        Ordered by path and returned in one response: the set is bounded, so
+        there is no cursor. The response carries the global policy revision even
+        when the set is empty; revision 1 is the empty set of a freshly started
+        Coordinator, which does not persist the policy.
+      responses:
+        '200':
+          description: Complete entry set; no lifecycle envelope.
+          headers:
+            Cache-Control:
+              description: Administrator responses must not be cached.
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeniedHostPathList'
+        '403':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      tags:
+      - Host path policy
+      operationId: removeDeniedHostPath
+      summary: Lift one denied host path (administrator only)
+      description: |
+        Idempotent: an absent path also returns 204 and does not change the
+        revision. `path` travels as a query parameter because it contains `/`.
+      parameters:
+      - name: path
+        in: query
+        required: true
+        schema:
+          type: string
+          pattern: '^/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+(?:/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+)*$'
+        description: Canonical absolute directory exactly as recorded.
+      responses:
+        '204':
+          description: Lifted or already absent; empty response body.
+          headers:
+            Cache-Control:
+              description: Administrator responses must not be cached.
+              schema:
+                type: string
+                const: no-store
+        '400':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
   /api/environment/v1/capabilities:
     get:
       tags: [Environments]
@@ -157,7 +270,7 @@ paths:
                   capabilities:
                     type: array
                     items: {type: string}
-              example: {capabilities: [workload-probes-v1]}
+              example: {capabilities: [workload-probes-v1, host-path-denylist-v1, host-path-lookup-v1, workspace-quota-termination-v1]}
         default: {$ref: "#/components/responses/Error"}
   /global-scheduler/resources:
     get:
@@ -308,6 +421,14 @@ paths:
         With instance_id, returns one view in an array and falls back to a read-only
         Coordinator lookup when the API directory has no entry or is not synchronized.
         Tenant authorization applies to both cached and Coordinator results.
+        With host_path, returns the same paged list restricted to instances whose
+        bind mount uses a Local source at or beneath that directory (match=prefix,
+        the default) or exactly that directory (match=exact). Mount sources follow
+        the component boundary, so /mnt/w covers /mnt/w/a but not /mnt/w2. Failed
+        instances, including quota terminations, stay listed; deleted entries are
+        omitted. Administrator results add matching_mounts; tenant results omit
+        mount sources. An unsynchronized directory returns 503 instead of an empty
+        page, and host_path cannot be combined with instance_id.
         Every view includes placement, runtime class, revision and restart evidence.
         Administrator queries by ID additionally include execution configuration
         (mounts, probes and process) and env_vars, which can contain credentials.
@@ -321,6 +442,24 @@ paths:
           schema:
             type: string
             minLength: 1
+        - name: host_path
+          in: query
+          required: false
+          schema:
+            type: string
+          description: >-
+            Canonical absolute directory to match against Local mount sources.
+            Mutually exclusive with instance_id; malformed values return 400.
+        - name: match
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [prefix, exact]
+            default: prefix
+          description: >-
+            How host_path relates to a mount source. Requires host_path; an
+            unknown value returns 400 rather than falling back to prefix.
         - name: pageSize
           in: query
           schema: {type: integer, minimum: 1, maximum: 1000, default: 100}
@@ -328,7 +467,10 @@ paths:
         - name: pageToken
           in: query
           schema: {type: string}
-          description: Opaque cursor from the previous page, bound to the caller scope.
+          description: >-
+            Opaque cursor from the previous page, bound to the caller scope and to
+            the host_path/match filter it was minted for. Reusing it under another
+            filter returns 400.
       responses:
         "200":
           description: Paged Environment views, or a one-element array with instance_id.
@@ -358,16 +500,35 @@ paths:
       tags: [Environments]
       operationId: deleteEnvironment
       summary: Delete a Environment
+      description: |
+        Without a body this is the plain delete: the record and its name are
+        released. With a termination body (administrator only) the Environment
+        is stopped and ends in Failed with the quota failure retained: the
+        record and its name stay held, same-name create keeps answering 409 and
+        every automatic recovery path stays closed until a later plain delete
+        clears the record. A replay against an already quota-terminated record
+        returns the retained record without repeating the stop only after
+        cleanup released every hold; otherwise it retries cleanup and may fail
+        with 503 while resources remain.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/QuotaTerminationRequest"}
       responses:
         "200":
-          description: Delete result in the standard envelope.
+          description: >-
+            Plain delete returns an empty data value; a quota termination
+            returns the retained Failed record.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Envelope"
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - $ref: "#/components/schemas/TerminationEnvelopeData"
         "4XX":
           $ref: "#/components/responses/Error"
         default:
@@ -456,6 +617,8 @@ paths:
         traffic-triggered demands share one durable restore intent. A valid,
         unexpired checkpoint is required; local-only points require the owning node.
         Health, metrics and passive subscriptions do not trigger resume.
+        A quota-terminated Failed Environment answers 409 CONFLICT with the
+        retained failure reason until an explicit plain delete clears it.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - $ref: "#/components/parameters/ResumeOperationId"
@@ -1502,6 +1665,12 @@ components:
         revision: {type: integer, format: int64}
         restart_attempts: {type: integer, minimum: 0}
         restart_pending: {type: boolean}
+        recovery_blocked:
+          type: boolean
+          description: >-
+            True when automatic recovery of this Failed Environment is blocked
+            by a quota termination; the record and its name are held until an
+            explicit plain delete clears it.
         env_vars:
           type: object
           additionalProperties: {type: string}
@@ -1518,6 +1687,23 @@ components:
           oneOf:
             - type: "null"
             - $ref: "#/components/schemas/EnvironmentFailure"
+        matching_mounts:
+          type: array
+          description: >-
+            Administrator host_path lookup results only: the mounts of this
+            Environment that satisfied the query. Omitted for tenants, like
+            execution.mounts.
+          items:
+            $ref: "#/components/schemas/InstanceMatchingMount"
+    InstanceMatchingMount:
+      type: object
+      additionalProperties: false
+      required: [host_path, target, options, create_if_missing]
+      properties:
+        host_path: {type: string, description: Local mount source directory}
+        target: {type: string}
+        options: {type: array, items: {type: string}}
+        create_if_missing: {type: boolean}
     InstanceExecutionView:
       type: object
       additionalProperties: false
@@ -1541,10 +1727,24 @@ components:
       additionalProperties: false
       required: [reason, exit_code, message]
       properties:
-        reason: {type: string, enum: [OomKilled, Exited, RuntimeStopped, Missing, ProbeFailed, DeadlineExceeded]}
+        reason: {type: string, enum: [OomKilled, Exited, RuntimeStopped, Missing, ProbeFailed, DeadlineExceeded, WorkspaceQuotaExceeded]}
         exit_code: {type: [integer, "null"], format: int32}
         message: {type: string}
         probe_failure: {$ref: "#/components/schemas/ProbeFailure"}
+        quota:
+          description: >-
+            Quota evidence retained verbatim from the termination request;
+            present exactly when reason is WorkspaceQuotaExceeded.
+          $ref: "#/components/schemas/WorkspaceQuotaEvidence"
+    WorkspaceQuotaEvidence:
+      type: object
+      additionalProperties: false
+      required: [host_path, quota_bytes, usage_bytes, sampled_at_unix_millis]
+      properties:
+        host_path: {type: string, description: Canonical absolute workspace directory}
+        quota_bytes: {type: integer, format: int64, minimum: 0}
+        usage_bytes: {type: integer, format: int64, minimum: 0}
+        sampled_at_unix_millis: {type: integer, format: int64, minimum: 1}
     RetentionPolicy:
       description: Finite retention starts after publication; forever retains the point until deletion or replacement.
       oneOf:
@@ -1607,6 +1807,31 @@ components:
         resourcesHeld: {type: boolean, const: false}
       examples:
         - {environmentId: env-a, generation: 7, requestId: stop-a, state: deleted, resourcesHeld: false}
+    QuotaTerminationRequest:
+      type: object
+      additionalProperties: false
+      required: [reason, quota]
+      properties:
+        reason: {type: string, const: WorkspaceQuotaExceeded}
+        message:
+          type: string
+          maxLength: 256
+          description: At most 256 UTF-8 bytes. maxLength counts characters, so multi-byte text must be shorter.
+        quota:
+          description: Required exactly for reason WorkspaceQuotaExceeded and rejected otherwise; retained verbatim in the failure record.
+          $ref: "#/components/schemas/WorkspaceQuotaEvidence"
+    TerminationResult:
+      type: object
+      required: [environmentId, status, failure, recoveryBlocked, revision, generation, nodeId, tenantId]
+      properties:
+        environmentId: {type: string}
+        status: {type: string, const: failed}
+        failure: {$ref: "#/components/schemas/EnvironmentFailure"}
+        recoveryBlocked: {type: boolean, const: true}
+        revision: {type: integer, format: int64}
+        generation: {type: integer, format: int64}
+        nodeId: {type: string}
+        tenantId: {type: string}
     PauseResult:
       type: object
       required: [environmentId, snapshotId, size, state, expiresAt]
@@ -1680,6 +1905,19 @@ components:
       $ref: "#/components/schemas/EncodedResumeResult"
     SuccessEnvelopeData:
       $ref: "#/components/schemas/EncodedSuccessResult"
+    TerminationEnvelopeData:
+      $ref: "#/components/schemas/EncodedTerminationResult"
+    EncodedTerminationResult:
+      type: object
+      properties:
+        data:
+          description: Empty for a plain delete; the retained Failed record for a quota termination.
+          oneOf:
+            - type: "null"
+            - type: string
+              contentEncoding: base64
+              contentMediaType: application/json
+              contentSchema: {$ref: "#/components/schemas/TerminationResult"}
     CreateSnapshotEnvelopeData:
       $ref: "#/components/schemas/EncodedCreateSnapshotResult"
     SnapshotListEnvelopeData:
@@ -1845,6 +2083,80 @@ components:
       - key
       - apiKey
       additionalProperties: false
+    DeniedHostPathInput:
+      type: object
+      properties:
+        path:
+          type: string
+          description: Canonical absolute directory; wildcards, `/`, traversal and control characters are rejected.
+          pattern: '^/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+(?:/(?!\.{1,2}(?:/|$))[^/*\u0000-\u001F\u007F-\u009F]+)*$'
+          maxLength: 4096
+        reason:
+          type: string
+          maxLength: 256
+        comment:
+          type: string
+          maxLength: 256
+      required:
+      - path
+      additionalProperties: false
+    DeniedHostPath:
+      type: object
+      properties:
+        path:
+          type: string
+        reason:
+          type: string
+        comment:
+          type: string
+        createdAtUnixMillis:
+          type: integer
+          format: int64
+          minimum: 0
+          description: When the path first became denied; an overwrite keeps this value.
+      required:
+      - path
+      - reason
+      - comment
+      - createdAtUnixMillis
+      additionalProperties: false
+    DeniedHostPathEntry:
+      type: object
+      properties:
+        entry:
+          $ref: '#/components/schemas/DeniedHostPath'
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Global policy revision after this change.
+      required:
+      - entry
+      - revision
+      additionalProperties: false
+    DeniedHostPathList:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeniedHostPath'
+        revision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Global policy revision; 1 is the empty set of a freshly started Coordinator.
+      required:
+      - items
+      - revision
+      additionalProperties: false
+      examples:
+      - items:
+        - path: /mnt/sfs/workspaces/tenant-a
+          reason: workspace quota exceeded
+          comment: ops ticket-123
+          createdAtUnixMillis: 1767168000000
+        revision: 8
     TenantKeyList:
       type: object
       properties:

@@ -1631,6 +1631,7 @@ async fn backend_oom_is_committed_before_cleanup_and_retained_on_retry() {
         reason: adx_core::RuntimeFailureReason::OomKilled,
         exit_code: Some(137),
         message: "environment backend was OOM-killed".into(),
+        quota: None,
     };
     *deps.failure.lock().unwrap() = Some(failure.clone());
     deps.actual
@@ -1916,4 +1917,134 @@ async fn environments_without_run_policy_have_no_timer() {
     );
     assert!(deps.actual.load(std::sync::atomic::Ordering::SeqCst));
     environment.delete().await.unwrap();
+}
+
+fn quota_failure() -> adx_core::RuntimeFailure {
+    adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+        exit_code: None,
+        probe_failure: None,
+        quota: Some(adx_core::WorkspaceQuota {
+            host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+            quota_bytes: 1_099_511_627_776,
+            usage_bytes: 1_154_483_189_186,
+            sampled_at_unix_millis: 1_767_168_000_000,
+        }),
+        message: "workspace usage exceeds quota".into(),
+    }
+}
+
+#[tokio::test]
+async fn quota_termination_commits_failed_and_holds_the_name() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps);
+    let environment = node
+        .environment(spec("quota"), assignment("quota"))
+        .unwrap();
+    environment.create().await.unwrap();
+    let terminated = environment.terminate(quota_failure()).await.unwrap();
+    assert_eq!(terminated.record.state, EnvironmentState::Failed);
+    assert_eq!(terminated.record.failure.as_ref(), Some(&quota_failure()));
+    assert!(!terminated.record.resources_held);
+    assert!(!terminated.record.restart_pending);
+    assert_eq!(node.used(), Resources::default());
+    // The route is retired but the record and its name are retained: only a
+    // plain delete clears a quota-terminated record.
+    assert_eq!(
+        environment.sync().await.unwrap().record.state,
+        EnvironmentState::Failed
+    );
+    assert!(deps
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|event| event != "commit:Deleted"));
+    environment.delete().await.unwrap();
+    assert_eq!(
+        environment.sync().await.unwrap().record.state,
+        EnvironmentState::Deleted
+    );
+}
+
+#[tokio::test]
+async fn quota_termination_replay_is_idempotent() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps);
+    let environment = node
+        .environment(spec("quota"), assignment("quota"))
+        .unwrap();
+    environment.create().await.unwrap();
+    let terminated = environment.terminate(quota_failure()).await.unwrap();
+    let replay = environment.terminate(quota_failure()).await.unwrap();
+    assert_eq!(replay.record.state, EnvironmentState::Failed);
+    assert_eq!(replay.record.failure.as_ref(), Some(&quota_failure()));
+    assert_eq!(replay.record.revision, terminated.record.revision);
+    assert_eq!(node.used(), Resources::default());
+}
+
+#[tokio::test]
+async fn quota_termination_retries_cleanup_after_a_failed_attempt() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps);
+    let environment = node
+        .environment(spec("quota-cleanup"), assignment("quota-cleanup"))
+        .unwrap();
+    environment.create().await.unwrap();
+
+    deps.fail_cleanup
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = environment.terminate(quota_failure()).await.unwrap_err();
+    assert_eq!(adx_protocol::status(error).code(), tonic::Code::Unavailable);
+
+    // The failure record is published but the hold is still retained: a replay
+    // must retry cleanup instead of acknowledging the termination.
+    let interim = environment.sync().await.unwrap().record;
+    assert_eq!(interim.state, EnvironmentState::Failed);
+    assert_eq!(interim.failure.as_ref(), Some(&quota_failure()));
+    assert!(interim.resources_held);
+    assert_ne!(node.used(), Resources::default());
+
+    deps.fail_cleanup
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let retried = environment.terminate(quota_failure()).await.unwrap();
+    assert_eq!(retried.record.state, EnvironmentState::Failed);
+    assert!(!retried.record.resources_held);
+    assert_eq!(retried.record.failure.as_ref(), Some(&quota_failure()));
+    assert_eq!(node.used(), Resources::default());
+}
+
+#[tokio::test]
+async fn quota_termination_never_schedules_a_restart() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps);
+    let mut value = spec("quota-restart");
+    value.lifecycle.restart = Some(adx_core::lifecycle::RestartPolicy {
+        max_attempts: 2,
+        initial_backoff_seconds: 10,
+        max_backoff_seconds: 10,
+    });
+    let environment = node
+        .environment(value, assignment("quota-restart"))
+        .unwrap();
+    environment.create().await.unwrap();
+    let terminated = environment.terminate(quota_failure()).await.unwrap();
+    assert!(!terminated.record.restart_pending);
+    // Even a backend that answers not-running afterwards must not re-arm the
+    // restart policy for this failure reason.
+    deps.actual
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    environment.tick().await.unwrap();
+    let record = environment.sync().await.unwrap().record;
+    assert_eq!(record.state, EnvironmentState::Failed);
+    assert!(!record.restart_pending);
+    assert_eq!(
+        deps.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| *event == "start")
+            .count(),
+        1
+    );
 }

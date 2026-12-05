@@ -252,6 +252,7 @@ async fn abort_after_lost_original_release(keep_paused: bool) {
             .delete_environment(pb::DeleteEnvironmentRequest {
                 assignment: paused.assignment.clone(),
                 caller: caller(),
+                termination: None,
                 ..Default::default()
             })
             .await

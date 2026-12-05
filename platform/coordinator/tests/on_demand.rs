@@ -2289,6 +2289,7 @@ async fn delete_serializes_with_restore_and_fences_its_late_result() {
 
         node_session_id: String::new(),
         coordinator_epoch: 0,
+        termination: None,
     }));
     assert!(futures_util::poll!(deleting.as_mut()).is_pending());
     gate.notify_one();
@@ -2356,9 +2357,10 @@ async fn deletion_and_expiry_retire_dormancy_when_the_source_is_lost() {
                 channel(&rig.address, Principal::ApiServer).await,
             );
             let result = client
-                .retire_dormant(pb::GetEnvironmentRequest {
+                .retire_dormant(pb::RetireDormantRequest {
                     environment_id: "sleep".into(),
                     caller: caller(),
+                    termination: None,
                 })
                 .await
                 .unwrap()
@@ -2375,6 +2377,122 @@ async fn deletion_and_expiry_retire_dormancy_when_the_source_is_lost() {
         assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
         assert!(rig.resume(true).await.is_err());
     }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn quota_termination_retire_keeps_the_failed_record_and_blocks_recovery() {
+    let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    // Make the retained checkpoint local so retirement must enqueue its
+    // deletion: a shared artifact is already covered by the registry, while a
+    // local one has no other owner after the references are cleared.
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut paused = stored.result.clone().unwrap();
+    paused.revision += 1;
+    let checkpoint = paused.checkpoint.as_mut().unwrap();
+    checkpoint.artifact.storage = "local".into();
+    checkpoint.artifact.scope.clear();
+    let local_artifact = checkpoint.artifact.clone();
+    rig.session.commit(paused).await.unwrap();
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    let result = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: Some(pb::Termination {
+                reason: pb::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
+                message: "workspace usage exceeds quota".into(),
+                quota: Some(pb::WorkspaceQuota {
+                    host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+                    quota_bytes: 1_099_511_627_776,
+                    usage_bytes: 1_154_483_189_186,
+                    sampled_at_unix_millis: 1_767_168_000_000,
+                }),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let record = result.record.unwrap();
+    assert_eq!(record.state, pb::EnvironmentState::Failed as i32);
+    let failure = record.failure.unwrap();
+    assert_eq!(
+        failure.reason,
+        pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32
+    );
+    assert_eq!(failure.quota.unwrap().quota_bytes, 1_099_511_627_776);
+    // Clearing the local checkpoint reference and enqueuing its deletion are
+    // one durable commit: the outbox must retain the retired artifact.
+    let cleanups = rig.session.checkpoint_cleanups().await.unwrap();
+    assert!(
+        cleanups
+            .iter()
+            .any(|cleanup| cleanup.artifacts.contains(&local_artifact)),
+        "local checkpoint missing from cleanup outbox: {cleanups:?}"
+    );
+    // The retained Failed record still answers reads and still blocks resume.
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(
+        stored.result.as_ref().unwrap().state,
+        adx_core::EnvironmentState::Failed
+    );
+    assert!(rig.resume(true).await.is_err());
+    // EnsureRunning answers as a structured terminal rejection.
+    let error = client
+        .ensure_running(pb::EnsureRunningRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            timeout_seconds: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(adx_protocol::quota_recovery_blocked(&error).is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn quota_failed_checkpoint_is_not_recovered_or_cleared() {
+    let rig = Rig::new(Duration::from_secs(2)).await;
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut record = stored.result.clone().unwrap();
+    record.revision += 1;
+    record.state = adx_core::EnvironmentState::Failed;
+    record.failure = Some(adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+        exit_code: None,
+        probe_failure: None,
+        quota: Some(adx_core::WorkspaceQuota {
+            host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+            quota_bytes: 1,
+            usage_bytes: 2,
+            sampled_at_unix_millis: 3,
+        }),
+        message: "workspace usage exceeds quota".into(),
+    });
+    rig.session.commit(record).await.unwrap();
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+
+    assert_eq!(rig.rpc.recover_environments().await.unwrap(), 0);
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(stored.assignment.node_id, "a");
+    let record = stored.result.unwrap();
+    assert_eq!(record.state, adx_core::EnvironmentState::Failed);
+    assert_eq!(
+        record.failure.as_ref().map(|failure| failure.reason),
+        Some(adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded)
+    );
+    assert!(record.checkpoint.is_some());
 }
 
 #[tokio::test]
@@ -2618,6 +2736,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         failed_revision: None,
         node_session_id: String::new(),
         coordinator_epoch: 0,
+        termination: None,
     })
     .await
     .unwrap();

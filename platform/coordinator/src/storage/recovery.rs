@@ -167,7 +167,16 @@ impl StoredEnvironment {
             return None;
         }
         let record = self.result.as_ref()?;
-        if record.state != EnvironmentState::Failed || record.resources_held {
+        // A quota-terminated record is a hard recovery gate, not an
+        // interruption: transferring it would clear the retained failure and
+        // release the name the monitor still owns. Only an explicit plain
+        // delete may retire it.
+        if record.state != EnvironmentState::Failed
+            || record.resources_held
+            || record.failure.as_ref().is_some_and(|failure| {
+                failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded
+            })
+        {
             return None;
         }
         record

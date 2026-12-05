@@ -962,7 +962,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .await
                     .map_err(|_| Status::internal("Coordinator deletion task failed"))?
                 } else {
-                    handle.delete().await
+                    match r.termination.map(TryInto::try_into).transpose() {
+                        Ok(Some(failure)) => handle.terminate(failure).await,
+                        Ok(None) => handle.delete().await,
+                        Err(error) => Err(error),
+                    }
                 }
                 .map_err(status)?;
                 if principal == Principal::ApiServer {

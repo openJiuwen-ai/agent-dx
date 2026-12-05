@@ -375,6 +375,21 @@ pub struct RuntimeFailure {
     pub reason: RuntimeFailureReason,
     pub exit_code: Option<i32>,
     pub message: String,
+    /// Set exactly when reason is WorkspaceQuotaExceeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<WorkspaceQuota>,
+}
+
+/// External quota evidence carried by a workspace quota termination; it is
+/// supplied by the requesting monitor and retained verbatim, not recomputed.
+/// Boundary validation (canonical host_path, byte bounds, positive sample
+/// time) happens where the termination request is parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceQuota {
+    pub host_path: String,
+    pub quota_bytes: u64,
+    pub usage_bytes: u64,
+    pub sampled_at_unix_millis: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +400,7 @@ pub enum RuntimeFailureReason {
     Missing,
     ProbeFailed,
     DeadlineExceeded,
+    WorkspaceQuotaExceeded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
