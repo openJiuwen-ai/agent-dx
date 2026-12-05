@@ -43,9 +43,7 @@ class CallRecord:
 
     ``response_state`` is the tunnel layer's flow-control bookkeeping for
     the delivery stream (credits/unacked/offsets) once ``http_resp_begin``
-    was sent; it is the delivery ledger.  ``sse`` gates heartbeat-comment
-    injection: only ``text/event-stream`` responses without a declared
-    content length may carry comments (E11).
+    was sent; it is the delivery ledger.
     """
 
     call_id: str
@@ -58,16 +56,6 @@ class CallRecord:
     #: streamed begin); an announce only repairs deliveries that never
     #: started, or whose begin may have been lost.
     delivery_started: bool = False
-    #: Response is SSE: heartbeat comments are injected into this call's
-    #: delivery stream only.
-    sse: bool = False
-    #: Monotonic time of the last delivered byte (real or comment); the
-    #: heartbeat injector only fires when the stream idled past the interval.
-    last_emission: float = 0.0
-    #: Whether the delivery stream sits on an SSE line boundary (last byte
-    #: was a newline); comments may only be injected on boundaries, else a
-    #: partially buffered data line would be corrupted (E11).
-    at_line_boundary: bool = True
     #: Seen in a ``pending_calls`` announcement after a restore (E3).
     announced: bool = False
     solidified_at: Optional[float] = None
@@ -112,7 +100,6 @@ class CallRegistry:
             entry=entry,
             registered_at=self._clock(),
         )
-        record.last_emission = record.registered_at
         self._records[call_id] = record
         self._attached.setdefault(fingerprint, set()).add(call_id)
         # A fresh hit refreshes the rescue window: coverage follows the
@@ -131,7 +118,8 @@ class CallRegistry:
 
     def mark_solidified(self, record: CallRecord) -> None:
         """Collection finished and the cache solidified (terminal response,
-        success or error — both are deliverable states, D8)."""
+        success or error — both are deliverable states, D8).
+        """
         record.state = SOLIDIFIED
         record.solidified_at = self._clock()
         self._anchors[record.fingerprint] = record.solidified_at
@@ -172,6 +160,17 @@ class CallRegistry:
 
     # -- sweeps --------------------------------------------------------------------
 
+    def _ack_overdue(self, record: CallRecord, now: float) -> bool:
+        """Sweep predicate: a solidified record whose delivery started and
+        whose ack never arrived within the rescue window (GC — the entry is
+        not blocked on anything anymore)."""
+        return (
+            record.state == SOLIDIFIED
+            and record.delivery_started
+            and record.solidified_at is not None
+            and now - record.solidified_at > self._rescue_window
+        )
+
     def sweep(self) -> None:
         """Expire rescue-window entries and ACK-timeout records.
 
@@ -186,12 +185,7 @@ class CallRegistry:
         """
         now = self._clock()
         for record in list(self._records.values()):
-            if (
-                record.state == SOLIDIFIED
-                and record.delivery_started
-                and record.solidified_at is not None
-                and now - record.solidified_at > self._rescue_window
-            ):
+            if self._ack_overdue(record, now):
                 self.settle(record.call_id, True, gc=True)
         for fingerprint, call_ids in list(self._attached.items()):
             if call_ids:
@@ -207,7 +201,8 @@ class CallRegistry:
 
     def clear(self) -> None:
         """Teardown: drop all bookkeeping (the parking registry itself is
-        environment-scoped and cleared by the environment lifecycle)."""
+        environment-scoped and cleared by the environment lifecycle).
+        """
         self._records.clear()
         self._attached.clear()
         self._anchors.clear()

@@ -40,9 +40,7 @@ Counter groups (names are the ``IwpMetrics`` keys):
   harness connection died before their response resolved);
 * ``rescue_ttl_expired|rescue_d12_rejected`` — the rescue
   layer: retries served from solidified cache / entries dropped past the
-  rescue window / collections rejected by the D12 memory ceiling;
-* ``heartbeat_injected`` — SSE keep-alive comment blocks injected into
-  waiting delivery streams (E11).
+  rescue window / collections rejected by the D12 memory ceiling.
 
 The parking-registry watermarks (entry count and total bytes) are read
 directly from :class:`adx_environment.parking.ParkingRegistry` on demand;
@@ -97,7 +95,6 @@ class IwpMetrics:
             "ack_gc",
             "rescue_ttl_expired",
             "rescue_d12_rejected",
-            "heartbeat_injected",
         ):
             self._counters[name] = 0
         self._self_pause_entered_monotonic: float | None = None

@@ -237,7 +237,8 @@ class ParkingRegistry:
         """
         return self.total_bytes <= self.total_bytes_limit
 
-    def mark_over_size(self, entry: ParkingEntry) -> None:
+    @staticmethod
+    def mark_over_size(entry: ParkingEntry) -> None:
         """Flag a single response exceeding the per-response ceiling (D12).
 
         The entry is no longer a trigger candidate and a streaming response

@@ -39,7 +39,7 @@ class TriggerTests(unittest.IsolatedAsyncioTestCase):
             loop=self.loop,
             policy=InferenceWaitPolicy(threshold_seconds=threshold, **policy_kwargs),
         )
-        self.tracker._on_event = self.trigger.on_inflight_event
+        self.tracker.set_event_handler(self.trigger.on_inflight_event)
         return self.trigger
 
     async def test_age_short_of_threshold_blocks_without_firing(self):
@@ -138,7 +138,7 @@ class TriggerTests(unittest.IsolatedAsyncioTestCase):
         # the test must hold real bytes before tightening the limit.
         entry = self.registry.create(b"", "test")
         entry.open_buffer().extend(b"x" * 10)
-        self.trigger._parking.total_bytes_limit = 5
+        self.registry.total_bytes_limit = 5
         self.tracker.register_inference("r1")
         await asyncio.sleep(0.1)
         self.assertEqual(self.pauses, [])

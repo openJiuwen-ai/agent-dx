@@ -57,7 +57,7 @@ from .call_registry import COLLECTING, CallRecord, CallRegistry
 from .inference_wait import DefaultInferenceDetector, InferenceRequestDetector, TunnelRequestInfo
 from .inflight import EnvInflightState
 from .iwp_metrics import IwpMetrics
-from .parking import SOLIDIFIED, ParkingRegistry, fingerprint
+from .parking import SOLIDIFIED, ParkingEntry, ParkingRegistry, fingerprint
 from .inference_trigger import InferenceWaitPolicy, InferenceWaitTrigger
 
 logger = logging.getLogger(__name__)
@@ -69,11 +69,6 @@ _IWP_POLL_INTERVAL = 12.0
 #: fail-open (review P2-1 companion: a resume can hit Conflict while an
 #: unknown-outcome pause is still settling, or the control plane flaps).
 _IWP_RESUME_ATTEMPTS = 5
-#: SSE keep-alive comment block injected into waiting delivery streams
-#: (design E11/§7: an SSE parser ignores comment lines, so the harness read
-#: budget is renewed without polluting the model payload).  The block ends
-#: on a newline so the stream stays on a line boundary.
-_IWP_HEARTBEAT_COMMENT = b": keep-alive\n\n"
 #: Slice size the v2 deliverer reads from the cache buffer per step; the
 #: emitter re-splits by the negotiated stream chunk anyway.
 _DELIVER_SLICE_BYTES = 256 * 1024
@@ -172,6 +167,18 @@ def _headers_for_rebuilt_request(headers):
         }
     )
     return [(name, value) for name, value in pairs if name.lower() not in excluded]
+
+
+def _inference_entry(meta: Optional[Dict[str, Any]]) -> Optional[ParkingEntry]:
+    """Return the parked entry carried by request-scoped inference meta, if any.
+
+    The request layer attaches an ``entry`` only for inference calls that
+    found a parking slot; ``None`` covers "not an inference call" and
+    "nothing parked" alike — callers treat both as "no S&F handling".
+    """
+    if meta is None or not meta.get("inference"):
+        return None
+    return meta.get("entry")
 
 
 class _NoCookieJar(http.cookiejar.CookieJar):
@@ -482,7 +489,7 @@ class TunnelClient:
                 policy=self._iwp_policy,
                 metrics=self._iwp_metrics,
             )
-            self._iwp_inflight._on_event = self._iwp_trigger.on_inflight_event
+            self._iwp_inflight.set_event_handler(self._iwp_trigger.on_inflight_event)
         while not self._stopping.is_set():
             # ── reconnect suppression (design §5.2(d), D9) ──────────────────
             # While the trigger considers itself paused, dialing this paused
@@ -617,17 +624,6 @@ class TunnelClient:
                     await self._close_shared_http_client()
                     return
                 await asyncio.sleep(min(_RECONNECT_DELAY * min(failures, 30), 30))
-            except OSError as e:
-                self._connected.clear()
-                if connected_at is not None and time.monotonic() - connected_at >= self._ping_interval:
-                    failures = 0
-                failures += 1
-                if failures == 1 or failures == 10:
-                    self._log_reconnect(logging.WARNING, "TunnelClient disconnected (attempt %d): %s", failures, e)
-                if self._stopping.is_set():
-                    await self._close_shared_http_client()
-                    return
-                await asyncio.sleep(min(_RECONNECT_DELAY * min(failures, 30), 30))
             except ws_exc.InvalidStatus as e:
                 self._connected.clear()
                 failures += 1
@@ -725,11 +721,6 @@ class TunnelClient:
             self._iwp_detector
             if self._iwp_detector is not None
             else DefaultInferenceDetector()
-        )
-        heartbeat_interval = (
-            self._iwp_policy.heartbeat_interval_seconds
-            if iwp and self._iwp_policy is not None
-            else 30.0
         )
         iwp_resume_lock = asyncio.Lock()
         pong_received = asyncio.Event()
@@ -867,19 +858,16 @@ class TunnelClient:
             rid: str,
             state: dict,
             payload: bytes,
-            record: Optional[CallRecord] = None,
         ) -> None:
-            """Flow-controlled emission of one delivery chunk (real bytes or
-            a heartbeat comment).
+            """Flow-controlled emission of one delivery chunk.
 
-            Offset accounting is serialized by the state's send lock so the
-            stream emitter and the heartbeat injector cannot interleave
-            offsets (v2 E11: comments live in the delivery ledger; tunnel
-            chunk offsets count them).  The chunk's own splitting and the
-            unacked bookkeeping match the single-writer path exactly.
+            Offset accounting is serialized by the state's send lock so
+            concurrent emitters (delivery, replay) cannot interleave
+            offsets.  The chunk's own splitting and the unacked
+            bookkeeping match the single-writer path exactly.
             """
             for offset in range(0, len(payload), negotiated_stream_chunk):
-                chunk = payload[offset : offset + negotiated_stream_chunk]
+                chunk = payload[offset:offset + negotiated_stream_chunk]
                 await state["ready"].wait()
                 await state["credits"].get()
                 async with state["send_lock"]:
@@ -897,21 +885,6 @@ class TunnelClient:
                             offset=chunk_offset,
                         )
                     )
-            if record is not None:
-                record.last_emission = time.monotonic()
-                # Comments may only be injected on SSE line boundaries: a
-                # mid-line comment would corrupt a partially buffered data
-                # line (E11).
-                record.at_line_boundary = not payload or payload.endswith(b"\n")
-
-        def response_is_sse(response_headers) -> bool:
-            for name, value in response_headers:
-                if name.lower() != "content-type":
-                    continue
-                if value.split(";", 1)[0].strip().lower() == "text/event-stream":
-                    return True
-            return False
-
         async def start_passthrough(
             rid: str,
             resp: httpx.Response,
@@ -950,37 +923,10 @@ class TunnelClient:
             if record is not None:
                 record.response_state = state
                 record.delivery_started = True
-                # Heartbeats only for SSE without a declared length: a
-                # content-length would be broken by the extra bytes (E11).
-                record.sse = response_is_sse(response_headers) and content_length is None
-                record.last_emission = time.monotonic()
             await send_frame(begin_frame)
             if iwp and (record is not None or request_meta.get(rid, {}).get("inference")):
                 iwp_tracker.mark_delivered(rid)
             return state
-
-        async def heartbeat_injector(rid: str, state: dict, record: CallRecord) -> None:
-            """E11 keep-alive: inject an SSE comment block whenever this
-            call's delivery stream idles past the interval.
-
-            Comments ride the ordinary flow-controlled data path (they are
-            part of the delivery ledger and re-send with it); injection
-            stops at a freeze together with the tunnel itself, so the last
-            comment before a freeze is the harness's entire budget for
-            the freeze window.
-            """
-            while not state["ended"] and not self._stopping.is_set():
-                await asyncio.sleep(heartbeat_interval)
-                if state["ended"] or self._stopping.is_set():
-                    return
-                if record.solidified_at is not None:
-                    return  # collection finished: the burst drain is imminent
-                if time.monotonic() - record.last_emission < heartbeat_interval:
-                    continue  # real bytes flowed recently: budget already fed
-                if not record.at_line_boundary:
-                    continue  # never corrupt a partial SSE line (E11)
-                await emit_response_chunk(rid, state, _IWP_HEARTBEAT_COMMENT, record)
-                iwp_metrics.incr("heartbeat_injected")
 
         async def collect_and_deliver(
             rid: str,
@@ -991,12 +937,11 @@ class TunnelClient:
         ) -> None:
             """v2 collect-then-deliver path for one inference call (E11).
 
-            Dual ledgers: the parking buffer keeps upstream bytes only
-            (byte-faithful cache for the rescue layer and verification);
-            comments live exclusively in the delivery stream's offset
-            ledger.  Delivery is live (early begin, chunks as they arrive,
-            heartbeat comments on idle), so a freeze slices the stream and
-            the post-resume flush continues it by offset.
+            The parking buffer keeps the exact upstream byte sequence
+            (byte-faithful cache for the rescue layer and verification).
+            Delivery is live (early begin, chunks as they arrive), so a
+            freeze slices the stream and the post-resume flush continues
+            it by offset.
 
             Structure (C1 smoke lesson): the collection loop NEVER awaits
             delivery — a dedicated deliverer task reads the cache buffer as
@@ -1021,13 +966,13 @@ class TunnelClient:
                 while True:
                     progress.clear()
                     if read_pos < len(buf):
-                        chunk = bytes(buf[read_pos : read_pos + _DELIVER_SLICE_BYTES])
+                        chunk = bytes(buf[read_pos:read_pos + _DELIVER_SLICE_BYTES])
                         read_pos += len(chunk)
-                        await emit_response_chunk(rid, state, chunk, record)
+                        await emit_response_chunk(rid, state, chunk)
                     elif flipped and not spill.empty():
                         chunk = await spill.get()
                         spill.task_done()
-                        await emit_response_chunk(rid, state, chunk, record)
+                        await emit_response_chunk(rid, state, chunk)
                     elif done:
                         break
                     else:
@@ -1043,11 +988,6 @@ class TunnelClient:
                 await send_frame({"type": "http_resp_end", "id": rid})
 
             delivery_task = asyncio.create_task(deliverer())
-            injector = (
-                asyncio.create_task(heartbeat_injector(rid, state, record))
-                if record.sse
-                else None
-            )
             try:
                 async for raw_chunk in resp.aiter_raw():
                     if not record.entry.over_size:
@@ -1107,12 +1047,9 @@ class TunnelClient:
                     await drive_self_resume()
                 await delivery_task
             finally:
-                pending = [t for t in (injector, delivery_task) if t is not None]
-                for task in pending:
-                    if not task.done():
-                        task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                if not delivery_task.done():
+                    delivery_task.cancel()
+                    await asyncio.gather(delivery_task, return_exceptions=True)
                 request_meta.pop(rid, None)
                 # v3 completion is registry-keyed and survives session
                 # edges; the tracker call is idempotent either way.
@@ -1131,19 +1068,19 @@ class TunnelClient:
             # ── v2 collect-then-deliver for inference calls (design E11) ────
             # Only under a V3 pair; the v1 store-and-forward below stays the
             # degraded mode for old execd peers.
-            if iwp and continuation and sf_meta is not None and sf_meta.get("record") is not None:
+            sf_record = sf_meta.get("record") if sf_meta is not None else None
+            if iwp and continuation and sf_record is not None:
                 await collect_and_deliver(
-                    rid, resp, body_expected, legacy_headers, sf_meta["record"]
+                    rid, resp, body_expected, legacy_headers, sf_record
                 )
                 return
             # ── store-and-forward for inference streams (design D5/D6) ────────
             # sf_meta rides with the request task (request-scoped): it survives
             # a WS-generation drop so the solidify still lands in the registry.
             sf_entry = None
-            if iwp and sf_meta is not None and sf_meta.get("inference") and sf_meta.get("entry") is not None:
-                candidate = sf_meta["entry"]
-                if candidate.state != SOLIDIFIED and not candidate.over_size:
-                    sf_entry = candidate
+            candidate = _inference_entry(sf_meta) if iwp else None
+            if candidate is not None and candidate.state != SOLIDIFIED and not candidate.over_size:
+                sf_entry = candidate
             # httpx allows aiter_raw() to be consumed exactly once
             # (is_stream_consumed guard): the oversize fallback must keep
             # draining the SAME iteration.  Re-entering the stream raises
@@ -1271,12 +1208,13 @@ class TunnelClient:
                 # and the send still leaves a replayable entry (§5.2(c)); the
                 # meta rides with the task (request-scoped) so it survives a
                 # WS-generation drop and the harness retry replays the entry.
-                if iwp and meta is not None and meta.get("inference") and meta.get("entry") is not None:
+                parked_entry = _inference_entry(meta) if iwp else None
+                if parked_entry is not None:
                     iwp_registry.solidify(meta["fp"], resp.status_code, response_headers, raw_body)
                     record = meta.get("record")
                     if record is not None:
                         iwp_calls.mark_solidified(record)
-                    wake_parked_waiters(meta["entry"])
+                    wake_parked_waiters(parked_entry)
                 return {
                     "type": "http_resp",
                     "id": rid,
@@ -1292,7 +1230,8 @@ class TunnelClient:
                 # Inference: upstream errors are terminal states too (D8) —
                 # park the error so a matching retry replays it instead of
                 # re-billing the upstream call.
-                if iwp and meta is not None and meta.get("inference") and meta.get("entry") is not None:
+                error_entry = _inference_entry(meta) if iwp else None
+                if error_entry is not None:
                     record = meta.get("record")
                     if record is None or record.solidified_at is None:
                         # A v2 collect path that already solidified its cache
@@ -1302,7 +1241,7 @@ class TunnelClient:
                             # The record left the collecting state even on the
                             # error terminal (its sweep anchor is the window).
                             iwp_calls.mark_solidified(record)
-                    wake_parked_waiters(meta["entry"])
+                    wake_parked_waiters(error_entry)
                 return {"type": "error", "id": rid, "message": str(e)}
 
         async def stream_http_response(
@@ -1535,7 +1474,7 @@ class TunnelClient:
                     while offset < len(resp.body):
                         await response_ready.wait()
                         await credit_queue.get()
-                        chunk = resp.body[offset : offset + negotiated_stream_chunk]
+                        chunk = resp.body[offset:offset + negotiated_stream_chunk]
                         await send_binary(
                             BinaryEnvelope(
                                 request_id=rid,

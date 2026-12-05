@@ -44,7 +44,8 @@ class InflightEvent(Enum):
     """Events the trigger (M4) subscribes to for event-driven evaluation.
 
     The tracker only reports state transitions; it never evaluates trigger
-    conditions itself."""
+    conditions itself.
+    """
 
     #: An inference request was registered; its age clock starts now.
     INFERENCE_REGISTERED = "inference_registered"
@@ -100,6 +101,15 @@ class EnvInflightState:
         self._ws_streams = 0
 
     # -- event helper --------------------------------------------------------
+
+    def set_event_handler(self, handler: Callable[[InflightEvent, object], None]) -> None:
+        """Attach (or replace) the transition-event handler.
+
+        Bound after construction: the trigger that consumes these events
+        needs this state object at *its* construction, so the wiring call
+        happens once the trigger exists (see TunnelClient._proxy_loop).
+        """
+        self._on_event = handler
 
     def _emit(self, event: InflightEvent, arg: object = None) -> None:
         if self._on_event is not None:

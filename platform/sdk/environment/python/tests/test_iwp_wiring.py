@@ -22,9 +22,13 @@ from typing import ClassVar, Optional
 import websockets
 
 import adx_environment.tunnel_client as tcmod
-from adx_environment._transport import EnvironmentError
+from adx_environment._transport import EnvironmentError as TransportEnvironmentError
 from adx_environment.inference_trigger import InferenceWaitPolicy
 from adx_environment.tunnel_client import TunnelClient
+
+# White-box wiring tests: they monkeypatch module knobs and assert on the
+# tunnel's internal IWP state directly.
+# pylint: disable=protected-access
 
 tcmod._IWP_POLL_INTERVAL = 0.1  # fast suppression polls in tests
 
@@ -38,13 +42,15 @@ class _ControllableUpstream(BaseHTTPRequestHandler):
     reply: ClassVar = b'{"choices":[{"message":{"content":"answer"}}]}'  # type: ignore[name-defined]
     no_content_length: ClassVar = False  # type: ignore[name-defined]
 
-    def do_GET(self):
+    # http.server dispatches by uppercased method name; the do_<METHOD>
+    # spelling is fixed by the stdlib handler contract.
+    def do_GET(self):  # pylint: disable=invalid-name
         self.send_response(200)
         self.send_header("Content-Length", "2")
         self.end_headers()
         self.wfile.write(b"ok")
 
-    def do_POST(self):
+    def do_POST(self):  # pylint: disable=invalid-name
         type(self).posts += 1
         length = int(self.headers.get("Content-Length", 0))
         self.rfile.read(length)
@@ -88,6 +94,7 @@ class _MockExecd:
         self.received = []
         self.binary = 0
         self.rid_map = {}
+        self.handler_errors: list = []
         self.loop: Optional[asyncio.AbstractEventLoop] = None
 
     async def handler(self, ws):
@@ -127,8 +134,8 @@ class _MockExecd:
                                 {"type": "window", "id": frame.get("id"), "credits": 16}
                             )
                         )
-        except Exception:
-            pass
+        except Exception as e:  # abrupt teardown drops connections mid-frame
+            self.handler_errors.append(repr(e))
 
     async def drop(self):
         if self.ws is not None:
@@ -196,7 +203,7 @@ class _MockPlatform:
         self.state = "paused"
         if self.unknown_pause_once:
             self.unknown_pause_once = False
-            raise EnvironmentError(
+            raise TransportEnvironmentError(
                 "environment pause failed after 3 attempts "
                 "(requestId=u1): HTTP 504 Gateway Timeout",
                 code="OUTCOME_UNKNOWN",

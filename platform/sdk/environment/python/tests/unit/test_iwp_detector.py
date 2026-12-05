@@ -107,7 +107,8 @@ class DetectorTests(unittest.TestCase):
 
     def test_custom_detector_injection(self):
         class OnlyHealth:
-            def is_inference_request(self, info_):
+            @staticmethod
+            def is_inference_request(info_):
                 return info_.path == "/health"
 
         detector = DefaultInferenceDetector(detectors=[OnlyHealth()])

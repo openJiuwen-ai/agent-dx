@@ -12,9 +12,11 @@ Evaluates the three-condition conjunction on every relevant event and fires
 * ③ WS silence: no open application WebSocket streams.
 
 v2 revisions (design E8, 2026-12-02): the "delivery quiet" condition is
-deleted — heartbeat comments make it permanently false and the thing it
-protected (never bisecting a live passthrough delivery) does not exist in
-the collect-then-deliver mode; the optional throughput condition is
+deleted — a freeze may slice a live delivery by design and the
+post-resume flush continues it by offset, so there is no live-delivery
+invariant left to protect (2026-12-05 note: the original heartbeat
+rationale is retired with the heartbeat removal); the optional
+throughput condition is
 disabled — freezing through the generation period means healthily
 flowing streams freeze too.  SSE inference requests are the covered scope
 (the detector only marks those); they always count toward the age
@@ -58,10 +60,6 @@ class InferenceWaitPolicy:
     #: Process-wide cap shared across environments (the SDK deduplicates a
     #: single instance and hands every trigger the same semaphore).
     max_concurrent_pauses: int = 2
-    #: Delivery-keepalive interval for waiting SSE streams (E11: the last
-    #: pre-freeze comment is the harness's entire budget for the freeze
-    #: window, so keep it comfortably below the harness read timeout).
-    heartbeat_interval_seconds: float = 30.0
     #: Rescue-window retention for solidified cache entries after their
     #: calls settled (E2): in-window retries are served from the cache
     #: (no second upstream billing); it also bounds the ACK-timeout GC.
@@ -139,7 +137,8 @@ class InferenceWaitTrigger:
     def enter_self_pause(self) -> None:
         """Wiring marks the start of our own pause() in flight; evaluation
         is suspended while it runs (single-flight covers the call itself,
-        this covers the post-PAUSED period until resume completes)."""
+        this covers the post-PAUSED period until resume completes).
+        """
         self._self_pause = True
         self.metrics.self_pause_entered(self._clock())
         self.metrics.incr("pause_attempt")
@@ -157,7 +156,8 @@ class InferenceWaitTrigger:
     @property
     def pause_in_flight(self) -> bool:
         """Whether our own pause() call is still executing (M0: resume must
-        wait for it — EnsureRunning rejects Pausing environments)."""
+        wait for it — EnsureRunning rejects Pausing environments).
+        """
         return self._single_flight
 
     # ------------------------------------------------------------------ events

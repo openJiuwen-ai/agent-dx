@@ -18,6 +18,9 @@ from adx_environment.tunnel_client import TunnelClient
 from adx_environment.tunnel_protocol import BinaryEnvelope, BinaryKind, hello_frame
 from websockets.asyncio.server import serve
 
+# Protocol tests assert on the client's negotiated internals directly.
+# pylint: disable=protected-access
+
 
 class _RecordingHandler(http.server.BaseHTTPRequestHandler):
     requests: ClassVar[list] = []
@@ -835,12 +838,12 @@ class TunnelClientReconnectTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertTrue(await asyncio.to_thread(client.start, url, 2))
                 first = await asyncio.wait_for(connected.get(), 2)
-                state, http = client._resume_state, client._http_client
+                state, saved_http = client._resume_state, client._http_client
                 client.reconnect()
                 second = await asyncio.wait_for(connected.get(), 4)
                 self.assertEqual(second["session_id"], first["session_id"])
                 self.assertIs(client._resume_state, state)
-                self.assertIs(client._http_client, http)
+                self.assertIs(client._http_client, saved_http)
                 self.assertFalse(client._stopping.is_set())
             finally:
                 for ws in peers:
@@ -1149,7 +1152,11 @@ class TunnelClientTlsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             captured["additional_headers"],
-            {"Authorization": "Bearer environment-token", "X-Auth": "environment-token", "X-Environment-ID": "environment-1"},
+            {
+                "Authorization": "Bearer environment-token",
+                "X-Auth": "environment-token",
+                "X-Environment-ID": "environment-1",
+            },
         )
         context = captured["ssl"]
         self.assertIsInstance(context, ssl.SSLContext)
