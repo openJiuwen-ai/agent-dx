@@ -328,6 +328,7 @@ struct Fixture {
     write_prepares: Arc<AtomicUsize>,
     lost_read_prepare_replies: Arc<AtomicUsize>,
     lost_read_releases: Arc<AtomicUsize>,
+    stalled_release_session: Arc<AtomicU64>,
     lost_read_release_session: Arc<AtomicU64>,
     lost_read_release_replies: Arc<AtomicUsize>,
     open_reply_pause: Arc<StdMutex<Option<OpenReplyPause>>>,
@@ -628,6 +629,8 @@ async fn fixture_with_runtime(
     let lost_read_releases = Arc::new(AtomicUsize::new(0));
     let lose_releases = lost_read_releases.clone();
     let lost_read_release_session = Arc::new(AtomicU64::new(0));
+    let stalled_release_session = Arc::new(AtomicU64::new(0));
+    let stall_release = stalled_release_session.clone();
     let lose_release_session = lost_read_release_session.clone();
     let lost_read_release_replies = Arc::new(AtomicUsize::new(0));
     let lose_release_replies = lost_read_release_replies.clone();
@@ -647,6 +650,7 @@ async fn fixture_with_runtime(
                     let prepare_count = prepare_count.clone();
                     let lose_prepare_replies = lose_prepare_replies.clone();
                     let lose_releases = lose_releases.clone();
+                    let stall_release = stall_release.clone();
                     let lose_release_session = lose_release_session.clone();
                     let lose_release_replies = lose_release_replies.clone();
                     let pause_open_reply = pause_open_reply.clone();
@@ -686,6 +690,7 @@ async fn fixture_with_runtime(
                             .flatten();
                         let inner = inner.clone();
                         let lost_commits = lost_commits.clone();
+                        let stall_release = stall_release.load(Ordering::SeqCst);
                         let lose_release_session = lose_release_session.load(Ordering::SeqCst);
                         let probe_read_release = probe_read_release.clone();
                         let inspect_release = probe_read_release.lock().unwrap().is_some();
@@ -712,7 +717,9 @@ async fn fixture_with_runtime(
                                 )
                                 .into_http());
                             }
-                            let request = if (lose_release_session != 0 || inspect_release)
+                            let request = if (stall_release != 0
+                                || lose_release_session != 0
+                                || inspect_release)
                                 && request.uri().path().ends_with("/ReleaseHixlRead")
                             {
                                 let (parts, body) = request.into_parts();
@@ -734,6 +741,9 @@ async fn fixture_with_runtime(
                                         )
                                         .into_http());
                                     }
+                                }
+                                if release.session_id == stall_release {
+                                    return std::future::pending().await;
                                 }
                                 if release.session_id == lose_release_session {
                                     return Ok(tonic::Status::unavailable(
@@ -870,6 +880,7 @@ async fn fixture_with_runtime(
         write_prepares,
         lost_read_prepare_replies,
         lost_read_releases,
+        stalled_release_session,
         lost_read_release_session,
         lost_read_release_replies,
         open_reply_pause,

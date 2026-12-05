@@ -808,3 +808,89 @@ async fn warm_cache_hits_do_not_renew_an_idle_home_grant() {
     assert!(fixture.negotiations() >= 2);
     assert_eq!(fixture.grpc_reads(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_foreground_release_leaves_time_for_secondary_read() {
+    // Keep the idle worker asleep so that only the foreground can replay the ticket.
+    let (fixture, secondary) = dual_lane_fixture_with_park(Duration::from_secs(10)).await;
+    assert_eq!(
+        start_read(&fixture, 0).await.unwrap().unwrap(),
+        content()[..READ_BYTES]
+    );
+    let pool = fixture.reader.home_pool("node-a").unwrap();
+    let (session, ticket) = {
+        let slot = pool.slots[0].lock().await;
+        let session = slot.session.as_ref().unwrap();
+        session.release_fenced.store(true, Ordering::Release);
+        (
+            session.reply.session_id,
+            slot.parked.as_ref().unwrap().read_id.clone(),
+        )
+    };
+    let pinned = fixture.exports.active();
+    assert!(pinned > 0);
+    // Advance the round-robin cursor through slot 1 and warm its wire.
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let lease = fixture
+        .reader
+        .acquire_for(
+            "node-a",
+            &client,
+            &access,
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Read,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.session.lane, 1);
+    drop(lease);
+    *fixture.read_release_probe.lock().unwrap() = Some(ReadReleaseProbe {
+        reject: false,
+        attempts: Vec::new(),
+    });
+    fixture
+        .stalled_release_session
+        .store(session, Ordering::SeqCst);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(250);
+    let request = FetchRequest {
+        home: "node-a".to_owned(),
+        client,
+        access,
+        handle: OPEN_HANDLE.to_vec(),
+        offset: SLOT as u64,
+        size: READ_BYTES,
+        deadline,
+    };
+    let Fetched::Window(window) =
+        tokio::time::timeout_at(deadline.into(), fixture.reader.clone().fetch(request, None))
+            .await
+            .expect("healthy lane missed foreground deadline")
+            .unwrap()
+    else {
+        panic!("expected native body");
+    };
+    eprintln!("foreground read completed in {:?}", started.elapsed());
+    assert_eq!(window.bytes.as_ref(), &content()[SLOT..SLOT + READ_BYTES]);
+    assert_eq!(secondary.batches.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.grpc_reads(), 0);
+    assert!(
+        fixture
+            .read_release_probe
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .attempts
+            .iter()
+            .any(|req| req.session_id == session && req.read_id == ticket)
+    );
+    assert_eq!(
+        pool.slots[0].lock().await.parked.as_ref().unwrap().read_id,
+        ticket
+    );
+    assert_eq!(fixture.exports.active(), pinned);
+    assert_eq!(fixture.exports.releases.load(Ordering::SeqCst), 0);
+}
