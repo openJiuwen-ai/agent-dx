@@ -119,8 +119,9 @@ impl CoordinatorLease {
             return Err(Error::Invalid("lease timeout must be positive".into()));
         }
         Ok(Self {
-            client: redis::Client::open(url)
-                .map_err(|_| Error::Invalid("invalid lease Redis endpoint".into()))?,
+            client: adx_discovery::redis_client(url).map_err(|error| {
+                Error::Invalid(format!("invalid lease Redis endpoint: {error}"))
+            })?,
             connection: Arc::default(),
             key,
             timeout,

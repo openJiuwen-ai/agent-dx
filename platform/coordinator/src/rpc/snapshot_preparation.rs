@@ -224,7 +224,12 @@ impl CoordinatorRpc {
 
     #[allow(clippy::result_large_err)] // Preserve tonic Status at the RPC authentication boundary.
     fn preparation_caller<T>(&self, request: &Request<T>) -> std::result::Result<(), Status> {
-        if self.0.peers.authenticate(request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server identity required"));
         }
         Ok(())

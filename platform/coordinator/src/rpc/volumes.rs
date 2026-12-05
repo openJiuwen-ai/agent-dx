@@ -583,7 +583,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -644,7 +649,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -678,7 +688,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         let trace = adx_observability::trace::Trace::rpc("coordinator.volume.get", &request);
         trace
             .run_result(async {
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -702,7 +717,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         let trace = adx_observability::trace::Trace::rpc("coordinator.volume.list", &request);
         trace
             .run_result(async {
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -757,7 +777,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
