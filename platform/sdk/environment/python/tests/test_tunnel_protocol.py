@@ -67,12 +67,12 @@ class BinaryEnvelopeTests(unittest.TestCase):
 
 
 class HelloFrameTests(unittest.TestCase):
-    def test_default_hello_advertises_v2_limits(self):
+    def test_default_hello_advertises_v3_with_streaming_limits(self):
         self.assertEqual(
             hello_frame(),
             {
                 "type": "hello",
-                "protocol_version": 2,
+                "protocol_version": 3,
                 "max_stream_chunk": 65536,
                 "max_inflight": 16,
                 "stream_window_frames": 16,

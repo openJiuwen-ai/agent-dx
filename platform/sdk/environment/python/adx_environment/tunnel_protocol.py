@@ -8,10 +8,21 @@ from __future__ import annotations
 
 import struct
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import IntEnum
 
-PROTOCOL_VERSION = 2
+# Tunnel protocol versions:
+#   1 = legacy JSON frames with base64 bodies;
+#   2 = binary streaming envelopes, window credits, resumable sessions;
+#   3 = transparent continuation: pending_calls announcement and call_ack
+#       receipts, cross-generation call matching (announced ids are trusted).
+# Negotiation: V2 features engage when both sides speak at least
+# MIN_STREAM_PROTOCOL_VERSION; the negotiated version is min(own, peer) and
+# V3 frames are exchanged only when it is >= 3. ADX_TUNNEL_PROTOCOL_VERSION
+# pins this side down (max-clamped) for rollback and compat testing.
+PROTOCOL_VERSION = 3
+MIN_STREAM_PROTOCOL_VERSION = 2
 BINARY_ENVELOPE_VERSION = 1
 BINARY_MAGIC = b"YD"
 DEFAULT_STREAM_CHUNK_BYTES = 64 * 1024
@@ -161,3 +172,36 @@ def hello_frame(
         if session_id is not None:
             frame["session_id"] = session_id
     return frame
+
+
+CALL_ACK_DELIVERED = "delivered"
+CALL_ACK_FAILED = "failed"
+
+
+def pending_calls_frame(ids: Iterable[str]) -> dict:
+    """V3: execd -> SDK, the call ids still waiting after a tunnel hello.
+
+    Sent once per established connection (including reconnects) when the
+    negotiated protocol is >= 3; an empty list means nothing is waiting.
+    The SDK delivers responses by these ids.
+    """
+    frame_ids = [str(call_id) for call_id in ids]
+    if any(not call_id for call_id in frame_ids):
+        raise ValueError("pending_calls ids must be non-empty strings")
+    return {"type": "pending_calls", "ids": frame_ids}
+
+
+def call_ack_frame(call_id: str, result: str) -> dict:
+    """V3: execd -> SDK receipt for one call after its response was written
+    back to the original harness connection ("delivered") or that write
+    failed ("failed"). Idempotent; unacknowledged receipts are re-sent after
+    a reconnect.
+    """
+    if not call_id:
+        raise ValueError("call_ack requires a call_id")
+    if result not in (CALL_ACK_DELIVERED, CALL_ACK_FAILED):
+        raise ValueError(
+            f"call_ack result must be {CALL_ACK_DELIVERED!r} or "
+            f"{CALL_ACK_FAILED!r}: {result!r}"
+        )
+    return {"type": "call_ack", "id": call_id, "result": result}

@@ -33,8 +33,10 @@ use std::convert::Infallible;
 use std::error::Error as StdError;
 use std::fmt::Write as _;
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{
@@ -55,7 +57,23 @@ const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADERS: usize = 200;
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_MAX_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-const TUNNEL_PROTOCOL_VERSION: u8 = 2;
+// Tunnel protocol versions:
+//   1 = legacy JSON frames with base64 bodies;
+//   2 = binary streaming envelopes, window credits, resumable sessions;
+//   3 = transparent continuation: `pending_calls` announcement and `call_ack`
+//       receipts, cross-generation call matching (announced ids are trusted).
+// Negotiation: V2 features engage when both sides speak at least
+// MIN_STREAM_PROTOCOL_VERSION; the negotiated version is min(own, peer) and
+// V3 frames are exchanged only when it is >= 3. ADX_TUNNEL_PROTOCOL_VERSION
+// pins this side down (max-clamped) for rollback and compat testing.
+const TUNNEL_PROTOCOL_VERSION: u8 = 3;
+const MIN_STREAM_PROTOCOL_VERSION: u8 = 2;
+/// Protocol floor for transparent continuation: `pending_calls` announcement,
+/// `call_ack` receipts, and cross-generation call matching (announced ids
+/// are trusted once per resolution).
+const CONTINUATION_PROTOCOL_VERSION: u8 = 3;
+const CALL_ACK_DELIVERED: &str = "delivered";
+const CALL_ACK_FAILED: &str = "failed";
 const BINARY_ENVELOPE_VERSION: u8 = 1;
 const BINARY_MAGIC: [u8; 2] = *b"YD";
 const DEFAULT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -253,11 +271,42 @@ enum TunnelResponse {
     Streaming(StreamingResponse),
 }
 
+/// A re-armable wait deadline. Wait owners loop against `get()`; a
+/// checkpoint/restore pushes every expired pending cell to a fresh budget
+/// because the sandbox clock advanced across the freeze.
+#[derive(Clone)]
+struct DeadlineCell(Arc<Mutex<tokio::time::Instant>>);
+
+impl DeadlineCell {
+    fn new(deadline: tokio::time::Instant) -> Self {
+        Self(Arc::new(Mutex::new(deadline)))
+    }
+
+    fn get(&self) -> tokio::time::Instant {
+        *self.0.lock().unwrap()
+    }
+
+    fn push(&self, deadline: tokio::time::Instant) {
+        *self.0.lock().unwrap() = deadline;
+    }
+}
+
+/// V3 delivery receipt awaiting acknowledgement: replayed on the next V3
+/// connection when the tunnel it was queued on dies first.
+struct JournaledCallAck {
+    id: String,
+    result: String,
+    /// Connection generation the receipt was last queued on (0 = never sent).
+    generation_sent: u64,
+    at: Instant,
+}
+
 struct PendingHttpResponse {
     /// Non-resumable exchanges are generation-scoped; resumable V2 also carries
     /// a stable session id and is rebound to the new generation after reconnect.
     generation: Option<u64>,
     session_id: Option<String>,
+    deadline: DeadlineCell,
     sender: oneshot::Sender<Result<TunnelResponse, String>>,
 }
 
@@ -639,6 +688,21 @@ enum Frame {
     Ping { id: String, timestamp: f64 },
     #[serde(rename = "pong")]
     Pong { id: String, timestamp: f64 },
+    /// V3 transparent continuation (execd -> SDK only). Sent after hello and
+    /// after every reconnect: the call ids still waiting for a response on
+    /// preserved harness connections. The SDK delivers by these ids.
+    #[serde(rename = "pending_calls")]
+    PendingCalls { ids: Vec<String> },
+    /// V3 transparent continuation (execd -> SDK only). Receipt for one call
+    /// after its response was written back to the original harness
+    /// connection ("delivered") or that write failed ("failed"). Idempotent:
+    /// unacknowledged receipts are re-sent after a reconnect.
+    #[serde(rename = "call_ack")]
+    CallAck {
+        id: String,
+        #[serde(default)]
+        result: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,6 +737,7 @@ struct BinaryEnvelope {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NegotiatedProtocol {
+    version: u8,
     max_stream_chunk: usize,
     max_inflight: usize,
     stream_window_frames: usize,
@@ -839,6 +904,10 @@ struct State {
     active_client: Mutex<Option<ActiveClient>>,
     /// HTTP request id -> waiter accepting either a V1 response or V2 stream metadata.
     pending_http: Mutex<HashMap<String, PendingHttpResponse>>,
+    call_acks: Mutex<VecDeque<JournaledCallAck>>,
+    /// Set once any tunnel connection negotiates transparent continuation
+    /// (V3); survives checkpoint/restore with the rest of the state.
+    continuation_seen: AtomicBool,
     /// WS channel id -> queue of frames from the client for that channel.
     pending_ws: Mutex<HashMap<String, PendingWsChannel>>,
     /// In-flight HTTP request frames, cached for resend when a client reconnects.
@@ -868,6 +937,8 @@ impl Default for State {
             http_timeout: configured_http_timeout(),
             active_client: Mutex::new(None),
             pending_http: Mutex::new(HashMap::new()),
+            call_acks: Mutex::new(VecDeque::new()),
+            continuation_seen: AtomicBool::new(false),
             pending_ws: Mutex::new(HashMap::new()),
             pending_requests: Mutex::new(HashMap::new()),
             response_streams: Mutex::new(HashMap::new()),
@@ -1503,6 +1574,60 @@ impl Drop for PendingWsGuard {
     }
 }
 
+/// Settles the per-call receipt when a downstream response body finishes
+/// (E7): DELIVERED once the harness consumed the whole stream, FAILED when
+/// the write aborted mid-body (guard drop without completion).
+struct AckOnCompletion<S> {
+    inner: S,
+    state: Arc<State>,
+    id: String,
+    settled: bool,
+}
+
+impl<S> AckOnCompletion<S> {
+    fn new(inner: S, state: Arc<State>, id: String) -> Self {
+        Self {
+            inner,
+            state,
+            id,
+            settled: false,
+        }
+    }
+}
+
+impl<S> futures_util::Stream for AckOnCompletion<S>
+where
+    S: futures_util::Stream<Item = Result<BodyFrame<Bytes>, BoxError>> + Unpin,
+{
+    type Item = Result<BodyFrame<Bytes>, BoxError>;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut task::Context<'_>,
+    ) -> task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.poll_next_unpin(cx) {
+            task::Poll::Ready(None) => {
+                if !this.settled {
+                    this.settled = true;
+                    ack_call(&this.state, &this.id, CALL_ACK_DELIVERED);
+                }
+                task::Poll::Ready(None)
+            }
+            other => other,
+        }
+    }
+}
+
+impl<S> Drop for AckOnCompletion<S> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settled = true;
+            ack_call(&self.state, &self.id, CALL_ACK_FAILED);
+        }
+    }
+}
+
 struct DownstreamStreamGuard {
     state: Arc<State>,
     generation: u64,
@@ -1564,6 +1689,9 @@ struct TunnelServerControlInner {
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     generation: AtomicU64,
     ready_tx: watch::Sender<super::RuntimeReadyState>,
+    /// Created at the first arm; re-arms (checkpoint/restore) preserve it so
+    /// pending call handlers and their harness connections survive.
+    state: OnceLock<Arc<State>>,
 }
 
 impl TunnelServerControl {
@@ -1596,6 +1724,7 @@ impl TunnelServerControl {
                 accept_task: Mutex::new(None),
                 generation: AtomicU64::new(0),
                 ready_tx,
+                state: OnceLock::new(),
             }),
         };
         control.rearm().map_err(|error| {
@@ -1638,24 +1767,54 @@ impl TunnelServerControl {
             self.inner.accept_task.lock().map_err(|_| {
                 std::io::Error::other("EXECD tunnel listener control lock is poisoned")
             })?;
-        let porta = TcpListener::from_std(self.inner.porta.try_clone()?)?;
-        let portb = TcpListener::from_std(self.inner.portb.try_clone()?)?;
-        let state = Arc::new(State {
-            expected_environment_id: std::env::var("ADX_ENVIRONMENT_ID")
-                .ok()
-                .filter(|id| !id.is_empty()),
-            ..State::default()
-        });
         let generation = self.inner.generation.load(Ordering::Relaxed) + 1;
         self.inner.generation.store(generation, Ordering::Release);
         let _ = self.inner.ready_tx.send(super::RuntimeReadyState::Ready);
-        let task = tokio::spawn(async move {
-            serve(porta, portb, state).await;
-        });
-        if let Some(previous) = accept_task.replace(task) {
-            previous.abort();
+        match self.inner.state.get() {
+            Some(inherited) => {
+                // Re-arm after a checkpoint/restore: the inherited accept
+                // loops, per-connection handlers, and their harness
+                // connections resumed with the process — preserve that
+                // world and re-arm every expired pending wait to a fresh
+                // budget (the sandbox clock advanced across the freeze, so
+                // frozen timers may already read as expired).
+                let re_armed = re_arm_pending_deadlines(inherited);
+                let respawned = if accept_task.as_ref().is_none_or(|task| task.is_finished()) {
+                    // The inherited accept loops died before the freeze;
+                    // re-spawn them over the preserved world.
+                    let porta = TcpListener::from_std(self.inner.porta.try_clone()?)?;
+                    let portb = TcpListener::from_std(self.inner.portb.try_clone()?)?;
+                    let serve_state = inherited.clone();
+                    let task = tokio::spawn(async move {
+                        serve(porta, portb, serve_state).await;
+                    });
+                    accept_task.replace(task);
+                    true
+                } else {
+                    false
+                };
+                execd_info!(
+                    "[execd-tunnel] listener generation re-armed generation={generation} pending_rearmed={re_armed} accept_respawned={respawned}"
+                );
+            }
+            None => {
+                let state = Arc::new(State {
+                    expected_environment_id: std::env::var("ADX_ENVIRONMENT_ID")
+                        .ok()
+                        .filter(|id| !id.is_empty()),
+                    ..State::default()
+                });
+                let porta = TcpListener::from_std(self.inner.porta.try_clone()?)?;
+                let portb = TcpListener::from_std(self.inner.portb.try_clone()?)?;
+                let serve_state = state.clone();
+                let task = tokio::spawn(async move {
+                    serve(porta, portb, serve_state).await;
+                });
+                accept_task.replace(task);
+                let _ = self.inner.state.set(state);
+                execd_info!("[execd-tunnel] listener generation installed generation={generation}");
+            }
         }
-        execd_info!("[execd-tunnel] listener generation installed generation={generation}");
         Ok(generation)
     }
 }
@@ -1918,6 +2077,151 @@ fn resend_pending_requests(state: &Arc<State>, generation: u64, session_id: Opti
     }
 }
 
+// ───────────────── transparent continuation (V3) ─────────────────
+
+/// True when the current tunnel connection negotiated transparent
+/// continuation: announced call ids are trusted across generations.
+fn continuation_active(state: &State) -> bool {
+    state
+        .active_protocol()
+        .is_some_and(|(_, protocol)| protocol.version >= CONTINUATION_PROTOCOL_VERSION)
+}
+
+/// Push every expired pending call wait to a fresh budget (restore re-arm).
+fn re_arm_pending_deadlines(state: &Arc<State>) -> usize {
+    let now = tokio::time::Instant::now();
+    let mut re_armed = 0usize;
+    let pending = state.pending_http.lock().unwrap();
+    for entry in pending.values() {
+        if entry.deadline.get() <= now {
+            entry.deadline.push(now + state.http_timeout);
+            re_armed += 1;
+        }
+    }
+    re_armed
+}
+
+/// Announce the calls still waiting for a tunnel response (V3 delivery).
+fn announce_pending_calls(state: &Arc<State>, generation: u64) {
+    let ids: Vec<String> = state.pending_http.lock().unwrap().keys().cloned().collect();
+    if ids.is_empty() {
+        return;
+    }
+    execd_info!(
+        "[adx-execd] tunnel announcing_pending_calls generation={generation} count={}",
+        ids.len()
+    );
+    let _ = state.send_to_generation(generation, &Frame::PendingCalls { ids });
+}
+
+/// Queue (and best-effort send) a per-call delivery receipt. Journal entries
+/// survive tunnel death and are replayed on the next V3 connection, so a
+/// receipt lost to a reconnect still settles the call on the SDK side.
+fn ack_call(state: &Arc<State>, id: &str, result: &str) {
+    if !state.continuation_seen.load(Ordering::Acquire) {
+        return;
+    }
+    let generation = state.active_client_generation().unwrap_or_default();
+    let frame = Frame::CallAck {
+        id: id.to_string(),
+        result: result.to_string(),
+    };
+    if generation != 0 {
+        let _ = state.send_to_generation(generation, &frame);
+    }
+    let mut journal = state.call_acks.lock().unwrap();
+    journal.push_back(JournaledCallAck {
+        id: id.to_string(),
+        result: result.to_string(),
+        generation_sent: generation,
+        at: Instant::now(),
+    });
+    let cutoff = Instant::now() - state.http_timeout;
+    journal.retain(|entry| entry.at > cutoff);
+}
+
+/// Replay receipts queued on a dead tunnel once a V3 connection is up.
+fn replay_call_acks(state: &Arc<State>, generation: u64) {
+    let mut journal = state.call_acks.lock().unwrap();
+    for entry in journal.iter_mut() {
+        if entry.generation_sent == generation {
+            continue;
+        }
+        let frame = Frame::CallAck {
+            id: entry.id.clone(),
+            result: entry.result.clone(),
+        };
+        if state.send_to_generation(generation, &frame).is_ok() {
+            entry.generation_sent = generation;
+        }
+    }
+}
+
+/// Wait for a tunnel response with a re-armable deadline. A frozen timer may
+/// fire as expired before the restore handoff has pushed a fresh budget, so
+/// allow a short grace for either the re-arm or a racing response before
+/// declaring a genuine timeout.
+async fn wait_response_rearmable(
+    deadline: &DeadlineCell,
+    rx: &mut oneshot::Receiver<Result<TunnelResponse, String>>,
+) -> Result<Result<Result<TunnelResponse, String>, oneshot::error::RecvError>, &'static str> {
+    loop {
+        match tokio::time::timeout_at(deadline.get(), &mut *rx).await {
+            Ok(resolved) => return Ok(resolved),
+            Err(_elapsed) => {
+                tokio::select! {
+                    _ = async {
+                        while deadline.get() <= tokio::time::Instant::now() {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    } => {
+                        continue;
+                    }
+                    resolved = &mut *rx => {
+                        return Ok(resolved);
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        return Err("tunnel wait deadline expired");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reports a harness connection that went away before its response
+/// resolved: frees the pending entry and receipts the dead call so the SDK
+/// can settle it (V3 retry rescue).
+struct PendingCallGuard {
+    state: Arc<State>,
+    id: String,
+    armed: bool,
+}
+
+impl PendingCallGuard {
+    fn new(state: Arc<State>, id: String) -> Self {
+        Self {
+            state,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingCallGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.state.pending_http.lock().unwrap().remove(&self.id);
+        ack_call(&self.state, &self.id, CALL_ACK_FAILED);
+    }
+}
+
 async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64) {
     if state.active_generation.load(Ordering::Acquire) != generation {
         return;
@@ -1932,8 +2236,8 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
             max_ws_message_size,
             resume,
             session_id,
-        } if configured_protocol_version() >= TUNNEL_PROTOCOL_VERSION
-            && *protocol_version >= TUNNEL_PROTOCOL_VERSION
+        } if configured_protocol_version() >= MIN_STREAM_PROTOCOL_VERSION
+            && *protocol_version >= MIN_STREAM_PROTOCOL_VERSION
             && *max_stream_chunk >= MIN_STREAM_CHUNK_BYTES
             && *max_inflight > 0
             && *stream_window_frames > 0
@@ -1955,6 +2259,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
             }
             let negotiated_max_inflight = (*max_inflight).min(configured_max_inflight());
             let protocol = NegotiatedProtocol {
+                version: configured_protocol_version().min(*protocol_version),
                 max_stream_chunk: (*max_stream_chunk).min(configured_stream_chunk_bytes()),
                 max_inflight: negotiated_max_inflight,
                 stream_window_frames: (*stream_window_frames)
@@ -1991,6 +2296,15 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
             });
             drop(negotiated);
             state.protocol_notify.notify_waiters();
+            if protocol.version >= CONTINUATION_PROTOCOL_VERSION {
+                // V3 transparent continuation: the SDK holds the request
+                // context in its registry — announce the still-waiting calls
+                // instead of replaying request frames, and settle any
+                // receipts queued on a dead tunnel.
+                state.continuation_seen.store(true, Ordering::Release);
+                replay_call_acks(state, generation);
+                announce_pending_calls(state, generation);
+            }
             if let Some(session_id) = negotiated_session.as_deref() {
                 for stale in state.resumable_session_ids() {
                     if stale != session_id {
@@ -1998,7 +2312,9 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                     }
                 }
                 let response_windows = state.rebind_resumable_session(session_id, generation);
-                resend_pending_requests(state, generation, Some(session_id));
+                if protocol.version < CONTINUATION_PROTOCOL_VERSION {
+                    resend_pending_requests(state, generation, Some(session_id));
+                }
                 for (id, credits, ack_offset) in response_windows {
                     let _ = state.send_to_generation(
                         generation,
@@ -2010,13 +2326,14 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                         },
                     );
                 }
-            } else if !was_legacy {
+            } else if protocol.version < CONTINUATION_PROTOCOL_VERSION && !was_legacy {
                 // A request already sent after the V1 fallback remains valid
                 // when a late hello upgrades subsequent traffic.
                 resend_pending_requests(state, generation, None);
             }
             execd_info!(
-                "[adx-execd] tunnel protocol_v2 negotiated chunk={} inflight={} window={} body={} ws_message={} resume={}",
+                "[adx-execd] tunnel protocol_v{} negotiated chunk={} inflight={} window={} body={} ws_message={} resume={}",
+                protocol.version,
                 protocol.max_stream_chunk,
                 protocol.max_inflight,
                 protocol.stream_window_frames,
@@ -2034,19 +2351,30 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                 },
             );
         }
+        // V3 frames flow execd -> SDK only; the client never sends them.
+        Frame::PendingCalls { .. } | Frame::CallAck { .. } => {
+            execd_warn!("[adx-execd] tunnel ignored_unexpected_client_frame");
+        }
         Frame::HttpResp { id, headers, .. } => {
             if let Some(pending) = state.pending_http.lock().unwrap().remove(id) {
                 if !headers_within_limits(headers) {
                     let _ = pending
                         .sender
                         .send(Err("response headers exceed tunnel limit".into()));
-                } else if pending.generation.is_none() || pending.generation == Some(generation) {
+                } else if pending.generation.is_none()
+                    || pending.generation == Some(generation)
+                    || continuation_active(state)
+                {
                     let _ = pending.sender.send(Ok(TunnelResponse::Legacy(frame)));
                 } else {
                     let _ = pending
                         .sender
                         .send(Err("response belongs to a stale connection".into()));
                 }
+            } else {
+                // No waiter: the harness connection died while waiting
+                // (V3 settlement covers it) or the id is unknown.
+                ack_call(state, id, CALL_ACK_FAILED);
             }
         }
         Frame::HttpRespBegin {
@@ -2058,9 +2386,10 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
             let pending = state.pending_http.lock().unwrap().remove(id);
             if let Some(pending) = pending {
                 if state.active_protocol().is_none()
-                    || pending
-                        .generation
-                        .is_some_and(|entry_generation| entry_generation != generation)
+                    || (!continuation_active(state)
+                        && pending
+                            .generation
+                            .is_some_and(|entry_generation| entry_generation != generation))
                 {
                     let _ = pending.sender.send(Err(
                         "streaming response belongs to a stale connection".into(),
@@ -2088,6 +2417,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                     .active_protocol()
                     .map(|(_, protocol)| protocol)
                     .unwrap_or(NegotiatedProtocol {
+                        version: configured_protocol_version(),
                         max_stream_chunk: configured_stream_chunk_bytes(),
                         max_inflight: configured_max_inflight(),
                         stream_window_frames: configured_stream_window_frames(),
@@ -2275,7 +2605,12 @@ async fn dispatch_binary_from_client(
                     return Err(format!("response data for unknown stream: {id}"));
                 };
                 if sink.generation != generation {
-                    return Ok(());
+                    if !continuation_active(state) {
+                        return Ok(());
+                    }
+                    // V3 continuation: re-bind the announced stream to the
+                    // delivering connection.
+                    sink.generation = generation;
                 }
                 let chunk_offset = if sink.session_id.is_some() {
                     envelope.offset.ok_or_else(|| {
@@ -2721,15 +3056,18 @@ async fn proxy_streaming_http_request(
         session_id.clone(),
         protocol.stream_window_frames,
     );
+    let deadline = DeadlineCell::new(tokio::time::Instant::now() + state.http_timeout);
     let (response_tx, response_rx) = oneshot::channel();
     state.pending_http.lock().unwrap().insert(
         id.clone(),
         PendingHttpResponse {
             generation: Some(generation),
             session_id: session_id.clone(),
+            deadline: deadline.clone(),
             sender: response_tx,
         },
     );
+    let mut call_guard = PendingCallGuard::new(state.clone(), id.clone());
     let mut request_guard = PendingRequestGuard::new(state.clone(), generation, id.clone());
     let begin = Frame::HttpReqBegin {
         id: id.clone(),
@@ -2841,9 +3179,14 @@ async fn proxy_streaming_http_request(
         state.remove_stream_credits(&id);
     }
 
-    let streaming_response = match tokio::time::timeout(state.http_timeout, response_rx).await {
+    let mut response_rx = response_rx;
+    let wait_result = wait_response_rearmable(&deadline, &mut response_rx).await;
+    call_guard.disarm();
+
+    let streaming_response = match wait_result {
         Ok(Ok(Ok(TunnelResponse::Streaming(response)))) => response,
         Ok(Ok(Ok(TunnelResponse::Legacy(_)))) => {
+            ack_call(&state, &id, CALL_ACK_DELIVERED);
             return plain_response(StatusCode::BAD_GATEWAY, "Invalid legacy tunnel response");
         }
         Ok(Ok(Err(message))) => {
@@ -2851,9 +3194,11 @@ async fn proxy_streaming_http_request(
                 "[adx-execd] tunnel upstream_error_frame frame_id={} status=502",
                 id,
             );
+            ack_call(&state, &id, CALL_ACK_DELIVERED);
             return plain_response(StatusCode::BAD_GATEWAY, &message);
         }
         Ok(Err(_)) => {
+            ack_call(&state, &id, CALL_ACK_FAILED);
             return plain_response(StatusCode::BAD_GATEWAY, "Tunnel response stream closed");
         }
         Err(_) => {
@@ -2862,10 +3207,12 @@ async fn proxy_streaming_http_request(
                 id,
                 state.http_timeout.as_secs_f64(),
             );
+            ack_call(&state, &id, CALL_ACK_FAILED);
             return plain_response(StatusCode::GATEWAY_TIMEOUT, "Tunnel timeout");
         }
     };
 
+    ack_call(&state, &id, CALL_ACK_DELIVERED);
     request_guard.disarm();
     streaming_response_to_downstream(method, id, state, streaming_response, permit)
 }
@@ -2895,6 +3242,7 @@ fn streaming_response_to_downstream(
         if state.response_streams.lock().unwrap().remove(&id).is_some() {
             state.remember_terminated_stream(generation, &id);
         }
+        ack_call(&state, &id, CALL_ACK_DELIVERED);
         return build_response(status, downstream_headers, boxed_full(Bytes::new()));
     }
 
@@ -2922,6 +3270,13 @@ fn streaming_response_to_downstream(
             ))),
         }
     });
+    // Per-call receipt at write-back completion (E7): the wrapped stream
+    // settles DELIVERED when the harness consumed the whole body, and
+    // FAILED when the response aborted mid-body (the harness connection
+    // died — the SDK keeps the entry in its rescue window).
+    let ack_state = state;
+    let ack_id = id;
+    let stream = AckOnCompletion::new(stream, ack_state, ack_id);
     build_response(
         status,
         downstream_headers,
@@ -3041,6 +3396,7 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
         headers,
         body: b64().encode(&body),
     };
+    let deadline = DeadlineCell::new(tokio::time::Instant::now() + state.http_timeout);
     let (tx, rx) = oneshot::channel();
     state.pending_http.lock().unwrap().insert(
         id.clone(),
@@ -3057,9 +3413,11 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
                 } if protocol.resumable => session_id.clone(),
                 _ => None,
             },
+            deadline: deadline.clone(),
             sender: tx,
         },
     );
+    let mut call_guard = PendingCallGuard::new(state.clone(), id.clone());
     // V1 keeps its historical replay behavior. Resumable V2 additionally
     // relies on the client session to deduplicate this stable request id.
     let cached_session = match &connection {
@@ -3098,7 +3456,9 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
         );
     }
 
-    let result = tokio::time::timeout(state.http_timeout, rx).await;
+    let mut rx = rx;
+    let result = wait_response_rearmable(&deadline, &mut rx).await;
+    call_guard.disarm();
 
     let (status, headers, response_body) = match result {
         Ok(Ok(Ok(TunnelResponse::Legacy(Frame::HttpResp {
@@ -3110,10 +3470,12 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
             let response_body = match b64().decode(body.as_bytes()) {
                 Ok(body) => body,
                 Err(_) => {
+                    ack_call(&state, &id, CALL_ACK_DELIVERED);
                     return plain_response(StatusCode::BAD_GATEWAY, "Invalid tunnel response body");
                 }
             };
             if response_body.len() > body_limit {
+                ack_call(&state, &id, CALL_ACK_DELIVERED);
                 return plain_response(
                     StatusCode::BAD_GATEWAY,
                     "Tunnel response body exceeds limit",
@@ -3128,6 +3490,10 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
         Ok(Ok(Ok(TunnelResponse::Streaming(response)))) => {
             state.pending_requests.lock().unwrap().remove(&id);
             request_guard.disarm();
+            // The streaming call_ack is deferred to the body write-back:
+            // streaming_response_to_downstream settles it when the harness
+            // consumed the whole stream (delivered) or the write aborted
+            // (failed) — design E7/§5.1.
             return streaming_response_to_downstream(method, id, state, response, permit);
         }
         Ok(Ok(Err(message))) => {
@@ -3135,9 +3501,11 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
                 "[adx-execd] tunnel upstream_error_frame frame_id={} status=502",
                 id,
             );
+            ack_call(&state, &id, CALL_ACK_DELIVERED);
             return plain_response(StatusCode::BAD_GATEWAY, &message);
         }
         Ok(Ok(Ok(TunnelResponse::Legacy(_)))) | Ok(Err(_)) => {
+            ack_call(&state, &id, CALL_ACK_DELIVERED);
             return plain_response(StatusCode::BAD_GATEWAY, "Invalid tunnel response");
         }
         Err(_) => {
@@ -3146,9 +3514,11 @@ async fn proxy_http_request(request: Request<Incoming>, state: Arc<State>) -> Re
                 id,
                 state.http_timeout.as_secs_f64(),
             );
+            ack_call(&state, &id, CALL_ACK_FAILED);
             return plain_response(StatusCode::GATEWAY_TIMEOUT, "Tunnel timeout");
         }
     };
+    ack_call(&state, &id, CALL_ACK_DELIVERED);
     state.pending_requests.lock().unwrap().remove(&id);
     request_guard.disarm();
 
@@ -3685,7 +4055,10 @@ mod tests {
         client
             .send(
                 Frame::Hello {
-                    protocol_version: TUNNEL_PROTOCOL_VERSION,
+                    // These mocks assert the V2 replay semantics (request
+                    // resend after reconnect); a V3 pair announces instead
+                    // (design E3) and gets its own coverage.
+                    protocol_version: 2,
                     max_stream_chunk: DEFAULT_STREAM_CHUNK_BYTES,
                     max_inflight: DEFAULT_MAX_INFLIGHT,
                     stream_window_frames: DEFAULT_STREAM_WINDOW_FRAMES,
@@ -3710,7 +4083,8 @@ mod tests {
         client
             .send(
                 Frame::Hello {
-                    protocol_version: TUNNEL_PROTOCOL_VERSION,
+                    // V2 semantics mocks (see connect_resumable_v2_client).
+                    protocol_version: 2,
                     max_stream_chunk: DEFAULT_STREAM_CHUNK_BYTES,
                     max_inflight,
                     stream_window_frames: DEFAULT_STREAM_WINDOW_FRAMES,
@@ -3801,7 +4175,10 @@ mod tests {
             }
             other => panic!("expected http_req, got {other:?}"),
         };
-        let response = tokio::time::timeout(Duration::from_secs(1), request)
+        // The re-armable wait grants an expired deadline a 1s grace window
+        // (stage-2: restore re-arm racing the frozen timer), so the 504
+        // lands at deadline + grace — the bound must cover both.
+        let response = tokio::time::timeout(Duration::from_secs(3), request)
             .await
             .expect("configured timeout should finish the downstream request")
             .unwrap();
@@ -3813,7 +4190,7 @@ mod tests {
             response.ends_with("Tunnel timeout"),
             "response={response:?}"
         );
-        match tokio::time::timeout(Duration::from_secs(1), next_frame(&mut client))
+        match tokio::time::timeout(Duration::from_secs(3), next_frame(&mut client))
             .await
             .expect("timeout should notify the upstream tunnel client")
         {
@@ -3997,7 +4374,7 @@ mod tests {
     }
 
     #[test]
-    fn hello_frame_advertises_v2_limits() {
+    fn hello_frame_advertises_v3_with_streaming_limits() {
         let frame = Frame::Hello {
             protocol_version: TUNNEL_PROTOCOL_VERSION,
             max_stream_chunk: DEFAULT_STREAM_CHUNK_BYTES,
@@ -4011,7 +4388,7 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&frame).unwrap()).unwrap();
         assert_eq!(value["type"], "hello");
-        assert_eq!(value["protocol_version"], 2);
+        assert_eq!(value["protocol_version"], 3);
         assert_eq!(value["max_stream_chunk"], 65536);
         assert_eq!(value["max_inflight"], 16);
         assert_eq!(value["stream_window_frames"], 16);
@@ -4535,9 +4912,18 @@ mod tests {
             )
             .await
             .unwrap();
-        match next_frame(&mut client).await {
-            Frame::Pong { id, .. } => assert_eq!(id, "still-healthy"),
-            other => panic!("expected pong after cancellation, got {other:?}"),
+        loop {
+            match next_frame(&mut client).await {
+                Frame::Pong { id, .. } => {
+                    assert_eq!(id, "still-healthy");
+                    break;
+                }
+                // The aborted response settles its per-call receipt first
+                // (E7 dead-call report) — the tunnel health check only
+                // cares that the ping still round-trips.
+                Frame::CallAck { .. } => continue,
+                other => panic!("expected pong after cancellation, got {other:?}"),
+            }
         }
     }
 
@@ -4752,7 +5138,7 @@ mod tests {
         loop {
             match next_frame(&mut client).await {
                 Frame::Pong { id, .. } if id == "still-alive" => break,
-                Frame::Window { .. } | Frame::Error { .. } => continue,
+                Frame::Window { .. } | Frame::Error { .. } | Frame::CallAck { .. } => continue,
                 other => panic!("expected tunnel to remain alive, got {other:?}"),
             }
         }
