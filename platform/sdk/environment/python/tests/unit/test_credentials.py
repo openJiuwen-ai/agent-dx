@@ -49,6 +49,9 @@ class CredentialContractTests(unittest.TestCase):
             ):
                 environment = Environment(image="app:1", upstream="127.0.0.1:9000",
                                           connection=config, detached=True)
+                self.assertEqual(environment.get_port_auth_headers(), {
+                    "Authorization": "Bearer initial", "X-Auth": "initial",
+                })
                 environment.close()
                 self.assertEqual(tunnel.call_args.kwargs["token"], "initial" if tls else None)
 

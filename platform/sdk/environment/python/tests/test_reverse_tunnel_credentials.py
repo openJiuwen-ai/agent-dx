@@ -61,7 +61,10 @@ class ReverseTunnelCredentialTests(unittest.IsolatedAsyncioTestCase):
                     connection=None if from_env else config, tunnel_connect_timeout=2,
                 ) as environment:
                     self.assertEqual(environment.id, "env-1")
-                    self.assertEqual(environment._client.token, token)
+                    self.assertEqual(
+                        environment.get_port_auth_headers(),
+                        {"Authorization": f"Bearer {token}", "X-Auth": token},
+                    )
 
             with (
                 patch.dict(os.environ, variables, clear=True),
