@@ -12,8 +12,65 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
 const MAX_RESPONSE: usize = 1_048_576;
+const PRODUCTION_ORIGIN: &str = "https://backend.composio.dev";
 const GMAIL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const GMAIL_HEADERS: [&str; 5] = ["Subject", "From", "To", "Date", "Message-ID"];
+
+/// Where the project client sends Composio API requests.
+///
+/// Production always uses the fixed Composio backend. Only trusted operator
+/// configuration selects another HTTPS origin, for test and integration
+/// environments that run a controlled Composio stand-in. The project Key is sent
+/// to that origin, so it must be an operator-controlled service.
+#[derive(Clone)]
+pub(super) struct Upstream {
+    origin: String,
+    roots: Vec<reqwest::Certificate>,
+}
+
+impl Upstream {
+    pub(super) fn production() -> Self {
+        Self {
+            origin: PRODUCTION_ORIGIN.into(),
+            roots: Vec::new(),
+        }
+    }
+
+    /// An operator-selected HTTPS origin (no path, query or credentials) and
+    /// optional PEM root certificates trusted in addition to the default roots.
+    #[cfg(any(unix, test))]
+    pub(super) fn configured(origin: &str, ca_pem: Option<&[u8]>) -> Result<Self, Error> {
+        let origin = adx_agent_core::transport::service_origin(origin, false)
+            .map_err(|_| Error::NotConfigured)?;
+        // A configured CA file must contain certificates: never fall back silently
+        // to the default roots when the operator's file is empty or unreadable.
+        let roots = match ca_pem {
+            Some(pem) => {
+                let roots =
+                    reqwest::Certificate::from_pem_bundle(pem).map_err(|_| Error::NotConfigured)?;
+                if roots.is_empty() {
+                    return Err(Error::NotConfigured);
+                }
+                roots
+            }
+            None => Vec::new(),
+        };
+        Ok(Self {
+            origin: origin.as_str().trim_end_matches('/').to_owned(),
+            roots,
+        })
+    }
+
+    #[cfg(any(unix, test))]
+    pub(super) fn is_production(&self) -> bool {
+        self.origin == PRODUCTION_ORIGIN && self.roots.is_empty()
+    }
+
+    #[cfg(any(unix, test))]
+    pub(super) fn origin(&self) -> &str {
+        &self.origin
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Client {
@@ -71,6 +128,7 @@ impl Client {
         api_key: String,
         auth_configs: MailAuthConfigs,
         budget: Arc<dyn Budget>,
+        upstream: Upstream,
     ) -> Result<Self, Error> {
         let api_key = zeroize::Zeroizing::new(api_key);
         if api_key.is_empty() {
@@ -81,16 +139,18 @@ impl Client {
         let mut key = HeaderValue::from_str(&api_key).map_err(|_| Error::NotConfigured)?;
         key.set_sensitive(true);
         headers.insert("x-api-key", key);
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| Error::NotConfigured)?;
+            .connect_timeout(Duration::from_secs(10));
+        for root in upstream.roots {
+            builder = builder.add_root_certificate(root);
+        }
+        let http = builder.build().map_err(|_| Error::NotConfigured)?;
         Ok(Self {
             http,
-            origin: "https://backend.composio.dev".into(),
+            origin: upstream.origin,
             auth_configs,
             budget,
         })

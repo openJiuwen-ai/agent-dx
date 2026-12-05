@@ -22,7 +22,12 @@ fn configured(
     budget: Arc<dyn Budget>,
 ) -> Result<Composio, Error> {
     Ok(Composio {
-        client: super::client::Client::new(api_key, configs, budget)?,
+        client: super::client::Client::new(
+            api_key,
+            configs,
+            budget,
+            super::client::Upstream::production(),
+        )?,
         authority,
         subscriptions: None,
     })
