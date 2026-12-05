@@ -1,10 +1,7 @@
-//! A-1/A-2/A-3 (API Server): `/readyz` folds embedded readiness and follows
+//! A-1/A-2 (API Server): `/readyz` folds embedded readiness and follows
 //! draining; draining rejects new management operations BEFORE acceptance
-//! with the structured not-started contract; in-process embedded Activator
-//! operations are counted so shutdown can wait for them ("management HTTP at
-//! zero ≠ activations finished").
-use adx_activator::local_environment::EnvironmentApplication;
-use adx_apiserver::{clients::Clients, config::Config, environment_service::EnvironmentService};
+//! with the structured not-started contract.
+use adx_apiserver::{clients::Clients, config::Config};
 use adx_protocol::control as pb;
 use futures_util::StreamExt;
 use serde_json::json;
@@ -114,8 +111,6 @@ service_impl!(pb::volume_service_server::VolumeService, {
 
 struct Fixture {
     clients: Arc<Clients>,
-    service: Arc<EnvironmentService>,
-    state: Arc<State>,
 }
 
 impl Fixture {
@@ -144,7 +139,6 @@ impl Fixture {
         }))
         .unwrap();
         let clients = Clients::new(config).unwrap();
-        let service = EnvironmentService::new(clients.clone());
         // Wait for both directory watches to deliver their first frame.
         tokio::time::timeout(Duration::from_secs(3), async {
             while !clients.ready() {
@@ -154,11 +148,7 @@ impl Fixture {
         .await
         .expect("directory watches must synchronize");
         std::mem::forget(server);
-        Self {
-            clients,
-            service,
-            state,
-        }
+        Self { clients }
     }
 }
 
@@ -281,46 +271,6 @@ async fn draining_rejects_new_operations_before_acceptance() {
             .unwrap()
             .status(),
         reqwest::StatusCode::OK
-    );
-}
-
-/// A-3: in-process embedded Activator operations are counted while they run,
-/// so the shutdown completion criterion can wait for work that the
-/// management HTTP connection count cannot see.
-#[tokio::test]
-async fn embedded_operations_are_counted_while_in_flight() {
-    let fixture = Fixture::new().await;
-    assert_eq!(fixture.service.embedded_operations(), 0);
-
-    // Hold the volume-owner release inside the Coordinator mock so the
-    // embedded operation stays in flight observably.
-    fixture
-        .state
-        .hold_release_owner
-        .store(true, Ordering::SeqCst);
-    let service = fixture.service.clone();
-    let state = fixture.state.clone();
-    let waiter = tokio::spawn(async move {
-        let inner = service.clone();
-        let operation = tokio::spawn(async move {
-            // Through the embedded seam (EnvironmentApplication), the way
-            // the embedded Activator would call it.
-            EnvironmentApplication::release_volume_owner(&*inner, "tenant", "owner").await
-        });
-        state.release_owner_entered.notified().await;
-        // The guard is held while the backend call is in flight.
-        assert_eq!(service.embedded_operations(), 1);
-        state.release_owner_release.notify_one();
-        let _ = operation.await;
-    });
-    tokio::time::timeout(Duration::from_secs(3), waiter)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        fixture.service.embedded_operations(),
-        0,
-        "counter returns to zero when the operation completes"
     );
 }
 

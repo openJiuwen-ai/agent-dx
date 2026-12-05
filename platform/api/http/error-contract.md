@@ -134,7 +134,7 @@ sandboxd Start 的 gRPC 错误消息同样进入 HTTP `message`。创建完成�
 已确认撤销的响应进入普通完成缓存；同一 Request ID 的重放在缓存保留期间返回
 原失败，不重新排队，也不生成运行时失败实例记录。
 
-Activator 将完整的确定取消诊断与普通 RPC 超时分开处理：保持候选 Env ID和规格，CAS推进持久化的创建尝试序号，退避后使用新的 Request ID开始下一次尝试；旧 Request ID的缓存不被清除或刷新。结果未知、仅查询不到Env或已有执行启动/重启/恢复不会授权推进序号。该行为是Agent编排层开启新的已取消尝试，不改变SDK对单次 `retry=never` 的处理。详情见[Activator重试规则](../../../agent/activator/README.md#创建排队取消与退避)。
+Activator 将完整的确定取消诊断与普通 RPC 超时分开处理：保持候选 Env ID和规格，CAS推进持久化的创建尝试序号，退避后使用新的 Request ID开始下一次尝试；旧 Request ID的缓存不被清除或刷新。结果未知、仅查询不到Env或已有执行启动/重启/恢复不会授权推进序号。该行为是Agent编排层开启新的已取消尝试，不改变SDK对单次 `retry=never` 的处理。详情见[Activator重试规则](../../../recipes/adx-run/activator/README.md#创建排队取消与退避)。
 
 ### 创建重放缓存
 

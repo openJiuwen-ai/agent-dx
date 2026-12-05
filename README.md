@@ -6,7 +6,7 @@
 
 <p align="center"><strong>English</strong> | <a href="README.zh.md">Chinese</a></p>
 
-Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate for openJiuwen Agent Runtime. Its Agent layer provides Template and AgentBinding management, with stateless Activators starting user Harnesses on demand for HTTP, WebSocket, and SSH access. It also provides a public Environment API and SDK, distributed scheduling, isolated execution, traffic routing, runtime operations, checkpoint recovery, and deployment tooling, while keeping the execution backend replaceable.
+Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate for openJiuwen Agent Runtime. Its core platform provides a public Environment API and SDK, distributed scheduling, isolated execution, shared Gateway data-plane forwarding, runtime operations, checkpoint recovery, and deployment tooling, while keeping the execution backend replaceable. An official optional Agent recipe in [`recipes/adx-run/`](recipes/adx-run/README.md) layers Template/AgentBinding management, stateless `adx-activator` processes, and `adx-run-ingress` (composing `data-plane-gateway` in-process) on top of the Environment API without modifying the platform core.
 
 <p align="center">
   <a href="#-quick-start">🚀 Quick start</a> ·
@@ -54,7 +54,7 @@ An opt-in experimental [E2B compatibility profile](docs/deployment/e2b-compatibi
 
 ## 📦 Installation
 
-ADX release packages target Linux and contain `adx-coordinator`, `adxlet` (embedded Relay by default), `adx-apiserver` (embedded Ingress by default), the optional standalone `adx-ingress` and `adx-relay` binaries, `adxctl`, the read-only [`adx-inspect`](docs/deployment/adx-inspect.md), Execd, the Python Environment SDK, and managed Redis with `redis-cli`. The debug forwarder is a source-build tool. sandboxd remains independently managed and is pinned by [`third_party/sandboxd/source.json`](third_party/sandboxd/source.json).
+ADX core release packages (`ADX_WITH_AGENT=0`, the default) target Linux and contain `adx-coordinator`, `adxlet` (embedded Relay by default), `adx-apiserver` (embedded Ingress by default), the optional standalone `adx-ingress` and `adx-relay` binaries, `adxctl`, the read-only [`adx-inspect`](docs/deployment/adx-inspect.md), Execd, the Python Environment SDK, and managed Redis with `redis-cli`. Setting `ADX_WITH_AGENT=1` additionally ships `adx-activator` and `adx-run-ingress` from [`recipes/adx-run/`](recipes/adx-run/README.md). The debug forwarder is a source-build tool. sandboxd remains independently managed and is pinned by [`third_party/sandboxd/source.json`](third_party/sandboxd/source.json).
 
 The opt-in [Jiuwenbox adapter](docs/testing/jiuwenbox-runtime.md) supports the `supervisor` and `conch` classes using independently managed Jiuwenbox/Conch services. Execd uses a separately mounted EROFS artifact. See the [runtime acceptance tools](build/e2e/jiuwenbox/README.md) for deployment prerequisites and reproducible checks.
 
@@ -248,7 +248,8 @@ The SDK distribution is `adx-environment`, its Python import is `adx_environment
 ## 📚 Learn more
 
 - [Architecture and repository layout](docs/architecture/repository-layout.md)
-- [Agent usage](agent/README.md)
+- [Agent recipe](recipes/adx-run/README.md) and [Agent Helm chart](recipes/adx-run/deploy/helm/README.md)
+- [Core Helm chart](deploy/helm/README.md)
 - [Environment API](gateway/apiserver/docs/environment-lifecycle-api.md) and [OpenAPI](platform/api/openapi/environment.yaml)
 - [Coordinator autoscaling HTTP](docs/deployment/coordinator-autoscaling.md)
 - [Data-plane OpenAPI](platform/api/openapi/data-plane.yaml)

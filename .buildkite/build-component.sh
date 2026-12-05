@@ -49,10 +49,10 @@ case "$component" in
   gateway)
     echo "--- :rust: Compile Gateway"
     cargo build --locked --release -j "$jobs" \
-      -p adx-apiserver --bin adx-apiserver -p adx-activator --bin adx-activator
+      -p adx-apiserver --bin adx-apiserver
     cargo build --locked --release -j "$jobs" \
-      -p data-plane-gateway --features agent-api --bin adx-ingress --bin adx-relay
-    for binary in adx-apiserver adx-ingress adx-relay adx-activator; do
+      -p data-plane-gateway --bin adx-ingress --bin adx-relay
+    for binary in adx-apiserver adx-ingress adx-relay; do
       cp "$CARGO_TARGET_DIR/release/$binary" "$output/$binary"
     done
     ;;

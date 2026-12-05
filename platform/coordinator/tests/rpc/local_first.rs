@@ -408,6 +408,7 @@ async fn volume_rig_with_mode(
                 ("b".into(), root.path().to_str().unwrap().into()),
             ]
             .into(),
+            base_path: None,
             tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
         },
     )]);
@@ -672,6 +673,7 @@ async fn volume_wait_releases_local_capacity_and_expiry_removes_only_the_waiting
                 ("b".into(), "/mnt/sfs".into()),
             ]
             .into(),
+            base_path: None,
             tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
         },
     )]);
@@ -3037,6 +3039,7 @@ async fn dynamic_storage_refreshes_waiting_topology_and_withdraws_without_restar
                         ("b".into(), root.path().to_str().unwrap().into()),
                     ]
                     .into(),
+                    base_path: None,
                     tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
                 },
             )]))
@@ -3204,6 +3207,7 @@ async fn dynamic_storage_refresh_keeps_exclusive_wait_until_release() {
                     ("b".into(), root.path().to_str().unwrap().into()),
                 ]
                 .into(),
+                base_path: None,
                 tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
             },
         )]))

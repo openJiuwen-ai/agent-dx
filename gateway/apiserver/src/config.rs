@@ -116,8 +116,8 @@ pub struct Config {
     pub create_unknown_retention_seconds: u64,
     pub auth_cache_ttl_seconds: u64,
     /// Graceful shutdown budget for in-flight management HTTP connections
-    /// and (embedded) the joint Ingress/Activator drain. Must be set to
-    /// cover the embedded Ingress `drain_timeout` in co-process deployments.
+    /// and (when `ingress_mode: "embedded"`) the embedded Ingress drain.
+    /// Must cover the embedded Ingress `drain_timeout` in co-process deployments.
     #[serde(default = "shutdown_timeout_seconds")]
     pub shutdown_timeout_seconds: u64,
     #[serde(default)]

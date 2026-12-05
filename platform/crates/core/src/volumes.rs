@@ -72,6 +72,10 @@ pub struct StorageDomain {
     #[serde(default)]
     pub dynamic_nodes: bool,
     pub node_roots: BTreeMap<String, String>,
+    /// Default root prefix inside this domain; isolates dynamic tenants under `<base_path>/<tenant_id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    #[serde(default)]
     pub tenant_paths: BTreeMap<String, String>,
 }
 
@@ -92,6 +96,9 @@ impl StorageDomain {
             }
             .validate()?;
         }
+        if let Some(base_path) = &self.base_path {
+            relative_directory(base_path)?;
+        }
         for (tenant, path) in &self.tenant_paths {
             identifier(tenant)?;
             relative_directory(path)?;
@@ -99,13 +106,31 @@ impl StorageDomain {
         Ok(())
     }
 
-    /// Reject a source outside this domain's configured tenant prefix.
+    /// Reject a source outside this domain's configured or derived tenant prefix.
     pub fn authorize(&self, spec: &VolumeSpec) -> Result<()> {
         self.validate()?;
         spec.validate()?;
-        let prefix = self.tenant_paths.get(&spec.tenant_id).ok_or_else(|| {
-            Error::Invalid("tenant has no volume directory in this domain".into())
-        })?;
+        let derived_prefix = if self.tenant_paths.contains_key(&spec.tenant_id) {
+            None
+        } else if let Some(base_path) = &self.base_path {
+            if spec.tenant_id.contains(['/', '\\']) || matches!(spec.tenant_id.as_str(), "." | "..")
+            {
+                return Err(Error::Invalid("invalid tenant directory segment".into()));
+            }
+            let derived = format!("{base_path}/{}", spec.tenant_id);
+            relative_directory(&derived)?;
+            Some(derived)
+        } else {
+            None
+        };
+        let prefix = self
+            .tenant_paths
+            .get(&spec.tenant_id)
+            .map(String::as_str)
+            .or(derived_prefix.as_deref())
+            .ok_or_else(|| {
+                Error::Invalid("tenant has no volume directory in this domain".into())
+            })?;
         let VolumeSource::Directory { path, .. } = &spec.source;
         if path != prefix
             && !path

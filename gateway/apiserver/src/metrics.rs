@@ -37,7 +37,6 @@ const BOUNDS: [f64; 12] = [
 #[derive(Default)]
 pub(crate) struct CreationMetrics {
     http: AtomicU64,
-    embedded: AtomicU64,
     in_flight: AtomicU64,
     completed: Mutex<Completed>,
 }
@@ -206,9 +205,6 @@ impl CreationMetrics {
     pub fn http_request(&self) {
         self.http.fetch_add(1, Ordering::Relaxed);
     }
-    pub fn embedded_request(&self) {
-        self.embedded.fetch_add(1, Ordering::Relaxed);
-    }
     pub fn attempt(&self) -> Attempt<'_> {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
         Attempt {
@@ -225,8 +221,8 @@ impl CreationMetrics {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut output = format!(
-            "# TYPE adx_environment_create_requests_total counter\nadx_environment_create_requests_total{{source=\"http\"}} {}\nadx_environment_create_requests_total{{source=\"embedded\"}} {}\n# TYPE adx_environment_create_in_flight gauge\nadx_environment_create_in_flight {}\n# TYPE adx_environment_create_responses_total counter\n",
-            self.http.load(Ordering::Relaxed), self.embedded.load(Ordering::Relaxed), self.in_flight.load(Ordering::Relaxed));
+            "# TYPE adx_environment_create_requests_total counter\nadx_environment_create_requests_total{{source=\"http\"}} {}\n# TYPE adx_environment_create_in_flight gauge\nadx_environment_create_in_flight {}\n# TYPE adx_environment_create_responses_total counter\n",
+            self.http.load(Ordering::Relaxed), self.in_flight.load(Ordering::Relaxed));
         for (outcome, count) in ["success", "failure", "unknown", "cancelled"]
             .iter()
             .zip(completed.outcomes)
@@ -456,7 +452,6 @@ mod tests {
     fn results_distinguish_unknown_from_confirmed_failure_and_cancellation() {
         let metrics = CreationMetrics::default();
         metrics.http_request();
-        metrics.embedded_request();
         for result in [
             Ok(()),
             Err(Status::unavailable("lost response")),

@@ -14,6 +14,7 @@ pub mod environment_control;
 pub mod execution;
 pub mod observation;
 pub mod probes;
+pub mod redis_url;
 pub mod runtime;
 pub mod scheduling;
 pub mod volumes;
@@ -108,6 +109,25 @@ impl std::fmt::Display for UnsupportedCapability {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Maximum byte length accepted for a Platform tenant identifier.
+pub const MAX_TENANT_ID_BYTES: usize = 256;
+
+/// Returns whether `value` is a valid Platform tenant identifier across
+/// credential issuance, delegated service authentication, and storage paths.
+///
+/// A valid tenant identifier is 1..=256 bytes, has no leading or trailing
+/// whitespace, contains no control characters or path separators (`/` or `\`),
+/// and is neither `.` nor `..`.
+pub fn is_valid_tenant_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TENANT_ID_BYTES
+        && value.trim() == value
+        && !matches!(value, "." | "..")
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resources {
@@ -462,5 +482,42 @@ mod tests {
             EnvironmentState::Starting.apply(Event::Ready),
             Ok(EnvironmentState::Running)
         );
+    }
+
+    #[test]
+    fn tenant_id_validation_allows_standard_identities_and_rejects_traversal() {
+        let len_129 = "a".repeat(129);
+        let len_256 = "a".repeat(MAX_TENANT_ID_BYTES);
+        for valid in [
+            "team-a",
+            "dynamic-tenant.1",
+            "org:team",
+            "team@example.com",
+            len_129.as_str(),
+            len_256.as_str(),
+        ] {
+            assert!(is_valid_tenant_id(valid), "expected valid tenant {valid}");
+        }
+
+        let len_257 = "a".repeat(MAX_TENANT_ID_BYTES + 1);
+        for invalid in [
+            "",
+            " ",
+            " team",
+            "team ",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "team\nid",
+            "team\0id",
+            len_257.as_str(),
+        ] {
+            assert!(
+                !is_valid_tenant_id(invalid),
+                "expected invalid tenant {invalid:?}"
+            );
+        }
     }
 }

@@ -4,7 +4,6 @@
 #[cfg(test)]
 extern crate self as adx_apiserver;
 
-pub mod activator;
 pub mod clients;
 pub mod config;
 pub mod contract;

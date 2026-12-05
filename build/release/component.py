@@ -4,10 +4,23 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+
+
+def _stdout_logger():
+    logger = logging.getLogger(__name__)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+    return logger
 
 
 def _executable(name, environment=None, cwd=None):
@@ -27,7 +40,7 @@ OPTIONAL_COMPONENTS = ("afs",)
 COMPONENTS = BASE_COMPONENTS + OPTIONAL_COMPONENTS
 REQUIRED_FILES = {
     "platform": {"adxctl", "adx-inspect", "adx-coordinator", "adxlet"},
-    "gateway": {"adx-apiserver", "adx-ingress", "adx-relay", "adx-activator"},
+    "gateway": {"adx-apiserver", "adx-ingress", "adx-relay"},
     "execd": {"adx-execd", "adx-runtime-rootfs.img"},
     "afs": {"afs-meta", "afs-node"},
 }
@@ -165,7 +178,7 @@ def create_build_manifest(
     _identity(commit, target)
     component_root = Path(component_root)
     components = {}
-    expected_components = BASE_COMPONENTS + (OPTIONAL_COMPONENTS if with_afs else ())
+    expected_components = list(BASE_COMPONENTS) + (["afs"] if with_afs else [])
     for name in expected_components:
         directory = component_root / name
         manifest = verify_manifest(directory, component=name, commit=commit, target=target)
@@ -179,7 +192,7 @@ def create_build_manifest(
         raise ValueError("package AFS mode differs from build manifest mode")
     if package.get("commit") != commit or package.get("target") not in (None, target):
         raise ValueError("package identity differs from component identity")
-    return {
+    manifest = {
         "schema_version": 1,
         "commit": commit,
         "target": target,
@@ -195,6 +208,7 @@ def create_build_manifest(
             "archive": _artifact(backend_archive),
         },
     }
+    return manifest
 
 
 def _verify_artifact(record, path, label, recorded_name=None):
@@ -230,7 +244,7 @@ def verify_build_manifest(
         raise ValueError("with_afs must be a boolean")
     if manifest.get("with_afs", False) != with_afs:
         raise ValueError("build manifest AFS component mode mismatch")
-    expected_components = set(BASE_COMPONENTS + (OPTIONAL_COMPONENTS if with_afs else ()))
+    expected_components = set(list(BASE_COMPONENTS) + (["afs"] if with_afs else []))
     if set(manifest.get("components", {})) != expected_components:
         raise ValueError("build manifest component set is incomplete")
     for name, record in manifest["components"].items():
@@ -343,7 +357,7 @@ def main():
             arguments.backend_archive,
             arguments.with_afs,
         )
-    print("component artifacts verified")
+    _stdout_logger().info("component artifacts verified")
 
 
 if __name__ == "__main__":
