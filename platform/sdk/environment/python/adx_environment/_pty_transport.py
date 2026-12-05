@@ -189,7 +189,7 @@ class _PtyConnection:
                 additional_headers={
                     "Authorization": f"Bearer {self._token}",
                     "X-Auth": self._token,
-                } if self._token else {},
+                },
                 ssl=self._ssl_context,
                 ping_interval=20,
                 ping_timeout=10,
