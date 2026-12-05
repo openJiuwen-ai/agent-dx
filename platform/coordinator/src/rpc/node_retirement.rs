@@ -10,10 +10,14 @@ impl State {
             return Ok(false);
         };
         if self
-            .lifecycle
-            .environments
+            .claims_in_flight
             .values()
-            .any(|e| e.assignment.node_id == id)
+            .any(|nodes| nodes.contains_key(id))
+            || self
+                .lifecycle
+                .environments
+                .values()
+                .any(|e| e.assignment.node_id == id)
             || self
                 .scheduler
                 .snapshot()
@@ -59,7 +63,7 @@ impl CoordinatorRpc {
                         || now.saturating_sub(r.since_unix_seconds) >= retention.as_secs()
                 }) && state.live.get(*id).is_none_or(|live| live.expired)
             })
-            .map(|(id, _)| id.clone())
+            .filter_map(|(id, node)| Some((id.clone(), node.session.as_ref()?.id.clone())))
             .collect();
         if eligible.is_empty() {
             return Ok(0);
@@ -71,9 +75,20 @@ impl CoordinatorRpc {
             .values()
             .map(|e| e.assignment.node_id.clone())
             .collect();
+        let task = state.session.upgrade_task().await?;
         let candidates: Vec<_> = eligible
             .into_iter()
-            .filter(|id| !referenced.contains(id.as_str()))
+            .filter(|(id, session)| {
+                !referenced.contains(id.as_str())
+                    && !task
+                        .as_ref()
+                        .is_some_and(|t| t.retains_offline_worker(id, session))
+                    && !state
+                        .claims_in_flight
+                        .values()
+                        .any(|nodes| nodes.contains_key(id))
+            })
+            .map(|(id, _)| id)
             .take(16)
             .collect();
         let mut completed = 0;

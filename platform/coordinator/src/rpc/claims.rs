@@ -595,16 +595,27 @@ impl CoordinatorRpc {
                 ))),
             });
         }
-        *state.claims_in_flight.entry(spec.id.clone()).or_default() += 1;
+        *state
+            .claims_in_flight
+            .entry(spec.id.clone())
+            .or_default()
+            .entry(node.clone())
+            .or_default() += 1;
         drop(state);
         let outcome = self.0.claim(spec.clone(), candidate.clone()).await;
         let mut state = self.0.state.lock().await;
         let in_flight = state
             .claims_in_flight
             .get_mut(&spec.id)
-            .expect("claim registered before releasing the state lock");
-        *in_flight -= 1;
-        if *in_flight == 0 {
+            .ok_or_else(|| Status::internal("missing in-flight claim registration"))?;
+        let count = in_flight
+            .get_mut(&node)
+            .ok_or_else(|| Status::internal("missing in-flight candidate node"))?;
+        *count -= 1;
+        if *count == 0 {
+            in_flight.remove(&node);
+        }
+        if in_flight.is_empty() {
             state.claims_in_flight.remove(&spec.id);
         }
         self.0.changed.notify_waiters();

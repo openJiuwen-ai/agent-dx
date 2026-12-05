@@ -597,13 +597,7 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
                         return Err(Status::permission_denied("Volume owner tenant mismatch"));
                     }
                 }
-                if state
-                    .claims_in_flight
-                    .get(&request.owner_id)
-                    .copied()
-                    .unwrap_or_default()
-                    != 0
-                {
+                if state.claims_in_flight.contains_key(&request.owner_id) {
                     return Err(Status::unavailable(
                         "creation outcome unsettled; retry owner cleanup",
                     ));

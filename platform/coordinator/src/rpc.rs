@@ -290,7 +290,7 @@ struct State {
     scheduling_deadlines: BTreeMap<String, tokio::time::Instant>,
     // Local ownership CAS batches run outside the state lock. Cancellation must
     // wait until their result has been synchronized or authoritatively fenced.
-    claims_in_flight: BTreeMap<String, usize>,
+    claims_in_flight: BTreeMap<String, BTreeMap<String, usize>>,
     volume_waiters: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -3164,10 +3164,34 @@ mod cancellation_tests {
             }
         });
         let pending = claims.recv().await.unwrap();
+        session
+            .set_node_scheduling("node", true, false)
+            .await
+            .unwrap();
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(crate::autoscaling::serve(listener, rpc.clone()));
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(b"GET /instance-manager/query-tenant-instances?node_id=node HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut status_line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::io::BufReader::new(socket).read_line(&mut status_line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status_line.split_whitespace().nth(1), Some("503"));
+        server.abort();
+        session
+            .set_node_scheduling("node", false, true)
+            .await
+            .unwrap();
         let deadline = tokio::time::Instant::now();
         {
             let mut state = rpc.0.state.lock().await;
-            assert_eq!(state.claims_in_flight[&spec.id], 1);
+            assert_eq!(state.claims_in_flight[&spec.id]["node"], 1);
             state.scheduler.submit(spec.clone()).unwrap();
             state.specs.insert(spec.id.clone(), spec.clone());
             state.scheduling_deadlines.insert(spec.id.clone(), deadline);
