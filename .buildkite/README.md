@@ -115,6 +115,12 @@ SDK/admin candidates still come from Buildkite artifacts. Explicit `buildkite`
 retains the complete Buildkite handoff. A failed OBS transfer or identity/hash
 check stops publication without falling back to another transport.
 
+ARM64 assembly splits the two release archives into 8 MiB Buildkite artifacts.
+The publication job downloads these parts in parallel through the agent, rebuilds
+the original archives and checks both SHA256 sidecars before OBS upload. This
+avoids one long download stream per large archive. Missing or corrupt parts fail
+publication; the final OBS filenames, bytes and nightly paths are unchanged.
+
 ## Parallel Linux ARM64 packages
 
 The base pipeline defaults to two symmetric, independent Linux architecture flows.

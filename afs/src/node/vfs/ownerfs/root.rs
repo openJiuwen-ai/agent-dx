@@ -1349,6 +1349,12 @@ impl RootManager {
     /// 这里只取当前 `f_bavail` 与旧线取较大值，不改变“启动快照 + 不随
     /// 写入收缩”的预分配语义。
     fn refresh_capacity_line(&self) {
+        self.refresh_capacity_line_from(|| {
+            super::quota::volume_available_bytes(self.disk.root_path())
+        });
+    }
+
+    fn refresh_capacity_line_from(&self, available_bytes: impl FnOnce() -> Result<u64>) {
         let quota = self
             .quota
             .read()
@@ -1357,7 +1363,7 @@ impl RootManager {
         if !quota.enforced {
             return;
         }
-        match super::quota::volume_available_bytes(self.disk.root_path()) {
+        match available_bytes() {
             Ok(available) => {
                 let mut settings = self
                     .quota
@@ -7081,30 +7087,21 @@ mod tests {
         let disk = Arc::new(LocalFs::open(temp.path()).unwrap());
         let meta = Arc::new(RecoveryMeta::default());
         let manager = RootManager::open("node-a".into(), "session-a".into(), meta, disk).unwrap();
-        let available = quota::volume_available_bytes(temp.path()).unwrap();
-        if available == u64::MAX {
-            return;
-        }
         manager.set_quota_settings(QuotaSettings {
             enforced: true,
             default_limit_bytes: 1 << 20,
             max_limit_bytes: 2 << 20,
             capacity_available_bytes: 0,
         });
-        manager.refresh_capacity_line();
-        let raised = manager.quota.read().unwrap().capacity_available_bytes;
-        assert!(
-            raised >= available,
-            "a release must raise the line to at least the observed f_bavail: {raised} < {available}"
-        );
-        let above = raised + 1;
-        manager.quota.write().unwrap().capacity_available_bytes = above;
-        manager.refresh_capacity_line();
-        assert_eq!(
-            manager.quota.read().unwrap().capacity_available_bytes,
-            above,
-            "a smaller f_bavail must not shrink the line"
-        );
+        // Other tests share the volume: statvfs can rise or fall between reads.
+        // Feed exact observations through the same refresh path instead.
+        for (available, expected) in [(0, 0), (4096, 4096), (0, 4096), (8192, 8192), (4096, 8192)] {
+            manager.refresh_capacity_line_from(|| Ok(available));
+            assert_eq!(
+                manager.quota.read().unwrap().capacity_available_bytes,
+                expected
+            );
+        }
     }
 
     /// B4：注入前自洽校验——默认额度超过卷容量推导上限时启动即失败
