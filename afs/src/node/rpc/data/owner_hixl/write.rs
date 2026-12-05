@@ -180,6 +180,7 @@ impl OwnerHixlService {
         let (window_bytes, engine, _preparing) = {
             let mut registry = self.prepare_registry(peer, request.session_id, None)?;
             loop {
+                registry.ensure_lane_unfenced(lane)?;
                 let session = registry.admitting_session(request.session_id, peer)?;
                 let Some(record) = session.writes.get(&request.write_id) else {
                     break;
@@ -259,6 +260,7 @@ impl OwnerHixlService {
                 slots,
             };
             let mut registry = self.lock_registry()?;
+            registry.ensure_lane_unfenced(lane)?;
             let session = registry.admitting_session(request.session_id, peer)?;
             let record = write_record(session, &request.write_id, engine.generation)?;
             if !matches!(record.state, WriteState::Preparing) {
@@ -365,7 +367,9 @@ impl OwnerHixlService {
             target.scrub_written_prefix();
         }
         let mut registry = self.lock_registry()?;
-        let admitting = !registry.admission_frozen && !registry.draining;
+        let admitting = !registry.admission_frozen
+            && !registry.draining
+            && registry.ensure_lane_unfenced(target.lane).is_ok();
         let session = registry.session_mut(request.session_id, peer)?;
         let release = if reusable
             && admitting

@@ -30,10 +30,13 @@ mod tls;
 
 pub use outlet::{DEFAULT_MOUNT_OPTIONS, OutletConfig};
 
-#[cfg(feature = "ownerfs")]
-pub(crate) use hixl::MAX_OWNERFS_HIXL_SLOTS_PER_POOL;
 pub use hixl::{HixlConfig, HixlDeviceConfig, HixlFabricMemUnfold, HixlTransport};
+#[cfg(feature = "ownerfs")]
+pub(crate) use hixl::{MAX_OWNERFS_HIXL_SESSIONS_PER_HOME, MAX_OWNERFS_HIXL_SLOTS_PER_POOL};
 pub use tls::read_certificate_der;
+
+/// Maximum in-flight OwnerFs read and buffered write windows per Home.
+pub(crate) const MAX_OWNERFS_HIXL_WINDOWS_PER_HOME: usize = 128;
 
 /// Whether `id` is safe to embed in filesystem paths and request keys.
 ///
@@ -88,8 +91,6 @@ pub enum DataMode {
 
 /// Maximum OwnerFs HIXL group size accepted by configuration and Home Prepare.
 pub(crate) const MAX_OWNERFS_HIXL_READ_GROUP_BYTES: usize = 128 * 1024 * 1024;
-/// Maximum number of peer control sessions configured per Home.
-pub(crate) const MAX_OWNERFS_HIXL_SESSIONS_PER_HOME: usize = 8;
 
 /// `dfs_local_copy`: whether the writing Node must hold a replica. Meta persists
 /// the choice as [`crate::dfs::LocalCopyPolicy`] when it initializes the filesystem.
@@ -983,7 +984,13 @@ impl Config {
             grpc_listen,
             outlet,
         };
-        let cfg = Self::merge(role, cli, file, resolved);
+        let mut cfg = Self::merge(role, cli, file, resolved);
+        let hixl_enabled = cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs);
+        cfg.hixl.resolve_endpoints(
+            cfg.advertise_endpoint.as_deref(),
+            cfg.grpc_listen,
+            hixl_enabled,
+        )?;
         dfs::validate_storage(role, &cfg)?;
         common::validate_process(&cfg)?;
         ownerfs::validate(role, &cfg)?;
