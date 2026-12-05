@@ -66,10 +66,10 @@ impl Drop for Process {
     }
 }
 fn start(config: ProbeConfig) -> Process {
-    start_with_local_workload(config, false)
+    start_with_logging(config, false, "warn")
 }
 
-fn start_with_local_workload(config: ProbeConfig, local: bool) -> Process {
+fn start_with_logging(config: ProbeConfig, local: bool, log_filter: &str) -> Process {
     let temp = tempfile::tempdir().unwrap();
     let workload = temp.path().join("process.json");
     std::fs::write(
@@ -88,6 +88,10 @@ fn start_with_local_workload(config: ProbeConfig, local: bool) -> Process {
         .env_remove("EXECD_TUNNEL_ONLY")
         .env_remove("ADX_RUNTIME_CONTROL_ADDRESS")
         .env_remove("ADX_EXECD_CONTROL_SOCKET_PATH")
+        .env_remove("ADX_DATA_PLANE_LOG_DIR")
+        .env("ADX_DATA_PLANE_LOG_STDOUT", "true")
+        .env("ADX_LOG_FORMAT", "json")
+        .env("RUST_LOG", log_filter)
         .env("EXECD_HTTP_ONLY", "1")
         .env("EXECD_HTTP_PORT", port.to_string())
         .env("EXECD_HTTP_TOKEN", "probe-test")
@@ -233,7 +237,7 @@ async fn readiness_failure_reaches_real_adxlet_http_waiter() {
 
 #[tokio::test]
 async fn local_workload_readiness_failure_reaches_real_adxlet_http_waiter() {
-    let process = start_with_local_workload(
+    let process = start_with_logging(
         ProbeConfig {
             readiness: Some(probe(ProbeAction::Exec {
                 command: vec![
@@ -246,6 +250,7 @@ async fn local_workload_readiness_failure_reaches_real_adxlet_http_waiter() {
             init_timeout_seconds: 1,
         },
         true,
+        "warn",
     );
     let checker = ExecdReadiness::with_client(
         Arc::new(Backend),
@@ -303,6 +308,40 @@ async fn healthcheck_is_armed_after_readiness_resets_failures_and_preserves_idle
     assert_eq!(failed.activity_revision, 1);
     assert_eq!(failed.active_commands, 0);
     server.abort();
+}
+
+#[tokio::test]
+async fn healthcheck_log_uses_shared_format_and_filter() {
+    for filter in ["warn", "error"] {
+        let process = start_with_logging(
+            ProbeConfig {
+                readiness: None,
+                healthcheck: Some(probe(ProbeAction::Exec {
+                    command: vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+                })),
+                init_timeout_seconds: 4,
+            },
+            false,
+            filter,
+        );
+        let failed = wait_failed(&process).await;
+        assert_eq!(failed.failure.unwrap().exit_code, Some(7));
+        let output = std::fs::read_to_string(process._temp.path().join("execd.log")).unwrap();
+        let event = output
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|entry| entry["fields"]["event"] == "healthcheck_failed");
+        if filter == "warn" {
+            let event = event.expect("healthcheck failure must use the shared JSON formatter");
+            assert_eq!(event["level"], "WARN");
+            assert_eq!(event["fields"]["runtime_id"], "probe-1");
+            assert_eq!(event["fields"]["stage"], "exec");
+            assert_eq!(event["fields"]["threshold_reached"], true);
+            assert_eq!(event["fields"]["exit_code"], 7);
+        } else {
+            assert!(!output.contains("healthcheck_failed"));
+        }
+    }
 }
 
 async fn probe_progress(process: &Process) -> serde_json::Value {
