@@ -422,6 +422,7 @@ OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 | 场景 | 现象 | 处置 | 依据 |
 | --- | --- | --- | --- |
 | Node 的 Meta 会话过期（Node 暂停或断网超过 30 秒会话期限） | 续约被拒（`expired node session cannot be renewed; start a new session_id`，不可重试），Node 停止读授权并退出，日志 `node.shutdown_failed` 的 `error` 字段带这句话；没有单独的事件名 | **重启 Node**：session_id 在进程启动时生成，运行中不会换新会话。由进程守护自动拉起即可 | `afs/src/node/registration.rs`；`afs/src/meta/store/state/apply.rs` |
+| Home 没有当前 Meta 会话时查询 workspace | `GET /v1/workspaces/<owner>` 返回 503 `owner_node_unavailable`（`Home has no current Meta session`，带 `Retry-After: 1`）。`afs_workspace_api_requests_total{operation="lookup",status="503"}` 增加，不再是 200 + `state=ready`。`GET /v1/workspaces` 仍返回 200 快照，对应项 `state=unavailable` 且 `node_ip` 为空。ADX 亲和性只接受 `state=ready` 且 `node_ip` 非空的记录，不会把失效 Home 的 `node_id` 写成放置偏好 | 恢复该 Home 的会话后再查。`workspace_affinity.on_error=fail_open` 时创建不带属主偏好继续调度；`fail_closed` 时创建失败 | `afs/src/node/api/workspace.rs`；`gateway/apiserver/src/workspace_affinity.rs` |
 | Meta 心跳持续失败（Meta 不可达、被 fence 或日志失效） | Node 每 10 秒心跳，失败后每秒重试；距最后一次成功心跳 25 秒（即第一次失败后约 15 秒）停止读授权并退出，之后还有至多 15 秒的进程关停预算。workspace-bind 的 RootCommand 轮询共用同一 25 秒窗口：窗口内的传输／可用性错误（如 Meta 重启时的连接拒绝，或在途请求被断开）按每秒重试并打 `ownerfs.workspace_bind_root_command_control_retry`，不退出 Node；协议或解码错误仍按不可信控制结果立即退出 | Meta 恢复后重启 Node | `HEARTBEAT_INTERVAL`、`META_FAIL_CLOSED_AFTER`、`META_RETRY_INTERVAL`（`afs/src/node/registration.rs`）；`ownerfs.workspace_bind_root_command_control_retry`（`afs/src/node/assembly/ownerfs.rs`） |
 | Meta 被 fence（另一个 Meta 打开了同一份日志）或日志写结果未知 | Meta 失败关闭但进程不退出：在途请求得到 `META_LOG_FENCED`（应用 `EBUSY`），之后的请求得到 `IO_UNAVAILABLE`（应用 `EHOSTUNREACH`），`/health` 返回 503；追加失败时 `afs_meta_wal_failures_total` 加一。没有单独的日志事件 | 确认只有一个 Meta 应该运行，**重启它**；它服务的 Node 按上一行退出后重启 | `afs/src/meta/store/engine.rs`（`ensure_available`、`group_failure`）；`afs/src/error.rs` |
 | `local-file` Meta 目录 | 文件锁（`flock`）是写者互斥手段，term 只是兜底 | **目录必须在本机独占盘上**：不放 NFS 等网络文件系统，不让两台主机挂同一块盘或同一目录，运行中不删 `LOCK`。锁失效会丢失已确认的写，见上文"local-file 的写者互斥合同" | `afs/src/meta/store/local_log.rs` |
@@ -1317,7 +1318,9 @@ uid/gid/mode。
   不改变 200，只把 `used` 报 0 并记
   `ownerfs.quota.updated_used_unavailable`。
 - **内嵌**：`GET /v1/workspaces/<owner>` 与 `GET /v1/workspaces` 的每项都带 `quota`
-  状态块；list 读账失败时该项 `quota` 为空且 `complete=false`。
+  状态块；list 读账失败时该项 `quota` 为空且 `complete=false`。Home 没有当前
+  Meta 会话时点查询返回 503 `owner_node_unavailable`，不返回配额块；list 仍
+  给出快照，但该项 `state` 为 `unavailable`、`node_ip` 为空。
 - **容量线**：节点会话启动时取一次 `f_bavail` 作为静态线，只增不减；删除 workspace 或
   trash 回收释放空间后重新读取并抬高，避免满盘重启后删除仍无法新建。
 

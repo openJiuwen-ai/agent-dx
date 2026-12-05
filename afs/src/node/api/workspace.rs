@@ -733,17 +733,20 @@ impl WorkspaceApi {
         attributes: Option<&Ownership>,
         quota: Option<Value>,
     ) -> Value {
-        let node_ip = info
-            .node
-            .as_ref()
-            .filter(|_| info.found)
-            .and_then(|node| node.endpoint.as_ref())
-            .and_then(|endpoint| endpoint_host(&endpoint.grpc_addr));
+        let node_ip = home_host(info);
+        // `ready` 只表示 Home 仍有当前 Meta 会话，且端点能解析出 host。
+        // 会话过期后 `node_id` 仍是 Meta 里登记的属主，但 `node_ip` 为空；
+        // 把这种记录标成 ready 会让 ADX 亲和性钉到已经不能服务的节点。
+        // resolver 同时要求 `state=ready` 和非空 `node_ip`。
+        let state = if node_ip.is_some() {
+            "ready"
+        } else {
+            "unavailable"
+        };
         json!({"owner": owner, "epoch": location.epoch, "node_id": location.home_node_id, "node_ip": node_ip,
             "uid": attributes.map(|a| a.uid), "gid": attributes.map(|a| a.gid), "mode": attributes.map(|a| format!("{:04o}", a.mode & 0o7777)),
             "quota": quota,
-            // #85 keeps `state` only for client compatibility; the ADX resolver accepts only "ready".
-            "state": "ready", "access_path": self.public_path(owner)})
+            "state": state, "access_path": self.public_path(owner)})
     }
 
     fn public_path(&self, owner: &str) -> PathBuf {
@@ -764,9 +767,16 @@ impl WorkspaceApi {
             .map_err(ApiError::meta)?
             .ok_or_else(ApiError::missing)?;
         let info = self.node_info(&location.home_node_id)?;
+        // 与调额、删除和 `attributes` 同一门槛。没有当前会话时属性读取会失败，
+        // 过去被吞成 `None` 后仍以 200 + `state=ready` 返回，亲和性据此选中死节点，
+        // `afs_workspace_api_requests_total{operation="lookup"}` 的 status 也仍是 200。
+        require_current_home(&info)?;
         let attributes = match self.attributes(&location, &info, deadline) {
             Ok(attributes) => Some(attributes),
             Err(error) if error.code == "claim_conflict" => return Err(ApiError::missing()),
+            // 上面已确认会话和 host。此处的失败是单次属性读取（超时、目录暂不可读），
+            // 不是 Home 会话丢失：uid/gid/mode 留空，放置字段仍指向这个活着的 Home。
+            // 会话丢失不会落到这个分支，它在 `require_current_home` 返回 503。
             Err(_) => None,
         };
         // 配额查询失败降级为 null；门禁语义由创建路径保证，不阻塞查询。
@@ -1225,6 +1235,30 @@ impl ApiError {
     fn invalid_error(error: Error) -> Self {
         Self::invalid(error.to_string())
     }
+}
+
+/// Host of the Home gRPC endpoint when Meta still has a current session.
+///
+/// `found == false` is an expired or missing session: the root row can still
+/// name that `node_id`, but there is no address to prefer. An empty host is
+/// treated the same way so lookup does not report the node as ready.
+fn home_host(info: &LookupNodeReply) -> Option<String> {
+    info.node
+        .as_ref()
+        .filter(|_| info.found)
+        .and_then(|node| node.endpoint.as_ref())
+        .and_then(|endpoint| endpoint_host(&endpoint.grpc_addr))
+        .filter(|host| !host.is_empty())
+}
+
+/// Reject a Home that cannot be placed: no current Meta session, or a session
+/// whose endpoint does not yield a host. Same status and message as quota
+/// update, delete, and attribute reads (`owner_node_unavailable`, HTTP 503).
+fn require_current_home(info: &LookupNodeReply) -> Result<(), ApiError> {
+    if home_host(info).is_none() {
+        return Err(ApiError::home("Home has no current Meta session"));
+    }
+    Ok(())
 }
 
 fn endpoint_host(endpoint: &str) -> Option<String> {
