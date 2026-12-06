@@ -7,6 +7,7 @@ use adx_coordinator::standby::Standby;
 use std::time::Duration;
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn standby_reads_never_touch_the_control_header_and_track_the_primary() {
     let redis = Redis::new().await;
     let store = redis.store().await;
@@ -34,6 +35,7 @@ async fn standby_reads_never_touch_the_control_header_and_track_the_primary() {
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn standby_marks_its_snapshot_stale_and_recovers() {
     let mut redis = Redis::new().await;
     let store = redis.store().await;
@@ -55,6 +57,7 @@ async fn standby_marks_its_snapshot_stale_and_recovers() {
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn standby_promotes_only_when_the_lease_is_free() {
     let redis = Redis::new().await;
     let store = redis.store().await;
