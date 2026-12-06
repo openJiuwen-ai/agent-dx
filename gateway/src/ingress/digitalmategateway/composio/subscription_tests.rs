@@ -126,6 +126,7 @@ async fn fixture(replies: Vec<(u16, Value)>) -> Fixture {
         "controlled-project-key".into(),
         configs,
         Arc::new(ControlledBudget),
+        super::client::Upstream::production(),
     )
     .unwrap();
     client.origin = format!("http://{address}"); // Controlled loopback only; production origin is unchanged.

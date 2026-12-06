@@ -667,6 +667,17 @@ supplies shutdown. No additional server, lifecycle owner or common forwarding
 branch is introduced. Live OAuth/mailbox and consumer deployment remain separate
 acceptance checks; implemented routes are not a claim of live acceptance.
 
+The project client sends Composio API requests to the fixed
+`https://backend.composio.dev` unless trusted operator configuration selects a
+controlled stand-in for test or integration environments:
+`composio.upstream_origin` is an HTTPS origin without path, query or credentials,
+and the optional `composio.upstream_ca_file` names PEM root certificates trusted in
+addition to the default roots; it is only valid together with `upstream_origin`.
+The project Key is sent to the configured origin, so set it only for an
+operator-controlled service. Startup fails on an invalid origin or an empty or
+unreadable CA file, and logs a warning while an override is active. Authorization
+redirect URLs returned by the upstream must still use `connect.composio.dev`.
+
 With a configured DigitalMate privacy owner, business WS admission issues one
 `dm-privacy-v1` workload credential in `Authorization`. Normal connector calls
 reuse this credential, existing grant and `/v1/identity/renew`. Gateway still strips

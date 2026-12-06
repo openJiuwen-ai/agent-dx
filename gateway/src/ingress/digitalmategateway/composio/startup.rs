@@ -1,13 +1,14 @@
 //! Formal process assembly. API keys come only from the existing encrypted owner.
 use super::super::{connector_owner::OwnerAuthority, database::DatabaseConfig};
 use super::{
-    client::Client, owner::M44Authority, Composio, Error, MailAuthConfigs, PostgresBudget,
-    RequestBudgetLimits,
+    client::{Client, Upstream},
+    owner::M44Authority,
+    Composio, Error, MailAuthConfigs, PostgresBudget, RequestBudgetLimits,
 };
 use crate::ingress::server::Ingress;
 use adx_agent_api::managed::ManagedService;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +17,15 @@ pub(crate) struct ComposioConfig {
     pub organization: String,
     pub database: DatabaseConfig,
     pub limits: RequestBudgetLimits,
+    /// Operator-selected Composio API origin for test and integration
+    /// environments. Omitted, the fixed production backend is used. The project
+    /// Key is sent to this origin; it must be a trusted HTTPS origin.
+    #[serde(default)]
+    pub upstream_origin: Option<String>,
+    /// PEM root certificates trusted for `upstream_origin` in addition to the
+    /// default roots. Only valid together with `upstream_origin`.
+    #[serde(default)]
+    pub upstream_ca_file: Option<PathBuf>,
 }
 
 impl ComposioConfig {
@@ -29,7 +39,35 @@ impl ComposioConfig {
         {
             return Err(Error::NotConfigured);
         }
+        match (&self.upstream_origin, &self.upstream_ca_file) {
+            (None, Some(_)) => return Err(Error::NotConfigured),
+            (Some(origin), ca_file) => {
+                adx_agent_core::transport::service_origin(origin, false)
+                    .map_err(|_| Error::NotConfigured)?;
+                if ca_file
+                    .as_ref()
+                    .is_some_and(|path| path.as_os_str().is_empty())
+                {
+                    return Err(Error::NotConfigured);
+                }
+            }
+            (None, None) => {}
+        }
         Ok(())
+    }
+
+    /// The Composio API endpoint of this process; reads the operator CA file.
+    fn upstream(&self) -> Result<Upstream, Error> {
+        let Some(origin) = &self.upstream_origin else {
+            return Ok(Upstream::production());
+        };
+        let pem = self
+            .upstream_ca_file
+            .as_ref()
+            .map(std::fs::read)
+            .transpose()
+            .map_err(|_| Error::NotConfigured)?;
+        Upstream::configured(origin, pem.as_deref())
     }
 
     pub(crate) async fn prepare(
@@ -40,6 +78,13 @@ impl ComposioConfig {
     ) -> Result<PreparedComposio, Error> {
         let key = zeroize::Zeroizing::new(key);
         self.validate()?;
+        let upstream = self.upstream()?;
+        if !upstream.is_production() {
+            tracing::warn!(
+                origin = upstream.origin(),
+                "Composio API requests use the operator-configured upstream origin"
+            );
+        }
         let pool = self
             .database
             .open()
@@ -51,7 +96,7 @@ impl ComposioConfig {
             PostgresBudget::from_pool(pool, self.organization.clone(), self.limits.clone()).await?,
         );
         Ok(PreparedComposio {
-            client: Client::new(key.to_string(), self.auth_configs.clone(), budget)?,
+            client: Client::new(key.to_string(), self.auth_configs.clone(), budget, upstream)?,
             owner,
             managed,
             configs: self.auth_configs.clone(),
