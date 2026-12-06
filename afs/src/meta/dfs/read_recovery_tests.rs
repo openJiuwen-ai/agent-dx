@@ -2396,36 +2396,49 @@ mod holder_grants {
         );
     }
 
+    async fn holder_grant_at(f: &Fixture, now: u64) -> DfsHolderGrant {
+        let holders = f
+            .service
+            .version_holders_with_clock(holders_request("reader"), || now)
+            .await
+            .unwrap();
+        assert_eq!(holders.len(), 1);
+        assert_eq!(holders[0].node_id, "receiver");
+        holders[0].grant.clone()
+    }
+
     /// S2 (code review): refreshing the holder list within one window gives
     /// the same grant, token included, so holders keep hitting their
     /// authorization cache; the deadline stays at least 30 s ahead.
     #[tokio::test]
     async fn h2_s2_holder_grant_is_stable_within_a_window() {
         let f = fixture().await;
-        let first = holder_grant(&f).await;
-        let mut second = None;
-        for _ in 0..3 {
-            // Later than the first grant: a deadline counted from "now" differs.
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            let holders = f
-                .service
-                .version_holders(holders_request("reader"))
-                .await
-                .unwrap();
-            let grant = holders[0].grant.clone();
-            if grant.expires_at_unix_ms == first.expires_at_unix_ms {
-                second = Some(grant);
-                break;
+        open(&f, "receiver", 7, true).await;
+        open(&f, "reader", 1, false).await;
+        for start in [0, 10_000, 1_700_000_010_000] {
+            let first = holder_grant_at(&f, start).await;
+            assert_eq!(first.expires_at_unix_ms, start + 40_000);
+            for offset in [1, 5_000, 9_999] {
+                let refreshed = holder_grant_at(&f, start + offset).await;
+                assert_eq!(refreshed, first, "window start {start}, offset {offset}");
+                assert!(refreshed.expires_at_unix_ms >= start + offset + 30_000);
             }
         }
-        assert_eq!(second.expect("a refresh within the window"), first);
-        for now in [0, 1, 9_999, 10_000, 1_700_000_012_345] {
-            let deadline = crate::meta::dfs::read_auth::holder_grant_deadline(now);
-            assert!(
-                deadline >= now + 30_000 && deadline <= now + 40_000,
-                "{now}"
-            );
-            assert_eq!(deadline % 10_000, 0);
+    }
+
+    /// Crossing the grid boundary renews the deadline and its signed token.
+    /// Further refreshes cannot return the preceding window's grant.
+    #[tokio::test]
+    async fn h2_s2_holder_grant_changes_at_the_window_boundary() {
+        let f = fixture().await;
+        open(&f, "receiver", 7, true).await;
+        open(&f, "reader", 1, false).await;
+        let first = holder_grant_at(&f, 19_999).await;
+        assert_eq!(first.expires_at_unix_ms, 50_000);
+        for now in [20_000, 20_004, 20_009, 20_014, 29_999] {
+            let refreshed = holder_grant_at(&f, now).await;
+            assert_eq!(refreshed.expires_at_unix_ms, 60_000, "{now}");
+            assert_ne!(refreshed.token, first.token, "{now}");
         }
     }
 

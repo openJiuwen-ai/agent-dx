@@ -50,7 +50,9 @@ async fn reachable_endpoints(endpoints: &[String], options: &ConnectOptions) -> 
         let endpoint = endpoint.clone();
         let options = options.clone();
         async move {
-            let client = Client::connect([endpoint.clone()], Some(options)).await.ok()?;
+            let client = Client::connect([endpoint.clone()], Some(options))
+                .await
+                .ok()?;
             client.maintenance_client().status().await.ok()?;
             Some(endpoint)
         }
