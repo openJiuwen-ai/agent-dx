@@ -1,0 +1,6 @@
+CodeArts UT gate smoke validation
+
+Run date: 2026-12-06
+Purpose: trigger the pull-request gate after updating the external UT build step.
+Checks: failing exit codes, bounded test runtimes, and local Redis fixtures.
+This temporary marker has no effect on product or test behavior.
