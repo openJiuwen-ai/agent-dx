@@ -505,6 +505,7 @@ impl Api {
                     "tunnel-http-timeout-v1",
                     "host-path-denylist-v1",
                     "host-path-lookup-v1",
+                    "workspace-quota-termination-v1",
                 ]}),
             );
         }
@@ -1559,11 +1560,19 @@ pub(crate) fn instance_view(
         .map(adx_core::RuntimeFailure::try_from)
         .transpose()
         .map_err(adx_protocol::status)?;
+    // A quota termination holds the record and its name until an explicit
+    // plain delete; the view derives the gate so callers need not duplicate
+    // the reason match.
+    let recovery_blocked = failure.as_ref().is_some_and(|failure| {
+        record.state == pb::EnvironmentState::Failed as i32
+            && failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded
+    });
     let mut view = json!({
         "id": spec.id,
         "tenant_id": spec.tenant_id,
         "status": state(record.state),
         "failure": failure,
+        "recovery_blocked": recovery_blocked,
         "required_cpu": resource.cpu_millis,
         "required_mem": resource.memory_bytes / 1048576,
         "image": spec.image,

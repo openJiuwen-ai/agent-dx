@@ -10,7 +10,11 @@ pub(crate) enum ResumeAdmission {
 }
 
 impl Session {
-    pub async fn retire_dormant(&self, expected: &StoredEnvironment) -> Result<EnvironmentRecord> {
+    pub async fn retire_dormant(
+        &self,
+        expected: &StoredEnvironment,
+        termination: Option<adx_core::RuntimeFailure>,
+    ) -> Result<EnvironmentRecord> {
         let stored = self.get(&expected.spec.id).await?;
         if stored != *expected
             || !stored.invalidated
@@ -22,14 +26,26 @@ impl Session {
         {
             return Err(Error::Conflict);
         }
-        let mut deleted = stored.result.ok_or(Error::Conflict)?;
-        deleted.state = EnvironmentState::Deleted;
-        deleted.revision = deleted.revision.checked_add(1).ok_or(Error::Conflict)?;
-        deleted.checkpoint = None;
-        deleted.snapshot_source = None;
-        deleted.execution_artifacts.clear();
-        deleted.last_operation = None;
-        self.commit(deleted).await
+        let mut retired = stored.result.ok_or(Error::Conflict)?;
+        retired.revision = retired.revision.checked_add(1).ok_or(Error::Conflict)?;
+        retired.checkpoint = None;
+        retired.snapshot_source = None;
+        retired.execution_artifacts.clear();
+        retired.last_operation = None;
+        match termination {
+            // A quota termination keeps the record Failed with its failure
+            // evidence, so same-name create still conflicts on the retained
+            // record until an explicit plain delete releases it.
+            Some(failure) => {
+                retired.state = EnvironmentState::Failed;
+                retired.failure = Some(failure);
+            }
+            None => {
+                retired.state = EnvironmentState::Deleted;
+                retired.failure = None;
+            }
+        }
+        self.commit(retired).await
     }
     /// Record ordinary wake demand. Upgrade-aware RPC callers use admission
     /// directly so a read-only migration fence can wait within their deadline.

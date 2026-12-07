@@ -182,6 +182,7 @@ async fn every_creation_path_shares_the_denial() {
         .apply(frame(1, 1, &["/mnt/workspaces"]))
         .unwrap();
     // Embedded Activator (Agent) creation.
+    let spec = contract::create_spec(request("/mnt/workspaces/alice"), &caller()).unwrap();
     denied(
         &service
             .create(
@@ -393,7 +394,7 @@ coordinator_stub![
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     get_environment(GetEnvironmentRequest) -> GetEnvironmentResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
-    retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
 ];
 

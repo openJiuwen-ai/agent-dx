@@ -362,6 +362,112 @@ pub(crate) fn canonical_local_path(path: &str) -> bool {
         && !path.split('/').any(|part| matches!(part, "." | ".."))
 }
 
+const TERMINATION_FIELDS: [&str; 3] = ["reason", "message", "quota"];
+const QUOTA_FIELDS: [&str; 4] = [
+    "host_path",
+    "quota_bytes",
+    "usage_bytes",
+    "sampled_at_unix_millis",
+];
+const MAX_TERMINATION_MESSAGE_BYTES: usize = 256;
+
+/// A quota termination body is administrator-only: it carries quota evidence
+/// the caller read from the workspace, retained verbatim in the failure
+/// record. An empty body keeps the plain delete semantics untouched.
+pub fn delete_termination(
+    body: &Value,
+    caller: &pb::CallerContext,
+) -> Result<Option<pb::Termination>, Status> {
+    let Some(reason) = body.get("reason") else {
+        if body.get("quota").is_some() || body.get("message").is_some() {
+            return Err(Status::invalid_argument("termination requires reason"));
+        }
+        return Ok(None);
+    };
+    if reason.as_str() != Some("WorkspaceQuotaExceeded") {
+        return Err(Status::invalid_argument("unsupported termination reason"));
+    }
+    if !caller.administrator {
+        return Err(Status::permission_denied(
+            "administrator required for quota termination",
+        ));
+    }
+    let Some(object) = body.as_object() else {
+        return Err(Status::invalid_argument("invalid termination body"));
+    };
+    for key in object.keys() {
+        if !TERMINATION_FIELDS.contains(&key.as_str()) {
+            return Err(Status::invalid_argument(format!("unknown field {key}")));
+        }
+    }
+    let message = match body.get("message") {
+        None | Some(Value::Null) => String::new(),
+        Some(message) => {
+            let message = message
+                .as_str()
+                .ok_or_else(|| Status::invalid_argument("invalid termination message"))?;
+            if message.len() > MAX_TERMINATION_MESSAGE_BYTES {
+                return Err(Status::invalid_argument(
+                    "termination message exceeds 256 bytes",
+                ));
+            }
+            message.to_string()
+        }
+    };
+    let quota = body
+        .get("quota")
+        .ok_or_else(|| Status::invalid_argument("quota evidence required"))?;
+    let quota_object = quota
+        .as_object()
+        .ok_or_else(|| Status::invalid_argument("invalid quota evidence"))?;
+    for key in quota_object.keys() {
+        if !QUOTA_FIELDS.contains(&key.as_str()) {
+            return Err(Status::invalid_argument(format!("unknown field {key}")));
+        }
+    }
+    let host_path = quota_object
+        .get("host_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Status::invalid_argument("invalid quota host_path"))?;
+    if !canonical_local_path(host_path) {
+        return Err(Status::invalid_argument(
+            "quota host_path must be a canonical absolute path",
+        ));
+    }
+    let quota_bytes = quota_object
+        .get("quota_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Status::invalid_argument("invalid quota_bytes"))?;
+    let usage_bytes = quota_object
+        .get("usage_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Status::invalid_argument("invalid usage_bytes"))?;
+    if quota_bytes >= 1 << 63 || usage_bytes >= 1 << 63 {
+        return Err(Status::invalid_argument(
+            "quota byte counts exceed the protocol bound",
+        ));
+    }
+    let sampled_at = quota_object
+        .get("sampled_at_unix_millis")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Status::invalid_argument("invalid sampled_at_unix_millis"))?;
+    if sampled_at == 0 {
+        return Err(Status::invalid_argument(
+            "sampled_at_unix_millis must be positive",
+        ));
+    }
+    Ok(Some(pb::Termination {
+        reason: pb::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
+        message,
+        quota: Some(pb::WorkspaceQuota {
+            host_path: host_path.to_string(),
+            quota_bytes,
+            usage_bytes,
+            sampled_at_unix_millis: sampled_at,
+        }),
+    }))
+}
+
 /// A denied host path names one concrete directory. Wildcards, `/`, traversal,
 /// control bytes and empty components are rejected so an entry can only ever
 /// match a canonical Local mount source and cannot widen itself into a rule.

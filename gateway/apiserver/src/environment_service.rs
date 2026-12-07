@@ -171,13 +171,6 @@ impl EnvironmentService {
         &self.host_path_policy
     }
 
-    /// Embedded Activator operations currently executing (see the field
-    /// comment). The shutdown completion criterion reads this.
-    pub fn embedded_operations(&self) -> usize {
-        self.embedded_operations
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
     /// Inspect the caller-visible Environment through the same versioned
     /// ownership directory used by REST lifecycle requests.
     pub async fn inspect(
