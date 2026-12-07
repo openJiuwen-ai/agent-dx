@@ -135,6 +135,29 @@ async fn scoped_v1_migration_rebinds_receiver_and_retires_old_workers() {
         call("tasks/phase2/confirm-retire-v1", source.clone()).await,
         503
     );
+    // The scaler already received the first empty proof. The replacement
+    // session loses its re-ack just as the cloud removal takes effect.
+    source["node_session_id"] = departed.report.session_id.clone().into();
+    departed
+        .backend
+        .inventory_hold_ms
+        .store(300, Ordering::SeqCst);
+    let retry = source.to_string();
+    let reack = tokio::spawn(async move {
+        upgrade_response(address, "POST", "tasks/phase2/prepare-retire-v1", retry).await
+    });
+    timeout(Duration::from_secs(3), async {
+        while rig.session.upgrade_task().await.unwrap().unwrap().nodes["a"].node_session_id
+            != departed.report.session_id
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    departed.task.abort();
+    let _ = (&mut departed.task).await;
+    assert_ne!(reack.await.unwrap().0, 200);
     let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
         channel(&rig.address, Principal::Node("a".into())).await,
     );

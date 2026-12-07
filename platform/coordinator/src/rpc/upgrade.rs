@@ -1391,7 +1391,11 @@ impl CoordinatorRpc {
         }
         let mut nodes = BTreeMap::new();
         for mut item in request.nodes {
-            if item.v1 || item.migration_target || item.retirement_operation_id.is_some() {
+            if item.v1
+                || item.migration_target
+                || item.retirement_operation_id.is_some()
+                || item.retirement_authorized_session_id.is_some()
+            {
                 return Err(Error::Conflict);
             }
             let node = self.upgrade_node(&item.node_id).await?;
@@ -1543,6 +1547,13 @@ impl CoordinatorRpc {
             return Err(Error::Conflict);
         }
         self.require_empty_upgrade_node(task, id).await?;
+        // A prior empty acknowledgement may already have authorized a cloud
+        // removal. Keep it while rechecking a new session on the same Pod.
+        let workflow = if binding.phase == "retirement_ready" {
+            "retirement_ready"
+        } else {
+            "retiring"
+        };
         // A newly enrolled session on the same Pod is still isolated. Obtain a
         // new empty proof and acknowledgement before using it as a retirement fence.
         if binding.node_session_id != inspection.node_session_id {
@@ -1554,11 +1565,14 @@ impl CoordinatorRpc {
                 return Err(Error::Conflict);
             }
             let entry = task.nodes.get_mut(id).ok_or(Error::Conflict)?;
+            if workflow == "retirement_ready" && entry.retirement_authorized_session_id.is_none() {
+                entry.retirement_authorized_session_id = Some(entry.node_session_id.clone());
+            }
             entry
                 .node_session_id
                 .clone_from(&inspection.node_session_id);
             entry.control_revision = inspection.revision;
-            entry.phase = "retiring".into();
+            entry.phase = workflow.into();
             *task = self.save_task(task.clone()).await?;
         }
         let binding = task.nodes.get(id).ok_or(Error::Conflict)?;
@@ -1569,13 +1583,13 @@ impl CoordinatorRpc {
             inspection
         } else {
             let empty = self
-                .control_with_phase(task, id, "quiescing", "retiring", vec![])
+                .control_with_phase(task, id, "quiescing", workflow, vec![])
                 .await?;
             if !empty.strict_empty || empty.unknown {
                 return Err(Error::Unavailable("V1 worker is not strictly empty".into()));
             }
             self.require_empty_upgrade_node(task, id).await?;
-            self.control_with_phase(task, id, "released", "retiring", vec![])
+            self.control_with_phase(task, id, "released", workflow, vec![])
                 .await?
         };
         if released.unknown
@@ -1589,7 +1603,9 @@ impl CoordinatorRpc {
         }
         self.require_empty_upgrade_node(task, id).await?;
         if task.nodes[id].phase != "retirement_ready" {
-            task.nodes.get_mut(id).ok_or(Error::Conflict)?.phase = "retirement_ready".into();
+            let entry = task.nodes.get_mut(id).ok_or(Error::Conflict)?;
+            entry.retirement_authorized_session_id = Some(entry.node_session_id.clone());
+            entry.phase = "retirement_ready".into();
             *task = self.save_task(task.clone()).await?;
         }
         Ok(())
@@ -1635,6 +1651,11 @@ impl CoordinatorRpc {
         state
             .retired_sessions
             .insert((id.clone(), r.node_session_id.clone()));
+        if let Some(authorized) = &binding.retirement_authorized_session_id {
+            state
+                .retired_sessions
+                .insert((id.clone(), authorized.clone()));
+        }
         self.publish_upgrade_scheduling(&mut state, id, node)?;
         *task = confirmed;
         Ok(())
@@ -2281,22 +2302,31 @@ impl CoordinatorRpc {
         })
     }
 
-    fn defer_unsupported_migration<'a>(
+    fn defer_running_migration<'a>(
         &'a self,
         task: &'a mut UpgradeTask,
         operation_id: &'a str,
         op: &'a UpgradeOperation,
         source: &'a StoredNode,
         previous: &'a adx_core::Assignment,
+        expected_revision: Option<u64>,
     ) -> RpcFuture<'a, Value> {
         Box::pin(async move {
-            // A typed rejection can settle without a stopped runtime only
-            // after proving that the original execution remains published.
+            // A rejected or superseded Pause requires positive proof that the
+            // original execution remains published and no capture is pending.
             let current = self.upgrade_session().await.get(&op.environment_id).await?;
             if current.assignment != *previous {
                 return Err(Error::Conflict);
             }
             let running = current.result.as_ref().ok_or(Error::Conflict)?;
+            if expected_revision.is_some_and(|revision| revision != running.revision)
+                || running
+                    .observation
+                    .as_ref()
+                    .is_some_and(|observation| observation.intent.is_some())
+            {
+                return Err(Error::Conflict);
+            }
             self.require_rebound_source_adoption(task, source, &current)
                 .await?;
             self.begin_migration_deferral(task, operation_id, Some(running))
@@ -2854,6 +2884,32 @@ impl CoordinatorRpc {
                 if stored.assignment.generation != op.source_generation {
                     return Err(Error::Conflict);
                 }
+                // A completed user mutation invalidates the old Pause revision.
+                // Settle only on the same generation and exact live record.
+                if scoped
+                    && source.state == EnvironmentState::Running
+                    && source.revision > op.source_revision
+                    && source.last_operation.as_ref().is_some_and(|receipt| {
+                        matches!(
+                            receipt.kind,
+                            adx_core::LifecycleKind::Network
+                                | adx_core::LifecycleKind::Reload
+                                | adx_core::LifecycleKind::Snapshot
+                        ) && !receipt.id.starts_with("task:")
+                            && receipt.expected_revision >= op.source_revision
+                    })
+                {
+                    return self
+                        .defer_running_migration(
+                            &mut task,
+                            &r.operation_id,
+                            &op,
+                            &source_node,
+                            &stored.assignment,
+                            Some(source.revision),
+                        )
+                        .await;
+                }
                 if source.state == EnvironmentState::Running {
                     let paused = self
                         .checked_node(&source_node, "")
@@ -2879,12 +2935,13 @@ impl CoordinatorRpc {
                             adx_core::UnsupportedCapability::CheckpointRestore,
                         )) if scoped => {
                             return self
-                                .defer_unsupported_migration(
+                                .defer_running_migration(
                                     &mut task,
                                     &r.operation_id,
                                     &op,
                                     &source_node,
                                     &stored.assignment,
+                                    None,
                                 )
                                 .await;
                         }

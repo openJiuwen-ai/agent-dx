@@ -177,9 +177,10 @@ receive migrations with `migration_target:true`. Both roles stop accepting new
 Sandbox placements. Start a migration from a source with an explicit compatible
 receiver, expected source generation and expected source revision. If
 capacity is lost before ownership transfers, the Coordinator settles the
-attempt on the source. A user Pause that wins the race stays paused, and an
-explicit checkpoint capability rejection leaves a confirmed Running execution
-in place. Use the task's Deferred receipt to resume draining.
+attempt on the source. A user Pause that wins the race stays paused. A completed
+user operation that supersedes the Pause revision or an explicit checkpoint
+capability rejection leaves a confirmed Running execution in place. Use the
+task's Deferred receipt to resume draining.
 If adxlet restarts in the same Pod, use `rebind-session` with the current
 isolated session, then wait for reconciliation before retrying the same move.
 The new session can adopt only the generations it owns in the durable catalog.
@@ -187,8 +188,11 @@ The new session can adopt only the generations it owns in the durable catalog.
 Before asking the scaling controller to remove an old worker, call
 `prepare-retire-v1` with its bound Pod and session. Wait for
 `retirement_ready`, which records strict empty evidence and a local release
-acknowledgement. The Coordinator keeps scheduling paused. After the scaling
-controller confirms removal, replay the same retirement operation ID with
+acknowledgement. The Coordinator keeps scheduling paused. A same-Pod session
+restart preserves the previous authorization for a removal already submitted.
+Before submitting a new removal, check that the current session acknowledges
+release and remains empty. After the scaling controller confirms removal,
+replay the same retirement operation ID with
 `confirm-retire-v1` and the saved binding. The Coordinator records `retired`
 after the session goes offline. Complete the original task once every enrolled
 old worker is retired and every new worker is verified.

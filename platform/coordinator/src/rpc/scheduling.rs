@@ -351,7 +351,9 @@ impl CoordinatorRpc {
                 devices: Vec::new(),
             };
             let reservation = state.staged_reservation(assignment.clone())?;
-            if reservation.previous.as_deref() != Some(stored) || reservation.spec != stored.spec {
+            // The claim spec is stable, but a user update can change the
+            // catalog spec. Commit and capacity use the fenced catalog record.
+            if reservation.previous.as_deref() != Some(stored) {
                 return Err(Error::Conflict);
             }
             state

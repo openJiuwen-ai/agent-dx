@@ -341,29 +341,7 @@ async fn scoped_v1_deferral_preserves_user_pause_and_unsupported_runtime() {
         )
         .await;
         if user_pause {
-            // Persist the intent before delivering the migration RPC to adxlet.
-            let mut task = rig.session.upgrade_task().await.unwrap().unwrap();
-            let revision = task.revision;
-            task.operations.insert(
-                "move".into(),
-                adx_coordinator::storage::UpgradeOperation {
-                    environment_id: "sleep".into(),
-                    source_node_id: "a".into(),
-                    target_node_id: "b".into(),
-                    automatic_target: false,
-                    source_generation: assignment.generation,
-                    source_revision: running.revision,
-                    source_stopped_revision: None,
-                    source_session_id: rig.source.report.session_id.clone(),
-                    target_session_id: rig.target.report.session_id.clone(),
-                    was_running: true,
-                    phase: "Prepared".into(),
-                },
-            );
-            rig.session
-                .save_upgrade(task, Some(revision))
-                .await
-                .unwrap();
+            save_prepared_v1_move(&rig, assignment.generation, running.revision).await;
             pb::node_service_client::NodeServiceClient::new(
                 channel(&rig.source.report.node_address, Principal::ApiServer).await,
             )
@@ -404,6 +382,85 @@ async fn scoped_v1_deferral_preserves_user_pause_and_unsupported_runtime() {
         assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
         server.abort();
     }
+}
+
+async fn save_prepared_v1_move(rig: &Rig, generation: u64, source_revision: u64) {
+    // Persist the intent before delivering the migration RPC to adxlet.
+    let mut task = rig.session.upgrade_task().await.unwrap().unwrap();
+    let revision = task.revision;
+    task.operations.insert(
+        "move".into(),
+        adx_coordinator::storage::UpgradeOperation {
+            environment_id: "sleep".into(),
+            source_node_id: "a".into(),
+            target_node_id: "b".into(),
+            automatic_target: false,
+            source_generation: generation,
+            source_revision,
+            source_stopped_revision: None,
+            source_session_id: rig.source.report.session_id.clone(),
+            target_session_id: rig.target.report.session_id.clone(),
+            was_running: true,
+            phase: "Prepared".into(),
+        },
+    );
+    rig.session
+        .save_upgrade(task, Some(revision))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_defers_prepared_pause_superseded_by_user_network_policy() {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let assignment = running.assignment.unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) =
+        prepare_scoped_v1_migration(&rig, assignment.generation, running.revision, period).await;
+    save_prepared_v1_move(&rig, assignment.generation, running.revision).await;
+    pb::node_service_client::NodeServiceClient::new(
+        channel(&rig.source.report.node_address, Principal::ApiServer).await,
+    )
+    .update_network_policy(pb::UpdateNetworkPolicyRequest {
+        assignment: Some(assignment.clone()),
+        caller: caller(),
+        operation_id: "user-network-policy".into(),
+        expected_revision: running.revision,
+        network: Some(adx_core::execution::NetworkPolicy::default().into()),
+    })
+    .await
+    .unwrap();
+    let changed = rig.session.get("sleep").await.unwrap();
+    let record = changed.result.as_ref().unwrap();
+    assert!(record.revision > running.revision);
+    assert_eq!(record.state, adx_core::EnvironmentState::Running);
+
+    let deferred = post_upgrade(address, MIGRATE_PATH, migrate.clone()).await;
+    assert_eq!(deferred["outcome"], "deferred");
+    assert_eq!(
+        post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
+        deferred
+    );
+    assert_eq!(rig.session.get("sleep").await.unwrap(), changed);
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+
+    migrate["operation_id"] = "move-after-network-policy".into();
+    migrate["expected_source_revision"] = record.revision.into();
+    retry_after_capacity(&mut rig, address, migrate, period).await;
+    let transferred = rig.session.get("sleep").await.unwrap();
+    assert_eq!(
+        transferred.spec.execution.network,
+        changed.spec.execution.network
+    );
+    assert_eq!(
+        transferred.result.unwrap().state,
+        adx_core::EnvironmentState::Running
+    );
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 #[tokio::test]

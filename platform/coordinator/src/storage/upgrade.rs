@@ -11,6 +11,8 @@ pub struct UpgradeNode {
     pub migration_target: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retirement_operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement_authorized_session_id: Option<String>,
     pub pod_uid: String,
     pub original_pod_uid: String,
     pub original_session_id: String,
@@ -483,7 +485,14 @@ impl Session {
             if retiring {
                 // A process can restart while the executor removes the worker.
                 // Keep the receipt bound to the prior session and fence both.
-                for session in [binding.node_session_id.as_str(), current_session] {
+                for session in [
+                    binding.retirement_authorized_session_id.as_deref(),
+                    Some(binding.node_session_id.as_str()),
+                    Some(current_session),
+                ]
+                .into_iter()
+                .flatten()
+                {
                     cmd.arg(node_retirement::departure_field(id, session))
                         .arg(encode(&(id, session))?);
                 }
@@ -626,7 +635,7 @@ impl Session {
                         .await?;
                     let source: StoredEnvironment =
                         decode(value.as_deref().ok_or(Error::Conflict)?)?;
-                    let unsupported_running = !task.source_daemonset_uid.is_empty()
+                    let original_running = !task.source_daemonset_uid.is_empty()
                         && operation.was_running
                         && operation.source_stopped_revision.is_none()
                         && deferred_result.is_some_and(|record| {
@@ -654,7 +663,7 @@ impl Session {
                         || source.recovery.as_ref().is_some_and(|r| r.pending)
                         || token.as_deref() != Some(source_session.as_str())
                         || starts_deferral
-                            && !unsupported_running
+                            && !original_running
                             && source.result.as_ref().is_none_or(|r| {
                                 r.state != EnvironmentState::Paused
                                     || r.resources_held
