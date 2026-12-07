@@ -10,21 +10,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import http.client
 import json
 import os
 import platform
 import shutil
-import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-META_IP = "127.0.0.1"
-NODE_A_IP = "127.0.0.2"
-NODE_B_IP = "127.0.0.3"
+META_IP = "10.203.0.30"
+NODE_A_IP = "10.203.0.40"
+NODE_B_IP = "10.203.0.41"
+BRIDGE_IP = "10.203.0.1"
 META_GRPC = 26400
 META_REST = 26401
 NODE_GRPC = 26500
@@ -36,6 +35,135 @@ WORKLOAD_GID = 501
 
 class PreflightError(RuntimeError):
     pass
+
+
+def _executable(name: str) -> str:
+    path = shutil.which(name)
+    if path is None:
+        raise PreflightError(f"required executable not found: {name}")
+    return path
+
+
+def node_id_for_ip(ip: str) -> str:
+    return "node-" + ip.replace(".", "-")
+
+
+def cluster_nodes_toml(ips: list[str]) -> str:
+    return "cluster_nodes = [" + ", ".join(json.dumps(ip) for ip in ips) + "]"
+
+
+def replace_cluster_nodes(text: str, ips: list[str]) -> str:
+    replacement = cluster_nodes_toml(ips)
+    return "\n".join(
+        replacement if line.startswith("cluster_nodes =") else line
+        for line in text.splitlines()
+    ) + "\n"
+
+
+class TestNetwork:
+    """Put each local test process behind a distinct non-loopback source IP."""
+
+    def __init__(self) -> None:
+        suffix = f"{os.getpid()}"
+        self.bridge = f"afb{suffix[-8:]}"
+        self.interface_prefix = f"avh{suffix[-6:]}"
+        self.namespace_prefix = f"afn{suffix}"
+        self.nodes: dict[str, tuple[str, str]] = {}
+
+    @staticmethod
+    def run(*args: object) -> None:
+        subprocess.run([str(arg) for arg in args], check=True, capture_output=True)
+
+    def setup(self) -> None:
+        self.run(_executable("ip"), "link", "add", self.bridge, "type", "bridge")
+        self.run(_executable("ip"), "addr", "add", f"{BRIDGE_IP}/24", "dev", self.bridge)
+        self.run(_executable("ip"), "link", "set", self.bridge, "up")
+        self.run(
+            _executable("iptables"),
+            "-w",
+            "5",
+            "-I",
+            "FORWARD",
+            "1",
+            "-i",
+            self.bridge,
+            "-o",
+            self.bridge,
+            "-j",
+            "ACCEPT",
+        )
+        try:
+            self.add("meta", META_IP)
+            self.add("node-a", NODE_A_IP)
+            self.add("node-b", NODE_B_IP)
+        except Exception:
+            self.cleanup()
+            raise
+
+    def add(self, name: str, address: str) -> str:
+        namespace = f"{self.namespace_prefix}{name.replace('-', '')}"
+        host_interface = f"{self.interface_prefix}{len(self.nodes)}"
+        ip = _executable("ip")
+        self.run(ip, "netns", "add", namespace)
+        self.run(ip, "link", "add", host_interface, "type", "veth", "peer", "name", "eth0", "netns", namespace)
+        self.run(ip, "link", "set", host_interface, "master", self.bridge)
+        self.run(ip, "link", "set", host_interface, "up")
+        self.run(ip, "netns", "exec", namespace, ip, "link", "set", "lo", "up")
+        self.run(ip, "netns", "exec", namespace, ip, "addr", "add", f"{address}/24", "dev", "eth0")
+        self.run(ip, "netns", "exec", namespace, ip, "link", "set", "eth0", "up")
+        self.nodes[name] = (namespace, address)
+        return namespace
+
+    def wrap(self, name: str, argv: list[object]) -> list[str]:
+        namespace, _ = self.nodes[name]
+        return [_executable("nsenter"), f"--net=/var/run/netns/{namespace}", "--", *(str(item) for item in argv)]
+
+    def http(self, name: str, port: int, path: str, timeout: float = 2) -> tuple[int, str]:
+        namespace, _ = self.nodes[name]
+        result = subprocess.run(
+            [
+                _executable("nsenter"),
+                f"--net=/var/run/netns/{namespace}",
+                "--",
+                _executable("curl"),
+                "-sS",
+                "--max-time",
+                str(timeout),
+                "-w",
+                "\n%{http_code}",
+                f"http://127.0.0.1:{port}{path}",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode:
+            raise OSError(result.stderr.strip())
+        body, _, status = result.stdout.rpartition("\n")
+        return int(status), body
+
+    def cleanup(self) -> None:
+        for namespace, _ in reversed(self.nodes.values()):
+            subprocess.run([_executable("ip"), "netns", "del", namespace], check=False, capture_output=True)
+        self.nodes.clear()
+        subprocess.run(
+            [
+                _executable("iptables"),
+                "-w",
+                "5",
+                "-D",
+                "FORWARD",
+                "-i",
+                self.bridge,
+                "-o",
+                self.bridge,
+                "-j",
+                "ACCEPT",
+            ],
+            check=False,
+            capture_output=True,
+        )
+        subprocess.run([_executable("ip"), "link", "del", self.bridge], check=False, capture_output=True)
 
 
 def require_fresh_linux_root(work_root: Path) -> None:
@@ -71,6 +199,7 @@ class Scenario:
         self.receipts: list[dict] = []
         self.processes: dict[str, subprocess.Popen[bytes]] = {}
         self.logs = []
+        self.network = TestNetwork()
 
     def check(self, name: str, condition: bool, detail: object | None = None) -> None:
         self.checks.append({"name": name, "passed": bool(condition), "detail": detail})
@@ -115,7 +244,17 @@ class Scenario:
         )
         free = shutil.disk_usage(self.root.parent).free
         self.check("work root parent has at least 1GiB free", free >= 1024**3, {"free_bytes": free})
-        required_tools = ["bash", "python3", "openssl", "findmnt", "fusermount3"]
+        required_tools = [
+            "bash",
+            "python3",
+            "openssl",
+            "findmnt",
+            "fusermount3",
+            "ip",
+            "nsenter",
+            "iptables",
+            "curl",
+        ]
         self.check(
             "host tools",
             all(shutil.which(tool) for tool in required_tools),
@@ -124,16 +263,7 @@ class Scenario:
         for name in ["afs-meta", "afs-node"]:
             exe = self.binary_dir / name
             self.check(f"{name} executable", exe.is_file() and os.access(exe, os.X_OK), str(exe))
-        for address, port in [
-            (META_IP, META_GRPC),
-            (META_IP, META_REST),
-            (NODE_A_IP, NODE_GRPC),
-            (NODE_A_IP, NODE_REST),
-            (NODE_B_IP, NODE_GRPC),
-            (NODE_B_IP, NODE_REST),
-        ]:
-            with socket.socket() as sock:
-                sock.bind((address, port))
+        self.network.setup()
 
     def write_identity(self) -> None:
         source_files = [
@@ -185,15 +315,11 @@ class Scenario:
     def generate_tls(self) -> None:
         tls = self.root / "tls"
         tls.mkdir(parents=True)
-        sans = (
-            f"DNS:afs-meta,DNS:meta,IP:"
-            f"{META_IP}"
-            f",DNS:node-a,IP:"
-            f"{NODE_A_IP}"
-            f",DNS:node-b,IP:"
-            f"{NODE_B_IP}"
-            f",DNS:127.0.0.1,IP:127.0.0.1"
-        )
+        identities = {
+            "meta": ("afs-meta", META_IP),
+            "node-a": ("node-a", NODE_A_IP),
+            "node-b": ("node-b", NODE_B_IP),
+        }
         self.command(["openssl", "genrsa", "-out", tls / "ca-key.pem", "2048"], check_name="generate CA key")
         self.command(
             [
@@ -216,7 +342,7 @@ class Scenario:
         )
         os.chmod(tls / "ca-key.pem", 0o600)
         os.chmod(tls / "ca.pem", 0o644)
-        for name, cn in [("meta", "afs-meta"), ("node-a", "node-a"), ("node-b", "node-b")]:
+        for name, (cn, address) in identities.items():
             self.command(
                 ["openssl", "genrsa", "-out", tls / f"{name}-key.pem", "2048"], check_name=f"generate {name} key"
             )
@@ -235,7 +361,7 @@ class Scenario:
                 check_name=f"generate {name} csr",
             )
             (tls / f"{name}.ext").write_text(
-                f"subjectAltName = {sans}\nextendedKeyUsage = serverAuth,clientAuth\n", encoding="utf-8"
+                f"subjectAltName = IP:{address}\nextendedKeyUsage = serverAuth,clientAuth\n", encoding="utf-8"
             )
             self.command(
                 [
@@ -271,19 +397,20 @@ class Scenario:
     def write_configs(self) -> None:
         etc = self.root / "etc"
         tls = self.root / "tls"
+        cluster_nodes = cluster_nodes_toml([META_IP, NODE_A_IP, NODE_B_IP])
         for name in ["meta", "node-a", "node-b"]:
             (self.root / name / "state").mkdir(parents=True)
             (self.root / name / "run").mkdir(parents=True)
             (self.root / name / "mount" / "ownerfs").mkdir(parents=True)
-        trusted = f'{{ node-a = "{tls / "node-a.pem"}", node-b = "{tls / "node-b.pem"}" }}'
         etc.mkdir()
         (etc / "meta.toml").write_text(
-            f'''id = "meta-ctl"
+            f'''id = "{node_id_for_ip(META_IP)}"
+{cluster_nodes}
 fs = "all"
 meta_store = "local-file"
 data_dir = "{self.root / "meta/state"}"
 grpc_listen = "{META_IP}:{META_GRPC}"
-rest_listen = "{META_IP}:{META_REST}"
+rest_listen = "127.0.0.1:{META_REST}"
 log_level = "warn"
 trace_enabled = false
 dfs_desired_copies = 1
@@ -295,18 +422,19 @@ dfs_local_copy = "required"
 tls_ca_certificate = "{tls / "ca.pem"}"
 tls_identity_certificate = "{tls / "meta.pem"}"
 tls_identity_private_key = "{tls / "meta-key.pem"}"
-tls_server_name = "afs-meta"
-trusted_node_certs = {trusted}
+auth_mode = "mtls"
+tls_encryption_enabled = true
 ''',
             encoding="utf-8",
         )
         for node, ip in [("node-a", NODE_A_IP), ("node-b", NODE_B_IP)]:
             (etc / f"{node}.toml").write_text(
-                f'''id = "{node}"
+                f'''id = "{node_id_for_ip(ip)}"
+{cluster_nodes}
 fs = "ownerfs"
 meta_endpoint = "https://{META_IP}:{META_GRPC}"
 grpc_listen = "{ip}:{NODE_GRPC}"
-rest_listen = "{ip}:{NODE_REST}"
+rest_listen = "127.0.0.1:{NODE_REST}"
 advertise_endpoint = "https://{ip}:{NODE_GRPC}"
 data_dir = "{self.root / node / "state"}"
 uds_path = "{self.root / node / "run/node.sock"}"
@@ -318,8 +446,8 @@ trace_enabled = false
 tls_ca_certificate = "{tls / "ca.pem"}"
 tls_identity_certificate = "{tls / f"{node}.pem"}"
 tls_identity_private_key = "{tls / f"{node}-key.pem"}"
-tls_server_name = "afs-meta"
-trusted_node_certs = {trusted}
+auth_mode = "mtls"
+tls_encryption_enabled = true
 ''',
                 encoding="utf-8",
             )
@@ -355,12 +483,13 @@ workspace = "{WORKSPACE}"
         log = open(self.root / f"{name}-{len(self.receipts)}.log", "ab")
         self.logs.append(log)
         proc = subprocess.Popen(
-            [str(self.binary_dir / f"afs-{role}"), "--config", str(cfg)], stdout=log, stderr=log, start_new_session=True
+            self.network.wrap(name, [self.binary_dir / f"afs-{role}", "--config", cfg]),
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
         )
         self.processes[name] = proc
-        ip, port = {"meta": (META_IP, META_REST), "node-a": (NODE_A_IP, NODE_REST), "node-b": (NODE_B_IP, NODE_REST)}[
-            name
-        ]
+        port = {"meta": META_REST, "node-a": NODE_REST, "node-b": NODE_REST}[name]
         deadline = time.monotonic() + 30
         last_error = None
         while time.monotonic() < deadline:
@@ -374,12 +503,8 @@ workspace = "{WORKSPACE}"
                     )
                 )
             try:
-                conn = http.client.HTTPConnection(ip, port, timeout=1)
-                conn.request("GET", "/health")
-                response = conn.getresponse()
-                body = response.read().decode("utf-8", errors="replace")
-                conn.close()
-                ready, detail = health_ready(response.status, body)
+                status, body = self.network.http(name, port, "/health", timeout=1)
+                ready, detail = health_ready(status, body)
                 if ready:
                     self.check(f"{name} healthy", True, {"pid": proc.pid, "health": detail})
                     return
@@ -390,17 +515,9 @@ workspace = "{WORKSPACE}"
         raise AssertionError((name, "not healthy", last_error))
 
     def health(self, name: str) -> dict:
-        ip, port = {
-            "meta": (META_IP, META_REST),
-            "node-a": (NODE_A_IP, NODE_REST),
-            "node-b": (NODE_B_IP, NODE_REST),
-        }[name]
-        conn = http.client.HTTPConnection(ip, port, timeout=2)
-        conn.request("GET", "/health")
-        response = conn.getresponse()
-        body = response.read().decode("utf-8", errors="replace")
-        conn.close()
-        ready, detail = health_ready(response.status, body)
+        port = {"meta": META_REST, "node-a": NODE_REST, "node-b": NODE_REST}[name]
+        status, body = self.network.http(name, port, "/health")
+        ready, detail = health_ready(status, body)
         self.check(f"{name} health snapshot ready", ready, detail)
         return detail["body"]
 
@@ -670,6 +787,7 @@ workspace = "{WORKSPACE}"
                         print(f"cleanup retained {name}: {exc!r}", file=sys.stderr, flush=True)
             for log in self.logs:
                 log.close()
+            self.network.cleanup()
 
 
 def parse_args() -> argparse.Namespace:
@@ -692,7 +810,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     scenario = Scenario(args.repo.resolve(), args.binary_dir.resolve(), args.work_root.resolve(), args.keep_going)
-    scenario.run()
+    try:
+        scenario.run()
+    finally:
+        scenario.network.cleanup()
     print(scenario.root / "result.json")
     return 0
 

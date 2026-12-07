@@ -178,6 +178,24 @@ class ClusterConfigTests(unittest.TestCase):
             self.assertIn("max_rpcs = 16", (Path(d) / "config-B.toml").read_text())
             self.assertNotIn("max_rpcs", (Path(d) / "config-A.toml").read_text())
 
+    def test_configs_use_ip_derived_identity_and_cluster_nodes(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            c = self.cluster(d, {})
+            c.write_configs()
+            for role, address in (("M", "10.0.0.10"), ("A", "10.0.0.11"), ("B", "10.0.0.12")):
+                text = (Path(d) / f"config-{role}.toml").read_text()
+                self.assertIn(f'id = "node-{address.replace(".", "-")}"', text)
+                self.assertIn(
+                    'cluster_nodes = ["10.0.0.10", "10.0.0.11", "10.0.0.12"]',
+                    text,
+                )
+                self.assertIn('auth_mode = "mtls"', text)
+                self.assertIn("tls_encryption_enabled = true", text)
+                self.assertNotIn("tls_server_name", text)
+                self.assertNotIn("trusted_node_certs", text)
+
     def test_override_missing_from_effective_configuration_fails(self):
         import tempfile
 

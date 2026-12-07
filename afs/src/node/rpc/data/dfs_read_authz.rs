@@ -1,5 +1,7 @@
 //! Authorizing inbound DFS peer reads.
 
+use std::collections::HashMap;
+
 use super::*;
 
 /// Verifies grant authenticity, caller epoch, namespace/version/layout membership

@@ -1278,22 +1278,22 @@ all-saturation admission.
 
 ## Unified internal transport encryption
 
-`tls_encryption_enabled` is a top-level Node and Meta boolean, default `false`,
-with the usual defaults < TOML < explicit CLI precedence. It applies uniformly
-to AFS internal TCP/gRPC: registration and heartbeat, filesystem Meta authority,
-node read/write, replica transfer and the Node control services
-(`NodeControl`, `OwnerControl`, `DfsOwnerControl`). It does not introduce TLS to
-UDS, RDMA, REST or external object-store HTTPS.
+`auth_mode` defaults to `mtls` and accepts `plain` or `mtls`. Plain must be
+selected explicitly. `tls_encryption_enabled` defaults to `true` under mTLS and
+`false` under Plain, and applies uniformly to AFS internal TCP/gRPC: registration
+and heartbeat, filesystem Meta authority, node read/write, replica transfer and
+the Node control services (`NodeControl`, `OwnerControl`, `DfsOwnerControl`). It
+does not introduce TLS to UDS, RDMA, REST or external object-store HTTPS.
 
-With all four existing `tls_*` identity fields configured, both values require
-real mutual certificate authentication and preserve `trusted_node_certs`
-DER-to-node binding. `false` performs that handshake and an authenticated AFS1
-mode agreement, then switches HTTP/2 to plaintext after an ACK/GO barrier.
-`true` retains standard TLS for the full connection. Missing/invalid certificates
-never fall back to unauthenticated traffic. Legacy no-identity local/diagnostic
-fixtures remain a separate `TlsConfig::Disabled` mode; existing authority startup
-checks still reject it where node identity is required. Setting encryption=true
-without identity is a configuration error.
+Three modes are supported. `auth_mode="plain"` forbids certificate paths,
+requires `tls_encryption_enabled=false`, uses plain TCP and binds Node identity
+from `cluster_nodes` and the actual peer IP. `auth_mode="mtls"` requires all three
+certificate paths; `false` performs mutual certificate authentication before
+switching HTTP/2 to plaintext, and `true` retains TLS for the full connection.
+Missing certificates under the default mTLS mode and conflicting modes always
+fail. `TlsConfig::Disabled` remains the
+transport-level no-identity test mode and cannot be selected by a configuration
+file.
 
 Production TCP listeners and clients share `afs-transport::SecurityManager`;
 handlers obtain identity only through the common connection extractor. Read
@@ -1303,9 +1303,10 @@ contexts retain only a Weak reference. Reconnection re-establishes identity and
 existing file authority instead of inheriting an old connection.
 
 All peers must use compatible mode settings. There is no automatic plaintext
-fallback. Restart processes to change mode. During rolling upgrades or when using
-standard TLS-only tools such as grpcurl, explicitly set encryption=true on all
-participants. Old clients/servers do not understand authenticated-only AFS1.
+fallback. AFS does not support rolling upgrades or mixed protocol versions.
+Stop the whole cluster and restart all Meta and Node processes to change mode.
+External TLS-only clients such as grpcurl must connect to nodes with
+encryption=true. Old clients and servers do not understand authenticated-only AFS1.
 
 Encryption=false permits observation and active modification of subsequent
 request headers, control/Meta messages and file bodies. The initial certificate
@@ -1317,7 +1318,8 @@ enable encryption when that assumption does not hold.
 `afs.transport.authenticated` records actual `encryption_enabled`, remote socket
 and peer leaf DER hash once per accepted connection; rejection is logged as
 `afs.transport.rejected`. Handshakes are bounded (32 concurrently, 5s each).
-Component tests cover two modes, real certificate identity, body transfer,
+Component tests cover all three identity modes, real certificate identity, plain peer-IP identity,
+certificate-mode body transfer,
 mode mismatch, open authorization reuse and progress past a slow handshake.
 Runtime qualification and performance remain separate evidence: the earlier
 peer-only 60/84 experiment is not a performance result for this unified code.

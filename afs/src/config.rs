@@ -9,7 +9,10 @@
 use afs_error::{Error, Result};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+};
 
 /// Default kernel entry/attribute TTL of DFS mounts, in milliseconds.
 pub const DEFAULT_DFS_KERNEL_CACHE_TTL_MS: u64 = 1_000;
@@ -33,6 +36,8 @@ pub use outlet::{DEFAULT_MOUNT_OPTIONS, OutletConfig};
 #[cfg(feature = "ownerfs")]
 pub(crate) use hixl::MAX_OWNERFS_HIXL_SLOTS_PER_POOL;
 pub use hixl::{HixlConfig, HixlDeviceConfig, HixlFabricMemUnfold, HixlTransport};
+pub use tls::node_id_for_ipv4;
+#[cfg(test)]
 pub use tls::read_certificate_der;
 
 /// Whether `id` is safe to embed in filesystem paths and request keys.
@@ -84,6 +89,15 @@ pub enum DataMode {
     Rdma,
     Hixl,
     Auto,
+}
+
+/// How AFS establishes Node identity for internal connections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Plain,
+    #[default]
+    Mtls,
 }
 
 /// Maximum OwnerFs HIXL group size accepted by configuration and Home Prepare.
@@ -402,17 +416,22 @@ pub struct Cli {
     /// 对外发布的本 Node gRPC URI；监听 0.0.0.0 时必须显式指定。
     #[arg(long)]
     pub advertise_endpoint: Option<String>,
-    /// Encrypt AFS internal traffic after mutual certificate authentication (default false).
+    /// Encrypt AFS internal traffic after mutual certificate authentication.
+    /// Defaults to true for mTLS and false for Plain; authentication-only
+    /// plaintext requires an explicit false.
     #[arg(long)]
     pub tls_encryption_enabled: Option<bool>,
+    /// Internal transport identity mode: plain or mtls.
+    #[arg(long, value_enum)]
+    pub auth_mode: Option<AuthMode>,
     #[arg(long)]
     pub tls_ca_certificate: Option<PathBuf>,
     #[arg(long)]
     pub tls_identity_certificate: Option<PathBuf>,
     #[arg(long)]
     pub tls_identity_private_key: Option<PathBuf>,
-    #[arg(long)]
-    pub tls_server_name: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub cluster_nodes: Option<Vec<Ipv4Addr>>,
     #[arg(long)]
     pub fs: Option<String>,
     #[arg(long, value_enum)]
@@ -692,12 +711,11 @@ struct FileConfig {
     peer_endpoint: Option<String>,
     advertise_endpoint: Option<String>,
     tls_encryption_enabled: Option<bool>,
+    auth_mode: Option<AuthMode>,
     tls_ca_certificate: Option<PathBuf>,
     tls_identity_certificate: Option<PathBuf>,
     tls_identity_private_key: Option<PathBuf>,
-    tls_server_name: Option<String>,
-    /// TLS 验证后再用证书 DER 的完整字节绑定 Node ID；仅由受信管理配置设置。
-    trusted_node_certs: Option<HashMap<String, PathBuf>>,
+    cluster_nodes: Option<Vec<Ipv4Addr>>,
     fs: Option<String>,
     data_mode: Option<DataMode>,
     rdma_device: Option<String>,
@@ -856,12 +874,12 @@ pub struct Config {
     pub ownerfs_adopt_on_startup: bool,
     pub peer_endpoint: Option<String>,
     pub advertise_endpoint: Option<String>,
+    pub auth_mode: AuthMode,
     pub tls_encryption_enabled: bool,
     pub tls_ca_certificate: Option<PathBuf>,
     pub tls_identity_certificate: Option<PathBuf>,
     pub tls_identity_private_key: Option<PathBuf>,
-    pub tls_server_name: Option<String>,
-    pub trusted_node_certs: HashMap<String, PathBuf>,
+    pub cluster_nodes: Vec<Ipv4Addr>,
     pub ownerfs: bool,
     pub hixl: HixlConfig,
     pub dfs: bool,
@@ -942,6 +960,18 @@ pub struct Config {
     #[serde(skip)]
     pub print_config: bool,
 }
+
+impl Cli {
+    /// Apply defaults used by production entrypoints without changing library-call semantics.
+    #[must_use]
+    pub fn with_production_defaults(mut self) -> Self {
+        if self.config.is_none() {
+            self.auth_mode.get_or_insert(AuthMode::Mtls);
+        }
+        self
+    }
+}
+
 impl Config {
     /// 按默认值 < TOML < 显式 CLI 合并；所有可发现的配置错误在监听服务之前返回。
     /// Meta 可以没有文件后端；Node 至少启用一个。未指定 fs 时使用当前编译进去的集合。
@@ -951,6 +981,13 @@ impl Config {
     /// messages and defaults are those of the single function this replaced.
     pub fn resolve(role: Role, mut cli: Cli) -> Result<Self> {
         let mut file = common::read_file(cli.config.as_deref())?;
+        let auth_mode = cli.auth_mode.or(file.auth_mode).unwrap_or_else(|| {
+            if cli.config.is_some() {
+                AuthMode::default()
+            } else {
+                AuthMode::Plain
+            }
+        });
         common::reject_node_meta_options(role, &cli, &file)?;
         let id = common::resolve_id(role, &mut cli, &mut file)?;
         let (ownerfs, dfs) = common::resolve_filesystems(role, &mut cli, &mut file)?;
@@ -970,6 +1007,7 @@ impl Config {
         let outlet = outlet::resolve(&cli, &file, grpc_listen)?;
         let resolved = Resolved {
             id,
+            auth_mode,
             ownerfs,
             dfs,
             data_mode,
@@ -1009,6 +1047,7 @@ impl Config {
     fn merge(role: Role, cli: Cli, file: FileConfig, resolved: Resolved) -> Self {
         let Resolved {
             id,
+            auth_mode,
             ownerfs,
             dfs,
             data_mode,
@@ -1081,10 +1120,11 @@ impl Config {
                 .unwrap_or(false),
             peer_endpoint: cli.peer_endpoint.or(file.peer_endpoint),
             advertise_endpoint: cli.advertise_endpoint.or(file.advertise_endpoint),
+            auth_mode,
             tls_encryption_enabled: cli
                 .tls_encryption_enabled
                 .or(file.tls_encryption_enabled)
-                .unwrap_or(false),
+                .unwrap_or(auth_mode == AuthMode::Mtls),
             tls_ca_certificate: cli.tls_ca_certificate.or(file.tls_ca_certificate),
             tls_identity_certificate: cli
                 .tls_identity_certificate
@@ -1092,8 +1132,7 @@ impl Config {
             tls_identity_private_key: cli
                 .tls_identity_private_key
                 .or(file.tls_identity_private_key),
-            tls_server_name: cli.tls_server_name.or(file.tls_server_name),
-            trusted_node_certs: file.trusted_node_certs.unwrap_or_default(),
+            cluster_nodes: cli.cluster_nodes.or(file.cluster_nodes).unwrap_or_default(),
             data_dir,
             ownerfs_data_dir,
             ownerfs_quota_enforced,
@@ -1203,6 +1242,7 @@ impl Config {
 /// Values resolved and range-checked before the configuration literal.
 struct Resolved {
     id: String,
+    auth_mode: AuthMode,
     ownerfs: bool,
     dfs: bool,
     data_mode: DataMode,
@@ -1234,7 +1274,7 @@ mod certificate_tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let path = file.path().to_str().unwrap();
         let resolve = |text: &str| {
-            std::fs::write(path, text).unwrap();
+            std::fs::write(path, format!("auth_mode='plain'\n{text}")).unwrap();
             Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--config", path]))
         };
         let config = resolve("fs = 'dfs'\n").unwrap();
@@ -1269,7 +1309,7 @@ mod certificate_tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let path = file.path().to_str().unwrap();
         let resolve = |text: &str| {
-            std::fs::write(path, text).unwrap();
+            std::fs::write(path, format!("auth_mode='plain'\n{text}")).unwrap();
             Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--config", path]))
         };
         let config = resolve("fs = 'dfs'\n").unwrap();
@@ -1297,13 +1337,13 @@ mod certificate_tests {
     fn dfs_rdma_generation_requirement_defaults_to_compatible_and_accepts_overrides() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let path = file.path().to_str().unwrap();
-        std::fs::write(path, "fs = 'dfs'\n").unwrap();
+        std::fs::write(path, "auth_mode='plain'\nfs = 'dfs'\n").unwrap();
         let config =
             Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--config", path])).unwrap();
         assert!(!config.dfs_rdma_require_server_generation);
         std::fs::write(
             path,
-            "fs = 'dfs'\ndfs_rdma_require_server_generation = true\n",
+            "auth_mode='plain'\nfs = 'dfs'\ndfs_rdma_require_server_generation = true\n",
         )
         .unwrap();
         let config =
@@ -1328,7 +1368,7 @@ mod certificate_tests {
     fn read_config_delivery_defaults_and_overrides() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("node.toml");
-        std::fs::write(&config, "id = 'b'\nfs = 'dfs'\n").unwrap();
+        std::fs::write(&config, "auth_mode='plain'\nid = 'b'\nfs = 'dfs'\n").unwrap();
         let cfg = Cli::try_parse_from(["afs-node", "--config", config.to_str().unwrap()]).unwrap();
         let cfg = Config::resolve(Role::Node, cfg).unwrap();
         assert_eq!(cfg.dfs_read_pipeline.max_reply_bytes, 256 * 1024 * 1024);
@@ -1350,7 +1390,7 @@ mod certificate_tests {
             0
         );
         for bytes in [8, 256, 512] {
-            std::fs::write(&config, format!("id = 'b'\nfs = 'dfs'\nfuse_max_readahead_bytes = 0\n[dfs_read_pipeline]\nmax_reply_bytes = {}\n", bytes * 1024 * 1024)).unwrap();
+            std::fs::write(&config, format!("auth_mode='plain'\nid = 'b'\nfs = 'dfs'\nfuse_max_readahead_bytes = 0\n[dfs_read_pipeline]\nmax_reply_bytes = {}\n", bytes * 1024 * 1024)).unwrap();
             let cfg = Config::resolve(
                 Role::Node,
                 Cli::try_parse_from(["afs-node", "--config", config.to_str().unwrap()]).unwrap(),
@@ -1527,7 +1567,8 @@ mod crc_read_modes_contract_tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            r#"fs = "dfs"
+            r#"auth_mode = "plain"
+fs = "dfs"
 data_mode = "grpc"
 dfs_read_crc_mode = "receiver"
 "#,
@@ -1559,7 +1600,7 @@ mod gc_grace_config_tests {
     #[test]
     fn gc_grace_accepts_file_and_cli_overrides() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), "dfs_gc_grace_ms = 5000\n").unwrap();
+        std::fs::write(file.path(), "auth_mode='plain'\ndfs_gc_grace_ms = 5000\n").unwrap();
         let cli = Cli::parse_from([
             "afs-meta",
             "--meta-store",
@@ -1621,7 +1662,11 @@ mod ownerfs_quota_default_tests {
         assert!(cfg.ownerfs_quota_enforced);
 
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), "ownerfs_quota_enforced = true\n").unwrap();
+        std::fs::write(
+            file.path(),
+            "auth_mode='plain'\nownerfs_quota_enforced = true\n",
+        )
+        .unwrap();
         let cfg = Config::resolve(
             Role::Node,
             Cli::parse_from([
@@ -1757,7 +1802,7 @@ mod crc_read_default_receiver_tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            "fs = \"dfs\"\ndata_mode = \"grpc\"\ndfs_read_crc_mode = \"receiver\"\n",
+            "auth_mode = \"plain\"\nfs = \"dfs\"\ndata_mode = \"grpc\"\ndfs_read_crc_mode = \"receiver\"\n",
         )
         .unwrap();
         let path = file.path().to_str().unwrap();

@@ -13303,12 +13303,7 @@ mod tests {
         struct TestPeer;
 
         impl PeerAuthenticator for TestPeer {
-            fn authenticate(
-                &self,
-                _: &tonic::metadata::MetadataMap,
-                _: Option<std::net::SocketAddr>,
-                _: Option<&[u8]>,
-            ) -> Result<String> {
+            fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> Result<String> {
                 Ok("node-b".into())
             }
         }

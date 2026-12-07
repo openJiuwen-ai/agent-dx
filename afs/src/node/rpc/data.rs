@@ -22,8 +22,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(any(feature = "rdma", feature = "ownerfs"))]
 use std::sync::atomic::Ordering;
-use std::{collections::HashMap, net::SocketAddr};
-use tonic::metadata::MetadataMap;
 
 #[cfg(feature = "ownerfs")]
 use afs_protocol::node_data::DataPlane;
@@ -267,11 +265,10 @@ pub fn authenticate_peer<T>(
     let certificates = afs_transport::grpc::peer_certificates(request);
     authenticator
         .authenticate(
-            request.metadata(),
-            afs_transport::grpc::peer_remote_addr(request),
             certificates
                 .as_ref()
                 .and_then(|certs| certs.first().map(|cert| cert.as_ref())),
+            afs_transport::grpc::peer_node_id(request).as_deref(),
         )
         .map_err(error_to_status)
 }
@@ -1614,89 +1611,47 @@ fn protocol_error(message: &'static str) -> afs_error::Error {
     afs_error::Error::coded(afs_error::CLIENT_PROTOCOL_VIOLATION, message)
 }
 
-/// 从已经认证过的 node-to-node 通道提取对端 Node 身份。
-///
-/// 最终生产实现应绑定 mTLS/SPIFFE SAN、或 Meta 下发的每节点 token 与 TLS
-/// channel binding。这里故意不提供“信任 holder_node_id 字段”的实现。
+/// Extracts the peer Node identity from the authenticated transport.
 pub trait PeerAuthenticator: Send + Sync + 'static {
     fn authenticate(
         &self,
-        metadata: &MetadataMap,
-        remote_addr: Option<SocketAddr>,
         peer_cert_der: Option<&[u8]>,
+        peer_node_id: Option<&str>,
     ) -> afs_error::Result<String>;
 }
 
-/// Node-to-node mTLS identity checker backed by an exact certificate allow-list.
-///
-/// The first production version intentionally avoids parsing X.509 names: Node
-/// config provides the verified peer certificate DER for each node id, tonic
-/// verifies the TLS client certificate chain, and this authenticator binds the
-/// presented leaf certificate bytes to one configured node id. If no certificate
-/// is present, or if the bytes are unknown, OwnerFiles fails closed before the
-/// request body is inspected.
-#[derive(Clone, Debug)]
-pub struct MtlsPeerAuthenticator {
-    node_id_by_cert_der: Arc<HashMap<Vec<u8>, String>>,
+/// Uses the Node identity bound by the transport to this connection.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ConnectionPeerAuthenticator {
+    require_client_certificate: bool,
 }
 
-impl MtlsPeerAuthenticator {
-    pub fn new<I>(trusted_peer_certs: I) -> afs_error::Result<Self>
-    where
-        I: IntoIterator<Item = (String, Vec<u8>)>,
-    {
-        let mut node_id_by_cert_der = HashMap::new();
-        for (node_id, cert_der) in trusted_peer_certs {
-            if node_id.is_empty() {
-                return Err(afs_error::Error::coded(
-                    afs_error::CLIENT_ARGUMENT_INVALID,
-                    "trusted peer certificate node_id is empty",
-                ));
-            }
-            if cert_der.is_empty() {
-                return Err(afs_error::Error::coded(
-                    afs_error::CLIENT_ARGUMENT_INVALID,
-                    format!("trusted peer certificate for {node_id} is empty"),
-                ));
-            }
-            if let Some(previous) = node_id_by_cert_der.insert(cert_der, node_id.clone()) {
-                return Err(afs_error::Error::coded(
-                    afs_error::CLIENT_ARGUMENT_INVALID,
-                    format!(
-                        "the same peer certificate is configured for both {previous} and {node_id}"
-                    ),
-                ));
-            }
+impl ConnectionPeerAuthenticator {
+    pub fn new(require_client_certificate: bool) -> Self {
+        Self {
+            require_client_certificate,
         }
-        Ok(Self {
-            node_id_by_cert_der: Arc::new(node_id_by_cert_der),
-        })
     }
 }
 
-impl PeerAuthenticator for MtlsPeerAuthenticator {
+impl PeerAuthenticator for ConnectionPeerAuthenticator {
     fn authenticate(
         &self,
-        metadata: &MetadataMap,
-        remote_addr: Option<SocketAddr>,
         peer_cert_der: Option<&[u8]>,
+        peer_node_id: Option<&str>,
     ) -> afs_error::Result<String> {
-        let _ = (metadata, remote_addr);
-        let Some(peer_cert_der) = peer_cert_der else {
+        if self.require_client_certificate && peer_cert_der.is_none() {
             return Err(afs_error::Error::coded(
                 afs_error::NODE_OWNER_INVALID_GRANT,
-                "OwnerFiles peer connection has no verified mTLS client certificate",
+                "peer connection has no verified mTLS client certificate",
             ));
-        };
-        self.node_id_by_cert_der
-            .get(peer_cert_der)
-            .cloned()
-            .ok_or_else(|| {
-                afs_error::Error::coded(
-                    afs_error::NODE_OWNER_INVALID_GRANT,
-                    "OwnerFiles peer certificate is not trusted for any configured node id",
-                )
-            })
+        }
+        peer_node_id.map(str::to_owned).ok_or_else(|| {
+            afs_error::Error::coded(
+                afs_error::NODE_OWNER_INVALID_GRANT,
+                "peer connection has no cluster node identity",
+            )
+        })
     }
 }
 
@@ -1779,14 +1734,15 @@ impl OwnerFilesService {
             ));
         };
         let started = std::time::Instant::now();
-        let metadata = request.metadata().clone();
-        let remote_addr = afs_transport::grpc::peer_remote_addr(&request);
-        let peer_cert_der = afs_transport::grpc::peer_certificates(&request)
-            .and_then(|certs| certs.iter().next().map(|cert| cert.as_ref().to_vec()));
+        let peer_certificates = afs_transport::grpc::peer_certificates(&request);
+        let peer_node_id = afs_transport::grpc::peer_node_id(&request);
         let request = request.into_inner();
         let work = move || {
+            let peer_cert_der = peer_certificates
+                .as_ref()
+                .and_then(|certs| certs.first().map(|cert| cert.as_ref()));
             let authenticated_peer_node_id =
-                authenticator.authenticate(&metadata, remote_addr, peer_cert_der.as_deref())?;
+                authenticator.authenticate(peer_cert_der, peer_node_id.as_deref())?;
             call(handler, authenticated_peer_node_id, request)
         };
         // Production Node uses a multi-thread runtime. Run the short local
@@ -2740,33 +2696,40 @@ mod owner_tests {
     use super::*;
 
     #[test]
-    fn mtls_authenticator_binds_peer_identity_to_exact_leaf_der() {
-        let authenticator = MtlsPeerAuthenticator::new(vec![("node-b".to_owned(), vec![1, 2, 3])])
-            .expect("trusted cert config should be valid");
+    fn mtls_peer_authenticator_uses_connection_identity() {
+        let authenticator = ConnectionPeerAuthenticator::new(true);
         let authenticated = authenticator
-            .authenticate(&MetadataMap::new(), None, Some(&[1, 2, 3]))
-            .expect("known cert should authenticate");
+            .authenticate(Some(&[1, 2, 3]), Some("node-b"))
+            .expect("connection identity should authenticate");
         assert_eq!(authenticated, "node-b");
     }
 
     #[test]
-    fn mtls_authenticator_fails_closed_without_verified_cert() {
-        let authenticator = MtlsPeerAuthenticator::new(vec![("node-b".to_owned(), vec![1, 2, 3])])
-            .expect("trusted cert config should be valid");
+    fn mtls_peer_authenticator_fails_closed_without_certificate_or_connection_identity() {
+        let authenticator = ConnectionPeerAuthenticator::new(true);
         let error = authenticator
-            .authenticate(&MetadataMap::new(), None, None)
-            .expect_err("OwnerFiles must not accept unauthenticated peers");
+            .authenticate(None, Some("node-b"))
+            .expect_err("OwnerFiles must not accept a connection without certificate");
+        assert_eq!(error.code(), afs_error::NODE_OWNER_INVALID_GRANT);
+        let error = authenticator
+            .authenticate(Some(&[1, 2, 3]), None)
+            .expect_err("OwnerFiles must not accept a connection without node identity");
         assert_eq!(error.code(), afs_error::NODE_OWNER_INVALID_GRANT);
     }
 
     #[test]
-    fn mtls_authenticator_rejects_ambiguous_cert_config() {
-        let error = MtlsPeerAuthenticator::new(vec![
-            ("node-a".to_owned(), vec![9, 9]),
-            ("node-b".to_owned(), vec![9, 9]),
-        ])
-        .expect_err("one certificate cannot identify two nodes");
-        assert_eq!(error.code(), afs_error::CLIENT_ARGUMENT_INVALID);
+    fn plain_peer_authenticator_uses_connection_node_identity() {
+        let authenticator = ConnectionPeerAuthenticator::new(false);
+        assert_eq!(
+            authenticator
+                .authenticate(None, Some("node-10-0-0-11"))
+                .unwrap(),
+            "node-10-0-0-11"
+        );
+        assert_eq!(
+            authenticator.authenticate(None, None).unwrap_err().code(),
+            afs_error::NODE_OWNER_INVALID_GRANT
+        );
     }
 }
 
