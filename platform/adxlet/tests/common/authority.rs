@@ -32,6 +32,7 @@ pub struct Authority {
     pub block_inspect: Arc<AtomicBool>,
     pub reject_inspect: Arc<AtomicBool>,
     pub epoch: Arc<AtomicU64>,
+    pub upgrade_control: Arc<Mutex<Option<pb::NodeUpgradeControl>>>,
     pub inspect_entered: Arc<tokio::sync::Notify>,
     pub inspect_release: Arc<tokio::sync::Notify>,
 }
@@ -78,6 +79,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         }
         Ok(Response::new(pb::RegisterNodeResponse {
             coordinator_epoch: self.epoch.load(Ordering::SeqCst),
+            upgrade_control: self.upgrade_control.lock().unwrap().clone(),
             ..Default::default()
         }))
     }

@@ -2,6 +2,10 @@
 use super::{bounded_rpc, Coordinator};
 use crate::Adxlet;
 use adx_protocol::{control as pb, status};
+use futures_util::{
+    future::{BoxFuture, Shared},
+    FutureExt,
+};
 use std::{sync::atomic::Ordering, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -13,11 +17,18 @@ pub struct ReportState {
     pub generation: u64,
 }
 
+type IsolationWait = Shared<BoxFuture<'static, Result<(), Status>>>;
+
+struct Reported {
+    state: ReportState,
+    isolation: Option<IsolationWait>,
+}
+
 enum Command {
     Report {
         generation: u64,
         reconciling: bool,
-        reply: oneshot::Sender<Result<ReportState, Status>>,
+        reply: oneshot::Sender<Result<Reported, Status>>,
     },
     Begin {
         generation: u64,
@@ -111,9 +122,16 @@ impl NodeReporter {
             reply,
         })
         .await?;
-        result
+        let reported = result
             .await
-            .map_err(|_| Status::unavailable("node reporting task stopped"))?
+            .map_err(|_| Status::unavailable("node reporting task stopped"))??;
+        if let Some(isolation) = reported.isolation {
+            isolation.await?;
+        }
+        if self.state.borrow().generation != generation {
+            return Err(Status::failed_precondition("stale node reporting session"));
+        }
+        Ok(reported.state)
     }
 }
 
@@ -128,6 +146,7 @@ pub struct NodeReporting {
     timeout: Duration,
     interval: Duration,
     recovery_started: bool,
+    isolation: Option<(pb::NodeUpgradeControl, IsolationWait)>,
 }
 
 impl NodeReporting {
@@ -175,6 +194,7 @@ impl NodeReporting {
                 timeout,
                 interval,
                 recovery_started: !needs_recovery,
+                isolation: None,
             },
         ))
     }
@@ -197,10 +217,37 @@ impl NodeReporting {
         Ok(())
     }
 
+    fn isolate(&mut self, control: pb::NodeUpgradeControl) -> IsolationWait {
+        if let Some((current, wait)) = &self.isolation {
+            if current == &control {
+                return wait.clone();
+            }
+        }
+        let previous = self.isolation.take().map(|(_, wait)| wait);
+        let manager = self.manager.clone();
+        let next = control.clone();
+        let wait = async move {
+            // Keep accepted execution draining even if a newer instruction arrives.
+            // Repeated instructions share this completion instead of acknowledging
+            // the already-persisted isolation before its wait has finished.
+            if let Some(previous) = previous {
+                previous.await?;
+            }
+            manager
+                .apply_registration_upgrade_control(next)
+                .await
+                .map_err(status)
+        }
+        .boxed()
+        .shared();
+        self.isolation = Some((control, wait.clone()));
+        wait
+    }
+
     async fn report(
         &mut self,
         sample: &impl Fn(&mut pb::RegisterNodeRequest),
-    ) -> Result<(), Status> {
+    ) -> Result<Option<IsolationWait>, Status> {
         let registration = &mut self.state.registration;
         sample(registration);
         registration.heartbeat_sequence = registration
@@ -233,17 +280,10 @@ impl NodeReporting {
                     .observe_coordinator_epoch(response.coordinator_epoch);
                 // Coordinator validates whether this node session can continue.
                 // Its primary epoch alone does not withdraw node admission.
-                if let Some(control) = response.upgrade_control {
-                    bounded_rpc(self.timeout, async {
-                        self.manager
-                            .apply_registration_upgrade_control(control)
-                            .await
-                            .map_err(status)
-                    })
-                    .await
-                } else {
-                    Ok(())
-                }
+                Ok(match response.upgrade_control {
+                    Some(control) => Some(self.isolate(control)),
+                    None => self.isolation.as_ref().map(|(_, wait)| wait.clone()),
+                })
             }
             Err(error) => Err(error),
         };
@@ -258,6 +298,8 @@ impl NodeReporting {
 
     /// Report from the latest published observations. The callback must only copy
     /// memory values; it must not perform resource sampling or blocking work.
+    /// Isolation is polled alongside reports and explicit handshakes await its
+    /// completion. Dropping the reporter and its callers cancels the owned future.
     /// Returns fatal sequence/generation errors; ordinary RPC failures are retried
     /// on the next tick and explicit requests also receive their own RPC result.
     pub async fn run(
@@ -274,14 +316,28 @@ impl NodeReporting {
                     "node reporting sequence or generation exhausted",
                 ));
             }
+            let isolation = self.isolation.as_ref().map(|(_, wait)| wait.clone());
+            let waiting = isolation.is_some();
             let result = tokio::select! {
-                _ = interval.tick() => self.report(&sample).await,
+                _ = interval.tick() => self.report(&sample).await.map(|_| ()),
+                result = async {
+                    match isolation {
+                        Some(wait) => wait.await,
+                        None => std::future::pending().await,
+                    }
+                }, if waiting => {
+                    self.isolation = None;
+                    if result.as_ref().is_err_and(|error| error.code() == tonic::Code::FailedPrecondition) {
+                        self.fence(true).map_err(status)?;
+                    }
+                    result
+                },
                 command = self.commands.recv() => match command {
                     None => return Ok(()),
                     Some(Command::Report { generation, reconciling, reply }) => {
                         let result = if generation == self.state.generation {
                             self.state.registration.reconciling = reconciling;
-                            self.report(&sample).await.map(|()| self.state.clone())
+                            self.report(&sample).await.map(|isolation| Reported { state: self.state.clone(), isolation })
                         } else {
                             Err(Status::failed_precondition("stale node reporting session"))
                         };
