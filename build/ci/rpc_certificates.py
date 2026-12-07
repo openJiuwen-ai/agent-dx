@@ -34,6 +34,15 @@ def _executable(command_name, environment=None, cwd=None):
 
 out = pathlib.Path(sys.argv[1]).resolve()
 out.mkdir(parents=True, exist_ok=False)
+ca_config = out / 'ca.cnf'
+# OpenSSL 1.1.1 appends -addext to the host's x509_extensions, which can
+# duplicate basicConstraints. Define the CA extensions once, independently
+# of the worker image's openssl.cnf.
+ca_config.write_text(
+    '[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n'
+    'subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n'
+    'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n'
+)
 
 
 def run(*args):
@@ -56,13 +65,12 @@ run(
     '2',
     '-subj',
     '/CN=ADX RPC test CA',
-    '-addext',
-    'basicConstraints=critical,CA:TRUE',
-    '-addext',
-    'keyUsage=critical,keyCertSign,cRLSign',
+    '-config',
+    ca_config,
 )
 (out / 'extensions.cnf').write_text(
     (
+        'subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n'
         'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncip'
         'herment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltNam'
         'e=DNS:localhost,DNS:coordinator,DNS:node2,IP:127.0.0.1\n'

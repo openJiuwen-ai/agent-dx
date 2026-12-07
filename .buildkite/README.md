@@ -156,6 +156,10 @@ branches or merge protection. Existing trigger callers that explicitly pass
 `ADX_WITH_AFS=0` still opt out and must be reviewed separately.
 AFS durability regressions require `strace` and child-process tracing in the
 public Rust build image; the image verifier checks this before compilation.
+The CodeArts AFS UT task probes child-process tracing before running tests. If
+the container forbids ptrace, it logs and excludes the four OwnerFs syscall
+trace/injection cases; Buildkite continues to run those cases with tracing
+required. The remaining AFS tests still run and report their actual failures.
 ARM uses the existing Kubernetes agent pool tagged
 `os=linux, arch=arm64, linux_arch=arm64`. Job Pods select native ARM64 nodes
 and run the digest-pinned ARM builder directly. The cluster's `swr-pull-secret`
@@ -245,6 +249,18 @@ Python package. They share exactly the same package/test scripts with the base
 pipeline; they are not prerequisites for a base build. For `agent-dx-admin`, use
 this repository and `.buildkite/pipeline.yml` as the configuration entrypoint.
 
+## Redis system tests
+
+The ten Redis-backed lease and standby tests are opt-in system tests. Ordinary
+`cargo test` and `make rust-test` skip them and keep the input-validation tests
+enabled. The Platform component runs the lease and standby groups explicitly
+with `--ignored --test-threads=1`, using the pinned Redis binary in its build
+image. Evidence is saved under `out/buildkite/logs/redis-lease-standby`.
+
+The complete Redis storage suite is available through
+`ADX_TEST_REDIS_SERVER=/path/to/redis-server python3 build/ci/run.py storage`.
+Buildkite retains the timing exclusions listed below.
+
 ## Temporarily deferred Redis timing regressions
 
 The Platform component explicitly skips the operation-budget regression and four
@@ -262,7 +278,7 @@ The four transport-recovery cases share a fault-proxy fixture with a 250 ms
 operation budget. Defer that fixture group together; the two discovery recovery
 cases in the same module still run.
 
-The default Platform suite also skips these lease cases after intermittent
+The Platform Redis ST group skips these lease cases after intermittent
 failures in [build #326](https://buildkite.com/agent-dx/agent-dx/builds/326):
 
 - `lease::supervision_renews_until_stopped_and_keeps_the_lease_alive`
@@ -286,14 +302,14 @@ cargo test --locked -p adx-coordinator --test storage \
 ```
 
 Replace the filter with any transport-recovery case above to run it directly.
-The three lease cases are ordinary Rust tests; run them directly without
+The lease and standby cases are opt-in Redis tests; run them directly with
 `--ignored`, for example:
 
 ```sh
 ADX_TEST_REDIS_SERVER=/path/to/pinned/redis-server \
 cargo test --locked -p adx-coordinator --test storage \
   lease::the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup \
-  -- --exact --test-threads=1
+  -- --ignored --exact --test-threads=1
 ```
 
 ## Optional PyPI publication

@@ -1035,7 +1035,20 @@ fn p2_w2_upload_error_is_owned_by_its_inode_while_drain_still_aggregates() {
         assert_eq!(commits[0].chunk_receipts[0].chunk, chunk);
     }
     drop(upload);
-    assert_eq!(pipeline.budget.snapshot().live_bytes, 0);
+    // The worker can still hold its last upload Arc after handing its result
+    // to fsync. Wait for allocation retirement before asserting the final budget.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut budget = pipeline.budget.snapshot();
+    while budget.live_bytes != 0 && Instant::now() < deadline {
+        budget = pipeline.budget.wait_for_change(
+            budget.epoch,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
+    assert_eq!(
+        budget.live_bytes, 0,
+        "published upload body was not released"
+    );
     assert!(pipeline.budget.snapshot().live_peak_bytes <= 16 * 1024 * 1024);
     // B has its own unpublished tail. Drain must publish B successfully,
     // but retain A's error even if B's preparation would harvest that task.

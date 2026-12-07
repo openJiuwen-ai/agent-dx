@@ -26,22 +26,25 @@ case "$component" in
 esac
 args=()
 for package in "${packages[@]}"; do args+=(-p "$package"); done
-if [[ $component == platform ]]; then
-  echo '--- :fast_forward: Deferred Redis lease timing tests'
-  args+=(--)
-  for test in \
-    lease::supervision_renews_until_stopped_and_keeps_the_lease_alive \
-    lease::the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup \
-    standby::standby_promotes_only_when_the_lease_is_free; do
-    printf 'SKIP %s\n' "$test"
-    args+=(--skip "$test")
-  done
-fi
 echo "--- :test_tube: $component unit and component tests"
 cargo test --locked -j "${JOBS:-4}" "${args[@]}"
 
 # These tests need the pinned Redis binary in the CI image and opt in explicitly.
 if [[ $component == platform ]]; then
+  echo '--- :test_tube: Redis lease and standby ST'
+  lease_args=(--ignored --test-threads=1)
+  for test in \
+    lease::supervision_renews_until_stopped_and_keeps_the_lease_alive \
+    lease::the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup \
+    standby::standby_promotes_only_when_the_lease_is_free; do
+    printf 'SKIP %s\n' "$test"
+    lease_args+=(--skip "$test")
+  done
+  export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/redis-lease-standby"
+  for suite in lease:: standby::; do
+    cargo test --locked --package=adx-coordinator --test storage -j "${JOBS:-4}" \
+      "$suite" -- "${lease_args[@]}"
+  done
   echo '--- :fast_forward: Temporarily deferred Redis timing regressions (Issue71)'
   printf 'SKIP %s\n' \
     counter_compaction::configured_operation_budget_outlives_driver_default_and_remains_bounded \
