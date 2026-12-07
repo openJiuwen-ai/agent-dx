@@ -145,15 +145,11 @@ def _configured_tls_digests_stable(before_cfg: dict[str, Any], after_cfg: dict[s
     required_names = {"tls_ca_certificate", "tls_identity_certificate", "tls_identity_private_key"}
     before_tls = before_cfg.get("tls") or {}
     after_tls = after_cfg.get("tls") or {}
-    before_trusted = before_cfg.get("trusted_node_certs") or {}
-    after_trusted = after_cfg.get("trusted_node_certs") or {}
     tls_required = bool(
         before_cfg.get("tls_required")
         or after_cfg.get("tls_required")
         or before_tls
         or after_tls
-        or before_trusted
-        or after_trusted
     )
     if tls_required:
         if set(before_cfg.get("tls_missing") or []) or set(after_cfg.get("tls_missing") or []):
@@ -162,7 +158,7 @@ def _configured_tls_digests_stable(before_cfg: dict[str, Any], after_cfg: dict[s
             return False
     if not _digest_map_stable(before_tls, after_tls):
         return False
-    if not _digest_map_stable(before_trusted, after_trusted):
+    if before_cfg.get("cluster_nodes") != after_cfg.get("cluster_nodes"):
         return False
     return True
 

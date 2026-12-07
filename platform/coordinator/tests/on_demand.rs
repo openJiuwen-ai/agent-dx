@@ -2,6 +2,8 @@
 mod common;
 #[path = "common/mounts.rs"]
 mod mounts;
+#[path = "common/node_reporting.rs"]
+mod node_reporting;
 #[path = "support/recovery_profile.rs"]
 mod recovery_profile;
 #[path = "on_demand/retarget.rs"]
@@ -861,11 +863,10 @@ async fn report(
     let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
         channel(coordinator, Principal::Node(worker.report.node_id.clone())).await,
     );
-    adxlet::node_reconciliation::reconcile_node(
+    node_reporting::reconcile(
         &mut client,
         &mut worker.report,
         &worker.manager,
-        None,
         Duration::from_secs(2),
         period,
     )
@@ -2456,6 +2457,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
             dynamic_nodes: false,
             backend_id: backend,
             node_roots: BTreeMap::from([("a".into(), "/".into())]),
+            base_path: None,
             tenant_paths: BTreeMap::from([("tenant".into(), relative.clone())]),
         },
     )]);

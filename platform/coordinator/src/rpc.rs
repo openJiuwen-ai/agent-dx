@@ -2032,7 +2032,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         request: Request<pb::GetEnvironmentRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
         self.admission()?;
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         self.retire_dormant(request.into_inner())
@@ -2044,10 +2049,9 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         request: Request<pb::EnsureRunningRequest>,
     ) -> std::result::Result<Response<pb::GetEnvironmentResponse>, Status> {
         self.admission()?;
-        if !matches!(
-            self.0.peers.authenticate(&request)?,
-            Principal::ApiServer | Principal::Ingress
-        ) {
+        let principal = self.0.peers.authenticate(&request)?;
+        if !(principal.satisfies(&Principal::ApiServer) || principal.satisfies(&Principal::Ingress))
+        {
             return Err(Status::permission_denied("API Server or Ingress required"));
         }
         let service = self.clone();
@@ -2089,7 +2093,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::WatchNodesRequest>,
     ) -> std::result::Result<Response<Self::WatchNodesStream>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         let mut closing = self.0.closing.subscribe();
@@ -2807,7 +2816,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("Frontend caller required"));
                 }
                 let result = Box::pin(self.create_from_request(request.into_inner())).await;
@@ -2857,6 +2871,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     // public endpoint's configured authentication mode.
                     Principal::Ingress => (),
                     Principal::Node(ref id) if id == &stored.assignment.node_id => (),
+                    // Node-level peers also serve API Server/Ingress roles.
+                    // Preserve tenant isolation whenever a caller context is
+                    // present; otherwise only the owner node may read.
+                    Principal::Node(_) if r.caller.is_some() => {
+                        tenant(r.caller.as_ref(), &stored.spec.tenant_id)?
+                    }
                     _ => {
                         return Err(Status::permission_denied(
                             "caller may not read this environment",

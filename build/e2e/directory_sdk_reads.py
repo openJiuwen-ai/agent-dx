@@ -28,7 +28,9 @@ def _list_page(port, index, query, scheduled):
     count = 0
     try:
         items, token = Environment.list(
-            connection=ConnectionConfig(server_address=f"127.0.0.1:{port}", use_tls=False),
+            connection=ConnectionConfig(
+                server_address=f"127.0.0.1:{port}", token="directory-scale-fixture", use_tls=False,
+            ),
             page_size=100,
             timeout=10,
         )

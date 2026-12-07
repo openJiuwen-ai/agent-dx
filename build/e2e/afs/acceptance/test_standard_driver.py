@@ -221,7 +221,7 @@ class StandardRemoteIdentityHelpersTest(unittest.TestCase):
     def test_config_summary_parses_real_single_quote_toml_and_tls_digests(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in ("ca.pem", "node.pem", "node-key.pem", "peer-a.pem", "peer-b.pem"):
+            for name in ("ca.pem", "node.pem", "node-key.pem"):
                 (root / name).write_text(f"material-{name}", encoding="utf-8")
             cfg_path = root / "node.toml"
             cfg_path.write_text(
@@ -229,18 +229,13 @@ class StandardRemoteIdentityHelpersTest(unittest.TestCase):
                     [
                         "meta_endpoint = 'https://192.0.2.12:17880/path#fragment'",
                         "grpc_listen = '0.0.0.0:17884'",
-                        "rest_listen = '0.0.0.0:17885'",
+                        "rest_listen = '127.0.0.1:17885'",
+                        "auth_mode = 'mtls'",
+                        "tls_encryption_enabled = true",
+                        "cluster_nodes = ['192.0.2.12', '192.0.2.13']",
                         f"tls_ca_certificate = '{root / 'ca.pem'}'",
                         f"tls_identity_certificate = '{root / 'node.pem'}'",
                         f"tls_identity_private_key = '{root / 'node-key.pem'}'",
-                        "tls_server_name = 'afs-cluster'",
-                        (
-                            f"trusted_node_certs = {{ memory-node-a = '"
-                            f"{root / 'peer-a.pem'}"
-                            f"', memory-node-b = '"
-                            f"{root / 'peer-b.pem'}"
-                            f"' }}"
-                        ),
                     ]
                 ),
                 encoding="utf-8",
@@ -253,7 +248,9 @@ class StandardRemoteIdentityHelpersTest(unittest.TestCase):
             self.assertEqual(
                 set(summary["tls"]), {"tls_ca_certificate", "tls_identity_certificate", "tls_identity_private_key"}
             )
-            self.assertEqual(set(summary["trusted_node_certs"]), {"memory-node-a", "memory-node-b"})
+            self.assertEqual(summary["auth_mode"], "mtls")
+            self.assertTrue(summary["tls_encryption_enabled"])
+            self.assertEqual(summary["cluster_nodes"], ["192.0.2.12", "192.0.2.13"])
             self.assertNotIn("material-node-key", json.dumps(summary))
 
     def test_config_summary_fail_closed_on_partial_tls(self):

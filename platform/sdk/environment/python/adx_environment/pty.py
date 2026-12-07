@@ -196,6 +196,8 @@ class Pty:
             server = _pty_server(self._connection_config)
         else:
             token = os.environ.get("ADX_TOKEN", "").strip()
+            if not token:
+                raise RuntimeError("ADX_TOKEN is not set")
             server = _pty_server()
             if not server:
                 raise RuntimeError(

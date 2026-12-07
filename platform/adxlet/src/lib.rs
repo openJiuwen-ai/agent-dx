@@ -590,6 +590,7 @@ pub struct Adxlet {
     recovery: Arc<tokio::sync::Mutex<()>>,
     authority_reconciling: Arc<std::sync::atomic::AtomicBool>,
     authority_initialized: Arc<std::sync::atomic::AtomicBool>,
+    reporting_fenced: Arc<std::sync::atomic::AtomicBool>,
     /// Set once at startup when node pressure sampling is configured; the
     /// metrics gauge family exists exactly when this is set.
     pressure_configured: Arc<std::sync::atomic::AtomicBool>,
@@ -639,6 +640,7 @@ impl Adxlet {
             recovery: Arc::default(),
             authority_reconciling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             authority_initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            reporting_fenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pressure_configured: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             coordinator_epoch: Arc::new(CoordinatorEpochFence::default()),
             retired_environments: Arc::default(),
@@ -917,11 +919,16 @@ impl Adxlet {
         self.services.pressure_signal.subscribe()
     }
 
-    pub fn accepting_allocations(&self) -> bool {
-        !self
-            .authority_reconciling
+    fn authority_pending(&self) -> bool {
+        self.reporting_fenced
             .load(std::sync::atomic::Ordering::Acquire)
-            && self.locally_accepting_allocations()
+            || self
+                .authority_reconciling
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn accepting_allocations(&self) -> bool {
+        !self.authority_pending() && self.locally_accepting_allocations()
     }
 
     fn locally_accepting_allocations(&self) -> bool {
@@ -1107,10 +1114,7 @@ impl Adxlet {
             }
             environments.remove(&spec.id);
         }
-        if self
-            .authority_reconciling
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.authority_pending() {
             return Err(Error::Unavailable(
                 "node authority reconciliation pending".into(),
             ));

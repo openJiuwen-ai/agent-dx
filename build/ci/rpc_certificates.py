@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """Generate isolated short-lived test certificates, never deployment credentials."""
 
+import logging
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+
+
+def _stdout_logger():
+    logger = logging.getLogger(__name__)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter('%(message)s'))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+    return logger
 
 
 def _executable(command_name, environment=None, cwd=None):
@@ -22,6 +34,15 @@ def _executable(command_name, environment=None, cwd=None):
 
 out = pathlib.Path(sys.argv[1]).resolve()
 out.mkdir(parents=True, exist_ok=False)
+ca_config = out / 'ca.cnf'
+# OpenSSL 1.1.1 appends -addext to the host's x509_extensions, which can
+# duplicate basicConstraints. Define the CA extensions once, independently
+# of the worker image's openssl.cnf.
+ca_config.write_text(
+    '[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n'
+    'subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always,issuer\n'
+    'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n'
+)
 
 
 def run(*args):
@@ -44,9 +65,12 @@ run(
     '2',
     '-subj',
     '/CN=ADX RPC test CA',
+    '-config',
+    ca_config,
 )
 (out / 'extensions.cnf').write_text(
     (
+        'subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n'
         'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncip'
         'herment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltNam'
         'e=DNS:localhost,DNS:coordinator,DNS:node2,IP:127.0.0.1\n'
@@ -85,4 +109,4 @@ for name in ['coordinator', 'node', 'apiserver', 'ingress', 'unknown']:
     run('x509', '-in', out / f'{name}.pem', '-outform', 'DER', '-out', out / f'{name}.der')
     (out / f'{name}.key').chmod(0o600)
 (out / 'ca.key').chmod(0o600)
-print('Generated isolated RPC test certificates')
+_stdout_logger().info('Generated isolated RPC test certificates')

@@ -40,7 +40,9 @@ def client_factory(monkeypatch):
     def factory(handler):
         http = httpx.Client(transport=httpx.MockTransport(handler))
         monkeypatch.setattr(_transport, "acquire_shared_http_client", Mock(return_value=http))
-        client = EnvironmentClient(connection=ConnectionConfig(server_address="frontend:8889", use_tls=False))
+        client = EnvironmentClient(connection=ConnectionConfig(
+            server_address="frontend:8889", token="test-token", use_tls=False,
+        ))
         clients.append(client)
         return client
 

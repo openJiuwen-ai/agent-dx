@@ -42,7 +42,7 @@ use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
 type BoxError = Box<dyn Error + Send + Sync>;
-pub(super) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
+pub type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
 
 #[cfg(all(test, feature = "mock-e2e"))]
 #[path = "server/transfer_tests.rs"]
@@ -370,13 +370,8 @@ pub fn parse_static_routes(value: &str) -> Result<Vec<StaticRoute>, String> {
 
 #[derive(Clone)]
 pub struct Ingress {
-    #[cfg(feature = "agent-api")]
     pub(super) execd_access: Option<Arc<super::environment_files::ExecdAccess>>,
-    #[cfg(feature = "agent-api")]
-    pub(super) agent_api: Option<Arc<super::agent_api::AgentApi>>,
-    #[cfg(feature = "agent-api")]
-    digitalmategateway_api:
-        Option<Arc<super::digitalmategateway::entrypoint::DigitalMateGatewayApi>>,
+    extension: Option<Arc<dyn super::extension::IngressExtension>>,
     resolver: Arc<IngressRouteResolver>,
     connector: DataPlaneL4Connector,
     http_pool: BackendHttpPool,
@@ -435,15 +430,6 @@ pub struct Ingress {
     command_watch_metrics: Arc<CommandWatchMetrics>,
     request_metrics: Arc<IngressRequestMetrics>,
     transfer_monitor: crate::common::transfer::TransferMonitor,
-    /// 业务适配器的指标扩展；通用 Ingress 不认识其类型，只负责拼接渲染。
-    #[cfg(feature = "agent-api")]
-    metrics_extension: Option<Arc<dyn MetricsExtension>>,
-}
-
-/// 业务适配器把自有指标族拼进 `/metrics` 的窄接口。
-#[cfg(feature = "agent-api")]
-pub(crate) trait MetricsExtension: Send + Sync {
-    fn render(&self, out: &mut adx_observability::metrics::Text);
 }
 
 impl Ingress {
@@ -457,12 +443,8 @@ impl Ingress {
         control_plane_routes: Vec<StaticRoute>,
     ) -> Self {
         Self {
-            #[cfg(feature = "agent-api")]
             execd_access: None,
-            #[cfg(feature = "agent-api")]
-            agent_api: None,
-            #[cfg(feature = "agent-api")]
-            digitalmategateway_api: None,
+            extension: None,
             resolver,
             connector,
             http_pool: BackendHttpPool::new(BackendHttpPoolConfig::default()),
@@ -493,23 +475,14 @@ impl Ingress {
             command_watch_metrics: Arc::new(CommandWatchMetrics::default()),
             request_metrics: Arc::new(IngressRequestMetrics::default()),
             transfer_monitor: crate::common::transfer::TransferMonitor::default(),
-            #[cfg(feature = "agent-api")]
-            metrics_extension: None,
         }
     }
 
-    #[cfg(feature = "agent-api")]
-    pub fn with_digitalmategateway_api(
+    pub fn with_extension(
         mut self,
-        api: Arc<super::digitalmategateway::entrypoint::DigitalMateGatewayApi>,
+        extension: Arc<dyn super::extension::IngressExtension>,
     ) -> Self {
-        self.digitalmategateway_api = Some(api);
-        self
-    }
-
-    #[cfg(feature = "agent-api")]
-    pub fn with_agent_api(mut self, api: Arc<super::agent_api::AgentApi>) -> Self {
-        self.agent_api = Some(api);
+        self.extension = Some(extension);
         self
     }
 
@@ -573,24 +546,21 @@ impl Ingress {
         self
     }
 
-    /// 业务适配器指标扩展：仅拼接到 /metrics，Ingress 不解释内容。
-    #[cfg(feature = "agent-api")]
-    pub(crate) fn with_metrics_extension(
-        mut self,
-        extension: Option<Arc<dyn MetricsExtension>>,
-    ) -> Self {
-        self.metrics_extension = extension;
-        self
-    }
-
     /// 资源利用率不在此导出：`adx_environment_*` 已由 Coordinator/adxlet 采集，
     /// 目录 × 分配 × 用量的 join 由既有 Prometheus 与 `adx-environments` 看板
     /// 完成（含 `adx_env`/`runtime_id`/`stats_age` 全键与新鲜度校验），
     /// ingress 不再重复实现一遍。
-    #[cfg(feature = "agent-api")]
     pub fn with_execd_access(mut self, access: Arc<super::environment_files::ExecdAccess>) -> Self {
         self.execd_access = Some(access);
         self
+    }
+
+    pub fn authenticator(&self) -> &IngressAuthenticator {
+        &self.authenticator
+    }
+
+    pub fn ws_drain_mode(&self) -> crate::config::WsDrainMode {
+        self.ws_drain_mode
     }
 
     pub fn peer_allowed(&self, peer: std::net::IpAddr) -> bool {
@@ -623,13 +593,7 @@ impl Ingress {
     /// flip readiness back: a shared-dependency outage must not pull every
     /// replica out of load balancing at once — callers retry instead.
     fn enabled_paths_ready(&self) -> bool {
-        #[cfg(feature = "agent-api")]
-        if let Some(api) = &self.agent_api {
-            if !api.ready() {
-                return false;
-            }
-        }
-        true
+        self.extension.as_ref().is_none_or(|ext| ext.ready())
     }
 
     pub fn start_drain(&self) {
@@ -661,7 +625,7 @@ impl Ingress {
     /// the deadline unset, which those paths treat as "cut at the
     /// shutdown signal" — the previous behavior, kept for tests and for
     /// hosts that shut down without a drain budget.
-    pub(in crate::ingress) fn start_drain_at(&self, deadline: tokio::time::Instant) {
+    pub fn start_drain_at(&self, deadline: tokio::time::Instant) {
         *self
             .drain_deadline
             .lock()
@@ -674,7 +638,7 @@ impl Ingress {
     /// `start_drain`; drain-aware paths (the HTTP connection tasks, the
     /// built-in SSH terminal listener under ContinueUntilDeadline) fall
     /// back to cutting at the shutdown signal when it is None.
-    pub(in crate::ingress) fn drain_deadline(&self) -> Option<tokio::time::Instant> {
+    pub fn drain_deadline(&self) -> Option<tokio::time::Instant> {
         *self
             .drain_deadline
             .lock()
@@ -764,7 +728,7 @@ impl Ingress {
     /// Cloned handle to the frontend work accounting, so other ingress
     /// submodules (the agent-api proxy path and the SSH terminal listener)
     /// can count their frontend tasks for the drain wait.
-    pub(in crate::ingress) fn frontend_work_handle(&self) -> Arc<FrontendWork> {
+    pub fn frontend_work_handle(&self) -> Arc<FrontendWork> {
         self.frontend_work.clone()
     }
 
@@ -776,7 +740,7 @@ impl Ingress {
         self.http_pool.metrics()
     }
 
-    pub(super) async fn resolve_route(
+    pub async fn resolve_route(
         &self,
         instance_id: &str,
         target_port: u16,
@@ -797,7 +761,7 @@ impl Ingress {
             .await?)
     }
 
-    pub(super) async fn open_resolved_stream(
+    pub async fn open_resolved_stream(
         &self,
         route: RouteHandle,
         tenant_id: &str,
@@ -833,10 +797,7 @@ impl Ingress {
         Ok(ready)
     }
 
-    pub(super) async fn open_authorized_stream(
-        &self,
-        route: RouteHandle,
-    ) -> io::Result<IngressStream> {
+    pub async fn open_authorized_stream(&self, route: RouteHandle) -> io::Result<IngressStream> {
         if route
             .private_service_ports
             .contains(&route.target.target_port)
@@ -856,7 +817,7 @@ impl Ingress {
             .await
     }
 
-    async fn open_authorized_stream_with_activity(
+    pub async fn open_authorized_stream_with_activity(
         &self,
         route: RouteHandle,
         passive: bool,
@@ -915,22 +876,17 @@ impl Ingress {
         self.open_current_stream(replacement, passive).await
     }
 
-    #[cfg(feature = "agent-api")]
-    pub(super) fn subscribe_route_changes(
-        &self,
-    ) -> broadcast::Receiver<super::route_store::RouteChange> {
+    pub fn subscribe_route_changes(&self) -> broadcast::Receiver<super::route_store::RouteChange> {
         self.resolver.subscribe_changes()
     }
 
-    #[cfg(feature = "agent-api")]
-    pub(super) fn route_is_current(&self, route: &RouteHandle) -> bool {
+    pub fn route_is_current(&self, route: &RouteHandle) -> bool {
         self.resolver.route_is_current(route)
     }
 
     /// Open exactly the admitted execution. File transfers must not follow a
     /// replacement route between chunks or between upload and commit.
-    #[cfg(feature = "agent-api")]
-    pub(super) async fn open_pinned_stream(&self, route: RouteHandle) -> io::Result<IngressStream> {
+    pub async fn open_pinned_stream(&self, route: RouteHandle) -> io::Result<IngressStream> {
         self.open_current_stream(route, false).await
     }
 
@@ -1389,7 +1345,7 @@ impl Ingress {
         }
     }
 
-    async fn handle_http(
+    pub async fn handle_http(
         self: Arc<Self>,
         mut request: Request<Incoming>,
         ingress_security: IngressSecurity,
@@ -1565,30 +1521,39 @@ impl Ingress {
         let host_route = self.port_host_route(&request).is_some();
         adx_observability::trace::attribute("instance.id", instance_id.clone());
         adx_observability::trace::attribute("http.request.method", method.clone());
-        #[cfg(feature = "agent-api")]
-        let agent_data_error = if host_route {
-            None
+        let mut response_headers = None;
+        let mut agent_forward = false;
+        let extension_error = if !host_route {
+            if let Some(ext) = &self.extension {
+                match ext
+                    .prepare_data(self.as_ref(), &mut request, ingress_security)
+                    .await
+                {
+                    Ok(super::extension::PrepareOutcome::PassThrough) => None,
+                    Ok(super::extension::PrepareOutcome::ForwardDirect {
+                        direct_override,
+                        retryable,
+                        response_headers: mutations,
+                    }) => {
+                        agent_forward = true;
+                        if let Some(direct) = direct_override {
+                            request.extensions_mut().insert(DirectRouteOverride(direct));
+                        }
+                        if retryable {
+                            request.extensions_mut().insert(ManagedDirectRetry);
+                        }
+                        response_headers = Some(mutations);
+                        None
+                    }
+                    Err(response) => Some(response),
+                }
+            } else {
+                None
+            }
         } else {
-            self.prepare_agent_data(&mut request, ingress_security)
-                .await
-                .err()
+            None
         };
-        #[cfg(not(feature = "agent-api"))]
-        let agent_data_error: Option<Response<ProxyBody>> = None;
-        #[cfg(feature = "agent-api")]
-        let binding_notice = request
-            .extensions()
-            .get::<super::agent_access::BindingNotice>()
-            .cloned();
-        #[cfg(feature = "agent-api")]
-        let agent_forward = binding_notice.is_some()
-            || request
-                .extensions()
-                .get::<super::agent_access::InstanceAccess>()
-                .is_some();
-        #[cfg(not(feature = "agent-api"))]
-        let agent_forward = false;
-        let response = if let Some(response) = agent_data_error {
+        let response = if let Some(response) = extension_error {
             response
         } else if let Some(target) = match self.e2b_target(&request) {
             Ok(target) => target,
@@ -1601,41 +1566,16 @@ impl Ingress {
             self.proxy_direct(request, ingress_security).await
         } else {
             match request.uri().path() {
-                #[cfg(feature = "agent-api")]
-                path if super::digitalmategateway::entrypoint::DigitalMateGatewayApi::matches(
-                    path,
-                ) && self.digitalmategateway_api.is_some() =>
+                path if self
+                    .extension
+                    .as_ref()
+                    .is_some_and(|ext| ext.matches_route(path)) =>
                 {
-                    self.digitalmategateway_api
+                    self.extension
                         .as_ref()
-                        .expect("configured DigitalMateGateway API")
-                        .handle(request, self.clone())
+                        .expect("matched extension route")
+                        .handle_route(self.as_ref(), request, ingress_security)
                         .await
-                }
-                #[cfg(feature = "agent-api")]
-                path if super::agent_api::AgentApi::matches(path) && self.agent_api.is_some() => {
-                    if ingress_security == IngressSecurity::Plaintext {
-                        tls_required()
-                    } else {
-                        match self
-                            .authenticator
-                            .authenticate_request_with_policy(&request, true)
-                            .await
-                        {
-                            Ok(tenant) if !tenant.is_empty() => {
-                                self.agent_api
-                                    .as_ref()
-                                    .expect("configured Agent API")
-                                    .management(request, &tenant)
-                                    .await
-                            }
-                            Ok(_) => response_text(
-                                StatusCode::UNAUTHORIZED,
-                                "tenant authentication required",
-                            ),
-                            Err(error) => response_text(error.status(), &error.to_string()),
-                        }
-                    }
                 }
                 COMMAND_WATCH_PATH => {
                     self.handle_command_watch(&mut request, ingress_security)
@@ -1667,14 +1607,10 @@ impl Ingress {
                 _ => self.proxy_direct(request, ingress_security).await,
             }
         };
-        #[cfg(feature = "agent-api")]
-        let response = {
-            let mut response = response;
-            if let Some(notice) = binding_notice {
-                notice.apply(response.headers_mut());
-            }
-            response
-        };
+        let mut response = response;
+        if let Some(mutations) = response_headers {
+            mutations.apply(response.headers_mut());
+        }
         let status = response.status();
         let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.request_metrics.observe(status, duration_us);
@@ -1713,66 +1649,6 @@ impl Ingress {
             );
         }
         Ok(response)
-    }
-
-    #[cfg(feature = "agent-api")]
-    async fn prepare_agent_data<B>(
-        &self,
-        request: &mut Request<B>,
-        ingress_security: IngressSecurity,
-    ) -> Result<(), Response<ProxyBody>> {
-        use super::agent_access::AccessRequest;
-        let Some(access) = AccessRequest::parse(request)
-            .map_err(|error| super::agent_response::error_response(error, None))?
-        else {
-            return Ok(());
-        };
-        if ingress_security == IngressSecurity::Plaintext {
-            return Err(tls_required());
-        }
-        let identity = self
-            .authenticator
-            .authenticate_request_identity_with_policy(request, true)
-            .await
-            .map_err(|error| response_text(error.status(), &error.to_string()))?;
-        if identity.tenant_id.is_empty() {
-            return Err(response_text(
-                StatusCode::UNAUTHORIZED,
-                "tenant authentication required",
-            ));
-        }
-        let tenant = identity.tenant_id.clone();
-        request.extensions_mut().insert(identity);
-        if let adx_agent_core::target::Target::Instance(id) = &access.target {
-            let port = access.port.ok_or_else(|| {
-                response_text(
-                    StatusCode::BAD_REQUEST,
-                    "instance access requires an explicit port",
-                )
-            })?;
-            request
-                .headers_mut()
-                .remove(adx_agent_core::parameters::HEADER);
-            request
-                .extensions_mut()
-                .insert(super::agent_access::InstanceAccess(ParsedDirectPath {
-                    instance_id: id.clone(),
-                    target_port: port,
-                    stripped_path: access.backend_uri.path().into(),
-                    access_kind: AccessKind::PortForwarding,
-                }));
-            replace_request_path(request, &access.backend_uri.to_string())
-                .map_err(|_| response_text(StatusCode::BAD_REQUEST, "invalid backend URI"))?;
-            return Ok(());
-        }
-        let api = self
-            .agent_api
-            .as_ref()
-            .ok_or_else(|| response_text(StatusCode::NOT_FOUND, "managed access is disabled"))?;
-        api.prepare_data(request, &tenant, access)
-            .await
-            .map_err(|error| super::agent_response::error_response(error, None))?;
-        Ok(())
     }
 
     fn access_fields<B>(&self, request: &Request<B>) -> (&'static str, String, u16) {
@@ -1848,12 +1724,8 @@ impl Ingress {
     }
 
     fn direct_route<B>(&self, request: &Request<B>) -> Option<ParsedDirectPath> {
-        #[cfg(feature = "agent-api")]
-        if let Some(access) = request
-            .extensions()
-            .get::<super::agent_access::InstanceAccess>()
-        {
-            return Some(access.0.clone());
+        if let Some(override_path) = request.extensions().get::<DirectRouteOverride>() {
+            return Some(override_path.0.clone());
         }
         self.port_host_route(request).or_else(|| {
             parse_direct_path(
@@ -1923,16 +1795,6 @@ impl Ingress {
             "/readyz" => plain(StatusCode::SERVICE_UNAVAILABLE, "not ready"),
             "/metrics" => plain(StatusCode::OK, &{
                 let pool = self.http_pool.metrics();
-                #[cfg(feature = "agent-api")]
-                let extension = {
-                    let mut text = adx_observability::metrics::Text::default();
-                    if let Some(extension) = &self.metrics_extension {
-                        extension.render(&mut text);
-                    }
-                    text.finish()
-                };
-                #[cfg(not(feature = "agent-api"))]
-                let extension = String::new();
                 // Embedded Ingress exports the API Server's owning PID only once.
                 let process_metrics = adx_observability::process::metrics();
                 format!(
@@ -1958,8 +1820,7 @@ impl Ingress {
                      command_watch_reconnects {}\n\
                      command_watch_auth_failures {}\n\
                      command_watch_downstream_streams {}\n\
-                     {process_metrics}\n\
-                     {extension}",
+                     {process_metrics}",
                     usize::from(self.ready()),
                     self.resolver.cache_len(),
                     self.resolver.watch_revision(),
@@ -2448,14 +2309,17 @@ impl Ingress {
 
     async fn proxy_direct(
         &self,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         ingress_security: IngressSecurity,
     ) -> Response<ProxyBody> {
-        #[cfg(feature = "agent-api")]
-        if let Some(api) = &self.agent_api {
-            if api.can_retry_data(&request) {
-                return self
-                    .proxy_managed_direct(request, ingress_security, api)
+        if request
+            .extensions_mut()
+            .remove::<ManagedDirectRetry>()
+            .is_some()
+        {
+            if let Some(ext) = &self.extension {
+                return ext
+                    .proxy_managed_direct(self, request, ingress_security)
                     .await;
             }
         }
@@ -2464,81 +2328,24 @@ impl Ingress {
             .unwrap_or_else(|(response, _)| response)
     }
 
-    #[cfg(feature = "agent-api")]
-    async fn proxy_managed_direct(
+    pub async fn proxy_upgraded_http(
         &self,
-        mut request: Request<Incoming>,
-        ingress_security: IngressSecurity,
-        api: &super::agent_api::AgentApi,
+        request: Request<Incoming>,
+        stream: IngressStream,
+        backend_label: &'static str,
     ) -> Response<ProxyBody> {
-        if request.headers().contains_key(header::UPGRADE) {
-            if let Some((selection, backend_uri)) = api.take_service_selection(&mut request) {
-                let stream = match api.service_access().connect_service(self, selection).await {
-                    Ok((stream, _selection)) => stream,
-                    Err(super::agent_service::ServiceAccessError::Agent(error)) => {
-                        return super::agent_response::error_response(error, None);
-                    }
-                    Err(super::agent_service::ServiceAccessError::Ingress(error)) => {
-                        return error_response(error);
-                    }
-                };
-                let query = backend_uri
-                    .query()
-                    .map(strip_token_query)
-                    .unwrap_or_default();
-                let uri = if query.is_empty() {
-                    backend_uri.path().to_owned()
-                } else {
-                    format!("{}?{query}", backend_uri.path())
-                };
-                let Ok(uri) = uri.parse() else {
-                    return response_text(StatusCode::BAD_REQUEST, "invalid backend URI");
-                };
-                *request.uri_mut() = uri;
-                for name in [
-                    H_INSTANCE_ID,
-                    H_WORKLOAD_ID,
-                    H_TARGET_IP,
-                    H_TARGET_PORT,
-                    "x-auth",
-                    "authorization",
-                ] {
-                    request.headers_mut().remove(name);
-                }
-                let cancelled = stream.cancelled.clone();
-                return proxy_http(
-                    request,
-                    stream,
-                    "environment",
-                    Some(cancelled),
-                    self.frontend_work.clone(),
-                )
-                .await;
-            }
-        }
-        loop {
-            // Preserve only managed selection metadata. Ordinary fixed-ID forwarding keeps its
-            // original path with no header copying. The body is never cloned or buffered.
-            let uri = request.uri().clone();
-            let headers = request.headers().clone();
-            match self.proxy_direct_attempt(request, ingress_security).await {
-                Ok(response) => return response,
-                Err((response, mut unconsumed)) => {
-                    *unconsumed.uri_mut() = uri;
-                    *unconsumed.headers_mut() = headers;
-                    match api.retry_data(&mut unconsumed).await {
-                        Ok(true) => {
-                            request = unconsumed;
-                            continue;
-                        }
-                        Ok(false) => return response,
-                        Err(error) => return super::agent_response::error_response(error, None),
-                    }
-                }
-            }
-        }
+        let cancelled = stream.cancelled.clone();
+        proxy_http(
+            request,
+            stream,
+            backend_label,
+            Some(cancelled),
+            self.frontend_work.clone(),
+        )
+        .await
     }
-    async fn proxy_direct_attempt(
+
+    pub async fn proxy_direct_attempt(
         &self,
         mut request: Request<Incoming>,
         ingress_security: IngressSecurity,
@@ -2632,20 +2439,13 @@ impl Ingress {
         if route.e2b.is_some() {
             strip_service_credentials(&mut request, route.target.target_port);
         }
-        #[cfg(feature = "agent-api")]
         if parsed.access_kind == AccessKind::Direct {
             if let Some(access) = &self.execd_access {
                 if parsed.target_port == access.port {
-                    if let Err(error) = access
-                        .apply(&tenant_id, &parsed.instance_id, &mut request)
-                        .await
-                    {
-                        let status = match error {
-                            super::environment_files::ReadError::NotFound => StatusCode::NOT_FOUND,
-                            _ => StatusCode::BAD_GATEWAY,
-                        };
-                        return Ok(plain(status, "Environment file access unavailable"));
+                    if let Err(error) = self.authorize(&route, &tenant_id) {
+                        return Ok(error_response(error));
                     }
+                    access.apply_token(&mut request);
                 }
             }
         }
@@ -2990,7 +2790,7 @@ fn strip_gateway_envd_credentials<B>(request: &mut Request<B>) -> Result<(), htt
     Ok(())
 }
 
-fn replace_request_path<B>(request: &mut Request<B>, path: &str) -> Result<(), http::Error> {
+pub fn replace_request_path<B>(request: &mut Request<B>, path: &str) -> Result<(), http::Error> {
     // HTTP/2 carries Host in :authority. Path and credential rewrites must
     // preserve the original scheme and authority before shared forwarding.
     let mut parts = request.uri().clone().into_parts();
@@ -3153,7 +2953,7 @@ impl CommandWatchHub {
         gateway: &Ingress,
         route: RouteHandle,
         command_id: String,
-        _tenant_id: &str,
+        tenant_id: &str,
     ) -> io::Result<HubSubscription> {
         let key = WatchKey {
             environment_id: route.target.instance_id.clone(),
@@ -3179,7 +2979,7 @@ impl CommandWatchHub {
         // for each environment; the registry lock never covers an await.
         let entry = slot
             .entry
-            .get_or_try_init(|| self.connect(gateway, route, _tenant_id, slot.clone()))
+            .get_or_try_init(|| self.connect(gateway, route, tenant_id, slot.clone()))
             .await?;
         let receiver = entry.events.subscribe();
         entry
@@ -3197,26 +2997,23 @@ impl CommandWatchHub {
         &self,
         gateway: &Ingress,
         route: RouteHandle,
-        _tenant_id: &str,
+        tenant_id: &str,
         slot: Arc<WatchSlot>,
     ) -> io::Result<WatchEntry> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let request = "ws://execd/commands/watch"
             .into_client_request()
             .map_err(|error| io::Error::other(error.to_string()))?;
-        #[cfg(feature = "agent-api")]
         let request = {
             let mut request = request;
             if let Some(access) = &gateway.execd_access {
-                access
-                    .apply(_tenant_id, &route.target.instance_id, &mut request)
-                    .await
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "Environment runtime access unavailable",
-                        )
-                    })?;
+                gateway.authorize(&route, tenant_id).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Environment runtime access unavailable",
+                    )
+                })?;
+                access.apply_token(&mut request);
             }
             request
         };
@@ -3695,7 +3492,7 @@ fn request_has_credentials<B>(request: &Request<B>) -> bool {
         })
 }
 
-fn tls_required() -> Response<ProxyBody> {
+pub fn tls_required() -> Response<ProxyBody> {
     plain(
         StatusCode::UPGRADE_REQUIRED,
         "this route requires the Ingress TLS listener",
@@ -3717,6 +3514,12 @@ pub enum IngressOpenError {
     #[error("Relay connection failed: {0}")]
     Connect(#[from] io::Error),
 }
+
+#[derive(Clone)]
+struct DirectRouteOverride(ParsedDirectPath);
+
+#[derive(Clone, Copy)]
+struct ManagedDirectRetry;
 
 struct ActiveSession {
     revision: u64,
@@ -3775,7 +3578,7 @@ impl Drop for SessionGuard {
 /// active-task gauge the drain wait polls, plus the monotonic counter proving
 /// a replica stopped receiving new frontend connections.
 #[derive(Default)]
-pub(in crate::ingress) struct FrontendWork {
+pub struct FrontendWork {
     active: AtomicUsize,
     opened_total: AtomicU64,
 }
@@ -3784,12 +3587,12 @@ pub(in crate::ingress) struct FrontendWork {
 /// Created when a connection task starts, dropped when it ends, so `serve()`
 /// can wait for in-flight frontend work within the drain budget. Each task
 /// also ticks the opened counter once, on creation.
-pub(in crate::ingress) struct FrontendGuard {
+pub struct FrontendGuard {
     work: Arc<FrontendWork>,
 }
 
 impl FrontendGuard {
-    pub(in crate::ingress) fn new(work: Arc<FrontendWork>) -> Self {
+    pub fn new(work: Arc<FrontendWork>) -> Self {
         work.active.fetch_add(1, Ordering::Relaxed);
         work.opened_total.fetch_add(1, Ordering::Relaxed);
         Self { work }
@@ -3818,8 +3621,7 @@ pub struct IngressStream {
 }
 
 impl IngressStream {
-    #[cfg(feature = "agent-api")]
-    pub(super) fn cancellation(&self) -> watch::Receiver<bool> {
+    pub fn cancellation(&self) -> watch::Receiver<bool> {
         self.cancelled.clone()
     }
 }
@@ -3941,7 +3743,7 @@ async fn accept_ingress_tls(
     None
 }
 
-fn strip_token_query(query: &str) -> String {
+pub fn strip_token_query(query: &str) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(
             url::form_urlencoded::parse(query.as_bytes())
@@ -3988,7 +3790,7 @@ fn draining_rejection(version: Version) -> Response<ProxyBody> {
     response
 }
 
-fn error_response(error: IngressOpenError) -> Response<ProxyBody> {
+pub fn error_response(error: IngressOpenError) -> Response<ProxyBody> {
     // RouteChanged is emitted only before CONNECT or the business send. Keep
     // that typed evidence so clients can retry; never classify by message text.
     if matches!(
@@ -4821,8 +4623,7 @@ mod route_recovery_tests;
 #[cfg(all(test, feature = "mock-e2e"))]
 mod goaway_drain_tests;
 
-#[cfg(feature = "agent-api")]
-fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {
+pub fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .body(
@@ -4833,9 +4634,9 @@ fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {
         .expect("static response")
 }
 
-#[cfg(all(test, feature = "agent-api"))]
-#[path = "agent_api_tests.rs"]
-mod agent_api_tests;
+#[cfg(all(test, feature = "mock-e2e"))]
+#[path = "command_watch_auth_tests.rs"]
+mod command_watch_auth_tests;
 
 #[cfg(test)]
 mod processing_tests;
@@ -5364,21 +5165,39 @@ mod ready_tests {
         assert!(!gateway.ready(), "draining pulls the replica out of load");
     }
 
-    #[cfg(not(feature = "agent-api"))]
     #[test]
-    fn ready_flips_with_the_agent_api_path_compiled_out() {
-        // Direct guard for the SSH/direct-only build (agent-api is not a
-        // default feature): the enabled-path readiness check must be a
-        // no-op with the feature off, or /readyz — and with it LB
-        // admission for every entry path — would never flip. Runs under
-        // plain `cargo test -p data-plane-gateway`.
-        let (gateway, store) = gateway_with_store();
-        assert!(!gateway.ready());
+    fn ready_tracks_extension_readiness_when_attached() {
+        struct ToggleExtension(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        #[async_trait::async_trait]
+        impl super::super::extension::IngressExtension for ToggleExtension {
+            fn ready(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+            async fn handle_route(
+                &self,
+                _ingress: &Ingress,
+                _request: Request<Incoming>,
+                _security: IngressSecurity,
+            ) -> Response<ProxyBody> {
+                response_text(StatusCode::OK, "ok")
+            }
+        }
+        let ext_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = Arc::new(RouteStore::new());
         store.set_ready(true);
-        assert!(
-            gateway.ready(),
-            "no enabled-path latch may hold readiness back with agent-api compiled out"
-        );
+        let gateway = Ingress::new(
+            Arc::new(IngressRouteResolver::new(store)),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
+            IngressAuthenticator::disabled(),
+            50090,
+            8765,
+            "127.0.0.1:1",
+            vec![],
+        )
+        .with_extension(Arc::new(ToggleExtension(ext_ready.clone())));
+        assert!(!gateway.ready());
+        ext_ready.store(true, Ordering::Release);
+        assert!(gateway.ready());
         gateway.start_drain();
         assert!(!gateway.ready());
     }

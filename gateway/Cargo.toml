@@ -33,13 +33,9 @@ default = ["activity-client"]
 activity-client = ["dep:prost", "dep:tonic"]
 etcd-watch = ["dep:etcd-client"]
 mock-e2e = []
-agent-api = ["activity-client", "dep:adx-agent-core", "dep:adx-agent-api", "dep:russh", "dep:reqwest", "dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:deadpool-postgres", "dep:webpki-roots", "dep:jsonwebtoken", "dep:zeroize", "dep:time"]
 
 [dependencies]
 adx-core = { path = "../platform/crates/core" }
-russh = { version = "0.63.3", default-features = false, features = ["ring"], optional = true }
-adx-agent-core = { path = "../agent/crates/core", optional = true }
-adx-agent-api = { path = "../agent/api", optional = true }
 adx-observability = { path = "../crates/observability" }
 adx-process = { path = "../crates/process" }
 adx-transport = { path = "../crates/transport" }
@@ -47,7 +43,6 @@ adx-protocol = { path = "../platform/crates/protocol" }
 adx-discovery = { path = "../platform/crates/discovery" }
 sha2 = "0.10"
 ring = "0.17"
-zeroize = { version = "1", optional = true }
 hex = "0.4"
 mime_guess = "2"
 async-trait = "0.1"
@@ -83,22 +78,12 @@ uuid = { version = "1", features = ["v4"] }
 url = "2"
 tokio-tungstenite = "0.24"
 tokio-stream = { version = "0.1", features = ["net"] }
-time = { version = "0.3", optional = true }
-
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
-tokio-postgres = { version = "0.7", optional = true, features = ["with-time-0_3"] }
-tokio-postgres-rustls = { version = "0.13", optional = true }
-deadpool-postgres = { version = "0.14", optional = true }
-webpki-roots = { version = "1", optional = true }
-jsonwebtoken = { version = "9", optional = true }
 
 [dev-dependencies]
 opentelemetry = { version = "0.31", features = ["trace"] }
 opentelemetry_sdk = { version = "0.31", features = ["trace", "testing"] }
 axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }
 rand = "0.10"
-adx-activator = { path = "../agent/activator" }
-adx-agent-store = { path = "../agent/crates/store", features = ["test-memory"] }
 serde-saphyr = { version = "1.3", default-features = false, features = ["deserialize"] }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util", "process"] }

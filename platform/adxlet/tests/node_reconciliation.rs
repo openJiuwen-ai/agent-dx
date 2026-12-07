@@ -114,6 +114,9 @@ use std::{
 struct Runtime {
     actual: Mutex<Vec<RuntimeObservation>>,
     scans: AtomicUsize,
+    block_inventory: AtomicBool,
+    inventory_entered: tokio::sync::Notify,
+    inventory_release: tokio::sync::Notify,
     fail_remove: AtomicBool,
     remove_delay_ms: AtomicU64,
 }
@@ -135,6 +138,10 @@ impl RuntimeDriver for Runtime {
     }
     async fn inventory(&self) -> Result<Vec<RuntimeObservation>> {
         self.scans.fetch_add(1, Ordering::SeqCst);
+        if self.block_inventory.load(Ordering::SeqCst) {
+            self.inventory_entered.notify_one();
+            self.inventory_release.notified().await;
+        }
         Ok(self.actual.lock().unwrap().clone())
     }
     async fn remove(&self, id: &str) -> Result<()> {
@@ -266,9 +273,10 @@ async fn stalled_authority_report_is_bounded_and_keeps_admission_closed() {
         .authority
         .stall_report
         .store(true, Ordering::SeqCst);
+    authority.start_reporting(&node, Duration::from_millis(20), Duration::from_millis(10));
     let result = adxlet::node_reconciliation::reconcile_node(
         &mut authority.client,
-        &mut authority.registration,
+        authority.reporting.as_ref().unwrap(),
         &node,
         None,
         Duration::from_millis(20),
@@ -369,6 +377,7 @@ async fn preserve_shutdown_retains_session_without_contacting_departure_rpc() {
             .authority
             .stall_unregister
             .store(true, Ordering::SeqCst);
+        let _ = fixture.stop_reporting().unwrap().await;
         adxlet::node_reconciliation::finish_shutdown(
             adxlet::proxy::ShutdownMode::Preserve,
             &mut fixture.client,
@@ -391,6 +400,7 @@ async fn planned_departure_uses_exact_identity_and_bounds_unavailable_coordinato
     let mut fixture = authority::Fixture::new().await;
     fixture.cycle(&node).await.unwrap();
     node.drain().await.unwrap();
+    let _ = fixture.stop_reporting().unwrap().await;
     adxlet::node_reconciliation::finish_shutdown(
         adxlet::proxy::ShutdownMode::Drain,
         &mut fixture.client,
@@ -421,4 +431,318 @@ async fn planned_departure_uses_exact_identity_and_bounds_unavailable_coordinato
         tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
     ));
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+// The server and runtime gates stay closed until several heartbeat acknowledgments
+// arrive. A missing heartbeat fails the bounded wait rather than releasing a gate.
+async fn reports_while_blocked(control: &authority::Authority, before: usize) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let notified = control.report_received.notified();
+            if control.reports.lock().unwrap().len() >= before + 6 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("six heartbeats must arrive while reconciliation remains blocked");
+    let times = control.report_times.lock().unwrap();
+    let times = &times[before..];
+    let maximum = times
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap();
+    eprintln!(
+        "blocked reconciliation: {} reports, maximum heartbeat gap {:?}",
+        times.len(),
+        maximum
+    );
+    assert!(times.last().unwrap().duration_since(times[0]) >= Duration::from_millis(30));
+    assert!(maximum < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn blocked_inspect_keeps_heartbeats_during_startup_and_live_comparison() {
+    for live in [false, true] {
+        let node = authority::manager(Arc::new(Runtime::default()));
+        let mut fixture = authority::Fixture::new().await;
+        if live {
+            fixture.cycle(&node).await.unwrap();
+        }
+        fixture
+            .authority
+            .block_inspect
+            .store(true, Ordering::SeqCst);
+        let control = fixture.authority.clone();
+        let other = node.clone();
+        let cycle = tokio::spawn(async move { fixture.cycle(&other).await });
+        control.inspect_entered.notified().await;
+        let before = control.reports.lock().unwrap().len();
+        reports_while_blocked(&control, before).await;
+        assert_eq!(node.accepting_allocations(), live);
+        assert!(control.reports.lock().unwrap()[before..]
+            .iter()
+            .all(|r| r.reconciling != live && r.accepting_allocations == live));
+        control.inspect_release.notify_one();
+        cycle.await.unwrap().unwrap();
+        assert!(node.accepting_allocations());
+    }
+}
+
+#[tokio::test]
+async fn blocked_inventory_keeps_heartbeats_during_startup_and_live_comparison() {
+    for live in [false, true] {
+        let runtime = Arc::new(Runtime::default());
+        let node = authority::manager(runtime.clone());
+        let mut fixture = authority::Fixture::new().await;
+        if live {
+            fixture.cycle(&node).await.unwrap();
+        }
+        fixture.start_reporting(&node, Duration::from_secs(2), Duration::from_millis(10));
+        runtime.block_inventory.store(true, Ordering::SeqCst);
+        let control = fixture.authority.clone();
+        let other = node.clone();
+        let cycle = tokio::spawn(async move {
+            // Production currently caps live inventory at one reconciliation period.
+            // Use a longer comparison budget here to test independent report cadence.
+            adxlet::node_reconciliation::reconcile_node(
+                &mut fixture.client,
+                fixture.reporting.as_ref().unwrap(),
+                &other,
+                None,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+            )
+            .await
+        });
+        runtime.inventory_entered.notified().await;
+        let before = control.reports.lock().unwrap().len();
+        reports_while_blocked(&control, before).await;
+        assert_eq!(node.accepting_allocations(), live);
+        runtime.inventory_release.notify_one();
+        cycle.await.unwrap().unwrap();
+        assert!(node.accepting_allocations());
+    }
+}
+
+#[tokio::test]
+async fn heartbeat_fencing_cancels_a_blocked_old_catalog_before_reopening() {
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    let control = fixture.authority.clone();
+    control.block_inspect.store(true, Ordering::SeqCst);
+    let other = node.clone();
+    let cycle = tokio::spawn(async move {
+        let result = fixture.cycle(&other).await;
+        (fixture, result)
+    });
+    control.inspect_entered.notified().await;
+    control.requires_handshake.store(true, Ordering::SeqCst);
+    let (mut fixture, result) = tokio::time::timeout(Duration::from_secs(1), cycle)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    assert!(!node.accepting_allocations());
+    let before = control.reports.lock().unwrap().len();
+    reports_while_blocked(&control, before).await;
+    assert!(control.reports.lock().unwrap()[before..]
+        .iter()
+        .all(|r| r.reconciling && !r.accepting_allocations));
+    // A late old InspectNode reply cannot publish readiness for the next handshake.
+    control.block_inspect.store(false, Ordering::SeqCst);
+    control.inspect_release.notify_one();
+    assert!(!node.accepting_allocations());
+    fixture.cycle(&node).await.unwrap();
+    assert!(node.accepting_allocations());
+    assert!(control
+        .reports
+        .lock()
+        .unwrap()
+        .windows(2)
+        .all(|r| r[0].heartbeat_sequence < r[1].heartbeat_sequence));
+}
+
+#[tokio::test]
+async fn reconnect_serializes_with_a_late_report_and_preserves_live_admission() {
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    let control = fixture.authority.clone();
+    let reporting = fixture.reporting.as_ref().unwrap().clone();
+    let previous = reporting.state().generation;
+    control.block_next_report.store(true, Ordering::SeqCst);
+    control.report_entered.notified().await;
+    let client = fixture.client.clone();
+    let reconnected = tokio::spawn(async move { reporting.reconnect(client).await });
+    control.report_release.notify_one();
+    reconnected.await.unwrap().unwrap();
+    let reporting = fixture.reporting.as_ref().unwrap();
+    assert_eq!(reporting.state().generation, previous);
+    assert!(!reporting.state().registration.reconciling);
+    assert!(node.accepting_allocations());
+    node.reserve_local(&creating_spec()).unwrap();
+    fixture.cycle(&node).await.unwrap();
+    assert!(node.accepting_allocations());
+    assert!(control
+        .reports
+        .lock()
+        .unwrap()
+        .windows(2)
+        .all(|r| r[0].heartbeat_sequence < r[1].heartbeat_sequence));
+}
+
+#[tokio::test]
+async fn reporting_continues_without_reconciliation_and_stops_before_departure() {
+    for mode in [
+        adxlet::proxy::ShutdownMode::Preserve,
+        adxlet::proxy::ShutdownMode::Drain,
+    ] {
+        let node = authority::manager(Arc::new(Runtime::default()));
+        let mut fixture = authority::Fixture::new().await;
+        fixture.cycle(&node).await.unwrap();
+        node.begin_shutdown().unwrap();
+        let before = fixture.authority.reports.lock().unwrap().len();
+        reports_while_blocked(&fixture.authority, before).await;
+        assert!(fixture.authority.reports.lock().unwrap()[before..]
+            .iter()
+            .all(|r| !r.accepting_allocations));
+        let reporting = fixture.reporting.as_ref().unwrap().clone();
+        let _ = fixture.stop_reporting().unwrap().await;
+        adxlet::node_reconciliation::finish_shutdown(
+            mode,
+            &mut fixture.client,
+            &fixture.registration,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        let before = fixture.authority.reports.lock().unwrap().len();
+        assert!(reporting.reconnect(fixture.client.clone()).await.is_err());
+        assert_eq!(fixture.authority.reports.lock().unwrap().len(), before);
+        assert_eq!(
+            fixture.authority.departures.lock().unwrap().len(),
+            usize::from(mode == adxlet::proxy::ShutdownMode::Drain)
+        );
+    }
+}
+
+#[tokio::test]
+async fn periodic_inspection_precondition_preserves_live_admission() {
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    let generation = fixture.reporting.as_ref().unwrap().state().generation;
+    let before = fixture.authority.reports.lock().unwrap().len();
+    fixture
+        .authority
+        .reject_inspect
+        .store(true, Ordering::SeqCst);
+    let error = fixture.cycle(&node).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(node.accepting_allocations());
+    node.reserve_local(&creating_spec()).unwrap();
+    reports_while_blocked(&fixture.authority, before).await;
+    assert!(fixture.authority.reports.lock().unwrap()[before..]
+        .iter()
+        .all(|r| !r.reconciling && r.accepting_allocations));
+    assert_eq!(
+        fixture.reporting.as_ref().unwrap().state().generation,
+        generation
+    );
+    fixture
+        .authority
+        .reject_inspect
+        .store(false, Ordering::SeqCst);
+    fixture.cycle(&node).await.unwrap();
+    assert!(node.accepting_allocations());
+}
+
+#[tokio::test]
+async fn continuing_heartbeats_preserve_live_admission_across_primary_epochs() {
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let mut fixture = authority::Fixture::new().await;
+    fixture.authority.epoch.store(7, Ordering::SeqCst);
+    fixture.cycle(&node).await.unwrap();
+    let generation = fixture.reporting.as_ref().unwrap().state().generation;
+    let before = fixture.authority.reports.lock().unwrap().len();
+    fixture.authority.epoch.store(8, Ordering::SeqCst);
+    // No reconciliation runs during this primary change: the same node session
+    // must remain available solely through ordinary successful heartbeats.
+    reports_while_blocked(&fixture.authority, before).await;
+    assert_eq!(node.observed_coordinator_epoch(), 8);
+    assert!(node.accepting_allocations());
+    node.reserve_local(&creating_spec()).unwrap();
+    assert_eq!(
+        fixture.reporting.as_ref().unwrap().state().generation,
+        generation
+    );
+    let reports = fixture.authority.reports.lock().unwrap();
+    assert!(reports[before..]
+        .iter()
+        .all(|r| !r.reconciling && r.accepting_allocations));
+    assert!(reports.windows(2).all(|pair| {
+        pair[0].session_id == pair[1].session_id
+            && pair[0].heartbeat_sequence < pair[1].heartbeat_sequence
+    }));
+}
+
+#[tokio::test]
+async fn primary_change_during_inspection_preserves_live_admission() {
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let mut fixture = authority::Fixture::new().await;
+    fixture.authority.epoch.store(7, Ordering::SeqCst);
+    fixture.cycle(&node).await.unwrap();
+    let control = fixture.authority.clone();
+    control.block_inspect.store(true, Ordering::SeqCst);
+    let other = node.clone();
+    let cycle = tokio::spawn(async move { fixture.cycle(&other).await });
+    control.inspect_entered.notified().await;
+    let before = control.reports.lock().unwrap().len();
+    control.epoch.store(8, Ordering::SeqCst);
+    reports_while_blocked(&control, before).await;
+    assert!(node.accepting_allocations());
+    node.reserve_local(&creating_spec()).unwrap();
+    assert_eq!(node.observed_coordinator_epoch(), 8);
+    // Release the earlier epoch's inspection after a newer heartbeat succeeded.
+    control.inspect_release.notify_one();
+    cycle.await.unwrap().unwrap();
+    assert_eq!(node.observed_coordinator_epoch(), 8);
+    assert!(node.accepting_allocations());
+    assert!(control.reports.lock().unwrap()[before..]
+        .iter()
+        .all(|r| !r.reconciling && r.accepting_allocations));
+}
+
+#[tokio::test]
+async fn startup_read_failure_waits_for_next_reconciliation_period() {
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let mut fixture = authority::Fixture::new().await;
+    fixture.authority.unavailable.store(true, Ordering::SeqCst);
+    assert!(fixture.cycle(&node).await.is_err());
+    let period = Duration::from_secs(60);
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    // A queued wake would make the production loop immediately retry the same
+    // unavailable catalog. Poll that branch first without relying on a short sleep.
+    tokio::select! {
+        biased;
+        _ = node.wait_for_reconciliation(&mut interval) => panic!("ordinary startup read failure must wait for its period"),
+        _ = tokio::task::yield_now() => {},
+    }
+    assert!(!node.accepting_allocations());
+}
+
+#[tokio::test]
+async fn startup_handshake_accepts_new_coordinator_epoch() {
+    let node = authority::manager(Arc::new(Runtime::default()));
+    node.observe_coordinator_epoch(7);
+    let mut fixture = authority::Fixture::new().await;
+    fixture.authority.epoch.store(8, Ordering::SeqCst);
+    fixture.cycle(&node).await.unwrap();
+    assert_eq!(node.observed_coordinator_epoch(), 8);
+    assert!(fixture.authority.reports.lock().unwrap()[0].reconciling);
+    assert!(node.accepting_allocations());
 }

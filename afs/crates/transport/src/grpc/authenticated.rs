@@ -1,9 +1,15 @@
 //! Connection authentication with optional sustained TLS encryption.
 use super::TlsConfig;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{
+    client::WebPkiServerVerifier,
+    client::danger::ServerCertVerifier,
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+    server::WebPkiClientVerifier,
+};
 use std::{
+    collections::HashSet,
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::Path,
     pin::Pin,
     sync::Arc,
@@ -20,48 +26,146 @@ const MAGIC: [u8; 4] = *b"AFS1";
 pub struct AuthenticatedConnection {
     certificates: Arc<Vec<CertificateDer<'static>>>,
     remote: SocketAddr,
+    node_id: Option<String>,
 }
 #[derive(Clone)]
 pub(super) struct AuthenticatedTransport {
     encrypted: bool,
     client: Arc<rustls::ClientConfig>,
     server: Arc<rustls::ServerConfig>,
-    name: ServerName<'static>,
+    server_verifier: Arc<WebPkiServerVerifier>,
+    allowed_node_ips: Arc<HashSet<Ipv4Addr>>,
 }
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 fn certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
-    rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(path)?)).collect()
+    let file = std::fs::File::open(path).map_err(|error| {
+        invalid(format!(
+            "failed to read certificate {}: {error}",
+            path.display()
+        ))
+    })?;
+    rustls_pemfile::certs(&mut std::io::BufReader::new(file))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            invalid(format!(
+                "failed to parse certificate {}: {error}",
+                path.display()
+            ))
+        })
+}
+fn private_key(path: &Path) -> io::Result<PrivateKeyDer<'static>> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        invalid(format!(
+            "failed to read private key {}: {error}",
+            path.display()
+        ))
+    })?;
+    rustls_pemfile::private_key(&mut std::io::BufReader::new(file))
+        .map_err(|error| {
+            invalid(format!(
+                "failed to parse private key {}: {error}",
+                path.display()
+            ))
+        })?
+        .ok_or_else(|| invalid(format!("private key {} is empty", path.display())))
 }
 impl AuthenticatedTransport {
-    pub(super) fn new(tls: &TlsConfig) -> io::Result<Self> {
+    pub(super) fn new(tls: &TlsConfig, expected_node_ip: Option<Ipv4Addr>) -> io::Result<Self> {
         let TlsConfig::MutualTls {
             ca_certificate,
             identity_certificate,
             identity_private_key,
-            server_name,
             encryption_enabled,
+            allowed_node_ips,
         } = tls
         else {
             return Err(invalid("authenticated transport requires mTLS credentials"));
         };
         let mut roots = rustls::RootCertStore::empty();
         for c in certificates(ca_certificate)? {
-            roots.add(c).map_err(io::Error::other)?;
+            roots.add(c).map_err(|error| {
+                invalid(format!(
+                    "failed to load root CA file {}: {error}",
+                    ca_certificate.display()
+                ))
+            })?;
+        }
+        if roots.is_empty() {
+            return Err(invalid(format!(
+                "root CA file {} contains no certificates",
+                ca_certificate.display()
+            )));
         }
         let certs = certificates(identity_certificate)?;
-        let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(
-            identity_private_key,
-        )?))?
-        .ok_or_else(|| invalid("peer identity key missing"))?;
+        if certs.is_empty() {
+            return Err(invalid(format!(
+                "identity certificate chain {} is empty",
+                identity_certificate.display()
+            )));
+        }
+        let key = private_key(identity_private_key)?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let leaf = certs
+            .first()
+            .ok_or_else(|| invalid("identity certificate chain is empty"))?;
+        let server_verifier =
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots.clone()), provider.clone())
+                .build()
+                .map_err(|error| {
+                    invalid(format!(
+                        "failed to build root CA verifier from {}: {error}",
+                        ca_certificate.display()
+                    ))
+                })?;
+        if let Some(expected) = expected_node_ip {
+            server_verifier
+                .verify_server_cert(
+                    leaf,
+                    &certs[1..],
+                    &ServerName::IpAddress(expected.into()),
+                    &[],
+                    UnixTime::now(),
+                )
+                .map_err(|error| {
+                    invalid(format!(
+                        "identity certificate is not valid for required IP {expected}: {error}"
+                    ))
+                })?;
+        }
+        if !allowed_node_ips.is_empty() {
+            let client_verifier = WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots.clone()),
+                provider.clone(),
+            )
+            .build()
+            .map_err(|error| {
+                invalid(format!(
+                    "failed to build root CA verifier from {}: {error}",
+                    ca_certificate.display()
+                ))
+            })?;
+            client_verifier
+                .verify_client_cert(leaf, &certs[1..], UnixTime::now())
+                .map_err(|error| {
+                    invalid(format!(
+                        "identity certificate clientAuth verification failed: {error}"
+                    ))
+                })?;
+        }
         let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
             .with_root_certificates(roots.clone())
             .with_client_auth_cert(certs.clone(), key.clone_key())
-            .map_err(io::Error::other)?;
+            .map_err(|error| {
+                invalid(format!(
+                    "identity certificate chain {} and private key {} are unusable: {error}",
+                    identity_certificate.display(),
+                    identity_private_key.display()
+                ))
+            })?;
         client.alpn_protocols = vec![b"h2".to_vec()];
         client.resumption = rustls::client::Resumption::disabled();
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
@@ -75,7 +179,13 @@ impl AuthenticatedTransport {
             .map_err(io::Error::other)?
             .with_client_cert_verifier(verifier)
             .with_single_cert(certs, key)
-            .map_err(io::Error::other)?;
+            .map_err(|error| {
+                invalid(format!(
+                    "identity certificate chain {} and private key {} are unusable: {error}",
+                    identity_certificate.display(),
+                    identity_private_key.display()
+                ))
+            })?;
         server.alpn_protocols = vec![b"h2".to_vec()];
         // No encrypted post-handshake tickets may remain after the cutover.
         server.send_tls13_tickets = 0;
@@ -83,7 +193,8 @@ impl AuthenticatedTransport {
             encrypted: *encryption_enabled,
             client: Arc::new(client),
             server: Arc::new(server),
-            name: ServerName::try_from(server_name.clone()).map_err(io::Error::other)?,
+            server_verifier,
+            allowed_node_ips: Arc::new(allowed_node_ips.iter().copied().collect()),
         })
     }
     pub(super) async fn accept(&self, socket: TcpStream) -> io::Result<AuthenticatedIo> {
@@ -103,9 +214,16 @@ impl AuthenticatedTransport {
                 .ok_or_else(|| invalid("verified peer certificate missing"))?
                 .to_vec(),
         );
+        let node_id = authenticated_peer_node_id(
+            &certificates,
+            remote,
+            &self.allowed_node_ips,
+            &self.server_verifier,
+        )?;
         let identity = AuthenticatedConnection {
             certificates,
             remote,
+            node_id,
         };
         let mut first = [0];
         tls.read_exact(&mut first).await?;
@@ -163,10 +281,11 @@ impl AuthenticatedTransport {
         let port = uri
             .port_u16()
             .ok_or_else(|| invalid("peer endpoint port absent"))?;
+        let server_name = authenticated_server_name(&host, self.allowed_node_ips.as_ref())?;
         let socket = TcpStream::connect((host.as_str(), port)).await?;
         socket.set_nodelay(true)?;
         let mut tls = TlsConnector::from(self.client.clone())
-            .connect(self.name.clone(), socket)
+            .connect(server_name, socket)
             .await?;
         let mut hello = [0; 5];
         hello[..4].copy_from_slice(&MAGIC);
@@ -362,12 +481,27 @@ impl AsyncWrite for WireClient {
 
 impl AuthenticatedIo {
     pub(super) fn plain(socket: TcpStream) -> io::Result<Self> {
+        Self::plain_with_node_id(socket, None)
+    }
+
+    pub(super) fn plain_identified(
+        socket: TcpStream,
+        allowed_node_ips: &HashSet<Ipv4Addr>,
+    ) -> io::Result<Self> {
+        let remote = socket.peer_addr()?;
+        let node_id = peer_node_id_for_allowed_ip(remote, allowed_node_ips)?
+            .ok_or_else(|| invalid("plain transport requires cluster node IPs"))?;
+        Self::plain_with_node_id(socket, Some(node_id))
+    }
+
+    fn plain_with_node_id(socket: TcpStream, node_id: Option<String>) -> io::Result<Self> {
         let remote = socket.peer_addr()?;
         Ok(Self {
             inner: Wire::Plain(socket),
             identity: AuthenticatedConnection {
                 certificates: Arc::new(Vec::new()),
                 remote,
+                node_id,
             },
             prefix: None,
         })
@@ -385,18 +519,112 @@ pub fn peer_certificates<T>(
             .map(|identity| identity.certificates.clone())
     })
 }
-pub fn peer_remote_addr<T>(request: &tonic::Request<T>) -> Option<SocketAddr> {
-    request.remote_addr().or_else(|| {
-        request
-            .extensions()
-            .get::<AuthenticatedConnection>()
-            .map(|identity| identity.remote)
-    })
+pub fn peer_node_id<T>(request: &tonic::Request<T>) -> Option<String> {
+    request
+        .extensions()
+        .get::<AuthenticatedConnection>()
+        .and_then(|identity| identity.node_id.clone())
+}
+
+fn authenticated_peer_node_id(
+    certificates: &[CertificateDer<'static>],
+    remote: SocketAddr,
+    allowed_node_ips: &HashSet<Ipv4Addr>,
+    server_verifier: &WebPkiServerVerifier,
+) -> io::Result<Option<String>> {
+    let node_id = peer_node_id_for_allowed_ip(remote, allowed_node_ips)?;
+    if node_id.is_none() {
+        return Ok(None);
+    }
+    let remote_ip = ipv4_peer_ip(remote)?;
+    let leaf = certificates
+        .first()
+        .ok_or_else(|| invalid("verified peer certificate missing"))?;
+    server_verifier
+        .verify_server_cert(
+            leaf,
+            &certificates[1..],
+            &ServerName::IpAddress(remote_ip.into()),
+            &[],
+            UnixTime::now(),
+        )
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("verified peer certificate is not valid for peer IP {remote_ip}: {error}"),
+            )
+        })?;
+    Ok(node_id)
+}
+
+fn peer_node_id_for_allowed_ip(
+    remote: SocketAddr,
+    allowed_node_ips: &HashSet<Ipv4Addr>,
+) -> io::Result<Option<String>> {
+    if allowed_node_ips.is_empty() {
+        return Ok(None);
+    }
+    let remote_ip = ipv4_peer_ip(remote)?;
+    if !allowed_node_ips.contains(&remote_ip) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("peer IP {remote_ip} is not an allowed cluster node"),
+        ));
+    }
+    Ok(Some(node_id_for_ipv4(remote_ip)))
+}
+
+fn ipv4_peer_ip(remote: SocketAddr) -> io::Result<Ipv4Addr> {
+    match remote.ip() {
+        IpAddr::V4(ip) => Ok(ip),
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .ok_or_else(|| invalid("AFS node identity requires an IPv4 TCP peer address")),
+    }
+}
+
+fn authenticated_server_name(
+    host: &str,
+    allowed_node_ips: &HashSet<Ipv4Addr>,
+) -> io::Result<ServerName<'static>> {
+    if let Some(ip) = validate_server_host(host, allowed_node_ips)? {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    match host.parse::<IpAddr>() {
+        Ok(ip) => Ok(ServerName::IpAddress(ip.into())),
+        Err(_) => ServerName::try_from(host.to_owned()).map_err(io::Error::other),
+    }
+}
+
+pub(super) fn validate_server_host(
+    host: &str,
+    allowed_node_ips: &HashSet<Ipv4Addr>,
+) -> io::Result<Option<Ipv4Addr>> {
+    if allowed_node_ips.is_empty() {
+        return Ok(None);
+    }
+    let ip = host.parse::<Ipv4Addr>().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mTLS peer endpoint must use an IPv4 literal: {host}"),
+        )
+    })?;
+    if !allowed_node_ips.contains(&ip) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mTLS peer endpoint IP {ip} is not an allowed cluster node"),
+        ));
+    }
+    Ok(Some(ip))
+}
+
+pub fn node_id_for_ipv4(ip: Ipv4Addr) -> String {
+    format!("node-{}", ip.to_string().replace('.', "-"))
 }
 
 #[cfg(test)]
 #[path = "test_tls.rs"]
-mod test_tls;
+pub(super) mod test_tls;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,13 +653,16 @@ mod tests {
         )
         .unwrap();
         Arc::new(
-            AuthenticatedTransport::new(&TlsConfig::MutualTls {
-                encryption_enabled: encrypted,
-                ca_certificate: ca,
-                identity_certificate: cert,
-                identity_private_key: key,
-                server_name: "localhost".into(),
-            })
+            AuthenticatedTransport::new(
+                &TlsConfig::MutualTls {
+                    encryption_enabled: encrypted,
+                    ca_certificate: ca,
+                    identity_certificate: cert,
+                    identity_private_key: key,
+                    allowed_node_ips: vec![],
+                },
+                None,
+            )
             .unwrap(),
         )
     }
@@ -458,7 +689,7 @@ mod tests {
                 io.write_all(&body).await.unwrap();
                 io.flush().await.unwrap();
             });
-            let uri = format!("http://localhost:{}", addr.port()).parse().unwrap();
+            let uri = format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
             let mut io = client.connect_socket(uri).await.unwrap().into_inner();
             io.write_all(&vec![71; 131072]).await.unwrap();
             io.flush().await.unwrap();
@@ -486,7 +717,7 @@ mod tests {
             });
             assert!(
                 client
-                    .connect_socket(format!("http://localhost:{}", addr.port()).parse().unwrap())
+                    .connect_socket(format!("http://127.0.0.1:{}", addr.port()).parse().unwrap())
                     .await
                     .is_err()
             );
@@ -496,44 +727,38 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unified_transport_invalid_identity_is_rejected_in_both_modes() {
         for encrypted in [false, true] {
-            for fault in ["missing-client", "wrong-server", "wrong-ca"] {
+            for fault in ["missing-client", "wrong-ca"] {
                 let dir = tempfile::tempdir().unwrap();
                 let server = policy(dir.path(), encrypted, true);
                 let mut client = (*policy(dir.path(), encrypted, false)).clone();
-                if fault == "wrong-server" {
-                    client.name = ServerName::try_from("untrusted.invalid")
-                        .unwrap()
-                        .to_owned();
+                let mut roots = rustls::RootCertStore::empty();
+                let pem = if fault == "wrong-ca" {
+                    super::test_tls::CLIENT_CERT_PEM
                 } else {
-                    let mut roots = rustls::RootCertStore::empty();
-                    let pem = if fault == "wrong-ca" {
-                        super::test_tls::CLIENT_CERT_PEM
-                    } else {
-                        super::test_tls::CA_PEM
-                    };
-                    for c in rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_bytes())) {
-                        roots.add(c.unwrap()).unwrap();
-                    }
-                    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-                        rustls::crypto::ring::default_provider(),
-                    ))
-                    .with_safe_default_protocol_versions()
-                    .unwrap()
-                    .with_root_certificates(roots);
-                    let mut config = if fault == "missing-client" {
-                        builder.with_no_client_auth()
-                    } else {
-                        let certs = certificates(&dir.path().join("client.pem")).unwrap();
-                        let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
-                            std::fs::File::open(dir.path().join("client.key")).unwrap(),
-                        ))
-                        .unwrap()
-                        .unwrap();
-                        builder.with_client_auth_cert(certs, key).unwrap()
-                    };
-                    config.alpn_protocols = vec![b"h2".to_vec()];
-                    client.client = Arc::new(config);
+                    super::test_tls::CA_PEM
+                };
+                for c in rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_bytes())) {
+                    roots.add(c.unwrap()).unwrap();
                 }
+                let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots);
+                let mut config = if fault == "missing-client" {
+                    builder.with_no_client_auth()
+                } else {
+                    let certs = certificates(&dir.path().join("client.pem")).unwrap();
+                    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
+                        std::fs::File::open(dir.path().join("client.key")).unwrap(),
+                    ))
+                    .unwrap()
+                    .unwrap();
+                    builder.with_client_auth_cert(certs, key).unwrap()
+                };
+                config.alpn_protocols = vec![b"h2".to_vec()];
+                client.client = Arc::new(config);
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap();
                 let task = tokio::spawn(async move {
@@ -559,7 +784,7 @@ mod tests {
     }
     #[test]
     fn unified_transport_auth_only_requires_real_credentials() {
-        assert!(AuthenticatedTransport::new(&TlsConfig::Disabled).is_err());
+        assert!(AuthenticatedTransport::new(&TlsConfig::Disabled, None).is_err());
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unified_transport_slow_handshake_does_not_block_another_connection() {
@@ -573,7 +798,7 @@ mod tests {
             ca_certificate: dir.path().join("ca.pem"),
             identity_certificate: dir.path().join("server.pem"),
             identity_private_key: dir.path().join("server.key"),
-            server_name: "localhost".into(),
+            allowed_node_ips: vec![],
         };
         let incoming = super::super::SecurityManager::new(cfg)
             .unwrap()
@@ -590,10 +815,84 @@ mod tests {
         });
         let _slow = TcpStream::connect(addr).await.unwrap();
         client
-            .connect_socket(format!("http://localhost:{}", addr.port()).parse().unwrap())
+            .connect_socket(format!("http://127.0.0.1:{}", addr.port()).parse().unwrap())
             .await
             .unwrap();
         task.await.unwrap();
         drop(server);
+    }
+
+    #[test]
+    fn connection_identity_uses_remote_ip_and_certificate_ip_san() {
+        let certificates = rustls_pemfile::certs(&mut std::io::BufReader::new(
+            super::test_tls::SERVER_CERT_PEM.as_bytes(),
+        ))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let transport = policy(dir.path(), true, true);
+        let allowed = HashSet::from([Ipv4Addr::new(127, 0, 0, 1)]);
+        let node_id = authenticated_peer_node_id(
+            &certificates,
+            "127.0.0.1:41000".parse().unwrap(),
+            &allowed,
+            &transport.server_verifier,
+        )
+        .unwrap();
+        assert_eq!(node_id.as_deref(), Some("node-127-0-0-1"));
+
+        let wrong_remote = "10.0.0.11:41000".parse().unwrap();
+        assert!(
+            authenticated_peer_node_id(
+                &certificates,
+                wrong_remote,
+                &allowed,
+                &transport.server_verifier,
+            )
+            .is_err(),
+            "certificate SAN must match the actual peer IP"
+        );
+    }
+
+    #[test]
+    fn plain_identity_uses_only_the_actual_peer_ip() {
+        let allowed = HashSet::from([Ipv4Addr::new(10, 0, 0, 11)]);
+        let node_id =
+            peer_node_id_for_allowed_ip("10.0.0.11:41000".parse().unwrap(), &allowed).unwrap();
+        assert_eq!(node_id.as_deref(), Some("node-10-0-0-11"));
+
+        let error =
+            peer_node_id_for_allowed_ip("10.0.0.12:41000".parse().unwrap(), &allowed).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn peer_node_id_is_reused_from_the_connection_context() {
+        let mut request = tonic::Request::new(());
+        request.extensions_mut().insert(AuthenticatedConnection {
+            certificates: Arc::new(Vec::new()),
+            remote: "10.0.0.11:41000".parse().unwrap(),
+            node_id: Some("node-10-0-0-11".into()),
+        });
+        for _ in 0..1_000 {
+            assert_eq!(peer_node_id(&request).as_deref(), Some("node-10-0-0-11"));
+        }
+    }
+
+    #[test]
+    fn client_rejects_destinations_outside_cluster_nodes() {
+        let allowed = HashSet::from([Ipv4Addr::new(10, 0, 0, 11)]);
+        assert!(
+            authenticated_server_name("10.0.0.11", &allowed).is_ok(),
+            "cluster destination must be accepted"
+        );
+        assert!(
+            authenticated_server_name("10.0.0.12", &allowed).is_err(),
+            "out-of-cluster destination must be rejected"
+        );
+        assert!(
+            authenticated_server_name("afs-meta", &allowed).is_err(),
+            "cluster destinations must be IPv4 literals"
+        );
     }
 }

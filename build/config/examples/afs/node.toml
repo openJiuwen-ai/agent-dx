@@ -1,10 +1,14 @@
-# Shared AFS internal TCP/gRPC policy: always authenticate configured mTLS identity; encrypt application traffic only when true.
-tls_encryption_enabled = false
+# Shared AFS internal TCP/gRPC policy: authenticated and encrypted mTLS.
+auth_mode = "mtls"
+tls_encryption_enabled = true
 
-id = "node-a"
-grpc_listen = "127.0.0.1:7500"
+id = "node-192-0-2-10"
+grpc_listen = "0.0.0.0:7500"
 rest_listen = "127.0.0.1:7501"
-meta_endpoint = "https://127.0.0.1:7400"
+meta_endpoint = "https://192.0.2.10:7400"
+advertise_endpoint = "https://192.0.2.10:7500"
+# Replace this documentation address, endpoint addresses and the derived id on each node.
+cluster_nodes = ["192.0.2.10"]
 # Diagnostics only: the peer that the Node REST `diagnose` route probes. Starting
 # with it set logs config.test_only_option_enabled at WARN.
 # peer_endpoint = "https://127.0.0.1:7500"
@@ -111,12 +115,10 @@ experimental_ownerfs_workspace_bind = false
 # point it at the parent of those directories, e.g.:
 # ownerfs_data_dir = "/home/agentos/.users"
 
-# Generate this local-only material with prepare-local-tls.sh. The shared DNS
-# name is present in both local server certificates for this loopback example.
+# Materialize these paths with the deployment certificate provider.
 tls_ca_certificate = "/opt/adx/config/afs/tls/ca.pem"
-tls_identity_certificate = "/opt/adx/config/afs/tls/node-a.pem"
-tls_identity_private_key = "/opt/adx/config/afs/tls/node-a-key.pem"
-tls_server_name = "afs-cluster"
+tls_identity_certificate = "/opt/adx/config/afs/tls/node-192-0-2-10.pem"
+tls_identity_private_key = "/opt/adx/config/afs/tls/node-192-0-2-10-key.pem"
 
 # DFS live uploads and unpublished metadata (native and S3 storage alike).
 # With S3, uploads are capped at 4 in flight.
@@ -132,9 +134,6 @@ dfs_background_commit_ms = 5000
 # Write-body pool idle capacity is independent of the native live limit above.
 # Zero disables idle retention. This does not change S3 pipeline budgets.
 dfs_write_buffer_idle_bytes = 134217728
-
-[trusted_node_certs]
-node-a = "/opt/adx/config/afs/tls/node-a.pem"
 
 # Optional external S3 durability for a NEW DFS filesystem only.
 # Configure the same store/generation on Meta and every DFS Node; retain R1
@@ -170,10 +169,10 @@ node-a = "/opt/adx/config/afs/tls/node-a.pem"
 # capacity_bytes = 268435456
 
 [hixl]
-# HIXL handles eligible OwnerFs buffered reads in auto mode with an engine_id,
-# or in explicit hixl mode. It requires a native HIXL build, mTLS, and an
-# explicit list of peers with administrator-managed trusted_node_certs.
-# trusted_peers = ["node-b"]
+# Auto skips HIXL when no devices are configured. Explicit hixl mode requires
+# at least one device entry. HIXL requires a native HIXL build, encrypted mTLS,
+# cluster_nodes, and an explicit list of peers.
+# trusted_peers = ["node-192-0-2-11"] # Add its IP to cluster_nodes first.
 # Enable only when opened data is immutable and read authorization stays valid.
 # ownerfs_snapshot_reads = false
 # Buffered HIXL writes require opt-in on both sides.
@@ -187,7 +186,15 @@ node-a = "/opt/adx/config/afs/tls/node-a.pem"
 # receive_slots = 256
 # export_slots_per_session = 32
 # ownerfs_sessions_per_home = 8
-# ownerfs_read_group_bytes = 33554432 # default; up to 128 MiB
+# Each device reuses one read control session per Home. The budget above caps
+# the total in-flight read and buffered write windows per Home across all lanes
+# (1..=128, at least the local device count when HIXL is enabled).
+# A full 32 MiB read group takes one window permit and uses eight 4 MiB slots
+# in each participating pool.
+# For A3 multi-device FabricMem remote reads, see node-a3-fabricmem-read.toml.
+# ownerfs_read_group_bytes = 33554432 # default; up to 128 MiB and 64 descriptors per transfer
+# Separate process-wide read budget, default 1 GiB. Size for the in-flight groups.
+# ownerfs_read_group_host_budget_bytes = 1073741824
 # ownerfs_min_file_bytes = 1048576 # Auto read-window threshold: file size at Open.
 # Auto write threshold: payload bytes in each request, checked before Prepare
 # or write slot reuse. Smaller writes use the existing RDMA/gRPC policy.
@@ -219,5 +226,22 @@ node-a = "/opt/adx/config/afs/tls/node-a.pem"
 # No candidate or an existing non-default policy means the original policy is inherited.
 # AFS_HIXL_NUMA reports source=pci|worker_cpu|unknown and policy=preferred|inherited.
 # This is a memory preference, not a page-placement guarantee. No extra key or CPU pinning.
+# Keep shared [hixl] settings above the first device entry. The engine port
+# defaults to engine_base_port + device_id; the sum must be in 1..=65535.
+# engine_base_port = 20000
+# Set a reachable engine IP if necessary. By default, use the literal IP in
+# advertise_endpoint, or the IP in grpc_listen if advertise_endpoint is unset.
+# engine_ip = "192.0.2.10"
+
+# Uncomment the header and device_id for each device (up to 16). The optional
+# engine_id overrides the full engine address. Fabric uses only this engine
+# address and rejects device_listen_port. For non-Fabric devices, the
+# SDK listen port defaults to engine port + 10000 (use -10000 if +10000 exceeds
+# 65535). Override with device_listen_port if needed; port conflicts are rejected.
+# [[hixl.devices]]
 # device_id = 0  # ACL-visible NPU ID.
-# engine_id = "192.0.2.10:7920" # replace with this node's reachable IP:port
+# engine_id = "192.0.2.10:21000" # optional override
+# device_listen_port = 31000 # optional override
+
+# [[hixl.devices]]
+# device_id = 1

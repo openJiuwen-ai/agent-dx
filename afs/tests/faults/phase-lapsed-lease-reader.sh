@@ -9,9 +9,11 @@
 # An open writer is no evidence of a valid lease; the version a read selected stays referenced regardless.
 set -u
 python3 -u - "$ROOT" <<'PY'
-import glob, json, mmap, os, signal, sys, time, urllib.request
+import glob, json, mmap, os, signal, sys, time
 
 root = sys.argv[1]
+sys.path.insert(0, os.environ["FAULTS"])
+from ns_http import get_text
 a, b = (os.path.join(root, d, "lapsed-lease") for d in ("mnt", "mnt-b"))
 pid = int(open(os.path.join(root, "node.pid")).read())
 size = 2 * 1024 * 1024
@@ -36,8 +38,9 @@ def chunks(node):
             if "/chunks/" in p and os.path.isfile(p) and os.stat(p).st_size >= 256 * 1024}
 
 def versions():
-    with urllib.request.urlopen("http://127.0.0.1:7401/v1/store", timeout=5) as response:
-        return json.load(response)["entities"].get("dfs_file_version", 0)
+    return json.loads(get_text(f"{os.environ['META_HTTP_URL']}/v1/store"))["entities"].get(
+        "dfs_file_version", 0
+    )
 
 def wait_gone(paths, seconds):
     end = time.monotonic() + seconds

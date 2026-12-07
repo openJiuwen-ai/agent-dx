@@ -9,7 +9,7 @@ same change.
   schedulable node resources, scheduler compatibility operations and
   administrator-only tenant API Key management. API Server serves these routes
   through Ingress. Agent components use the same Environment capability; Agent
-  business routes are documented separately under `agent/`.
+  business routes are documented separately under `recipes/adx-run/`.
 - [`data-plane.yaml`](data-plane.yaml) describes the typed runtime data API
   forwarded by Ingress and Relay to EXECD: health, invocation, resumable upload,
   download, PTY and command-watch WebSocket setup.

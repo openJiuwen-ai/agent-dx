@@ -283,6 +283,7 @@ service_overrides:
   adxlet:
     config:
       node_id: custom-node
+      listen: 10.0.0.10:19001
       tls:
         certificate: /etc/adx/tls/custom-node.pem
     env:
@@ -308,7 +309,7 @@ service_overrides:
         .unwrap();
     assert_eq!(node.role, Role::Adxlet);
     assert_eq!(node.config["node_id"], "custom-node");
-    assert_eq!(node.config["listen"], "0.0.0.0:19001");
+    assert_eq!(node.config["listen"], "10.0.0.10:19001");
     assert_eq!(node.config["tls"]["ca"], "/opt/adx/config/tls/ca.pem");
     assert_eq!(
         node.config["tls"]["certificate"],
@@ -395,6 +396,118 @@ fn api_profiles_render_wildcard_host_paths_and_preserve_explicit_overrides() {
             assert_eq!(api["allowed_host_paths"], expected, "{profile}/{case}");
         }
     }
+}
+
+fn host_of(address: &str) -> &str {
+    let address = address
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let address = address.split('/').next().unwrap_or(address);
+    address
+        .rsplit_once(':')
+        .map(|(host, _port)| host)
+        .unwrap_or(address)
+}
+
+#[test]
+fn standalone_profiles_bind_exactly_what_they_advertise() {
+    let root = tempfile::tempdir().unwrap();
+    for profile in ["standalone", "standalone-external-redis"] {
+        let path = root.path().join(format!("{profile}.yaml"));
+        std::fs::write(
+            &path,
+            format!(
+                "schema_version: 1
+profile: {profile}
+"
+            ),
+        )
+        .unwrap();
+        let deployment = Deployment::load(&path).unwrap();
+
+        let coordinator = deployment
+            .services
+            .iter()
+            .find(|service| service.role == Role::Coordinator)
+            .unwrap();
+        let listen = coordinator.config["listen"].as_str().unwrap();
+        let advertised = coordinator.config["advertised_address"].as_str().unwrap();
+        assert_eq!(host_of(listen), host_of(advertised), "{profile}");
+        assert_eq!(host_of(listen), "127.0.0.1", "{profile}");
+
+        let node = deployment
+            .services
+            .iter()
+            .find(|service| service.role == Role::Adxlet)
+            .unwrap();
+        let listen = node.config["listen"].as_str().unwrap();
+        let advertised = node.config["advertised_address"].as_str().unwrap();
+        assert_eq!(host_of(listen), host_of(advertised), "{profile}");
+        assert_eq!(host_of(listen), "127.0.0.1", "{profile}");
+        assert_eq!(
+            host_of(node.config["proxy_address"].as_str().unwrap()),
+            "127.0.0.1",
+            "{profile}"
+        );
+        let relay_bind = node.env.get("ADX_DATA_PLANE_RELAY_BIND").unwrap();
+        let relay_advertise = node
+            .env
+            .get("ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS")
+            .unwrap();
+        assert_eq!(host_of(relay_bind), host_of(relay_advertise), "{profile}");
+        assert_eq!(host_of(relay_bind), "127.0.0.1", "{profile}");
+        let ingress = deployment
+            .services
+            .iter()
+            .find(|service| service.role == Role::Ingress)
+            .unwrap();
+        assert_eq!(
+            ingress.env["ADX_DATA_PLANE_INGRESS_TLS_BIND"], "0.0.0.0:8443",
+            "{profile}"
+        );
+        assert_eq!(
+            ingress.env["ADX_DATA_PLANE_INGRESS_NODE_TLS_SERVER_NAME"], "auto",
+            "{profile}"
+        );
+    }
+}
+
+#[test]
+fn profile_accepts_documented_redis_tls_certificate_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let ca = root.path().join("ca.pem");
+    let cert = root.path().join("client.pem");
+    let key = root.path().join("client.key");
+    std::fs::write(&ca, b"test-ca").unwrap();
+    std::fs::write(&cert, b"test-cert").unwrap();
+    std::fs::write(&key, b"test-key").unwrap();
+    let path = root.path().join("profile.yaml");
+    let yaml = format!(
+        "schema_version: 1
+profile: coordinator
+redis_url: rediss://127.0.0.1:6379/
+redis_tls_ca: \"{}\"
+redis_tls_cert: \"{}\"
+redis_tls_key: \"{}\"
+",
+        ca.display().to_string().replace('\\', "/"),
+        cert.display().to_string().replace('\\', "/"),
+        key.display().to_string().replace('\\', "/"),
+    );
+    std::fs::write(&path, yaml).unwrap();
+
+    let deployment = Deployment::load(&path).unwrap();
+    assert_eq!(deployment.redis_tls_ca.as_deref(), Some(ca.as_path()));
+    assert_eq!(deployment.redis_tls_cert.as_deref(), Some(cert.as_path()));
+    assert_eq!(deployment.redis_tls_key.as_deref(), Some(key.as_path()));
+    deployment.validate_redis_tls_material().unwrap();
+
+    let processes = deployment.render(&root.path().join("rendered")).unwrap();
+    assert!(processes.iter().all(|process| {
+        process.env.get("ADX_REDIS_TLS_CA") == Some(&ca.display().to_string())
+            && process.env.get("ADX_REDIS_TLS_CERT") == Some(&cert.display().to_string())
+            && process.env.get("ADX_REDIS_TLS_KEY") == Some(&key.display().to_string())
+    }));
 }
 
 #[test]
@@ -599,10 +712,10 @@ fn afs_roles_reject_implicit_or_unsafe_configuration() {
 #[test]
 fn ingress_api_profile_embeds_ingress_in_apiserver_by_default() {
     let root = tempfile::tempdir().unwrap();
-    let mut deployment: Deployment = serde_saphyr::from_str(include_str!(
-        "../../../build/config/examples/deployment-ingress-api.yaml"
-    ))
-    .unwrap();
+    let source = include_str!("../../../build/config/examples/deployment-ingress-api.yaml");
+    // The example file is the explicit test input for this address.
+    assert!(source.contains("ADX_DATA_PLANE_INGRESS_TLS_BIND: 0.0.0.0:8443"));
+    let mut deployment: Deployment = serde_saphyr::from_str(source).unwrap();
     deployment.package_dir = root.path().join("package");
     deployment.state_dir = root.path().join("state");
 
@@ -631,10 +744,10 @@ fn ingress_api_profile_embeds_ingress_in_apiserver_by_default() {
 
 #[test]
 fn embedded_ingress_accepts_identical_shared_environment_and_rejects_conflicts() {
-    let mut deployment: Deployment = serde_saphyr::from_str(include_str!(
-        "../../../build/config/examples/deployment-ingress-api.yaml"
-    ))
-    .unwrap();
+    let source = include_str!("../../../build/config/examples/deployment-ingress-api.yaml");
+    // The example file is the explicit test input for this address.
+    assert!(source.contains("ADX_DATA_PLANE_INGRESS_TLS_BIND: 0.0.0.0:8443"));
+    let mut deployment: Deployment = serde_saphyr::from_str(source).unwrap();
     let api = deployment
         .services
         .iter_mut()
@@ -664,10 +777,10 @@ fn embedded_ingress_accepts_identical_shared_environment_and_rejects_conflicts()
 #[test]
 fn ingress_api_profile_can_render_explicit_standalone_ingress() {
     let root = tempfile::tempdir().unwrap();
-    let mut deployment: Deployment = serde_saphyr::from_str(include_str!(
-        "../../../build/config/examples/deployment-ingress-api.yaml"
-    ))
-    .unwrap();
+    let source = include_str!("../../../build/config/examples/deployment-ingress-api.yaml");
+    // The example file is the explicit test input for this address.
+    assert!(source.contains("ADX_DATA_PLANE_INGRESS_TLS_BIND: 0.0.0.0:8443"));
+    let mut deployment: Deployment = serde_saphyr::from_str(source).unwrap();
     deployment.package_dir = root.path().join("package");
     deployment.state_dir = root.path().join("state");
     deployment
@@ -1133,6 +1246,8 @@ fn node_control_stream_example_survives_profile_expansion_and_render() {
         .replace("${ADX_NODE_ID}", "worker-stream")
         .replace("${ADX_NODE_ADDRESS}", "192.0.2.10")
         .replace("${ADX_RUNTIME_CONTROL_ADDRESS}", "http://192.0.2.10:19003");
+    // The example file is the explicit test input for this address.
+    assert!(yaml.contains("listen: 0.0.0.0:19003"));
     std::fs::write(&path, yaml).unwrap();
     let deployment = Deployment::load(&path).unwrap();
     let node = deployment
@@ -1224,4 +1339,317 @@ fn example_creation_metrics_scrape_matches_the_private_api_listener() {
         job["static_configs"][0]["targets"],
         json!(["127.0.0.1:19093"])
     );
+}
+
+#[test]
+fn redis_password_env_encodes_secret_and_expands_pod_uid_without_gomplate() {
+    let root = tempfile::tempdir().unwrap();
+    let var = "ADX_DEPLOY_TEST_REDIS_PASS";
+    let uid_var = "ADX_DEPLOY_TEST_POD_UID";
+    // SAFETY: this test owns uniquely named variables and no other test mutates them.
+    unsafe {
+        std::env::set_var(var, "p@ss#word/1");
+        std::env::set_var(uid_var, "pod-uid-42");
+    }
+    let path = root.path().join("deployment.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+schema_version: 1
+package_dir: /opt/adx
+state_dir: /work/supervisor-${{{uid_var}}}
+redis_url: redis://redis:6379/
+redis_password_env: {var}
+namespace: test
+restart_delay_ms: 1000
+stop_timeout_seconds: 30
+services:
+  - id: coordinator
+    role: coordinator
+    config: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let deployment = Deployment::load(&path).unwrap();
+    // SAFETY: this test removes the same uniquely named variables before returning.
+    unsafe {
+        std::env::remove_var(var);
+        std::env::remove_var(uid_var);
+    }
+    assert_eq!(
+        deployment.state_dir.to_string_lossy(),
+        "/work/supervisor-pod-uid-42"
+    );
+    assert_eq!(
+        deployment.redis_url,
+        "redis://:p%40ss%23word%2F1@redis:6379/"
+    );
+    assert!(deployment.redis_password_env.is_none());
+
+    let effective = deployment.effective_yaml().unwrap();
+    std::fs::write(&path, effective).unwrap();
+    let reloaded = Deployment::load(&path).unwrap();
+    assert_eq!(reloaded.redis_url, deployment.redis_url);
+}
+
+#[test]
+fn rediss_requires_readable_redis_tls_ca_and_injects_it_into_service_env() {
+    let root = tempfile::tempdir().unwrap();
+    let ca = root.path().join("ca.crt");
+    let cert = root.path().join("client.crt");
+    let key = root.path().join("client.key");
+    std::fs::write(&ca, b"test-ca").unwrap();
+    std::fs::write(&cert, b"test-cert").unwrap();
+    std::fs::write(&key, b"test-key").unwrap();
+
+    let mut deployment = test_deployment(root.path());
+    deployment.redis_url = "rediss://127.0.0.1:6379/".to_owned();
+    deployment.redis_tls_ca = None;
+    deployment.redis_tls_cert = None;
+    deployment.redis_tls_key = None;
+    let error = deployment
+        .validate_redis_tls_material()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("redis_tls_ca"), "{error}");
+    // status/stop load the deployment through validate(); a missing CA path must
+    // not block them either.
+    deployment.validate().unwrap();
+
+    // CA readability is a filesystem concern and must not make plain config
+    // loading fail: adxctl status/stop still need to reach a running deployment
+    // while the CA is temporarily missing (e.g. during certificate rotation).
+    deployment.redis_tls_ca = Some(root.path().join("missing-ca.crt"));
+    deployment.validate().unwrap();
+    let error = deployment
+        .validate_redis_tls_material()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not readable"), "{error}");
+
+    deployment.redis_tls_ca = Some(ca.clone());
+    deployment.redis_tls_cert = Some(cert.clone());
+    deployment.redis_tls_key = Some(key.clone());
+    deployment.validate_redis_tls_material().unwrap();
+    let processes = deployment
+        .render(&root.path().join("rediss-render"))
+        .unwrap();
+    assert!(processes.iter().all(|process| {
+        process.env.get("ADX_REDIS_TLS_CA") == Some(&ca.display().to_string())
+            && process.env.get("ADX_REDIS_TLS_CERT") == Some(&cert.display().to_string())
+            && process.env.get("ADX_REDIS_TLS_KEY") == Some(&key.display().to_string())
+    }));
+}
+
+#[test]
+fn rediss_rejects_a_managed_redis_service() {
+    let root = tempfile::tempdir().unwrap();
+    let ca = root.path().join("ca.crt");
+    std::fs::write(&ca, b"test-ca").unwrap();
+    let path = root.path().join("managed-redis.yaml");
+    let ca_path = ca.display().to_string();
+    let package = root
+        .path()
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/");
+    let data = root
+        .path()
+        .join("redis")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    std::fs::write(
+        &path,
+        format!(
+            r#"schema_version: 1
+package_dir: "{package}"
+state_dir: "{package}/state"
+redis_url: rediss://127.0.0.1:6379/
+redis_tls_ca: "{ca_path}"
+namespace: test
+restart_delay_ms: 1000
+stop_timeout_seconds: 30
+services:
+  - id: redis
+    role: redis
+    config:
+      bind: 127.0.0.1
+      port: 6379
+      data_dir: "{data}"
+      appendfsync: everysec
+  - id: coordinator
+    role: coordinator
+    config: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let error = Deployment::load(&path).err().unwrap().to_string();
+    assert!(error.contains("managed Redis"), "{error}");
+}
+
+#[test]
+fn rediss_load_does_not_require_a_readable_ca_for_status_and_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("missing-ca.yaml");
+    let package = root
+        .path()
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let ca_path = root
+        .path()
+        .join("does-not-exist.pem")
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let cert_path = root
+        .path()
+        .join("client.crt")
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let key_path = root
+        .path()
+        .join("client.key")
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    std::fs::write(&cert_path, b"test-cert").unwrap();
+    std::fs::write(&key_path, b"test-key").unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            r#"schema_version: 1
+package_dir: "{package}"
+state_dir: "{package}/state"
+redis_url: rediss://127.0.0.1:6379/
+redis_tls_ca: "{ca_path}"
+redis_tls_cert: "{cert_path}"
+redis_tls_key: "{key_path}"
+namespace: test
+restart_delay_ms: 1000
+stop_timeout_seconds: 30
+services:
+  - id: coordinator
+    role: coordinator
+    config: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    // adxctl status/stop load the deployment through validate(); they must keep
+    // working while the CA is temporarily unavailable (certificate rotation,
+    // unmounted secret, mistyped path). Only start/render paths check the file.
+    let deployment = Deployment::load(&path).unwrap();
+    let error = deployment
+        .validate_redis_tls_material()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not readable"), "{error}");
+}
+
+#[test]
+fn redis_tls_material_rejects_plaintext_url() {
+    let root = tempfile::tempdir().unwrap();
+    let ca = root.path().join("ca.crt");
+    std::fs::write(&ca, b"test-ca").unwrap();
+    let mut deployment = test_deployment(root.path());
+    deployment.redis_url = "redis://127.0.0.1:6379/".to_owned();
+    deployment.redis_tls_ca = Some(ca);
+    let error = deployment
+        .validate_redis_tls_material()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not rediss"), "{error}");
+}
+
+#[test]
+fn service_env_redis_tls_material_is_folded_and_rendered() {
+    let root = tempfile::tempdir().unwrap();
+    let ca = root.path().join("ca.crt");
+    let cert = root.path().join("client.crt");
+    let key = root.path().join("client.key");
+    for path in [&ca, &cert, &key] {
+        std::fs::write(path, b"test").unwrap();
+    }
+    let path = root.path().join("deployment.yaml");
+    let package = root
+        .path()
+        .join("package")
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/");
+    let state = root
+        .path()
+        .join("state")
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/");
+    let ca = ca
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/");
+    let cert = cert
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/");
+    let key = key
+        .display()
+        .to_string()
+        .replace(std::path::MAIN_SEPARATOR_STR, "/");
+    std::fs::write(
+        &path,
+        format!(
+            r#"schema_version: 1
+package_dir: "{package}"
+state_dir: "{state}"
+redis_url: rediss://127.0.0.1:6379/
+namespace: test
+restart_delay_ms: 1000
+stop_timeout_seconds: 30
+services:
+  - id: coordinator
+    role: coordinator
+    config: {{}}
+    env:
+      ADX_REDIS_TLS_CA: "{ca}"
+      ADX_REDIS_TLS_CERT: "{cert}"
+      ADX_REDIS_TLS_KEY: "{key}"
+"#
+        ),
+    )
+    .unwrap();
+    let deployment = Deployment::load(&path).unwrap();
+    deployment.validate_redis_tls_material().unwrap();
+    let output = root.path().join("render");
+    let processes = deployment.render(&output).unwrap();
+    assert!(processes.iter().all(|process| {
+        process.env.get("ADX_REDIS_TLS_CA") == Some(&ca)
+            && process.env.get("ADX_REDIS_TLS_CERT") == Some(&cert)
+            && process.env.get("ADX_REDIS_TLS_KEY") == Some(&key)
+    }));
+}
+
+#[test]
+fn service_env_redis_tls_material_rejects_plaintext_url() {
+    let deployment: Deployment = serde_saphyr::from_str(MINIMAL_YAML).unwrap();
+    let mut deployment = deployment;
+    deployment.services[0]
+        .env
+        .insert("ADX_REDIS_TLS_CA".into(), "/tmp/ca.crt".into());
+    deployment.services[0]
+        .env
+        .insert("ADX_REDIS_TLS_CERT".into(), "/tmp/cert.pem".into());
+    deployment.services[0]
+        .env
+        .insert("ADX_REDIS_TLS_KEY".into(), "/tmp/key.pem".into());
+    let error = deployment
+        .validate_redis_tls_material()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not rediss"), "{error}");
 }

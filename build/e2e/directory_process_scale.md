@@ -87,7 +87,9 @@ therefore measures 144 logical SDK calls, each validating its returned page.
 `directory_sdk_reads.py` attaches HTTPX request/response event hooks to SDK-created
 clients for observation; it does not implement retries or alter responses. SDK
 calls use the production read retry implementation and normal connection pool.
-The request event records each attempt start; the response event records HTTP
+The connection supplies a fixed fixture token to satisfy the SDK credential
+contract; the isolated API is configured with `unauthenticated_tenant` and ignores
+that token. This run does not validate authentication. The request event records each attempt start; the response event records HTTP
 status and header receipt. Logical end time includes the full body, all attempts
 and all backoff. The short page responses retain no streaming state.
 

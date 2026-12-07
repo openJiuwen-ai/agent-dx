@@ -147,7 +147,7 @@ class ConnectionConfig:
     """
 
     server_address: str
-    token: str = field(default="", repr=False)
+    token: str = field(repr=False)
     use_tls: bool = True
     gateway_address: Optional[str] = None
     gateway_use_tls: bool = False
@@ -169,8 +169,7 @@ class ConnectionConfig:
             raise ValueError("communication_margin_seconds must be finite and between 0 and 3600")
         for field_name in ("server_address", "token"):
             value = getattr(self, field_name)
-            required = field_name == "server_address"
-            if not isinstance(value, str) or (required and not value.strip()):
+            if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{field_name} must be a non-empty string")
         object.__setattr__(
             self,
@@ -199,8 +198,8 @@ class ConnectionConfig:
     def resolved_token(self) -> str:
         """Return a fresh token when a provider is configured."""
         token = self.token_provider() if self.token_provider is not None else self.token
-        if not isinstance(token, str):
-            raise ValueError("token_provider must return a string")
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError("token_provider must return a non-empty string")
         return token.strip()
 
     @classmethod
@@ -216,7 +215,7 @@ class ConnectionConfig:
         gateway_address = os.environ.get("ADX_GATEWAY_ADDRESS", "").strip()
         return cls(
             server_address=server_address or _connection_env("ADX_SERVER_ADDRESS"),
-            token=token if token is not None else os.environ.get("ADX_TOKEN", ""),
+            token=token or _connection_env("ADX_TOKEN"),
             use_tls=_connection_env_flag("ADX_TLS", True),
             gateway_address=gateway_address or None,
             gateway_use_tls=_connection_env_flag("ADX_GATEWAY_TLS", False),

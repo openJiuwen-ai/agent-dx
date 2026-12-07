@@ -8,13 +8,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import http.client
 import importlib.util
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import time
 from pathlib import Path
@@ -22,7 +20,7 @@ from pathlib import Path
 SIZE = 1024**3
 BLOCK = 1024**2
 NODES = ("node-a", "node-b", "node-c", "node-d")
-IPS = dict(zip(NODES, ("127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5")))
+IPS = dict(zip(NODES, ("10.203.0.40", "10.203.0.41", "10.203.0.42", "10.203.0.43")))
 
 
 def load(path: Path, name: str):
@@ -34,17 +32,11 @@ def load(path: Path, name: str):
     return module
 
 
-def http_text(ip: str, port: int, path: str) -> str:
-    conn = http.client.HTTPConnection(ip, port, timeout=5)
-    try:
-        conn.request("GET", path)
-        response = conn.getresponse()
-        body = response.read().decode()
-        if response.status != 200:
-            raise RuntimeError((path, response.status, body[:1000]))
-        return body
-    finally:
-        conn.close()
+def http_text(run, role: str, port: int, path: str) -> str:
+    status, body = run.network.http(role, port, path)
+    if status != 200:
+        raise RuntimeError((role, path, status, body[:1000]))
+    return body
 
 
 def counter(text: str, marker: str, *required: str) -> float:
@@ -61,25 +53,27 @@ def physical(root: Path, name: str) -> dict[str, dict]:
 def add_reader(core) -> None:
     run = core.run
     tls = run.root / "tls"
-    for port in (core.owner.NODE_GRPC, core.owner.NODE_REST):
-        with socket.socket() as sock:
-            sock.bind((IPS["node-d"], port))
+    run.network.add("node-d", IPS["node-d"])
     run.command(["openssl", "genrsa", "-out", tls / "node-d-key.pem", "2048"])
     run.command(["openssl", "req", "-new", "-key", tls / "node-d-key.pem", "-subj", "/CN=node-d", "-out", tls / "node-d.csr"])
-    (tls / "node-d.ext").write_text("subjectAltName=DNS:afs-meta,DNS:node-d,IP:127.0.0.5\nextendedKeyUsage=serverAuth,clientAuth\n")
+    (tls / "node-d.ext").write_text(
+        f"subjectAltName=IP:{IPS['node-d']}\nextendedKeyUsage=serverAuth,clientAuth\n"
+    )
     run.command(["openssl", "x509", "-req", "-in", tls / "node-d.csr", "-CA", tls / "ca.pem", "-CAkey", tls / "ca-key.pem",
                  "-CAcreateserial", "-out", tls / "node-d.pem", "-days", "3650", "-sha256", "-extfile", tls / "node-d.ext"])
     os.chmod(tls / "node-d-key.pem", 0o600)
     for suffix in ("csr", "ext"):
         (tls / f"node-d.{suffix}").unlink()
+    cluster = [core.owner.META_IP, *(IPS[name] for name in NODES)]
     for name in ("meta", *NODES[:3]):
         cfg = run.root / "etc" / f"{name}.toml"
-        text = cfg.read_text().replace("trusted_node_certs = {", f'trusted_node_certs = {{ node-d = "{tls / "node-d.pem"}",')
-        cfg.write_text(text)
+        cfg.write_text(core.owner.replace_cluster_nodes(cfg.read_text(), cluster))
     original = (run.root / "etc/node-b.toml").read_text()
-    trusted = next(line for line in original.splitlines() if line.startswith("trusted_node_certs ="))
     text = original.replace("node-b", "node-d").replace(IPS["node-b"], IPS["node-d"])
-    text = "\n".join(trusted if line.startswith("trusted_node_certs =") else line for line in text.splitlines()) + "\n"
+    text = "\n".join(
+        f'id = "{core.owner.node_id_for_ip(IPS["node-d"])}"' if line.startswith("id =") else line
+        for line in text.splitlines()
+    ) + "\n"
     for rel in ("state", "run", "mount/dfs"):
         (run.root / "node-d" / rel).mkdir(parents=True, exist_ok=True)
     (run.root / "etc/node-d.toml").write_text(text)
@@ -89,15 +83,21 @@ def start_reader(core) -> None:
     run = core.run
     log = (run.root / "node-d.log").open("ab")
     run.logs.append(log)
-    proc = subprocess.Popen([str(run.binary_dir / "afs-node"), "--config", str(run.root / "etc/node-d.toml")],
-                            stdout=log, stderr=log, start_new_session=True)
+    proc = subprocess.Popen(
+        run.network.wrap("node-d", [run.binary_dir / "afs-node", "--config", run.root / "etc/node-d.toml"]),
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
+    )
     run.processes["node-d"] = proc
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             raise RuntimeError(("node-d early exit", proc.returncode, (run.root / "node-d.log").read_text()[-4000:]))
         try:
-            ready, detail = core.owner.health_ready(200, http_text(IPS["node-d"], core.owner.NODE_REST, "/health"))
+            ready, detail = core.owner.health_ready(
+                200, http_text(run, "node-d", core.owner.NODE_REST, "/health")
+            )
             if ready:
                 run.check("late remote reader healthy", True, detail)
                 return
@@ -163,14 +163,16 @@ def run_case(args) -> dict:
                           "dfs_crc32c_writes" not in config and "dfs_optimistic_gc_commit" not in config)
         for name in ("meta", *NODES[:3]):
             run.start(name)
-        before = http_text(owner.META_IP, owner.META_REST, "/metrics")
+        before = http_text(run, "meta", owner.META_REST, "/metrics")
         (run.root / "meta-before.prom").write_text(before)
         result["application"] = write_gib(run.root / "node-a/mount/dfs/crc-general.bin")
         run.write_json("application.json", result["application"])
-        after_write = http_text(owner.META_IP, owner.META_REST, "/metrics")
+        after_write = http_text(run, "meta", owner.META_REST, "/metrics")
         (run.root / "meta-after-write.prom").write_text(after_write)
         for name in NODES[:3]:
-            (run.root / f"{name}-after-write.prom").write_text(http_text(IPS[name], owner.NODE_REST, "/metrics"))
+            (run.root / f"{name}-after-write.prom").write_text(
+                http_text(run, name, owner.NODE_REST, "/metrics")
+            )
         # M=2 writes initially create two copies. N=3 can only become satisfied
         # through the normal repair worker; do not pause GC or add manual copies.
         deadline = time.monotonic() + 180
@@ -188,7 +190,9 @@ def run_case(args) -> dict:
         run.check("normal repair reached three physical 1GiB copies", True, {"copies": {name: len(rows) for name, rows in inventories.items()}, "completed_repair_reports": completed})
         start_reader(core)
         run.check("reader has no durable local replicas", not physical(run.root, "node-d"))
-        reader_before = {name: http_text(IPS[name], owner.NODE_REST, "/metrics") for name in NODES}
+        reader_before = {
+            name: http_text(run, name, owner.NODE_REST, "/metrics") for name in NODES
+        }
         path = run.root / "node-d/mount/dfs/crc-general.bin"
         digest = hashlib.sha256()
         count = 0
@@ -203,7 +207,9 @@ def run_case(args) -> dict:
                 index = offset // BLOCK
                 expected[:8] = index.to_bytes(8, "little")
                 run.check(f"remote boundary range {offset}", os.pread(handle.fileno(), length, offset) == expected[offset % BLOCK:offset % BLOCK + length])
-        reader_after = {name: http_text(IPS[name], owner.NODE_REST, "/metrics") for name in NODES}
+        reader_after = {
+            name: http_text(run, name, owner.NODE_REST, "/metrics") for name in NODES
+        }
         for name in NODES:
             (run.root / f"{name}-after-read.prom").write_text(reader_after[name])
         sent = sum(counter(reader_after[name], "afs_dfs_payload_bytes_total{", 'operation="read"', 'direction="send"')
@@ -213,7 +219,7 @@ def run_case(args) -> dict:
             for method in ("dfs_gc_capture", "dfs_gc_register", "dfs_commit_file_version", "dfs_get_xattr")}
         run.check("no per-chunk GC registration or capability Meta calls", result["meta_write_metrics_delta"]["dfs_gc_register"] == 0
                   and result["meta_write_metrics_delta"]["dfs_get_xattr"] == 0, result["meta_write_metrics_delta"])
-        final_meta = http_text(owner.META_IP, owner.META_REST, "/metrics")
+        final_meta = http_text(run, "meta", owner.META_REST, "/metrics")
         (run.root / "meta-final.prom").write_text(final_meta)
         run.check("normal GC ran", counter(final_meta, "afs_requests_total{", '"dfs_gc_collect"') > counter(before, "afs_requests_total{", '"dfs_gc_collect"'))
         for name in reversed(("meta", *NODES)):
@@ -265,6 +271,7 @@ def run_case(args) -> dict:
         run.write_json("result.json", result)
         for log in run.logs:
             log.close()
+        run.network.cleanup()
     return result
 
 

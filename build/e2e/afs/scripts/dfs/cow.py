@@ -9,25 +9,27 @@ import os
 from pathlib import Path
 import sys
 import time
-from urllib.request import ProxyHandler, build_opener
 
 REPO = Path(__file__).resolve().parents[5]
 sys.path.append(str(REPO / "build/e2e/firecracker"))
 from filesystem_fixture import FilesystemFixture
 
 
-def read_payload(port):
+def read_payload(fixture):
     total = 0
-    opener = build_opener(ProxyHandler({}))
-    for address in ("127.0.0.2", "127.0.0.3", "127.0.0.4"):
-        with opener.open(f"http://{address}:{port}/metrics", timeout=10) as reply:
-            for line in reply.read().decode().splitlines():
-                if (
-                    line.startswith("afs_dfs_payload_bytes_total{")
-                    and 'direction="send"' in line
-                    and 'operation="read"' in line
-                ):
-                    total += int(float(line.split()[-1]))
+    for name in ("node-a", "node-b", "node-c"):
+        status, body = fixture.core.run.network.http(
+            name, fixture.metrics_port, "/metrics", timeout=10
+        )
+        if status != 200:
+            raise RuntimeError((name, status, body[:1000]))
+        for line in body.splitlines():
+            if (
+                line.startswith("afs_dfs_payload_bytes_total{")
+                and 'direction="send"' in line
+                and 'operation="read"' in line
+            ):
+                total += int(float(line.split()[-1]))
     return total
 
 
@@ -50,7 +52,7 @@ def main():
             output.write(payload)
             output.flush()
             os.fsync(output.fileno())
-        before = read_payload(fixture.metrics_port)
+        before = read_payload(fixture)
         with (b / "cow-source").open("rb") as original, (b / "cow-target").open("w+b") as target:
             # SharedFile may create a target of the final logical size first.
             target.truncate(len(payload))
@@ -71,7 +73,7 @@ def main():
                 == 8192
             ):
                 raise AssertionError("COW validation failed")
-            after = read_payload(fixture.metrics_port)
+            after = read_payload(fixture)
             result.update(
                 source_bytes=len(payload),
                 copied_bytes=copied,
@@ -106,7 +108,7 @@ def main():
             output.write(b"large-cow-tail!!")
             output.flush()
             os.fsync(output.fileno())
-        before = read_payload(fixture.metrics_port)
+        before = read_payload(fixture)
         with (
             (b / "large-sparse-source").open("rb") as original,
             (b / "large-sparse-target").open("w+b") as target,
@@ -119,7 +121,7 @@ def main():
                 copied += count
             if not (copied == size):
                 raise AssertionError("COW validation failed")
-            after = read_payload(fixture.metrics_port)
+            after = read_payload(fixture)
             if not (after == before):
                 raise AssertionError(("large range clone eagerly read data", after - before))
             target.seek(size - 16)

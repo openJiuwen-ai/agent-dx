@@ -15,7 +15,6 @@ BINARIES = (
     "adx-coordinator",
     "adxlet",
     "adx-apiserver",
-    "adx-activator",
     "adx-ingress",
     "adx-relay",
 )
@@ -41,9 +40,10 @@ AFS_BINARIES = ("afs-meta", "afs-node")
 AFS_HIXL_MODULES = ("libafs_hixl.so", "libafs_hixl_fabric.so")
 AFS_REQUIRED_FILES = {
     "etc/examples/afs/meta.toml",
+    "etc/examples/afs/meta-plain.toml",
     "etc/examples/afs/node.toml",
+    "etc/examples/afs/node-plain.toml",
     "etc/examples/afs/deployment-ownerfs-local.yaml",
-    "etc/examples/afs/prepare-local-tls.sh",
     "third_party/afs-source/LICENSE",
     "third_party/afs-source/NOTICE",
 }

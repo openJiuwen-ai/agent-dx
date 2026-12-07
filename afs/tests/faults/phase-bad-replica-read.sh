@@ -7,7 +7,9 @@ set -u
 RC=0
 dd if=/dev/urandom of="$ROOT/mnt/f" bs=1M count=32 conv=fsync status=none; sync; sleep 2
 W=$(sha256sum < "$ROOT/mnt/f" | cut -d' ' -f1); echo "written sha256 $W"
-cd "$ROOT"; sed -e '/trusted_node_certs/!s/node-b/node-c/g' -e 's/7510/7520/g' -e 's/7511/7521/g' -e 's#mnt-b#mnt-c#g' node-b.toml > node-c.toml
+cd "$ROOT"
+sed -e "s#$NODE_B_ID#$NODE_C_ID#g" -e "/^cluster_nodes =/!s#$NODE_B_IP#$NODE_C_IP#g" \
+  -e 's/7510/7520/g' -e 's/7511/7521/g' -e 's/node-b/node-c/g' -e 's/mnt-b/mnt-c/g' node-b.toml > node-c.toml
 "$BIN/afs-node" --config node-c.toml >"$OUT/node-c.log" 2>&1 & echo $! > "$ROOT/node-c.pid"
 for i in $(seq 1 40); do findmnt -n "$ROOT/mnt-c" >/dev/null 2>&1 && break; sleep 0.5; done; sleep 3
 NA=$(find "$ROOT/node/state/dfs" -type f -size +1M | wc -l); NB=$(find "$ROOT/node-b/state/dfs" -type f -size +1M | wc -l); NC=$(find "$ROOT/node-c/state/dfs" -type f -size +1M 2>/dev/null | wc -l)

@@ -759,11 +759,10 @@ impl RedisStore {
             return Err(Error::Invalid("invalid Redis namespace or timeout".into()));
         }
         // Do not include connection strings or payloads in errors (may contain secrets).
-        let info = redis::IntoConnectionInfo::into_connection_info(url)
-            .map_err(|_| Error::Invalid("invalid Redis endpoint".into()))?;
-        let settings = info.tcp_settings().clone().set_nodelay(true);
-        let client = redis::Client::open(info.set_tcp_settings(settings))
-            .map_err(|_| Error::Invalid("invalid Redis endpoint".into()))?;
+        // redis_client() supplies TLS/mTLS settings and maps third-party errors
+        // to fixed text, so its message is safe to surface.
+        let client = adx_discovery::redis_client(url)
+            .map_err(|error| Error::Invalid(format!("invalid Redis endpoint: {error}")))?;
         let (committed_changes, _) = broadcast::channel(1024);
         let store = Self {
             connection: Arc::new(Connection {

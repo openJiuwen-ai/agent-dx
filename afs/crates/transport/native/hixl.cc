@@ -22,6 +22,7 @@
 #include <mutex>
 #include <new>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef AFS_HIXL_TEST_FAULT_INJECTION
@@ -39,6 +40,7 @@ constexpr uint32_t kUnsupported = hixl::UNSUPPORTED;
 constexpr uint32_t kResourceExhausted = hixl::RESOURCE_EXHAUSTED;
 constexpr size_t kMaxWindowBytes = 4U * 1024U * 1024U;
 constexpr size_t kMaxPoolBytes = 512U * 1024U * 1024U;
+// Mirrors MAX_HOST_SLOTS_PER_POOL in the Rust runtime.
 constexpr size_t kMaxHostSlotsPerPool = 4096;
 // Only ordinary direct RoCE registers each individual Host slot.
 constexpr size_t kMaxDirectRegistrations = 4000;
@@ -777,19 +779,26 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         // A timed-out Fabric initialization may still own device resources.
         runtime->poisoned = fabric && status == kTimeout;
         if (status != kSuccess) {
-            write_error(error, error_len, "HIXL Initialize failed");
+            write_error(error, error_len, fabric || relay ? "HIXL Initialize failed" :
+                "HIXL roce:device Initialize failed; check CANN/HIXL CS kernel package and deployment");
             cleanup_failed_start(holder, out_runtime);
             return status;
         }
         runtime->engine_initialized = true;
         if (fabric) {
+            afs_hixl_numa::ScopedDeviceCpus cpus(runtime->fabric_provider.uses_adxl() ? device_id : -1);
             status = register_fabric_slab(runtime, runtime->fabric_receive, runtime->receive, error, error_len);
             if (status == kSuccess) {
                 status = register_fabric_slab(runtime, runtime->fabric_export, runtime->exports, error, error_len);
             }
+            if (!cpus.restore()) {
+                write_error(error, error_len, "failed to restore HIXL owner thread CPU affinity");
+                status = kFailed;
+            }
             if (status == kSuccess) {
-                std::fprintf(stderr, "AFS_HIXL_NUMA device=%d source=%s receive_bytes=%zu export_bytes=%zu\n",
-                             device_id, runtime->fabric_provider.placement_source(),
+                std::fprintf(stderr, "AFS_HIXL_NUMA device=%d source=%s cpu_affinity=%s pci_node=%d "
+                             "receive_bytes=%zu export_bytes=%zu\n", device_id,
+                             runtime->fabric_provider.placement_source(), cpus.local() ? "local" : "inherited", cpus.node(),
                              runtime->fabric_receive.extent, runtime->fabric_export.extent);
             }
         } else {
@@ -807,6 +816,14 @@ extern "C" uint32_t afs_hixl_start(int32_t device_id,
         *out_hccs_domain_id = runtime->hccs_domain_id;
         holder.release();
         return kSuccess;
+    } catch (const std::bad_alloc &) {
+        cleanup_failed_start(holder, out_runtime);
+        write_error(error, error_len, "allocation failed while starting HIXL");
+        return kResourceExhausted;
+    } catch (const std::length_error &exception) {
+        cleanup_failed_start(holder, out_runtime);
+        write_error(error, error_len, exception.what());
+        return kResourceExhausted;
     } catch (const std::exception &exception) {
         cleanup_failed_start(holder, out_runtime);
         write_error(error, error_len, exception.what());
@@ -852,7 +869,8 @@ extern "C" uint32_t afs_hixl_connect(void *opaque,
                 }
                 return AFS_HIXL_QUARANTINED;
             }
-            write_error(error, error_len, "HIXL Connect failed");
+            write_error(error, error_len, runtime->relay ? "HIXL Connect failed" :
+                "HIXL roce:device Connect failed; check peer NPU link and device address family");
             return status;
         }
         runtime->peers.emplace(peer);
@@ -1146,7 +1164,7 @@ extern "C" uint32_t afs_hixl_release_receives(void *opaque,
         if (status != kSuccess) {
             return status;
         }
-        if (slot_ids == nullptr || count == 0) {
+        if (slot_ids == nullptr || count == 0 || count > AFS_HIXL_MAX_BATCH_WINDOWS) {
             write_error(error, error_len, "invalid HIXL receive release arguments");
             return kParamInvalid;
         }

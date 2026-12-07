@@ -232,6 +232,9 @@ class Cluster:
     def address(self, role):
         return self.config["roles"][role]["address"]
 
+    def node_id(self, role):
+        return "node-" + self.address(role).replace(".", "-")
+
     def ports(self, role):
         entry = self.config["roles"][role]
         return entry.get("grpc_port", 26400 if role == "M" else 26500), entry.get(
@@ -589,25 +592,24 @@ class Cluster:
             data = self.role_dir(role)
             grpc, rest = self.ports(role)
             cert = root + "/tls/" + NAMES[role]
+            cluster_nodes = json.dumps([self.address(r) for r in self.roles])
             common = (
-                f'grpc_listen = "{self.address(role)}:{grpc}"\nrest_listen = "{self.address(role)}:{rest}"\n'
+                f'grpc_listen = "{self.address(role)}:{grpc}"\nrest_listen = "127.0.0.1:{rest}"\n'
                 f'data_dir = "{data}/state"\nlog_level = "{log_level}"\ntrace_enabled = false\n'
+                'auth_mode = "mtls"\n'
                 f'tls_ca_certificate = "{root}/tls/ca.pem"\ntls_identity_certificate = "{cert}.pem"\n'
-                f'tls_identity_private_key = "{cert}.key"\ntls_server_name = "afs-meta"\n'
+                f'tls_identity_private_key = "{cert}.key"\ntls_encryption_enabled = true\n'
+                f"cluster_nodes = {cluster_nodes}\n"
             )
-            trusted = ",".join(
-                NAMES[r] + " = " + json.dumps(root + "/tls/" + NAMES[r] + ".pem") for r in self.roles if r != "M"
-            )
-            common += "trusted_node_certs = {" + trusted + "}\n"
             replication = (benchlib.replication_settings(benchlib.parameters(self.config).replication)
                            if is_bench(self.case) else None)
             if role == "M":
                 policy = self.case.profile or DfsProfile()
                 placement = benchlib.replication_toml(replication) if replication else policy.meta_config()
-                config = 'id = "meta-ctl"\nfs = "all"\n' + self.meta_store_toml + placement + common
+                config = f'id = "{self.node_id(role)}"\nfs = "all"\n' + self.meta_store_toml + placement + common
             else:
                 config = (
-                    f'id = "{NAMES[role]}"\nfs = "{self.mode}"\n'
+                    f'id = "{self.node_id(role)}"\nfs = "{self.mode}"\n'
                     f'meta_endpoint = "https://{self.address("M")}:{self.ports("M")[0]}"\n'
                     f'advertise_endpoint = "https://{self.address(role)}:{grpc}"\ndata_mode = "grpc"\n'
                     f'uds_path = "{data}/run/node.sock"\n{self.mode}_mount = "{self.mount(role)}"\n' + common
@@ -707,13 +709,16 @@ class Cluster:
         code = ("import urllib.request\no=urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
                 "with o.open(sys.argv[1],timeout=2) as r:print(r.read().decode())")
         response = self.python(
-            role, code, "http://" + self.address(role) + ":" + str(self.ports(role)[1]) + path, owner=False
+            role, code, "http://127.0.0.1:" + str(self.ports(role)[1]) + path, owner=False
         )
         return response["stdout"]
 
     def start(self, role):
         binary = self.root(role) + "/bin/afs-" + ("meta" if role == "M" else "node")
-        listeners = [[self.address(role), port] for port in self.ports(role)]
+        listeners = [
+            [self.address(role), self.ports(role)[0]],
+            ["127.0.0.1", self.ports(role)[1]],
+        ]
         self.channel(role).call(
             "start",
             role=role,

@@ -1,3 +1,5 @@
+#[path = "../common/node_reporting.rs"]
+mod node_reporting;
 use super::*;
 
 #[path = "create_identity.rs"]
@@ -86,11 +88,10 @@ async fn live_catalog_keeps_a_durable_claim_pending_until_the_create_rpc() {
     let mut authority = pb::coordinator_service_client::CoordinatorServiceClient::new(
         adx_transport::rpc::authenticated_channel(channel(rig.address, "node").await),
     );
-    adxlet::node_reconciliation::reconcile_node(
+    node_reporting::reconcile(
         &mut authority,
         &mut registration,
         &rig.managers[0],
-        None,
         Duration::from_secs(2),
         Duration::from_millis(10),
     )
@@ -112,6 +113,108 @@ async fn live_catalog_keeps_a_durable_claim_pending_until_the_create_rpc() {
     assert_eq!(created.state, pb::EnvironmentState::Running as i32);
     assert_eq!(rig.backends[0].started.load(Ordering::SeqCst), 1);
     rig.delete(&created).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis and generated mTLS certificates; run control-rpc suite"]
+async fn independent_reporter_preserves_live_admission_across_primary_change() {
+    use adxlet::node_reconciliation::{reconcile_node, NodeReporting};
+
+    let mut rig = Rig::new().await;
+    let manager = rig.managers[0].clone();
+    manager.reconcile(vec![]).await.unwrap();
+    manager.observe_coordinator_epoch(rig.session.epoch());
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        adx_transport::rpc::authenticated_channel(channel(rig.address, "node").await),
+    );
+    let (reporting, task) = NodeReporting::new(
+        (*manager).clone(),
+        client.clone(),
+        rig.registrations[0].clone(),
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    rig._servers.0.push(tokio::spawn(async move {
+        task.run(|_| {}).await.unwrap();
+    }));
+    reconcile_node(
+        &mut client,
+        &reporting,
+        &manager,
+        None,
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    let generation = reporting.state().generation;
+    let previous_sequence = reporting.state().registration.heartbeat_sequence;
+
+    let session = rig._redis.store().await.begin(1).await.unwrap();
+    assert!(session.epoch() > rig.session.epoch());
+    let rpc = CoordinatorRpc::with_heartbeat_timeout(
+        session.clone(),
+        Placement::Pack,
+        local_peers(),
+        client_tls("coordinator"),
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    rig._servers.0.push(tokio::spawn(async move {
+        Server::builder()
+            .tls_config(server_tls("coordinator"))
+            .unwrap()
+            .add_service(pb::coordinator_service_server::CoordinatorServiceServer::new(rpc))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    }));
+    let channel = adx_transport::rpc::authenticated_channel(channel(address, "node").await);
+    rig.sinks[0].reconnect(channel.clone()).unwrap();
+    reporting
+        .reconnect(pb::coordinator_service_client::CoordinatorServiceClient::new(channel))
+        .await
+        .unwrap();
+    assert!(manager.accepting_allocations());
+    // The reporter alone continues the persisted session on the new primary.
+    // No recovery or periodic reconciliation is driven after the handover.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.observed_coordinator_epoch() < session.epoch() {
+            assert!(manager.accepting_allocations());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = reporting.state();
+    assert_eq!(state.generation, generation);
+    assert_eq!(state.registration.session_id, "boot-a");
+    assert!(state.registration.heartbeat_sequence > previous_sequence);
+    assert!(!state.registration.reconciling);
+    assert!(state.registration.accepting_allocations);
+    assert!(manager.accepting_allocations());
+    let saved = session.snapshot().await.unwrap();
+    assert!(saved.nodes["a"].session.as_ref().unwrap().routable);
+    assert!(saved.nodes["a"].node.available);
+
+    let created = rig.nodes[0]
+        .create_local_environment(Rig::request("after-primary-change", 0))
+        .await
+        .unwrap()
+        .into_inner()
+        .record
+        .unwrap();
+    assert_eq!(created.state, pb::EnvironmentState::Running as i32);
+    assert_eq!(
+        created.assignment.as_ref().unwrap().generation >> 32,
+        session.epoch()
+    );
+    assert_eq!(session.snapshot().await.unwrap().routes().unwrap().len(), 1);
 }
 
 fn local_peers() -> Peers {
@@ -408,6 +511,7 @@ async fn volume_rig_with_mode(
                 ("b".into(), root.path().to_str().unwrap().into()),
             ]
             .into(),
+            base_path: None,
             tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
         },
     )]);
@@ -672,6 +776,7 @@ async fn volume_wait_releases_local_capacity_and_expiry_removes_only_the_waiting
                 ("b".into(), "/mnt/sfs".into()),
             ]
             .into(),
+            base_path: None,
             tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
         },
     )]);
@@ -1223,13 +1328,18 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
             .is_none_or(|spec| spec.id != "directory-case")
     }));
 
-    let error = pb::environment_directory_service_client::EnvironmentDirectoryServiceClient::new(
-        channel(rig.address, "node").await,
-    )
-    .watch_environments(pb::WatchEnvironmentsRequest {})
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    // Node-level identities satisfy component-role checks by design; a node
+    // certificate may watch the environment directory without component
+    // authorization.
+    let mut node_directory =
+        pb::environment_directory_service_client::EnvironmentDirectoryServiceClient::new(
+            channel(rig.address, "node").await,
+        )
+        .watch_environments(pb::WatchEnvironmentsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(node_directory.message().await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -1657,14 +1767,14 @@ async fn claim_rpc_auth_session_directory_and_real_delayed_redis_write() {
             .code(),
         tonic::Code::PermissionDenied
     );
-    assert_eq!(
-        rig.claimants[0]
-            .watch_nodes(pb::WatchNodesRequest {})
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
+    // Node-level identities satisfy component-role checks by design; a node
+    // certificate may watch the node directory without component authorization.
+    let mut node_directory = rig.claimants[0]
+        .watch_nodes(pb::WatchNodesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(node_directory.message().await.unwrap().is_some());
     let mut directory = rig
         .coordinator
         .watch_nodes(pb::WatchNodesRequest {})
@@ -2535,11 +2645,10 @@ async fn coordinator_restart_reclaims_unconfirmed_runtime_before_reassignment() 
             labels: Default::default(),
             devices: vec![],
         };
-        adxlet::node_reconciliation::reconcile_node(
+        node_reporting::reconcile(
             &mut authority,
             &mut report,
             &rig.managers[index],
-            None,
             Duration::from_secs(2),
             Duration::from_millis(20),
         )
@@ -3037,6 +3146,7 @@ async fn dynamic_storage_refreshes_waiting_topology_and_withdraws_without_restar
                         ("b".into(), root.path().to_str().unwrap().into()),
                     ]
                     .into(),
+                    base_path: None,
                     tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
                 },
             )]))
@@ -3204,6 +3314,7 @@ async fn dynamic_storage_refresh_keeps_exclusive_wait_until_release() {
                     ("b".into(), root.path().to_str().unwrap().into()),
                 ]
                 .into(),
+                base_path: None,
                 tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
             },
         )]))
