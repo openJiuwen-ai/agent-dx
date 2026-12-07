@@ -464,11 +464,13 @@ class Environment:
             xpu: Optional whole-device XPU request in ``type:model:count``
                 format. Leave ``model`` empty to accept any model. The first
                 version supports one ``gpu`` or ``npu`` request.
-            storage_mb: Temporary writable root filesystem capacity in MiB.
-                ``None`` uses the cluster default.
-            storage_limit_mb: Writable root filesystem hard limit in MiB. ``0``
-                uses *storage_mb* (or the cluster default when *storage_mb* is
-                omitted).
+            storage_mb: Writable root filesystem limit fallback in MiB when
+                *storage_limit_mb* is zero. API Server computes the scheduling
+                reservation using the cluster's disk oversubscription ratio.
+            storage_limit_mb: Writable root filesystem hard limit in MiB.
+                A positive value takes precedence over *storage_mb*. ``0`` uses
+                *storage_mb*, or zero when both are omitted. Snapshot restores
+                retain the saved resource geometry.
             failover: Restore this environment on the same node from its latest
                 local anonymous checkpoint after a environment failure.
             inherit_entrypoint: Start the effective ``Entrypoint`` and ``Cmd``
@@ -586,8 +588,6 @@ class Environment:
             raise TypeError("storage_limit_mb must be an integer")
         if storage_limit_mb < 0:
             raise ValueError("storage_limit_mb must be 0 or greater")
-        if storage_mb is not None and 0 < storage_limit_mb < storage_mb:
-            raise ValueError("storage_limit_mb must be greater than or equal to storage_mb")
         if network is not None and not isinstance(network, NetworkPolicy):
             raise TypeError("network must be a NetworkPolicy or None")
         if connection is not None and not isinstance(connection, ConnectionConfig):

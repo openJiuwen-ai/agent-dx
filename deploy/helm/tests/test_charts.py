@@ -26,7 +26,7 @@ def _helm(args):
     )
 
 
-def _render_core(mode="standalone", extra=None):
+def _render_core(mode="standalone", extra=None, extra_json=None):
     args = [
         "template",
         "adx",
@@ -44,6 +44,8 @@ def _render_core(mode="standalone", extra=None):
     ]
     for item in extra or []:
         args.extend(["--set", item])
+    for item in extra_json or []:
+        args.extend(["--set-json", item])
     result = _helm(args)
     if result.returncode != 0:
         raise AssertionError(result.stderr or result.stdout)
@@ -63,6 +65,23 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertIn("cpu", defaults["components"]["apiserver"]["resources"]["requests"])
         self.assertNotIn("tenant", defaults)
         self.assertEqual(defaults["managed_dependencies"]["redis"]["image"], "redis:7.2.5-alpine")
+
+    def test_cluster_oversubscription_reaches_each_apiserver_mode(self):
+        for mode in ["standalone", "embedded", "disabled"]:
+            docs = _render_core(mode=mode, extra=[
+                "components.apiserver.replicas=2",
+            ], extra_json=['oversubscription={"cpu":4,"memory":2.5,"disk":8}'])
+            configs = [json.loads(doc["data"]["deployment.yaml"])
+                       for doc in docs if doc["kind"] == "ConfigMap"
+                       and "deployment.yaml" in doc.get("data", {})]
+            apis = [service for config in configs for service in config["services"]
+                    if service["role"] == "apiserver"]
+            self.assertEqual(len(apis), 1)
+            self.assertEqual(apis[0]["config"]["oversubscription"],
+                             {"cpu": 4, "memory": 2.5, "disk": 8})
+        for field in ["cpu", "memory", "disk"]:
+            with self.assertRaisesRegex(AssertionError, "oversubscription"):
+                _render_core(extra_json=[f"oversubscription.{field}=0.5"])
 
     def test_partial_values_override_preserves_component_defaults(self):
         core = _by_kind_name(_render_core(extra=["components.apiserver.replicas=2"]))

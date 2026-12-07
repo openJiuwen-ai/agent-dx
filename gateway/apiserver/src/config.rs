@@ -59,9 +59,48 @@ pub struct WorkspaceAffinity {
     #[serde(default)]
     pub on_error: WorkspaceAffinityErrorPolicy,
 }
+/// Cluster-wide ratios used by API Server for fresh Environment reservations.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Oversubscription {
+    pub cpu: f64,
+    pub memory: f64,
+    pub disk: f64,
+}
+impl Default for Oversubscription {
+    fn default() -> Self {
+        Self {
+            cpu: 1.0,
+            memory: 1.0,
+            disk: 1.0,
+        }
+    }
+}
+impl Oversubscription {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [self.cpu, self.memory, self.disk]
+            .iter()
+            .any(|ratio| !ratio.is_finite() || *ratio < 1.0)
+        {
+            return Err("oversubscription ratios must be finite and at least 1");
+        }
+        Ok(())
+    }
+
+    /// Round up in the control-plane base unit; a positive limit reserves at least one unit.
+    pub(crate) fn request(limit: u64, ratio: f64) -> u64 {
+        if ratio == 1.0 || limit == 0 {
+            return limit;
+        }
+        ((limit as f64 / ratio).ceil() as u64).max(1).min(limit)
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub oversubscription: Oversubscription,
     #[serde(default)]
     pub e2b: Option<crate::e2b::Config>,
     #[serde(default)]
@@ -131,6 +170,7 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        self.oversubscription.validate()?;
         if self
             .unauthenticated_tenant
             .as_ref()

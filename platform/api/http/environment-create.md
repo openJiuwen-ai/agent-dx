@@ -101,7 +101,26 @@ Reusable snapshot restores inherit scheduling reservations and execution limits
 independently. An omitted or zero CPU, memory or writable-storage limit inherits
 the saved limit; it must not become the smaller scheduling request. Explicit
 positive limits remain subject to runtime compatibility and request validation.
-Fresh creation retains the existing zero-limit behavior of following its request.
+Fresh creation uses the cluster-wide API Server `oversubscription` ratios.
+
+For each of CPU, memory and writable disk, a positive limit is authoritative:
+when both request and limit are supplied, the caller's request is ignored. If
+only a request is supplied, it becomes the execution limit. The API Server
+then sets the scheduling request to `ceil(limit / ratio)` in millicores for CPU
+and bytes for memory/disk. Execution limits are preserved. All three ratios
+default to 1, accept fractional values, and must be finite and at least 1.
+
+The public pairs are `cpu` / `cpu_limit` (millicores), `memory` / `mem_limit`
+(MiB), and `storageMb` / `storage_limit_mb` (MiB). Omitted or zero CPU/memory
+requests and limits select limits of 1000 millicores and 2048 MiB for fresh
+creates; omitted disk selects zero. An explicit `storageMb` must remain positive.
+For example, limits of 2000 millicores, 1024 MiB and 80 MiB with ratios 4, 2 and 8
+reserve 500 millicores, 512 MiB and 10 MiB. This conversion applies before both
+central and local-first scheduling, including native snapshot preparation.
+
+Snapshot restores (including E2B sandbox creation) retain their captured
+reservations and limits. Changing the cluster ratios affects new requests;
+it does not rewrite existing Environments, snapshot geometry or resumes.
 
 `inheritEntrypoint=true` is a fresh-create option, not a snapshot override.
 Combining it with `snapshotId` is rejected with HTTP 400, matching the native

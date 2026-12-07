@@ -36,3 +36,22 @@ sandbox_network:
   enabled: true
   pod_egress_policy_enabled: false
 ```
+
+## Cluster resource oversubscription
+
+Set the top-level values once for all API Server replicas:
+
+```yaml
+oversubscription:
+  cpu: 4
+  memory: 2
+  disk: 8
+```
+
+Each ratio defaults to 1 and must be at least 1; fractional ratios are supported.
+The chart passes these values to API Server in standalone, embedded and disabled
+Ingress modes. For fresh Environment requests, API Server preserves execution
+limits and reserves `ceil(limit / ratio)` for scheduling. A supplied positive
+limit wins over the request; when only request is supplied it becomes the limit.
+Existing Environments and snapshot restores keep their saved resource values.
+See the [API contract](../../platform/api/http/environment-create.md).

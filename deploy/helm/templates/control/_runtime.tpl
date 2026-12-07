@@ -18,6 +18,7 @@
 {{- $config := dict "listen" "0.0.0.0:8888" "readiness_listen" "0.0.0.0:18888" "loopback_http" false "ingress_mode" (ternary "embedded" "standalone" (eq $v.ingress.mode "embedded")) "internal_security" "mtls" "ca" "/secrets/ca.pem" "certificate" "/secrets/apiserver.pem" "private_key" "/secrets/apiserver.key" "server_name" "adx.internal" "rpc_timeout_seconds" 120 "cache_entries" 1000 "auth_cache_ttl_seconds" 10 -}}
 {{- $unauth := dig "auth" "unauthenticated_tenant" "" $v -}}
 {{- if ne $unauth "" }}{{ $_ := set $config "unauthenticated_tenant" $unauth }}{{ end -}}
+{{- $_ := set $config "oversubscription" $v.oversubscription -}}
 {{- with $v.allowed_host_paths -}}
 {{- $_ := set $config "allowed_host_paths" . -}}
 {{- end -}}

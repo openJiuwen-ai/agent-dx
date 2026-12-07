@@ -535,10 +535,14 @@ Temporary writable storage is specified in MiB:
 Environment(storage_mb=153600, storage_limit_mb=153600)
 ```
 
-`storage_limit_mb=0` uses `storage_mb`, or the cluster default when
-`storage_mb` is omitted. A nonzero limit cannot be below `storage_mb`. The
-request controls scheduling while the limit is passed separately to sandboxd's
-writable-layer enforcement.
+For fresh creates, a positive `storage_limit_mb` is the writable-layer limit
+and takes precedence over `storage_mb`. With a zero limit, `storage_mb` becomes
+the limit; omitting both leaves the disk limit at zero. API Server derives the
+scheduling request as `ceil(limit in bytes / oversubscription.disk)` while
+preserving the runtime limit. CPU and memory use the same precedence with their
+own cluster ratios. The SDK sends the supplied fields unchanged; it does not
+apply the cluster ratios. Snapshot restores retain their captured resources.
+See the [create contract](../../../api/http/environment-create.md).
 
 ## Rootfs and mounts
 

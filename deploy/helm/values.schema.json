@@ -166,6 +166,15 @@
     "resource_quota": {
       "type": "object"
     },
+    "oversubscription": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {"type": "number", "minimum": 1},
+        "memory": {"type": "number", "minimum": 1},
+        "disk": {"type": "number", "minimum": 1}
+      }
+    },
     "scheduling": {
       "type": "object"
     },

@@ -101,6 +101,7 @@ services:
       cache_entries: 10000
       create_unknown_retention_seconds: 600
       auth_cache_ttl_seconds: 10
+      oversubscription: {cpu: 1, memory: 1, disk: 1}
       allowed_host_paths: ["*"]
       agent_address: ''
       loopback_http: true

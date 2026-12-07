@@ -1205,29 +1205,33 @@ components:
           format: int64
           minimum: 0
           default: 1000
-          description: CPU request in millicores.
+          description: Fresh-create CPU limit fallback in millicores when cpu_limit is absent or zero; scheduling request is ceil(effective limit / cluster CPU oversubscription ratio). Snapshot restores inherit saved geometry.
         cpu_limit:
           type: integer
           format: int64
           minimum: 0
-          description: Execution cgroup CPU limit in millicores; zero inherits `cpu`.
+          description: Execution CPU limit in millicores. For fresh creates a positive value overrides cpu; zero uses cpu or 1000. Snapshot restores inherit the saved limit when omitted or zero.
         memory:
           type: integer
           format: int64
           minimum: 0
           default: 2048
-          description: Memory request in MiB.
+          description: Fresh-create memory limit fallback in MiB when mem_limit is absent or zero; scheduling request is ceil(effective limit in bytes / cluster memory oversubscription ratio). Snapshot restores inherit saved geometry.
         mem_limit:
           type: integer
           format: int64
           minimum: 0
-          description: Execution cgroup memory limit in MiB; zero inherits `memory`.
-        storageMb: {type: integer, format: int64, minimum: 1}
+          description: Execution memory limit in MiB. For fresh creates a positive value overrides memory; zero uses memory or 2048. Snapshot restores inherit the saved limit when omitted or zero.
+        storageMb:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Fresh-create writable-disk limit fallback in MiB when storage_limit_mb is absent or zero; scheduling request is ceil(effective limit in bytes / cluster disk oversubscription ratio). Snapshot restores inherit saved geometry.
         storage_limit_mb:
           type: integer
           format: int64
           minimum: 0
-          description: Writable-layer limit in MiB; zero inherits `storageMb`.
+          description: Writable-layer limit in MiB. For fresh creates a positive value overrides storageMb; zero uses storageMb or zero. Snapshot restores inherit the saved limit when omitted or zero.
         env:
           type: object
           additionalProperties: {type: string}
