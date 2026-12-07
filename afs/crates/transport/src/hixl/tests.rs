@@ -75,6 +75,7 @@ impl NativeBackend for FakeBackend {
         if let Some(error) = self.release_receive_error.take() {
             return Err(error);
         }
+        assert!(slot_ids.len() <= super::MAX_BATCH_WINDOWS);
         self.released_receives += slot_ids.len();
         Ok(())
     }
@@ -257,20 +258,18 @@ fn runtime_pool_limits_distinguish_slot_counts_from_registration_counts() {
             ..options()
         };
         assert!(validate_options(&opts).is_ok());
-        assert!(
-            validate_options(&RuntimeOptions {
-                receive_slots: 4097,
-                ..opts.clone()
-            })
-            .is_err()
-        );
-        assert!(
-            validate_options(&RuntimeOptions {
-                export_slots: 4097,
-                ..opts
-            })
-            .is_err()
-        );
+        for (receive_slots, export_slots) in [(0, 1), (1, 0), (4097, 1), (1, 4097)] {
+            assert_eq!(
+                validate_options(&RuntimeOptions {
+                    receive_slots,
+                    export_slots,
+                    ..opts.clone()
+                })
+                .unwrap_err()
+                .kind,
+                HixlErrorKind::InvalidArgument
+            );
+        }
     }
     let direct = RuntimeOptions {
         receive_slots: 2000,
@@ -300,6 +299,31 @@ fn runtime_options_reserve_two_gib_of_host_slots() {
 }
 
 #[test]
+fn runtime_accepts_host_pools_larger_than_one_gib_and_128_slots_per_side() {
+    let core = RuntimeCore::new(
+        FakeBackend::default(),
+        RuntimeOptions {
+            window_bytes: 4 * MIB,
+            receive_slots: 129,
+            export_slots: 130,
+            ..RuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(core.status().allocated_bytes, 1036 * MIB);
+    assert_eq!(core.status().export_slots, 130);
+}
+
+#[test]
+fn slot_state_capacity_overflow_is_a_structured_startup_error() {
+    // usize::MAX u64 elements cannot fit in a Vec on any target. No memory
+    // pressure is needed to exercise the fallible reservation error path.
+    let error = super::reserve_slot_states::<u64>(usize::MAX, "export").unwrap_err();
+    assert_eq!(error.phase, HixlPhase::Initialize);
+    assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+}
+
+#[test]
 fn runtime_core_rejects_zero_device_listen_port_before_backend_entry() {
     let mut opts = options();
     opts.device_listen_port = Some(0);
@@ -321,7 +345,8 @@ fn runtime_core_preserves_max_device_listen_port() {
 
 #[test]
 fn runtime_core_uses_a_generation_created_before_native_startup() {
-    let core = RuntimeCore::new_with_generation(FakeBackend::default(), options(), 42).unwrap();
+    let core =
+        RuntimeCore::new_with_generation(|_| Ok(FakeBackend::default()), options(), 42).unwrap();
     assert_eq!(core.info().generation, 42);
 }
 
@@ -1330,6 +1355,40 @@ fn a_completed_read_keeps_its_slots_pinned_until_they_are_released() {
     );
 
     core.release_receives(&pinned.slot_ids()).unwrap();
+    assert_eq!(core.status().receive_slots_in_use, 0);
+    core.shutdown().unwrap();
+}
+
+#[test]
+fn release_combined_read_batches_without_quarantining_the_lane() {
+    let count = super::MAX_BATCH_WINDOWS + 1;
+    let options = RuntimeOptions {
+        receive_slots: count,
+        ..options()
+    };
+    let mut core = connected_batch_core(RuntimeCore::new(FakeBackend::default(), options).unwrap());
+    let mut slots = Vec::new();
+    for size in [super::MAX_BATCH_WINDOWS, 1] {
+        let pinned = core
+            .read_batch(
+                "peer",
+                &batch_windows(size, 4),
+                Vec::with_capacity(size * 4),
+                Instant::now() + Duration::from_secs(1),
+                Duration::ZERO,
+            )
+            .unwrap();
+        slots.extend(pinned.slot_ids());
+    }
+    let mut invalid = slots.clone();
+    invalid.push(slots[0]);
+    assert_eq!(
+        core.release_receives(&invalid).unwrap_err().kind,
+        HixlErrorKind::InvalidArgument
+    );
+    assert_eq!(core.backend.released_receives, 0);
+    core.release_receives(&slots).unwrap();
+    assert_eq!(core.backend.released_receives, count);
     assert_eq!(core.status().receive_slots_in_use, 0);
     core.shutdown().unwrap();
 }

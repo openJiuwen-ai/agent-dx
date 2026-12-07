@@ -5,7 +5,7 @@ use std::{
 };
 
 use afs::{
-    config::{Cli, Config, DataMode, Role},
+    config::{Cli, Config, DataMode, HixlDeviceConfig, Role},
     node::{
         Node, NodeReadiness,
         api::rest,
@@ -143,12 +143,44 @@ async fn required_hixl_without_running_generation_degrades_health() {
 }
 
 #[tokio::test]
+async fn auto_hixl_with_no_devices_reports_off_and_no_runtime_lanes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = test_config(temp.path().to_owned());
+    config.data_mode = DataMode::Auto;
+    config.ownerfs = true;
+    let readiness = Arc::new(NodeReadiness::new(
+        false,
+        None,
+        None,
+        None,
+        None,
+        DataMode::Grpc,
+        None,
+    ));
+    mark_resources_ready(&readiness);
+    let (status, body) = get_health(node_with_readiness(config, readiness)).await;
+    let hixl = &body["checks"]["hixl"];
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hixl["data_mode"], "auto");
+    assert_eq!(hixl["configured"], false);
+    assert_eq!(hixl["ready"], true);
+    assert_eq!(hixl["state"], "off");
+    assert_eq!(hixl["startup_fallback"], false);
+    assert_eq!(hixl["lane_count"], 0);
+    assert_eq!(hixl["lanes"], serde_json::json!([]));
+}
+
+#[tokio::test]
 async fn auto_hixl_without_native_capability_reports_startup_fallback() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = test_config(temp.path().to_owned());
     config.data_mode = DataMode::Auto;
     config.ownerfs = true;
-    config.hixl.engine_id = "127.0.0.1:7920".into();
+    config.hixl.devices = vec![HixlDeviceConfig {
+        device_id: 0,
+        engine_id: "127.0.0.1:7920".into(),
+        device_listen_port: None,
+    }];
     let readiness = Arc::new(NodeReadiness::new(
         false,
         None,

@@ -61,6 +61,7 @@ pub(crate) trait TransferRuntime: Send + Sync {
     fn infos(&self) -> Vec<EngineInfo>;
     fn lane_count(&self) -> usize;
     fn lane(&self, lane: usize) -> Option<Arc<dyn TransferLane>>;
+    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError>;
     fn quarantine(&self) -> Result<(), HixlError>;
 }
 
@@ -80,6 +81,10 @@ impl TransferRuntime for HixlRuntimeGroup {
     fn lane(&self, lane: usize) -> Option<Arc<dyn TransferLane>> {
         self.lane(lane)
             .map(|runtime| runtime as Arc<dyn TransferLane>)
+    }
+
+    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
+        self.quarantine_lane(lane)
     }
 
     fn quarantine(&self) -> Result<(), HixlError> {
@@ -221,9 +226,9 @@ fn worker_error(error: tokio::task::JoinError) -> afs_error::Error {
     afs_error::Error::coded(afs_error::CLIENT_WORKER_FAILED, error.to_string())
 }
 
-async fn quarantine(runtime: &Arc<dyn TransferRuntime>) {
+async fn quarantine_lane(runtime: &Arc<dyn TransferRuntime>, lane: usize) {
     let runtime = runtime.clone();
-    let _ = tokio::task::spawn_blocking(move || runtime.quarantine()).await;
+    let _ = tokio::task::spawn_blocking(move || runtime.quarantine_lane(lane)).await;
 }
 
 /// The caller must let the owned operation finish if it stops waiting.
@@ -273,7 +278,7 @@ pub(crate) async fn read_batch(
                 Completion::NotSubmitted
             };
             if uncertain {
-                quarantine(runtime).await;
+                quarantine_lane(runtime, lane_id).await;
             }
             let exhausted = !uncertain && error.kind == HixlErrorKind::ResourceExhausted;
             return Err(ReadFailure {
@@ -284,7 +289,7 @@ pub(crate) async fn read_batch(
         }
         Err(error) => {
             observe_optional(metrics, Operation::Read, elapsed, false);
-            quarantine(runtime).await;
+            quarantine_lane(runtime, lane_id).await;
             return Err(ReadFailure {
                 error: worker_error(error),
                 completion: Completion::Unknown,
