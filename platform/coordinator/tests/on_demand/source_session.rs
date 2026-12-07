@@ -394,13 +394,31 @@ async fn scoped_task_can_finish_after_a_verified_worker_is_lost() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn scoped_task_can_finish_after_a_successor_session_is_lost_before_rebind() {
-    replace_lost_scoped_worker(LostScopedWorker::UnboundSuccessor).await;
+    replace_lost_scoped_worker(LostScopedWorker::UnboundSuccessor("verified")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_task_can_finish_after_a_pending_successor_is_lost_before_rebind() {
+    replace_lost_scoped_worker(LostScopedWorker::UnboundSuccessor("pending")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_task_can_finish_after_a_quiescing_successor_is_lost_before_rebind() {
+    replace_lost_scoped_worker(LostScopedWorker::UnboundSuccessor("quiescing")).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_task_can_finish_after_a_verifying_successor_is_lost_before_rebind() {
+    replace_lost_scoped_worker(LostScopedWorker::UnboundSuccessor("verifying")).await;
 }
 
 enum LostScopedWorker {
     Quiesced,
     Verified,
-    UnboundSuccessor,
+    UnboundSuccessor(&'static str),
 }
 
 async fn replace_lost_scoped_worker(loss: LostScopedWorker) {
@@ -429,23 +447,39 @@ async fn replace_lost_scoped_worker(loss: LostScopedWorker) {
     retire["epoch"] = 1.into();
     retire["operation_id"] = "retire-lost".into();
     retire["target_node_id"] = "replacement".into();
-    // Exercise loss after an empty permit or verification, without graceful unregister.
+    // Exercise loss from each enrollment phase, without graceful unregister.
     let old_policy = "/global-scheduler/node/localschedulingstatus?node_id=lost";
     upgrade_request(address, "POST", old_policy, String::new()).await;
-    let permit = post_upgrade(address, "tasks/group/quiesce", retire.clone()).await;
-    assert!(permit["permit_id"].is_string());
-    if !matches!(loss, LostScopedWorker::Quiesced) {
-        let mut verify = retire.clone();
-        verify["permit_id"] = permit["permit_id"].clone();
-        assert_eq!(
-            post_upgrade(address, "tasks/group/verify-node", verify).await["nodes"]["lost"]
-                ["phase"],
-            "verified"
-        );
+    let phase = match loss {
+        LostScopedWorker::Quiesced => "quiescing",
+        LostScopedWorker::Verified => "verified",
+        LostScopedWorker::UnboundSuccessor(phase) => phase,
+    };
+    if phase != "pending" {
+        let permit = post_upgrade(address, "tasks/group/quiesce", retire.clone()).await;
+        assert!(permit["permit_id"].is_string());
+        if phase == "verifying" {
+            // Reconstruct the durable boundary after the verify intent is
+            // recorded and before adxlet acknowledges it.
+            let mut task = rig.session.upgrade_task().await.unwrap().unwrap();
+            let revision = task.revision;
+            let binding = task.nodes.get_mut("lost").unwrap();
+            binding.phase = "verifying".into();
+            binding.control_revision += 1;
+            binding.permit_id = None;
+            rig.session
+                .save_upgrade(task, Some(revision))
+                .await
+                .unwrap();
+        } else if phase == "verified" {
+            let mut verify = retire.clone();
+            verify["permit_id"] = permit["permit_id"].clone();
+            post_upgrade(address, "tasks/group/verify-node", verify).await;
+        }
     }
     old.task.abort();
     let _ = (&mut old.task).await;
-    let successor = if matches!(loss, LostScopedWorker::UnboundSuccessor) {
+    let successor = if matches!(loss, LostScopedWorker::UnboundSuccessor(_)) {
         let mut successor = worker(
             "lost",
             &rig.address,
@@ -461,10 +495,11 @@ async fn replace_lost_scoped_worker(loss: LostScopedWorker) {
             snapshot.nodes["lost"].session.as_ref().unwrap().id,
             successor.report.session_id
         );
-        assert_eq!(
-            rig.session.upgrade_task().await.unwrap().unwrap().nodes["lost"].node_session_id,
-            old.report.session_id
-        );
+        let task = rig.session.upgrade_task().await.unwrap().unwrap();
+        assert_eq!(task.nodes["lost"].node_session_id, old.report.session_id);
+        assert_eq!(task.nodes["lost"].phase, phase);
+        let pause = snapshot.nodes["lost"].upgrade_pause.as_ref().unwrap();
+        assert_eq!((&pause.task_id, pause.epoch), (&task.task_id, task.epoch));
         successor.task.abort();
         let _ = (&mut successor.task).await;
         Some(successor)

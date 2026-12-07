@@ -522,15 +522,19 @@ async fn maintenance_admission_and_terminal_registration_matrix() {
 
 #[tokio::test]
 #[ignore = "requires isolated real Redis"]
-async fn scoped_retirement_only_collects_expired_bound_sessions() {
-    for (scoped, phase, successor, eligible) in [
-        (true, "pending", false, true),
-        (true, "pending", true, false),
-        (true, "quiescing", false, true),
-        (true, "verifying", false, true),
-        (true, "verified", false, true),
-        (true, "verified", true, true),
-        (false, "quiescing", false, false),
+async fn scoped_retirement_requires_an_expired_session_with_task_proof() {
+    for (scoped, phase, successor, corrupt_pause, eligible) in [
+        (true, "pending", false, None, true),
+        (true, "pending", true, None, true),
+        (true, "quiescing", false, None, true),
+        (true, "quiescing", true, None, true),
+        (true, "verifying", false, None, true),
+        (true, "verifying", true, None, true),
+        (true, "verified", false, None, true),
+        (true, "verified", true, None, true),
+        (true, "pending", true, Some("absent"), false),
+        (true, "quiescing", true, Some("wrong-task"), false),
+        (false, "quiescing", false, None, false),
     ] {
         let rig = common::Redis::new().await;
         let session = rig.store().await.begin(1).await.unwrap();
@@ -562,6 +566,24 @@ async fn scoped_retirement_only_collects_expired_bound_sessions() {
             .as_ref()
             .unwrap()
             .since_unix_seconds;
+        if let Some(corrupt_pause) = corrupt_pause {
+            let mut candidate = offline.nodes[id].clone();
+            let pause = candidate.upgrade_pause.as_mut().unwrap();
+            if corrupt_pause == "wrong-task" {
+                pause.task_id = "other-upgrade".into();
+            } else {
+                candidate.upgrade_pause = None;
+            }
+            let client = redis::Client::open(rig.url.as_str()).unwrap();
+            let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+            redis::cmd("HSET")
+                .arg("adx:{test}:control:v1")
+                .arg(format!("node:{id}"))
+                .arg(serde_json::to_string(&candidate).unwrap())
+                .query_async::<u64>(&mut connection)
+                .await
+                .unwrap();
+        }
         assert!(!session
             .retire_expired_node(id, sid, since + 59, 60)
             .await
@@ -589,29 +611,31 @@ async fn scoped_retirement_only_collects_expired_bound_sessions() {
 #[tokio::test]
 #[ignore = "requires isolated real Redis"]
 async fn scoped_retirement_keeps_a_worker_referenced_by_a_paused_sandbox() {
-    let (_rig, session, record) = paused_fixture().await;
-    let mut task = maintenance_task(false);
-    task.scoped_registration = true;
-    task.nodes.get_mut("source").unwrap().phase = "pending".into();
-    session.save_upgrade(task, None).await.unwrap();
-    session
-        .invalidate_node("source", "source-session")
-        .await
-        .unwrap();
-    assert!(!session
-        .retire_expired_node("source", "source-session", u64::MAX, 60)
-        .await
-        .unwrap());
-    assert_eq!(
-        session.get("sleep").await.unwrap().assignment,
-        record.assignment
-    );
-    assert!(session
-        .snapshot()
-        .await
-        .unwrap()
-        .nodes
-        .contains_key("source"));
+    for sid in ["source-session", "new-session"] {
+        let (_rig, session, record) = paused_fixture().await;
+        let mut task = maintenance_task(false);
+        task.scoped_registration = true;
+        task.nodes.get_mut("source").unwrap().phase = "pending".into();
+        session.save_upgrade(task, None).await.unwrap();
+        if sid == "new-session" {
+            maintenance_register(&session, "source", sid, 1).await;
+        }
+        session.invalidate_node("source", sid).await.unwrap();
+        assert!(!session
+            .retire_expired_node("source", sid, u64::MAX, 60)
+            .await
+            .unwrap());
+        assert_eq!(
+            session.get("sleep").await.unwrap().assignment,
+            record.assignment
+        );
+        assert!(session
+            .snapshot()
+            .await
+            .unwrap()
+            .nodes
+            .contains_key("source"));
+    }
 }
 
 #[tokio::test]

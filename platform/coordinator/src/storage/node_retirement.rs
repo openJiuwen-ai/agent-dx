@@ -135,7 +135,6 @@ impl Session {
         if !task.may_retire_scoped_member(id, &receipt.node_session_id) {
             return Err(Error::Conflict);
         }
-        let source = task.nodes.get(id).ok_or(Error::Conflict)?;
         let target = &receipt.target_node_id;
         let binding = task.nodes.get(target).ok_or(Error::Conflict)?;
         let mut next = task.clone();
@@ -192,8 +191,7 @@ impl Session {
             }
             match retired.upgrade_pause.take() {
                 Some(pause) if pause.task_id == task.task_id && pause.epoch == task.epoch => {
-                    if successor_lost && (source.phase != "verified" || !retired.scheduling_paused)
-                    {
+                    if successor_lost && !retired.scheduling_paused {
                         return Err(Error::Conflict);
                     }
                     retired.scheduling_paused = pause.original_paused;

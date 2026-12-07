@@ -175,8 +175,7 @@ impl UpgradeTask {
                 self.may_retire_scoped_member(id, &binding.node_session_id)
                     && node.session.as_ref().is_some_and(|session| {
                         // Registration isolates a successor before the executor can rebind it.
-                        session.id == binding.node_session_id
-                            || (binding.phase == "verified" && self.owns_upgrade_pause(node))
+                        session.id == binding.node_session_id || self.owns_upgrade_pause(node)
                     })
             })
     }

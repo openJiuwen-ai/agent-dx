@@ -155,13 +155,13 @@ executor tracking the original workers must reconcile its own membership before
 handing back scaling control.
 
 After success, A appears in `retired_nodes` and B stays in `nodes`. Retry the
-same request if its reply is lost, then complete the original task. If a verified
-worker's successor session was lost before rebind, use A's last enrolled Pod UID
-and session. ADX accepts the successor's retirement record only if it retained
-the scheduling pause for this task, and permanently fences both sessions. A
-different session using A's node ID may register again after the task ends. Keep
-all Coordinator replicas on a version that understands `retired_nodes` while
-this receipt is the latest task record.
+same request if its reply is lost, then complete the original task. If a worker's
+successor session was lost before rebind, use A's last enrolled Pod UID and
+session. This also applies before verification. ADX accepts the successor's
+retirement record only if it retained the scheduling pause for this task, and
+permanently fences both sessions. A different session using A's node ID may
+register again after the task ends. Keep all Coordinator replicas on a version
+that understands `retired_nodes` while this receipt is the latest task record.
 
 `register_source:true` explicitly adds a late source with its current Pod UID and
 process session. It is accepted by Active `prepare-node` or `drain-node`, or by Aborting
