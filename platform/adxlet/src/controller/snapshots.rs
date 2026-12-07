@@ -211,11 +211,21 @@ impl Controller {
             .await
             .map_err(|error| step_error("runtime-capture", error));
         let captured = match captured {
-            Ok(()) => services
-                .cooperation
-                .resumed(&self.record, &request.operation_id)
-                .await
-                .map_err(|error| step_error("runtime-resume-handoff", error)),
+            // A runtime that exits during capture may never report that it resumed.
+            // Treat a missed handoff as a capture failure so cleanup runs below.
+            Ok(()) => tokio::time::timeout_at(
+                deadline,
+                services
+                    .cooperation
+                    .resumed(&self.record, &request.operation_id),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Unavailable(
+                    "snapshot resume handoff timed out".into(),
+                ))
+            })
+            .map_err(|error| step_error("runtime-resume-handoff", error)),
             Err(error) => Err(error),
         };
         if let Err(error) = captured {

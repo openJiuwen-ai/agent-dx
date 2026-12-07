@@ -43,6 +43,7 @@ struct Backend {
     checkpoints_active: std::sync::atomic::AtomicUsize,
     checkpoints_peak: std::sync::atomic::AtomicUsize,
     running_checkpoint_delay: Mutex<Duration>,
+    missing_resume_notification: std::sync::atomic::AtomicBool,
     snapshots: Mutex<BTreeMap<String, adx_core::snapshots::Snapshot>>,
     committed_records: Mutex<BTreeMap<String, EnvironmentRecord>>,
     fail_snapshot_publish: Mutex<bool>,
@@ -304,6 +305,12 @@ impl CheckpointCooperation for Backend {
     }
     async fn resumed(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
         self.event("handoff");
+        if self
+            .missing_resume_notification
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return std::future::pending().await;
+        }
         Ok(())
     }
     async fn finish_workload(
@@ -1952,6 +1959,44 @@ async fn golden_snapshot_capture_replays_metadata_and_rejects_kind_changes() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn missing_snapshot_resume_notification_allows_environment_cleanup() {
+    let (_temp, backend, node, spec, assignment) = fixture();
+    let environment = node.environment(spec, assignment).unwrap();
+    let created = environment.create().await.unwrap();
+    backend
+        .missing_resume_notification
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        environment.snapshot(adxlet::checkpoint::SnapshotRequest {
+            kind: adx_core::snapshots::SnapshotKind::Regular,
+            operation_id: "missing-resume".into(),
+            expected_revision: created.record.revision,
+            names: vec![],
+            timeout_seconds: 1,
+        }),
+    )
+    .await
+    .expect("a missing resume notification must not block the environment actor");
+    assert!(matches!(result, Err(Error::Unavailable(message)) if message.contains("handoff")));
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "handoff"));
+    assert!(backend.snapshots.lock().unwrap().is_empty());
+    assert!(backend.running.lock().unwrap().is_empty());
+    let failed = environment.sync().await.unwrap().record;
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert!(!failed.resources_held);
+    let deleted = environment.delete().await.unwrap();
+    assert_eq!(deleted.record.state, EnvironmentState::Deleted);
+    assert_eq!(deleted.durability, Durability::Published);
 }
 
 #[tokio::test]
