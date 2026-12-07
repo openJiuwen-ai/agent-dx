@@ -102,6 +102,95 @@ fn service_for_defaults() -> std::sync::Arc<EnvironmentService> {
 }
 
 #[tokio::test]
+async fn decimal_ratios_preserve_integer_reservation_boundaries() {
+    for (limit, ratio, expected) in [
+        (1260_i64, 1.4, 900_u64),
+        (1259, 1.4, 900),
+        (1261, 1.4, 901),
+        (1260, 1.3999999999999997, 901),
+        (9_007_199_254_740_991, 2.0, 4_503_599_627_370_496),
+        (
+            9_007_199_254_740_992,
+            1.0000000000000002,
+            9_007_199_254_740_991,
+        ),
+        (1260, 1e19, 1),
+        (1260, f64::MAX, 1),
+    ] {
+        let spec = service(json!({"cpu":ratio}))
+            .prepare_create(json!({"image":"app:v1","cpu_limit":limit}), &caller())
+            .unwrap();
+        assert_eq!(
+            spec.resources.unwrap().cpu_millis,
+            expected,
+            "{limit} / {ratio}"
+        );
+        assert_eq!(
+            spec.execution.unwrap().limits.unwrap().cpu_millis,
+            limit as u64
+        );
+    }
+    let spec = service(json!({"cpu":1.4,"memory":1.4,"disk":1.4}))
+        .prepare_create(
+            json!({"image":"app:v1","cpu_limit":1260,
+                "mem_limit":1260,"storage_limit_mb":1260}),
+            &caller(),
+        )
+        .unwrap();
+    let requests = spec.resources.unwrap();
+    assert_eq!(
+        (
+            requests.cpu_millis,
+            requests.memory_bytes,
+            requests.disk_bytes
+        ),
+        (900, 900 << 20, 900 << 20)
+    );
+}
+
+#[tokio::test]
+async fn decimal_ratio_admits_into_exactly_900_millicores_remaining() {
+    use adx_core::{ResourceLedger, Resources};
+
+    let mut ledger = ResourceLedger::new(Resources {
+        cpu_millis: 1000,
+        memory_bytes: 4 << 20,
+        disk_bytes: 0,
+    });
+    ledger
+        .reserve(
+            "existing",
+            Resources {
+                cpu_millis: 100,
+                memory_bytes: 1 << 20,
+                disk_bytes: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(ledger.available().cpu_millis, 900);
+    let spec = service(json!({"cpu":1.4}))
+        .prepare_create(
+            json!({"image":"app:v1","cpu_limit":1260,"mem_limit":1}),
+            &caller(),
+        )
+        .unwrap();
+    let request = spec.resources.unwrap();
+    ledger
+        .reserve(
+            "new",
+            Resources {
+                cpu_millis: request.cpu_millis,
+                memory_bytes: request.memory_bytes,
+                disk_bytes: request.disk_bytes,
+            },
+        )
+        .unwrap();
+    assert_eq!(ledger.available().cpu_millis, 0);
+    ledger.release("new").unwrap();
+    assert_eq!(ledger.available().cpu_millis, 900);
+}
+
+#[tokio::test]
 async fn ratio_one_still_uses_limit_instead_of_the_caller_request() {
     let service = service(json!({}));
     let spec = service

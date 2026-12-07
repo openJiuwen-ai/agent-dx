@@ -116,6 +116,8 @@ only a request is supplied, it becomes the execution limit. The API Server
 then sets the scheduling request to `ceil(limit / ratio)` in millicores for CPU
 and bytes for memory/disk. Execution limits are preserved. Within the configured object,
 omitted ratios default to 1, accept fractional values, and must be finite and at least 1.
+Rounding uses the configured ratio's decimal representation: a CPU limit of
+1260 millicores with ratio 1.4 reserves exactly 900 millicores.
 
 The public pairs are `cpu` / `cpu_limit` (millicores), `memory` / `mem_limit`
 (MiB), and `storageMb` / `storage_limit_mb` (MiB). Omitted or zero CPU/memory
