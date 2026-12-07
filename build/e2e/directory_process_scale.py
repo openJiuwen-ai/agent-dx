@@ -72,7 +72,8 @@ def capture(output, ports, stop, ready):
                 data, address = packet.recvfrom(96)
             except socket.timeout:
                 data, address = b"", (None, None, 4)
-            if len(data) >= 38 and address[2] != 4 and data[12:14] == b"\x08\x00" and data[23] == 6:
+            inbound = len(data) >= 38 and address[2] != 4
+            if inbound and data[12:14] == b"\x08\x00" and data[23] == 6:
                 header = 14 + (data[14] & 15) * 4
                 source, dest = struct.unpack_from("!HH", data, header)
                 port = source if source in ports else dest
@@ -131,7 +132,10 @@ class Proxy:
             self.writers.add(upstream)
 
             async def copy(source, dest, direction):
-                while chunk := await source.read(256 * 1024):
+                while True:
+                    chunk = await source.read(256 * 1024)
+                    if not chunk:
+                        break
                     self.bytes[direction] += len(chunk)
                     dest.write(chunk)
                     await dest.drain()
@@ -169,7 +173,10 @@ async def http(port, path):
             body = await reader.readexactly(int(headers[b"content-length"]))
         elif b"chunked" in headers.get(b"transfer-encoding", b""):
             chunks = []
-            while size := int((await reader.readline()).strip().split(b";", 1)[0], 16):
+            while True:
+                size = int((await reader.readline()).strip().split(b";", 1)[0], 16)
+                if not size:
+                    break
                 chunks.append(await reader.readexactly(size))
                 await reader.readexactly(2)
             body = b"".join(chunks)
@@ -184,7 +191,8 @@ async def http(port, path):
 
 async def metrics(port):
     status, body = await http(port, "/metrics")
-    assert status == 200
+    if not (status == 200):
+        raise AssertionError()
     return {
         line.split()[0]: float(line.split()[1])
         for line in body.decode().splitlines()
@@ -213,18 +221,23 @@ async def validate(port, count):
         if token:
             path += "&pageToken=" + urllib.parse.quote(token)
         status, body = await http(port, path)
-        assert status == 200, (status, body[:300])
+        if not (status == 200):
+            raise AssertionError((status, body[:300]))
         page = json.loads(body)
         for item in page["items"]:
-            assert item["id"] == f"environment-{index:06}", item
-            assert item["node_id"] == f"node-{index % min(count, 1000):04}", item
-            assert item["generation"] == index + 1 and item["revision"] == 1, item
+            if not (item["id"] == f"environment-{index:06}"):
+                raise AssertionError(item)
+            if not (item["node_id"] == f"node-{index % min(count, 1000):04}"):
+                raise AssertionError(item)
+            if not (item["generation"] == index + 1 and item["revision"] == 1):
+                raise AssertionError(item)
             digest.update(json.dumps(item, sort_keys=True).encode())
             index += 1
         token = page["nextPageToken"]
         if not token:
             break
-    assert index == count, (index, count)
+    if not (index == count):
+        raise AssertionError((index, count))
     return {"count": index, "sha256": digest.hexdigest()}
 
 
@@ -243,10 +256,36 @@ def percentile(values, fraction):
     return sorted(values)[max(0, math.ceil(len(values) * fraction) - 1)] if values else None
 
 
+def summarize_http(requests, phase, index, endpoint):
+    """Keep all requests by start time; assert steady success only before the next phase."""
+    selected = []
+    for row in requests:
+        if row["api"] != index or row["endpoint"] != endpoint:
+            continue
+        if phase["start"] <= row["start"] < phase["end"]:
+            selected.append(row)
+    completed = [row for row in selected if row["end"] <= phase["end"]]
+    successful = [row for row in selected if row["status"] == 200]
+    if phase["name"] == "baseline" or phase["name"].startswith("steady-"):
+        if not completed or any(row["status"] != 200 for row in completed):
+            raise AssertionError((phase["name"], index, endpoint, completed))
+    if any(row["status"] not in (200, 503) for row in selected):
+        raise AssertionError((phase["name"], index, endpoint))
+    return {
+        "statuses": dict(collections.Counter(row["status"] for row in selected)),
+        "completed_within_phase_statuses": dict(collections.Counter(row["status"] for row in completed)),
+        "cross_boundary_requests": len(selected) - len(completed),
+        "success_p95_ms": percentile([(row["end"] - row["start"]) * 1000 for row in successful], 0.95),
+        "success_p99_ms": percentile([(row["end"] - row["start"]) * 1000 for row in successful], 0.99),
+        "scheduled_p99_ms": percentile([(row["end"] - row["scheduled"]) * 1000 for row in successful], 0.99),
+        "dispatch_lag_p99_ms": percentile([(row["start"] - row["scheduled"]) * 1000 for row in selected], 0.99),
+    }
+
+
 async def run(args):
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    children, handles, servers, background = [], [], [], []
+    children, servers, background = [], [], []
     capture_stop, capture_ready = multiprocessing.Event(), multiprocessing.Event()
     capture_process = None
     samples, requests, phases, events = [], [], [], [[], [], []]
@@ -254,9 +293,8 @@ async def run(args):
     pids = {"driver": os.getpid()}
 
     def start(name, command, env=None):
-        handle = (output / f"{name}.log").open("w", encoding="utf-8")
-        handles.append(handle)
-        child = subprocess.Popen(command, stdout=handle, stderr=subprocess.STDOUT, env=env)
+        with (output / f"{name}.log").open("w", encoding="utf-8") as handle:
+            child = subprocess.Popen(command, stdout=handle, stderr=subprocess.STDOUT, env=env)
         children.append(child)
         pids[name] = child.pid
         return child
@@ -328,7 +366,8 @@ async def run(args):
         )
         async with asyncio.timeout(180):
             while not (output / "coordinator.json").exists():
-                assert fixture.poll() is None, "fixture exited; see coordinator.log"
+                if fixture.poll() is not None:
+                    raise AssertionError("fixture exited; see coordinator.log")
                 await asyncio.sleep(0.2)
         coordinator = json.loads((output / "coordinator.json").read_text())
         host, port = coordinator["address"].split(":")
@@ -370,7 +409,8 @@ async def run(args):
         current = await synchronized(metric_ports, [0, 0, 0])
         phases.append({"name": "startup", "start": initial_start, "end": time.monotonic(), "metrics": current})
         before = await asyncio.gather(*(validate(port, args.records) for port in api_ports))
-        assert len({item["sha256"] for item in before}) == 1
+        if not (len({item["sha256"] for item in before}) == 1):
+            raise AssertionError()
         load_task = asyncio.create_task(load())
         background.append(load_task)
         start_time = time.monotonic()
@@ -408,47 +448,31 @@ async def run(args):
         await asyncio.gather(load_task, return_exceptions=True)
         background.remove(load_task)
         after = await asyncio.gather(*(validate(port, args.records) for port in api_ports))
-        assert before == after
-        assert all(child.poll() is None for child in children), "service process exited"
+        if not (before == after):
+            raise AssertionError()
+        if not (all(child.poll() is None for child in children)):
+            raise AssertionError("service process exited")
         await asyncio.sleep(0.2)
         capture_stop.set()
         await asyncio.to_thread(capture_process.join, 5)
-        assert capture_process.exitcode == 0
-        assert json.loads((output / "capture.json").read_text())["kernel_drops"] == 0, "capture dropped packets"
+        if not (capture_process.exitcode == 0):
+            raise AssertionError()
+        if not (json.loads((output / "capture.json").read_text())["kernel_drops"] == 0):
+            raise AssertionError("capture dropped packets")
         with (output / "requests.jsonl").open("w", encoding="utf-8") as request_log:
             request_log.writelines(json.dumps(row) + "\n" for row in sorted(requests, key=lambda row: row["start"]))
         dump(output / "phases.json", phases)
         dump(output / "connections.json", events)
         dump(output / "validation.json", {"before": before, "after": after, "pids": pids})
         summaries = []
-        network = list(csv.DictReader((output / "network.csv").open(encoding="utf-8")))
+        with (output / "network.csv").open(encoding="utf-8") as network_log:
+            network = list(csv.DictReader(network_log))
         for phase in phases:
             duration = phase["end"] - phase["start"]
             summary = {**phase, "duration_seconds": duration, "http": {}, "resources": {}, "network": {}}
             for index in range(3):
                 for endpoint in endpoints:
-                    selected = [
-                        row
-                        for row in requests
-                        if row["api"] == index
-                        and row["endpoint"] == endpoint
-                        and phase["start"] <= row["start"] < phase["end"]
-                    ]
-                    successful = [row for row in selected if row["status"] == 200]
-                    if phase["name"] == "baseline" or phase["name"].startswith("steady-"):
-                        assert selected and len(successful) == len(selected), (phase["name"], index, endpoint, selected)
-                    assert all(row["status"] in (200, 503) for row in selected), (phase["name"], index, endpoint)
-                    summary["http"][f"api-{index}/{endpoint}"] = {
-                        "statuses": dict(collections.Counter(row["status"] for row in selected)),
-                        "success_p95_ms": percentile([(row["end"] - row["start"]) * 1000 for row in successful], 0.95),
-                        "success_p99_ms": percentile([(row["end"] - row["start"]) * 1000 for row in successful], 0.99),
-                        "scheduled_p99_ms": percentile(
-                            [(row["end"] - row["scheduled"]) * 1000 for row in successful], 0.99
-                        ),
-                        "dispatch_lag_p99_ms": percentile(
-                            [(row["start"] - row["scheduled"]) * 1000 for row in selected], 0.99
-                        ),
-                    }
+                    summary["http"][f"api-{index}/{endpoint}"] = summarize_http(requests, phase, index, endpoint)
             relevant = [row for row in samples if phase["start"] <= row["time"] <= phase["end"]]
             if len(relevant) >= 2:
                 interval = relevant[-1]["time"] - relevant[0]["time"]
@@ -474,20 +498,27 @@ async def run(args):
         groups = collections.defaultdict(list)
         for frame in frames:
             groups[frame["subscription"]].append(frame)
-        assert len(groups) == 3 * (args.rounds + 1), len(groups)
+        if not (len(groups) == 3 * (args.rounds + 1)):
+            raise AssertionError(len(groups))
         for group in groups.values():
-            assert {(frame["epoch"], frame["revision"]) for frame in group} == {
+            if not ({(frame["epoch"], frame["revision"]) for frame in group} == {
                 (coordinator["epoch"], coordinator["revision"])
-            }
-            assert [frame["index"] for frame in group] == list(range(len(group)))
-            assert sum(frame["upserts"] for frame in group) == args.records
-            assert max(frame["encoded_bytes"] for frame in group) <= 2 * 1024 * 1024
+            }):
+                raise AssertionError()
+            if not ([frame["index"] for frame in group] == list(range(len(group)))):
+                raise AssertionError()
+            if not (sum(frame["upserts"] for frame in group) == args.records):
+                raise AssertionError()
+            if not (max(frame["encoded_bytes"] for frame in group) <= 2 * 1024 * 1024):
+                raise AssertionError()
             if args.records == 100000:
-                assert sum(frame["encoded_bytes"] for frame in group) > 64 * 1024 * 1024
+                if not (sum(frame["encoded_bytes"] for frame in group) > 64 * 1024 * 1024):
+                    raise AssertionError()
         dump(
             output / "summary.json",
             {
                 "arguments": vars(args) | {"output": str(output)},
+                "http_window": "Grouped by request start; steady checks require completion within the same phase",
                 "phases": summaries,
                 "subscriptions": len(groups),
                 "frames_per_subscription": len(next(iter(groups.values()))),
@@ -524,8 +555,6 @@ async def run(args):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait()
-        for handle in handles:
-            handle.close()
 
 
 def main():

@@ -5,6 +5,7 @@ import json
 import math
 import threading
 import time
+from unittest.mock import patch
 
 _LOCAL = threading.local()
 
@@ -18,8 +19,7 @@ def _response_hook(response):
 
 
 def _list_page(port, index, query, scheduled):
-    from adx_environment import ConnectionConfig, Environment
-    from adx_environment._transport import EnvironmentError
+    from adx_environment import ConnectionConfig, Environment, EnvironmentError as SDKEnvironmentError
     import httpx
 
     _LOCAL.attempts = []
@@ -34,10 +34,12 @@ def _list_page(port, index, query, scheduled):
             page_size=100,
             timeout=10,
         )
-        assert len(items) == 100 and token
-        assert [item.id for item in items] == [f"environment-{i:06}" for i in range(100)]
+        if not (len(items) == 100 and token):
+            raise AssertionError()
+        if not ([item.id for item in items] == [f"environment-{i:06}" for i in range(100)]):
+            raise AssertionError()
         count = len(items)
-    except (EnvironmentError, httpx.TransportError) as exc:
+    except (SDKEnvironmentError, httpx.TransportError) as exc:
         error = {"type": type(exc).__name__, "message": str(exc), "status": getattr(exc, "status_code", None)}
     return {
         "api": index, "query": query, "scheduled": scheduled, "start": started, "end": time.monotonic(),
@@ -47,18 +49,17 @@ def _list_page(port, index, query, scheduled):
 
 async def reconnect_reads(ports, started, output, round_index):
     """16 calls per API, four at each offset, with at most 48 active SDK calls."""
-    from adx_environment import _http_pool
+    import httpx
 
-    original = _http_pool._new_http_client
+    original = httpx.Client
 
-    def observed_client(verify_tls):
-        client = original(verify_tls)
+    def observed_client(*args, **kwargs):
+        client = original(*args, **kwargs)
         client.event_hooks["request"].append(_request_hook)
         client.event_hooks["response"].append(_response_hook)
         return client
 
-    _http_pool._new_http_client = observed_client
-    try:
+    with patch.object(httpx, "Client", observed_client):
         with ThreadPoolExecutor(max_workers=48, thread_name_prefix="sdk-read") as executor:
             async def call(index, query):
                 scheduled = started + (query // 4) * 0.5
@@ -68,8 +69,6 @@ async def reconnect_reads(ports, started, output, round_index):
                 )
 
             rows = await asyncio.gather(*(call(index, query) for index in range(3) for query in range(16)))
-    finally:
-        _http_pool._new_http_client = original
     for row in rows:
         row["round"] = round_index
     (output / f"sdk-reads-{round_index}.json").write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")
@@ -98,7 +97,10 @@ def summarize(rows, output):
         "load": "48 concurrent calls per round; each API starts four calls at 0/0.5/1/1.5 seconds after disconnect",
     }
     (output / "sdk-summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    assert result["successes"] == result["calls"] and result["calls"] > 0, result
-    assert all(group["first_attempt_503"] > 0 for group in groups.values()), groups
-    assert all(len(row["attempts"]) <= 12 for row in rows)
+    if not (result["successes"] == result["calls"] and result["calls"] > 0):
+        raise AssertionError(result)
+    if not (all(group["first_attempt_503"] > 0 for group in groups.values())):
+        raise AssertionError(groups)
+    if not (all(len(row["attempts"]) <= 12 for row in rows)):
+        raise AssertionError()
     return result
