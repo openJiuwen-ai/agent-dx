@@ -4,6 +4,7 @@ mod authority;
 mod observations;
 
 use adx_core::{volumes::StorageMount, EnvironmentSpec, Resources, Result};
+use adx_protocol::control::NodeAdmissionBlocker;
 use adxlet::{resources::Observation, RuntimeDriver, RuntimeObservation};
 use async_trait::async_trait;
 use observations::{observe, publish_capabilities, SandboxdHealth, Snapshot};
@@ -143,6 +144,10 @@ async fn unhealthy_sandboxd_keeps_heartbeats_and_known_runtime_inventory() {
     for _ in 0..3 {
         fixture.cycle(&node).await.unwrap();
         assert!(!fixture.registration.accepting_allocations);
+        assert_eq!(
+            fixture.registration.admission_blockers,
+            [NodeAdmissionBlocker::SandboxdUnhealthy as i32]
+        );
         assert!(!fixture.registration.reconciling);
         assert_eq!(fixture.registration.runtime_classes, ["runc"]);
     }
@@ -150,6 +155,77 @@ async fn unhealthy_sandboxd_keeps_heartbeats_and_known_runtime_inventory() {
     health.update(&node, true).unwrap();
     fixture.cycle(&node).await.unwrap();
     assert!(fixture.registration.accepting_allocations);
+}
+
+#[tokio::test]
+async fn heartbeat_reports_effective_pressure_and_ledger_blockers() {
+    use adx_protocol::control::NodeAdmissionBlocker::{
+        DiskOvercommit, DiskPressure, MemoryPressure, PressureRecovery,
+    };
+    use adxlet::resources::{Pressure, PressureGate};
+
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let capacity = Resources {
+        cpu_millis: 10_000,
+        memory_bytes: 1 << 30,
+        disk_bytes: 1024,
+    };
+    node.update_capacity(capacity, Duration::from_secs(60))
+        .unwrap();
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    assert!(fixture.registration.admission_blockers.is_empty());
+
+    let mut spec = creating_spec("disk-hold");
+    spec.resources.disk_bytes = 512;
+    let hold = node.reserve_local(&spec).unwrap();
+    node.update_capacity(
+        Resources {
+            disk_bytes: 256,
+            ..capacity
+        },
+        Duration::from_secs(60),
+    )
+    .unwrap();
+    let mut gate = PressureGate::new(Default::default()).unwrap();
+    for (memory_percent, disk_percent, expected) in [
+        (95, 10, vec![MemoryPressure, DiskOvercommit]),
+        (75, 85, vec![PressureRecovery, DiskOvercommit]),
+        (95, 95, vec![MemoryPressure, DiskPressure, DiskOvercommit]),
+    ] {
+        node.set_pressure_state(&gate.update(Pressure {
+            memory_percent,
+            disk_percent,
+        }));
+        fixture.cycle(&node).await.unwrap();
+        assert!(!fixture.registration.accepting_allocations);
+        assert_eq!(
+            fixture.registration.admission_blockers,
+            expected.into_iter().map(i32::from).collect::<Vec<_>>()
+        );
+    }
+
+    node.set_pressure_state(&gate.fail());
+    fixture.cycle(&node).await.unwrap();
+    assert!(!fixture.registration.accepting_allocations);
+    assert_eq!(
+        fixture.registration.admission_blockers,
+        [DiskOvercommit as i32]
+    );
+    assert!(
+        fixture
+            .registration
+            .pressure
+            .as_ref()
+            .unwrap()
+            .consecutive_failures
+            > 0
+    );
+
+    node.release_local(&spec.id, &hold).unwrap();
+    fixture.cycle(&node).await.unwrap();
+    assert!(fixture.registration.accepting_allocations);
+    assert!(fixture.registration.admission_blockers.is_empty());
 }
 
 #[tokio::test]
@@ -391,6 +467,11 @@ async fn recovery_heartbeats_refresh_pressure_after_the_cycle_started() {
         fixture.cycle(&node).await.unwrap();
         let reports = reports.lock().unwrap();
         assert!(reports.first().unwrap().pressure.is_none());
+        assert!(reports
+            .first()
+            .unwrap()
+            .admission_blockers
+            .contains(&(NodeAdmissionBlocker::Reconciling as i32)));
         assert!(reports
             .iter()
             .any(|report| report.reconciling && report.pressure.is_some()));

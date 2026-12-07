@@ -176,7 +176,10 @@ Example response (illustrative):
   "node": {
     "node_id": "node-a",
     "scheduling_paused": true,
-    "accepting_allocations": false
+    "accepting_allocations": false,
+    "admission_blockers": ["administrative_pause", "disk_overcommit"],
+    "admission_session_id": "boot-a",
+    "admission_heartbeat_age_millis": 1200
   }
 }
 ```
@@ -190,10 +193,18 @@ checkpoint credentials.
 
 With `node_id`, `node` reports the persisted administrative flag and effective
 admission based on the recorded capacity admission, session, live heartbeat and
-reconciliation state. Without a node filter, this field is omitted. Neither
-zero allocatable capacity nor a paused administrative state proves a node is
-empty. The caller decides how to handle remaining records, including Paused
-Environments whose execution resources are released.
+reconciliation state. For rejecting nodes, `admission_blockers` describes
+the decision. For example, `disk_pressure` and `memory_pressure` come from
+the worker's pressure gate, and `disk_overcommit` is a separate capacity
+check. Multiple blockers can apply. A worker blocker is included only when
+the heartbeat is fresh and matches the registered session and sequence.
+`admission_session_id` and `admission_heartbeat_age_millis` identify that
+heartbeat when available. A refusal without a known cause includes
+`unknown`, for example when an older worker omits its blocker list.
+
+Without a node filter, `node` is omitted. Use the Environment ownership
+records to establish whether the node is empty, including Paused Environments
+whose execution resources are released.
 
 ## Validation
 

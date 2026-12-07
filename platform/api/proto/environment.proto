@@ -144,6 +144,33 @@ message RegisterNodeRequest {
   // Node-level pressure disposal state; see NodePressureDisposition.
   // v1: never set by adxlet, never read by the coordinator.
   NodePressureDisposition pressure_disposition = 15;
+  // Active node-local gates for this heartbeat's accepting_allocations decision.
+  // An empty list on a rejecting report means the reason was not reported.
+  repeated NodeAdmissionBlocker admission_blockers = 16;
+}
+
+enum NodeAdmissionBlocker {
+  NODE_ADMISSION_BLOCKER_UNKNOWN = 0;
+  NODE_ADMISSION_BLOCKER_DISK_PRESSURE = 1;
+  NODE_ADMISSION_BLOCKER_MEMORY_PRESSURE = 2;
+  NODE_ADMISSION_BLOCKER_DISK_OVERCOMMIT = 3;
+  NODE_ADMISSION_BLOCKER_MEMORY_OVERCOMMIT = 4;
+  NODE_ADMISSION_BLOCKER_CPU_OVERCOMMIT = 5;
+  NODE_ADMISSION_BLOCKER_PRESSURE_RECOVERY = 6;
+  NODE_ADMISSION_BLOCKER_MAINTENANCE = 7;
+  NODE_ADMISSION_BLOCKER_SANDBOXD_UNHEALTHY = 8;
+  NODE_ADMISSION_BLOCKER_NODE_NOT_READY = 9;
+  NODE_ADMISSION_BLOCKER_UPGRADING = 10;
+  NODE_ADMISSION_BLOCKER_RECONCILING = 11;
+  NODE_ADMISSION_BLOCKER_DRAINING = 12;
+  NODE_ADMISSION_BLOCKER_STOPPING = 13;
+  NODE_ADMISSION_BLOCKER_RUNTIME_UNAVAILABLE = 14;
+  NODE_ADMISSION_BLOCKER_RESOURCE_OBSERVATION_MISSING = 15;
+  // Coordinator-side blockers are returned by the management API only.
+  NODE_ADMISSION_BLOCKER_ADMINISTRATIVE_PAUSE = 16;
+  NODE_ADMISSION_BLOCKER_SESSION_UNROUTABLE = 17;
+  NODE_ADMISSION_BLOCKER_HEARTBEAT_UNAVAILABLE = 18;
+  NODE_ADMISSION_BLOCKER_INSPECTION_PENDING = 19;
 }
 
 // Node-local resource pressure snapshot from local hysteresis. The level is

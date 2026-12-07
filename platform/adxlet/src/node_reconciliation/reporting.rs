@@ -24,6 +24,24 @@ struct Reported {
     isolation: Option<IsolationWait>,
 }
 
+fn observe_admission(
+    manager: &Adxlet,
+    registration: &mut pb::RegisterNodeRequest,
+    check_drain: bool,
+) {
+    use pb::NodeAdmissionBlocker as Blocker;
+
+    let mut blockers = manager.allocation_blockers();
+    if registration.reconciling && !blockers.contains(&(Blocker::Reconciling as i32)) {
+        blockers.push(Blocker::Reconciling as i32);
+    }
+    if check_drain && manager.is_draining() {
+        blockers.push(Blocker::Draining as i32);
+    }
+    registration.accepting_allocations = blockers.is_empty();
+    registration.admission_blockers = blockers;
+}
+
 enum Command {
     Report {
         generation: u64,
@@ -169,7 +187,7 @@ impl NodeReporting {
             || registration.heartbeat_sequence == 0
             || !manager.authority_initialized.load(Ordering::Acquire);
         registration.reconciling = needs_recovery;
-        registration.accepting_allocations = !needs_recovery && manager.accepting_allocations();
+        observe_admission(&manager, &mut registration, false);
         manager
             .reporting_fenced
             .store(needs_recovery, Ordering::Release);
@@ -206,6 +224,8 @@ impl NodeReporting {
         self.recovery_started = false;
         self.state.registration.reconciling = true;
         self.state.registration.accepting_allocations = false;
+        self.state.registration.admission_blockers =
+            vec![pb::NodeAdmissionBlocker::Reconciling as i32];
         self.manager.reporting_fenced.store(true, Ordering::Release);
         self.manager
             .authority_reconciling
@@ -265,9 +285,7 @@ impl NodeReporting {
         {
             registration.reconciling = false;
         }
-        registration.accepting_allocations = !registration.reconciling
-            && self.manager.accepting_allocations()
-            && !self.manager.is_draining();
+        observe_admission(&self.manager, registration, true);
         registration.pressure = crate::resources::report_from(&self.manager.pressure_state());
         self.published.send_replace(self.state.clone());
         let mut request = Request::new(self.state.registration.clone());

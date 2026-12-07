@@ -510,6 +510,7 @@ async fn lifecycle_rpc_scenario() {
     let mut register = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
         checkpoint_scopes: vec![],
         storage_mounts: Default::default(),
         runtime_classes: vec![
@@ -3151,6 +3152,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
     let mut report = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
         checkpoint_scopes: vec![],
         storage_mounts: Default::default(),
         runtime_classes: vec![
