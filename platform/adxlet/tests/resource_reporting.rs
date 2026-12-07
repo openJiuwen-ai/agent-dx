@@ -269,6 +269,7 @@ async fn stalled_sampler_keeps_reporting_expired_capacity_and_preserve_shutdown(
     samples.borrow().apply(&mut fixture.registration);
     fixture.cycle(&node).await.unwrap();
     assert!(!fixture.registration.accepting_allocations);
+    let _ = fixture.stop_reporting().unwrap().await;
     adxlet::node_reconciliation::finish_shutdown(
         mode,
         &mut fixture.client,
