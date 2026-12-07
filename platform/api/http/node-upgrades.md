@@ -60,7 +60,7 @@ separate failure cases; this protocol does not promise transparent stream migrat
 | `POST /tasks/{task_id}/quiesce` | Revoke grants, settle local work, issue an empty-node permit. |
 | `POST /tasks/{task_id}/revoke-delete` | Revoke a pending delete after Kubernetes CAS advances that Pod's RV. |
 | `POST /tasks/{task_id}/enroll-node` | Enroll or replay a bootstrap-isolated worker in a scoped validation task. |
-| `POST /tasks/{task_id}/retire-node` | Retire a permanently lost, unverified scoped member after a different worker has been verified. |
+| `POST /tasks/{task_id}/retire-node` | Retire a permanently lost scoped member after a different worker has been verified. |
 | `POST /tasks/{task_id}/verify-node` | Recheck empty evidence, registered recovery capabilities and session, then restore original admission. |
 | `POST /tasks/{task_id}/complete` | Release verified node gates and complete the task. |
 | `POST /tasks/{task_id}/abort` | Freeze, restore an untouched original Pod, or finalize rollback. |
@@ -155,10 +155,13 @@ executor tracking the original workers must reconcile its own membership before
 handing back scaling control.
 
 After success, A appears in `retired_nodes` and B stays in `nodes`. Retry the
-same request if its reply is lost, then complete the original task. A's departed
-session is permanently fenced. A different session using A's node ID may
-register again after the task ends. Keep all Coordinator replicas on a version
-that understands `retired_nodes` while this receipt is the latest task record.
+same request if its reply is lost, then complete the original task. If a verified
+worker's successor session was lost before rebind, use A's last enrolled Pod UID
+and session. ADX accepts the successor's retirement record only if it retained
+the scheduling pause for this task, and permanently fences both sessions. A
+different session using A's node ID may register again after the task ends. Keep
+all Coordinator replicas on a version that understands `retired_nodes` while
+this receipt is the latest task record.
 
 `register_source:true` explicitly adds a late source with its current Pod UID and
 process session. It is accepted by Active `prepare-node` or `drain-node`, or by Aborting

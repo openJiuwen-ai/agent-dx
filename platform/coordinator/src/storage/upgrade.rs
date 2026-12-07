@@ -168,8 +168,17 @@ impl UpgradeTask {
                     )
             })
     }
-    pub(crate) fn retains_offline_worker(&self, id: &str, session: &str) -> bool {
-        self.isolates_registration(id) && !self.may_retire_scoped_member(id, session)
+    pub(crate) fn retains_offline_worker(&self, node: &StoredNode) -> bool {
+        let id = &node.node.id;
+        self.isolates_registration(id)
+            && !self.nodes.get(id).is_some_and(|binding| {
+                self.may_retire_scoped_member(id, &binding.node_session_id)
+                    && node.session.as_ref().is_some_and(|session| {
+                        // Registration isolates a successor before the executor can rebind it.
+                        session.id == binding.node_session_id
+                            || (binding.phase == "verified" && self.owns_upgrade_pause(node))
+                    })
+            })
     }
     pub(crate) fn owns_upgrade_pause(&self, node: &StoredNode) -> bool {
         node.scheduling_paused

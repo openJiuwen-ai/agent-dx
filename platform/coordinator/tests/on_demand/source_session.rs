@@ -382,16 +382,28 @@ async fn replace_scoped_pod(phase: &str) {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn scoped_task_can_finish_after_an_empty_lost_worker_is_replaced_on_a_different_node() {
-    replace_lost_scoped_worker(false).await;
+    replace_lost_scoped_worker(LostScopedWorker::Quiesced).await;
 }
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn scoped_task_can_finish_after_a_verified_worker_is_lost() {
-    replace_lost_scoped_worker(true).await;
+    replace_lost_scoped_worker(LostScopedWorker::Verified).await;
 }
 
-async fn replace_lost_scoped_worker(verified: bool) {
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_task_can_finish_after_a_successor_session_is_lost_before_rebind() {
+    replace_lost_scoped_worker(LostScopedWorker::UnboundSuccessor).await;
+}
+
+enum LostScopedWorker {
+    Quiesced,
+    Verified,
+    UnboundSuccessor,
+}
+
+async fn replace_lost_scoped_worker(loss: LostScopedWorker) {
     let mut rig = Rig::new(Duration::from_secs(2)).await;
     let heartbeat = Duration::from_secs(1);
     rig.restart_coordinator_with(false, heartbeat, 1, Duration::from_secs(60))
@@ -422,7 +434,7 @@ async fn replace_lost_scoped_worker(verified: bool) {
     upgrade_request(address, "POST", old_policy, String::new()).await;
     let permit = post_upgrade(address, "tasks/group/quiesce", retire.clone()).await;
     assert!(permit["permit_id"].is_string());
-    if verified {
+    if !matches!(loss, LostScopedWorker::Quiesced) {
         let mut verify = retire.clone();
         verify["permit_id"] = permit["permit_id"].clone();
         assert_eq!(
@@ -433,6 +445,32 @@ async fn replace_lost_scoped_worker(verified: bool) {
     }
     old.task.abort();
     let _ = (&mut old.task).await;
+    let successor = if matches!(loss, LostScopedWorker::UnboundSuccessor) {
+        let mut successor = worker(
+            "lost",
+            &rig.address,
+            rig.remote.clone(),
+            Some(&old.report.node_address),
+        )
+        .await;
+        successor.manager.isolate_upgrade_bootstrap().unwrap();
+        report(&mut successor, &rig.address, period).await.unwrap();
+        assert!(!successor.manager.accepting_allocations());
+        let snapshot = rig.session.snapshot().await.unwrap();
+        assert_eq!(
+            snapshot.nodes["lost"].session.as_ref().unwrap().id,
+            successor.report.session_id
+        );
+        assert_eq!(
+            rig.session.upgrade_task().await.unwrap().unwrap().nodes["lost"].node_session_id,
+            old.report.session_id
+        );
+        successor.task.abort();
+        let _ = (&mut successor.task).await;
+        Some(successor)
+    } else {
+        None
+    };
     tokio::time::sleep(heartbeat + Duration::from_millis(30)).await;
     rig.rpc.expire_nodes().await.unwrap();
     let mut new = worker("replacement", &rig.address, rig.remote.clone(), None).await;
@@ -487,6 +525,11 @@ async fn replace_lost_scoped_worker(verified: bool) {
         stale[key] = value.into();
         assert_eq!(call(endpoint, stale).await, 409);
     }
+    if let Some(successor) = &successor {
+        let mut wrong_session = retire.clone();
+        wrong_session["node_session_id"] = successor.report.session_id.clone().into();
+        assert_eq!(call(endpoint, wrong_session).await, 409);
+    }
     let scheduling = "/global-scheduler/node/localschedulingstatus?node_id=replacement";
     upgrade_request(address, "POST", scheduling, String::new()).await;
     assert_eq!(
@@ -509,12 +552,10 @@ async fn replace_lost_scoped_worker(verified: bool) {
     let mut wrong_replay = retire.clone();
     wrong_replay["pod_uid"] = "unrelated-pod".into();
     assert_eq!(call(endpoint, wrong_replay).await, 409);
-    assert!(rig
-        .session
-        .departed_node_sessions()
-        .await
-        .unwrap()
-        .contains(&("lost".to_owned(), old.report.session_id.clone())));
+    let departed = rig.session.departed_node_sessions().await.unwrap();
+    for worker in std::iter::once(&old).chain(successor.as_ref()) {
+        assert!(departed.contains(&("lost".to_owned(), worker.report.session_id.clone())));
+    }
     old.report.heartbeat_sequence += 10;
     old.report.reconciling = true;
     old.report.accepting_allocations = false;
@@ -554,6 +595,27 @@ async fn replace_lost_scoped_worker(verified: bool) {
         "Active"
     );
     server.abort();
+    if let Some(mut successor) = successor {
+        // Recycled worker already replaced the tombstone. A fresh Coordinator
+        // must still reject both departed registrations.
+        rig.restart_coordinator(false).await;
+        let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+            channel(&rig.address, Principal::Node("lost".into())).await,
+        );
+        for worker in [&mut old, &mut successor] {
+            worker.report.heartbeat_sequence += 10;
+            worker.report.reconciling = true;
+            worker.report.accepting_allocations = false;
+            assert_eq!(
+                client
+                    .register_node(worker.report.clone())
+                    .await
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::FailedPrecondition
+            );
+        }
+    }
 }
 
 #[tokio::test]

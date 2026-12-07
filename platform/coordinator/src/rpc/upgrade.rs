@@ -1381,7 +1381,7 @@ impl CoordinatorRpc {
             .withdraw_retired_worker(task, id, r.retirement())
             .await;
         let mut state = self.0.state.lock().await;
-        let confirmed = result.inspect_err(|error| {
+        let (confirmed, offline_session) = result.inspect_err(|error| {
             if matches!(error, Error::Unavailable(_)) {
                 state.set_recovery(true);
             }
@@ -1392,6 +1392,7 @@ impl CoordinatorRpc {
         state
             .retired_sessions
             .insert((id.clone(), r.node_session_id.clone()));
+        state.retired_sessions.insert((id.clone(), offline_session));
         if session.transport_generation() != transport || !eligible(&state) {
             // Storage may already have committed the receipt. Reconcile before
             // acknowledging or accepting a claim on a changed binding.

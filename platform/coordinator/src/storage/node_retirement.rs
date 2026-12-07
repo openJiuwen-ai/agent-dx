@@ -47,16 +47,16 @@ impl Session {
                 .get(UPGRADE)
                 .map(|value| decode::<UpgradeTask>(value))
                 .transpose()?;
-            if upgrade
-                .as_ref()
-                .is_some_and(|task| task.retains_offline_worker(id, session_id))
-            {
-                return Ok(false);
-            }
             let Some(value) = raw.get(&field) else {
                 return Ok(false);
             };
             let node: StoredNode = decode(value)?;
+            if upgrade
+                .as_ref()
+                .is_some_and(|task| task.retains_offline_worker(&node))
+            {
+                return Ok(false);
+            }
             let Some(retirement) = node.retirement.as_ref() else {
                 return Ok(false);
             };
@@ -131,7 +131,11 @@ impl Session {
         task: &UpgradeTask,
         id: &str,
         receipt: ScopedRetirement,
-    ) -> Result<UpgradeTask> {
+    ) -> Result<(UpgradeTask, String)> {
+        if !task.may_retire_scoped_member(id, &receipt.node_session_id) {
+            return Err(Error::Conflict);
+        }
+        let source = task.nodes.get(id).ok_or(Error::Conflict)?;
         let target = &receipt.target_node_id;
         let binding = task.nodes.get(target).ok_or(Error::Conflict)?;
         let mut next = task.clone();
@@ -163,13 +167,17 @@ impl Session {
             let mut retired: RetiredNode = decode(tombstone.as_deref().ok_or(Error::Conflict)?)?;
             let worker: StoredNode = decode(destination.as_deref().ok_or(Error::Conflict)?)?;
             let departed = encode(&(id, &receipt.node_session_id))?;
+            let offline_session = retired
+                .session
+                .as_ref()
+                .filter(|session| !session.routable)
+                .ok_or(Error::Conflict)?
+                .id
+                .clone();
+            let successor_lost = offline_session != receipt.node_session_id;
             if live.is_some()
                 || session.is_some()
                 || ownership.is_some()
-                || retired
-                    .session
-                    .as_ref()
-                    .is_none_or(|s| s.routable || s.id != receipt.node_session_id)
                 || departure.as_ref().is_some_and(|old| old != &departed)
                 || token.as_deref() != Some(binding.node_session_id.as_str())
                 || worker
@@ -182,35 +190,68 @@ impl Session {
             {
                 return Err(Error::Conflict);
             }
-            if let Some(pause) = retired.upgrade_pause.take() {
-                if pause.task_id != task.task_id || pause.epoch != task.epoch {
+            match retired.upgrade_pause.take() {
+                Some(pause) if pause.task_id == task.task_id && pause.epoch == task.epoch => {
+                    if successor_lost && (source.phase != "verified" || !retired.scheduling_paused)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    retired.scheduling_paused = pause.original_paused;
+                }
+                None if !successor_lost => {}
+                _ => return Err(Error::Conflict),
+            }
+            // The successor's same-task pause survived collection in the tombstone.
+            // Fence both sessions in the receipt write, even after that tombstone is reused.
+            let successor_departure = if successor_lost {
+                let field = departure_field(id, &offline_session);
+                let value = encode(&(id, &offline_session))?;
+                let [previous] = self.store.fields([field.clone()]).await?;
+                if previous.as_ref().is_some_and(|old| old != &value) {
                     return Err(Error::Conflict);
                 }
-                retired.scheduling_paused = pause.original_paused;
-            }
+                Some((field, value, previous))
+            } else {
+                None
+            };
             retired.unregistered = true;
             header.advance()?;
-            let checks: BTreeMap<_, _> = fields
+            let mut checks: BTreeMap<_, _> = fields
                 .iter()
                 .zip(&values)
-                .map(|(field, value)| (field, value.as_deref().unwrap_or("")))
+                .map(|(field, value)| (field.as_str(), value.as_deref().unwrap_or("")))
                 .collect();
+            if let Some((field, _, previous)) = &successor_departure {
+                checks.insert(field.as_str(), previous.as_deref().unwrap_or(""));
+            }
             let mut cmd = redis::cmd("EVAL");
-            cmd.arg(r#"
+            cmd.arg(
+                r#"
                 for field,expected in pairs(cjson.decode(ARGV[1])) do
                   if (redis.call('HGET',KEYS[1],field) or '') ~= expected then return 0 end
                 end
-                redis.call('HSET',KEYS[1],'header',ARGV[2],'node-upgrade',ARGV[3],ARGV[4],ARGV[5],ARGV[6],ARGV[7])
+                redis.call('HSET',KEYS[1],'header',ARGV[2],'node-upgrade',ARGV[3],ARGV[4],ARGV[5])
+                for i=6,#ARGV,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
                 return 1
-            "#).arg(1).arg(&self.store.key).arg(encode(&checks)?)
-                .arg(encode(&header)?).arg(encode(&next)?)
-                .arg(&tombstone_key).arg(encode(&retired)?)
-                .arg(&departed_key).arg(departed);
+            "#,
+            )
+            .arg(1)
+            .arg(&self.store.key)
+            .arg(encode(&checks)?)
+            .arg(encode(&header)?)
+            .arg(encode(&next)?)
+            .arg(&tombstone_key)
+            .arg(encode(&retired)?)
+            .arg(&departed_key)
+            .arg(departed);
+            if let Some((field, value, _)) = &successor_departure {
+                cmd.arg(field).arg(value);
+            }
             let write = self.store.publication_write(self.epoch, vec![]).await;
             let applied = self.store.query::<u8>(cmd).await? == 1;
             write.finish(applied, vec![]);
             if applied {
-                return Ok(next);
+                return Ok((next, offline_session));
             }
         }
         Err(Error::Unavailable(

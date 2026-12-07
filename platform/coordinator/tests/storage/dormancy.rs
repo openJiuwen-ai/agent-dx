@@ -529,7 +529,7 @@ async fn scoped_retirement_only_collects_expired_bound_sessions() {
         (true, "quiescing", false, true),
         (true, "verifying", false, true),
         (true, "verified", false, true),
-        (true, "verified", true, false),
+        (true, "verified", true, true),
         (false, "quiescing", false, false),
     ] {
         let rig = common::Redis::new().await;
