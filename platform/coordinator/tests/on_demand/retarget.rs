@@ -1625,6 +1625,20 @@ async fn drain_capacity_loss(fault: DrainCapacityLoss) {
         migration.abort();
         assert!(migration.await.unwrap_err().is_cancelled());
         gate.notify_one();
+        // The first request still owns the pause after its client disconnects.
+        // An overlapping retry can return "source pause in progress" before
+        // target reselection. Exercise replay of the durable capacity deferral.
+        timeout(Duration::from_secs(6), async {
+            loop {
+                let task = rig.session.upgrade_task().await.unwrap().unwrap();
+                if task.operations["migrate"].phase == "Deferring" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnected migration must publish the capacity deferral");
         let (status, reply) = timeout(
             Duration::from_secs(6),
             upgrade_response(address, "POST", MIGRATE_PATH, migrate.to_string()),
