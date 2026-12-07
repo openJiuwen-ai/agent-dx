@@ -47,8 +47,7 @@ impl CoordinatorRpc {
             return Err(Error::Invalid("node retention must be positive".into()));
         }
         let now = super::recovery::now()?;
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
+        let mut state = self.0.recovered_state().await?;
         state.healthy()?;
         let eligible: Vec<_> = state
             .nodes
@@ -104,8 +103,7 @@ impl CoordinatorRpc {
                 "node identity does not match certificate",
             ));
         }
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         if !state.nodes.contains_key(&r.node_id) {
             if state

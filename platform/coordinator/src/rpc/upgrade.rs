@@ -1187,7 +1187,8 @@ impl CoordinatorRpc {
         id: &str,
         closed: bool,
     ) -> Result<()> {
-        let mut state = self.0.state.lock().await;
+        let mut state = self.0.recovered_state().await?;
+        state.healthy()?;
         if !closed {
             let expected = &task.nodes.get(id).ok_or(Error::Conflict)?.node_session_id;
             // Registration also holds this state lock. Do not release a pause
@@ -1440,8 +1441,7 @@ impl CoordinatorRpc {
         }
         let session = self.upgrade_session().await;
         let stored = {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await?;
+            let mut state = self.0.recovered_state().await?;
             let stored = session.get(&op.environment_id).await?;
             if stored.assignment.node_id != op.source_node_id
                 || stored.assignment.generation != op.source_generation

@@ -93,7 +93,7 @@ fn environment(id: &str, node: &str, size: u64, invalid: bool) -> StoredEnvironm
     stored
 }
 
-async fn fixture(invalid: bool) -> (cancellation_test_redis::Redis, CoordinatorRpc) {
+pub(super) async fn fixture(invalid: bool) -> (cancellation_test_redis::Redis, CoordinatorRpc) {
     let redis = cancellation_test_redis::Redis::new().await;
     let session = redis.store().await.begin(1).await.unwrap();
     session
@@ -254,5 +254,72 @@ fn inspect_node_cancel_or_conversion_failure_never_marks_inspected() {
             }
             assert!(!rpc.0.state.lock().await.live["node"].inspected);
         }
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+fn inspect_node_rejects_membership_change_during_response_build() {
+    runtime().block_on(async {
+        let (_redis, rpc) = fixture(false).await;
+        let mut gate = PoolGate::closed().await;
+        let mut inspecting = Box::pin(rpc.inspect_node(request()));
+        assert_builder_pending(inspecting.as_mut()).await;
+        {
+            let state = rpc.0.state.try_lock().unwrap();
+            let mut moved = environment("own", "new-node", 1, false);
+            moved.assignment.generation += 1;
+            state.lifecycle.environments.insert("own".into(), moved);
+        }
+        gate.open();
+        assert_eq!(
+            inspecting.await.unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(!rpc.0.state.lock().await.live["node"].inspected);
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+fn inspect_node_allows_new_assignments_after_capture() {
+    runtime().block_on(async {
+        let (_redis, rpc) = fixture(false).await;
+        let mut gate = PoolGate::closed().await;
+        let mut inspecting = Box::pin(rpc.inspect_node(request()));
+        assert_builder_pending(inspecting.as_mut()).await;
+        rpc.0
+            .lifecycle
+            .environments
+            .insert("new".into(), environment("new", "node", 1, false));
+        gate.open();
+        let response = inspecting.await.unwrap().into_inner();
+        assert_eq!(response.records.len(), 1);
+        assert_eq!(response.records[0].spec.as_ref().unwrap().id, "own");
+    });
+}
+
+#[test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+fn inspect_node_retains_artifacts_from_captured_records_after_newer_result() {
+    runtime().block_on(async {
+        let (_redis, rpc) = fixture(false).await;
+        rpc.0
+            .lifecycle
+            .environments
+            .insert("own".into(), environment("own", "node", 10, false));
+        let mut gate = PoolGate::closed().await;
+        let mut inspecting = Box::pin(rpc.inspect_node(request()));
+        assert_builder_pending(inspecting.as_mut()).await;
+        rpc.0.lifecycle.environments.update("own", |stored| {
+            let record = Arc::make_mut(stored.unwrap()).result.as_mut().unwrap();
+            record.execution_artifacts.clear();
+            record.revision += 1;
+        });
+        gate.open();
+        let response = inspecting.await.unwrap().into_inner();
+        assert_eq!(response.records.len(), 1);
+        assert_eq!(response.retained_artifacts.len(), 1);
+        assert_eq!(response.retained_artifacts[0].size_bytes, 10);
     });
 }

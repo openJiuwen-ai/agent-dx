@@ -62,9 +62,9 @@ pub(super) struct LifecycleHeaderRead {
 }
 
 #[cfg(test)]
-pub(super) struct RecoveryPause {
-    read: tokio::sync::Notify,
-    resume: tokio::sync::Notify,
+pub(crate) struct RecoveryPause {
+    pub(crate) read: tokio::sync::Notify,
+    pub(crate) resume: tokio::sync::Notify,
 }
 
 struct LifecycleRepair {
@@ -792,6 +792,21 @@ impl Session {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pause_publication_recovery(&self) -> Arc<RecoveryPause> {
+        let pause = Arc::new(RecoveryPause {
+            read: Default::default(),
+            resume: Default::default(),
+        });
+        *self
+            .store
+            .connection
+            .publication_recovery_pause
+            .lock()
+            .unwrap() = Some(Arc::clone(&pause));
+        pause
+    }
+
     /// Shared by scheduler and route recovery. A competing recovery causes a
     /// bounded refresh, never installation of an old snapshot. The complete
     /// operation retains the configured storage response budget.
@@ -825,6 +840,58 @@ impl Session {
         })
         .await
         .map_err(|_| Error::Unavailable("publication recovery deadline exceeded".into()))?
+    }
+
+    /// Validate and install a prepared Coordinator view while the commit cursor
+    /// is stable. The closure may only swap prepared pointers/maps, never do I/O.
+    pub(crate) fn with_recovery_publication<R>(
+        &self,
+        revision: u64,
+        transport: u64,
+        publish: impl FnOnce() -> R,
+    ) -> Result<R> {
+        let connection = &self.store.connection;
+        let catalog = connection
+            .catalog
+            .lock()
+            .map_err(|_| Error::Unavailable("publication catalog poisoned".into()))?;
+        if catalog.epoch != self.epoch
+            || connection.active_epoch.load(Ordering::Acquire) != self.epoch
+        {
+            return Err(Error::Conflict);
+        }
+        if catalog.revision != revision
+            || catalog.transport_generation != transport
+            || self.store.healthy_transport_generation() != Some(transport)
+            || !catalog.dirty.is_empty()
+        {
+            return Err(Error::Unavailable(
+                "publication changed during Coordinator recovery".into(),
+            ));
+        }
+        Ok(publish())
+    }
+
+    pub(crate) async fn coordinator_recovery_snapshot(&self) -> Result<(StoredSnapshot, u64)> {
+        // Reconnection reseeding itself advances the publication cursor. Read
+        // again in that case; never attach a newer cursor to an older snapshot.
+        timeout(self.store.connection.timeout, async {
+            for _ in 0..3 {
+                let saved = self.recovered_publication_snapshot().await?;
+                let transport = self.transport_generation();
+                if self
+                    .with_recovery_publication(saved.revision, transport, || ())
+                    .is_ok()
+                {
+                    return Ok((saved, transport));
+                }
+            }
+            Err(Error::Unavailable(
+                "Coordinator recovery snapshot changed; retry".into(),
+            ))
+        })
+        .await
+        .map_err(|_| Error::Unavailable("Coordinator recovery snapshot deadline exceeded".into()))?
     }
 
     pub(crate) fn publication_snapshot(

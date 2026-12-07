@@ -5,8 +5,7 @@ impl CoordinatorRpc {
     /// Attempt at most sixteen durable tasks; no scheduler lock spans a node RPC.
     pub async fn collect_checkpoint_cleanups(&self) -> Result<usize> {
         let (session, candidates) = {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await?;
+            let mut state = self.0.recovered_state().await?;
             state.healthy()?;
             let tasks = state.session.checkpoint_cleanups().await?;
             let cursor = state.checkpoint_cleanup_cursor.clone().unwrap_or_default();
