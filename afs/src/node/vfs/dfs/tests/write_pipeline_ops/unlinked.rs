@@ -49,19 +49,25 @@ fn assert_resources_released(
     inode: &InodeId,
     references: &crate::node::gc::GcReferences,
     control: &GatedAdmissionMeta,
+    runtime: tokio::runtime::Runtime,
 ) {
-    references.flush().unwrap();
     let pipeline = fs.write_resources.pipeline.as_ref().unwrap();
+    let retained = fs.write_state(inode).unwrap().is_some();
+    assert!(!retained, "unlinked terminal state must be retired");
+    assert!(fs.pending_write_states().unwrap().is_empty());
+    assert!(pipeline.tasks.lock().unwrap().is_empty());
+
+    // Harvesting a result can precede the upload worker's last Arc drop.
+    // Join this fixture's blocking workers before checking resource release;
+    // keep the filesystem alive so teardown cannot hide retained write state.
+    drop(runtime);
+    references.flush().unwrap();
     let budget = pipeline.budget.snapshot();
     let pins = control.admitted.lock().unwrap().len();
-    let retained = fs.write_state(inode).unwrap().is_some();
     eprintln!(
         "unlinked write: retained={retained}, dirty_bytes={}, budget_leases={}, generation_pins={pins}",
         budget.live_bytes, budget.leases
     );
-    assert!(!retained, "unlinked terminal state must be retired");
-    assert!(fs.pending_write_states().unwrap().is_empty());
-    assert!(pipeline.tasks.lock().unwrap().is_empty());
     assert_eq!(budget.live_bytes, 0);
     assert_eq!(budget.leases, 0);
     assert_eq!(pins, 0);
@@ -81,7 +87,7 @@ fn rejection_after_unlink_and_last_close_releases_resources() {
 }
 
 fn replay_rejection(after_close: bool) {
-    let (_temp, meta, fs, _runtime, _store) = native_pipeline_fixture(false, 2 * CHUNK, 8);
+    let (_temp, meta, fs, runtime, _store) = native_pipeline_fixture(false, 2 * CHUNK, 8);
     let (fs, references, control) = with_generation_pins(fs);
     let file = create_file(&fs);
     let inode = fs.inode_id(file.entry.inode).unwrap();
@@ -115,7 +121,7 @@ fn replay_rejection(after_close: bool) {
     }
     assert_eq!(meta.commit_count(), 0);
     assert_eq!(meta.failed_commits.lock().unwrap().len(), 1);
-    assert_resources_released(&fs, &inode, &references, &control);
+    assert_resources_released(&fs, &inode, &references, &control, runtime);
 }
 
 #[test]
@@ -129,7 +135,7 @@ fn concurrent_reader_open_keeps_dirty_view_across_meta_preflight() {
 }
 
 fn replay_reader(concurrent: bool) {
-    let (_temp, meta, fs, _runtime, _store) = native_pipeline_fixture(false, 2 * CHUNK, 8);
+    let (_temp, meta, fs, runtime, _store) = native_pipeline_fixture(false, 2 * CHUNK, 8);
     let (fs, references, control) = with_generation_pins(fs);
     let fs = Arc::new(fs);
     let file = create_file(&fs);
@@ -176,7 +182,7 @@ fn replay_reader(concurrent: bool) {
     );
     assert_eq!(&output, b"accepted-dirty-data");
     fs.release(&context(), reader).unwrap();
-    assert_resources_released(&fs, &inode, &references, &control);
+    assert_resources_released(&fs, &inode, &references, &control, runtime);
 }
 
 struct ResumeUpload(Arc<CommitPause>);
@@ -203,7 +209,7 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 
 #[test]
 fn last_upload_finishes_after_unlink_and_all_closes() {
-    let (_temp, meta, fs, _runtime, store) = native_pipeline_fixture(false, 4 * CHUNK, 8);
+    let (_temp, meta, fs, runtime, store) = native_pipeline_fixture(false, 4 * CHUNK, 8);
     let (fs, references, control) = with_generation_pins(fs);
     let fs = Arc::new(fs);
     let file = create_file(&fs);
@@ -246,7 +252,7 @@ fn last_upload_finishes_after_unlink_and_all_closes() {
     last_pause.0.release();
     native_wait_uploads(&fs, 2);
     assert_eq!(fs.reap_unlinked_terminal_writes().unwrap(), 1);
-    assert_resources_released(&fs, &inode, &references, &control);
+    assert_resources_released(&fs, &inode, &references, &control, runtime);
 }
 
 #[cfg(target_os = "linux")]
@@ -270,7 +276,7 @@ fn fuse_releases_unlinked_rejected_writes_in_both_orders() {
         *meta.files.lock().unwrap() = Some(HashMap::from([(root.inode_id.clone(), root)]));
         let mount = temp.path().join("mnt");
         std::fs::create_dir(&mount).unwrap();
-        let _runtime_guard = runtime.enter();
+        let runtime_guard = runtime.enter();
         let fs = Arc::new(fs);
         let session = crate::node::fuse::mount_dfs(fs.clone(), &mount).unwrap();
         let path = mount.join(FILE_NAME);
@@ -323,14 +329,15 @@ fn fuse_releases_unlinked_rejected_writes_in_both_orders() {
         }
         assert_eq!(meta.commit_count(), 0);
         eprintln!("kernel FUSE: after_close={after_close}, existing reader returned dirty bytes");
-        assert_resources_released(&fs, &inode, &references, &control);
         session.join().unwrap();
+        drop(runtime_guard);
+        assert_resources_released(&fs, &inode, &references, &control, runtime);
     }
 }
 
 #[test]
 fn last_mutation_ticket_exit_releases_unlinked_terminal_write() {
-    let (_temp, meta, fs, _runtime, _store) = native_pipeline_fixture(false, 2 * CHUNK, 8);
+    let (_temp, meta, fs, runtime, _store) = native_pipeline_fixture(false, 2 * CHUNK, 8);
     let (fs, references, control) = with_generation_pins(fs);
     let file = create_file(&fs);
     let inode = fs.inode_id(file.entry.inode).unwrap();
@@ -352,13 +359,13 @@ fn last_mutation_ticket_exit_releases_unlinked_terminal_write() {
 
     assert_eq!(fs.writeback_pending().unwrap(), 0);
     assert_eq!(fs.reap_unlinked_terminal_writes().unwrap(), 1);
-    assert_resources_released(&fs, &inode, &references, &control);
+    assert_resources_released(&fs, &inode, &references, &control, runtime);
 }
 
 #[test]
 fn owner_reclaims_after_unlink_from_another_node() {
     for unlink_after_rejection in [false, true] {
-        let (_temp, meta, owner, _runtime, _store) = native_pipeline_fixture(false, 2 * CHUNK, 8);
+        let (_temp, meta, owner, runtime, _store) = native_pipeline_fixture(false, 2 * CHUNK, 8);
         let (owner, references, control) = with_generation_pins(owner);
         let peer_temp = tempfile::tempdir().unwrap();
         let local = Arc::new(LocalChunkStore::open(peer_temp.path(), "node-b").unwrap());
@@ -418,7 +425,7 @@ fn owner_reclaims_after_unlink_from_another_node() {
         }
         assert_eq!(owner.writeback_pending().unwrap(), 0);
         assert_eq!(owner.reap_unlinked_terminal_writes().unwrap(), 1);
-        assert_resources_released(&owner, &inode, &references, &control);
+        assert_resources_released(&owner, &inode, &references, &control, runtime);
     }
 }
 

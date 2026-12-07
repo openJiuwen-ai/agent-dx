@@ -112,6 +112,24 @@ Requests already sent are never replayed. Delayed revocations invalidate only
 older pool revisions. Planned node upgrades wait for natural stream inactivity,
 then close admission against the observed activity revision before checkpointing.
 
+Full route replacements prepare entries, revisions and change notifications outside
+request admission's publication lock. A short publication step exposes the cache
+and its revisions together; unchanged routes retain their revisions. Incremental
+updates continue during preparation and are merged before publication, including
+deletions and execution-identity changes. Writers serialize only final revision
+assignment, publication and ordered notification delivery. Large change sets can
+still delay another writer during that final phase; admission reads continue.
+
+HTTP endpoint membership is indexed by instance. Invalidation visits only that
+instance's endpoints and fences their old revisions before draining idle queues.
+The background reaper visits at most 256 endpoints and 16 idle connections per
+endpoint every 10 ms, carrying a cursor between batches. Each sweep fixes its
+maximum endpoint ID at the start; newer endpoints wait for the next sweep, so
+continuous endpoint turnover cannot indefinitely postpone older endpoints. It checks endpoint
+identity again before removing an empty pool, so an old candidate cannot evict a
+new pool using the same key. Transport destruction runs outside registry and idle
+queue locks. These are internal budgets; existing pool configuration is unchanged.
+
 The backend HTTP pool tracks the lifetime of each connection task. If that task
 exits or is canceled while a readiness check, response-header future or response
 body remains pending, the pending operation fails and its connection is discarded.
@@ -128,8 +146,9 @@ that a frontend client has received the response.
 The pool defaults to 64 concurrent connections per endpoint, 64 idle
 connections per endpoint, 1024 idle connections globally, a 3 second acquire
 timeout, and a 5 second idle lifetime. An idle pooled HTTP connection is still
-an active Node CONNECT stream, so the short lifetime deliberately bounds how
-long pooling can defer environment idle reclamation. Continuously reused backend
+an active Node CONNECT stream. Expired connections cannot be borrowed; physical
+closure by the bounded reaper can lag the idle lifetime by a sweep, depending on
+the endpoint count and executor scheduling. Continuously reused backend
 HTTP connections also have a 30 second maximum lifetime: expiry prevents reuse
 **after the current response completes**, and never truncates its body. This can
 expose idle gaps without closing admission while clients remain active; overlapping
@@ -562,3 +581,29 @@ The minimum dependency and lockfile include the upstream
 [write-recheck flush fix](https://github.com/hyperium/hyper/pull/4143).
 The HTTP/1 streaming regression checks that the terminator reaches a raw client
 before it sends the next request on the same connection.
+
+## Traffic aggregation and contention checks
+
+Forwarding updates each connection's byte atomics. One background sampler per
+meter visits at most 256 connections in one of 16 registry shards every 10 ms.
+Each shard fixes its maximum connection ID for a sweep, deferring newer IDs to
+the next sweep. Removing that boundary connection still allows the sweep to
+finish; continuous connection turnover cannot indefinitely skip older connections.
+Metrics scrapes read the two published cumulative totals without scanning active
+connections. Close merges only the bytes not already sampled, and decrements the
+active gauge immediately. Published totals are monotonic and become exact when
+connections close; active byte totals may lag by a sweep (roughly four seconds
+for 100,000 evenly distributed live connections, plus scheduling delays).
+
+`data_plane_ingress_traffic_sampled_at_seconds` and
+`data_plane_relay_traffic_sampled_at_seconds` report the oldest completed shard
+sweep's Unix timestamp, or zero before all shards have been visited. The Ingress
+`data_plane_ingress_frontend_active_connections` gauge counts registered frontend
+connections; Relay retains its existing active-stream gauge. The timestamp is a
+sampling progress indicator, not a transactionally consistent cross-connection
+measurement time. Embedded synchronous users have no sampler until a connection
+is registered from a Tokio runtime; close still publishes final bytes.
+
+The repeatable local contention probe is documented in
+[Data-plane contention validation](../docs/testing/data-plane-contention.md).
+Local synthetic and loopback results do not establish real cluster capacity.
