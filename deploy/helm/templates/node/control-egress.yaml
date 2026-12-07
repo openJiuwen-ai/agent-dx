@@ -1,5 +1,5 @@
 {{- $v := include "adx.config" . | fromYaml -}}
-{{- if and (or (eq $v.deployment_component "adx-node") (eq $v.deployment_component "all")) (dig "enabled" true $v.sandbox_network) }}
+{{- if and (has $v.deployment_component (list "all" "adx-node")) $v.sandbox_network.pod_egress_policy_enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
