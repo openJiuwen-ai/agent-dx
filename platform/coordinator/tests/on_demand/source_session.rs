@@ -158,13 +158,27 @@ async fn scoped_v1_migration_rebinds_receiver_and_retires_old_workers() {
     departed.task.abort();
     let _ = (&mut departed.task).await;
     assert_ne!(reack.await.unwrap().0, 200);
+    // Another session can register before ACK finishes the original removal.
+    // Confirm must reject that live session and retain the already approved proof.
+    let mut latest = worker(
+        "a",
+        &rig.address,
+        rig.remote.clone(),
+        Some(&rig.source.report.node_address),
+    )
+    .await;
+    report(&mut latest, &rig.address, period).await.unwrap();
+    assert_eq!(
+        call("tasks/phase2/confirm-retire-v1", source.clone()).await,
+        503
+    );
     let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
         channel(&rig.address, Principal::Node("a".into())).await,
     );
     client
         .unregister_node(pb::UnregisterNodeRequest {
             node_id: "a".into(),
-            session_id: departed.report.session_id.clone(),
+            session_id: latest.report.session_id.clone(),
         })
         .await
         .unwrap();
@@ -238,7 +252,11 @@ async fn scoped_v1_migration_rebinds_receiver_and_retires_old_workers() {
         "Completed"
     );
     let departures = rig.session.departed_node_sessions().await.unwrap();
-    for session in [source_session, departed.report.session_id.clone()] {
+    for session in [
+        source_session,
+        departed.report.session_id.clone(),
+        latest.report.session_id.clone(),
+    ] {
         assert!(departures.contains(&("a".into(), session)));
     }
     server.abort();

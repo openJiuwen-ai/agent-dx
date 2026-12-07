@@ -176,8 +176,9 @@ DaemonSet UID and the current Pod and session. Mark the workers that will
 receive migrations with `migration_target:true`. Both roles stop accepting new
 Sandbox placements. Start a migration from a source with an explicit compatible
 receiver, expected source generation and expected source revision. If
-capacity is lost before ownership transfers, the Coordinator settles the
-attempt on the source. A user Pause that wins the race stays paused. A completed
+capacity is lost or the captured checkpoint lacks cross-node compatibility
+evidence, the Coordinator settles the attempt on the source before ownership
+transfers. A user Pause that wins the race stays paused. A completed
 user operation that supersedes the Pause revision or an explicit checkpoint
 capability rejection leaves a confirmed Running execution in place. Use the
 task's Deferred receipt to resume draining.

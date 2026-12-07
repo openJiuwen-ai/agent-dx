@@ -3092,17 +3092,27 @@ impl CoordinatorRpc {
                         None,
                         &BTreeSet::new(),
                         Some(&op.target_node_id),
-                    )?;
+                    );
                     if scoped {
-                        match self
-                            .reserve_scoped_migration(state, &task, &op, &stored, &spec)
-                            .await
-                        {
-                            Ok(assigned) => stored = assigned,
-                            Err(Error::NoCapacity) => {}
+                        match spec {
+                            Ok(spec) => {
+                                match self
+                                    .reserve_scoped_migration(state, &task, &op, &stored, &spec)
+                                    .await
+                                {
+                                    Ok(assigned) => stored = assigned,
+                                    Err(Error::NoCapacity) => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            // Capture can lack the cross-node evidence that the
+                            // worker advertised. Keep this generation and use
+                            // the exact stopped-source proof to defer locally.
+                            Err(Error::Invalid(_)) => drop(state),
                             Err(error) => return Err(error),
                         }
                     } else {
+                        let spec = spec?;
                         if state
                             .scheduler
                             .requests

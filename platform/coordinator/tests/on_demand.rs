@@ -88,6 +88,7 @@ struct Backend {
     inventory_hold_ms: AtomicUsize,
     fail_inventory: AtomicBool,
     unsupported_checkpoint: AtomicBool,
+    missing_recovery_profile: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -107,6 +108,9 @@ impl RuntimeDriver for Backend {
         })
     }
     fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+        if self.missing_recovery_profile.load(Ordering::SeqCst) {
+            return Ok(BTreeMap::new());
+        }
         Ok(recovery_profile::qualify(&mut spec.clone()))
     }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {

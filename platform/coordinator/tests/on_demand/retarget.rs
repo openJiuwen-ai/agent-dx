@@ -384,6 +384,46 @@ async fn scoped_v1_deferral_preserves_user_pause_and_unsupported_runtime() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_defers_running_workload_without_captured_compatibility() {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let original: adx_core::Assignment = running.assignment.unwrap().try_into().unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) =
+        prepare_scoped_v1_migration(&rig, original.generation, running.revision, period).await;
+    // The advertised worker evidence preflights successfully, but an explicit
+    // non-default runtime profile can omit cross-node evidence at capture.
+    rig.source
+        .backend
+        .missing_recovery_profile
+        .store(true, Ordering::SeqCst);
+    let deferred = post_upgrade(address, MIGRATE_PATH, migrate.clone()).await;
+    assert_eq!(deferred["outcome"], "deferred");
+    assert_eq!(
+        post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
+        deferred
+    );
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(stored.assignment, original);
+    let restored = stored.result.unwrap();
+    assert_eq!(restored.state, adx_core::EnvironmentState::Running);
+    assert!(restored.checkpoint.unwrap().recovery_profile.is_empty());
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+
+    rig.source
+        .backend
+        .missing_recovery_profile
+        .store(false, Ordering::SeqCst);
+    migrate["operation_id"] = "move-with-captured-compatibility".into();
+    migrate["expected_source_revision"] = restored.revision.into();
+    retry_after_capacity(&mut rig, address, migrate, period).await;
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
 async fn save_prepared_v1_move(rig: &Rig, generation: u64, source_revision: u64) {
     // Persist the intent before delivering the migration RPC to adxlet.
     let mut task = rig.session.upgrade_task().await.unwrap().unwrap();
