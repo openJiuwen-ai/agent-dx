@@ -23,6 +23,22 @@ inherit the captured settings; explicit values, including `false` and `0:0`,
 configure the target runtime. The runtime owns restored credentials and restore
 compatibility checks.
 
+For a fresh Environment, `"tunnel": {"enabled": true, "maxInflight": 32}`
+sets the reverse-tunnel concurrency. It accepts integers from 1 through 64,
+defaults to 16, and is stored as an execution option. Out-of-range values are
+rejected; the reserved `ADX_TUNNEL_MAX_INFLIGHT` key cannot be supplied through
+public `env`. The create response confirms the persisted value in
+`tunnel.maxInflight`. A named create that reuses an Environment returns its
+existing value; it does not reconfigure the running tunnel. Snapshot restores
+inherit the source setting and reject an explicit `maxInflight` override.
+Clients can check for `tunnel-concurrency-v1` in the capabilities response.
+The SDK uses the confirmed value for both protocol admission and its upstream
+HTTP connection pool. Each SSE response occupies a request slot until it ends
+or is cancelled. Requests beyond the negotiated limit receive HTTP 429; they
+are not added to an unbounded queue. One active TunnelClient serves all
+requests in an Environment. Total upstream capacity must account for all
+Environments sharing the SDK host and LLM service.
+
 For a fresh Environment with a reverse tunnel, set
 `"tunnel": {"enabled": true, "httpTimeoutSeconds": 3600}` to configure Execd's
 HTTP response wait. The optional field accepts integer seconds from 1 through

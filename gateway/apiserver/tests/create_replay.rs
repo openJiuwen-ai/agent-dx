@@ -104,6 +104,51 @@ async fn http_create_returns_the_persisted_tunnel_timeout_on_reuse() {
 }
 
 #[tokio::test]
+async fn http_create_returns_the_persisted_tunnel_concurrency_on_reuse() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let fixture = Fixture::new().await;
+    let headers = [
+        ("Authorization", format!("Bearer {}", "k".repeat(32))),
+        ("Content-Type", "application/json".into()),
+    ];
+    for (requested, newly_created) in [(32, true), (64, false)] {
+        let response = http::request(
+            fixture.api.clone(),
+            "POST",
+            "/api/environment/v1/environments",
+            &headers,
+            &json!({
+                "name":"tunneled", "image":"tools:1",
+                "tunnel":{"enabled":true,"maxInflight":requested}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), 200, "{:?}", response.body());
+        let envelope: Value = serde_json::from_slice(response.body()).unwrap();
+        let result: Value =
+            serde_json::from_slice(&STANDARD.decode(envelope["data"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(result["newlyCreated"], newly_created);
+        assert_eq!(result["tunnel"]["maxInflight"], 32);
+        let environments = fixture.state.owners.lock().unwrap();
+        let spec = environments[result["environmentId"].as_str().unwrap()]
+            .record
+            .as_ref()
+            .unwrap()
+            .spec
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            spec.execution.as_ref().unwrap().tunnel_max_inflight,
+            Some(32)
+        );
+        assert!(!spec.env.contains_key("ADX_TUNNEL_MAX_INFLIGHT"));
+    }
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture = Fixture::new().await;

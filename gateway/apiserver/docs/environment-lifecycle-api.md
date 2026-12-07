@@ -92,7 +92,7 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1"]}` (authenticated; no envelope) |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1"]}` (authenticated; no envelope) |
 | Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId` and `failover` | `{"environmentId":"default-name","environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |

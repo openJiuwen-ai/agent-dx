@@ -18,6 +18,7 @@ DEFAULT_STREAM_CHUNK_BYTES = 64 * 1024
 MIN_STREAM_CHUNK_BYTES = 1024
 DEFAULT_FAST_PATH_BODY_BYTES = 64 * 1024
 DEFAULT_MAX_INFLIGHT = 16
+MAX_INFLIGHT = 64
 DEFAULT_STREAM_WINDOW_FRAMES = 16
 DEFAULT_MAX_BODY_BYTES = 512 * 1024 * 1024
 DEFAULT_MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -26,6 +27,13 @@ _END_OF_BODY = 0x01
 _HAS_OFFSET = 0x02
 _UUID_BYTES = 16
 _HEADER = struct.Struct("!2sBBB16sBI")
+
+
+def validate_max_inflight(value: int) -> int:
+    """Validate the creation-time reverse-tunnel concurrency limit."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_INFLIGHT:
+        raise ValueError(f"tunnel max_inflight must be an integer between 1 and {MAX_INFLIGHT}")
+    return value
 
 
 class ProtocolError(ValueError):

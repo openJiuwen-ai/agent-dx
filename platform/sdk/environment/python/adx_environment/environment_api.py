@@ -44,6 +44,7 @@ from .types import (
 )
 
 from .probes import ReadinessProbe, HealthcheckProbe
+from .tunnel_protocol import DEFAULT_MAX_INFLIGHT, validate_max_inflight
 
 logger = logging.getLogger(__name__)
 
@@ -387,6 +388,7 @@ class Environment:
         node_id: Optional[str] = None,
         *,
         tunnel_http_timeout_seconds: Optional[int] = None,
+        tunnel_max_inflight: Optional[int] = None,
         rootfs_readonly: Optional[bool] = None,
         labels: Optional[Dict[str, str]] = None,
         schedule_affinities: Optional[List[Dict[str, Any]]] = None,
@@ -457,6 +459,8 @@ class Environment:
                 frontend derives the WebSocket tunnel port as
                 ``proxy_port - 1``. Defaults to 8766.
             tunnel_connect_timeout: Seconds to wait for the tunnel WebSocket.
+            tunnel_max_inflight: Maximum concurrent tunnel requests (1–64, default 16).
+                Requires upstream; fixed at creation and inherited on snapshot restore.
             tunnel_http_timeout_seconds: HTTP wait for this new environment's
                 Execd and TunnelClient, from 1 through 86400 seconds. Requires
                 an upstream and cannot override a captured snapshot setting.
@@ -609,6 +613,12 @@ class Environment:
         if not 2 <= proxy_port <= 65535:
             raise ValueError("proxy_port must be between 2 and 65535")
 
+        if tunnel_max_inflight is not None:
+            validate_max_inflight(tunnel_max_inflight)
+            if upstream is None:
+                raise ValueError("tunnel_max_inflight requires upstream")
+            if snapshot_id is not None:
+                raise ValueError("tunnel_max_inflight cannot be combined with snapshot_id")
         if tunnel_http_timeout_seconds is not None:
             if type(tunnel_http_timeout_seconds) is not int or not 1 <= tunnel_http_timeout_seconds <= 86400:
                 raise ValueError("tunnel_http_timeout_seconds must be an integer between 1 and 86400")
@@ -751,6 +761,8 @@ class Environment:
             body["tunnel"] = {"enabled": True, "proxyPort": proxy_port}
             if tunnel_http_timeout_seconds is not None:
                 body["tunnel"]["httpTimeoutSeconds"] = tunnel_http_timeout_seconds
+            if tunnel_max_inflight is not None:
+                body["tunnel"]["maxInflight"] = tunnel_max_inflight
 
         self._detached = detached
         self._image = image
@@ -780,6 +792,8 @@ class Environment:
                 self._client.require_workload_probes()
             if tunnel_http_timeout_seconds is not None:
                 self._client.require_tunnel_http_timeout()
+            if tunnel_max_inflight is not None:
+                self._client.require_tunnel_concurrency()
             create_info = self._create(body)
             environment_id = create_info.get("environmentId")
             if not isinstance(environment_id, str) or not environment_id:
@@ -796,6 +810,11 @@ class Environment:
                 tunnel_info = create_info.get("tunnel") or {}
                 if not isinstance(tunnel_info, dict):
                     tunnel_info = {}
+                confirmed_inflight = tunnel_info.get("maxInflight")
+                if tunnel_max_inflight is not None and confirmed_inflight != tunnel_max_inflight:
+                    raise RuntimeError("Environment API did not confirm the requested tunnel concurrency")
+                max_inflight = DEFAULT_MAX_INFLIGHT if confirmed_inflight is None else confirmed_inflight
+                validate_max_inflight(max_inflight)
                 confirmed_timeout = tunnel_info.get("httpTimeoutSeconds")
                 if tunnel_http_timeout_seconds is not None and confirmed_timeout != tunnel_http_timeout_seconds:
                     raise RuntimeError("Environment API did not confirm the requested tunnel HTTP timeout")
@@ -818,7 +837,8 @@ class Environment:
                 tunnel_token = self._client.token if tls else None
                 timeout_options = {} if confirmed_timeout is None else {"http_timeout_seconds": confirmed_timeout}
                 self._tunnel_client = TunnelClient(
-                    upstream, token=tunnel_token, environment_id=self._sid, **timeout_options,
+                    upstream, token=tunnel_token, environment_id=self._sid,
+                    max_inflight=max_inflight, **timeout_options,
                 )
                 logger.info(
                     "Starting TunnelClient: environment_id=%s name=%s url=%s timeout=%.1fs",

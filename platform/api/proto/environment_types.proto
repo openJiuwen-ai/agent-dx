@@ -210,6 +210,7 @@ message ExecutionOptions {
   // Missing preserves the OCI user; a present zero-valued message selects root.
   ProcessUser process_user = 21;
   optional uint32 tunnel_http_timeout_seconds = 22;
+  optional uint32 tunnel_max_inflight = 23;
 }
 
 enum IdleAction { IDLE_ACTION_DELETE = 0; IDLE_ACTION_PAUSE = 1; }

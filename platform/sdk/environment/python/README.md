@@ -586,6 +586,47 @@ published ports with the highest rule priority so a user default-deny policy
 cannot cut the control route. User priorities must be in `1..UINT32_MAX-1`.
 Enforcement is provided by sandboxd's network policy implementation.
 
+To configure concurrent reverse-tunnel requests, pass `tunnel_max_inflight=32`
+with `upstream=` when creating an Environment. The default is 16; the supported
+range is 1–64. The server must advertise `tunnel-concurrency-v1` and confirm the
+requested setting. The SDK uses that value for its upstream HTTP connection
+pool as well as tunnel admission. Streaming LLM responses hold their slot until
+completion or cancellation; requests beyond the negotiated limit receive 429.
+
+```python
+with Environment(
+    image="your-image:latest",
+    upstream="http://127.0.0.1:9000",
+    tunnel_max_inflight=32,
+    connection=connection,
+) as env:
+    # All subagents in this environment use the same reverse-tunnel proxy.
+    print(env.get_tunnel_url())
+```
+
+The limit is fixed at creation. Snapshot restores inherit the saved setting;
+passing `tunnel_max_inflight` with `snapshot_id` is rejected. Reusing a named
+Environment returns the existing setting; explicitly requesting a different
+value raises an error without deleting the existing Environment. When omitted,
+the SDK adopts the server-confirmed value, or 16 on an older server.
+Standalone `TunnelClient(max_inflight=32)` applies the same range; if omitted,
+`ADX_TUNNEL_MAX_INFLIGHT` configures that client process, defaulting to 16.
+Standalone Execd accepts the same startup environment variable and rejects
+invalid values. Managed Environments use the persisted creation option.
+The two peers negotiate their smaller limit. This per-environment bound does
+not establish the total capacity of a shared SDK host or upstream LLM service.
+
+Tunnel recovery and upstream HTTP pooling run in the Python SDK. Deploy the
+updated SDK on the host that owns `TunnelClient` to receive these fixes; updating
+Execd alone does not repair an older client's recovery behavior. Existing
+Environment calls can omit the new option. Explicit concurrency configuration
+requires a supporting server, and values above 64 are rejected.
+
+During reconnection, each response replays its unacknowledged data in its own
+task while the receive loop continues processing window updates and heartbeats.
+Credits are renewed for the new connection. Failed upstream responses release
+their retained response state. These changes use the existing tunnel protocol.
+
 To set the HTTP wait for a fresh Environment and its SDK-side TunnelClient,
 pass `tunnel_http_timeout_seconds=3600` together with `upstream=` when creating
 the Environment. This option accepts integer seconds from 1 through 86400 and

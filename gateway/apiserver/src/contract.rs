@@ -142,6 +142,7 @@ struct Tunnel {
     enabled: bool,
     proxy_port: i64,
     http_timeout_seconds: Option<u32>,
+    max_inflight: Option<u32>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -802,6 +803,16 @@ pub fn create_spec_with_environment(
         root.r#type = "image".into();
     }
     let snapshot = (!r.snapshot_id.trim().is_empty()).then(|| r.snapshot_id.trim().to_string());
+    if r.tunnel.max_inflight.is_some() {
+        if !r.tunnel.enabled {
+            return Err(invalid("tunnel.maxInflight requires an enabled tunnel"));
+        }
+        if snapshot.is_some() {
+            return Err(invalid(
+                "tunnel.maxInflight cannot be combined with snapshotId",
+            ));
+        }
+    }
     if r.tunnel.http_timeout_seconds.is_some() {
         if !r.tunnel.enabled {
             return Err(invalid(
@@ -985,6 +996,15 @@ pub fn create_spec_with_environment(
         process: r.process,
         cwd: r.cwd,
         tunnel_http_timeout_seconds: r.tunnel.http_timeout_seconds,
+        tunnel_max_inflight: if r.tunnel.enabled && snapshot.is_none() {
+            Some(
+                r.tunnel
+                    .max_inflight
+                    .unwrap_or(adx_core::execution::ExecutionOptions::DEFAULT_TUNNEL_MAX_INFLIGHT),
+            )
+        } else {
+            None
+        },
         tunnel_http_port: if r.tunnel.enabled {
             Some(
                 u16::try_from(if r.tunnel.proxy_port > 1 {

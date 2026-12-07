@@ -60,7 +60,8 @@ const BINARY_ENVELOPE_VERSION: u8 = 1;
 const BINARY_MAGIC: [u8; 2] = *b"YD";
 const DEFAULT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const MIN_STREAM_CHUNK_BYTES: usize = 1024;
-const DEFAULT_MAX_INFLIGHT: usize = 16;
+const DEFAULT_MAX_INFLIGHT: usize =
+    adx_core::execution::ExecutionOptions::DEFAULT_TUNNEL_MAX_INFLIGHT as usize;
 const DEFAULT_STREAM_WINDOW_FRAMES: usize = 16;
 const FAST_PATH_BODY_BYTES: u64 = 64 * 1024;
 /// A V1 body is base64-encoded into one JSON frame. Keep the encoded frame
@@ -69,7 +70,8 @@ const MAX_V1_BODY_BYTES: usize = 5 * 1024 * 1024;
 const MAX_CONFIGURED_BODY_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_CONFIGURED_WS_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONFIGURED_STREAM_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_CONFIGURED_INFLIGHT: usize = 1024;
+const MAX_CONFIGURED_INFLIGHT: usize =
+    adx_core::execution::ExecutionOptions::MAX_TUNNEL_MAX_INFLIGHT as usize;
 const MAX_CONFIGURED_WINDOW_FRAMES: usize = 1024;
 const BINARY_HEADER_BYTES: usize = 26;
 const BINARY_END_OF_BODY: u8 = 0x01;
@@ -193,15 +195,13 @@ fn configured_max_ws_message_bytes() -> usize {
     })
 }
 
-fn configured_max_inflight() -> usize {
-    static VALUE: OnceLock<usize> = OnceLock::new();
-    *VALUE.get_or_init(|| {
-        positive_env_usize(
-            "ADX_TUNNEL_MAX_INFLIGHT",
-            DEFAULT_MAX_INFLIGHT,
-            MAX_CONFIGURED_INFLIGHT,
-        )
-    })
+fn max_inflight_from_raw(raw: Option<&str>) -> Result<usize, String> {
+    match raw {
+        None => Ok(DEFAULT_MAX_INFLIGHT),
+        Some(raw) => raw.parse::<usize>().ok()
+            .filter(|value| (1..=MAX_CONFIGURED_INFLIGHT).contains(value))
+            .ok_or_else(|| format!("ADX_TUNNEL_MAX_INFLIGHT must be an integer between 1 and {MAX_CONFIGURED_INFLIGHT}")),
+    }
 }
 
 fn configured_stream_window_frames() -> usize {
@@ -835,6 +835,7 @@ struct State {
     expected_environment_id: Option<String>,
     /// Maximum wait for one reverse-tunnel HTTP exchange.
     http_timeout: Duration,
+    max_inflight: usize,
     /// Outbound bounded channel and generation of the active TunnelClient WS.
     active_client: Mutex<Option<ActiveClient>>,
     /// HTTP request id -> waiter accepting either a V1 response or V2 stream metadata.
@@ -866,6 +867,7 @@ impl Default for State {
         Self {
             expected_environment_id: None,
             http_timeout: configured_http_timeout(),
+            max_inflight: DEFAULT_MAX_INFLIGHT,
             active_client: Mutex::new(None),
             pending_http: Mutex::new(HashMap::new()),
             pending_ws: Mutex::new(HashMap::new()),
@@ -877,13 +879,22 @@ impl Default for State {
             legacy_generation: AtomicU64::new(0),
             negotiated: Mutex::new(None),
             protocol_notify: Notify::new(),
-            http_permits: Arc::new(Semaphore::new(configured_max_inflight())),
-            ws_permits: Arc::new(Semaphore::new(configured_max_inflight())),
+            http_permits: Arc::new(Semaphore::new(DEFAULT_MAX_INFLIGHT)),
+            ws_permits: Arc::new(Semaphore::new(DEFAULT_MAX_INFLIGHT)),
         }
     }
 }
 
 impl State {
+    fn with_max_inflight(max_inflight: usize) -> Self {
+        Self {
+            max_inflight,
+            http_permits: Arc::new(Semaphore::new(max_inflight)),
+            ws_permits: Arc::new(Semaphore::new(max_inflight)),
+            ..Self::default()
+        }
+    }
+
     #[cfg(test)]
     fn with_http_timeout(http_timeout: Duration) -> Self {
         Self {
@@ -1530,8 +1541,15 @@ impl Drop for DownstreamStreamGuard {
     }
 }
 
-pub async fn run_standalone(ws_port: u16, http_port: u16) {
-    run_servers(ws_port, http_port, Arc::new(State::default())).await;
+pub async fn run_standalone(ws_port: u16, http_port: u16) -> Result<(), String> {
+    let limit = max_inflight_from_raw(std::env::var("ADX_TUNNEL_MAX_INFLIGHT").ok().as_deref())?;
+    run_servers(
+        ws_port,
+        http_port,
+        Arc::new(State::with_max_inflight(limit)),
+    )
+    .await;
+    Ok(())
 }
 
 /// Both tunnel listeners reserved as one startup unit. Binding happens before
@@ -1564,6 +1582,7 @@ struct TunnelServerControlInner {
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     generation: AtomicU64,
     ready_tx: watch::Sender<super::RuntimeReadyState>,
+    max_inflight: usize,
 }
 
 impl TunnelServerControl {
@@ -1571,6 +1590,8 @@ impl TunnelServerControl {
         bound: BoundTunnelServers,
         ready_tx: watch::Sender<super::RuntimeReadyState>,
     ) -> Result<Self, String> {
+        let max_inflight =
+            max_inflight_from_raw(std::env::var("ADX_TUNNEL_MAX_INFLIGHT").ok().as_deref())?;
         let BoundTunnelServers {
             porta,
             portb,
@@ -1596,6 +1617,7 @@ impl TunnelServerControl {
                 accept_task: Mutex::new(None),
                 generation: AtomicU64::new(0),
                 ready_tx,
+                max_inflight,
             }),
         };
         control.rearm().map_err(|error| {
@@ -1644,7 +1666,7 @@ impl TunnelServerControl {
             expected_environment_id: std::env::var("ADX_ENVIRONMENT_ID")
                 .ok()
                 .filter(|id| !id.is_empty()),
-            ..State::default()
+            ..State::with_max_inflight(self.inner.max_inflight)
         });
         let generation = self.inner.generation.load(Ordering::Relaxed) + 1;
         self.inner.generation.store(generation, Ordering::Release);
@@ -1799,7 +1821,7 @@ async fn handle_client(stream: TcpStream, state: Arc<State>) -> Result<(), Strin
             &Frame::Hello {
                 protocol_version: configured_protocol_version(),
                 max_stream_chunk: configured_stream_chunk_bytes(),
-                max_inflight: configured_max_inflight(),
+                max_inflight: state.max_inflight,
                 stream_window_frames: configured_stream_window_frames(),
                 max_body_size: configured_max_body_bytes(),
                 max_ws_message_size: configured_max_ws_message_bytes(),
@@ -1953,7 +1975,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                     "[adx-execd] tunnel ignored_invalid_resume_session generation={generation}"
                 );
             }
-            let negotiated_max_inflight = (*max_inflight).min(configured_max_inflight());
+            let negotiated_max_inflight = (*max_inflight).min(state.max_inflight);
             let protocol = NegotiatedProtocol {
                 max_stream_chunk: (*max_stream_chunk).min(configured_stream_chunk_bytes()),
                 max_inflight: negotiated_max_inflight,
@@ -2089,7 +2111,7 @@ async fn dispatch_from_client(frame: Frame, state: &Arc<State>, generation: u64)
                     .map(|(_, protocol)| protocol)
                     .unwrap_or(NegotiatedProtocol {
                         max_stream_chunk: configured_stream_chunk_bytes(),
-                        max_inflight: configured_max_inflight(),
+                        max_inflight: state.max_inflight,
                         stream_window_frames: configured_stream_window_frames(),
                         max_body_size: configured_max_body_bytes(),
                         max_ws_message_size: configured_max_ws_message_bytes(),
@@ -3596,6 +3618,20 @@ mod tests {
             current["headers"],
             serde_json::json!([["X-Tag", "one"], ["X-Tag", "two"]])
         );
+    }
+
+    #[test]
+    fn tunnel_concurrency_configuration_is_bounded() {
+        assert_eq!(max_inflight_from_raw(None).unwrap(), 16);
+        for limit in [1, 16, 32, 64] {
+            assert_eq!(
+                max_inflight_from_raw(Some(&limit.to_string())).unwrap(),
+                limit
+            );
+        }
+        for raw in ["", "0", "-1", "65", "1024", "1.5", "invalid"] {
+            assert!(max_inflight_from_raw(Some(raw)).is_err(), "raw={raw:?}");
+        }
     }
 
     #[test]
