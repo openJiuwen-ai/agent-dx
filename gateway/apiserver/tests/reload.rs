@@ -42,6 +42,10 @@ macro_rules! service_impl {
 
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
     type WatchNodesStream = futures_util::stream::Empty<Result<pb::NodeDirectory, Status>>;
+    type WatchHostPathPolicyStream = futures_util::stream::Empty<Result<pb::HostPathPolicyFrame, Status>>;
+    async fn watch_host_path_policy(&self, _: Request<pb::WatchHostPathPolicyRequest>) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     async fn watch_nodes(&self, _: Request<pb::WatchNodesRequest>) -> Result<Response<Self::WatchNodesStream>, Status> {
         Err(Status::unimplemented("directory updates intentionally withheld"))
     }
@@ -79,7 +83,10 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
-    retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
+    remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
+    list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
 ]);
 
 service_impl!(pb::node_service_server::NodeService, {

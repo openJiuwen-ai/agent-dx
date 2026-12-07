@@ -323,6 +323,8 @@ mod snapshot_tests {
             state: PublicationState::Ready,
             nodes: BTreeMap::new(),
             sources: BTreeMap::new(),
+            node_members: BTreeMap::new(),
+            node_member_visits: 0,
             routes: BTreeMap::new(),
             environments: (0..count)
                 .map(|id| {

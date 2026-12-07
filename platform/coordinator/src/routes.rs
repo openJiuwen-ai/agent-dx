@@ -42,9 +42,34 @@ struct View {
     state: PublicationState,
     nodes: BTreeMap<String, Arc<StoredNode>>,
     sources: BTreeMap<String, Arc<StoredEnvironment>>,
+    node_members: BTreeMap<String, BTreeSet<String>>,
+    #[cfg(test)]
+    node_member_visits: usize,
     routes: BTreeMap<String, pb::PublishedRoute>,
     environments: im::OrdMap<String, Arc<pb::PublishedEnvironment>>,
     environment_history: directory_history::History,
+}
+impl View {
+    fn remove_source(&mut self, id: &str) {
+        if let Some(previous) = self.sources.remove(id) {
+            let node = &previous.assignment.node_id;
+            if let Some(members) = self.node_members.get_mut(node) {
+                members.remove(id);
+                if members.is_empty() {
+                    self.node_members.remove(node);
+                }
+            }
+        }
+    }
+
+    fn replace_source(&mut self, id: String, environment: Arc<StoredEnvironment>) {
+        self.remove_source(&id);
+        self.node_members
+            .entry(environment.assignment.node_id.clone())
+            .or_default()
+            .insert(id.clone());
+        self.sources.insert(id, environment);
+    }
 }
 #[derive(Clone)]
 pub struct RoutePublisher {
@@ -70,6 +95,9 @@ impl RoutePublisher {
                 state: PublicationState::CatchingUp,
                 nodes: BTreeMap::new(),
                 sources: BTreeMap::new(),
+                node_members: BTreeMap::new(),
+                #[cfg(test)]
+                node_member_visits: 0,
                 routes: BTreeMap::new(),
                 environments: im::OrdMap::new(),
                 environment_history: Default::default(),
@@ -156,6 +184,13 @@ impl RoutePublisher {
         };
         let (environment_frame, environment_bytes) =
             directory_history::measure(environment_frame).await?;
+        let mut node_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (id, environment) in &snapshot.environments {
+            node_members
+                .entry(environment.assignment.node_id.clone())
+                .or_default()
+                .insert(id.clone());
+        }
         let mut view = self.view.lock().await;
         let frame = pb::RouteFrame {
             epoch: self.session.epoch(),
@@ -169,6 +204,7 @@ impl RoutePublisher {
         view.environments = next_environments;
         view.nodes = snapshot.nodes;
         view.sources = snapshot.environments;
+        view.node_members = node_members;
         view.revision = Some(snapshot.revision);
         view.state = PublicationState::Ready;
         self.session.publication_applied(snapshot.revision);
@@ -230,21 +266,16 @@ impl RoutePublisher {
         for (id, node) in nodes {
             let Some(node) = node else {
                 view.nodes.remove(&id);
-                let affected: Vec<_> = view
-                    .environments
-                    .iter()
-                    .filter(|(_, e)| {
-                        e.record
-                            .as_ref()
-                            .and_then(|r| r.assignment.as_ref())
-                            .is_some_and(|a| a.node_id == id)
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                let affected = view.node_members.remove(&id).unwrap_or_default();
+                #[cfg(test)]
+                {
+                    view.node_member_visits += affected.len();
+                }
                 for id in affected {
-                    view.environments.remove(&id);
-                    view.sources.remove(&id);
-                    environment_deleted.insert(id.clone());
+                    if view.environments.remove(&id).is_some() {
+                        environment_deleted.insert(id.clone());
+                    }
+                    view.remove_source(&id);
                     apply_route(&id, None, &mut view, &mut route_upserts, &mut route_deleted);
                 }
                 continue;
@@ -260,11 +291,20 @@ impl RoutePublisher {
                 continue;
             }
             let affected: Vec<_> = view
-                .sources
-                .iter()
-                .filter(|(_, environment)| environment.assignment.node_id == id)
-                .map(|(id, environment)| (id.clone(), environment.clone()))
+                .node_members
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| {
+                    view.sources
+                        .get(id)
+                        .map(|record| (id.clone(), Arc::clone(record)))
+                })
                 .collect();
+            #[cfg(test)]
+            {
+                view.node_member_visits += affected.len();
+            }
             for (environment_id, environment) in affected {
                 if environment.effective_record().state != adx_core::EnvironmentState::Deleted {
                     let published = Arc::new(published_environment(&environment, &node)?);
@@ -287,7 +327,7 @@ impl RoutePublisher {
 
         for (id, environment) in environments {
             let Some(environment) = environment else {
-                view.sources.remove(&id);
+                view.remove_source(&id);
                 environment_upserts.remove(&id);
                 if view.environments.remove(&id).is_some() {
                     environment_deleted.insert(id.clone());
@@ -295,7 +335,7 @@ impl RoutePublisher {
                 apply_route(&id, None, &mut view, &mut route_upserts, &mut route_deleted);
                 continue;
             };
-            view.sources.insert(id.clone(), environment.clone());
+            view.replace_source(id.clone(), environment.clone());
             let node = view
                 .nodes
                 .get(&environment.assignment.node_id)
@@ -764,5 +804,161 @@ mod tests {
         assert!(compatibility.envd_signing_key.is_empty());
         environment.spec.envd = None;
         assert!(!route_compatibility(&environment).unwrap().envd_gateway_auth);
+    }
+}
+
+#[cfg(test)]
+mod node_index_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn node_changes_visit_only_members_and_preserve_moves_and_revocations() {
+        let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let publisher = RoutePublisher::new(session, Peers::network());
+        let mut changes = publisher.changes.subscribe();
+        let seed: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "spec": {"id": "", "tenant_id": "tenant", "image": "image",
+                "runtime_class": "runsc", "priority": 0,
+                "resources": {"cpu_millis": 100, "memory_bytes": 128, "disk_bytes": 0}},
+            "assignment": {"environment_id": "", "node_id": "",
+                "shard_id": 0, "generation": 1, "devices": []},
+            "creation_generation": 1, "result": null
+        }))
+        .unwrap();
+        let node: StoredNode = serde_json::from_value(serde_json::json!({
+            "node": {"id": "", "capacity": seed.spec.resources, "available": true,
+                "labels": {}, "devices": [], "runtime_classes": ["runsc"]},
+            "shard_id": 0, "address": "127.0.0.1:1", "proxy_address": "127.0.0.1:2",
+            "session": {"id": "boot", "sequence": 1, "routable": true}
+        }))
+        .unwrap();
+        {
+            let mut view = publisher.view.lock().await;
+            view.revision = Some(0);
+            view.state = PublicationState::Ready;
+            for n in 0..1000 {
+                let mut node = node.clone();
+                node.node.id = format!("node-{n:04}");
+                for i in 0..100 {
+                    let mut stored = seed.clone();
+                    let id = format!("env-{n:04}-{i:03}");
+                    stored.spec.id = id.clone();
+                    stored.assignment.environment_id = id.clone();
+                    stored.assignment.node_id = node.node.id.clone();
+                    let mut result = stored.effective_record();
+                    result.state = adx_core::EnvironmentState::Running;
+                    result.runtime.ip = Some("127.0.0.3".parse().unwrap());
+                    stored.result = Some(result);
+                    view.routes.insert(
+                        id.clone(),
+                        published_route(&stored, &node).unwrap().unwrap(),
+                    );
+                    view.environments.insert(
+                        id.clone(),
+                        Arc::new(published_environment(&stored, &node).unwrap()),
+                    );
+                    view.replace_source(id, Arc::new(stored));
+                }
+                view.nodes.insert(node.node.id.clone(), Arc::new(node));
+            }
+        }
+        {
+            let view = publisher.view.lock().await;
+            let bytes: usize = view
+                .node_members
+                .iter()
+                .map(|(node, ids)| {
+                    std::mem::size_of::<String>()
+                        + node.capacity()
+                        + std::mem::size_of::<BTreeSet<String>>()
+                        + ids
+                            .iter()
+                            .map(|id| std::mem::size_of::<String>() + id.capacity())
+                            .sum::<usize>()
+                })
+                .sum();
+            println!(
+                "route-index member_payload_bytes={bytes} (excludes BTree allocator overhead)"
+            );
+        }
+        let mut node = (*publisher.view.lock().await.nodes["node-0000"]).clone();
+        node.proxy_address = "127.0.0.1:3".into();
+        let change = |revision, values| ControlChange {
+            revision,
+            values,
+            dirty: false,
+            fields: vec![],
+            epoch: 1,
+        };
+        let started = std::time::Instant::now();
+        publisher
+            .refresh_incremental(vec![change(
+                1,
+                vec![PublicationValue::Node(
+                    "node-0000".into(),
+                    Some(Arc::new(node.clone())),
+                )],
+            )])
+            .await
+            .unwrap();
+        let frame = changes.recv().await.unwrap();
+        assert_eq!(frame.upserts.len(), 100);
+        assert!(frame.deleted.is_empty());
+        assert_eq!(publisher.view.lock().await.node_member_visits, 100);
+        println!(
+            "route-index total=100000 nodes=1000 changed_nodes=1 member_visits=100 refresh_us={}",
+            started.elapsed().as_micros()
+        );
+        node.session.as_mut().unwrap().routable = false;
+        publisher
+            .refresh_incremental(vec![change(
+                2,
+                vec![PublicationValue::Node(
+                    "node-0000".into(),
+                    Some(Arc::new(node)),
+                )],
+            )])
+            .await
+            .unwrap();
+        let frame = changes.recv().await.unwrap();
+        assert_eq!(frame.deleted.len(), 100);
+        assert!(frame.upserts.is_empty());
+        let mut moved = (*publisher.view.lock().await.sources["env-0001-000"]).clone();
+        moved.assignment.node_id = "node-0002".into();
+        moved.assignment.generation += 1;
+        moved.result.as_mut().unwrap().assignment = moved.assignment.clone();
+        publisher
+            .refresh_incremental(vec![change(
+                3,
+                vec![PublicationValue::Environment(
+                    moved.spec.id.clone(),
+                    Some(Arc::new(moved)),
+                )],
+            )])
+            .await
+            .unwrap();
+        let frame = changes.recv().await.unwrap();
+        assert_eq!(frame.upserts.len(), 1);
+        {
+            let view = publisher.view.lock().await;
+            assert_eq!(view.node_members["node-0001"].len(), 99);
+            assert_eq!(view.node_members["node-0002"].len(), 101);
+        }
+        publisher
+            .refresh_incremental(vec![change(
+                4,
+                vec![PublicationValue::Node("node-0001".into(), None)],
+            )])
+            .await
+            .unwrap();
+        let frame = changes.recv().await.unwrap();
+        assert_eq!(frame.deleted.len(), 99);
+        let view = publisher.view.lock().await;
+        assert!(view.sources.contains_key("env-0001-000"));
+        assert!(view.routes.contains_key("env-0001-000"));
+        assert!(!view.node_members.contains_key("node-0001"));
+        assert_eq!(view.node_member_visits, 299);
     }
 }

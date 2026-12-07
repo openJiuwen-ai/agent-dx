@@ -403,6 +403,32 @@ mod tests {
     }
 
     #[test]
+    fn quota_failed_checkpoint_is_not_a_recovery_candidate() {
+        let (mut stored, point, _) = fixture();
+        stored.invalidated = true;
+        let mut record = stored.effective_record();
+        record.state = EnvironmentState::Failed;
+        record.resources_held = false;
+        record.checkpoint = Some(point);
+        stored.result = Some(record);
+        assert!(stored.recovery_point(0).is_some());
+
+        stored.result.as_mut().unwrap().failure = Some(adx_core::RuntimeFailure {
+            reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+            exit_code: None,
+            probe_failure: None,
+            quota: Some(adx_core::WorkspaceQuota {
+                host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+                quota_bytes: 1,
+                usage_bytes: 2,
+                sampled_at_unix_millis: 3,
+            }),
+            message: "workspace usage exceeds quota".into(),
+        });
+        assert!(stored.recovery_point(0).is_none());
+    }
+
+    #[test]
     fn checkpoint_filters_use_captured_backend_and_runtime_evidence() {
         let (stored, mut point, mut target) = fixture();
         let request = checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None).unwrap();
@@ -637,11 +663,14 @@ mod tests {
                 session.commit(failed).await.unwrap();
                 state.invalidate_node("source").await.unwrap();
             }
-            for _ in 0..state.scheduler.shards.len() {
-                state.drive().await.unwrap_or_else(|error| {
+            let rounds = state.scheduler.shards.len();
+            drop(state);
+            for _ in 0..rounds {
+                rpc.drive_scheduling().await.unwrap_or_else(|error| {
                     panic!("planned transfer resume={resume}, fault={fault}: {error:?}")
                 });
             }
+            let mut state = rpc.0.state.lock().await;
             let current = session.get("move").await.unwrap();
             if fault == "none" {
                 assert_eq!(current.assignment.node_id, "target");

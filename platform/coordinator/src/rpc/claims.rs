@@ -11,7 +11,7 @@ pub(super) struct RecoveryBackoff {
 }
 
 impl RecoveryBackoff {
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         if self
             .retry_at
             .is_some_and(|retry_at| tokio::time::Instant::now() < retry_at)
@@ -24,12 +24,12 @@ impl RecoveryBackoff {
     }
 
     // Arm before the first await so cancellation also leaves a cooldown.
-    fn start(&mut self) {
+    pub(super) fn start(&mut self) {
         self.failures = (self.failures + 1).min(4);
         self.defer();
     }
 
-    fn defer(&mut self) {
+    pub(super) fn defer(&mut self) {
         let delay = [200, 500, 1000, 2000][self.failures - 1];
         self.retry_at = Some(tokio::time::Instant::now() + Duration::from_millis(delay));
     }
@@ -50,8 +50,7 @@ impl CoordinatorRpc {
     ) -> std::result::Result<LocalReplayRefresh, Status> {
         let (session, evidence, transport) =
             {
-                let mut state = self.0.state.lock().await;
-                state.recover_authoritative_state().await.map_err(status)?;
+                let state = self.0.recovered_state().await.map_err(status)?;
                 state.healthy().map_err(status)?;
                 if state.lifecycle.environments.get(id).is_none_or(|current| {
                     current.assignment != *expected || current.result.is_none()
@@ -94,132 +93,6 @@ impl CoordinatorRpc {
 }
 
 impl State {
-    pub(super) async fn recover_authoritative_state(&mut self) -> Result<()> {
-        if !self.needs_recovery && self.session.inspection_ready().await {
-            return Ok(());
-        }
-        self.set_recovery(true);
-        self.recovery_backoff.check()?;
-        self.recovery_backoff.start();
-        if let Err(error) = self.load_authoritative_state().await {
-            self.recovery_backoff.defer();
-            return Err(error);
-        }
-        self.recovery_backoff = RecoveryBackoff::default();
-        self.set_recovery(false);
-        Ok(())
-    }
-
-    async fn load_authoritative_state(&mut self) -> Result<()> {
-        // The failed writer has returned. Fence only optional claims before
-        // loading their authoritative outcomes; lifecycle objects are independent.
-        self.session.claim_barrier().await?;
-        self.session.refresh_inspection_inventory().await?;
-        let mut saved = self.session.recovered_publication_snapshot().await?;
-        // Both local and central assignments may already be executing before
-        // first-result publication. Preserve them during in-process repair;
-        // requeuing loses their owner and makes the node's commit NotFound.
-        // Never override durable ownership or retain a replaced/retired node
-        // session. Deadlines are not renewed, and a new process has no such
-        // volatile assignments to recover.
-        for (id, record) in self.lifecycle.environments.snapshot() {
-            if saved.environments.contains_key(&id)
-                || record.result.is_some()
-                || record.invalidated
-                || record.recovery.is_some()
-            {
-                continue;
-            }
-            let node_id = &record.assignment.node_id;
-            let same_session = saved.nodes.get(node_id).is_some_and(|saved_node| {
-                saved_node.retirement.is_none()
-                    && saved_node.shard_id == record.assignment.shard_id
-                    && saved_node.session.as_ref().is_some_and(|session| {
-                        self.nodes
-                            .get(node_id)
-                            .and_then(|node| node.session.as_ref())
-                            .is_some_and(|previous| previous.id == session.id)
-                            && self
-                                .live
-                                .get(node_id)
-                                .is_some_and(|live| !live.expired && live.session == session.id)
-                    })
-            });
-            if same_session {
-                saved.generation = saved.generation.max(record.assignment.generation);
-                saved.environments.insert(id, record.as_ref().clone());
-            }
-        }
-        let pending: Vec<_> = self
-            .specs
-            .values()
-            .filter(|s| {
-                !saved.environments.contains_key(&s.id)
-                    && self
-                        .lifecycle
-                        .environments
-                        .get(&s.id)
-                        .is_none_or(|e| e.result.is_none())
-            })
-            .cloned()
-            .collect();
-        let mut scheduler = Coordinator::restore(&saved, self.placement)?;
-        scheduler.use_generation_source(self.session.clone());
-        for node in saved.nodes.values() {
-            let mut candidate = node.node.clone();
-            candidate.available &= self.live.get(&candidate.id).is_some_and(|live| {
-                !live.expired
-                    && live.inspected
-                    && node
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.id == live.session && s.routable)
-            });
-            scheduler.register(candidate)?;
-        }
-        self.specs.clear();
-        for spec in pending {
-            if let Some(placement) = self.scheduler.volume_placement.get(&spec.id).cloned() {
-                scheduler.set_volume_placement(&spec.id, placement);
-            }
-            scheduler.submit(spec.clone())?;
-            self.specs.insert(spec.id.clone(), spec);
-        }
-        if let Err(error) = self.metrics.replace_scheduler(&scheduler) {
-            // Observability failure must not prevent authoritative repair.
-            adx_observability::warn!("scheduler metrics publication unavailable: {error}");
-        }
-        self.scheduler = scheduler;
-        let previous_nodes = std::mem::replace(&mut self.nodes, saved.nodes);
-        for id in previous_nodes.keys() {
-            if !self.nodes.contains_key(id) {
-                self.metrics.remove_node(id);
-            }
-        }
-        // This follows the existing authority rebuild, not a scrape or timer.
-        // Ordinary updates publish only their single changed node.
-        for id in self.nodes.keys() {
-            self.observe_metric_node(id);
-        }
-        self.lifecycle.environments.replace(saved.environments);
-        self.failed_environments = self
-            .lifecycle
-            .environments
-            .snapshot()
-            .into_iter()
-            .filter(|(_, i)| {
-                i.result
-                    .as_ref()
-                    .is_some_and(|r| r.state == EnvironmentState::Failed)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for (id, record) in self.lifecycle.environments.snapshot() {
-            self.specs.insert(id.clone(), record.spec.clone());
-        }
-        self.refresh_volume_waiters().await?;
-        Ok(())
-    }
     pub(super) fn accept_stored_claim(&mut self, record: StoredEnvironment) -> Result<()> {
         let synchronized = if record.resources_held() && !record.invalidated {
             self.scheduler
@@ -283,8 +156,7 @@ impl CoordinatorRpc {
             .spec
             .ok_or_else(|| Status::invalid_argument("spec required"))?;
         tenant(create.caller.as_ref(), &raw.tenant_id)?;
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        let state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         state
             .live_claimant(node, &request.node_session_id, self.0.heartbeat_timeout)
@@ -342,8 +214,7 @@ impl CoordinatorRpc {
         let (session, cached) = if fresh_transport.is_some() {
             (self.0.session.clone(), None)
         } else {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
+            let state = self.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
             (
                 state.session.clone(),
@@ -423,9 +294,10 @@ impl CoordinatorRpc {
                 .collect::<Result<_>>()
                 .map_err(status)?,
         };
-        let mut state = self.0.state.lock().await;
+        let state = self.0.state.lock().await;
         let recovery_required = state.needs_recovery || !state.session.inspection_ready().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        drop(state);
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         state
             .live_claimant(&node, &candidate.node_session_id, self.0.heartbeat_timeout)
@@ -622,7 +494,8 @@ impl CoordinatorRpc {
             }
             Err(e) => return Err(status(e)),
         };
-        state.recover_authoritative_state().await.map_err(status)?;
+        drop(state);
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         let record = outcome.record().clone();
         state.accept_stored_claim(record.clone()).map_err(status)?;

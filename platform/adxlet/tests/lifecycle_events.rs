@@ -100,6 +100,7 @@ impl RuntimeDriver for Backend {
             exit_code: Some(137),
             probe_failure: None,
             message: "backend exited".into(),
+            quota: None,
         })
     }
     async fn remove(&self, _: &str) -> Result<()> {
