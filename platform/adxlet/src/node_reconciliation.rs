@@ -119,8 +119,6 @@ pub async fn reconcile_node(
     // session can compare a snapshot while accepting new allocations.
     let handshake = !periodic || registration.reconciling;
     registration.reconciling = handshake;
-    registration.accepting_allocations =
-        periodic && manager.accepting_allocations() && !manager.is_draining();
     if timeout.is_zero() || report_interval.is_zero() {
         return Err(Status::invalid_argument(
             "positive node reconciliation intervals required",
@@ -204,8 +202,6 @@ pub async fn reconcile_node(
         };
         recovery.await?;
         registration.reconciling = false;
-        registration.accepting_allocations =
-            manager.accepting_allocations() && !manager.is_draining();
         // Coordinator may dispatch while processing this report, before replying.
         // Authority is already validated, so accept those confirmed assignments.
         report(
@@ -225,8 +221,6 @@ pub async fn reconcile_node(
         // A failed live comparison leaves the last validated authority in force.
         // Never turn a transport failure into an empty catalog or node outage.
         registration.reconciling = false;
-        registration.accepting_allocations =
-            manager.accepting_allocations() && !manager.is_draining();
         if catalog_retry {
             let _ = report(
                 reporting,
@@ -253,8 +247,6 @@ pub async fn reconcile_node(
             // Even a fast local failure must publish restored node admission;
             // otherwise Coordinator only sees the earlier closed report.
             registration.reconciling = false;
-            registration.accepting_allocations =
-                manager.accepting_allocations() && !manager.is_draining();
             if let Err(error) = report(
                 reporting,
                 generation,
