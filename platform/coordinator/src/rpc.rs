@@ -95,6 +95,31 @@ struct LiveNode {
 }
 
 impl LiveNode {
+    fn fresh_heartbeat_age(&self, timeout: Duration) -> Option<Duration> {
+        let age = self.last_seen.elapsed();
+        (!self.expired && age < timeout).then_some(age)
+    }
+
+    fn matches_registration(&self, node: &StoredNode) -> bool {
+        node.session.as_ref().is_some_and(|session| {
+            session.id == self.session
+                && session.sequence == self.sequence
+                && self.report.node_id == node.node.id
+                && self.report.session_id == self.session
+                && self.report.heartbeat_sequence == self.sequence
+        })
+    }
+
+    fn reports_accepting(&self) -> bool {
+        self.inspected && !self.report.reconciling && self.report.accepting_allocations
+    }
+
+    fn confirms_admission(&self, node: &StoredNode, timeout: Duration) -> bool {
+        self.matches_registration(node)
+            && self.fresh_heartbeat_age(timeout).is_some()
+            && self.reports_accepting()
+    }
+
     fn channel_for_registration(&self, report: &pb::RegisterNodeRequest) -> Arc<OnceCell<Channel>> {
         if !self.expired
             && self.session == report.session_id

@@ -9,30 +9,20 @@ fn node_admission(
     heartbeat_timeout: Duration,
 ) -> NodeAdmission {
     let live = live.and_then(|live| {
-        let age = live.last_seen.elapsed();
-        (!live.expired && age < heartbeat_timeout).then_some((live, age))
+        live.fresh_heartbeat_age(heartbeat_timeout)
+            .map(|age| (live, age))
     });
     let routable = node
         .session
         .as_ref()
         .is_some_and(|session| session.routable);
+    // A replacement process or an older sequence cannot supply admission
+    // evidence about the node in this snapshot.
+    let matching_live = live.filter(|(live, _)| live.matches_registration(node));
     let accepting_allocations = node.node.available
         && !node.scheduling_paused
         && routable
-        && live.is_some_and(|(live, _)| live.inspected && !live.report.reconciling);
-
-    // The heartbeat reasons are advisory only for the exact registration in
-    // this snapshot. A replacement process or an older sequence cannot supply
-    // evidence about why the current node is refusing work.
-    let matching_live = live.filter(|(live, _)| {
-        node.session.as_ref().is_some_and(|session| {
-            session.id == live.session
-                && session.sequence == live.sequence
-                && live.report.node_id == node.node.id
-                && live.report.session_id == live.session
-                && live.report.heartbeat_sequence == live.sequence
-        })
-    });
+        && matching_live.is_some_and(|(live, _)| live.reports_accepting());
     let mut blockers = Vec::new();
     if !accepting_allocations {
         if node.scheduling_paused {
@@ -589,14 +579,29 @@ mod tests {
     }
 
     #[test]
-    fn node_admission_ignores_earlier_sequence_of_same_session() {
-        let node = node();
-        let mut live = heartbeat(&[Blocker::MemoryOvercommit]);
+    fn node_admission_rejects_accepting_heartbeat_from_earlier_sequence() {
+        let mut node = node();
+        node.node.available = true;
+        let mut live = heartbeat(&[]);
         live.sequence -= 1;
         live.report.heartbeat_sequence = live.sequence;
+        live.report.accepting_allocations = true;
         let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert!(!response.accepting_allocations);
         assert_eq!(response.admission_blockers, ["unknown"]);
         assert!(response.admission_session_id.is_none());
+    }
+
+    #[test]
+    fn node_admission_preserves_worker_blocker_after_unpause() {
+        let mut node = node();
+        node.node.available = true;
+        let live = heartbeat(&[Blocker::DiskPressure]);
+        let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert!(!response.scheduling_paused);
+        assert!(!response.accepting_allocations);
+        assert_eq!(response.admission_blockers, ["disk_pressure"]);
+        assert_eq!(response.admission_session_id.as_deref(), Some("boot"));
     }
 
     #[test]

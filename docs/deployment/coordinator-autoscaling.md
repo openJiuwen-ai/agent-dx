@@ -201,6 +201,9 @@ the heartbeat is fresh and matches the registered session and sequence.
 `admission_session_id` and `admission_heartbeat_age_millis` identify that
 heartbeat when available. A refusal without a known cause includes
 `unknown`, for example when an older worker omits its blocker list.
+Releasing an upgrade pause restores admission only with a fresh, matching
+heartbeat that confirms the worker accepts allocations. A worker still
+reporting a blocker stays unavailable until it reports recovery.
 
 Without a node filter, `node` is omitted. Use the Environment ownership
 records to establish whether the node is empty, including Paused Environments

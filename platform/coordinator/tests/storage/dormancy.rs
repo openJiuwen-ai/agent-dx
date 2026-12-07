@@ -474,11 +474,11 @@ async fn maintenance_admission_and_terminal_registration_matrix() {
                 .await
                 .unwrap();
             assert!(session
-                .set_upgrade_node_scheduling("upgrade", 2, "source", true)
+                .set_upgrade_node_scheduling("upgrade", 2, "source", true, false)
                 .await
                 .is_err());
             session
-                .set_upgrade_node_scheduling("upgrade", 1, "source", true)
+                .set_upgrade_node_scheduling("upgrade", 1, "source", true, false)
                 .await
                 .unwrap();
             assert!(session.request_resume("sleep", 1).await.is_err());
@@ -486,10 +486,11 @@ async fn maintenance_admission_and_terminal_registration_matrix() {
             let heartbeat = maintenance_register(&session, "source", "source-session", 2).await;
             assert!(heartbeat.scheduling_paused && heartbeat.upgrade_pause.is_some());
             let released = session
-                .set_upgrade_node_scheduling("upgrade", 1, "source", false)
+                .set_upgrade_node_scheduling("upgrade", 1, "source", false, false)
                 .await
                 .unwrap();
             assert_eq!(released.scheduling_paused, admin);
+            assert!(!released.node.available);
             let late = maintenance_register(&session, "late", "replacement", 1).await;
             assert!(late.scheduling_paused && late.upgrade_pause.is_some());
             let mut terminal = task.clone();
@@ -500,7 +501,7 @@ async fn maintenance_admission_and_terminal_registration_matrix() {
                 .await
                 .is_err());
             session
-                .set_upgrade_node_scheduling("upgrade", 1, "late", false)
+                .set_upgrade_node_scheduling("upgrade", 1, "late", false, true)
                 .await
                 .unwrap();
             session
@@ -552,7 +553,7 @@ async fn scoped_retirement_requires_an_expired_session_with_task_proof() {
         };
         if matches!(phase, "quiescing" | "verifying") {
             session
-                .set_upgrade_node_scheduling("upgrade", 1, id, true)
+                .set_upgrade_node_scheduling("upgrade", 1, id, true, false)
                 .await
                 .unwrap();
         }
@@ -686,7 +687,7 @@ async fn scoped_upgrade_leaves_unenrolled_registration_and_retirement_alone() {
         .await
         .is_err());
     session
-        .set_upgrade_node_scheduling("upgrade", 1, "source", false)
+        .set_upgrade_node_scheduling("upgrade", 1, "source", false, true)
         .await
         .unwrap();
     session
