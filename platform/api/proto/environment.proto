@@ -15,6 +15,12 @@ service CoordinatorService {
   rpc BatchGetEnvironmentControl(BatchGetEnvironmentControlRequest) returns (BatchGetEnvironmentControlResponse);
   rpc UpdateEnvironmentControl(UpdateEnvironmentControlRequest) returns (EnvironmentControlRecord);
   rpc WatchNodes(WatchNodesRequest) returns (stream NodeDirectory);
+  // Authoritative host path admission policy for Environment creation. Mutations
+  // are administrator-only and the API Server caches complete frames.
+  rpc AddDeniedHostPath(AddDeniedHostPathRequest) returns (AddDeniedHostPathResponse);
+  rpc RemoveDeniedHostPath(RemoveDeniedHostPathRequest) returns (RemoveDeniedHostPathResponse);
+  rpc ListDeniedHostPaths(ListDeniedHostPathsRequest) returns (ListDeniedHostPathsResponse);
+  rpc WatchHostPathPolicy(WatchHostPathPolicyRequest) returns (stream HostPathPolicyFrame);
   rpc GetSchedulingQueue(GetSchedulingQueueRequest) returns (GetSchedulingQueueResponse);
   rpc SetNodeScheduling(SetNodeSchedulingRequest) returns (NodeSchedulingState);
   rpc PrepareCreate(LocalEnvironmentCreateRequest) returns (PreparedEnvironment);
@@ -29,7 +35,7 @@ service CoordinatorService {
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
   rpc EnsureRunning(EnsureRunningRequest) returns (GetEnvironmentResponse);
   // Retire a dormant Environment whose original execution ownership is invalidated.
-  rpc RetireDormant(GetEnvironmentRequest) returns (EnvironmentResult);
+  rpc RetireDormant(RetireDormantRequest) returns (EnvironmentResult);
   // Node-owned state decisions are persisted by Coordinator. This does not transfer
   // ownership of the Environment lifecycle to Coordinator.
   rpc CommitEnvironment(CommitEnvironmentRequest) returns (CommitEnvironmentResponse);
@@ -240,6 +246,28 @@ message DeleteEnvironmentRequest {
   reserved 7, 8;
   // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
   uint64 coordinator_epoch = 9;
+  // Present only for a quota termination; absence keeps the plain delete semantics.
+  Termination termination = 10;
+}
+
+// Why a caller asked a delete to end in Failed instead of Deleted. The message
+// is retained verbatim in the resulting failure record.
+message Termination {
+  enum TerminationReason {
+    TERMINATION_REASON_UNSPECIFIED = 0;
+    TERMINATION_REASON_WORKSPACE_QUOTA_EXCEEDED = 1;
+  }
+  TerminationReason reason = 1;
+  string message = 2;
+  // Set exactly when reason is TERMINATION_REASON_WORKSPACE_QUOTA_EXCEEDED.
+  WorkspaceQuota quota = 3;
+}
+
+message RetireDormantRequest {
+  string environment_id = 1;
+  CallerContext caller = 2;
+  // Present only for a quota termination; absence keeps the Deleted retirement.
+  Termination termination = 3;
 }
 
 message CommitEnvironmentRequest {
@@ -313,6 +341,52 @@ message NodeEndpoint {
   string relay_address = 10;
 }
 message NodeDirectory { uint64 epoch = 1; repeated NodeEndpoint nodes = 2; uint64 valid_for_millis = 3; }
+
+// Denied host path admission policy. An entry denies its own path and every
+// component-level descendant; it never matches a sibling sharing a name prefix.
+// The API Server only forwards administrator calls and caches published frames,
+// so the Coordinator is the single authority for this set.
+message DeniedHostPath {
+  string path = 1;
+  string reason = 2;
+  string comment = 3;
+  // When the path first became denied; an overwrite keeps the original moment.
+  uint64 created_at_unix_millis = 4;
+}
+// Every frame is a complete policy view: the entry set is bounded, so a caller
+// replaces its cache atomically instead of tracking deltas.
+message HostPathPolicyFrame {
+  uint64 epoch = 1;
+  uint64 revision = 2;
+  repeated DeniedHostPath entries = 3;
+}
+// A complete frame carries no cursor, so the request has no fields; a caller
+// that missed frames or lost the stream resubscribes for the current view.
+message WatchHostPathPolicyRequest {}
+message AddDeniedHostPathRequest {
+  CallerContext caller = 1;
+  string path = 2;
+  string reason = 3;
+  string comment = 4;
+}
+message AddDeniedHostPathResponse {
+  DeniedHostPath entry = 1;
+  uint64 revision = 2;
+  // False when an existing entry was overwritten instead of created.
+  bool created = 3;
+}
+message RemoveDeniedHostPathRequest { CallerContext caller = 1; string path = 2; }
+message RemoveDeniedHostPathResponse {
+  uint64 revision = 1;
+  // Removing an absent path changes nothing, including the revision.
+  bool removed = 2;
+}
+// The set is bounded, so a listing is one message rather than a cursor walk.
+message ListDeniedHostPathsRequest { CallerContext caller = 1; }
+message ListDeniedHostPathsResponse {
+  repeated DeniedHostPath entries = 1;
+  uint64 revision = 2;
+}
 message GetSchedulingQueueRequest {}
 message PendingEnvironment { EnvironmentSpec spec = 1; uint64 enqueue_time_millis = 2; }
 message GetSchedulingQueueResponse { repeated PendingEnvironment environments = 1; }

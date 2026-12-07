@@ -69,6 +69,8 @@ impl CreateReplays {
 pub struct EnvironmentService {
     pub(crate) creation_metrics: crate::metrics::CreationMetrics,
     pub(crate) clients: Arc<Clients>,
+    /// Same cache the Coordinator watch fills; read on every create admission.
+    host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
     operations: Operations,
     creates: Mutex<CreateReplays>,
     names: Mutex<HashMap<String, CreateKey>>,
@@ -87,6 +89,7 @@ impl EnvironmentService {
                 pending: HashMap::new(),
                 completed: Cache::new(clients.config.cache_entries),
             }),
+            host_path_policy: clients.host_path_policy.clone(),
             clients,
             names: Mutex::default(),
             #[cfg(test)]
@@ -154,7 +157,18 @@ impl EnvironmentService {
     pub fn metrics(&self) -> String {
         let mut output = self.creation_metrics.render();
         output.push_str(&self.clients.environment_directory_metrics());
+        // Revision of the frame admission currently follows; 0 means no frame has
+        // arrived yet, so the create gate is failing open.
+        output.push_str(&format!(
+            "# TYPE adx_apiserver_host_path_policy_revision gauge\nadx_apiserver_host_path_policy_revision {}\n",
+            self.host_path_policy.revision()
+        ));
         output
+    }
+
+    /// The admission policy cache the Coordinator watch fills.
+    pub fn host_path_policy(&self) -> &crate::host_path_policy::HostPathPolicy {
+        &self.host_path_policy
     }
 
     /// Inspect the caller-visible Environment through the same versioned
@@ -229,6 +243,23 @@ impl EnvironmentService {
                 return Err(Status::invalid_argument(
                     "host_path must be an absolute path without traversal",
                 ));
+            }
+            // Denial precedes the allowlist: a path on the denied set stays denied
+            // even when an allowlist wildcard would otherwise admit it. While no
+            // policy frame has arrived the decision is absent and admission fails
+            // open, so an unsynchronized Coordinator cannot block all creates.
+            if let Some(decision) = self.host_path_policy.decision(path) {
+                if decision.denied {
+                    self.creation_metrics.host_path_denied();
+                    adx_observability::warn!(
+                        host_path = %path,
+                        policy_revision = decision.revision,
+                        "host_path denied by the Coordinator policy"
+                    );
+                    return Err(Status::permission_denied(
+                        "host_path is denied by denied_host_paths",
+                    ));
+                }
             }
             if !self
                 .clients

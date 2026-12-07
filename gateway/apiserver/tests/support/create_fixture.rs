@@ -118,6 +118,12 @@ macro_rules! service_impl {
 }
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
     type WatchNodesStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::NodeDirectory, Status>> + Send>>;
+    type WatchHostPathPolicyStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::HostPathPolicyFrame, Status>> + Send>>;
+    async fn watch_host_path_policy(&self, _: Request<pb::WatchHostPathPolicyRequest>) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+        // Withhold every frame: this fixture exercises create semantics, so
+        // admission stays in its unsynchronized (fail-open) state.
+        Ok(Response::new(Box::pin(futures_util::stream::pending())))
+    }
     async fn watch_nodes(&self, _: Request<pb::WatchNodesRequest>) -> Result<Response<Self::WatchNodesStream>, Status> {
         let node = self.0.entry_node.lock().unwrap().clone().ok_or_else(|| Status::unimplemented("central create fixture"))?;
         Ok(Response::new(Box::pin(futures_util::stream::once(async move {
@@ -203,7 +209,7 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
             failed.resources_held = false;
             failed.failure = Some(Box::new(adx_core::RuntimeFailure {
                 reason: adx_core::RuntimeFailureReason::DeadlineExceeded,
-                message: message.clone(), exit_code: None, probe_failure: None,
+                message: message.clone(), exit_code: None, probe_failure: None, quota: None,
             }.into()));
             let id = failed.spec.as_ref().unwrap().id.clone();
             self.0.owners.lock().unwrap().get_mut(&id).unwrap().record = Some(failed);
@@ -307,7 +313,10 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
     inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
-    retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
+    remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
+    list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
 ]);
 
 #[tonic::async_trait]

@@ -1,7 +1,9 @@
 use crate::{
     clients::Clients,
+    contract,
     environment_service::EnvironmentService,
     errors::ErrorDetail,
+    host_path_lookup::Lookup,
     operations::{snapshot_value, Kind},
 };
 use adx_observability::trace;
@@ -345,6 +347,32 @@ impl Api {
             .unwrap_or("")
             .trim()
             .to_string();
+        if path == "/api/admin/v1/host-path-denylist" {
+            if !caller.administrator {
+                return error_response(
+                    Status::permission_denied("administrator required"),
+                    &request_id,
+                    None,
+                    None,
+                    false,
+                );
+            }
+            let body = match body(request.into_body(), 8192).await {
+                Ok(v) => v,
+                Err(error) => return error_response(error, &request_id, None, None, false),
+            };
+            return match Box::pin(self.host_path_denylist(&method, &query, body, &caller)).await {
+                Ok((status, data)) => {
+                    let mut response = plain(status, data);
+                    response.headers_mut().insert(
+                        "cache-control",
+                        hyper::header::HeaderValue::from_static("no-store"),
+                    );
+                    response
+                }
+                Err(error) => error_response(error, &request_id, None, None, method != "GET"),
+            };
+        }
         if path.starts_with("/api/admin/v1/keys") {
             if !caller.administrator {
                 return error_response(
@@ -472,7 +500,13 @@ impl Api {
         if method == "GET" && path == "/api/environment/v1/capabilities" {
             return plain(
                 200,
-                json!({"capabilities": ["workload-probes-v1", "tunnel-http-timeout-v1"]}),
+                json!({"capabilities": [
+                    "workload-probes-v1",
+                    "tunnel-http-timeout-v1",
+                    "host-path-denylist-v1",
+                    "host-path-lookup-v1",
+                    "workspace-quota-termination-v1",
+                ]}),
             );
         }
         if method == "GET" && path == "/api/environment/v1/resources" {
@@ -543,10 +577,26 @@ impl Api {
             };
         }
         if method == "GET" && path == "/api/instances" {
+            let lookup = match Lookup::from_query(
+                query.get("host_path").map(String::as_str),
+                query.get("match").map(String::as_str),
+            ) {
+                Ok(lookup) => lookup,
+                Err(error) => return error_response(error, &request_id, None, None, false),
+            };
             if let Some(instance_id) = query
                 .get("instance_id")
                 .filter(|value| !value.trim().is_empty())
             {
+                if lookup.is_some() {
+                    return error_response(
+                        Status::invalid_argument("host_path cannot be combined with instance_id"),
+                        &request_id,
+                        None,
+                        None,
+                        false,
+                    );
+                }
                 let owner = match Box::pin(self.clients.owner(instance_id, &caller, false)).await {
                     Err(error) if matches!(error.code(), Code::NotFound | Code::Unavailable) => {
                         Box::pin(self.clients.owner(instance_id, &caller, true)).await
@@ -576,22 +626,31 @@ impl Api {
                     return error_response(error, &request_id, None, None, false);
                 }
             };
-            let after =
-                match instance_page_after(query.get("pageToken").map(String::as_str), &caller) {
-                    Ok(after) => after,
-                    Err(error) => {
-                        return error_response(error, &request_id, None, None, false);
-                    }
-                };
+            let after = match instance_page_after(
+                query.get("pageToken").map(String::as_str),
+                &caller,
+                lookup.as_ref(),
+            ) {
+                Ok(after) => after,
+                Err(error) => {
+                    return error_response(error, &request_id, None, None, false);
+                }
+            };
             return match self
                 .clients
-                .visible_environments(&caller, after.as_deref(), page_size)
+                .filtered_environments(&caller, after.as_deref(), page_size, |record| {
+                    // Deleted records are dropped here instead of by the view:
+                    // a page must never be filled by entries it then omits, or
+                    // a filtered query would answer an empty page with a token.
+                    Ok(record.state != pb::EnvironmentState::Deleted as i32
+                        && lookup.as_ref().is_none_or(|lookup| lookup.matches(record)))
+                })
                 .await
             {
                 Ok(page) => {
                     let mut views = Vec::new();
                     for owner in page.entries {
-                        match instance_view(owner, false) {
+                        match instance_lookup_view(owner, lookup.as_ref(), caller.administrator) {
                             Ok(view) => views.push(view),
                             Err(error) if error.code() == Code::NotFound => (),
                             Err(error) => {
@@ -600,12 +659,14 @@ impl Api {
                         }
                     }
                     let next_page_token = match page.next_after {
-                        Some(after) => match instance_page_token(&after, &caller) {
-                            Ok(token) => token,
-                            Err(error) => {
-                                return error_response(error, &request_id, None, None, false);
+                        Some(after) => {
+                            match instance_page_token(&after, &caller, lookup.as_ref()) {
+                                Ok(token) => token,
+                                Err(error) => {
+                                    return error_response(error, &request_id, None, None, false);
+                                }
                             }
-                        },
+                        }
                         None => String::new(),
                     };
                     plain(200, json!({"items":views,"nextPageToken":next_page_token}))
@@ -986,6 +1047,119 @@ impl Api {
         };
         Ok((200, value))
     }
+    /// Administrator management of the Coordinator-owned denied host path set.
+    /// `path` travels as a query parameter because it contains `/`, and the
+    /// management API answers in the same plain shape as `/api/admin/v1/keys`.
+    async fn host_path_denylist(
+        &self,
+        method: &str,
+        query: &HashMap<String, String>,
+        body: Value,
+        caller: &pb::CallerContext,
+    ) -> Result<(u16, Value), Status> {
+        let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+            self.clients.coordinator().await?,
+        );
+        match method {
+            "POST" => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct Input {
+                    path: String,
+                    #[serde(default)]
+                    reason: String,
+                    #[serde(default)]
+                    comment: String,
+                }
+                let input: Input = serde_json::from_value(body)
+                    .map_err(|_| Status::invalid_argument("invalid denied host path request"))?;
+                contract::validate_denied_host_path(&input.path)?;
+                let result = self
+                    .clients
+                    .rpc(
+                        "apiserver.add_denied_host_path",
+                        client.add_denied_host_path(trace::inject(pb::AddDeniedHostPathRequest {
+                            caller: Some(caller.clone()),
+                            path: input.path.clone(),
+                            reason: input.reason.clone(),
+                            comment: input.comment.clone(),
+                        })),
+                    )
+                    .await?;
+                let entry = result
+                    .entry
+                    .filter(|entry| entry.path == input.path)
+                    .ok_or_else(|| Status::data_loss("invalid denied host path response"))?;
+                adx_observability::info!(
+                    action = "add_denied_host_path",
+                    host_path = %entry.path,
+                    reason = %entry.reason,
+                    comment = %entry.comment,
+                    tenant_id = %caller.tenant_id,
+                    revision = result.revision,
+                    created = result.created,
+                    "denied host path changed"
+                );
+                let status = if result.created { 201 } else { 200 };
+                Ok((
+                    status,
+                    json!({"entry": denied_host_path_value(&entry), "revision": result.revision}),
+                ))
+            }
+            "GET" => {
+                let page = self
+                    .clients
+                    .rpc(
+                        "apiserver.list_denied_host_paths",
+                        client.list_denied_host_paths(trace::inject(
+                            pb::ListDeniedHostPathsRequest {
+                                caller: Some(caller.clone()),
+                            },
+                        )),
+                    )
+                    .await?;
+                if page.entries.iter().any(|entry| entry.path.is_empty()) {
+                    return Err(Status::data_loss("invalid denied host path listing"));
+                }
+                Ok((
+                    200,
+                    json!({
+                        "items": page.entries.iter().map(denied_host_path_value).collect::<Vec<_>>(),
+                        "revision": page.revision,
+                    }),
+                ))
+            }
+            "DELETE" => {
+                let path = query
+                    .get("path")
+                    .filter(|path| !path.trim().is_empty())
+                    .ok_or_else(|| Status::invalid_argument("path is required"))?;
+                contract::validate_denied_host_path(path)?;
+                let result = self
+                    .clients
+                    .rpc(
+                        "apiserver.remove_denied_host_path",
+                        client.remove_denied_host_path(trace::inject(
+                            pb::RemoveDeniedHostPathRequest {
+                                caller: Some(caller.clone()),
+                                path: path.clone(),
+                            },
+                        )),
+                    )
+                    .await?;
+                adx_observability::info!(
+                    action = "remove_denied_host_path",
+                    host_path = %path,
+                    tenant_id = %caller.tenant_id,
+                    revision = result.revision,
+                    removed = result.removed,
+                    "denied host path changed"
+                );
+                Ok((204, Value::Null))
+            }
+            _ => Err(Status::not_found("unknown host path denylist endpoint")),
+        }
+    }
     async fn agent(
         &self,
         request: Request<Incoming>,
@@ -1077,6 +1251,14 @@ fn key_value(key: &pb::TenantKey) -> Value {
         "expiresAtUnixSeconds": key.expires_at_unix_seconds,
     })
 }
+fn denied_host_path_value(entry: &pb::DeniedHostPath) -> Value {
+    json!({
+        "path": entry.path,
+        "reason": entry.reason,
+        "comment": entry.comment,
+        "createdAtUnixMillis": entry.created_at_unix_millis,
+    })
+}
 fn snapshot_kind(query: &HashMap<String, String>) -> Result<Option<pb::SnapshotKind>, Status> {
     match query.get("kind").map(String::as_str) {
         None => Ok(None),
@@ -1106,6 +1288,12 @@ struct InstancePageCursor {
     after: String,
     tenant_id: String,
     administrator: bool,
+    // Absent in cursors minted before host path lookup existed; both sides
+    // compare as `None` for an unfiltered list.
+    #[serde(default)]
+    host_path: Option<String>,
+    #[serde(default)]
+    match_mode: Option<String>,
 }
 
 fn instance_page_size(query: &HashMap<String, String>) -> Result<NonZeroUsize, Status> {
@@ -1120,11 +1308,17 @@ fn instance_page_size(query: &HashMap<String, String>) -> Result<NonZeroUsize, S
         .ok_or_else(|| Status::invalid_argument("invalid instance page size"))
 }
 
-fn instance_page_token(after: &str, caller: &pb::CallerContext) -> Result<String, Status> {
+fn instance_page_token(
+    after: &str,
+    caller: &pb::CallerContext,
+    lookup: Option<&Lookup>,
+) -> Result<String, Status> {
     let cursor = InstancePageCursor {
         after: after.to_owned(),
         tenant_id: caller.tenant_id.clone(),
         administrator: caller.administrator,
+        host_path: lookup.map(|lookup| lookup.host_path.clone()),
+        match_mode: lookup.map(|lookup| lookup.mode.as_str().to_owned()),
     };
     serde_json::to_vec(&cursor)
         .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
@@ -1134,6 +1328,7 @@ fn instance_page_token(after: &str, caller: &pb::CallerContext) -> Result<String
 fn instance_page_after(
     token: Option<&str>,
     caller: &pb::CallerContext,
+    lookup: Option<&Lookup>,
 ) -> Result<Option<String>, Status> {
     let Some(token) = token else {
         return Ok(None);
@@ -1146,9 +1341,13 @@ fn instance_page_after(
         .map_err(|_| Status::invalid_argument("invalid instance page token"))?;
     let cursor: InstancePageCursor = serde_json::from_slice(&bytes)
         .map_err(|_| Status::invalid_argument("invalid instance page token"))?;
+    // A cursor names a position inside one result set. Resuming it under a
+    // different filter would skip matches without any sign to the caller.
     if cursor.after.is_empty()
         || cursor.tenant_id != caller.tenant_id
         || cursor.administrator != caller.administrator
+        || cursor.host_path.as_deref() != lookup.map(|lookup| lookup.host_path.as_str())
+        || cursor.match_mode.as_deref() != lookup.map(|lookup| lookup.mode.as_str())
     {
         return Err(Status::invalid_argument("invalid instance page token"));
     }
@@ -1361,11 +1560,19 @@ pub(crate) fn instance_view(
         .map(adx_core::RuntimeFailure::try_from)
         .transpose()
         .map_err(adx_protocol::status)?;
+    // A quota termination holds the record and its name until an explicit
+    // plain delete; the view derives the gate so callers need not duplicate
+    // the reason match.
+    let recovery_blocked = failure.as_ref().is_some_and(|failure| {
+        record.state == pb::EnvironmentState::Failed as i32
+            && failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded
+    });
     let mut view = json!({
         "id": spec.id,
         "tenant_id": spec.tenant_id,
         "status": state(record.state),
         "failure": failure,
+        "recovery_blocked": recovery_blocked,
         "required_cpu": resource.cpu_millis,
         "required_mem": resource.memory_bytes / 1048576,
         "image": spec.image,
@@ -1394,6 +1601,25 @@ pub(crate) fn instance_view(
             "process": execution.process,
         });
         view["env_vars"] = json!(spec.env);
+    }
+    Ok(view)
+}
+
+/// One host path lookup result: the ordinary list view plus the mounts that
+/// satisfied the query. `matching_mounts` names host-local directories, so it
+/// follows the same boundary as the administrator-only `execution.mounts`: a
+/// tenant learns which of its instances matched, not where they are mounted.
+fn instance_lookup_view(
+    owner: pb::GetEnvironmentResponse,
+    lookup: Option<&Lookup>,
+    administrator: bool,
+) -> Result<Value, Status> {
+    let matching = lookup
+        .filter(|_| administrator)
+        .and_then(|lookup| owner.record.as_ref().map(|record| lookup.view(record)));
+    let mut view = instance_view(owner, false)?;
+    if let Some(matching) = matching {
+        view["matching_mounts"] = matching;
     }
     Ok(view)
 }
@@ -1830,9 +2056,9 @@ mod error_contract_tests {
             tenant_id: "tenant-a".into(),
             ..Default::default()
         };
-        let token = instance_page_token("environment-00100", &tenant).unwrap();
+        let token = instance_page_token("environment-00100", &tenant, None).unwrap();
         assert_eq!(
-            instance_page_after(Some(&token), &tenant)
+            instance_page_after(Some(&token), &tenant, None)
                 .unwrap()
                 .as_deref(),
             Some("environment-00100")
@@ -1843,7 +2069,8 @@ mod error_contract_tests {
                 &pb::CallerContext {
                     tenant_id: "tenant-b".into(),
                     ..Default::default()
-                }
+                },
+                None
             )
             .unwrap_err()
             .code(),
@@ -1851,11 +2078,32 @@ mod error_contract_tests {
         );
         let invalid = "not-base64".to_owned();
         assert_eq!(
-            instance_page_after(Some(&invalid), &tenant)
+            instance_page_after(Some(&invalid), &tenant, None)
                 .unwrap_err()
                 .code(),
             Code::InvalidArgument
         );
+    }
+
+    #[test]
+    fn instance_page_token_is_bound_to_the_filter_it_was_minted_for() {
+        let tenant = pb::CallerContext {
+            tenant_id: "tenant-a".into(),
+            ..Default::default()
+        };
+        let prefix = Lookup::from_query(Some("/mnt/w"), None).unwrap();
+        let exact = Lookup::from_query(Some("/mnt/w"), Some("exact")).unwrap();
+        let other = Lookup::from_query(Some("/mnt/w/a"), None).unwrap();
+        let token = instance_page_token("environment-00100", &tenant, prefix.as_ref()).unwrap();
+        assert!(instance_page_after(Some(&token), &tenant, prefix.as_ref()).is_ok());
+        for reused in [None, exact.as_ref(), other.as_ref()] {
+            assert_eq!(
+                instance_page_after(Some(&token), &tenant, reused)
+                    .unwrap_err()
+                    .code(),
+                Code::InvalidArgument
+            );
+        }
     }
 
     #[test]

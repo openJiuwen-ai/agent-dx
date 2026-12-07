@@ -38,6 +38,10 @@ macro_rules! service_impl {
 
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
     type WatchNodesStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::NodeDirectory, Status>> + Send>>;
+    type WatchHostPathPolicyStream = futures_util::stream::Empty<Result<pb::HostPathPolicyFrame, Status>>;
+    async fn watch_host_path_policy(&self, _: Request<pb::WatchHostPathPolicyRequest>) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     async fn watch_nodes(&self, _: Request<pb::WatchNodesRequest>) -> Result<Response<Self::WatchNodesStream>, Status> {
         Ok(Response::new(Box::pin(futures_util::stream::once(async {
             Ok(pb::NodeDirectory { epoch: 1, valid_for_millis: 5000, nodes: vec![] })
@@ -60,7 +64,10 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     get_environment(GetEnvironmentRequest) -> GetEnvironmentResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
-    retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
+    remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
+    list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
     get_environment_control(GetEnvironmentControlRequest) -> EnvironmentControlRecord,
     batch_get_environment_control(BatchGetEnvironmentControlRequest)

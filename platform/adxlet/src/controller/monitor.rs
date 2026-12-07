@@ -114,7 +114,7 @@ impl Controller {
                                         self.operation_intent(
                                             adx_core::observation::OperationIntent::Idle,
                                         );
-                                        self.delete(false).await?;
+                                        self.delete(false, None).await?;
                                     }
                                     adx_core::lifecycle::IdleAction::Pause => {
                                         let policy = self
@@ -286,6 +286,15 @@ impl Controller {
         cleanup
     }
     pub(super) fn schedule_restart(&mut self) {
+        // A quota termination must never self-recover: the record stays Failed
+        // with its name held until an explicit plain delete clears it.
+        if self.record.failure.as_ref().is_some_and(|failure| {
+            failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded
+        }) {
+            self.record.restart_pending = false;
+            self.restart_after = None;
+            return;
+        }
         self.record.restart_pending = self
             .record
             .spec

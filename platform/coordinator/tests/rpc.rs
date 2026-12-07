@@ -732,6 +732,7 @@ async fn lifecycle_rpc_scenario() {
         assignment: Some(assignment.clone()),
         caller: caller(),
         coordinator_epoch: 0,
+        termination: None,
     };
     bad_delete.caller.as_mut().unwrap().tenant_id = "other".into();
     assert_eq!(
@@ -754,6 +755,7 @@ async fn lifecycle_rpc_scenario() {
                 assignment: Some(stale),
                 caller: caller(),
                 coordinator_epoch: 0,
+                termination: None,
             })
             .await
             .unwrap_err()
@@ -825,6 +827,7 @@ async fn lifecycle_rpc_scenario() {
         assignment: Some(assignment),
         caller: caller(),
         coordinator_epoch: 0,
+        termination: None,
     };
     node_frontend
         .delete_environment(delete.clone())
@@ -875,6 +878,7 @@ async fn lifecycle_rpc_scenario() {
         assignment: Some(second.assignment.try_into().unwrap()),
         caller: caller(),
         coordinator_epoch: 0,
+        termination: None,
     };
     assert!(node_frontend
         .delete_environment(delete.clone())
@@ -928,6 +932,7 @@ async fn lifecycle_rpc_scenario() {
             assignment: record.assignment,
             caller: caller(),
             coordinator_epoch: 0,
+            termination: None,
         })
         .await
         .unwrap();
@@ -1185,6 +1190,7 @@ async fn lifecycle_rpc_scenario() {
                                         failed_revision: None,
                                         node_session_id: "boot-1".into(),
                                         coordinator_epoch: 0,
+                                        termination: None,
                                     })
                                     .await
                                     .unwrap();
@@ -3339,6 +3345,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
             assignment: source.assignment,
             caller: caller(),
             coordinator_epoch: 0,
+            termination: None,
         })
         .await
         .unwrap();
@@ -3448,6 +3455,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
             assignment: created.assignment,
             caller: caller(),
             coordinator_epoch: 0,
+            termination: None,
         })
         .await
         .unwrap();
