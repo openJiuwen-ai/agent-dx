@@ -40,7 +40,10 @@ View lock, together with the revision and history cursor. This constant-size
 capture pins a fixed directory version even while writes continue. Traversal,
 value copying, size accounting and chunk construction run outside the View lock.
 A dedicated snapshot-build mutex shares the finished snapshot among watchers of
-the same version; publishers and control RPCs do not acquire this mutex. Steady
+the same version; publishers and control RPCs do not acquire this mutex. Replacing
+the cached snapshot releases that mutex before handing the old cache reference
+to the blocking pool for disposal; the request does not wait for that cleanup.
+Existing subscribers keep their shared references until they finish. Steady
 changes replace affected shared records and copy only their tree paths, not the
 whole directory. This uses the same persistent collection already used by the
 scheduler.

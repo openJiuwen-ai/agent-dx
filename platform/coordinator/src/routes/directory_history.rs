@@ -178,7 +178,11 @@ pub(super) async fn snapshot(
         cursor,
         revision,
     });
-    *cached = Some(snapshot.clone());
+    let retired = cached.replace(snapshot.clone());
+    drop(cached);
+    if let Some(retired) = retired {
+        let _cleanup = tokio::task::spawn_blocking(move || drop(retired));
+    }
     Ok(snapshot)
 }
 
