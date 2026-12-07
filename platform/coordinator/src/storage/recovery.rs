@@ -146,6 +146,22 @@ pub(crate) fn validate_checkpoint_target(
     Ok(())
 }
 
+/// The target remains paused to ordinary scheduling. Only a planned transfer
+/// carrying the current task and receiver session can use this exception.
+pub(crate) fn scoped_migration_receiver(task: &UpgradeTask, target: &StoredNode) -> bool {
+    task.scoped_registration
+        && !task.source_daemonset_uid.is_empty()
+        && task.phase == "Active"
+        && target.scheduling_paused
+        && target.retirement.is_none()
+        && target.upgrade_pause.as_ref().is_some_and(|pause| {
+            pause.task_id == task.task_id && pause.epoch == task.epoch && !pause.original_paused
+        })
+        && target.session.as_ref().is_some_and(|session| {
+            session.routable && task.drain_target_eligible(&target.node.id, &session.id)
+        })
+}
+
 impl StoredEnvironment {
     pub fn resume_point(&self, now: u64) -> Option<&adx_core::RestorePoint> {
         let record = self.result.as_ref()?;
@@ -413,7 +429,20 @@ impl Session {
                     ));
                 }
             }
-            if !target.node.available
+            let scoped = planned
+                && upgrade.as_ref().is_some_and(|task| {
+                    task.scoped_registration && !task.source_daemonset_uid.is_empty()
+                });
+            let available = if scoped {
+                let committed: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
+                upgrade.as_ref().is_some_and(|task| {
+                    scoped_migration_receiver(task, &committed)
+                        && scoped_migration_receiver(task, &target)
+                })
+            } else {
+                target.node.available
+            };
+            if !available
                 || target.shard_id != replacement.shard_id
                 || target.session.as_ref().is_some_and(|s| !s.routable)
             {

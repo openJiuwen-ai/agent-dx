@@ -625,6 +625,22 @@ impl Coordinator {
         node: &str,
         devices: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<bool> {
+        self.exact_candidate(spec, node, devices, false)
+    }
+
+    /// The upgrade caller must authorize this exact worker and its session.
+    /// The exception is local to this candidate evaluation.
+    pub(crate) fn migration_candidate(&self, spec: &EnvironmentSpec, node: &str) -> Result<bool> {
+        self.exact_candidate(spec, node, &[], true)
+    }
+
+    fn exact_candidate(
+        &self,
+        spec: &EnvironmentSpec,
+        node: &str,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        planned_migration: bool,
+    ) -> Result<bool> {
         if self
             .volume_placement
             .get(&spec.id)
@@ -635,7 +651,7 @@ impl Coordinator {
         let Some(shard) = self.node_shards.get(node) else {
             return Ok(false);
         };
-        self.shards[*shard].local_candidate(spec, node, devices, &self.snapshot)
+        self.shards[*shard].local_candidate(spec, node, devices, &self.snapshot, planned_migration)
     }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.clone()

@@ -87,6 +87,7 @@ struct Backend {
     restored: AtomicUsize,
     inventory_hold_ms: AtomicUsize,
     fail_inventory: AtomicBool,
+    unsupported_checkpoint: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -158,6 +159,11 @@ impl RuntimeDriver for Backend {
         Ok(())
     }
     async fn checkpoint_supported(&self, _: &str) -> Result<()> {
+        if self.unsupported_checkpoint.load(Ordering::SeqCst) {
+            return Err(adx_core::Error::UnsupportedCapability(
+                adx_core::UnsupportedCapability::CheckpointRestore,
+            ));
+        }
         Ok(())
     }
     async fn checkpoint(&self, _: &str, path: &Path, _: Duration) -> Result<()> {
