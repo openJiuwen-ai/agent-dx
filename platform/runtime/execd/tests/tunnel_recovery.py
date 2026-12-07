@@ -7,6 +7,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+from urllib.parse import urljoin
 
 import httpx
 
@@ -26,6 +27,26 @@ async def wait_until(predicate):
         while not await predicate():
             await asyncio.sleep(0.05)
     await asyncio.wait_for(check(), 20)
+
+
+class ObservedTunnelClient(TunnelClient):
+    async def inspect(self):
+        async def snapshot():
+            state = self._resume_state
+            return {
+                "connection": self._ws,
+                "connected": self._connected.is_set(),
+                "states": len(state["response_credits"]),
+                "http_tasks": len(state["http_tasks"]),
+                "inflight": len(state["inflight"]),
+                "unacked": sum(len(value["unacked"]) for value in state["response_credits"].values()),
+                "blocked": sum(
+                    not value["ended"] and value["credits"].empty()
+                    for value in state["response_credits"].values()
+                ),
+            }
+
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(snapshot(), self._loop))
 
 
 async def run(binary, output):
@@ -75,29 +96,11 @@ async def run(binary, output):
             )
             try:
                 await wait_for_runtime(http_port, process)
-                tunnel = TunnelClient(
+                tunnel = ObservedTunnelClient(
                     f"127.0.0.1:{server.sockets[0].getsockname()[1]}", ping_interval=0.5, ping_timeout=2,
                 )
                 if not await asyncio.to_thread(tunnel.start, f"ws://127.0.0.1:{ws_port}", 10):
                     raise RuntimeError("TunnelClient did not connect")
-
-                async def snapshot():
-                    state = tunnel._resume_state
-                    return {
-                        "connection": tunnel._ws,
-                        "connected": tunnel._connected.is_set(),
-                        "states": len(state["response_credits"]),
-                        "http_tasks": len(state["http_tasks"]),
-                        "inflight": len(state["inflight"]),
-                        "unacked": sum(len(value["unacked"]) for value in state["response_credits"].values()),
-                        "blocked": sum(
-                            not value["ended"] and value["credits"].empty()
-                            for value in state["response_credits"].values()
-                        ),
-                    }
-
-                async def inspect():
-                    return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(snapshot(), tunnel._loop))
 
                 async with httpx.AsyncClient(timeout=30, trust_env=False) as downstream:
                     base_url = f"http://127.0.0.1:{http_port}"
@@ -105,7 +108,7 @@ async def run(binary, output):
                     async def consume():
                         checksum = hashlib.sha256()
                         size = 0
-                        async with downstream.stream("GET", base_url + "/stream") as response:
+                        async with downstream.stream("GET", urljoin(base_url, "/stream")) as response:
                             response.raise_for_status()
                             async for chunk in response.aiter_bytes():
                                 checksum.update(chunk)
@@ -116,22 +119,22 @@ async def run(binary, output):
                     tasks = [asyncio.create_task(consume()) for _ in range(2)]
 
                     async def both_blocked():
-                        return (await inspect())["blocked"] == 2
+                        return (await tunnel.inspect())["blocked"] == 2
 
                     await wait_until(both_blocked)
-                    if not (await inspect())["unacked"]:
+                    if not (await tunnel.inspect())["unacked"]:
                         raise AssertionError("test did not retain unacknowledged data before disconnect")
                     for attempt in range(3):
-                        old_connection = (await inspect())["connection"]
+                        old_connection = (await tunnel.inspect())["connection"]
                         tunnel.reconnect()
 
                         async def reconnected(previous=old_connection):
-                            state = await inspect()
+                            state = await tunnel.inspect()
                             return state["connected"] and state["connection"] is not previous
 
                         await wait_until(reconnected)
                         await wait_until(both_blocked)
-                        response = await downstream.get(base_url + "/health")
+                        response = await downstream.get(urljoin(base_url, "/health"))
                         if response.status_code != 200 or response.content != b"ok":
                             raise AssertionError(f"probe failed after reconnect: {response.status_code}")
                         LOG.info(
@@ -153,17 +156,17 @@ async def run(binary, output):
 
                     for _ in range(20):
                         try:
-                            await downstream.get(base_url + "/broken")
+                            await downstream.get(urljoin(base_url, "/broken"))
                         except httpx.RemoteProtocolError:
                             continue
                         raise AssertionError("truncated upstream response unexpectedly succeeded")
 
                     async def cleaned():
-                        state = await inspect()
+                        state = await tunnel.inspect()
                         return state["states"] == state["http_tasks"] == state["inflight"] == 0
 
                     await wait_until(cleaned)
-                    response = await downstream.get(base_url + "/health")
+                    response = await downstream.get(urljoin(base_url, "/health"))
                     if response.status_code != 200:
                         raise AssertionError("request after failed streams did not recover")
                     LOG.info("PASS cleanup: 20 truncated responses, zero response states / HTTP tasks / inflight")

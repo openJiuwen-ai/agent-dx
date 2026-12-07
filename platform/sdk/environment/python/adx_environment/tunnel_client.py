@@ -899,6 +899,11 @@ class TunnelClient:
 
             async def request_content():
                 while True:
+                    # A full queue cannot hold an extra EOF sentinel. The
+                    # retained end flag lets this consumer finish after draining
+                    # the payload, even if the receive task has been replaced.
+                    if request_state["ended"] and request_queue.empty():
+                        return
                     chunk = await request_queue.get()
                     if chunk is None:
                         return
@@ -1351,7 +1356,8 @@ class TunnelClient:
                     request_state["received"] = total
                     if envelope.end_of_body:
                         request_state["ended"] = True
-                        await request_state["queue"].put(None)
+                        with contextlib.suppress(asyncio.QueueFull):
+                            request_state["queue"].put_nowait(None)
                     continue
                 text = message
                 try:
@@ -1453,7 +1459,8 @@ class TunnelClient:
                         remember_terminated(rid)
                         continue
                     request_state["ended"] = True
-                    await request_state["queue"].put(None)
+                    with contextlib.suppress(asyncio.QueueFull):
+                        request_state["queue"].put_nowait(None)
                 elif ftype == "window":
                     rid = frame.get("id", "")
                     received_credits = frame.get("credits")

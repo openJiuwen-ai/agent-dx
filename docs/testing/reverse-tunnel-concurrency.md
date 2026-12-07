@@ -153,3 +153,39 @@ The supplied AKernel incident is not a reproduction against ADX. These checks
 establish ADX defects and their repairs; they do not establish the initial
 disconnect cause in that incident or verify recovery through its production
 Gateway and routing path.
+
+## Independent review and CI follow-up
+
+Review of PR #538 at `e231fe62493837242cde979a64b93b9fb01ad9d9` identified
+one additional upload recovery defect: an EOF marker waiting for room in a full
+request queue could be cancelled after `ended` was recorded. The retained
+upload then had no marker to consume after reconnect. The receive loop now
+records the end without blocking, and the upload consumer finishes after
+draining an ended queue. A regression exercises both JSON and binary end
+markers, complete upload bytes after reconnect, and a single upstream request.
+
+The initial remote CI passed Execd, Platform, Gateway and source-gate UT, but
+failed `corrupt_ready_cache_is_removed_and_refetched` in AFS. That test could
+corrupt the installed file before the worker published its Ready state; a
+subsequent Pending read used verified memory and never examined the corrupted
+file. The test now waits for Ready publication before clearing resident bytes
+and corrupting the file. Linux ARM64 validation passed all 104 external-chunk
+tests and 20 consecutive runs of the failing case. No AFS production behavior
+was changed. Evidence: `out/pr538-ci/afs-linux-tests.log`.
+
+CodeCheck findings in the Python fixtures were addressed by using a WSGI
+upstream, retaining the original request headers for duplicate-header checks,
+using URL joining, and keeping protocol fault injection and observations in
+test-owned client subclasses. Production APIs were not expanded for testing.
+The real two-stream recovery and twenty-truncation acceptance passed again
+after these changes (`out/pr538-ci/process.log`).
+
+The completed follow-up SDK suite passed 650 tests, with 12 skips and 240
+subtests (`out/pr538-ci/python-tests2.log`). Both upload-end branches failed
+against the original PR source (`upload-red2.log`) and passed with the fix.
+Python precheck, Linux Rust format check and documentation checks including
+strict YAML passed (`python-precheck2.log`, `rust-format.log`, `docs-check.log`).
+
+PyPI contained both wheel and sdist for `adx-environment==0.1.0rc20` when checked
+on 2026-12-07; `0.1.0rc21` was not published. The SDK package version is therefore
+updated to `0.1.0rc21`. This PR does not publish the package.
