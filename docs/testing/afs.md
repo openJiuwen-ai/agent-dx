@@ -1391,15 +1391,19 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 有 SDK 且已准备 CANN 运行库时，运行
 `make afs-test ADX_WITH_AFS=1 AFS_WITH_HIXL=1 ADX_CANN_PATH=/opt/ascend/cann`
 构建模块并运行 native bridge 和停机夹具，无需设备。
-对接收槽和导出槽核对这些契约：PCI 节点可用时优先使用 PCI；PCI 节点不可用时，`sched_getaffinity` 读取的是实际分配槽的 owner 线程，且只有非空掩码中的每个允许 CPU 都能确认属于同一个 NUMA 节点时才采用 CPU 回退；没有可信节点、已有非默认策略或无法设置优先策略时沿用原策略。还应核对临时策略在分配及首次触页后恢复，包括分配失败的路径。
+对普通 Host 的接收槽和导出槽核对这些契约：PCI 节点可用时优先使用 PCI；PCI 节点不可用时，`sched_getaffinity` 读取的是实际分配槽的 owner 线程，且只有非空掩码中的每个允许 CPU 都能确认属于同一个 NUMA 节点时才采用 CPU 回退；没有可信节点、已有非默认策略或无法设置优先策略时沿用原策略。还应核对临时策略在分配及首次触页后恢复，包括分配失败的路径。
 
-单卡真机验收时，用 `npu-smi info` 核对所选 NPU 的 PCI 地址，并用对应的 `numa_node` 核对 `AFS_HIXL_NUMA` 的 `source=pci`。核对 `source=worker_cpu` 时，确认 PCI 节点不可用，并检查实际分配槽的 owner 线程（`/proc/<pid>/task/<tid>/status` 的 `Cpus_allowed_list`）允许的全部 CPU 是否同属日志所示节点；无可信节点时预期 `source=unknown node=-1`。另核对 `policy=preferred|inherited`。无需修改 TOML，AFS 也不会自动绑核。
+普通 Host 单卡真机验收时，用 `npu-smi info` 核对所选 NPU 的 PCI 地址，并用对应的 `numa_node` 核对 `AFS_HIXL_NUMA` 的 `source=pci`。核对 `source=worker_cpu` 时，确认 PCI 节点不可用，并检查实际分配槽的 owner 线程（`/proc/<pid>/task/<tid>/status` 的 `Cpus_allowed_list`）允许的全部 CPU 是否同属日志所示节点；无可信节点时预期 `source=unknown node=-1`。另核对 `policy=preferred|inherited`。普通 Host 无需修改 TOML，也不会自动绑核。
 
 日志报告节点来源和首个接收槽的分配策略，不保证实际页落点。另用槽地址对应的 `/proc/<pid>/numa_maps` 核对页数；若 `/dev/davinci_manager` 映射未报告页数且 `move_pages` 查询返回 `-EFAULT`，将实际落点记为未知。
 
 写路径的硬件验收应分别在 HCCS 和 RoCE 双机上执行同一文件的顺序写、短写、追加、读回和 fsync。断链时检查目标槽隔离，Commit 回包丢失时以同一票据确认文件只追加一次。记录两端 SDK、设备型号、实际写入字节和读回摘要。
 
 **A3 FabricMem 双机验证**
+
+ADXL 临时 CPU 亲和的行为以 native bridge fixture 核对：注入 PCI NUMA 拓扑及 owner 线程允许掩码，确认应用的掩码恰好是二者的交集，并覆盖接收和导出两块 slab 的分配、首次清零与注册。检查初始化成功及中途失败均恢复原掩码，恢复失败导致启动失败。缺少拓扑或原掩码、交集为空及设置失败时，检查初始化沿用原亲和；ACL VMM 不进入该临时亲和范围。检查 `AFS_HIXL_NUMA` 的 `source=sdk-managed|acl-vmm`、`cpu_affinity=local|inherited` 和 `pci_node`（PCI 节点未知或 ACL VMM 为 `-1`）。
+
+该亲和行为仍待 A3 真机核查。用 `npu-smi info` 和 sysfs 确认所选 NPU 的 PCI 地址、NUMA 节点及节点 CPU 列表，核对初始化前 owner 线程的 `Cpus_allowed_list`。在交集非空的 ADXL 场景核对 `source=sdk-managed cpu_affinity=local` 及 `pci_node`，并在初始化期间和结束后分别观察 owner 线程的掩码是否收窄及恢复；在交集为空的场景核对 `cpu_affinity=inherited`。`local` 是绑核记录，仅凭 fixture 或该日志不能判定物理页落点或吞吐变化。
 
 在同一 super-pod 的两台 A3 上交换 Home 与访问端，确认双方协商使用 FabricMem，且测试期间无正文传输回退。按文件偏移生成不同数据，校验远端读取内容，并在 Home 独立读回远端写入的数据。停机前确认双方槽位均已排空，停机后确认挂载已卸载、节点进程已退出。
 

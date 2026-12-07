@@ -11,7 +11,7 @@ use afs_protocol::node_data::HixlLane;
 use afs_transport::hixl::EngineInfo;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(super) fn remaining(deadline: Instant) -> afs_error::Result<Duration> {
@@ -24,40 +24,6 @@ pub(super) fn remaining(deadline: Instant) -> afs_error::Result<Duration> {
                 "HIXL read deadline expired",
             )
         })
-}
-
-/// Binds a peer to the least-used lane. The bounded table is best effort: peer
-/// identities churn on restart, so it starts over once `max_keys` is reached.
-pub(super) fn least_used_lane(
-    bindings: &StdMutex<HashMap<String, usize>>,
-    key: &str,
-    lanes: usize,
-    max_keys: usize,
-) -> usize {
-    let lanes = lanes.max(1);
-    if lanes == 1 {
-        return 0;
-    }
-    let mut bindings = bindings
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(lane) = bindings.get(key) {
-        return *lane % lanes;
-    }
-    if bindings.len() >= max_keys {
-        bindings.clear();
-    }
-    let mut counts = vec![0_usize; lanes];
-    for lane in bindings.values() {
-        counts[*lane % lanes] += 1;
-    }
-    let lane = counts
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, count)| **count)
-        .map_or(0, |(index, _)| index);
-    bindings.insert(key.to_owned(), lane);
-    lane
 }
 
 /// One negotiated lane's identity, capacity and endpoint, unique in its reply.
@@ -82,21 +48,19 @@ pub(super) fn lane_is_valid(
         && endpoints.insert(endpoint)
 }
 
-/// Connects every local lane to its negotiated remote lane.
-pub(super) async fn connect_lanes(
+/// Connects only the device lane that owns this grant.
+pub(super) async fn connect_lane(
     native: Arc<dyn TransferRuntime>,
-    lanes: Vec<HixlLane>,
+    index: usize,
+    endpoint: String,
     deadline: Instant,
 ) -> afs_error::Result<()> {
     tokio::task::spawn_blocking(move || {
-        for (index, remote) in lanes.iter().enumerate() {
-            native
-                .lane(index)
-                .ok_or_else(|| protocol_error("HIXL local lane disappeared"))?
-                .connect(&remote.engine_id, deadline)
-                .map_err(runtime_error)?;
-        }
-        Ok(())
+        native
+            .lane(index)
+            .ok_or_else(|| protocol_error("HIXL local lane disappeared"))?
+            .connect(&endpoint, deadline)
+            .map_err(runtime_error)
     })
     .await
     .map_err(|error| afs_error::Error::coded(afs_error::CLIENT_WORKER_FAILED, error.to_string()))?
@@ -108,39 +72,52 @@ pub(super) fn engine_transport_parameters(
     transport_parameters(info).map_err(protocol_error)
 }
 
-/// Remembers which peer generation owns each engine endpoint. Reusing an
-/// endpoint across generations needs a restart, because the native connection
-/// stays. Either every engine is bound or none is.
-pub(super) fn bind_engines<'a>(
+/// A native connection outlives its grant: its endpoint must keep the same owner.
+pub(super) fn bind_engine(
     engines: &mut HashMap<SocketAddr, (String, u64)>,
-    lanes: impl IntoIterator<Item = (&'a str, (String, u64))>,
+    engine_id: &str,
+    identity: (String, u64),
     max_engines: usize,
 ) -> afs_error::Result<()> {
-    let mut fresh = Vec::new();
-    for (engine_id, identity) in lanes {
-        let endpoint = engine_id.parse::<SocketAddr>().map_err(|_| {
-            afs_error::Error::coded(
-                afs_error::CLIENT_PROTOCOL_VIOLATION,
-                "HIXL engine address is invalid",
-            )
-        })?;
-        match engines.get(&endpoint) {
-            Some(previous) if previous != &identity => {
-                return Err(afs_error::Error::coded(
-                    afs_error::NODE_TRANSFER_DRAIN_INCOMPLETE,
-                    "HIXL engine address was reused by a different peer generation",
-                ));
-            }
-            Some(_) => {}
-            None => fresh.push((endpoint, identity)),
+    let endpoint = engine_id
+        .parse::<SocketAddr>()
+        .map_err(|_| protocol_error("HIXL engine address is invalid"))?;
+    if let Some(previous) = engines.get(&endpoint) {
+        if *previous != identity {
+            return Err(afs_error::Error::coded(
+                afs_error::NODE_TRANSFER_DRAIN_INCOMPLETE,
+                "HIXL engine address was reused by a different peer generation",
+            ));
+        }
+    } else {
+        if engines.len() >= max_engines {
+            return Err(afs_error::Error::coded(
+                afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
+                "HIXL native connection budget exhausted",
+            ));
+        }
+        engines.insert(endpoint, identity);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HashSet, HixlLane, lane_is_valid};
+
+    #[test]
+    fn advertised_export_pool_must_fit_supported_slot_bounds() {
+        let mut lane = HixlLane {
+            lane_id: 0,
+            engine_id: "127.0.0.1:7920".to_owned(),
+            engine_generation: 1,
+            window_bytes: 4 * 1024 * 1024,
+            export_slots: 4096,
+        };
+        assert!(lane_is_valid(&lane, 0, &mut HashSet::new()));
+        for invalid in [0, 4097, u32::MAX] {
+            lane.export_slots = invalid;
+            assert!(!lane_is_valid(&lane, 0, &mut HashSet::new()));
         }
     }
-    if engines.len().saturating_add(fresh.len()) > max_engines {
-        return Err(afs_error::Error::coded(
-            afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
-            "HIXL native connection budget exhausted",
-        ));
-    }
-    engines.extend(fresh);
-    Ok(())
 }

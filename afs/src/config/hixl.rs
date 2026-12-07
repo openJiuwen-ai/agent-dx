@@ -5,8 +5,8 @@
 //! filesystems, the data mode and the TLS material.
 
 use super::{
-    AuthMode, DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_SESSIONS_PER_HOME,
-    Role, invalid,
+    AuthMode, DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_WINDOWS_PER_HOME, Role,
+    invalid,
 };
 use crate::node::storage::MAX_TRANSFER_BYTES;
 use afs_error::Result;
@@ -15,7 +15,7 @@ use afs_transport::hixl::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 /// How the peer-side HIXL runtime moves bytes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,9 +31,23 @@ pub enum HixlTransport {
 #[serde(deny_unknown_fields)]
 pub struct HixlDeviceConfig {
     pub device_id: i32,
+    #[serde(default, deserialize_with = "explicit_engine_id")]
     pub engine_id: String,
     /// Optional listener override for classic HIXL; unsupported for FabricMem.
+    /// If unset on a classic lane, the port is derived from its engine port.
     pub device_listen_port: Option<u16>,
+}
+
+fn explicit_engine_id<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<String, D::Error> {
+    let value = String::deserialize(input)?;
+    if value.is_empty() {
+        return Err(serde::de::Error::custom(
+            "engine_id must not be empty when specified",
+        ));
+    }
+    Ok(value)
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -48,14 +62,15 @@ pub enum HixlFabricMemUnfold {
 #[serde(default, deny_unknown_fields)]
 pub struct HixlConfig {
     pub transport: HixlTransport,
-    pub device_id: i32,
-    pub engine_id: String,
-    /// Optional listener override for classic HIXL; unsupported for FabricMem.
-    pub device_listen_port: Option<u16>,
-    pub additional_devices: Vec<HixlDeviceConfig>,
+    /// Local lanes in configured order; an empty list disables the Auto candidate.
+    pub devices: Vec<HixlDeviceConfig>,
+    /// Address reachable by peers when a device does not override its engine ID.
+    pub engine_ip: Option<IpAddr>,
+    /// First engine port; each device adds its local device ID.
+    pub engine_base_port: u16,
     pub window_bytes: usize,
     pub receive_slots: usize,
-    /// Export slots reserved in the lane budget for each configured Home session.
+    /// Export slots per configured session, multiplied per device lane.
     pub export_slots_per_session: usize,
     /// Idle peer control-session reuse limit, 1..=20000 ms. Sources close a
     /// session after 30 s without activity, so a reader never reuses one past
@@ -75,7 +90,7 @@ pub struct HixlConfig {
     /// Total Host window pool budget across all HIXL lanes on this Node.
     pub node_host_pool_budget_bytes: u64,
     /// Target upper bound for one OwnerFs read-ahead window. The negotiated
-    /// capacity is `min(local window_bytes, Home window_bytes) × shared slots`,
+    /// capacity is `min(local window_bytes, Home window_bytes) * shared slots`,
     /// so a smaller Home window shortens prepares below this value. Defaults to
     /// 32 MiB, eight 4 MiB windows, so the next prepare overlaps the current
     /// one; the comparison is recorded in the deployment guide.
@@ -98,9 +113,8 @@ pub struct HixlConfig {
     pub ownerfs_snapshot_reads: bool,
     /// Nodes explicitly trusted to share this runtime's registered HIXL slots.
     pub trusted_peers: Vec<String>,
-    /// Reader control sessions per Home; each admits one window fetch at a
-    /// time. Defaults to 2 so two opens of one Home prepare and transfer at
-    /// once; the measurements are in the deployment guide.
+    /// Total in-flight OwnerFs read and buffered write windows per Home across
+    /// all lanes. Defaults to 8 and sizes each lane's export pool.
     pub ownerfs_sessions_per_home: usize,
     /// Serves read-only opens of small files from directory batches: one Home
     /// prepare packs a run of files of one directory into the export slots.
@@ -110,15 +124,15 @@ pub struct HixlConfig {
     pub ownerfs_batch_max_file_bytes: u64,
 }
 
-/// One read-ahead group: 32 slots of the largest window, enough to cover the
-/// bandwidth-delay product of a faster future link at the default prefetch
-/// depth. The negotiated capacity and the Host slot budget still bound every
-/// deployment.
-const MAX_OWNERFS_HIXL_READ_GROUP_HOST_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_OWNERFS_HIXL_MIN_FILE_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
 /// Maximum number of receive or total export slots on a lane.
 pub(crate) const MAX_OWNERFS_HIXL_SLOTS_PER_POOL: usize =
     afs_transport::hixl::MAX_HOST_SLOTS_PER_POOL;
+
+/// Maximum number of control sessions a Home accepts per peer.
+#[cfg(feature = "ownerfs")]
+pub(crate) const MAX_OWNERFS_HIXL_SESSIONS_PER_HOME: usize = 32;
+
 /// Files up to the OwnerFs OPEN prefetch limit arrive inside the OPEN reply.
 const MIN_OWNERFS_HIXL_BATCH_FILE_BYTES: u64 = 4096 + 1;
 const MAX_OWNERFS_HIXL_BATCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -128,10 +142,9 @@ impl Default for HixlConfig {
         let budget = GroupHostBudget::default();
         Self {
             transport: HixlTransport::Roce,
-            device_id: 0,
-            engine_id: String::new(),
-            device_listen_port: None,
-            additional_devices: Vec::new(),
+            devices: Vec::new(),
+            engine_ip: None,
+            engine_base_port: 20_000,
             window_bytes: afs_transport::hixl::DEFAULT_WINDOW_BYTES,
             receive_slots: afs_transport::hixl::DEFAULT_RECEIVE_SLOTS,
             export_slots_per_session: 32,
@@ -173,7 +186,100 @@ struct HixlDeployment {
 
 impl HixlConfig {
     pub(crate) fn enabled(&self, mode: DataMode, ownerfs: bool) -> bool {
-        mode == DataMode::Hixl || (mode == DataMode::Auto && ownerfs && !self.engine_id.is_empty())
+        mode == DataMode::Hixl || (mode == DataMode::Auto && ownerfs && !self.devices.is_empty())
+    }
+
+    /// Resolve endpoints once so startup, peer negotiation and health use identical values.
+    /// Disabled HIXL may retain lanes whose engine address cannot be inferred.
+    pub(super) fn resolve_endpoints(
+        &mut self,
+        advertised: Option<&str>,
+        grpc_listen: SocketAddr,
+        enabled: bool,
+    ) -> Result<()> {
+        if self.engine_base_port == 0 {
+            return Err(invalid("hixl.engine_base_port must be nonzero"));
+        }
+        for device in &mut self.devices {
+            if device.engine_id.is_empty() {
+                let ip = match (self.engine_ip, advertised) {
+                    (Some(ip), _) => Some(ip),
+                    (None, None) => Some(grpc_listen.ip()),
+                    (None, Some(address)) => address
+                        .parse::<axum::http::Uri>()
+                        .ok()
+                        .filter(|uri| matches!(uri.scheme_str(), Some("http" | "https")))
+                        .and_then(|uri| {
+                            uri.host()?.trim_matches(['[', ']']).parse::<IpAddr>().ok()
+                        }),
+                };
+                let id = u16::try_from(device.device_id)
+                    .map_err(|_| invalid("HIXL device_id must fit an engine port offset"))?;
+                let port = self
+                    .engine_base_port
+                    .checked_add(id)
+                    .ok_or_else(|| invalid("hixl.engine_base_port + device_id exceeds 65535"))?;
+                let ip = match ip {
+                    Some(ip) if !ip.is_unspecified() => ip,
+                    _ if !enabled && self.engine_ip.is_none() => continue,
+                    None => {
+                        return Err(invalid(
+                            "set hixl.engine_ip when advertise_endpoint does not contain a literal IP",
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(invalid(
+                            "set hixl.engine_ip to a reachable address when the node listens on a wildcard",
+                        ));
+                    }
+                };
+                device.engine_id = SocketAddr::new(ip, port).to_string();
+            }
+            if !self.fabric_mem && device.device_listen_port.is_none() {
+                let port = device
+                    .engine_id
+                    .parse::<SocketAddr>()
+                    .map_err(|_| invalid("hixl device engine_id must be an explicit IP:port"))?
+                    .port();
+                const SHIFT: u16 = 10_000;
+                device.device_listen_port = Some(match port.checked_add(SHIFT) {
+                    Some(shifted) => shifted,
+                    None => port - SHIFT,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn checked_host_pool_slots(&self) -> Result<usize> {
+        if !(1..=MAX_OWNERFS_HIXL_WINDOWS_PER_HOME).contains(&self.ownerfs_sessions_per_home) {
+            return Err(invalid(format!(
+                "hixl.ownerfs_sessions_per_home must be 1..={MAX_OWNERFS_HIXL_WINDOWS_PER_HOME}"
+            )));
+        }
+        if !(1..=MAX_OWNERFS_HIXL_SLOTS_PER_POOL).contains(&self.receive_slots) {
+            return Err(invalid(format!(
+                "hixl.receive_slots must be in 1..={MAX_OWNERFS_HIXL_SLOTS_PER_POOL} per lane (got {})",
+                self.receive_slots
+            )));
+        }
+        let export_slots = self
+            .export_slots_per_session
+            .checked_mul(self.ownerfs_sessions_per_home)
+            .filter(|slots| (1..=MAX_OWNERFS_HIXL_SLOTS_PER_POOL).contains(slots))
+            .ok_or_else(|| invalid(format!(
+                "hixl.export_slots_per_session ({}) times ownerfs_sessions_per_home ({}) must be in 1..={MAX_OWNERFS_HIXL_SLOTS_PER_POOL} per lane",
+                self.export_slots_per_session, self.ownerfs_sessions_per_home
+            )))?;
+        if self.transport == HixlTransport::Roce
+            && !self.buffer_pool
+            && self.receive_slots + export_slots > MAX_DIRECT_REGISTRATIONS
+        {
+            return Err(invalid(format!(
+                "HIXL direct Host pool exceeds {MAX_DIRECT_REGISTRATIONS} SDK registrations per lane"
+            )));
+        }
+        Ok(export_slots)
     }
 
     fn validate(&self, role: Role, deployment: HixlDeployment) -> Result<()> {
@@ -202,27 +308,7 @@ impl HixlConfig {
                 "hixl.ownerfs_min_write_bytes must be in 0..={MAX_TRANSFER_BYTES}"
             )));
         }
-        if !(1..=MAX_OWNERFS_HIXL_SESSIONS_PER_HOME).contains(&self.ownerfs_sessions_per_home) {
-            return Err(invalid("hixl.ownerfs_sessions_per_home must be 1..=8"));
-        }
-        let export_slots = self
-            .checked_total_export_slots()
-            .filter(|slots| (1..=MAX_OWNERFS_HIXL_SLOTS_PER_POOL).contains(slots))
-            .ok_or_else(|| invalid(format!(
-                "hixl.export_slots_per_session * ownerfs_sessions_per_home must be in 1..={MAX_OWNERFS_HIXL_SLOTS_PER_POOL} per lane"
-            )))?;
-        let slots = self
-            .receive_slots
-            .checked_add(export_slots)
-            .ok_or_else(|| invalid("hixl total Host slot count overflows"))?;
-        if self.transport == HixlTransport::Roce
-            && !self.buffer_pool
-            && slots > MAX_DIRECT_REGISTRATIONS
-        {
-            return Err(invalid(format!(
-                "HIXL direct Host pool exceeds {MAX_DIRECT_REGISTRATIONS} SDK registrations per lane"
-            )));
-        }
+        let lanes = self.devices.len();
         let buffer_pool_bytes = self
             .buffer_pool_count
             .checked_mul(self.buffer_pool_size_mib)
@@ -230,8 +316,6 @@ impl HixlConfig {
             .and_then(|pools| pools.checked_mul(1024 * 1024));
         if self.window_bytes == 0
             || self.window_bytes > 4 * 1024 * 1024
-            || self.receive_slots == 0
-            || self.receive_slots > MAX_OWNERFS_HIXL_SLOTS_PER_POOL
             || !(1..=20_000).contains(&self.session_idle_ms)
             || self.buffer_pool_count == 0
             || self.buffer_pool_count > 64
@@ -240,14 +324,15 @@ impl HixlConfig {
             || buffer_pool_bytes.is_none_or(|bytes| bytes > 512 * 1024 * 1024)
         {
             return Err(invalid(
-                "HIXL requires nonzero windows up to 4 MiB, 1..=4096 receive slots per lane, 1..=64 HBM buffer-pool count and size, <=512 MiB HBM per lane, and session_idle_ms in 1..=20000",
+                "HIXL requires nonzero windows up to 4 MiB, 1..=64 HBM buffer-pool count and size, <=512 MiB HBM per lane, and session_idle_ms in 1..=20000",
             ));
         }
         let enabled = self.enabled(data_mode, ownerfs);
         self.validate_device_set(enabled)?;
         self.group_host_budget()
-            .validate(&self.runtime_options_per_device())
+            .validate(&self.runtime_options_per_device()?)
             .map_err(|error| invalid(error.to_string()))?;
+
         if !enabled {
             return Ok(());
         }
@@ -259,6 +344,11 @@ impl HixlConfig {
         }
         if data_mode == DataMode::Hixl && !cfg!(feature = "ownerfs") {
             return Err(invalid("HIXL requires an OwnerFs build"));
+        }
+        if self.ownerfs_sessions_per_home < lanes {
+            return Err(invalid(format!(
+                "hixl.ownerfs_sessions_per_home must be at least the configured device count ({lanes}) when HIXL is enabled"
+            )));
         }
         self.validate_ownerfs()?;
         if !mutual_tls || !bound_peers {
@@ -296,12 +386,10 @@ impl HixlConfig {
             || slot_capacity.is_none_or(|capacity| self.ownerfs_read_group_bytes > capacity)
             || !(1..=2).contains(&self.ownerfs_read_group_max_inflight)
             || inflight_bytes.is_none_or(|bytes| self.ownerfs_read_group_host_budget_bytes < bytes)
-            || self.ownerfs_read_group_host_budget_bytes
-                > MAX_OWNERFS_HIXL_READ_GROUP_HOST_BUDGET_BYTES
             || self.ownerfs_min_file_bytes > MAX_OWNERFS_HIXL_MIN_FILE_BYTES
         {
             return Err(invalid(
-                "hixl.ownerfs_read_group_bytes must be a multiple of window_bytes up to 128 MiB and min(receive_slots, export_slots_per_session) windows, ownerfs_read_group_max_inflight must be 1 or 2, ownerfs_read_group_host_budget_bytes must cover every in-flight window up to 4 GiB, and ownerfs_min_file_bytes must be <= 1 TiB",
+                "hixl.ownerfs_read_group_bytes must be a multiple of window_bytes up to 128 MiB and min(receive_slots, export_slots_per_session) windows, ownerfs_read_group_max_inflight must be 1 or 2, ownerfs_read_group_host_budget_bytes must cover every in-flight window, and ownerfs_min_file_bytes must be <= 1 TiB",
             ));
         }
         if !(MIN_OWNERFS_HIXL_BATCH_FILE_BYTES..=MAX_OWNERFS_HIXL_BATCH_FILE_BYTES)
@@ -317,25 +405,22 @@ impl HixlConfig {
     fn validate_device_set(&self, enabled: bool) -> Result<()> {
         const MAX_HIXL_DEVICES: usize = 16;
 
-        let device_count = self.additional_devices.len() + 1;
+        let device_count = self.devices.len();
+        if enabled && device_count == 0 {
+            return Err(invalid(
+                "enabled HIXL requires at least one entry in hixl.devices",
+            ));
+        }
         if device_count > MAX_HIXL_DEVICES {
             return Err(invalid(format!(
-                "hixl supports at most {MAX_HIXL_DEVICES} devices including the primary device"
+                "hixl supports at most {MAX_HIXL_DEVICES} devices"
             )));
         }
         let multiple_devices = device_count > 1;
-        let primary = HixlDeviceConfig {
-            device_id: self.device_id,
-            engine_id: self.engine_id.clone(),
-            device_listen_port: self.device_listen_port,
-        };
         let mut device_ids = HashSet::with_capacity(device_count);
         let mut engine_ids = HashSet::with_capacity(device_count);
         let mut listener_ports = HashSet::with_capacity(device_count);
-        for (index, device) in std::iter::once(&primary)
-            .chain(self.additional_devices.iter())
-            .enumerate()
-        {
+        for (index, device) in self.devices.iter().enumerate() {
             if device.device_id < 0 {
                 return Err(invalid(format!(
                     "hixl device at index {index} must have device_id >= 0"
@@ -358,9 +443,14 @@ impl HixlConfig {
                     "HIXL FabricMem does not support device_listen_port",
                 ));
             }
-            if multiple_devices && !self.fabric_mem && device.device_listen_port.is_none() {
+            let unresolved = !enabled && device.engine_id.is_empty();
+            if !unresolved
+                && multiple_devices
+                && !self.fabric_mem
+                && device.device_listen_port.is_none()
+            {
                 return Err(invalid(
-                    "hixl.device_listen_port must be set for every device in a multi-device config",
+                    "device_listen_port must be set for every device in a multi-device config",
                 ));
             }
             if let Some(port) = device.device_listen_port
@@ -371,13 +461,8 @@ impl HixlConfig {
                 )));
             }
 
-            if device.engine_id.is_empty() {
-                if index == 0 && !enabled && (!self.fabric_mem || !multiple_devices) {
-                    continue;
-                }
-                return Err(invalid(format!(
-                    "hixl device at index {index} engine_id must be an explicit IP:port"
-                )));
+            if unresolved {
+                continue;
             }
             let endpoint: SocketAddr = device.engine_id.parse().map_err(|_| {
                 invalid(format!(
@@ -400,12 +485,15 @@ impl HixlConfig {
                 )));
             }
         }
+        if engine_ids
+            .iter()
+            .any(|engine| listener_ports.contains(&engine.port()))
+        {
+            return Err(invalid(
+                "hixl device_listen_port conflicts with a configured engine port",
+            ));
+        }
         Ok(())
-    }
-
-    fn checked_total_export_slots(&self) -> Option<usize> {
-        self.export_slots_per_session
-            .checked_mul(self.ownerfs_sessions_per_home)
     }
 
     fn fabric_mem_options(&self) -> FabricMemOptions {
@@ -424,6 +512,7 @@ impl HixlConfig {
     fn runtime_options_for_device(
         &self,
         device: &HixlDeviceConfig,
+        export_slots: usize,
     ) -> afs_transport::hixl::RuntimeOptions {
         afs_transport::hixl::RuntimeOptions {
             device_id: device.device_id,
@@ -431,9 +520,7 @@ impl HixlConfig {
             device_listen_port: device.device_listen_port,
             window_bytes: self.window_bytes,
             receive_slots: self.receive_slots,
-            // Resolved config has already checked this product. An unresolved
-            // overflowing value must still fail runtime slot validation.
-            export_slots: self.checked_total_export_slots().unwrap_or(usize::MAX),
+            export_slots,
             transport: match self.transport {
                 HixlTransport::Roce => afs_transport::hixl::ReadTransport::Roce,
                 HixlTransport::Hccs if self.fabric_mem => {
@@ -454,22 +541,16 @@ impl HixlConfig {
         }
     }
 
-    pub fn runtime_options_per_device(&self) -> Vec<afs_transport::hixl::RuntimeOptions> {
-        self.device_configs()
+    /// Builds one runtime configuration per device lane.
+    ///
+    /// Returns an error if the session count or either Host pool slot count is out of range.
+    pub fn runtime_options_per_device(&self) -> Result<Vec<afs_transport::hixl::RuntimeOptions>> {
+        let total = self.checked_host_pool_slots()?;
+        Ok(self
+            .devices
             .iter()
-            .map(|device| self.runtime_options_for_device(device))
-            .collect()
-    }
-
-    pub fn device_configs(&self) -> Vec<HixlDeviceConfig> {
-        let mut devices = Vec::new();
-        devices.push(HixlDeviceConfig {
-            device_id: self.device_id,
-            engine_id: self.engine_id.clone(),
-            device_listen_port: self.device_listen_port,
-        });
-        devices.extend(self.additional_devices.iter().cloned());
-        devices
+            .map(|device| self.runtime_options_for_device(device, total))
+            .collect())
     }
 }
 
@@ -536,7 +617,11 @@ mod hixl_config_tests {
 
     fn ownerfs_config() -> HixlConfig {
         HixlConfig {
-            engine_id: "127.0.0.1:7920".into(),
+            devices: vec![HixlDeviceConfig {
+                device_id: 0,
+                engine_id: "127.0.0.1:7920".into(),
+                device_listen_port: None,
+            }],
             ..Default::default()
         }
     }
@@ -597,7 +682,7 @@ mod hixl_config_tests {
         );
         assert!(config.validate(Role::Meta, ownerfs).is_err());
         let unaddressed = HixlConfig {
-            engine_id: String::new(),
+            devices: vec![],
             ..config
         };
         assert!(
@@ -673,50 +758,107 @@ mod hixl_config_tests {
     }
 
     #[test]
-    fn per_session_export_slots_bound_one_read_group() {
-        let ownerfs = ownerfs_deployment();
-        // 32 MiB windows need eight 4 MiB slots per session.
-        for (sessions, export_slots_per_session, valid) in [
-            (8, 8, true),
-            (8, 7, false),
-            (2, 8, true),
-            (2, 4, false),
-            (0, 8, false),
-            (9, 8, false),
-        ] {
-            let config = HixlConfig {
-                ownerfs_sessions_per_home: sessions,
-                export_slots_per_session,
-                ..ownerfs_config()
-            };
-            assert_eq!(
-                config.validate(Role::Node, ownerfs).is_ok(),
-                valid,
-                "sessions={sessions}, export_slots_per_session={export_slots_per_session}"
-            );
+    fn per_home_window_budget_scales_each_lane_export_pool() {
+        let mut config = valid_multi_device_config();
+        config.export_slots_per_session = 8;
+        for windows in [8, 32, 33, 128] {
+            config.ownerfs_sessions_per_home = windows;
+            config.validate(Role::Node, ownerfs_deployment()).unwrap();
+            let lanes = config.runtime_options_per_device().unwrap();
+            assert_eq!(lanes.len(), 2);
+            assert!(lanes.iter().all(|lane| {
+                lane.export_slots == 8 * windows && lane.receive_slots == config.receive_slots
+            }));
         }
-        assert_eq!(HixlConfig::default().ownerfs_sessions_per_home, 8);
+    }
+
+    #[test]
+    fn host_slot_guard_applies_to_each_pool_after_session_scaling() {
+        let at_limit = HixlConfig {
+            ownerfs_sessions_per_home: 32,
+            export_slots_per_session: 128,
+            receive_slots: 4096,
+            buffer_pool: true,
+            node_host_pool_budget_bytes: 32 * 1024 * 1024 * 1024,
+            ..ownerfs_config()
+        };
+        assert!(at_limit.validate(Role::Node, ownerfs_deployment()).is_ok());
         assert_eq!(
-            HixlConfig::default().ownerfs_read_group_bytes,
-            32 * 1024 * 1024
+            at_limit.runtime_options_per_device().unwrap()[0].export_slots,
+            4096
         );
+        for (config, key) in [
+            (
+                HixlConfig {
+                    receive_slots: 4097,
+                    ..at_limit.clone()
+                },
+                "receive_slots",
+            ),
+            (
+                HixlConfig {
+                    export_slots_per_session: 129,
+                    ..at_limit
+                },
+                "export_slots_per_session",
+            ),
+        ] {
+            let err = config
+                .validate(Role::Node, ownerfs_deployment())
+                .unwrap_err();
+            assert!(err.to_string().contains(key));
+            assert!(config.runtime_options_per_device().is_err());
+        }
+    }
+
+    #[test]
+    fn slot_capacity_and_group_limits_are_independent_of_host_memory_size() {
+        let config = HixlConfig {
+            receive_slots: 256,
+            export_slots_per_session: 32,
+            ownerfs_sessions_per_home: 8,
+            ownerfs_read_group_bytes: 128 * 1024 * 1024,
+            ownerfs_read_group_host_budget_bytes: 8 * 1024 * 1024 * 1024,
+            ..ownerfs_config()
+        };
+        assert!(config.validate(Role::Node, ownerfs_deployment()).is_ok());
+        for invalid in [
+            HixlConfig {
+                export_slots_per_session: 31,
+                ..config.clone()
+            },
+            HixlConfig {
+                export_slots_per_session: 0,
+                ..config.clone()
+            },
+            HixlConfig {
+                ownerfs_sessions_per_home: 0,
+                ..config.clone()
+            },
+        ] {
+            assert!(invalid.validate(Role::Node, ownerfs_deployment()).is_err());
+        }
+        let overflowing = HixlConfig {
+            export_slots_per_session: usize::MAX,
+            ..config
+        };
+        assert!(overflowing.runtime_options_per_device().is_err());
     }
 
     #[test]
     fn eight_lanes_can_use_the_default_host_pools() {
         let config = HixlConfig {
-            device_listen_port: Some(30650),
-            additional_devices: (1..8)
+            devices: (0..8)
                 .map(|id| HixlDeviceConfig {
-                    device_id: id,
+                    device_id: i32::from(id),
                     engine_id: format!("127.0.0.1:{}", 7920 + id),
-                    device_listen_port: Some(30650 + id as u16),
+                    device_listen_port: Some(30650 + id),
                 })
                 .collect(),
             ..ownerfs_config()
         };
-        assert!(config.validate(Role::Node, ownerfs_deployment()).is_ok());
-        assert_eq!(config.runtime_options_per_device().len(), 8);
+        config.validate(Role::Node, ownerfs_deployment()).unwrap();
+        assert_eq!(config.runtime_options_per_device().unwrap().len(), 8);
     }
 
     #[test]
@@ -743,7 +885,7 @@ mod hixl_config_tests {
         assert_eq!(config.ownerfs_batch_max_file_bytes, 4 * 1024 * 1024);
         let parsed: HixlConfig = toml::from_str(
             r#"
-                engine_id = "127.0.0.1:7920"
+                devices = [{ device_id = 0, engine_id = "127.0.0.1:7920" }]
                 ownerfs_read_group_bytes = 33554432
                 ownerfs_read_group_max_inflight = 2
                 ownerfs_batch_read = false
@@ -756,28 +898,43 @@ mod hixl_config_tests {
         assert!(parsed.validate(Role::Node, ownerfs_deployment()).is_ok());
     }
 
+    #[test]
+    fn single_lane_uses_the_same_device_list_as_multiple_lanes() {
+        let file: FileConfig =
+            toml::from_str("[[hixl.devices]]\ndevice_id = 7\nengine_id = '127.0.0.1:7920'")
+                .unwrap();
+        let config = file.hixl.unwrap();
+        assert!(config.validate(Role::Node, ownerfs_deployment()).is_ok());
+        let lanes = config.runtime_options_per_device().unwrap();
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].device_id, 7);
+    }
+
     fn valid_multi_device_config() -> HixlConfig {
         HixlConfig {
-            device_id: 3,
-            engine_id: "127.0.0.1:7920".into(),
-            device_listen_port: Some(17920),
-            additional_devices: vec![HixlDeviceConfig {
-                device_id: 4,
-                engine_id: "127.0.0.1:7921".into(),
-                device_listen_port: Some(17921),
-            }],
+            devices: vec![
+                HixlDeviceConfig {
+                    device_id: 3,
+                    engine_id: "127.0.0.1:7920".into(),
+                    device_listen_port: Some(17920),
+                },
+                HixlDeviceConfig {
+                    device_id: 4,
+                    engine_id: "127.0.0.1:7921".into(),
+                    device_listen_port: Some(17921),
+                },
+            ],
             ..Default::default()
         }
     }
 
     #[test]
-    fn default_off_configuration_keeps_one_device_without_an_engine_address() {
+    fn default_off_configuration_has_no_device_lanes() {
         let config = HixlConfig::default();
 
         assert!(validate_hixl_disabled(&config).is_ok());
-        assert_eq!(config.device_configs().len(), 1);
-        assert_eq!(config.device_configs()[0].engine_id, "");
-        assert_eq!(config.runtime_options_per_device().len(), 1);
+        assert!(config.devices.is_empty());
+        assert!(config.runtime_options_per_device().unwrap().is_empty());
     }
 
     #[test]
@@ -795,32 +952,9 @@ mod hixl_config_tests {
     }
 
     #[test]
-    fn toml_array_tables_deserialize_as_additional_device_lanes() {
-        let file: FileConfig = toml::from_str(
-            r#"
-                [hixl]
-                device_id = 3
-                engine_id = "127.0.0.1:7920"
-                device_listen_port = 17920
-
-                [[hixl.additional_devices]]
-                device_id = 4
-                engine_id = "127.0.0.1:7921"
-                device_listen_port = 17921
-            "#,
-        )
-        .unwrap();
-        let config = file.hixl.unwrap();
-
-        assert!(validate_hixl_disabled(&config).is_ok());
-        assert_eq!(config.device_configs().len(), 2);
-        assert_eq!(config.device_configs()[1].device_id, 4);
-    }
-
-    #[test]
-    fn device_options_keep_primary_first_and_copy_shared_runtime_budgets() {
+    fn device_options_keep_configured_order_and_copy_shared_runtime_budgets() {
         let config = valid_multi_device_config();
-        let options = config.runtime_options_per_device();
+        let options = config.runtime_options_per_device().unwrap();
 
         assert_eq!(options.len(), 2);
         assert_eq!(options[0].device_id, 3);
@@ -842,13 +976,13 @@ mod hixl_config_tests {
         type DeviceChange = fn(&mut HixlConfig);
         let cases: [(&str, DeviceChange); 3] = [
             ("device_id", |config| {
-                config.additional_devices[0].device_id = config.device_id;
+                config.devices[1].device_id = config.devices[0].device_id;
             }),
             ("engine_id", |config| {
-                config.additional_devices[0].engine_id = config.engine_id.clone();
+                config.devices[1].engine_id = config.devices[0].engine_id.clone();
             }),
             ("device_listen_port", |config| {
-                config.additional_devices[0].device_listen_port = config.device_listen_port;
+                config.devices[1].device_listen_port = config.devices[0].device_listen_port;
             }),
         ];
         for (field, change) in cases {
@@ -862,29 +996,29 @@ mod hixl_config_tests {
     }
 
     #[test]
-    fn multi_device_set_requires_explicit_nonzero_listener_ports() {
-        for (primary, extra) in [
+    fn resolved_multi_device_set_requires_nonzero_listener_ports() {
+        for (first, second) in [
             (None, Some(17921)),
             (Some(17920), None),
             (Some(17920), Some(0)),
         ] {
             let mut config = valid_multi_device_config();
-            config.device_listen_port = primary;
-            config.additional_devices[0].device_listen_port = extra;
+            config.devices[0].device_listen_port = first;
+            config.devices[1].device_listen_port = second;
             assert!(
                 validate_hixl_disabled(&config).is_err(),
-                "listener ports: primary={primary:?}, extra={extra:?}"
+                "listener ports: first={first:?}, second={second:?}"
             );
         }
     }
 
     #[test]
-    fn device_set_is_limited_to_sixteen_devices_including_primary() {
+    fn device_set_is_limited_to_sixteen_devices() {
         let mut config = valid_multi_device_config();
-        config.node_host_pool_budget_bytes = 32 * 1024 * 1024 * 1024;
-        let primary_device_id = config.device_id;
-        config.additional_devices = (0..16)
-            .filter(|device_id| *device_id != primary_device_id)
+        config.receive_slots = 8;
+        config.export_slots_per_session = 4;
+        config.window_bytes = 4 * 1024 * 1024;
+        config.devices = (0..16)
             .map(|device_id| HixlDeviceConfig {
                 device_id,
                 engine_id: format!("127.0.0.1:{}", 8000 + device_id),
@@ -893,7 +1027,7 @@ mod hixl_config_tests {
             .collect();
         assert!(validate_hixl_disabled(&config).is_ok());
 
-        config.additional_devices.push(HixlDeviceConfig {
+        config.devices.push(HixlDeviceConfig {
             device_id: 16,
             engine_id: "127.0.0.1:8016".into(),
             device_listen_port: Some(18016),
@@ -903,16 +1037,31 @@ mod hixl_config_tests {
     }
 
     #[test]
+    fn off_configuration_accepts_an_unresolved_engine_address() {
+        let config: HixlConfig = toml::from_str("devices = [{ device_id = 0 }]").unwrap();
+        assert!(config.devices[0].engine_id.is_empty());
+        validate_hixl_disabled(&config).unwrap();
+    }
+
+    #[test]
+    fn explicitly_empty_engine_address_is_rejected_by_toml() {
+        let error = toml::from_str::<HixlConfig>("devices = [{ device_id = 0, engine_id = '' }]")
+            .unwrap_err();
+        assert!(error.to_string().contains("engine_id must not be empty"));
+    }
+
+    #[test]
     fn off_configuration_still_rejects_invalid_nonempty_engine_addresses() {
-        for address in ["not-an-ip-port", "224.0.0.1:7920", "127.0.0.1:0"] {
-            let config = HixlConfig {
-                engine_id: address.into(),
-                ..Default::default()
-            };
-            assert!(
-                validate_hixl_disabled(&config).is_err(),
-                "off mode must still reject {address}"
-            );
+        for (address, expected) in [
+            ("not-an-ip-port", "explicit IP:port"),
+            ("0.0.0.0:7920", "non-zero unicast IP:port"),
+            ("224.0.0.1:7920", "non-zero unicast IP:port"),
+            ("127.0.0.1:0", "non-zero unicast IP:port"),
+        ] {
+            let mut config = ownerfs_config();
+            config.devices[0].engine_id = address.into();
+            let error = validate_hixl_disabled(&config).unwrap_err();
+            assert!(error.message().contains(expected), "{address}: {error}");
         }
     }
 }
