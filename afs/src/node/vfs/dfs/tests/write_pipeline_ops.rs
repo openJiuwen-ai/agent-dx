@@ -564,15 +564,21 @@ fn p2_w2_unknown_request_keeps_original_identity_and_body_until_exact_retry() {
         "a real frozen read holder must keep its allocation live after publish"
     );
     drop(owner);
+    // The pipeline can release the last frozen-body allocation on a worker
+    // thread. Wait for the budget change before asserting the final state;
+    // a direct snapshot races with that release under CI load.
+    let pipeline = fs.write_resources.pipeline.as_ref().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut budget = pipeline.budget.snapshot();
+    while budget.live_bytes != 0 && Instant::now() < deadline {
+        budget = pipeline.budget.wait_for_change(
+            budget.epoch,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
     assert_eq!(
-        fs.write_resources
-            .pipeline
-            .as_ref()
-            .unwrap()
-            .budget
-            .snapshot()
-            .live_bytes,
-        0
+        budget.live_bytes, 0,
+        "dropped frozen read holder did not release its allocation"
     );
     fs.release(&context(), file.handle).unwrap();
 }
