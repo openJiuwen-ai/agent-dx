@@ -17,6 +17,7 @@ adx-protocol = { path = "../../platform/crates/protocol" }
 http = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
+rustls-webpki = { version = "0.103", default-features = false, features = ["std", "ring"] }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["net", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
