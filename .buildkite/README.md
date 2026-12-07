@@ -156,6 +156,10 @@ branches or merge protection. Existing trigger callers that explicitly pass
 `ADX_WITH_AFS=0` still opt out and must be reviewed separately.
 AFS durability regressions require `strace` and child-process tracing in the
 public Rust build image; the image verifier checks this before compilation.
+The CodeArts AFS UT task probes child-process tracing before running tests. If
+the container forbids ptrace, it logs and excludes the four OwnerFs syscall
+trace/injection cases; Buildkite continues to run those cases with tracing
+required. The remaining AFS tests still run and report their actual failures.
 ARM uses the existing Kubernetes agent pool tagged
 `os=linux, arch=arm64, linux_arch=arm64`. Job Pods select native ARM64 nodes
 and run the digest-pinned ARM builder directly. The cluster's `swr-pull-secret`
