@@ -37,6 +37,7 @@ from typing import Any, Dict, Iterable, Optional
 import httpx
 
 from ._http_pool import acquire_shared_http_client
+from ._file_stream import FileStream
 from .types import ADX_GET_DEFAULT_TIMEOUT, ConnectionConfig
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,20 @@ class EnvironmentError(RuntimeError):
         self.scheduling_failure = scheduling_failure
         self.probe_failure = probe_failure
         self.first_error = first_error
+
+
+class _IncompleteDownloadResponse(EnvironmentError):
+    """A complete HTTP response ended before the expected file bytes arrived."""
+
+
+def _checked_upload_offset(payload: object, minimum: int, maximum: int, environment_id: str, upload_id: str) -> int:
+    offset = payload.get("offset") if isinstance(payload, dict) else None
+    if isinstance(offset, bool) or not isinstance(offset, int) or not minimum <= offset <= maximum:
+        raise EnvironmentError(
+            f"invalid upload offset, expected an integer in [{minimum}, {maximum}]",
+            code="INVALID_UPLOAD_RESPONSE", outcome="unknown", environment_id=environment_id, operation_id=upload_id,
+        )
+    return offset
 
 
 class EnvironmentNotFound(EnvironmentError):
@@ -139,8 +154,18 @@ class EnvironmentHTTPError(EnvironmentError):
         )
         self.status_code = status_code
         self.payload = payload
+        raw_code = payload.get("error_code")
+        if self.code is None and isinstance(raw_code, str):
+            self.code = raw_code
+            if payload.get("retry") in ("never", "after_backoff", "same_operation"):
+                self.retry = self.retry or payload["retry"]
+            if payload.get("outcome") in ("not_started", "terminal", "unknown"):
+                self.outcome = self.outcome or payload["outcome"]
         raw_detail = payload.get("error")
         detail = raw_detail if isinstance(raw_detail, dict) else {}
+        self.stage = detail.get("stage") if isinstance(detail.get("stage"), str) else None
+        filesystem = detail.get("filesystem", payload.get("filesystem"))
+        self.filesystem = filesystem if isinstance(filesystem, dict) else None
         self.sandbox_ids = tuple(detail.get("sandbox_ids") or ())
         self.template_ids = tuple(detail.get("template_ids") or ())
 
@@ -154,9 +179,9 @@ class _InvokeResult(dict):
 
 
 class _RetryableHTTPStatus(EnvironmentHTTPError):
-    """Transient gateway response whose create/delete outcome may be unknown."""
+    """Transient gateway response eligible for an operation's bounded retries."""
 
-    def __init__(self, error: EnvironmentHTTPError):
+    def __init__(self, error: EnvironmentHTTPError, *, retry_after: float = 0.0):
         super().__init__(
             error.status_code,
             error.payload,
@@ -172,6 +197,7 @@ class _RetryableHTTPStatus(EnvironmentHTTPError):
             request_forwarded=error.request_forwarded,
             first_error=error.first_error,
         )
+        self.retry_after = retry_after
 
 
 class _CreateOutcomeUnknown(EnvironmentError):
@@ -191,6 +217,7 @@ _DIRECT_UNKNOWN_OUTCOME_ERRORS = (
     httpx.WriteTimeout,
 )
 _DIRECT_RETRY_BACKOFF_SECONDS = 0.1
+_DOWNLOAD_RETRY_MAX_DELAY_SECONDS = 30.0
 _DIRECT_POOL_TIMEOUT_SECONDS = 2.0
 _RELAY_CONNECT_TIMEOUT = "RELAY_CONNECT_TIMEOUT"
 # A single missing route is commonly a transient publication race. Keep trying
@@ -993,7 +1020,8 @@ class EnvironmentClient:
                     first_error=first_error or exc,
                 ) from exc
             else:
-                error = self._http_error(resp, request_id=request_id) if resp.status_code >= 400 else None
+                error = (self._http_error(resp, request_id=request_id, environment_id=environment_id)
+                         if resp.status_code >= 400 else None)
                 if resp.status_code == 404 and error is not None and error.code != _RELAY_CONNECT_TIMEOUT:
                     if error.payload.get("error_code"):
                         # EXECD uses 404 for an operation-level missing command.
@@ -1180,14 +1208,14 @@ class EnvironmentClient:
                 and detail.get("requestForwarded") is False and detail.get("requestId") == request_id)
 
     @staticmethod
-    def _resume_retry_delay(response: httpx.Response) -> float:
+    def _resume_retry_delay(response: httpx.Response, *, limit: Optional[float] = 30.0) -> float:
         try:
             seconds = float(response.headers.get("Retry-After", "1"))
         except ValueError:
             seconds = 1.0
         if not math.isfinite(seconds) or seconds < 0:
             seconds = 1.0
-        return min(seconds, 30.0)
+        return seconds if limit is None else min(seconds, limit)
 
     @contextmanager
     def _data_response(
@@ -1196,15 +1224,20 @@ class EnvironmentClient:
         url: str,
         timeout: Optional[float],
         *,
+        environment_id: str,
         stream=False,
         deadline: Optional[float] = None,
         read_idle_timeout: Optional[float] = None,
+        retry_download_status: bool = False,
+        stream_control: Optional[FileStream] = None,
         **kwargs,
     ):
         """Retry only an authoritative not-forwarded reply, with a replayable body.
 
         Generic file transport failures keep the file API's existing recovery
         behavior. An iterator cannot be replayed after HTTPX has consumed it.
+        Regular-file GETs can delegate transient statuses to their existing
+        outer retry budget, including its shared deadline and Range offset.
         """
         logical = ADX_GET_DEFAULT_TIMEOUT if timeout is None else timeout
         if isinstance(logical, bool) or not isinstance(logical, (int, float)) or not math.isfinite(logical):
@@ -1224,6 +1257,8 @@ class EnvironmentClient:
                 pass
         attempt_limit = self._connection.request_max_attempts
         for attempt in range(attempt_limit):
+            if stream_control is not None and stream_control.closed:
+                raise RuntimeError("file stream is closed")
             if rewind is not None:
                 content.seek(rewind)
             if deadline is None:
@@ -1232,7 +1267,7 @@ class EnvironmentClient:
                 if read_idle_timeout is not None:
                     transport_timeout = httpx.Timeout(transport_timeout, read=read_idle_timeout)
             else:
-                remaining = self._download_remaining(deadline)
+                remaining = self.download_remaining(deadline)
                 processing_deadline = deadline
                 read_timeout = remaining if read_idle_timeout is None else min(remaining, read_idle_timeout)
                 transport_timeout = httpx.Timeout(remaining, read=read_timeout)
@@ -1240,9 +1275,13 @@ class EnvironmentClient:
             context = (self._http.stream(method, url, timeout=transport_timeout, headers=attempt_headers, **kwargs)
                        if stream else nullcontext(getattr(self._http, method.lower())(
                            url, timeout=transport_timeout, headers=attempt_headers, **kwargs)))
-            with context as response:
+            with context as response, (
+                stream_control.track_response(response) if stream_control is not None else nullcontext()
+            ):
+                if stream_control is not None and stream_control.closed:
+                    raise RuntimeError("file stream is closed")
                 if deadline is not None:
-                    self._download_remaining(deadline)
+                    self.download_remaining(deadline)
                 if response.status_code < 400:
                     yield response
                     return
@@ -1250,16 +1289,30 @@ class EnvironmentClient:
                     if deadline is None or response.is_stream_consumed:
                         response.read()
                     else:
-                        content = b"".join(self._download_chunks(response.iter_raw(), deadline))
+                        content = b"".join(self.download_chunks(response.iter_raw(), deadline))
                         response = httpx.Response(response.status_code, headers=response.headers, content=content)
-                error = self._http_error(response, request_id=request_id)
-                if not self._is_resuming(response, error, request_id) or not replayable or attempt + 1 == attempt_limit:
+                error = self._http_error(response, request_id=request_id, environment_id=environment_id)
+                resuming = self._is_resuming(response, error, request_id)
+                retryable_download = retry_download_status and method == "GET" and not resuming
+                retryable_error = (
+                    response.status_code in _RETRYABLE_GATEWAY_STATUS_CODES
+                    and error.retry != "never" and error.outcome != "terminal"
+                )
+                if retryable_download and retryable_error:
+                    retry_after = (
+                        self._resume_retry_delay(response, limit=None) if "Retry-After" in response.headers else 0.0
+                    )
+                    raise _RetryableHTTPStatus(error, retry_after=retry_after)
+                if not resuming or not replayable or attempt + 1 == attempt_limit:
                     raise error
                 delay = self._resume_retry_delay(response) + random.uniform(0, 0.1)
             response.close()
-            if deadline is not None and delay >= self._download_remaining(deadline):
+            if deadline is not None and delay >= self.download_remaining(deadline):
                 raise EnvironmentError("direct download budget exhausted before retry", code="DOWNLOAD_TIMEOUT")
-            time.sleep(delay)
+            if stream_control is None:
+                time.sleep(delay)
+            else:
+                stream_control.wait(delay)
 
     @staticmethod
     def _processing_headers(deadline: Optional[float]) -> Dict[str, str]:
@@ -1275,22 +1328,24 @@ class EnvironmentClient:
         return max(0.0, deadline - time.monotonic())
 
     @staticmethod
-    def _download_remaining(deadline: float) -> float:
+    def download_remaining(deadline: float) -> float:
+        """Return the remaining budget shared by file reads and downloads."""
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise EnvironmentError("direct download budget exhausted", code="DOWNLOAD_TIMEOUT")
         return remaining
 
     @classmethod
-    def _download_chunks(cls, chunks: Iterable[bytes], deadline: Optional[float]) -> Iterable[bytes]:
+    def download_chunks(cls, chunks: Iterable[bytes], deadline: Optional[float]) -> Iterable[bytes]:
+        """Enforce the download deadline before and after each source read."""
         if deadline is None:
             yield from chunks
             return
         source = iter(chunks)
         while True:
-            cls._download_remaining(deadline)
+            cls.download_remaining(deadline)
             chunk = next(source, None)
-            cls._download_remaining(deadline)
+            cls.download_remaining(deadline)
             if chunk is None:
                 return
             yield chunk
@@ -1327,38 +1382,38 @@ class EnvironmentClient:
     ) -> Dict[str, Any]:
         """Upload a file via resumable /direct chunks and atomic commit."""
         total = os.path.getsize(local_path)
+        if total == 0:
+            return self.upload_bytes_direct(environment_id, b"", remote_path, rpc_timeout)
         upload_id = self._new_request_id("upload")
-        offset = self._upload_status(environment_id, remote_path, upload_id, rpc_timeout)
+        offset = self._upload_status(environment_id, remote_path, upload_id, rpc_timeout, minimum=0, maximum=0)
+        attempts = 0
         with open(local_path, "rb") as f:
             while offset < total:
                 f.seek(offset)
                 chunk = f.read(min(self._resume_chunk_size, total - offset))
                 if not chunk:
-                    break
+                    raise EnvironmentError("local upload source ended before its declared size")
+                end = offset + len(chunk)
+                try:
+                    result = self._upload_direct(
+                        environment_id, chunk, remote_path, rpc_timeout,
+                        content_len=len(chunk), extra_params={
+                            "uploadId": upload_id, "offset": str(offset), "totalSize": str(total),
+                        },
+                    )
+                except EnvironmentError as error:
+                    if error.retry == "never" or error.outcome == "terminal" or attempts >= self._resume_max_retries:
+                        raise error
+                    attempts += 1
+                    # Re-read from the acknowledged offset even if only part of
+                    # the chunk was written before its response was lost.
+                    offset = self._upload_status(
+                        environment_id, remote_path, upload_id, rpc_timeout, minimum=offset, maximum=end,
+                    )
+                    continue
+                offset = _checked_upload_offset(result, end, end, environment_id, upload_id)
                 attempts = 0
-                while True:
-                    try:
-                        result = self._upload_direct(
-                            environment_id,
-                            chunk,
-                            remote_path,
-                            rpc_timeout,
-                            upload_type="file",
-                            content_len=len(chunk),
-                            extra_params={
-                                "uploadId": upload_id,
-                                "offset": str(offset),
-                                "totalSize": str(total),
-                            },
-                        )
-                        offset = int(result.get("offset", offset + len(chunk)))
-                        break
-                    except EnvironmentError:
-                        attempts += 1
-                        if attempts > self._resume_max_retries:
-                            raise
-                        offset = self._upload_status(environment_id, remote_path, upload_id, rpc_timeout)
-            return self._upload_commit(environment_id, remote_path, upload_id, total, rpc_timeout)
+        return self._upload_commit(environment_id, remote_path, upload_id, total, rpc_timeout)
 
     def _upload_status(
         self,
@@ -1366,21 +1421,32 @@ class EnvironmentClient:
         remote_path: str,
         upload_id: str,
         rpc_timeout: Optional[float],
+        *,
+        minimum: int,
+        maximum: int,
     ) -> int:
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/upload/status"
+        request_id = self._new_request_id("upload-status")
         try:
-            with self._data_response("GET", url, rpc_timeout,
+            with self._data_response(
+                "GET", url, rpc_timeout, environment_id=environment_id,
                 params={"path": remote_path, "uploadId": upload_id},
-
+                headers={"X-ADX-Request-ID": request_id},
             ) as resp:
                 pass
         except httpx.RequestError as e:
-            raise EnvironmentError(f"direct upload status {environment_id} failed: {e}") from e
+            raise EnvironmentError(
+                f"direct upload status {environment_id} failed: {e}", environment_id=environment_id,
+                operation_id=upload_id, request_id=request_id,
+            ) from e
         try:
-            parsed = resp.json()
+            payload = resp.json()
         except ValueError as e:
-            raise EnvironmentError("direct upload status returned non-JSON body") from e
-        return int(parsed.get("offset", 0))
+            raise EnvironmentError(
+                "direct upload status returned non-JSON body", code="INVALID_UPLOAD_RESPONSE", outcome="unknown",
+                environment_id=environment_id, operation_id=upload_id, request_id=request_id,
+            ) from e
+        return _checked_upload_offset(payload, minimum, maximum, environment_id, upload_id)
 
     def _upload_commit(
         self,
@@ -1393,7 +1459,7 @@ class EnvironmentClient:
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/upload/commit"
         request_id = self._new_request_id("upload-commit")
         try:
-            with self._data_response("POST", url, rpc_timeout,
+            with self._data_response("POST", url, rpc_timeout, environment_id=environment_id,
                 params={
                     "path": remote_path,
                     "uploadId": upload_id,
@@ -1403,11 +1469,17 @@ class EnvironmentClient:
             ) as resp:
                 pass
         except httpx.RequestError as e:
-            raise EnvironmentError(f"direct upload commit {environment_id} failed: {e}") from e
+            raise EnvironmentError(
+                f"direct upload commit {environment_id} failed: {e}", code="OUTCOME_UNKNOWN",
+                outcome="unknown", request_id=request_id, environment_id=environment_id,
+            ) from e
         try:
             parsed = resp.json()
         except ValueError as e:
-            raise EnvironmentError("direct upload commit returned non-JSON body") from e
+            raise EnvironmentError(
+                "direct upload commit returned non-JSON body", code="OUTCOME_UNKNOWN",
+                outcome="unknown", request_id=request_id, environment_id=environment_id,
+            ) from e
         if not isinstance(parsed, dict):
             parsed = {"value": parsed}
         return parsed
@@ -1453,25 +1525,32 @@ class EnvironmentClient:
     ) -> Dict[str, Any]:
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/upload"
         content_type = "application/x-tar" if upload_type == "tar" else "application/octet-stream"
-        headers = {"Content-Type": content_type}
+        request_id = self._new_request_id("data")
+        headers = {"Content-Type": content_type, "X-ADX-Request-ID": request_id}
         if content_len is not None:
             headers["Content-Length"] = str(content_len)
         try:
             params = {"path": remote_path, "type": upload_type}
             if extra_params:
                 params.update(extra_params)
-            with self._data_response("POST", url, rpc_timeout,
+            with self._data_response("POST", url, rpc_timeout, environment_id=environment_id,
                 params=params,
                 content=content,
                 headers=headers,
             ) as resp:
                 pass
         except httpx.RequestError as e:
-            raise EnvironmentError(f"direct upload {environment_id} failed: {e}") from e
+            raise EnvironmentError(
+                f"direct upload {environment_id} failed: {e}", code="OUTCOME_UNKNOWN",
+                outcome="unknown", environment_id=environment_id, request_id=request_id,
+            ) from e
         try:
             parsed = resp.json()
         except ValueError as e:
-            raise EnvironmentError(f"direct upload {environment_id} returned non-JSON body") from e
+            raise EnvironmentError(
+                f"direct upload {environment_id} returned non-JSON body", code="OUTCOME_UNKNOWN",
+                outcome="unknown", environment_id=environment_id, request_id=request_id,
+            ) from e
         if not isinstance(parsed, dict):
             parsed = {"value": parsed}
         return parsed
@@ -1486,7 +1565,12 @@ class EnvironmentClient:
         download_type: str = "file",
         expected_size: Optional[int] = None,
     ) -> None:
-        """Download a file/tar over the required /direct binary data path."""
+        """Download a file/tar over the required /direct binary data path.
+
+        Regular files retry interrupted or short responses and transient gateway
+        statuses within the original download budget and resume limit, publishing
+        only a validated result.
+        """
         if download_type == "file":
             self._download_file_resumable(
                 environment_id, remote_path, local_path, rpc_timeout, expected_size=expected_size,
@@ -1495,12 +1579,28 @@ class EnvironmentClient:
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/download"
         try:
             with self._data_response(
-                "GET", url, rpc_timeout, stream=True,
+                "GET", url, rpc_timeout, environment_id=environment_id, stream=True,
                 params={"path": remote_path, "type": download_type},
             ) as resp:
                 self._write_stream_to_file(resp, local_path, append=False)
         except httpx.RequestError as e:
             raise EnvironmentError(f"direct download {environment_id} failed: {e}") from e
+
+    @staticmethod
+    def download_settings(rpc_timeout: Optional[float]) -> tuple[float, float, Optional[float]]:
+        """Resolve total and idle budgets when file consumption starts."""
+        total_timeout = rpc_timeout
+        if total_timeout is None:
+            total_timeout = float(os.environ.get("ADX_DIRECT_DOWNLOAD_TIMEOUT", "300"))
+        idle_timeout = float(os.environ.get("ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT", "30"))
+        if isinstance(total_timeout, bool) or not isinstance(total_timeout, (int, float)):
+            raise ValueError("direct download timeout must be numeric")
+        if not math.isfinite(total_timeout) or total_timeout == 0 or total_timeout > 86400:
+            raise ValueError("direct download timeout must be finite, nonzero and at most 86400 seconds")
+        if not 0 < idle_timeout <= 86400:
+            raise ValueError("ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT must be positive and at most 86400 seconds")
+        deadline = None if total_timeout < 0 else time.monotonic() + total_timeout
+        return total_timeout, idle_timeout, deadline
 
     def _download_file_resumable(
         self,
@@ -1513,23 +1613,14 @@ class EnvironmentClient:
     ) -> None:
         if expected_size is not None and (type(expected_size) is not int or expected_size < 0):
             raise ValueError("expected file size must be a non-negative integer")
-        total_timeout = rpc_timeout
-        if total_timeout is None:
-            total_timeout = float(os.environ.get("ADX_DIRECT_DOWNLOAD_TIMEOUT", "300"))
-        idle_timeout = float(os.environ.get("ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT", "30"))
-        if isinstance(total_timeout, bool) or not isinstance(total_timeout, (int, float)):
-            raise ValueError("direct download timeout must be numeric")
-        if not math.isfinite(total_timeout) or total_timeout == 0 or total_timeout > 86400:
-            raise ValueError("direct download timeout must be finite, nonzero and at most 86400 seconds")
-        if not 0 < idle_timeout <= 86400:
-            raise ValueError("ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT must be positive and at most 86400 seconds")
-        deadline = None if total_timeout < 0 else time.monotonic() + total_timeout
+        total_timeout, idle_timeout, deadline = self.download_settings(rpc_timeout)
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/download"
         part_path = f"{local_path}.part"
         parent = os.path.dirname(os.path.abspath(local_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
         attempts = 0
+        retry_backoff = _DIRECT_RETRY_BACKOFF_SECONDS
         total_size = expected_size
         while True:
             offset = os.path.getsize(part_path) if os.path.exists(part_path) else 0
@@ -1539,6 +1630,7 @@ class EnvironmentClient:
             try:
                 with self._data_response(
                     "GET", url, total_timeout, stream=True, deadline=deadline, read_idle_timeout=idle_timeout,
+                    retry_download_status=True, environment_id=environment_id,
                     params={"path": remote_path, "type": "file"},
                     headers=headers,
                 ) as resp:
@@ -1553,15 +1645,115 @@ class EnvironmentClient:
                     expected = None if total_size is None else total_size - (offset if append else 0)
                     self._write_stream_to_file(resp, part_path, append=append, expected=expected, deadline=deadline)
                 if deadline is not None:
-                    self._download_remaining(deadline)
+                    self.download_remaining(deadline)
                 os.replace(part_path, local_path)
                 return
-            except httpx.RequestError as e:
+            except (httpx.RequestError, _IncompleteDownloadResponse, _RetryableHTTPStatus) as e:
                 if deadline is not None:
-                    self._download_remaining(deadline)
+                    self.download_remaining(deadline)
                 attempts += 1
                 if attempts > self._resume_max_retries:
+                    if isinstance(e, EnvironmentError):
+                        raise e
                     raise EnvironmentError(f"direct download {environment_id} failed: {e}") from e
+                if isinstance(e, _RetryableHTTPStatus):
+                    delay = max(e.retry_after, retry_backoff)
+                    delay += random.uniform(0, 0.1)
+                    if deadline is None:
+                        delay = min(delay, _DOWNLOAD_RETRY_MAX_DELAY_SECONDS)
+                    if deadline is not None and delay >= self.download_remaining(deadline):
+                        raise EnvironmentError(
+                            "direct download budget exhausted before retry", code="DOWNLOAD_TIMEOUT",
+                        ) from e
+                    time.sleep(delay)
+                retry_backoff = min(retry_backoff * 2, _DOWNLOAD_RETRY_MAX_DELAY_SECONDS)
+
+    def stream_file_direct(
+        self,
+        environment_id: str,
+        remote_path: str,
+        stream_control: FileStream,
+        *,
+        chunk_size: int,
+        expected_size: Optional[int],
+        settings: tuple[float, float, Optional[float]],
+    ) -> Iterable[bytes]:
+        """Read immutable file bytes, resuming only from bytes already delivered."""
+        total_timeout, idle_timeout, deadline = settings
+        url = f"{self._direct_base}/{self._safe_id(environment_id)}/download"
+        offset = 0
+        total_size = expected_size
+        attempts = 0
+        retry_backoff = _DIRECT_RETRY_BACKOFF_SECONDS
+        while not stream_control.closed:
+            headers = {"Accept-Encoding": "identity"}
+            if offset:
+                headers["Range"] = f"bytes={offset}-"
+            body_started = False
+            try:
+                with self._data_response(
+                    "GET", url, total_timeout, stream=True, deadline=deadline, read_idle_timeout=idle_timeout,
+                    retry_download_status=True, stream_control=stream_control, environment_id=environment_id,
+                    params={"path": remote_path, "type": "file"}, headers=headers,
+                ) as response:
+                    if offset and response.status_code != 206:
+                        raise EnvironmentError(
+                            "file stream cannot restart after delivering bytes", code="INVALID_DOWNLOAD_RESPONSE",
+                        )
+                    response_size = self._download_response_size(response, offset, total_size)
+                    if total_size is not None and response_size is not None and response_size != total_size:
+                        raise EnvironmentError("file size changed during stream", code="INVALID_DOWNLOAD_RESPONSE")
+                    if response_size is not None:
+                        total_size = response_size
+                    body_started = True
+                    # Check each network read before splitting it. Asking HTTPX
+                    # to fill chunk_size first can hide a slow trickle from the
+                    # total deadline until a whole output chunk has accumulated.
+                    for received in self.download_chunks(response.iter_bytes(), deadline):
+                        for start in range(0, len(received), chunk_size):
+                            if stream_control.closed:
+                                return
+                            if deadline is not None:
+                                self.download_remaining(deadline)
+                            chunk = received[start:start + chunk_size]
+                            if total_size is not None and offset + len(chunk) > total_size:
+                                raise EnvironmentError(
+                                    "file stream exceeded expected size", code="INVALID_DOWNLOAD_RESPONSE",
+                                )
+                            offset += len(chunk)
+                            yield chunk
+                    if total_size is not None and offset != total_size:
+                        raise _IncompleteDownloadResponse(
+                            f"file stream ended at {offset} bytes, expected {total_size}",
+                            code="INVALID_DOWNLOAD_RESPONSE",
+                        )
+                return
+            except (httpx.RequestError, _IncompleteDownloadResponse, _RetryableHTTPStatus) as error:
+                if stream_control.closed:
+                    return
+                if deadline is not None:
+                    self.download_remaining(deadline)
+                if body_started and isinstance(error, httpx.RequestError):
+                    if total_size is not None and offset == total_size:
+                        # A missing HTTP terminator cannot invalidate bytes
+                        # already delivered up to the verified file length.
+                        return
+                attempts += 1
+                if attempts > self._resume_max_retries:
+                    if isinstance(error, EnvironmentError):
+                        raise error
+                    code = "DOWNLOAD_TIMEOUT" if isinstance(error, httpx.TimeoutException) else None
+                    raise EnvironmentError(f"direct file stream failed: {error}", code=code) from error
+                if isinstance(error, _RetryableHTTPStatus):
+                    delay = max(error.retry_after, retry_backoff) + random.uniform(0, 0.1)
+                    if deadline is None:
+                        delay = min(delay, _DOWNLOAD_RETRY_MAX_DELAY_SECONDS)
+                    elif delay >= self.download_remaining(deadline):
+                        raise EnvironmentError(
+                            "direct download budget exhausted before retry", code="DOWNLOAD_TIMEOUT",
+                        ) from error
+                    stream_control.wait(delay)
+                retry_backoff = min(retry_backoff * 2, _DOWNLOAD_RETRY_MAX_DELAY_SECONDS)
 
     @staticmethod
     def _download_response_size(
@@ -1610,7 +1802,7 @@ class EnvironmentClient:
         with open(path, mode) as f:
             start = f.tell()
             received = 0
-            for chunk in EnvironmentClient._download_chunks(resp.iter_bytes(), deadline):
+            for chunk in EnvironmentClient.download_chunks(resp.iter_bytes(), deadline):
                 received += len(chunk)
                 if expected is not None and received > expected:
                     f.truncate(start)
@@ -1622,7 +1814,7 @@ class EnvironmentClient:
                     f.write(chunk)
             if expected is not None and received != expected:
                 f.truncate(start)
-                raise EnvironmentError(
+                raise _IncompleteDownloadResponse(
                     f"download response ended at {received} bytes, expected {expected}",
                     code="INVALID_DOWNLOAD_RESPONSE",
                 )
@@ -1636,9 +1828,8 @@ class EnvironmentClient:
         """Download bytes over the required /direct binary data path."""
         url = f"{self._direct_base}/{self._safe_id(environment_id)}/download"
         try:
-            with self._data_response("GET", url, rpc_timeout,
+            with self._data_response("GET", url, rpc_timeout, environment_id=environment_id,
                 params={"path": remote_path, "type": "file"},
-
             ) as resp:
                 pass
         except httpx.RequestError as e:
@@ -1688,7 +1879,9 @@ class EnvironmentClient:
     # ── internal ───────────────────────────────────────────────────────
 
     @staticmethod
-    def _http_error(resp: httpx.Response, *, request_id: Optional[str] = None) -> EnvironmentHTTPError:
+    def _http_error(
+        resp: httpx.Response, *, request_id: Optional[str] = None, environment_id: Optional[str] = None,
+    ) -> EnvironmentHTTPError:
         try:
             payload = resp.json()
         except (AttributeError, ValueError):
@@ -1714,7 +1907,7 @@ class EnvironmentClient:
             retry=detail.get("retry"),
             outcome=detail.get("outcome"),
             operation_id=detail.get("operationId"),
-            environment_id=detail.get("environmentId"),
+            environment_id=detail.get("environmentId") or environment_id,
             scheduling_failure=detail.get("schedulingFailure"),
             probe_failure=detail.get("probeFailure"),
             request_forwarded=detail.get("requestForwarded")

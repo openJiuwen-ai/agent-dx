@@ -82,7 +82,7 @@ impl CoordinatorRpc {
                 }
                 // Any failure after the durable retirement must rebuild the in-memory
                 // ledger before serving another placement or collection request.
-                state.needs_recovery = true;
+                state.set_recovery(true);
                 // This is persisted ownership, not a pending scheduling request.
                 // If retirement loses its response, do not requeue the old spec as
                 // an absent, never-persisted request during authoritative recovery.
@@ -103,11 +103,11 @@ impl CoordinatorRpc {
                         .await?;
                 }
                 state.scheduler.forget_deleted(id)?;
-                state.environments.remove(id);
+                state.lifecycle.environments.remove(id);
                 state.failed_environments.remove(id);
                 state.specs.remove(id);
                 state.scheduling_deadlines.remove(id);
-                state.needs_recovery = false;
+                state.set_recovery(false);
                 self.0.changed.notify_waiters();
                 return Ok(true);
             }
@@ -140,6 +140,7 @@ impl CoordinatorRpc {
                     failed_revision: Some(record.revision),
                     node_session_id: session_id.clone(),
                     coordinator_epoch,
+                    termination: None,
                 })
                 .await
                 .map_err(adx_protocol::dependency_status)?

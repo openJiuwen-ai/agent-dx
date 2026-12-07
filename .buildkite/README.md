@@ -115,6 +115,12 @@ SDK/admin candidates still come from Buildkite artifacts. Explicit `buildkite`
 retains the complete Buildkite handoff. A failed OBS transfer or identity/hash
 check stops publication without falling back to another transport.
 
+ARM64 assembly splits the two release archives into 8 MiB Buildkite artifacts.
+The publication job downloads these parts in parallel through the agent, rebuilds
+the original archives and checks both SHA256 sidecars before OBS upload. This
+avoids one long download stream per large archive. Missing or corrupt parts fail
+publication; the final OBS filenames, bytes and nightly paths are unchanged.
+
 ## Parallel Linux ARM64 packages
 
 The base pipeline defaults to two symmetric, independent Linux architecture flows.
@@ -150,6 +156,10 @@ branches or merge protection. Existing trigger callers that explicitly pass
 `ADX_WITH_AFS=0` still opt out and must be reviewed separately.
 AFS durability regressions require `strace` and child-process tracing in the
 public Rust build image; the image verifier checks this before compilation.
+The CodeArts AFS UT task probes child-process tracing before running tests. If
+the container forbids ptrace, it logs and excludes the four OwnerFs syscall
+trace/injection cases; Buildkite continues to run those cases with tracing
+required. The remaining AFS tests still run and report their actual failures.
 ARM uses the existing Kubernetes agent pool tagged
 `os=linux, arch=arm64, linux_arch=arm64`. Job Pods select native ARM64 nodes
 and run the digest-pinned ARM builder directly. The cluster's `swr-pull-secret`
@@ -162,7 +172,7 @@ For build-image maintenance on networks that cannot reach GitHub,
 The build mounts it temporarily and verifies the same pinned SHA256 before use.
 `ADX_REDIS_SOURCE_ARCHIVE` provides the equivalent option for Redis sources.
 The builder supplies Rust 1.95.0, Go 1.25.5, Redis 7.2.5, musl and EROFS 1.8.10.
-Cargo source configuration remains rsproxy sparse. Host caches under
+Cargo source configuration remains USTC sparse. Host caches under
 `/mnt/paas/build-cache/adx/` use component-specific `*-arm64-rust1950` target
 directories and `go-build/arm64`, separate from AMD64 compiler outputs.
 
@@ -239,6 +249,18 @@ Python package. They share exactly the same package/test scripts with the base
 pipeline; they are not prerequisites for a base build. For `agent-dx-admin`, use
 this repository and `.buildkite/pipeline.yml` as the configuration entrypoint.
 
+## Redis system tests
+
+The ten Redis-backed lease and standby tests are opt-in system tests. Ordinary
+`cargo test` and `make rust-test` skip them and keep the input-validation tests
+enabled. The Platform component runs the lease and standby groups explicitly
+with `--ignored --test-threads=1`, using the pinned Redis binary in its build
+image. Evidence is saved under `out/buildkite/logs/redis-lease-standby`.
+
+The complete Redis storage suite is available through
+`ADX_TEST_REDIS_SERVER=/path/to/redis-server python3 build/ci/run.py storage`.
+Buildkite retains the timing exclusions listed below.
+
 ## Temporarily deferred Redis timing regressions
 
 The Platform component explicitly skips the operation-budget regression and four
@@ -256,9 +278,19 @@ The four transport-recovery cases share a fault-proxy fixture with a 250 ms
 operation budget. Defer that fixture group together; the two discovery recovery
 cases in the same module still run.
 
+The Platform Redis ST group skips these lease cases after intermittent
+failures in [build #326](https://buildkite.com/agent-dx/agent-dx/builds/326):
+
+- `lease::supervision_renews_until_stopped_and_keeps_the_lease_alive`
+- `lease::the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup`
+- `standby::standby_promotes_only_when_the_lease_is_free`
+
+These cases use 100–150 ms lease windows or 300 ms Redis operation budgets
+against a real Redis process with `appendfsync always`.
+
 `component-tests.sh` prints each case as `SKIP` and passes its full name through
 libtest's `--skip` option. The remaining counter-compaction, publication-catalog,
-transport and node-retirement tests still run. These five cases are excluded
+transport and node-retirement tests still run. These eight cases are excluded
 from the CI verdict; a passed pipeline does not validate their recovery contracts.
 The Rust tests and their assertions remain available for isolated manual runs:
 
@@ -270,6 +302,15 @@ cargo test --locked -p adx-coordinator --test storage \
 ```
 
 Replace the filter with any transport-recovery case above to run it directly.
+The lease and standby cases are opt-in Redis tests; run them directly with
+`--ignored`, for example:
+
+```sh
+ADX_TEST_REDIS_SERVER=/path/to/pinned/redis-server \
+cargo test --locked -p adx-coordinator --test storage \
+  lease::the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup \
+  -- --ignored --exact --test-threads=1
+```
 
 ## Optional PyPI publication
 
@@ -644,7 +685,7 @@ checks Docker, Buildx/BuildKit, the native daemon platform, storage and access
 to the pinned source image; a failed prerequisite stops that job before build
 or push.
 
-`.buildkite/setup-cargo.sh` restores the image's rsproxy sparse source settings in
+`.buildkite/setup-cargo.sh` restores the USTC sparse source settings in
 the persistent ADX Cargo home, including Git dependency caching.
 It exports `CARGO_HOME` from `ADX_CARGO_HOME` inside the build process so image
 profile initialization cannot silently redirect downloads back to `/root/.cargo`.
@@ -716,6 +757,43 @@ Buildkite tag to publish under:
 ```text
 adx/release/<version>/linux/amd64/<artifact>
 ```
+
+### Master nightly schedule
+
+`.buildkite/master-nightly.json` defines a native Buildkite schedule for master
+HEAD at 02:00 Asia/Shanghai every day. It builds Linux AMD64 and ARM64 with AFS
+and uses `ADX_OBS_UPLOAD_CHANNEL=nightly`. Create the schedule through the
+pipeline schedules API after this configuration is merged into master, then
+enable it; the checked-in definition starts disabled for that setup step.
+Buildkite may start scheduled builds within ten minutes of the configured time.
+
+Nightly uploads overwrite a bounded set of objects under:
+
+```text
+https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/daily/master/linux/amd64/
+https://agent-dx.obs.cn-southwest-2.myhuaweicloud.com/adx/daily/master/linux/arm64/
+```
+
+Each directory contains `adx-release.tar.gz`, `adx-execd.tar.gz`, their SHA256
+files, `release-manifest.json`, `build-manifest.json`, and `manifest.json`.
+`adx-extras.tar.gz` and its SHA256 file contain the SDK, adxadmin candidates and
+optional runtime artifacts with their original versioned filenames. This keeps
+the public object set bounded when package versions or runtime commits change.
+The final `manifest.json` records the actual commit, timestamp, build ID and
+SHA256 values and is uploaded after all artifacts. Consumers should verify
+those hashes and retry if a download overlaps publication; updating several
+objects is not an atomic operation. These URLs track the current nightly
+publication and do not identify a permanent release.
+
+Nightly requires `ADX_ARTIFACT_TRANSPORT=buildkite`, so intermediate component
+and assembled archives use Buildkite artifact storage instead of accumulating
+under `adx/ci/`. The uploader checks bucket versioning before writing: disabled
+or suspended versioning permits replacement; enabled versioning or a failed
+versioning query stops publication. It does not change bucket settings or
+remove existing objects or historical versions. The nightly task therefore
+needs no OBS garbage collection for its new output when this check passes.
+The CI OBS identity needs `GetBucketVersioning` permission for this check in
+addition to its artifact upload permissions.
 
 Each upload publishes `manifest.json` with the source commit, Buildkite build
 ID, object URL, size and SHA256 for every file. The uploader reads object

@@ -5,7 +5,7 @@ use rmpv::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 fn nil() -> Value {
@@ -13,6 +13,83 @@ fn nil() -> Value {
 }
 fn err(msg: String) -> Value {
     Value::from(msg)
+}
+
+/// Preserve the syscall evidence for both direct uploads and file actions.
+pub(super) fn io_failure(
+    operation: &str,
+    path: &Path,
+    error: &std::io::Error,
+    mut fields: Vec<(&str, Value)>,
+) -> Value {
+    let code = match error.raw_os_error() {
+        Some(libc::ENOSPC) => "FILESYSTEM_NO_SPACE",
+        Some(libc::EDQUOT) => "FILESYSTEM_QUOTA_EXCEEDED",
+        Some(libc::EROFS) => "READ_ONLY_FILESYSTEM",
+        Some(libc::EFBIG) => "FILE_TOO_LARGE",
+        Some(libc::ENOENT) => "FILE_NOT_FOUND",
+        Some(libc::ENOTDIR) => "NOT_A_DIRECTORY",
+        Some(libc::EISDIR) => "IS_A_DIRECTORY",
+        Some(libc::EEXIST) => "FILE_EXISTS",
+        Some(libc::EACCES | libc::EPERM) => "PERMISSION_DENIED",
+        _ => "FILESYSTEM_ERROR",
+    };
+    let mut details = vec![
+        ("operation", Value::from(operation)),
+        ("scope", Value::from("filesystem")),
+    ];
+    if let Some(errno) = error.raw_os_error() {
+        details.push(("errno", errno.into()));
+    }
+    if code == "FILESYSTEM_NO_SPACE" {
+        if let Some(stat) = filesystem_space(path) {
+            details.push((
+                "available_bytes",
+                available_bytes(stat.f_bavail, stat.f_frsize).into(),
+            ));
+            if stat.f_files > 0 {
+                details.push(("available_inodes", stat.f_favail.into()));
+            }
+        }
+    }
+    fields.extend([
+        (
+            "error",
+            format!("{operation} {}: {error}", path.display()).into(),
+        ),
+        ("error_code", code.into()),
+        ("filesystem", map_value(details)),
+        ("retry", "never".into()),
+        ("outcome", "terminal".into()),
+    ]);
+    map_value(fields)
+}
+
+// statvfs block counts and fragment sizes can have different unsigned widths.
+fn available_bytes(blocks: impl Into<u64>, fragment_size: impl Into<u64>) -> u64 {
+    blocks.into().saturating_mul(fragment_size.into())
+}
+
+fn filesystem_space(path: &Path) -> Option<libc::statvfs> {
+    use std::os::unix::ffi::OsStrExt;
+    for ancestor in path.ancestors() {
+        let name = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        let name = std::ffi::CString::new(name.as_os_str().as_bytes()).ok()?;
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // SAFETY: name is NUL-terminated and stat points to writable storage.
+        if unsafe { libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) } == 0 {
+            // SAFETY: statvfs initializes the complete output on success.
+            return Some(unsafe { stat.assume_init() });
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound {
+            break;
+        }
+    }
+    None
 }
 
 fn kw_i64(kw: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
@@ -130,7 +207,7 @@ pub fn fs_read(kw: &BTreeMap<String, Value>) -> Value {
             };
             map_value(vec![("data", Value::from(data)), ("error", nil())])
         }
-        Err(e) => map_value(vec![("data", nil()), ("error", err(e.to_string()))]),
+        Err(e) => io_failure("read", Path::new(&path), &e, vec![("data", nil())]),
     }
 }
 
@@ -196,13 +273,17 @@ pub fn fs_write(kw: &BTreeMap<String, Value>) -> Value {
             f.push(("error", nil()));
             map_value(f)
         }
-        Err(e) => map_value(vec![
-            ("path", Value::from(path)),
-            ("name", Value::from("")),
-            ("type", Value::from("")),
-            ("size", Value::from(0i64)),
-            ("error", err(e.to_string())),
-        ]),
+        Err(e) => io_failure(
+            "write",
+            Path::new(&path),
+            &e,
+            vec![
+                ("path", Value::from(path.as_str())),
+                ("name", Value::from("")),
+                ("type", Value::from("")),
+                ("size", Value::from(0i64)),
+            ],
+        ),
     }
 }
 
@@ -225,32 +306,57 @@ pub fn fs_write_chunk(kw: &BTreeMap<String, Value>) -> Value {
             ])
         }
     };
-    if let Some(parent) = Path::new(&path).parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut open = OpenOptions::new();
-    open.create(true).write(true);
-    if offset == 0 {
-        open.truncate(true);
-    }
-    match open.open(&path).and_then(|mut f| {
-        f.seek(SeekFrom::Start(offset))?;
-        f.write_all(&bytes)?;
-        Ok(())
-    }) {
+    let file = (|| {
+        if let Some(parent) = Path::new(&path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(offset == 0)
+            .open(&path)?;
+        file.seek(SeekFrom::Start(offset))?;
+        Ok(file)
+    })();
+    let (written, result) = match file {
+        Ok(mut file) => write_counted(&mut file, &bytes),
+        Err(error) => (0, Err(error)),
+    };
+    match result {
         Ok(_) => map_value(vec![
             ("path", Value::from(path)),
             ("offset", Value::from(offset as i64)),
-            ("bytes_written", Value::from(bytes.len() as i64)),
+            ("bytes_written", Value::from(written as i64)),
             ("error", nil()),
         ]),
-        Err(e) => map_value(vec![
-            ("path", Value::from(path)),
-            ("offset", Value::from(offset as i64)),
-            ("bytes_written", Value::from(0i64)),
-            ("error", err(e.to_string())),
-        ]),
+        Err(e) => io_failure(
+            "write_chunk",
+            Path::new(&path),
+            &e,
+            vec![
+                ("path", Value::from(path.as_str())),
+                ("offset", Value::from(offset as i64)),
+                ("bytes_written", Value::from(written as i64)),
+            ],
+        ),
     }
+}
+
+// A short successful write can precede a filesystem error on the same chunk.
+fn write_counted(writer: &mut impl Write, bytes: &[u8]) -> (usize, io::Result<()>) {
+    let mut written = 0;
+    while written < bytes.len() {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => return (written, Err(io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return (written, Err(error)),
+        }
+    }
+    (written, Ok(()))
 }
 
 /// fs_read_chunk → {path, offset, data, bytes_read, eof, error}.
@@ -278,14 +384,18 @@ pub fn fs_read_chunk(kw: &BTreeMap<String, Value>) -> Value {
             ("eof", Value::Boolean(eof)),
             ("error", nil()),
         ]),
-        Err(e) => map_value(vec![
-            ("path", Value::from(path)),
-            ("offset", Value::from(offset as i64)),
-            ("data", Value::from("")),
-            ("bytes_read", Value::from(0i64)),
-            ("eof", Value::Boolean(true)),
-            ("error", err(e.to_string())),
-        ]),
+        Err(e) => io_failure(
+            "read_chunk",
+            Path::new(&path),
+            &e,
+            vec![
+                ("path", Value::from(path.as_str())),
+                ("offset", Value::from(offset as i64)),
+                ("data", Value::from("")),
+                ("bytes_read", Value::from(0i64)),
+                ("eof", Value::Boolean(true)),
+            ],
+        ),
     }
 }
 
@@ -305,19 +415,12 @@ pub fn fs_list(kw: &BTreeMap<String, Value>) -> Value {
     let mut entries = Vec::new();
     match collect_entries(Path::new(&path), depth, &mut entries) {
         Ok(()) => map_value(vec![("entries", Value::Array(entries)), ("error", nil())]),
-        Err(e) => {
-            let code = match e.kind() {
-                std::io::ErrorKind::NotFound => "FILE_NOT_FOUND",
-                std::io::ErrorKind::NotADirectory => "NOT_A_DIRECTORY",
-                std::io::ErrorKind::PermissionDenied => "PERMISSION_DENIED",
-                _ => "FILESYSTEM_ERROR",
-            };
-            map_value(vec![
-                ("entries", Value::Array(vec![])),
-                ("error_code", Value::from(code)),
-                ("error", err(format!("Failed to list {path}: {e}"))),
-            ])
-        }
+        Err(e) => io_failure(
+            "list",
+            Path::new(&path),
+            &e,
+            vec![("entries", Value::Array(vec![]))],
+        ),
     }
 }
 
@@ -338,7 +441,10 @@ fn collect_entries(path: &Path, depth: usize, entries: &mut Vec<Value>) -> std::
 /// fs_exists → {exists}。
 pub fn fs_exists(kw: &BTreeMap<String, Value>) -> Value {
     let path = kw_str(kw, "path").unwrap_or_default();
-    map_value(vec![("exists", Value::Boolean(Path::new(&path).exists()))])
+    match Path::new(&path).try_exists() {
+        Ok(exists) => map_value(vec![("exists", Value::Boolean(exists))]),
+        Err(error) => io_failure("stat", Path::new(&path), &error, vec![]),
+    }
 }
 
 /// fs_remove → {error}。
@@ -352,7 +458,7 @@ pub fn fs_remove(kw: &BTreeMap<String, Value>) -> Value {
     };
     match r {
         Ok(_) => map_value(vec![("error", nil())]),
-        Err(e) => map_value(vec![("error", err(e.to_string()))]),
+        Err(e) => io_failure("remove", p, &e, vec![]),
     }
 }
 
@@ -366,7 +472,7 @@ pub fn fs_rename(kw: &BTreeMap<String, Value>) -> Value {
             f.push(("error", nil()));
             map_value(f)
         }
-        Err(e) => map_value(vec![("error", err(e.to_string()))]),
+        Err(e) => io_failure("rename", Path::new(&new), &e, vec![]),
     }
 }
 
@@ -385,10 +491,12 @@ pub fn fs_make_dir(kw: &BTreeMap<String, Value>) -> Value {
     };
     match make_directory(Path::new(&path), recursive) {
         Ok(created) => map_value(vec![("created", Value::Boolean(created)), ("error", nil())]),
-        Err(e) => map_value(vec![
-            ("created", Value::Boolean(false)),
-            ("error", err(e.to_string())),
-        ]),
+        Err(e) => io_failure(
+            "mkdir",
+            Path::new(&path),
+            &e,
+            vec![("created", false.into())],
+        ),
     }
 }
 
@@ -410,10 +518,11 @@ fn make_directory(path: &Path, recursive: bool) -> std::io::Result<bool> {
 /// fs_get_info → {…EntryInfo…, error}。
 pub fn fs_get_info(kw: &BTreeMap<String, Value>) -> Value {
     let path = kw_str(kw, "path").unwrap_or_default();
-    if !Path::new(&path).exists() {
-        return map_value(vec![("error", err(format!("path not found: {path}")))]);
-    }
-    let mut f = entry_fields(&path);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) => return io_failure("stat", Path::new(&path), &error, vec![]),
+    };
+    let mut f = entry_fields_from_metadata(&path, &metadata);
     f.push(("error", nil()));
     map_value(f)
 }
@@ -428,6 +537,61 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_string(), value.clone()))
             .collect()
+    }
+
+    #[test]
+    fn statvfs_bytes_preserve_counter_widths_and_saturate_on_overflow() {
+        assert_eq!(available_bytes(1_u32 << 20, 4096_u32), 1_u64 << 32);
+        assert_eq!(available_bytes(2_u32, 1_u64 << 32), 1_u64 << 33);
+        assert_eq!(available_bytes(u64::MAX, 2_u64), u64::MAX);
+    }
+
+    #[test]
+    fn filesystem_errno_is_distinct_from_its_human_message() {
+        for (number, code) in [
+            (libc::EDQUOT, "FILESYSTEM_QUOTA_EXCEEDED"),
+            (libc::ENOSPC, "FILESYSTEM_NO_SPACE"),
+            (libc::EROFS, "READ_ONLY_FILESYSTEM"),
+            (libc::EACCES, "PERMISSION_DENIED"),
+            (libc::EFBIG, "FILE_TOO_LARGE"),
+        ] {
+            let value = io_failure(
+                "write",
+                Path::new("."),
+                &std::io::Error::from_raw_os_error(number),
+                vec![],
+            );
+            let fields = value.as_map().unwrap();
+            assert!(fields
+                .iter()
+                .any(|(k, v)| k.as_str() == Some("error_code") && v.as_str() == Some(code)));
+        }
+    }
+
+    #[test]
+    fn chunk_error_preserves_the_accepted_prefix() {
+        let mut buffer = [0u8; 3];
+        let (written, result) = write_counted(&mut buffer.as_mut_slice(), b"abcdef");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WriteZero);
+        assert_eq!(written, 3);
+        assert_eq!(&buffer, b"abc");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_reports_the_symlink_even_when_its_target_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("link");
+        std::os::unix::fs::symlink("missing", &path).unwrap();
+        let arguments = args(&[("path", Value::from(path.to_str().unwrap()))]);
+        let info = fs_get_info(&arguments);
+        assert_eq!(field(&info, "type").as_str(), Some("symlink"));
+        assert!(field(&info, "error").is_nil());
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            field(&fs_get_info(&arguments), "error_code").as_str(),
+            Some("FILE_NOT_FOUND")
+        );
     }
 
     fn listed_paths(value: &Value) -> Vec<String> {

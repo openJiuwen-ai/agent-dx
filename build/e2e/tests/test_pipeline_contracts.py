@@ -1,9 +1,11 @@
 """Execution checks for pipeline controls and the test partition."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -155,6 +157,31 @@ class PipelineContracts(unittest.TestCase):
                 check=True,
             )
             self.assertIn("threads=\n", result.stdout)
+
+    def test_platform_explicitly_runs_redis_lease_and_standby_suites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = Path(tmp) / "calls.jsonl"
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['CARGO_CALLS'], 'a') as output:\n"
+                "    output.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            )
+            cargo.chmod(0o755)
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], CARGO_CALLS=str(calls))
+            subprocess.run(
+                [_executable("bash", environment=env), str(ROOT / ".buildkite/component-tests.sh"), "platform"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            commands = [json.loads(line) for line in calls.read_text().splitlines()]
+            for suite in ("lease::", "standby::"):
+                selected = [command for command in commands if suite in command]
+                self.assertEqual(len(selected), 1, commands)
+                command = selected[0]
+                self.assertEqual(command[command.index("--test") + 1], "storage")
+                self.assertIn("--ignored", command)
+                self.assertIn("--test-threads=1", command)
 
     def test_default_make_gates_exclude_afs_packages(self):
         makefile = (ROOT / "Makefile").read_text()
@@ -414,3 +441,15 @@ class PipelineContracts(unittest.TestCase):
         for package in ("sdk", "admin"):
             single = yaml.safe_load((ROOT / f".buildkite/pipeline-{package}.yml").read_text())["steps"][0]
             self.assertEqual(base[package + "-package"]["command"], single["command"])
+
+    def test_outer_ci_and_make_have_no_recipes_dependencies(self):
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertNotIn("recipes/", makefile)
+        self.assertNotIn("ADX_WITH_AGENT", makefile)
+        self.assertNotIn("agent-build", makefile)
+        for path in (ROOT / ".buildkite").iterdir():
+            if path.is_file():
+                content = path.read_text()
+                self.assertNotIn("recipes/", content, str(path))
+                self.assertNotIn("ADX_WITH_AGENT", content, str(path))
+                self.assertNotIn("--with-agent", content, str(path))

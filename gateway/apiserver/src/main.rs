@@ -1,5 +1,3 @@
-use adx_activator::local_environment::LocalEnvironment;
-use adx_agent_core::environment::Environment;
 use adx_apiserver::{
     clients::Clients,
     config::{Config, IngressMode},
@@ -33,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(address) => Some(TcpListener::bind(address).await?),
         None => None,
     };
-    let acceptor = if config.loopback_http {
+    let acceptor = if config.loopback_http || config.allow_http_credentials {
         None
     } else {
         Some(
@@ -48,26 +46,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = TcpListener::bind(config.listen).await?;
     let mut embedded_ingress = if config.ingress_mode == IngressMode::Embedded {
-        let environment_service = embedded_environment_service(&api)?;
         // The embedded Ingress shares the host's shutdown budget and starts
-        // draining at the same instant (SIGTERM), per the joint-exit
-        // contract: one budget for management HTTP, background creates,
-        // embedded Activator operations and the Ingress drain alike.
+        // draining at the same instant (SIGTERM).
         let ingress = EmbeddedIngress::start(
             config
                 .ingress_control
                 .clone()
                 .ok_or("embedded Ingress control configuration missing")?,
-            environment_service,
-            api.environment_service.clone(),
-            api.draining_flag(),
             config.shutdown_timeout(),
         )
         .await
         .map_err(local_error)?;
-        // Fold the embedded Ingress's admission readiness (route sync,
-        // enabled entry paths — including the embedded Activator's — and
-        // not draining) into this host's `/readyz`.
+        // Fold the embedded Ingress's admission readiness into this host's `/readyz`.
         let readiness = ingress.readiness().clone();
         api.set_embedded_readiness(Box::new(move || readiness.ready()));
         Some(ingress)
@@ -136,6 +126,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             accepted = listener.accept() => {
                 let (socket, _peer_address) = accepted?;
+                if let Err(error) = socket.set_nodelay(true) {
+                    adx_observability::warn!(%error, "API TCP_NODELAY configuration failed");
+                    continue;
+                }
                 let api = api.clone();
                 let acceptor = acceptor.clone();
                 let stop = receiver.clone();
@@ -176,11 +170,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ingress.begin_drain();
     }
     // Joint exit, one budget started at the same instant (SIGTERM):
-    // management HTTP tasks, background create-stream tasks, and in-process
-    // embedded Activator operations — the ones inside Ingress connection
-    // tasks are covered by the connection count, and the Activator's own
-    // gauge covers reconciliation/preparation jobs running between
-    // Environment calls. Abort stragglers when the budget expires.
+    // management HTTP tasks, background create-stream tasks, and embedded
+    // Ingress connections. Abort stragglers when the budget expires.
     let shutdown_budget = config.shutdown_timeout();
     // The listeners keep serving through the drain window: kubelet's
     // /readyz gets an immediate 503, and new connections receive the
@@ -196,11 +187,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             {
                 let mut background = api.background.lock().await;
                 while background.join_next().await.is_some() {}
-            }
-            while api.environment_service.embedded_operations() > 0
-                || adx_activator::in_flight_operations() > 0
-            {
-                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
         tokio::pin!(drain);
@@ -268,24 +254,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(error.into());
     }
     Ok(())
-}
-
-fn embedded_environment_service(
-    api: &Arc<Api>,
-) -> Result<Option<Arc<dyn Environment>>, Box<dyn std::error::Error>> {
-    let Some(path) = std::env::var_os("ADX_AGENT_CONFIG") else {
-        return Ok(None);
-    };
-    let settings: data_plane_gateway::ingress::agent_api::AgentConfig =
-        serde_json::from_slice(&std::fs::read(path)?)?;
-    let Some(embedded) = settings.embedded else {
-        return Ok(None);
-    };
-    Ok(Some(Arc::new(LocalEnvironment::new(
-        api.environment_service.clone(),
-        embedded.request_timeout(),
-        embedded.egress_isolation,
-    )?)))
 }
 
 fn local_error(error: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error> {

@@ -1,6 +1,6 @@
 # 单机进程部署
 
-本文使用统一发布包在一台 Linux 主机上部署 Coordinator、adxlet（默认内嵌 Relay）和 API Server（默认内嵌 Ingress）。入口是 HTTPS Ingress；API Server 的 HTTP 监听只绑定本机回环地址，内部 RPC 与 Ingress→Relay 默认使用 mTLS。Profile 可显式配置 `internal_security: network` 关闭内部 mTLS，对外 HTTPS 不变，详见部署指南。`adxctl` 的命令语义、按角色拆分部署、内置／外置 Redis 配置见独立的 [`adxctl` 部署指南](adxctl.md)。
+本文使用统一发布包在一台 Linux 主机上部署 Coordinator、adxlet（默认内嵌 Relay）和 API Server（默认内嵌 Ingress）。入口是 HTTPS Ingress；API Server 的 HTTP 监听只绑定本机回环地址，内部 RPC 与 Ingress→Relay 默认使用 mTLS。需要全程 HTTP/WS 时，使用 [无 TLS 部署](no-tls.md)的 `internal_security: network` 和显式 HTTP 入口。`adxctl` 的命令语义、按角色拆分部署、内置／外置 Redis 配置见独立的 [`adxctl` 部署指南](adxctl.md)。
 
 ## 准备与安装
 
@@ -84,7 +84,7 @@ ADX，使用 `runtime="runc"` 或 `runtime="runsc"` 创建实例。随包 runsc 
 
 ## 证书与初始密钥
 
-以下为默认 mTLS 模式的证书要求；network 模式只需要对外 HTTPS 证书与初始 API Key。证书由部署环境签发。内部证书需要合适的 serverAuth/clientAuth 用途，示例的内部服务名为 `adx.internal`，必须被服务端证书 SAN 覆盖。每个组件使用独立的证书和私钥。
+以下为默认 mTLS 模式的证书要求；network 模式只需要对外 HTTPS 证书与初始 API Key。证书由部署环境签发。内部证书需要合适的 serverAuth/clientAuth 用途，SAN 必须覆盖实际连接的目标地址：默认单机部署使用 `127.0.0.1`；跨机部署还需覆盖各节点 IP（或显式配置的 `server_name`）。模板中的 `server_name: auto` 会按目标 IP 校验对端证书的 IP SAN，不再依赖 `adx.internal` 这类服务名。每个组件使用独立的证书和私钥。
 
 | 文件 | 使用方 |
 | --- | --- |
@@ -98,6 +98,9 @@ ADX，使用 `runtime="runc"` 或 `runtime="runsc"` 创建实例。随包 runsc 
 | `secrets/admin-key` | 初始管理员 API Key 明文文件，仅由 Coordinator 初始化读取 |
 
 以上文件相对 `/opt/adx/config`。私钥和 API Key 权限设为 0600，目录设为 0700，并允许对应服务用户读取。部署环境可用 `openssl x509 -in component.pem -outform DER -out component.der` 从叶证书生成 DER；`peers` 映射检查叶证书字节，因此只更新 PEM 不足以完成内部身份轮换。`node:node-1` 必须与 adxlet 的 `node_id` 一致。
+
+**节点级身份与升级影响**：本期 mTLS 的 `peers` 只证明调用方持有某个节点证书，不区分节点内的组件；任一 `Node(_)` 身份都会通过组件角色检查，服务端随后按请求上下文授权。这是“节点级身份、不做按组件授权”的设计取舍；从按组件证书升级到共享节点证书时，信任边界会相应变化，需在升级评审中确认。
+
 
 用密码学随机数生成初始管理员 API Key 并写入受保护文件。配置只引用路径。Coordinator 保存摘要；用管理员接口创建租户密钥，见 [API Key 管理](../testing/api-key-management.md)。正常业务客户端使用租户密钥。
 

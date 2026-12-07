@@ -120,7 +120,12 @@ impl CoordinatorRpc {
         &self,
         request: Request<pb::GetEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentControlRecord>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         let request = request.into_inner();
@@ -151,7 +156,12 @@ impl CoordinatorRpc {
         &self,
         request: Request<pb::BatchGetEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::BatchGetEnvironmentControlResponse>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         let request = request.into_inner();
@@ -171,7 +181,7 @@ impl CoordinatorRpc {
                 if !requested.insert(id.clone()) {
                     continue;
                 }
-                let Some(stored) = state.environments.get(&id) else {
+                let Some(stored) = state.lifecycle.environments.get(&id) else {
                     // Deletion can race the caller's directory page.
                     continue;
                 };
@@ -183,7 +193,7 @@ impl CoordinatorRpc {
                 {
                     continue;
                 }
-                if let Some(control) = paused_control(stored).map_err(status)? {
+                if let Some(control) = paused_control(&stored).map_err(status)? {
                     records.push(control);
                     continue;
                 }
@@ -199,7 +209,7 @@ impl CoordinatorRpc {
                     .as_ref()
                     .filter(|session| session.routable)
                     .ok_or_else(|| Status::unavailable("environment owner unavailable"))?;
-                first_running.insert(id, first_running_at(stored).map_err(status)?);
+                first_running.insert(id, first_running_at(&stored).map_err(status)?);
                 owners.entry(node.address.clone()).or_default().push(
                     pb::NodeGetEnvironmentControlRequest {
                         assignment: Some(stored.assignment.clone().try_into().map_err(status)?),
@@ -237,7 +247,12 @@ impl CoordinatorRpc {
         &self,
         request: Request<pb::UpdateEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentControlRecord>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         self.admission()?;

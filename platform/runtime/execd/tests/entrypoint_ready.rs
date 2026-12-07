@@ -67,6 +67,108 @@ fn process_is_running(pid: i32) -> bool {
 }
 
 #[tokio::test]
+async fn image_process_inherits_nonroot_identity_and_workdir() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    for explicit_empty in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let metadata = directory.path().metadata().unwrap();
+        let (uid, gid) = if metadata.uid() == 0 {
+            (65534, 65534)
+        } else {
+            (metadata.uid(), metadata.gid())
+        };
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let marker = directory.path().join("identity");
+        let config = directory.path().join("process.json");
+        let mut process = serde_json::json!({
+            "version": 1,
+            "args": ["/bin/sh", "-c", "id -u > identity; id -g >> identity; pwd -P >> identity; exec sleep 60"]
+        });
+        if explicit_empty {
+            process["user"] = serde_json::json!("");
+            process["cwd"] = serde_json::json!("");
+        }
+        std::fs::write(&config, process.to_string()).unwrap();
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let log_path = directory.path().join("execd.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let executable = directory.path().join("adx-execd");
+        std::fs::copy(env!("CARGO_BIN_EXE_adx-execd"), &executable).unwrap();
+        let mut command = Command::new(executable);
+        command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("EXECD_HTTP_ONLY", "1")
+            .env("ADX_IMAGE_PROCESS_CONFIG", config)
+            .env("ADX_ENVIRONMENT_ID", "inherited-identity")
+            .env("ADX_RUNTIME_ID", "inherited-identity-1")
+            .env("ADX_OWNERSHIP_GENERATION", "1")
+            .env("EXECD_HTTP_PORT", port.to_string())
+            .env("EXECD_HTTP_TOKEN", "inherited-identity-test")
+            .current_dir(directory.path())
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        if metadata.uid() == 0 {
+            command.gid(gid).uid(uid);
+        }
+        // Parallel process tests can briefly inherit the copied executable's
+        // write descriptor across fork, until their exec closes it.
+        let child = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match command.spawn() {
+                    Ok(child) => break child,
+                    Err(error) if error.raw_os_error() == Some(libc::ETXTBSY) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("spawn Execd: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("copied Execd executable remained busy");
+        let mut child = ProcessGroup(child);
+        let ready = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                assert!(
+                    child.0.try_wait().unwrap().is_none(),
+                    "Execd exited: {}",
+                    std::fs::read_to_string(&log_path).unwrap()
+                );
+                if marker.exists() {
+                    if let Some(value) = entrypoint_poll(port, "inherited-identity-test").await {
+                        if value.get("status").and_then(serde_json::Value::as_str)
+                            == Some("running")
+                        {
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            ready.is_ok(),
+            "{}",
+            std::fs::read_to_string(log_path).unwrap()
+        );
+        let actual = std::fs::read_to_string(&marker).unwrap();
+        let expected = format!(
+            "{uid}\n{gid}\n{}\n",
+            directory.path().canonicalize().unwrap().display()
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(marker.metadata().unwrap().uid(), uid);
+        assert_eq!(marker.metadata().unwrap().gid(), gid);
+    }
+}
+
+#[tokio::test]
 async fn explicit_workload_starts_without_image_process_metadata() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("started");

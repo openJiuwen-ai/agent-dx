@@ -1,7 +1,7 @@
 //! Read-only Prometheus exposition of allocation ledgers (not runtime usage).
 use adx_core::{
-    scheduling::{DeviceKind, DeviceLedger},
-    ResourceLedger,
+    scheduling::{Device, DeviceAllocation, DeviceKind, DeviceLedger},
+    ResourceLedger, Resources,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
@@ -184,65 +184,105 @@ pub fn resources(
     accepting: bool,
     devices_fresh: bool,
 ) {
-    let capacity = scalar.capacity();
-    let used = scalar.used();
-    for (resource, capacity, used) in [
-        ("cpu_millis", capacity.cpu_millis, used.cpu_millis),
-        ("memory_bytes", capacity.memory_bytes, used.memory_bytes),
-        ("disk_bytes", capacity.disk_bytes, used.disk_bytes),
-    ] {
-        for (state, value) in [
-            ("capacity", capacity),
-            ("reserved", used),
-            (
-                "available",
-                if accepting {
-                    capacity.saturating_sub(used)
-                } else {
-                    0
-                },
-            ),
-            ("overcommitted", used.saturating_sub(capacity)),
-        ] {
-            out.gauge(&format!("{prefix}_{state}_{resource}"), labels, value);
+    ResourcesSnapshot::capture(scalar, devices).write(
+        out,
+        prefix,
+        labels,
+        accepting,
+        devices_fresh,
+    );
+}
+
+/// Detached metric inputs. Capture under the owner's ledger lock, then aggregate
+/// and format after releasing it. Storage scales with device entries, never with
+/// the number of Environments holding empty device allocations.
+pub struct ResourcesSnapshot {
+    capacity: Resources,
+    used: Resources,
+    inventory: Vec<Device>,
+    allocated: Vec<DeviceAllocation>,
+    available: Vec<Device>,
+}
+
+impl ResourcesSnapshot {
+    pub fn capture(scalar: &ResourceLedger, devices: &DeviceLedger) -> Self {
+        Self {
+            capacity: scalar.capacity(),
+            used: scalar.used(),
+            inventory: devices.inventory().to_vec(),
+            allocated: devices.allocated().cloned().collect(),
+            available: devices.available(),
         }
     }
-    // Include allocations whose device disappeared or became unhealthy, rather
-    // than deriving reservations from capacity minus current free inventory.
-    let mut models: BTreeMap<(DeviceKind, String), (u64, u64, u64)> = BTreeMap::new();
-    for d in devices.inventory() {
-        let row = models.entry((d.kind, d.model.clone())).or_default();
-        row.0 += u64::from(d.healthy);
-    }
-    for d in devices.allocated() {
-        models.entry((d.kind, d.model.clone())).or_default().1 += 1;
-    }
-    for d in devices.available() {
-        models.entry((d.kind, d.model.clone())).or_default().2 += 1;
-    }
-    for ((kind, model), (capacity, reserved, free)) in models {
-        let mut labels = labels.to_vec();
-        labels.push((
-            "kind",
-            match kind {
-                DeviceKind::Gpu => "gpu",
-                DeviceKind::Npu => "npu",
-            }
-            .into(),
-        ));
-        labels.push(("model", model));
-        for (state, value) in [
-            ("capacity", capacity),
-            ("reserved", reserved),
-            (
-                "available",
-                if accepting && devices_fresh { free } else { 0 },
-            ),
-            ("overcommitted", reserved.saturating_sub(capacity)),
+
+    pub fn write(
+        &self,
+        out: &mut Text,
+        prefix: &str,
+        labels: &[(&str, String)],
+        accepting: bool,
+        devices_fresh: bool,
+    ) {
+        let capacity = self.capacity;
+        let used = self.used;
+        for (resource, capacity, used) in [
+            ("cpu_millis", capacity.cpu_millis, used.cpu_millis),
+            ("memory_bytes", capacity.memory_bytes, used.memory_bytes),
+            ("disk_bytes", capacity.disk_bytes, used.disk_bytes),
         ] {
-            let mut labels = labels.clone();
-            labels.push(("state", state.into()));
-            out.gauge(&format!("{prefix}_devices"), &labels, value);
+            for (state, value) in [
+                ("capacity", capacity),
+                ("reserved", used),
+                (
+                    "available",
+                    if accepting {
+                        capacity.saturating_sub(used)
+                    } else {
+                        0
+                    },
+                ),
+                ("overcommitted", used.saturating_sub(capacity)),
+            ] {
+                out.gauge(&format!("{prefix}_{state}_{resource}"), labels, value);
+            }
+        }
+        // Include allocations whose device disappeared or became unhealthy, rather
+        // than deriving reservations from capacity minus current free inventory.
+        let mut models: BTreeMap<(DeviceKind, String), (u64, u64, u64)> = BTreeMap::new();
+        for d in &self.inventory {
+            let row = models.entry((d.kind, d.model.clone())).or_default();
+            row.0 += u64::from(d.healthy);
+        }
+        for d in &self.allocated {
+            models.entry((d.kind, d.model.clone())).or_default().1 += 1;
+        }
+        for d in &self.available {
+            models.entry((d.kind, d.model.clone())).or_default().2 += 1;
+        }
+        for ((kind, model), (capacity, reserved, free)) in models {
+            let mut labels = labels.to_vec();
+            labels.push((
+                "kind",
+                match kind {
+                    DeviceKind::Gpu => "gpu",
+                    DeviceKind::Npu => "npu",
+                }
+                .into(),
+            ));
+            labels.push(("model", model));
+            for (state, value) in [
+                ("capacity", capacity),
+                ("reserved", reserved),
+                (
+                    "available",
+                    if accepting && devices_fresh { free } else { 0 },
+                ),
+                ("overcommitted", reserved.saturating_sub(capacity)),
+            ] {
+                let mut labels = labels.clone();
+                labels.push(("state", state.into()));
+                out.gauge(&format!("{prefix}_devices"), &labels, value);
+            }
         }
     }
 }
@@ -251,6 +291,78 @@ pub fn resources(
 mod tests {
     use super::*;
     use adx_core::scheduling::{Device, DeviceAllocation, DeviceRequest};
+    #[test]
+    fn detached_resources_preserve_scalar_and_removed_device_metrics() {
+        let mut scalar = ResourceLedger::new(Resources {
+            cpu_millis: 10,
+            memory_bytes: 20,
+            disk_bytes: 0,
+        });
+        scalar
+            .restore(
+                "environment",
+                Resources {
+                    cpu_millis: 12,
+                    memory_bytes: 4,
+                    disk_bytes: 0,
+                },
+            )
+            .unwrap();
+        let mut devices = DeviceLedger::default();
+        devices
+            .update(vec![Device {
+                id: 2,
+                kind: DeviceKind::Npu,
+                model: "unhealthy".into(),
+                healthy: false,
+            }])
+            .unwrap();
+        devices
+            .restore(
+                "environment",
+                &[DeviceAllocation {
+                    id: 1,
+                    kind: DeviceKind::Gpu,
+                    model: "removed".into(),
+                }],
+            )
+            .unwrap();
+        let snapshot = ResourcesSnapshot::capture(&scalar, &devices);
+        scalar.release("environment").unwrap();
+        devices.release("environment").unwrap();
+        devices.update(vec![]).unwrap();
+        let mut out = Text::default();
+        snapshot.write(
+            &mut out,
+            "node",
+            &[("node_id", "worker".into())],
+            false,
+            true,
+        );
+        let text = out.finish();
+        for (state, value) in [
+            ("capacity", 10),
+            ("reserved", 12),
+            ("available", 0),
+            ("overcommitted", 2),
+        ] {
+            assert!(text.contains(&format!(
+                "node_{state}_cpu_millis{{node_id=\"worker\"}} {value}"
+            )));
+        }
+        for (model, state, value) in [
+            ("removed", "capacity", 0),
+            ("removed", "reserved", 1),
+            ("removed", "available", 0),
+            ("removed", "overcommitted", 1),
+            ("unhealthy", "capacity", 0),
+            ("unhealthy", "reserved", 0),
+        ] {
+            let kind = if model == "removed" { "gpu" } else { "npu" };
+            assert!(text.contains(&format!("node_devices{{node_id=\"worker\",kind=\"{kind}\",model=\"{model}\",state=\"{state}\"}} {value}")));
+        }
+    }
+
     #[test]
     fn missing_and_unhealthy_devices_keep_reservations_and_escape_models() {
         let mut ledger = DeviceLedger::default();

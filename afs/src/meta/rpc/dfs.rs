@@ -222,7 +222,7 @@ impl DfsMetaService for DfsMetaRpc {
         &self,
         request: Request<DfsLookupRequest>,
     ) -> Result<Response<DfsLookupReply>, Status> {
-        // Read RPCs require a trusted-node certificate, not a per-caller binding.
+        // Read RPCs require an authenticated Node identity, not a per-caller binding.
         authenticated_node_id(&self.0, &request)?;
         let request = request.into_inner();
         require_text(&request.namespace_id, "namespace_id")?;

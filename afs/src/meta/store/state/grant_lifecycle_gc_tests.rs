@@ -23,6 +23,7 @@ fn fixture() -> (State, RootAccessGrant) {
         home_node_id: "home".into(),
         home_session_id: "s".into(),
         local_prepare_id: "p".into(),
+        quota_limit_bytes: None,
         created_at_revision: StoreRevision(1),
         updated_at_revision: StoreRevision(1),
         nfs_addr: String::new(),

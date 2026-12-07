@@ -1,0 +1,6 @@
+apiVersion: v2
+name: agent-dx
+version: 0.6.0
+appVersion: "2026.10"
+description: Modular Agent-DX core platform deployment with configurable Ingress topology
+type: application

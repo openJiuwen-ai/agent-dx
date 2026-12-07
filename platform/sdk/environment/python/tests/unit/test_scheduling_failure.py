@@ -31,7 +31,7 @@ class SchedulingFailureTest(unittest.TestCase):
             calls.append(request)
             detail = {"code": "DEADLINE_EXCEEDED", "retry": "never",
                       "outcome": "not_started", "requestId": "create-test",
-                      "environmentId": "default-test", "schedulingFailure": diagnosis}
+                      "environmentId": "default-test", "stage": "scheduling", "schedulingFailure": diagnosis}
             payload = {"message": "scheduling deadline: insufficient CPU", "error": detail}
             if sse:
                 payload.update(status="timeout", errorCode=504)
@@ -46,6 +46,7 @@ class SchedulingFailureTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         sleep.assert_not_called()
         self.assertEqual(error.scheduling_failure, diagnosis)
+        self.assertEqual(error.stage, "scheduling")
         self.assertEqual((error.retry, error.outcome), ("never", "not_started"))
         self.assertEqual(error.request_id, "create-test")
         self.assertEqual(error.environment_id, "default-test")

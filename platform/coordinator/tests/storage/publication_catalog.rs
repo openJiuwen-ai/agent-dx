@@ -97,6 +97,13 @@ async fn publication_reset_preserves_delete_and_recreate_generation_without_redi
     assert_eq!(frame.upserts.len(), 1);
     let current = frame.upserts[0].record.as_ref().unwrap();
     assert_eq!(current.assignment.as_ref().unwrap().generation, 2);
+    assert_eq!(
+        (
+            current.creation_request_id.as_str(),
+            current.creation_generation
+        ),
+        ("new", 2)
+    );
     assert_eq!(current.runtime.as_ref().unwrap().id, next.runtime.id);
 }
 
@@ -214,7 +221,12 @@ async fn publication_overflow_recovers_during_continuous_writes_and_again_after_
 #[ignore = "requires isolated Redis; run storage suite"]
 async fn publication_resolves_a_timed_out_write_before_publishing_its_repair() {
     let mut rig = common::Redis::new().await;
-    let session = rig.store().await.begin(1).await.unwrap();
+    let session = rig
+        .store_with_timeout(Duration::from_millis(300))
+        .await
+        .begin(1)
+        .await
+        .unwrap();
     register(&session, "node").await;
     let publisher = RoutePublisher::new(session.clone(), Peers::network());
     publisher.refresh().await.unwrap();
@@ -283,11 +295,15 @@ async fn failed_initial_publication_read_keeps_committed_catalog_available() {
         .unwrap();
     let publisher = RoutePublisher::new(session.clone(), Peers::network());
     publisher.refresh().await.unwrap();
+    // Snapshot-backed publication reads storage during preparation instead of
+    // using the ordinary-create cache to submit a speculative write directly.
+    let mut unwritten = record("unwritten", 2);
+    unwritten.spec.snapshot_id = Some("source-snapshot".into());
     rig.crash();
-    assert!(session
-        .publish_initial(record("unwritten", 2), "", "")
-        .await
-        .is_err());
+    assert!(matches!(
+        session.publish_initial(unwritten, "", "").await,
+        Err(Error::Unavailable(_))
+    ));
     // Preparation only read Redis. With no EVAL attempted, a new directory
     // snapshot remains available from the already committed in-memory catalog.
     publisher.refresh().await.unwrap();
@@ -304,4 +320,59 @@ async fn failed_initial_publication_read_keeps_committed_catalog_available() {
             .id,
         "existing"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run storage suite"]
+async fn failed_cached_initial_publication_waits_for_authoritative_repair() {
+    let mut rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    session
+        .publish_initial(record("existing", 1), "", "")
+        .await
+        .unwrap();
+    let publisher = RoutePublisher::new(session.clone(), Peers::network());
+    publisher.refresh().await.unwrap();
+    rig.crash();
+    assert!(matches!(
+        session
+            .publish_initial(record("unwritten", 2), "", "")
+            .await,
+        Err(Error::Unavailable(_))
+    ));
+    // The ordinary-create cache permits submitting EVAL without a Redis read.
+    // Its unknown result must be resolved before a fresh directory is served.
+    assert!(matches!(
+        publisher.refresh().await,
+        Err(Error::Unavailable(_))
+    ));
+    let mut request = Request::new(pb::WatchEnvironmentsRequest {});
+    request
+        .metadata_mut()
+        .insert("adx-component", "apiserver".parse().unwrap());
+    assert!(matches!(
+        publisher.watch_environments(request).await,
+        Err(status) if status.code() == tonic::Code::Unavailable
+    ));
+
+    rig.start().await;
+    publisher.refresh().await.unwrap();
+    let frame = directory(&publisher).await;
+    assert_eq!(frame.upserts.len(), 1);
+    assert_eq!(
+        frame.upserts[0]
+            .record
+            .as_ref()
+            .unwrap()
+            .spec
+            .as_ref()
+            .unwrap()
+            .id,
+        "existing"
+    );
+    assert!(matches!(
+        session.get("unwritten").await,
+        Err(Error::NotFound)
+    ));
 }

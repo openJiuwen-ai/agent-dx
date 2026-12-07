@@ -96,6 +96,19 @@ pub(super) fn condition_matches(state: &State, condition: &TxnCondition) -> bool
                     MetaEntity::Root(root) if root.root_epoch == *root_epoch
                 )
             }),
+        TxnCondition::RootQuotaCapacity {
+            home_node_id,
+            root_id,
+            new_limit_bytes,
+            capacity_available_bytes,
+        } => {
+            let committed = state.root_quota_limits(home_node_id, root_id);
+            match committed.checked_add(*new_limit_bytes) {
+                // 溢出视同超卖：拒绝而不是回绕放行。
+                Some(total) => total <= *capacity_available_bytes,
+                None => false,
+            }
+        }
         TxnCondition::RootCommandAcked {
             command_id,
             node_id,

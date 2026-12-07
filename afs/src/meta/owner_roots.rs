@@ -65,6 +65,11 @@ pub trait OwnerRootAuthority: Send + Sync {
     ) -> MetaFuture<'_, RootCommandBatch>;
     fn ack_revocation(&self, input: AckRevocationInput) -> MetaFuture<'_, u64>;
     fn recover_root(&self, input: RecoverRootInput) -> MetaFuture<'_, RootAccessGrant>;
+    /// 5.5 动态调额的 Meta 持久化：Home 已在内核生效并读回校验后，更新
+    /// RootRecord 的权威 limit。失败（含条件失败）RootRecord 保持原值。
+    fn update_root_quota(&self, _input: UpdateRootQuotaInput) -> MetaFuture<'_, ()> {
+        Box::pin(async { Err(unavailable_meta_store()) })
+    }
 }
 
 pub struct MissingOwnerRootAuthority;
@@ -714,15 +719,53 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                 home_node_id: record.home_node_id.clone(),
                 home_session_id: record.home_session_id.clone(),
                 local_prepare_id: input.local_prepare_id.clone(),
+                // Home 门禁已生效（fail-closed）的硬配额；随激活进入 Meta 的
+                // workspace → {projid, limit} 权威映射。
+                quota_limit_bytes: input.quota_limit_bytes,
                 created_at_revision: StoreRevision::ZERO,
                 updated_at_revision: StoreRevision::ZERO,
                 // Filled by the outlet snapshot from the home's session.
                 nfs_addr: String::new(),
             };
+            // 容量准入（不超卖）：配额启用时，同一 Home 全部活跃根的限额
+            // 之和加新根限额不得超过 Home 随请求复述的静态容量线（节点
+            // 会话启动时 statvfs 取一次，预分配语义）。预检查给出带数值
+            // 的错误；事务条件在提交锁内复检，闭合并发激活的竞态窗口。
+            // 未启用配额（None）跳过整条检查。
+            // 提交段错误翻译使用仍可读取的 reservation record 作为身份证据。
+            if let Some(limit) = input.quota_limit_bytes {
+                let snapshot = self.store.read(MetaRead::ActiveRoots).await?;
+                let committed =
+                    quota_limits_of(&snapshot.entities, &root.home_node_id, &root.root_id);
+                // 存量纳管（adopted）豁免容量线：目录里的数据已占用物理
+                // 空间，拒绝只会让存量业务整体不可用。代价是多根限额之和
+                // 可超过卷容量，单根仍受内核硬限约束，全局由 ENOSPC 兜底。
+                // 这里只记录观测日志；新建与调额不豁免。
+                let reserved = committed.saturating_add(limit);
+                if input.adopted {
+                    if reserved > input.capacity_available_bytes {
+                        afs_logging::warn!("ownerfs.quota.adopt_overcommitted";
+                            "home_node_id" => root.home_node_id.clone(),
+                            "root_id" => root.root_id.clone(),
+                            "reserved_bytes" => reserved,
+                            "limit_bytes" => limit,
+                            "capacity_bytes" => input.capacity_available_bytes,
+                            "overcommit_bytes" => reserved
+                                .saturating_sub(input.capacity_available_bytes));
+                    }
+                } else if reserved > input.capacity_available_bytes {
+                    return Err(quota_capacity_exceeded(
+                        &root.home_node_id,
+                        committed,
+                        limit,
+                        input.capacity_available_bytes,
+                    ));
+                }
+            }
             let grant = home_grant(&root, 1);
             let mut txn = MetaTxn::new(key.clone(), StoreOperation::ActivateRoot);
             txn.conditions.extend([
-                TxnCondition::RequestAbsent(key),
+                TxnCondition::RequestAbsent(key.clone()),
                 TxnCondition::NodeSessionCurrent {
                     node_id: root.home_node_id.clone(),
                     session_id: root.home_session_id.clone(),
@@ -732,6 +775,16 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                 }),
                 TxnCondition::EntityEquals(MetaEntity::RootReservation(record.clone())),
             ]);
+            if !input.adopted
+                && let Some(limit) = input.quota_limit_bytes
+            {
+                txn.conditions.push(TxnCondition::RootQuotaCapacity {
+                    home_node_id: root.home_node_id.clone(),
+                    root_id: root.root_id.clone(),
+                    new_limit_bytes: limit,
+                    capacity_available_bytes: input.capacity_available_bytes,
+                });
+            }
             txn.mutations.extend([
                 TxnMutation::Put(MetaEntity::Root(root)),
                 TxnMutation::Put(MetaEntity::RootGrant(grant.clone())),
@@ -744,10 +797,33 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                     result: OperationResult::RootGrant(grant.clone()),
                 }),
             ]);
-            let OperationResult::RootGrant(grant) =
-                commit_or_replay(self.store.as_ref(), txn).await?
-            else {
-                return Err(invalid("activate replay returned wrong result type"));
+            let grant = match commit_or_replay(self.store.as_ref(), txn).await {
+                Ok(OperationResult::RootGrant(grant)) => grant,
+                Ok(_) => return Err(invalid("activate replay returned wrong result type")),
+                Err(error) => {
+                    // 并发竞态败者：只有确认 RootQuotaCapacity 是唯一未满足
+                    // 的条件时才翻译为 503；会话失效、reservation/root 被
+                    // 并发改写等失败必须保留原错误。
+                    if let Some(limit) = input.quota_limit_bytes
+                        && !input.adopted
+                        && let Some(committed) = activate_capacity_blocker(
+                            self.store.as_ref(),
+                            &key,
+                            &record,
+                            limit,
+                            input.capacity_available_bytes,
+                        )
+                        .await
+                    {
+                        return Err(quota_capacity_exceeded(
+                            &record.home_node_id,
+                            committed,
+                            limit,
+                            input.capacity_available_bytes,
+                        ));
+                    }
+                    return Err(error);
+                }
             };
             Ok(grant)
         })
@@ -1262,6 +1338,10 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                 Some(MetaEntity::RootGrant(grant)) => grant.access_generation.saturating_add(1),
                 _ => 1,
             };
+            // 整记录相等条件（M2）：recover 是 read-modify-write，并发提交
+            // 的字段（如 quota_limit_bytes）不允许被本事务的陈旧快照覆盖；
+            // 条件失败即本次恢复失败，由调用方刷新后重试。
+            let original = root.clone();
             root.home_session_id = input.home_session_id.clone();
             let grant = home_grant(&root, next_generation);
             let key = request_key(
@@ -1279,6 +1359,7 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                     root_id: root.root_id.clone(),
                     root_epoch: root.root_epoch,
                 },
+                TxnCondition::EntityEquals(MetaEntity::Root(original)),
             ]);
             txn.mutations.extend([
                 TxnMutation::Put(MetaEntity::Root(root)),
@@ -1295,6 +1376,119 @@ impl OwnerRootAuthority for StoreOwnerRootAuthority {
                 return Err(invalid("recover replay returned wrong result type"));
             };
             Ok(grant)
+        })
+    }
+
+    fn update_root_quota(&self, input: UpdateRootQuotaInput) -> MetaFuture<'_, ()> {
+        Box::pin(async move {
+            if input.quota_limit_bytes == 0 {
+                return Err(invalid("quota limit must be positive"));
+            }
+            let snapshot = self
+                .store
+                .read(MetaRead::Root {
+                    root_id: input.root_id.clone(),
+                })
+                .await?;
+            let Some(MetaEntity::Root(root)) = snapshot.entity else {
+                return Err(invalid("root was not found for a quota update"));
+            };
+            if root.root_epoch != input.root_epoch
+                || root.home_node_id != input.home_node_id
+                || root.home_session_id != input.home_session_id
+            {
+                return Err(invalid("quota update caller does not match durable root"));
+            }
+            // 容量准入（不超卖）只约束提额：降额/持平不增加已承诺额度，
+            // 不能因为当前 Σ 已经超线（adopt 豁免或卷缩容）而把唯一的自救
+            // 路径也拒掉。本根旧限额不计入 Σ（被新值替换）。预检查给错误，
+            // 事务条件在提交锁内复检。
+            let old_limit = root.quota_limit_bytes.unwrap_or(0);
+            let increasing = input.quota_limit_bytes > old_limit;
+            if increasing {
+                let snapshot = self.store.read(MetaRead::ActiveRoots).await?;
+                let committed =
+                    quota_limits_of(&snapshot.entities, &root.home_node_id, &root.root_id);
+                if committed.saturating_add(input.quota_limit_bytes)
+                    > input.capacity_available_bytes
+                {
+                    return Err(quota_capacity_exceeded(
+                        &root.home_node_id,
+                        committed,
+                        input.quota_limit_bytes,
+                        input.capacity_available_bytes,
+                    ));
+                }
+            }
+            let mut updated = root.clone();
+            // 提额时 Home 先经本调用做容量准入并落账，再在本地卷 set+verify；
+            // 降额/持平不校验容量，Home 已先在内核生效后调用本方法落账。
+            updated.quota_limit_bytes = Some(input.quota_limit_bytes);
+            let key = request_key(
+                format!("{}/{}", root.home_node_id, root.home_session_id),
+                input.request_id,
+            );
+            let mut txn = MetaTxn::new(key.clone(), StoreOperation::UpdateRootQuota);
+            txn.conditions.extend([
+                TxnCondition::RequestAbsent(key.clone()),
+                TxnCondition::NodeSessionCurrent {
+                    node_id: root.home_node_id.clone(),
+                    session_id: root.home_session_id.clone(),
+                },
+                TxnCondition::EntityEquals(MetaEntity::Root(root.clone())),
+            ]);
+            if increasing {
+                txn.conditions.push(TxnCondition::RootQuotaCapacity {
+                    home_node_id: updated.home_node_id.clone(),
+                    root_id: updated.root_id.clone(),
+                    new_limit_bytes: input.quota_limit_bytes,
+                    capacity_available_bytes: input.capacity_available_bytes,
+                });
+            }
+            txn.mutations.extend([
+                TxnMutation::Put(MetaEntity::Root(updated.clone())),
+                TxnMutation::RecordRequestOutcome(super::store::RequestOutcome {
+                    request: txn.request.clone(),
+                    operation: txn.operation,
+                    // 重放校验（M1）：记录完整记录并在重放时比对参数，
+                    // 防止同 request_id 的重放悄悄返回不同的 limit。
+                    result: OperationResult::RootRecord(updated.clone()),
+                }),
+            ]);
+            let replayed = match commit_or_replay(self.store.as_ref(), txn).await {
+                Ok(OperationResult::RootRecord(replayed)) => replayed,
+                Ok(_) => return Err(invalid("quota update replay returned wrong result type")),
+                Err(error) => {
+                    // 并发竞态败者：只有确认 RootQuotaCapacity 是唯一未满足
+                    // 的条件时才翻译为 503；会话失效、root 被并发改写等失败
+                    // 必须保留原错误，不能借容量线伪装。
+                    if increasing
+                        && let Some(committed) = update_capacity_blocker(
+                            self.store.as_ref(),
+                            &key,
+                            &root,
+                            input.quota_limit_bytes,
+                            input.capacity_available_bytes,
+                        )
+                        .await
+                    {
+                        return Err(quota_capacity_exceeded(
+                            &updated.home_node_id,
+                            committed,
+                            input.quota_limit_bytes,
+                            input.capacity_available_bytes,
+                        ));
+                    }
+                    return Err(error);
+                }
+            };
+            if replayed.root_id != updated.root_id
+                || replayed.root_epoch != updated.root_epoch
+                || replayed.quota_limit_bytes != updated.quota_limit_bytes
+            {
+                return Err(invalid("quota update replay parameters do not match"));
+            }
+            Ok(())
         })
     }
 }
@@ -1433,6 +1627,17 @@ pub struct ActivateRootInput {
     pub request_id: String,
     pub reservation: WireRootReservation,
     pub local_prepare_id: String,
+    /// Home 门禁已生效的磁盘硬配额上限（字节），随激活写入 RootRecord。
+    /// `None` 表示配额未启用。
+    pub quota_limit_bytes: Option<u64>,
+    /// Home 节点会话启动时对数据卷 statvfs 取一次的 f_bavail 可用字节
+    /// （静态容量线，随请求复述）。配额启用时做容量准入（见
+    /// `admit_quota_capacity`）；0 表示未上报/未启用。
+    pub capacity_available_bytes: u64,
+    /// 是否来自存量目录纳管。纳管豁免容量线：存量数据已占用空间，
+    /// 拒绝只会让业务不可用；限额仍按默认额度持久化，超线仅记观测日志。
+    /// 新建恒为 false。
+    pub adopted: bool,
 }
 
 pub struct WireRootReservation {
@@ -1444,6 +1649,21 @@ pub struct WireRootReservation {
     pub prepare_token: String,
     pub requester_node_id: String,
     pub requester_session_id: String,
+}
+
+#[derive(Clone)]
+pub struct UpdateRootQuotaInput {
+    pub request_id: String,
+    pub root_id: String,
+    pub root_epoch: u64,
+    pub home_node_id: String,
+    pub home_session_id: String,
+    /// 新的硬配额上限（字节）；必须为正。
+    pub quota_limit_bytes: u64,
+    /// Home 节点会话启动时对数据卷 statvfs 取一次的 f_bavail 可用字节
+    /// （静态容量线，随请求复述）；提额必须过同一容量准入，防调额旁路
+    /// 超卖。0 表示未上报，按容量不足拒绝（fail-closed）。
+    pub capacity_available_bytes: u64,
 }
 
 pub struct AbortRootInput {
@@ -1549,6 +1769,7 @@ mod digest_tests {
             home_node_id: home.to_owned(),
             home_session_id: "s".to_owned(),
             local_prepare_id: "p".to_owned(),
+            quota_limit_bytes: None,
             created_at_revision: StoreRevision::ZERO,
             updated_at_revision: StoreRevision::ZERO,
             nfs_addr: addr.to_owned(),
@@ -1581,6 +1802,10 @@ pub(super) fn active_roots_digest(roots: &[RootRecord]) -> String {
         // `nfs_addr` is part of the answer: without it a home that moves to a
         // new address would keep the old digest, the client would get
         // `unchanged`, and it would dial the stale address forever.
+        // `quota_limit_bytes` is deliberately not part of the digest: it drives
+        // outlet convergence only (where the workspace lives and how to dial
+        // it), and REST quota lookups read Meta directly — a quota change must
+        // not invalidate every client's outlet snapshot.
         for field in [&root.root_id, &root.home_node_id, &root.nfs_addr] {
             hasher.update(&(field.len() as u64).to_le_bytes());
             hasher.update(field.as_bytes());
@@ -1832,6 +2057,125 @@ fn merge_rights(
     out
 }
 
+async fn request_outcome_absent(store: &dyn MetaStore, key: &RequestKey) -> bool {
+    matches!(
+        store.read(MetaRead::RequestOutcome(key.clone())).await,
+        Ok(snapshot) if snapshot.request_outcome.is_none()
+    )
+}
+
+async fn node_session_current(store: &dyn MetaStore, node_id: &str, session_id: &str) -> bool {
+    matches!(
+        store
+            .read(MetaRead::CurrentNodeSession {
+                node_id: node_id.to_owned(),
+            })
+            .await,
+        Ok(snapshot)
+            if matches!(
+                &snapshot.entity,
+                Some(MetaEntity::NodeSession(session)) if session.session_id == session_id
+            )
+    )
+}
+
+/// 提交锁内 `RootQuotaCapacity` 失败后的**精确**复核。只有同时满足以下
+/// 条件才返回 `Some(committed)`：
+///
+/// - 请求结果尚未记录（否则是 request 重放/复用，不是容量失败）；
+/// - 该 root 仍不存在（否则 `Missing(Root)` 才是失败原因）；
+/// - reservation 记录仍与本次激活的输入完全一致；
+/// - Home 会话仍是当前会话；
+/// - 按提交后的权威 Σ 确实超线。
+///
+/// 这样会话过期、reservation/root 被并发改写等失败不会被伪装成 503
+/// 容量错误，避免 Home 把非容量失败当成容量拒绝而做错误补偿。
+pub(crate) async fn activate_capacity_blocker(
+    store: &dyn MetaStore,
+    key: &RequestKey,
+    reservation: &RootReservationRecord,
+    new_limit_bytes: u64,
+    capacity_available_bytes: u64,
+) -> Option<u64> {
+    if !request_outcome_absent(store, key).await {
+        return None;
+    }
+    let Ok(root) = store
+        .read(MetaRead::Root {
+            root_id: reservation.root_id.clone(),
+        })
+        .await
+    else {
+        return None;
+    };
+    if root.entity.is_some() {
+        return None;
+    }
+    let Ok(snapshot) = store
+        .read(MetaRead::RootReservation {
+            root_id: reservation.root_id.clone(),
+        })
+        .await
+    else {
+        return None;
+    };
+    if snapshot.entity != Some(MetaEntity::RootReservation(reservation.clone())) {
+        return None;
+    }
+    if !node_session_current(
+        store,
+        &reservation.home_node_id,
+        &reservation.home_session_id,
+    )
+    .await
+    {
+        return None;
+    }
+    let Ok(active) = store.read(MetaRead::ActiveRoots).await else {
+        return None;
+    };
+    let committed = quota_limits_of(
+        &active.entities,
+        &reservation.home_node_id,
+        &reservation.root_id,
+    );
+    (committed.saturating_add(new_limit_bytes) > capacity_available_bytes).then_some(committed)
+}
+
+/// 调额并发竞态败者的精确复核：只有 root 记录仍等于本次读取的旧记录、
+/// Home 会话仍当前、请求结果尚未记录，且按提交后的权威 Σ 超线时，才
+/// 把失败翻译为容量 503。
+pub(crate) async fn update_capacity_blocker(
+    store: &dyn MetaStore,
+    key: &RequestKey,
+    original: &RootRecord,
+    new_limit_bytes: u64,
+    capacity_available_bytes: u64,
+) -> Option<u64> {
+    if !request_outcome_absent(store, key).await {
+        return None;
+    }
+    let Ok(snapshot) = store
+        .read(MetaRead::Root {
+            root_id: original.root_id.clone(),
+        })
+        .await
+    else {
+        return None;
+    };
+    if snapshot.entity != Some(MetaEntity::Root(original.clone())) {
+        return None;
+    }
+    if !node_session_current(store, &original.home_node_id, &original.home_session_id).await {
+        return None;
+    }
+    let Ok(active) = store.read(MetaRead::ActiveRoots).await else {
+        return None;
+    };
+    let committed = quota_limits_of(&active.entities, &original.home_node_id, &original.root_id);
+    (committed.saturating_add(new_limit_bytes) > capacity_available_bytes).then_some(committed)
+}
+
 fn invalid(message: impl Into<String>) -> Error {
     Error::coded(afs_error::META_CATALOG_INVALID_REQUEST, message)
 }
@@ -1846,6 +2190,35 @@ fn root_busy(message: impl Into<String>) -> Error {
 
 fn home_unavailable(message: impl Into<String>) -> Error {
     Error::coded(afs_error::META_OWNER_HOME_UNAVAILABLE, message)
+}
+
+/// `home` 上全部活跃根的 quota_limit_bytes 之和（不含 `exclude` 自身；
+/// None/0 的根不占预算）。与 `State::root_quota_limits` 同口径，供
+/// activate/update 的预检查使用；事务条件在提交锁内用同一实现复检。
+fn quota_limits_of(entities: &[MetaEntity], home: &str, exclude: &str) -> u64 {
+    entities
+        .iter()
+        .filter_map(|entity| match entity {
+            MetaEntity::Root(root) if root.home_node_id == home => {
+                Some((root.root_id.as_str(), root.quota_limit_bytes))
+            }
+            _ => None,
+        })
+        .filter(|(root_id, _)| *root_id != exclude)
+        .fold(0u64, |sum, (_, limit)| {
+            sum.saturating_add(limit.unwrap_or(0))
+        })
+}
+
+fn quota_capacity_exceeded(home: &str, committed: u64, new_limit: u64, available: u64) -> Error {
+    Error::coded(
+        afs_error::META_OWNER_QUOTA_CAPACITY,
+        format!(
+            "workspace quota capacity exceeded on home {home}: committed {committed} bytes \
+             plus new limit {new_limit} bytes exceeds the reported capacity line \
+             {available} bytes"
+        ),
+    )
 }
 
 fn permission_denied(message: impl Into<String>) -> Error {
@@ -2226,6 +2599,9 @@ mod tests {
 
         authority
             .activate_root(ActivateRootInput {
+                quota_limit_bytes: None,
+                capacity_available_bytes: 0,
+                adopted: false,
                 request_id: "activate-1".into(),
                 reservation: wire_reservation(&reservation),
                 local_prepare_id: "local-prepare-1".into(),
@@ -2235,6 +2611,9 @@ mod tests {
 
         let replay = authority
             .activate_root(ActivateRootInput {
+                quota_limit_bytes: None,
+                capacity_available_bytes: 0,
+                adopted: false,
                 request_id: "activate-1".into(),
                 reservation: wire_reservation(&reservation),
                 local_prepare_id: "local-prepare-2".into(),

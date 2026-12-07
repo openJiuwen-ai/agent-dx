@@ -4,7 +4,7 @@
 //! service and are `#[ignore]`d; selected without an endpoint they fail.
 
 #[cfg(feature = "meta-etcd")]
-use super::log_contract_tests::{ETCD_TEST_MAX_REQUEST_BYTES, etcd_endpoints};
+use super::log_contract_tests::{ETCD_TEST_MAX_REQUEST_BYTES, etcd_endpoints, etcd_tls};
 use super::{
     journal::{LogTip, MetaLog, encode_frame, test_records},
     kv_log::{CrashPoint, KvLog, KvService, arm_crash},
@@ -68,17 +68,26 @@ fn etcd_pair(
     let connect: Connect<super::etcd_log::EtcdService> = Box::new(move || {
         let (endpoints, prefix) = (connect_endpoints.clone(), connect_prefix.clone());
         Box::pin(async move {
-            super::etcd_log::EtcdService::connect(&endpoints, &prefix, max_request_bytes)
-                .await
-                .unwrap()
+            super::etcd_log::EtcdService::connect(
+                &endpoints,
+                &prefix,
+                max_request_bytes,
+                &etcd_tls(),
+            )
+            .await
+            .unwrap()
         })
     });
     let open: Open<super::etcd_log::EtcdService> = Box::new(move || {
         let (endpoints, prefix) = (endpoints.clone(), prefix.clone());
         Box::pin(async move {
-            let service =
-                super::etcd_log::EtcdService::connect(&endpoints, &prefix, max_request_bytes)
-                    .await?;
+            let service = super::etcd_log::EtcdService::connect(
+                &endpoints,
+                &prefix,
+                max_request_bytes,
+                &etcd_tls(),
+            )
+            .await?;
             KvLog::open(service, options).await
         })
     });
@@ -541,4 +550,126 @@ async fn etcd_staged_records() {
     staged_integrity(etcd_staged).await;
     let (connect, open) = etcd_staged();
     staged_cleanup_bounded(connect, open).await;
+}
+
+#[cfg(feature = "meta-etcd")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a dedicated etcd: set AFS_TEST_ETCD_ENDPOINTS and run with --ignored"]
+async fn etcd_starts_with_one_unreachable_endpoint() {
+    let healthy = etcd_endpoints();
+    let tls = etcd_tls();
+    let dead = if matches!(tls, afs_transport::grpc::TlsConfig::MutualTls { .. }) {
+        "https://127.0.0.1:1"
+    } else {
+        "http://127.0.0.1:1"
+    };
+    let prefix = unique_prefix();
+
+    // Write through the healthy endpoint, then reopen the same prefix with a
+    // dead endpoint in both positions and require the same tip.
+    let log = super::kv_log::EtcdLog::open_etcd(
+        &healthy,
+        &prefix,
+        ETCD_TEST_MAX_REQUEST_BYTES,
+        kv_options(None),
+        &tls,
+    )
+    .await
+    .unwrap();
+    let term = log.term();
+    let tip = log
+        .append_and_sync(LogTip::EMPTY.at(term), test_records(1))
+        .await
+        .unwrap();
+    drop(log);
+
+    for dead_first in [false, true] {
+        let mut endpoints = healthy.clone();
+        if dead_first {
+            endpoints.insert(0, dead.to_owned());
+        } else {
+            endpoints.push(dead.to_owned());
+        }
+        let log = super::kv_log::EtcdLog::open_etcd(
+            &endpoints,
+            &prefix,
+            ETCD_TEST_MAX_REQUEST_BYTES,
+            kv_options(None),
+            &tls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(log.recover().await.unwrap().tip, tip);
+        drop(log);
+    }
+
+    // A failed startup must not claim a writer term.
+    let service =
+        super::etcd_log::EtcdService::connect(&healthy, &prefix, ETCD_TEST_MAX_REQUEST_BYTES, &tls)
+            .await
+            .unwrap();
+    let term_before = service.term().await.unwrap();
+    let all_dead = [dead.to_owned(), dead.replace(":1", ":2")];
+    assert!(
+        super::etcd_log::EtcdService::connect(
+            &all_dead,
+            &prefix,
+            ETCD_TEST_MAX_REQUEST_BYTES,
+            &tls,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(service.term().await.unwrap(), term_before);
+}
+
+/// Under mTLS a wrong CA must make the first request fail instead of
+/// falling back to an unverified connection. Named without `etcd` so the
+/// plaintext etcd suite does not select it.
+#[cfg(feature = "meta-etcd")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the mTLS etcd: set AFS_TEST_ETCD_* including AFS_TEST_ETCD_WRONG_CA"]
+async fn mtls_rejects_server_signed_by_another_ca() {
+    let mut tls = etcd_tls();
+    if !matches!(tls, afs_transport::grpc::TlsConfig::MutualTls { .. }) {
+        panic!(
+            "this case needs mTLS: set AFS_TEST_ETCD_CA, AFS_TEST_ETCD_CERT and AFS_TEST_ETCD_KEY"
+        );
+    }
+    let wrong_ca = std::env::var("AFS_TEST_ETCD_WRONG_CA")
+        .expect("an mTLS etcd run needs AFS_TEST_ETCD_WRONG_CA");
+    // The endpoint must answer with the configured CA first, otherwise a
+    // rejection below could just be an unreachable service.
+    super::etcd_log::EtcdService::connect(
+        &etcd_endpoints(),
+        &unique_prefix(),
+        ETCD_TEST_MAX_REQUEST_BYTES,
+        &tls,
+    )
+    .await
+    .expect("the mTLS etcd must accept the configured CA")
+    .quota_bytes()
+    .await
+    .expect("the mTLS etcd must answer with the configured CA");
+    let afs_transport::grpc::TlsConfig::MutualTls { ca_certificate, .. } = &mut tls else {
+        unreachable!("matched above");
+    };
+    *ca_certificate = wrong_ca.into();
+    let error = match super::etcd_log::EtcdService::connect(
+        &etcd_endpoints(),
+        &unique_prefix(),
+        ETCD_TEST_MAX_REQUEST_BYTES,
+        &tls,
+    )
+    .await
+    {
+        Err(error) => error,
+        // Startup filters endpoints before the final client, but a lazy
+        // channel must still reject on its first request if it got this far.
+        Ok(service) => match service.quota_bytes().await {
+            Err(error) => error,
+            Ok(_) => panic!("an etcd server signed by another CA must be refused"),
+        },
+    };
+    assert_eq!(error.code(), afs_error::IO_UNAVAILABLE);
 }

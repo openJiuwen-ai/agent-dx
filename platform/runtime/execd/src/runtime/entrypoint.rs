@@ -22,7 +22,9 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 struct ProcessSpec {
     version: u32,
     args: Vec<String>,
+    #[serde(default)]
     cwd: String,
+    #[serde(default)]
     user: String,
 }
 
@@ -269,10 +271,12 @@ fn start_from_environment(manager: Arc<Manager>) {
         let mut command = Command::new(&spec.args[0]);
         command
             .args(&spec.args[1..])
-            .current_dir(&spec.cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !spec.cwd.is_empty() {
+            command.current_dir(&spec.cwd);
+        }
         child_env::apply(&mut command);
         command.process_group(0);
         apply_identity(&mut command, identity);
@@ -440,7 +444,10 @@ pub(crate) fn probe_command(argv: &[String]) -> Result<tokio::process::Command, 
         .get()
         .ok_or("managed workload configuration is unavailable")?;
     let mut command = tokio::process::Command::new(&argv[0]);
-    command.args(&argv[1..]).current_dir(&spec.cwd);
+    command.args(&argv[1..]);
+    if !spec.cwd.is_empty() {
+        command.current_dir(&spec.cwd);
+    }
     child_env::apply_tokio(&mut command);
     apply_identity(command.as_std_mut(), resolve_identity(&spec.user)?);
     Ok(command)
@@ -540,7 +547,9 @@ fn validate_spec(spec: &ProcessSpec) -> Result<(), String> {
     if spec.args.iter().any(|arg| arg.contains('\0')) {
         return Err("image process argument contains NUL".to_string());
     }
-    validate_canonical_absolute_path(Path::new(&spec.cwd), "image working directory")?;
+    if !spec.cwd.is_empty() {
+        validate_canonical_absolute_path(Path::new(&spec.cwd), "image working directory")?;
+    }
     if spec.user.contains('\0') {
         return Err("image user contains NUL".to_string());
     }

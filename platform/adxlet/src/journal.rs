@@ -25,6 +25,14 @@ impl JournaledResult {
                 adx_core::EnvironmentState::Failed | adx_core::EnvironmentState::Deleted
             ) || current.resources_held
                 || current.restart_pending
+                // A quota termination frees everything and forbids restart, so
+                // the general Failed authorization above is always false; the
+                // termination intent itself is an authoritative instruction and
+                // must still survive reconciliation.
+                || matches!(
+                    self.record.failure.as_ref().map(|f| f.reason),
+                    Some(adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded)
+                )
                 || !self.stopped_runtime_ids.is_empty())
     }
 }

@@ -3,9 +3,15 @@ use adx_core::scheduling::{PlacementTarget, SchedulingPolicy};
 use adx_protocol::control as pb;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+struct NodeEntry {
+    endpoint: pb::NodeEndpoint,
+    labels: BTreeMap<String, String>,
+}
+
 #[derive(Default)]
 pub(crate) struct Directory {
-    nodes: Vec<pb::NodeEndpoint>,
+    nodes: Vec<NodeEntry>,
     valid_until: Option<Instant>,
     next: usize,
 }
@@ -29,7 +35,15 @@ impl Directory {
             self.clear();
             return Err(tonic::Status::data_loss("invalid node directory"));
         }
-        self.nodes = frame.nodes;
+        self.nodes = frame
+            .nodes
+            .into_iter()
+            .map(|endpoint| {
+                let mut labels: BTreeMap<_, _> = endpoint.labels.clone().into_iter().collect();
+                labels.insert("NODE_ID".into(), endpoint.node_id.clone());
+                NodeEntry { endpoint, labels }
+            })
+            .collect();
         self.valid_until =
             Some(Instant::now() + Duration::from_millis(frame.valid_for_millis.min(5000)));
         Ok(())
@@ -41,7 +55,7 @@ impl Directory {
         let available = self
             .nodes
             .iter()
-            .filter(|node| node.accepting_allocations)
+            .filter(|node| node.endpoint.accepting_allocations)
             .count();
         if available == 0 {
             return None;
@@ -50,9 +64,9 @@ impl Directory {
         let node = self
             .nodes
             .iter()
-            .filter(|node| node.accepting_allocations)
+            .filter(|node| node.endpoint.accepting_allocations)
             .nth(self.next)
-            .cloned();
+            .map(|node| node.endpoint.clone());
         self.next += 1;
         node
     }
@@ -80,11 +94,9 @@ impl Directory {
         let matches = self
             .nodes
             .iter()
-            .filter(|node| node.accepting_allocations)
+            .filter(|node| node.endpoint.accepting_allocations)
             .filter(|node| {
-                let mut labels: BTreeMap<_, _> = node.labels.clone().into_iter().collect();
-                labels.insert("NODE_ID".into(), node.node_id.clone());
-                policy.matches_node(&labels)
+                policy.matches_node(&node.labels)
                     && policy
                         .placement_groups
                         .iter()
@@ -93,7 +105,7 @@ impl Directory {
                             let matched = group
                                 .terms
                                 .iter()
-                                .any(|term| term.selector.matches(&labels));
+                                .any(|term| term.selector.matches(&node.labels));
                             if group.anti {
                                 !matched
                             } else {
@@ -101,21 +113,25 @@ impl Directory {
                             }
                         })
             })
-            .cloned()
             .collect::<Vec<_>>();
         if matches.is_empty() {
             return self.select();
         }
         self.next %= matches.len();
-        let node = matches.get(self.next).cloned();
+        let node = matches[self.next].endpoint.clone();
         self.next += 1;
-        node
+        Some(node)
     }
     pub fn snapshot(&self) -> Option<Vec<pb::NodeEndpoint>> {
         if self.valid_until.is_none_or(|t| Instant::now() >= t) {
             return None;
         }
-        Some(self.nodes.clone())
+        Some(
+            self.nodes
+                .iter()
+                .map(|node| node.endpoint.clone())
+                .collect(),
+        )
     }
 }
 #[cfg(test)]

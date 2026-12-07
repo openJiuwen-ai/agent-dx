@@ -1,4 +1,11 @@
-use super::{HixlErrorKind, ReadTransport, RuntimeOptions, validate_group_options};
+use super::{GroupHostBudget, HixlErrorKind, ReadTransport, RuntimeOptions};
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+fn validate_group_options(options: &[RuntimeOptions]) -> Result<(), super::HixlError> {
+    super::validate_group_options(options, GroupHostBudget::default())
+}
 
 fn options(device_id: i32, port: u16) -> RuntimeOptions {
     RuntimeOptions {
@@ -20,6 +27,23 @@ fn group_options_validate_listener_and_canonical_engine_identity() {
     ipv6.engine_id = "[0:0:0:0:0:0:0:1]:7920".into();
     second.engine_id = "[::1]:7920".into();
     assert!(validate_group_options(&[ipv6, second]).is_err());
+}
+
+#[test]
+fn fabric_lanes_require_distinct_engines_without_listener_overrides() {
+    let mut first = options(0, 27000);
+    let mut second = options(1, 27001);
+    for lane in [&mut first, &mut second] {
+        lane.transport = ReadTransport::HccsFabric;
+        lane.device_listen_port = None;
+    }
+    assert!(validate_group_options(&[first.clone(), second.clone()]).is_ok());
+    second.device_listen_port = Some(27001);
+    let error = validate_group_options(&[first.clone(), second.clone()]).unwrap_err();
+    assert!(error.message.contains("device_listen_port"));
+    second.device_listen_port = None;
+    second.engine_id = first.engine_id.clone();
+    assert!(validate_group_options(&[first, second]).is_err());
 }
 
 #[test]
@@ -121,22 +145,129 @@ fn direct_lanes_ignore_unused_pool_dimensions() {
 }
 
 #[test]
-fn sixteen_lanes_accept_the_per_lane_budget() {
-    let options = (0..16)
-        .map(|device_id| RuntimeOptions {
-            device_id,
-            engine_id: format!("127.0.0.1:{}", 7920 + device_id),
-            device_listen_port: Some(27000 + device_id as u16),
-            receive_slots: 64,
-            export_slots: 64,
-            transport: ReadTransport::Hccs,
-            buffer_pool: true,
-            buffer_pool_count: 32,
-            buffer_pool_size_mib: 8,
-            ..RuntimeOptions::default()
-        })
+fn relay_and_direct_groups_use_the_same_host_budget() {
+    let mut lanes = (0..16)
+        .map(|id| options(id, 27000 + id as u16))
         .collect::<Vec<_>>();
-    assert!(validate_group_options(&options).is_ok());
+    for lane in &mut lanes {
+        lane.receive_slots = 64;
+        lane.export_slots = 64;
+    }
+    let exact = GroupHostBudget {
+        host_bytes: 8 * GIB,
+    };
+    let short = GroupHostBudget {
+        host_bytes: exact.host_bytes - 1,
+    };
+    for transport in [ReadTransport::Roce, ReadTransport::Hccs] {
+        for lane in &mut lanes {
+            lane.transport = transport;
+            lane.buffer_pool = transport == ReadTransport::Hccs;
+            lane.buffer_pool_count = 32;
+            lane.buffer_pool_size_mib = 8;
+        }
+        super::validate_group_options(&lanes, exact).unwrap();
+        let error = super::validate_group_options(&lanes, short).unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+        assert!(error.message.contains("Host"));
+    }
+    lanes[0].buffer_pool_count += 1;
+    let error = super::validate_group_options(&lanes, exact).unwrap_err();
+    assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+    assert!(error.message.contains("512 MiB"));
+}
+
+#[test]
+fn default_budget_accepts_eight_default_lanes_and_rejects_a_ninth() {
+    let lanes = (0..9)
+        .map(|id| options(id, 27000 + id as u16))
+        .collect::<Vec<_>>();
+    assert_eq!(GroupHostBudget::default().host_bytes, 16 * GIB);
+    validate_group_options(&lanes[..8]).unwrap();
+    let error = validate_group_options(&lanes).unwrap_err();
+    assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+    assert!(error.message.contains("Host"));
+}
+
+#[test]
+fn default_host_budget_rejects_a_512_gib_fabric_group() {
+    let lane = RuntimeOptions {
+        engine_id: String::new(),
+        transport: ReadTransport::HccsFabric,
+        receive_slots: 4096,
+        export_slots: 4096,
+        ..RuntimeOptions::default()
+    };
+    let lanes = vec![lane; 16];
+    let error = GroupHostBudget::default().validate(&lanes).unwrap_err();
+    assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+    assert!(error.message.contains("Host"));
+    GroupHostBudget {
+        host_bytes: 512 * GIB,
+    }
+    .validate(&lanes)
+    .unwrap();
+}
+
+#[test]
+fn fabric_budget_charges_two_separately_aligned_slabs() {
+    let lane = RuntimeOptions {
+        window_bytes: 1,
+        receive_slots: 1,
+        export_slots: 1,
+        transport: ReadTransport::HccsFabric,
+        ..RuntimeOptions::default()
+    };
+    let mut budget = GroupHostBudget {
+        host_bytes: 4 * MIB,
+    };
+    budget.validate(std::slice::from_ref(&lane)).unwrap();
+    budget.host_bytes -= 1;
+    let error = budget.validate(&[lane]).unwrap_err();
+    assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+}
+
+#[test]
+fn zero_host_budget_is_invalid() {
+    let budget = GroupHostBudget { host_bytes: 0 };
+    let error = budget.validate(&[RuntimeOptions::default()]).unwrap_err();
+    assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn unchecked_dimensions_cannot_overflow_host_accounting() {
+    let budget = GroupHostBudget {
+        host_bytes: u64::MAX,
+    };
+    let lane = RuntimeOptions {
+        window_bytes: usize::MAX / 2 + 1,
+        receive_slots: 1,
+        export_slots: 0,
+        ..RuntimeOptions::default()
+    };
+    budget.validate(std::slice::from_ref(&lane)).unwrap();
+    let huge_pool = RuntimeOptions {
+        receive_slots: 2,
+        ..lane.clone()
+    };
+    for lanes in [vec![huge_pool], vec![lane.clone(), lane]] {
+        let error = budget.validate(&lanes).unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
+        assert!(error.message.contains("Host") && error.message.contains("overflows"));
+    }
+}
+
+#[cfg(not(feature = "hixl"))]
+#[test]
+fn disabled_runtime_enforces_the_budget_before_reporting_unsupported() {
+    let budget = GroupHostBudget { host_bytes: 1 };
+    let result = super::HixlRuntimeGroup::start(vec![RuntimeOptions::default()], budget);
+    let Err(error) = result else {
+        panic!("a group exceeding the Host budget must fail");
+    };
+    assert_eq!(error.phase, super::HixlPhase::Start);
+    assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
 }
 
 #[cfg(feature = "hixl")]
@@ -150,7 +281,7 @@ mod lifecycle {
         RuntimeOptions {
             device_id,
             engine_id: format!("127.0.0.1:{}", 7920 + device_id),
-            device_listen_port: Some(27000 + device_id as u16),
+            device_listen_port: (!transport.is_fabric_mem()).then_some(27000 + device_id as u16),
             transport,
             buffer_pool: transport == ReadTransport::Hccs,
             ..RuntimeOptions::default()
@@ -249,6 +380,36 @@ mod lifecycle {
     }
 
     #[test]
+    fn budget_failure_prevents_every_lane_start() {
+        let mut starts = 0;
+        let budget = GroupHostBudget {
+            host_bytes: 2 * super::GIB,
+        };
+        let result = HixlRuntimeGroup::start_with(
+            vec![
+                options(0, ReadTransport::Roce),
+                options(1, ReadTransport::Roce),
+            ],
+            budget,
+            |_| {
+                starts += 1;
+                Err(HixlError::new(
+                    HixlPhase::Start,
+                    HixlErrorKind::NativeFailure,
+                    None,
+                    "unexpected lane start",
+                ))
+            },
+        );
+        let Err(error) = result else {
+            panic!("a group exceeding the Host budget must fail");
+        };
+        assert_eq!(error.phase, HixlPhase::Start);
+        assert_eq!(error.kind, HixlErrorKind::ResourceExhausted);
+        assert_eq!(starts, 0);
+    }
+
+    #[test]
     fn later_lane_start_failure_shuts_down_every_started_lane() {
         let calls = Arc::new(AtomicUsize::new(0));
         let closure_calls = Arc::clone(&calls);
@@ -256,22 +417,23 @@ mod lifecycle {
             options(0, ReadTransport::Roce),
             options(1, ReadTransport::Roce),
         ];
-        let result = HixlRuntimeGroup::start_with(options, move |options| {
-            if options.device_id == 1 {
-                return Err(HixlError::new(
-                    HixlPhase::Initialize,
-                    HixlErrorKind::NativeFailure,
+        let result =
+            HixlRuntimeGroup::start_with(options, GroupHostBudget::default(), move |options| {
+                if options.device_id == 1 {
+                    return Err(HixlError::new(
+                        HixlPhase::Initialize,
+                        HixlErrorKind::NativeFailure,
+                        None,
+                        "later lane failed",
+                    ));
+                }
+                Ok(fake_runtime(
+                    &options,
                     None,
-                    "later lane failed",
-                ));
-            }
-            Ok(fake_runtime(
-                &options,
-                None,
-                None,
-                Arc::clone(&closure_calls),
-            ))
-        });
+                    None,
+                    Arc::clone(&closure_calls),
+                ))
+            });
         let error = match result {
             Ok(_) => panic!("second lane startup should fail"),
             Err(error) => error,
@@ -290,6 +452,7 @@ mod lifecycle {
                 options(1, ReadTransport::Roce),
                 options(2, ReadTransport::Roce),
             ],
+            GroupHostBudget::default(),
             move |options| {
                 if options.device_id == 2 {
                     return Err(HixlError::new(
@@ -324,6 +487,7 @@ mod lifecycle {
                 options(0, ReadTransport::Hccs),
                 options(1, ReadTransport::Hccs),
             ],
+            GroupHostBudget::default(),
             move |options| {
                 Ok(fake_runtime(
                     &options,
@@ -339,6 +503,48 @@ mod lifecycle {
         };
         assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn fabric_mem_requires_every_lane_in_the_same_verified_domain() {
+        for (domains, valid) in [
+            ([Some(7), Some(7)], true),
+            ([Some(7), Some(8)], false),
+            ([Some(7), None], false),
+            ([None, Some(7)], false),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let result = HixlRuntimeGroup::start_with(
+                vec![
+                    options(0, ReadTransport::HccsFabric),
+                    options(1, ReadTransport::HccsFabric),
+                ],
+                GroupHostBudget::default(),
+                |options| {
+                    Ok(fake_runtime(
+                        &options,
+                        domains[options.device_id as usize],
+                        None,
+                        Arc::clone(&calls),
+                    ))
+                },
+            );
+            if valid {
+                let group = result.unwrap();
+                assert_eq!(
+                    group.status().allocated_bytes as u64,
+                    4 * 1024 * 1024 * 1024
+                );
+                assert_eq!(group.status().relay_hbm_budget_bytes, 0);
+                group.shutdown().unwrap();
+            } else {
+                let Err(error) = result else {
+                    panic!("accepted invalid FabricMem domains: {domains:?}");
+                };
+                assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
     }
 
     /// A lane that records each shutdown with its device id, in order.
@@ -362,6 +568,7 @@ mod lifecycle {
                 options(1, ReadTransport::Roce),
                 options(2, ReadTransport::Roce),
             ],
+            GroupHostBudget::default(),
             {
                 let order = Arc::clone(&order);
                 move |options| {
@@ -394,6 +601,7 @@ mod lifecycle {
                 options(0, ReadTransport::Roce),
                 options(1, ReadTransport::Roce),
             ],
+            GroupHostBudget::default(),
             {
                 let first_calls = Arc::clone(&first_calls);
                 let second_calls = Arc::clone(&second_calls);
@@ -418,17 +626,24 @@ mod lifecycle {
 
     #[test]
     fn quarantine_attempts_every_lane_on_both_planes() {
-        for transport in [ReadTransport::Roce, ReadTransport::Hccs] {
+        for transport in [
+            ReadTransport::Roce,
+            ReadTransport::Hccs,
+            ReadTransport::HccsFabric,
+        ] {
             let calls = Arc::new(AtomicUsize::new(0));
-            let group =
-                HixlRuntimeGroup::start_with(vec![options(0, transport), options(1, transport)], {
+            let group = HixlRuntimeGroup::start_with(
+                vec![options(0, transport), options(1, transport)],
+                GroupHostBudget::default(),
+                {
                     let calls = Arc::clone(&calls);
                     move |options| {
-                        let domain = (transport == ReadTransport::Hccs).then_some(7);
+                        let domain = transport.is_hccs().then_some(7);
                         Ok(fake_runtime(&options, domain, None, Arc::clone(&calls)))
                     }
-                })
-                .unwrap();
+                },
+            )
+            .unwrap();
             group.lane(0).unwrap().quarantine().unwrap();
             assert_eq!(group.status().state, RuntimeState::Quarantined);
             group.quarantine().unwrap();
@@ -472,6 +687,7 @@ mod lifecycle {
                 options(0, ReadTransport::Hccs),
                 options(1, ReadTransport::Hccs),
             ],
+            GroupHostBudget::default(),
             |options| {
                 Ok(fake_runtime(
                     &options,
@@ -485,9 +701,9 @@ mod lifecycle {
         let status = group.status();
         assert_eq!(group.len(), 2);
         assert_eq!(group.infos().len(), 2);
-        assert_eq!(status.allocated_bytes, 256 * 1024 * 1024);
+        assert_eq!(status.allocated_bytes as u64, 4 * 1024 * 1024 * 1024);
         assert_eq!(status.relay_hbm_budget_bytes, 128 * 1024 * 1024);
-        assert_eq!(status.export_slots, 32);
+        assert_eq!(status.export_slots, 512);
         assert_eq!(status.state, RuntimeState::Running);
     }
 }

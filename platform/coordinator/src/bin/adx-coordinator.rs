@@ -14,7 +14,7 @@ use adx_transport::tls::TlsFiles;
 use serde::Deserialize;
 #[cfg(test)]
 use std::future::Future;
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, time::Duration};
 use tokio::sync::{oneshot, watch};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +84,8 @@ struct Config {
     placement: String,
     rpc_timeout_seconds: u64,
     tls: TlsFiles,
+    #[serde(default)]
+    unauthenticated_tenant: Option<String>,
     bootstrap_credentials: Vec<Bootstrap>,
 }
 fn default_node_retention() -> u64 {
@@ -171,11 +173,35 @@ where
     }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    const WORKER_THREADS: &str = "ADX_COORDINATOR_WORKER_THREADS";
+    let worker_threads = match std::env::var(WORKER_THREADS) {
+        Ok(value) => value
+            .parse::<NonZeroUsize>()
+            .map_err(|error| format!("{WORKER_THREADS} must be a positive integer: {error}"))?
+            .get(),
+        Err(std::env::VarError::NotPresent) => 12,
+        Err(error) => return Err(format!("cannot read {WORKER_THREADS}: {error}").into()),
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
 
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _logging_guard = adx_observability::logging::init("adx-coordinator", false)?;
     let mut config: Config = read_config()?;
+    if config
+        .unauthenticated_tenant
+        .as_ref()
+        .is_some_and(|tenant| tenant.is_empty() || tenant != tenant.trim())
+    {
+        return Err(
+            "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+        );
+    }
     resolve_advertised_address(&mut config.advertised_address, config.listen.port())?;
     if config.node_retention_seconds == 0
         || config.heartbeat_timeout_seconds == 0
@@ -389,7 +415,9 @@ async fn run_primary(
             tenants.push(entry);
         }
     }
-    session.reconcile_administrators(&administrators).await?;
+    if config.unauthenticated_tenant.is_none() {
+        session.reconcile_administrators(&administrators).await?;
+    }
     for (key, credential) in tenants {
         session.bootstrap_credential(&key, &credential).await?;
     }
@@ -627,7 +655,7 @@ async fn run_primary(
                 .max_encoding_message_size(64 * 1024 * 1024),
             )
             .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                adx_transport::rpc::server_tcp_incoming(listener)?,
                 async move {
                     let _ = server_shutdown.await;
                 },

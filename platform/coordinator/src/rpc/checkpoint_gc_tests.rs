@@ -91,6 +91,7 @@ async fn local_collection_excludes_new_references(snapshot: bool, duplicate_loca
                     accepting_allocations: true,
                     ..Default::default()
                 },
+                create_channel: Default::default(),
             },
         );
     }

@@ -1060,12 +1060,7 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// The authenticated peer of a test server is always this Node.
 struct FixedPeer(&'static str);
 impl crate::node::rpc::data::PeerAuthenticator for FixedPeer {
-    fn authenticate(
-        &self,
-        _: &tonic::metadata::MetadataMap,
-        _: Option<std::net::SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok(self.0.into())
     }
 }
@@ -1319,7 +1314,12 @@ async fn h2_pr318_readers_of_crossed_chunks_never_wait_for_each_other() {
         "{:?}",
         pair.elapsed
     );
-    assert_eq!(pair.writer_reads, 4);
+    // One reader may finish and publish its first Chunk before the other
+    // asks for it. That ready holder copy legitimately avoids a writer read.
+    assert_eq!(
+        pair.writer_bytes + pair.holder_bytes,
+        4 * PAIR_CHUNK_BYTES as u64
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1376,11 +1376,13 @@ fn metric_value(registry: &afs_metrics::Registry, sample: &str) -> u64 {
         .map_or(0, |value| value.trim().parse().unwrap())
 }
 
+const PAIR_CHUNK_BYTES: usize = 3 * 65536 + 17;
+
 /// CRC Chunks for the pair test: one, or two ranked oppositely for r1 and
 /// r2 (r1 above r2 for the first).
 fn pair_chunks(two: bool) -> Vec<(StagedChunk, Vec<u8>)> {
     let make = |seed: u32| {
-        let bytes: Vec<u8> = (0..(3 * 65536 + 17))
+        let bytes: Vec<u8> = (0..PAIR_CHUNK_BYTES as u32)
             .map(|i: u32| (i.wrapping_add(seed) % 249) as u8)
             .collect();
         let staged =
@@ -1638,13 +1640,25 @@ async fn pair_read(
         let mut service = dfs_reuse_test_service(local, Arc::new(DenyDfsReadAuthorizer));
         service.payload_metrics = Some(DfsPayloadMetrics::register(&registry).unwrap());
         service.authenticator = Arc::new(FixedPeer(other));
-        service.holders = Some(crate::node::rpc::data::HolderServe::new(
+        let holder = crate::node::rpc::data::HolderServe::new(
             Arc::new(AnyHolderGrant),
             shared,
             engine.holder_in_flight().unwrap(),
             (*name).into(),
             1,
-        ));
+        );
+        if matches!(start, Start::HigherFirst) && index == higher {
+            // Release at the actual wait boundary. Polling the metric from
+            // the test task can consume the 200 ms budget on a busy worker.
+            let writer = writer_reads.clone();
+            holder.on(
+                crate::node::rpc::data::HolderTestPoint::Waiting,
+                move || {
+                    writer.open();
+                },
+            );
+        }
+        service.holders = Some(holder);
         let listener = listeners[index].take().unwrap();
         let server = tokio::spawn(async move {
             let _ = Server::builder()

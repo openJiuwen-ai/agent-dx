@@ -68,6 +68,9 @@ template_name 或 template_id 之一；模板名须由部署约束为不可变�
 模板。ADX 只向 Jiuwenbox 发送选中的字段；只接受 template_id 的交付包应配置内容 ID。
 process 定义继承镜像启动时的 argv/cwd/user，ADX 将生成 Execd
 既有 ProcessSpec 配置并独立只读挂载。业务镜像无需预装 Execd。入口配置通过只读 `/__adx_launch` 挂载；Conch 的 `/run`、`/proc`、`/sys`、`/dev` 及其子目录不接受 volume 目标。
+`args` 提供启动命令；`cwd` 和 `user` 可省略或设为空字符串，分别继承 Execd 的工作目录和进程身份。
+显式 `cwd` 必须为绝对路径。显式 `user` 仍由 Execd 在启动业务进程前设置用户及组身份，
+需要 Execd 具有相应权限；readiness/healthcheck 命令采用相同的工作目录和身份语义。
 
 创建环境变量与元戎执行器使用同一通道：Supervisor 放入 `policy.environment`，Conch 放入
 `policy.conch.env`，不发送创建 API 顶层 `env`。保留配置中的 policy 环境变量，并由原有
@@ -79,6 +82,8 @@ ADX 接管 cgroup、网络、bootstrap、声明的工作目录挂载和执行身
 Jiuwenbox 基础 policy 的网络默认应允许所需数据面和控制流量，bind 目标不得与 ADX 保留路径冲突；基础 policy 中保留的限制仍会生效。
 示例 supervisor 以 root 运行 Execd，由 Execd 按 ProcessSpec 切换业务用户；实际配置
 必须保证目标用户、UID/GID、目录权限及原有隔离策略相容。
+也可以在 `class.policy.process` 中设置 `run_as_user/run_as_group` 为部署账号，并省略
+镜像启动配置的 `process.user`，让 Execd 和业务进程使用同一身份。
 
 Conch CPU limit 要求整 vCPU，memory limit 要求整 MiB，不能静默舍入。设备分配、
 磁盘配额、只读业务 rootfs、extra_config、非 Local bind 以及 DNS/IPv6 网络策略会在创建前拒绝。

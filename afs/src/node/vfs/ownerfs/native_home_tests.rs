@@ -73,7 +73,11 @@ impl RootMeta for NativeHomeMeta {
         Ok(reservation)
     }
 
-    fn activate_root(&self, prepared: &root::PreparedRoot) -> Result<RootGrant> {
+    fn activate_root(
+        &self,
+        prepared: &root::PreparedRoot,
+        _capacity_available_bytes: u64,
+    ) -> Result<RootGrant> {
         let reservation = prepared.reservation();
         let pending = self.pending.lock().unwrap().remove(&reservation.id);
         if pending.as_ref() != Some(reservation) {
@@ -85,6 +89,7 @@ impl RootMeta for NativeHomeMeta {
         self.active.lock().unwrap().insert(
             reservation.id.clone(),
             RootLocation {
+                quota_limit_bytes: None,
                 id: reservation.id.clone(),
                 epoch: reservation.epoch,
                 home_node_id: self.node_id.clone(),
@@ -1344,12 +1349,7 @@ include!("native_home_fuse_fixture.rs");
 struct RemoteCreatePeer;
 
 impl crate::node::rpc::data::PeerAuthenticator for RemoteCreatePeer {
-    fn authenticate(
-        &self,
-        _: &tonic::metadata::MetadataMap,
-        _: Option<std::net::SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> Result<String> {
         Ok("node-b".into())
     }
 }
@@ -1407,6 +1407,7 @@ impl RemoteCreateFixture {
             meta,
             service,
             request: afs_protocol::node_control::PrepareOwnerRootRequest {
+                quota_limit_bytes: 0,
                 reservation: Some(wire),
                 name: b"agent-a".to_vec(),
                 mode: 0o750,

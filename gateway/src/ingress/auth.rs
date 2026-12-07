@@ -18,6 +18,7 @@ const HEADER_X_AUTH: &str = "x-auth";
 pub struct IngressAuthenticator {
     verifier: Option<Arc<dyn CredentialVerifier>>,
     required: bool,
+    fixed_identity: Option<AuthenticatedIdentity>,
     validate_iam: bool,
     iam_address: String,
     cache_ttl: Duration,
@@ -92,6 +93,7 @@ impl IngressAuthenticator {
         Ok(Self {
             verifier: None,
             required,
+            fixed_identity: None,
             validate_iam,
             iam_address,
             cache_ttl,
@@ -101,6 +103,21 @@ impl IngressAuthenticator {
 
     pub fn disabled() -> Self {
         Self::new(false, false, "", Duration::ZERO).expect("disabled auth is valid")
+    }
+
+    /// Use the deployment's tenant for all public requests, without examining API Keys.
+    pub fn for_unauthenticated_tenant(tenant_id: String) -> Result<Self, AuthError> {
+        if tenant_id.is_empty() || tenant_id != tenant_id.trim() {
+            return Err(AuthError::Invalid(
+                "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+            ));
+        }
+        let mut auth = Self::disabled();
+        auth.fixed_identity = Some(AuthenticatedIdentity {
+            tenant_id,
+            expires_at_unix: None,
+        });
+        Ok(auth)
     }
 
     pub async fn authenticate_request<B>(&self, request: &Request<B>) -> Result<String, AuthError> {
@@ -122,6 +139,9 @@ impl IngressAuthenticator {
         request: &Request<B>,
         required: bool,
     ) -> Result<AuthenticatedIdentity, AuthError> {
+        if let Some(identity) = &self.fixed_identity {
+            return Ok(identity.clone());
+        }
         if let Some(identity) = request.extensions().get::<AuthenticatedIdentity>() {
             if identity
                 .expires_at_unix
@@ -180,6 +200,9 @@ impl IngressAuthenticator {
         request_id: &str,
         required: bool,
     ) -> Result<AuthenticatedIdentity, AuthError> {
+        if let Some(identity) = &self.fixed_identity {
+            return Ok(identity.clone());
+        }
         if !self.required {
             return Ok(AuthenticatedIdentity {
                 tenant_id: String::new(),
@@ -363,6 +386,28 @@ pub(super) async fn validate_with_iam(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unauthenticated_tenant_ignores_request_identity_and_credentials() {
+        let auth = IngressAuthenticator::for_unauthenticated_tenant("local".into()).unwrap();
+        let mut request = Request::builder().body(()).unwrap();
+        assert_eq!(auth.authenticate_request(&request).await.unwrap(), "local");
+        request
+            .headers_mut()
+            .insert("Authorization", "invalid".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("X-Auth", "another-key".parse().unwrap());
+        request.extensions_mut().insert(AuthenticatedIdentity {
+            tenant_id: "other".into(),
+            expires_at_unix: Some(1),
+        });
+        assert_eq!(auth.authenticate_request(&request).await.unwrap(), "local");
+        assert_eq!(auth.authenticate_token("", "test").await.unwrap(), "local");
+        for tenant in ["", " ", " local", "local "] {
+            assert!(IngressAuthenticator::for_unauthenticated_tenant(tenant.into()).is_err());
+        }
+    }
 
     fn token(payload: &str) -> String {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);

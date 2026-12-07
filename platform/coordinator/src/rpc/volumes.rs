@@ -2,51 +2,6 @@ use super::*;
 use adx_core::volumes::{StorageDomain, VolumeSpec};
 
 impl State {
-    pub(super) async fn prepare_volumes(
-        &mut self,
-        spec: &EnvironmentSpec,
-        domains: &BTreeMap<String, StorageDomain>,
-    ) -> Result<()> {
-        if !self.environments.contains_key(&spec.id) {
-            self.session.pin_volumes(spec).await?;
-        }
-        let records = self.session.resolve_volumes(spec).await?;
-        if records.is_empty() {
-            return Ok(());
-        }
-        let mut storage_domains = BTreeSet::new();
-        let mut waiting_for = None;
-        for record in records {
-            let adx_core::volumes::VolumeSource::Directory { storage_domain, .. } =
-                &record.volume.spec.source;
-            let domain = domains
-                .get(storage_domain)
-                .ok_or_else(|| Error::Invalid("unknown Volume storage domain".into()))?;
-            if domain.backend_id != record.backend_id {
-                return Err(Error::Conflict);
-            }
-            storage_domains.insert(storage_domain.clone());
-            if record.occupancy.is_some() {
-                waiting_for = Some(record.volume.uid);
-            }
-        }
-        if let Some(uid) = &waiting_for {
-            self.volume_waiters
-                .entry(uid.clone())
-                .or_default()
-                .insert(spec.id.clone());
-        }
-        self.scheduler.set_volume_placement(
-            &spec.id,
-            crate::VolumePlacement {
-                nodes: accessible_nodes(&storage_domains, domains)?,
-                storage_domains,
-                waiting_for,
-            },
-        );
-        Ok(())
-    }
-
     /// Recompute cached topology without changing occupancy waits or queue deadlines.
     pub(super) fn refresh_volume_topology(
         &mut self,
@@ -103,7 +58,142 @@ impl State {
     }
 }
 
+/// Identity captured before Volume Redis I/O. Callers revalidate after
+/// reacquiring State before using the prepared placement or original owner.
+pub(super) struct VolumePreparationEvidence {
+    id: String,
+    epoch: u64,
+    recovery_generation: u64,
+    environment: Option<Arc<StoredEnvironment>>,
+    spec: Option<EnvironmentSpec>,
+    scheduling_deadline: Option<tokio::time::Instant>,
+    requests: Option<Arc<BTreeSet<String>>>,
+}
+
+impl VolumePreparationEvidence {
+    pub(super) fn validate(&self, state: &State) -> Result<()> {
+        state.healthy()?;
+        let same_environment = match (
+            &self.environment,
+            state.lifecycle.environments.get(&self.id),
+        ) {
+            (None, None) => true,
+            (Some(previous), Some(current)) => Arc::ptr_eq(previous, &current),
+            _ => false,
+        };
+        let same_request = match (&self.requests, state.lifecycle.requests.get(&self.id)) {
+            (None, None) => true,
+            (Some(previous), Some(current)) => Arc::ptr_eq(previous, &current),
+            _ => false,
+        };
+        if state.session.epoch() != self.epoch
+            || state.recovery_generation != self.recovery_generation
+            || state.specs.get(&self.id) != self.spec.as_ref()
+            || !same_environment
+            || (self.environment.is_none()
+                && (state.scheduling_deadlines.get(&self.id).copied() != self.scheduling_deadline
+                    || !same_request))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
+
 impl CoordinatorRpc {
+    /// Prepare Volume references while retaining this Environment's publication
+    /// guard. The guard identity is checked to reject accidental cross-ID use.
+    pub(super) async fn prepare_volumes_locked(
+        &self,
+        spec: &EnvironmentSpec,
+        publication: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<VolumePreparationEvidence> {
+        if !Arc::ptr_eq(
+            tokio::sync::OwnedMutexGuard::mutex(publication),
+            &self.create_lock(format!("publication:{}", spec.id)),
+        ) {
+            return Err(Error::Invalid(
+                "Volume preparation requires its publication guard".into(),
+            ));
+        }
+        let (session, evidence) = {
+            let state = self.0.state.lock().await;
+            state.healthy()?;
+            let environment = state.lifecycle.environments.get(&spec.id);
+            if environment
+                .as_ref()
+                .is_some_and(|stored| stored.spec != *spec)
+                || state
+                    .specs
+                    .get(&spec.id)
+                    .is_some_and(|current| current != spec)
+            {
+                return Err(Error::Conflict);
+            }
+            let evidence = VolumePreparationEvidence {
+                id: spec.id.clone(),
+                epoch: state.session.epoch(),
+                recovery_generation: state.recovery_generation,
+                // The verified publication guard fences same-ID lifetime
+                // creation/publication while Redis is pending, even before a
+                // request entry exists. Recovery is fenced by epoch/version.
+                // Queue-only expiry can run without publication: retain its
+                // per-ID deadline/request identity rather than the unrelated
+                // global scheduler generation.
+                scheduling_deadline: state.scheduling_deadlines.get(&spec.id).copied(),
+                requests: state.lifecycle.requests.get(&spec.id),
+                environment,
+                spec: state.specs.get(&spec.id).cloned(),
+            };
+            (state.session.clone(), evidence)
+        };
+        if evidence.environment.is_none() {
+            session.pin_volumes(spec).await?;
+        }
+        let records = session.resolve_volumes(spec).await?;
+        let mut state = self.0.state.lock().await;
+        evidence.validate(&state)?;
+        if records.is_empty() {
+            return Ok(evidence);
+        }
+        // Dynamic mounts may change while Redis is pending. Derive placement
+        // from the current authenticated inventory, never the pre-I/O topology.
+        let domains = self.volume_domains(&state)?;
+        let mut storage_domains = BTreeSet::new();
+        let mut waiting_for = None;
+        for record in records {
+            let adx_core::volumes::VolumeSource::Directory { storage_domain, .. } =
+                &record.volume.spec.source;
+            let domain = domains
+                .get(storage_domain)
+                .ok_or_else(|| Error::Invalid("unknown Volume storage domain".into()))?;
+            if domain.backend_id != record.backend_id {
+                return Err(Error::Conflict);
+            }
+            storage_domains.insert(storage_domain.clone());
+            if record.occupancy.is_some() {
+                waiting_for = Some(record.volume.uid);
+            }
+        }
+        let nodes = accessible_nodes(&storage_domains, &domains)?;
+        if let Some(uid) = &waiting_for {
+            state
+                .volume_waiters
+                .entry(uid.clone())
+                .or_default()
+                .insert(spec.id.clone());
+        }
+        state.scheduler.set_volume_placement(
+            &spec.id,
+            crate::VolumePlacement {
+                nodes,
+                storage_domains,
+                waiting_for,
+            },
+        );
+        Ok(evidence)
+    }
+
     pub(super) fn volume_domains(&self, state: &State) -> Result<BTreeMap<String, StorageDomain>> {
         let mut domains = self
             .0
@@ -493,7 +583,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -554,7 +649,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -588,7 +688,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         let trace = adx_observability::trace::Trace::rpc("coordinator.volume.get", &request);
         trace
             .run_result(async {
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -612,7 +717,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         let trace = adx_observability::trace::Trace::rpc("coordinator.volume.list", &request);
         trace
             .run_result(async {
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -667,7 +777,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("API Server identity required"));
                 }
                 let request = request.into_inner();
@@ -683,3 +798,7 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
             .await
     }
 }
+
+#[cfg(test)]
+#[path = "volume_preparation_tests.rs"]
+mod preparation_tests;

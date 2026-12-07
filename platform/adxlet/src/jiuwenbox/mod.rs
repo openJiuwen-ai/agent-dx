@@ -48,7 +48,9 @@ pub struct Bootstrap {
 #[serde(deny_unknown_fields)]
 pub struct Process {
     pub args: Vec<String>,
+    #[serde(default)]
     pub cwd: String,
+    #[serde(default)]
     pub user: String,
 }
 
@@ -203,11 +205,10 @@ impl Config {
                     if p.args.is_empty()
                         || p.args[0].trim().is_empty()
                         || p.args.iter().any(|s| s.contains('\0'))
-                        || !absolute(Path::new(&p.cwd)) && p.cwd != "/"
-                        || p.user.trim().is_empty()
+                        || (!p.cwd.is_empty() && !absolute(Path::new(&p.cwd)) && p.cwd != "/")
                     {
                         return Err(Error::Invalid(
-                            "image process requires argv, absolute cwd and user".into(),
+                            "image process requires argv and an absolute cwd when specified".into(),
                         ));
                     }
                 }
@@ -1085,6 +1086,7 @@ impl RuntimeDriver for Jiuwenbox {
                         exit_code: None,
                         probe_failure: None,
                         message: "runtime backend restarted".into(),
+                        quota: None,
                     }),
                 });
             }

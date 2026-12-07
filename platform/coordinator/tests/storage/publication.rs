@@ -342,6 +342,10 @@ async fn new_epoch_rejects_delayed_initial_publication_without_a_pending_record(
             .unwrap(),
         Some(record)
     );
+    assert!(matches!(
+        old.published_request("tenant", "request").await,
+        Err(adx_core::Error::Conflict)
+    ));
 }
 
 #[tokio::test]

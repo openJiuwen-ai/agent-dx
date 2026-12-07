@@ -7,8 +7,15 @@ OwnerFs 与 DistributedFs（DFS）两种文件访问模式。`afs-meta` 管理�
 保持独立，只复用 ADX 的构建、发布与进程管理入口。
 
 AFS 默认不进入普通 ADX 构建和发布包；通过 `ADX_WITH_AFS=1` 显式启用。
-当前部署必须保留双向证书身份认证，并把每张受信节点证书精确绑定到一个 Node ID。
-组件间持续传输加密由统一的 `tls_encryption_enabled` 控制，默认 false；证书配置仍必需。
+跨节点部署支持三种模式：无证书 Plain、证书认证后 Plain、全程加密 mTLS。
+三种模式都使用 `cluster_nodes` 和实际 TCP 对端 IP 绑定节点身份。
+`auth_mode` 默认 `"mtls"`，Plain 必须显式设置为 `"plain"`。
+`plain` 禁止证书字段并要求 `tls_encryption_enabled=false`；
+`mtls` 要求完整证书，`tls_encryption_enabled` 省略时默认为 `true`；
+认证后 Plain 必须显式设置 `tls_encryption_enabled=false`。
+Plain 不提供密码学身份认证；任何能够以 `cluster_nodes` 中节点 IP 作为源地址
+访问 AFS 的主体，包括同机 hostNetwork 工作负载，都会获得该节点的 AFS 权限。
+Plain 只应用于节点内工作负载可信、网络源地址受控的环境。
 DFS Peer 客户端允许接收 128 KiB HTTP/2 DATA 帧；业务消息、流控窗口、正文预算、
 并发和校验合同保持不变，对端仍可发送更小的帧。
 
@@ -52,7 +59,7 @@ FUSE 依赖使用根工作区声明的官方固定 `fuser =0.18.0`。
 历史结果／watch 有界不表示全部权威实体有界：旧 NodeSession 拒绝记录、未完成及失败
 命令仍保留；安全回收范围和限制见上述部署合同。
 
-Meta 默认使用持久后端 `local-file`；也可把操作日志放在 Redis 或 etcd（`meta_store = "redis"`／`"etcd"`，Meta 仍单进程，
+Meta 默认把操作日志放在 etcd（需配置 `meta_etcd_endpoints`），也可显式选择 `local-file`、`redis`（`meta_store = "local-file"`／`"redis"`，Meta 仍单进程，
 持久性与性能边界见[部署说明](../docs/deployment/afs.md#meta-操作日志的-redisetcd-后端)）。`memory` 仅适合一次性演示；
 多 Meta/HA、完整 POSIX、跨节点文件锁、复杂故障矩阵和性能达标不在当前承诺内。
 Operator 负责创建 namespace/root grant、配置挂载和回收引用；Environment 创建尚不会
@@ -84,14 +91,14 @@ SHM 的 memfd、sealing 与原子 CLOEXEC FD 传递实现及对应运行测试�
 
 HIXL 为 OwnerFs 提供可选的远端缓冲读。不可变数据可单独启用预读窗口和小文件目录批量。
 `cargo build --locked -p afs --bins --features hixl` 在普通 Linux 构建环境中编译支持加载 HIXL 的进程。
-原生模块需要 CANN ≥ 9.1.0 的 HIXL/ACL SDK。在 SDK 环境运行
+构建原生模块时，按传输模式选择 HIXL/ACL SDK：FabricMem 需要 CANN ≥ 9.0.0；RoCE 直传（`roce:device`）需要 CANN ≥ 9.1.0。在对应的 SDK 环境运行
 `make afs-hixl-module ADX_CANN_PATH=/opt/ascend/cann AFS_HIXL_MODULE=/absolute/path/libafs_hixl.so`
 可单独构建模块。也可用
 `make afs-build ADX_WITH_AFS=1 AFS_WITH_HIXL=1 ADX_CANN_PATH=/opt/ascend/cann`
 一起构建进程和模块。部署 HIXL 时，模块放在 `afs-node` 同目录，或用进程环境变量
-`AFS_HIXL_MODULE` 指定绝对路径。CANN、HDK（≥ 25.5.0）与设备型号需使用配套组合。
+`AFS_HIXL_MODULE` 指定 `libafs_hixl.so` 的绝对路径。启用 Fabric 时，运行时从该主模块的同目录加载 `libafs_hixl_fabric.so`。CANN、HDK（≥ 25.5.0）与设备型号需使用配套组合。
 `data_mode = "grpc" | "rdma" | "hixl" | "auto"` 选择节点间正文通道，控制面走 gRPC，默认使用 `"grpc"`。
-`"hixl"` 用于启用了 HIXL 的 OwnerFs-only Node。HIXL 要求 mTLS 和显式配置 `[hixl].trusted_peers`，名单中的节点必须有 `trusted_node_certs`。默认按需读取，每次由 Home 校验授权。`"auto"` 配置 `[hixl].engine_id` 后为符合条件的 OwnerFs 缓冲读优先选择 HIXL。只有这两种配置选中 HIXL 时才加载模块。`"grpc"` 启动无需模块或 CANN 运行库。
+`"hixl"` 用于 OwnerFs-only Node，要求至少配置一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS、`cluster_nodes` 和显式配置 `[hixl].trusted_peers`，名单中的节点 ID 必须由 `cluster_nodes` 中的 IP 推导。默认按需读取，每次由 Home 校验授权。`"auto"` 仅在设备列表非空时为符合条件的 OwnerFs 缓冲读优先选择 HIXL；设备列表为空时不启用 HIXL。只有这两种配置选中 HIXL 时才加载模块。`"grpc"` 启动无需模块或 CANN 运行库。
 仅为不可变数据且授权在打开期间保持稳定的部署启用 `ownerfs_snapshot_reads`。HIXL 缓冲写需要两端开启 `ownerfs_buffered_writes`，默认关闭。
 Auto 写的 `[hixl].ownerfs_min_write_bytes` 按本次请求的正文长度判断，在申请或复用写槽前选通道。
 默认 `524288` 字节（512 KiB），有效范围 `0..=1048576`；达到阈值才尝试 HIXL，低于阈值沿用普通 RDMA/gRPC 策略。
@@ -99,9 +106,11 @@ Auto 写的 `[hixl].ownerfs_min_write_bytes` 按本次请求的正文长度判�
 写端推送至 Home 槽位后提交原文件句柄，Home 返回实际写入长度。
 OwnerFs 的 HIXL 传输在设备工作线程调用 `TransferSync`，每批 READ 或 WRITE 提交一次。RoCE 直传注册 Host 缓冲区，启用 `buffer_pool` 时使用中转池；应用写仍以 Home 返回的实际写入长度为准。
 DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
-`[hixl].transport` 选择 `"roce"`（默认）或 `"hccs"`；`buffer_pool` 默认 `false`。RoCE 可直传或启用中转池，A3 同 super-pod 域的 HCCS 必须启用中转池。两端的链路、池开关和启用时的池参数须一致；切换后重启双方 Node。RoCE 启用中转池时，两个 Node 进程都要显式设置 `HCCL_INTRA_ROCE_ENABLE=1`、`HCCL_INTRA_PCIE_ENABLE=0` 和 `HCCL_INTER_HCCS_DISABLE=TRUE`。
-`[[hixl.additional_devices]]` 最多配置 15 个额外设备，含主设备共 16 个。
-每条 lane 分配普通 Host 接收槽和导出槽时，优先选择 NPU 的 PCI NUMA 节点。无法确定 PCI 节点时，才用 `sched_getaffinity` 读取实际分配槽的 owner 线程允许使用的 CPU；只有非空掩码中的每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。没有可信节点、已有非默认内存策略或无法设置优先策略时，沿用原策略。
+`[hixl].transport` 选择 `"roce"`（默认）或 `"hccs"`；`buffer_pool` 默认 `false`。RoCE 可直传或启用中转池；同一 super-pod 内受支持的 A3 设备可使用 HCCS Buffer Pool 中转或 HCCS FabricMem 直传。两端的链路、内存模式、池开关和启用时的池参数须一致；切换前排空并停止双方 Node，更新配置后再重启。RoCE 启用中转池时，两个 Node 进程都要显式设置 `HCCL_INTRA_ROCE_ENABLE=1`、`HCCL_INTRA_PCIE_ENABLE=0` 和 `HCCL_INTER_HCCS_DISABLE=TRUE`。
+每张卡对每个 Home 复用一条控制会话。开启 `ownerfs_buffered_writes` 时，读和缓冲写共用该会话，各自持有独立票据。`[hixl].ownerfs_sessions_per_home` 限制本节点到同一 Home 跨所有 lane 的在途读写窗口总数，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。后台每个 Home 最多并发预热两条 lane；前台能复用已就绪的 lane，不必等待整组建链。本地命中预热缓存不会延长 Home 会话的有效期。
+每条 lane 的导出槽数仍为 `export_slots_per_session × ownerfs_sessions_per_home`（默认 `32 × 8 = 256`），接收槽独立配置。一个 32 MiB 满读组使用八个 4 MiB 槽，窗口预算不等于实际可并发的满读组数。
+每张卡都使用一个 `[[hixl.devices]]` 条目，最多 16 项，每项只需填写 `device_id`。引擎端口默认为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`，超出端口范围时拒绝配置。引擎 IP 可用 `[hixl].engine_ip` 指定；省略时使用 `advertise_endpoint` 中的字面 IP，仅在未配置 `advertise_endpoint` 时使用 `grpc_listen` 的 IP。启用 HIXL 时，通配监听地址不能作为引擎 IP；关闭时无需为未使用的卡配置可达 IP。每项可用 `engine_id` 覆盖完整引擎地址。Fabric 模式仅使用引擎地址，不支持独立的 SDK 监听端口。其他模式下单卡与多卡使用同一规则：SDK 监听端口默认在引擎端口上加 `10000`，若结果超过 `65535` 则改为减 `10000`；也可逐卡设置 `device_listen_port`。端口冲突会被拒绝。共用参数放在 `[hixl]` 下、首个设备条目之前。
+各 HIXL 模式共用默认容量：每条 lane 使用 4 MiB 窗口、256 个接收槽和 `32 × 8` 个导出槽，合计 2 GiB；启用中转池时另计默认 64 MiB HBM/lane。节点启动前检查全部 lane 的 Host 窗口总量，默认上限为 16 GiB。每条 lane 分配普通 Host 接收槽和导出槽时，优先选择 NPU 的 PCI NUMA 节点。无法确定 PCI 节点时，才用 `sched_getaffinity` 读取实际分配槽的 owner 线程允许使用的 CPU；只有非空掩码中的每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。没有可信节点、已有非默认内存策略或无法设置优先策略时，沿用原策略。
 
 `AFS_HIXL_NUMA` 启动日志报告 `source=pci|worker_cpu|unknown` 和 `policy=preferred|inherited`。节点偏好不保证物理页落点，不需要新增 TOML 配置，也不会自动绑核。
 
@@ -109,9 +118,9 @@ DFS 读写使用各自装配的 RDMA 或 gRPC 路径。
 [部署文档](../docs/deployment/afs.md#ownerfs-hixl-预读窗口与目录批量)，协议与失败语义见
 [架构说明](../docs/architecture/afs.md)。A2 RoCE、多设备吞吐、并发 reader 与故障恢复尚未验收。
 
-### 后续计划：HIXL Fabric 内存
+### HCCS FabricMem 直传
 
-AFS 计划支持 Fabric 内存。实现时需要按目标机型核对物理设备号与 Fabric NUMA 节点的映射。上述 PCI 和 owner 线程 CPU 回退规则仅适用于普通 Host 槽池。
+两端设置 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true` 才启用 Fabric。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。两种模式都必须在协商请求和应答中显式携带有类型的 `memory_kind`；缺省或 `unspecified`（`0`）会被拒绝。Fabric 内存优先由 ADXL 分配，AFS 在分配和注册两块 ADXL slab 期间，临时将 lane 的 owner 线程限制在本卡 PCI NUMA 节点与该线程原允许 CPU 的交集，随后恢复；无法确定或设置时沿用原亲和。此举不指定物理页节点，页落点和页型仍由 SDK 管理。软件最低条件为 CANN 9.0.0、HDK 25.5。HDK 25.5.x 必须使用 ADXL；HDK 26.0 起支持直接 ACL VMM 分配和外部注册。通过 Node 健康状态核对实际内存模式，回退时按部署文档恢复双方原配置。
 
 ## 当前能力边界
 
@@ -297,13 +306,17 @@ cargo run -p afs-client --example usrbio_round_trip -- /run/afs/node.sock /mnt/a
 
 ### Internal transport authentication and encryption
 
-Node and Meta share `tls_encryption_enabled = false` by default. With the existing
-CA/certificate/private-key/server-name configuration, mutual certificate identity
-is always verified; the switch controls ongoing TCP/gRPC encryption across read,
-write, replica, Meta and control relations. Set it to `true` consistently to keep
-full TLS, including when using standard TLS-only diagnostic clients. False uses
-an AFS-specific authenticated-handshake/plaintext protocol and gives no subsequent
-cryptographic confidentiality or integrity. See
+`auth_mode` defaults to `"mtls"`. Plain must explicitly select
+`auth_mode = "plain"` and forbids certificate paths while requiring
+`tls_encryption_enabled = false`.
+With plain, Node identity comes from `cluster_nodes` and the actual peer IP.
+Plain provides no cryptographic identity: any workload able to connect from a
+cluster node IP, including host-network workloads on that node, receives that
+node's AFS authority. Use Plain only where node-local workloads and source
+addresses are trusted.
+With mTLS, all three certificate paths are required and encryption defaults on
+when `tls_encryption_enabled` is omitted. Explicit `false` performs mutual
+certificate authentication before plaintext, while `true` keeps full TLS. See
 [transport contract](../docs/testing/afs.md#unified-internal-transport-encryption).
 
 ### 普通 DFS 写入的回复点

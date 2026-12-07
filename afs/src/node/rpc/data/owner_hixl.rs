@@ -5,8 +5,8 @@
 //! and open handle and runs the same Home validation as `OwnerFiles.Read`
 //! before any byte is read. The prepared bytes are copied into fixed HIXL
 //! export slots that stay immutable until the reader releases them. Unknown
-//! native outcomes, unreleased slots of a closed session and drain timeouts
-//! freeze admission and keep the shared runtime quarantined.
+//! native READ outcomes and unreleased slots of a closed session
+//! fence the affected lane; a drain timeout quarantines the whole runtime.
 //! Write tickets reuse those sessions and the same export pool.
 
 use std::cell::Cell;
@@ -27,17 +27,13 @@ use afs_transport::grpc::error_status::{coded_status, error_to_status};
 use afs_transport::hixl::{EngineInfo, HixlRuntimeGroup, MAX_BATCH_WINDOWS};
 use tonic::{Response, Status};
 
-use super::hixl::{
-    negotiated_lanes, next_session_id, runtime_status, validate_client_engine,
-    validate_transport_request,
-};
+use super::hixl::{negotiated_lanes, next_session_id, runtime_status, validate_client_engine};
 use super::{presented_access, remote_file_for_handle, time_ns};
 use crate::config::MAX_OWNERFS_HIXL_READ_GROUP_BYTES;
 use crate::node::data_plane::hixl::{
     ExportProvider, HixlMetrics, Operation, PendingExport, SlotChecksum, runtime_export_provider,
 };
 use crate::node::rpc::OwnerRpcMetrics;
-use crate::node::rpc::hixl::HIXL_PROTOCOL_VERSION;
 use crate::node::vfs::ownerfs::files::RemoteFile;
 use crate::node::vfs::ownerfs::root::{PresentedRootAccess, RootId};
 use crate::node::vfs::ownerfs::{
@@ -47,7 +43,9 @@ use crate::node::vfs::ownerfs::{
 mod write;
 
 const MAX_OWNER_HIXL_SESSIONS: usize = 64;
+const MAX_SESSIONS_PER_PEER: usize = crate::config::MAX_OWNERFS_HIXL_SESSIONS_PER_HOME;
 const MAX_OWNER_HIXL_RELEASE_TOMBSTONES: usize = 256;
+const MAX_OWNER_HIXL_PREPARING_READS_PER_SESSION: usize = 256;
 const MAX_OWNER_HIXL_READ_ID_BYTES: usize = 256;
 const OWNER_HIXL_SESSION_TTL: Duration = Duration::from_secs(30);
 const OWNER_HIXL_EXPORT_DEADLINE: Duration = Duration::from_secs(5);
@@ -269,6 +267,7 @@ impl OwnerBatchSource for ExecutorBatchSource {
 #[derive(Clone)]
 pub struct OwnerHixlService {
     provider: Arc<dyn ExportProvider>,
+    lane_count: usize,
     source: Arc<dyn OwnerWindowSource>,
     transfers: Arc<HomeTransfers>,
     batch_snapshots: Arc<Mutex<VecDeque<BatchDirectorySnapshot>>>,
@@ -320,6 +319,27 @@ impl Drop for PreparingExport<'_> {
     }
 }
 
+/// One admitted worker, including duplicate attempts with the same read ID.
+struct PreparingRead<'a> {
+    transfers: &'a HomeTransfers,
+    session_id: u64,
+    read_id: String,
+    _preparing: PreparingExport<'a>,
+}
+
+impl Drop for PreparingRead<'_> {
+    fn drop(&mut self) {
+        let mut registry = self
+            .transfers
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(session) = registry.sessions.get_mut(&self.session_id) {
+            session.finish_prepare(&self.read_id);
+        }
+    }
+}
+
 impl OwnerHixlService {
     /// Creates the Home window service over the process HIXL runtime group.
     pub fn new(runtime: Arc<HixlRuntimeGroup>, executor: OwnerFsPeerExecutor) -> Self {
@@ -331,6 +351,7 @@ impl OwnerHixlService {
         source: Arc<dyn OwnerWindowSource>,
     ) -> Self {
         Self {
+            lane_count: provider.lane_infos().len(),
             provider,
             source,
             transfers: Arc::new(HomeTransfers::default()),
@@ -352,6 +373,14 @@ impl OwnerHixlService {
             .ok()
             .map(|offer| offer.clone())
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_session_for_test(&self, session_id: u64) {
+        let mut registry = self.lock_registry().unwrap();
+        let session = registry.sessions.get_mut(&session_id).unwrap();
+        assert!(session.has_pending_slots());
+        session.last_used -= OWNER_HIXL_SESSION_TTL;
     }
 
     #[cfg(test)]
@@ -426,7 +455,8 @@ impl OwnerHixlService {
         self.spawn_phase(Operation::Expire, move || {
             let mut registry = service.lock_registry()?;
             registry.expire_sessions();
-            service.quarantine_pending(&mut registry, false)
+            service.quarantine_pending(&mut registry, false)?;
+            service.retry_lane_quarantines(&mut registry)
         })
         .await
     }
@@ -573,6 +603,24 @@ impl OwnerHixlService {
         PreparingExport(&self.transfers.preparing)
     }
 
+    fn track_read_prepare(
+        &self,
+        registry: &mut std::sync::MutexGuard<'_, Registry>,
+        peer: &str,
+        session_id: u64,
+        read_id: &str,
+    ) -> Result<PreparingRead<'_>, Status> {
+        registry
+            .admitting_session(session_id, peer)?
+            .start_prepare(read_id)?;
+        Ok(PreparingRead {
+            transfers: &self.transfers,
+            session_id,
+            read_id: read_id.to_owned(),
+            _preparing: self.track_prepare(registry),
+        })
+    }
+
     fn negotiate_blocking(
         &self,
         peer: &str,
@@ -590,14 +638,19 @@ impl OwnerHixlService {
         authorized.map_err(error_to_status)?;
 
         let (parameters, lanes) = negotiated_lanes(self.provider.as_ref(), request.lane_count)?;
-        let (transport, buffer_pool_count, buffer_pool_size_mib, hccs_domain_id) = parameters;
-        validate_transport_request(
+        if !parameters.matches_wire(
+            request.protocol_version,
             request.transport,
+            request.memory_kind,
             request.buffer_pool_count,
             request.buffer_pool_size_mib,
             request.hccs_domain_id,
-            parameters,
-        )?;
+        ) {
+            return Err(coded_status(
+                afs_error::NODE_TRANSFER_INVALID,
+                "HIXL version, memory, transport, pool or domain does not match the local mode",
+            ));
+        }
         let checksum = SlotChecksum::negotiate(&request.slot_checksum_algorithms);
         #[cfg(test)]
         if let Ok(mut offer) = self.offered_checksums.lock() {
@@ -607,7 +660,10 @@ impl OwnerHixlService {
         let mut registry = self.lock_registry()?;
         registry.expire_sessions();
         self.quarantine_pending(&mut registry, false)?;
-        if registry.admission_frozen || registry.draining {
+        if registry.admission_frozen
+            || registry.draining
+            || (0..lanes.len()).all(|lane| registry.lane_quarantines.contains_key(&lane))
+        {
             return Err(coded_status(
                 afs_error::NODE_TRANSFER_UNAVAILABLE,
                 "HIXL engine generation is quarantined or draining",
@@ -619,6 +675,18 @@ impl OwnerHixlService {
                 "OwnerFs HIXL session capacity is exhausted",
             ));
         }
+        if registry
+            .sessions
+            .values()
+            .filter(|s| !s.closed && s.peer == peer)
+            .count()
+            >= MAX_SESSIONS_PER_PEER
+        {
+            return Err(coded_status(
+                afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
+                "OwnerFs HIXL session capacity for this peer is exhausted",
+            ));
+        }
         // Keep recent Close/Release replies replayable without charging drained
         // sessions to the live quota. IDs never repeat, so an evicted request
         // fails closed; never evict a session that still owns native slots.
@@ -626,7 +694,7 @@ impl OwnerHixlService {
             let oldest = registry
                 .sessions
                 .iter()
-                .filter(|(_, s)| s.closed && !s.has_pending_slots())
+                .filter(|(_, s)| s.closed && !s.has_pending_slots() && s.preparing_reads.is_empty())
                 .min_by_key(|(_, s)| s.last_used)
                 .map(|(&id, _)| id)
                 .ok_or_else(|| {
@@ -647,6 +715,8 @@ impl OwnerHixlService {
                 closed: false,
                 last_used: Instant::now(),
                 reads: HashMap::new(),
+                preparing_reads: HashMap::new(),
+                preparing_count: 0,
                 writes: HashMap::new(),
                 cancelled_successors: HashMap::new(),
                 tombstones: Tombstones::default(),
@@ -656,11 +726,12 @@ impl OwnerHixlService {
         Ok(OwnerNegotiateHixlReply {
             session_id,
             home_session_id: access.home_session_id,
-            protocol_version: HIXL_PROTOCOL_VERSION,
-            transport: transport as i32,
-            buffer_pool_count,
-            buffer_pool_size_mib,
-            hccs_domain_id,
+            protocol_version: parameters.protocol_version,
+            transport: parameters.transport as i32,
+            memory_kind: parameters.memory_kind as i32,
+            buffer_pool_count: parameters.buffer_pool_count,
+            buffer_pool_size_mib: parameters.buffer_pool_size_mib,
+            hccs_domain_id: parameters.hccs_domain_id,
             lanes,
             slot_checksum_algorithm: checksum.wire() as i32,
             buffered_write_supported: self.buffered_writes,
@@ -738,13 +809,14 @@ impl OwnerHixlService {
             )
         })?;
 
-        let (window_bytes, checksum, admitted_at, _preparing) = {
+        let (window_bytes, checksum, _preparing) = {
             let mut registry = self.prepare_registry(
                 peer,
                 request.session_id,
                 Some((&access.home_session_id, request.prior_release.as_ref())),
             )?;
-            // Admitted reads remain replayable even when new admission stops.
+            // Drain still allows replay, but a lane with uncertain ownership does not.
+            registry.ensure_lane_unfenced(lane_id)?;
             let session = registry.session_mut(request.session_id, peer)?;
             let checksum = session.checksum;
             let replay = session.replay_window(&request)?;
@@ -755,7 +827,7 @@ impl OwnerHixlService {
             }
             let session = registry.admitting_session(request.session_id, peer)?;
             let window_bytes = session.prepare_slot_bytes(lane_id, request.slot_bytes)?;
-            let admitted_at = session.admit_read_id(&request.read_id)?;
+
             self.check_prepare_capacity(
                 &registry,
                 lane_id,
@@ -765,8 +837,7 @@ impl OwnerHixlService {
             (
                 window_bytes,
                 checksum,
-                admitted_at,
-                self.track_prepare(&registry),
+                self.track_read_prepare(&mut registry, peer, request.session_id, &request.read_id)?,
             )
         };
 
@@ -780,12 +851,11 @@ impl OwnerHixlService {
             length,
             window_bytes,
             checksum,
-            admitted_at,
             &rollback_failed,
         );
         if rollback_failed.get() {
             let mut registry = self.lock_registry()?;
-            self.quarantine_pending(&mut registry, true)?;
+            self.quarantine_lane(&mut registry, lane_id)?;
         }
         reply
     }
@@ -841,7 +911,6 @@ impl OwnerHixlService {
         length: usize,
         window_bytes: usize,
         checksum: SlotChecksum,
-        admitted_at: Instant,
         rollback_failed: &Cell<bool>,
     ) -> Result<OwnerPrepareReadHixlReply, Status> {
         // A rejected caller never pins slots another read could use.
@@ -867,9 +936,11 @@ impl OwnerHixlService {
         let (read, checksums) = filled?;
         let eof = read < length;
         if read == 0 {
-            self.prepare_registry(peer, request.session_id, None)?
-                .session_mut(request.session_id, peer)?
-                .check_read_id(&request.read_id, Some(admitted_at))?;
+            let mut registry = self.prepare_registry(peer, request.session_id, None)?;
+            registry.ensure_lane_unfenced(lane_id)?;
+            registry
+                .admitting_session(request.session_id, peer)?
+                .check_preparing_read(&request.read_id)?;
             return Ok(OwnerPrepareReadHixlReply {
                 session_id: request.session_id,
                 read_id: request.read_id,
@@ -886,8 +957,9 @@ impl OwnerHixlService {
 
         // An identical retry may have published its slots while this attempt filled its own.
         let mut registry = self.prepare_registry(peer, request.session_id, None)?;
+        registry.ensure_lane_unfenced(lane_id)?;
         let session = registry.session_mut(request.session_id, peer)?;
-        session.check_read_id(&request.read_id, Some(admitted_at))?;
+        session.check_preparing_read(&request.read_id)?;
         if let Some(reply) = session.replay_window(&request)? {
             return Ok(reply);
         }
@@ -982,12 +1054,13 @@ impl OwnerHixlService {
             .map_err(|_| invalid("OwnerFs HIXL batch length overflows"))?;
         let parent = OsStr::from_bytes(&request.parent_path).to_owned();
 
-        let (slot_bytes, max_slots, checksum, admitted_at, _preparing) = {
+        let (slot_bytes, max_slots, checksum, _preparing) = {
             let mut registry = self.prepare_registry(
                 peer,
                 request.session_id,
                 Some((&access.home_session_id, request.prior_release.as_ref())),
             )?;
+            registry.ensure_lane_unfenced(lane_id)?;
             let session = registry.session_mut(request.session_id, peer)?;
             let checksum = session.checksum;
             let replay = session.replay_batch(&request)?;
@@ -1003,7 +1076,7 @@ impl OwnerHixlService {
             if usize::try_from(request.max_file_bytes).map_or(true, |bytes| bytes > slot_bytes) {
                 return Err(invalid("OwnerFs HIXL batch file limit exceeds one slot"));
             }
-            let admitted_at = session.admit_read_id(&request.read_id)?;
+
             let max_slots = max_bytes / slot_bytes;
             self.check_prepare_capacity(
                 &registry,
@@ -1015,8 +1088,7 @@ impl OwnerHixlService {
                 slot_bytes,
                 max_slots,
                 checksum,
-                admitted_at,
-                self.track_prepare(&registry),
+                self.track_read_prepare(&mut registry, peer, request.session_id, &request.read_id)?,
             )
         };
 
@@ -1054,9 +1126,11 @@ impl OwnerHixlService {
             Err(error) => return Err(error_to_status(error)),
         };
         let Some(directory) = directory.filter(|_| !plan.slots.is_empty()) else {
-            self.prepare_registry(peer, request.session_id, None)?
-                .session_mut(request.session_id, peer)?
-                .check_read_id(&request.read_id, Some(admitted_at))?;
+            let mut registry = self.prepare_registry(peer, request.session_id, None)?;
+            registry.ensure_lane_unfenced(lane_id)?;
+            registry
+                .admitting_session(request.session_id, peer)?
+                .check_preparing_read(&request.read_id)?;
             return Ok(OwnerPrepareBatchHixlReply {
                 session_id: request.session_id,
                 read_id: request.read_id,
@@ -1073,12 +1147,11 @@ impl OwnerHixlService {
             plan,
             lane_id,
             checksum,
-            admitted_at,
             &rollback_failed,
         );
         if rollback_failed.get() {
             let mut registry = self.lock_registry()?;
-            self.quarantine_pending(&mut registry, true)?;
+            self.quarantine_lane(&mut registry, lane_id)?;
         }
         reply
     }
@@ -1166,7 +1239,6 @@ impl OwnerHixlService {
         plan: BatchPlan,
         lane_id: usize,
         checksum: SlotChecksum,
-        admitted_at: Instant,
         rollback_failed: &Cell<bool>,
     ) -> Result<OwnerPrepareBatchHixlReply, Status> {
         let mut pending = self.reserve_exports(
@@ -1189,8 +1261,9 @@ impl OwnerHixlService {
 
         // An identical retry may have published its slots while this attempt filled its own.
         let mut registry = self.prepare_registry(peer, request.session_id, None)?;
+        registry.ensure_lane_unfenced(lane_id)?;
         let session = registry.session_mut(request.session_id, peer)?;
-        session.check_read_id(&request.read_id, Some(admitted_at))?;
+        session.check_preparing_read(&request.read_id)?;
         if let Some(reply) = session.replay_batch(&request)? {
             return Ok(reply);
         }
@@ -1327,8 +1400,7 @@ impl OwnerHixlService {
         let mut registry = self.lock_registry()?;
         registry.expire_sessions();
         self.quarantine_pending(&mut registry, false)?;
-        if outcome == HixlReleaseOutcome::Completed
-            && request.content_validated
+        if outcome != HixlReleaseOutcome::Unknown
             && request.session_id < registry.next_session
             && !registry.sessions.contains_key(&request.session_id)
             && self
@@ -1383,7 +1455,7 @@ impl OwnerHixlService {
         outcome: HixlReleaseOutcome,
     ) -> Result<OwnerReleaseHixlReadReply, Status> {
         let mut release_error = None;
-        let mut pinned = false;
+        let mut pinned_lane = None;
         let reply = {
             let session = registry.session_mut(request.session_id, peer)?;
             if session.tombstones.matches(request) {
@@ -1402,7 +1474,7 @@ impl OwnerHixlService {
                         "OwnerFs HIXL release engine identity does not match",
                     ));
                 }
-                if outcome == HixlReleaseOutcome::NotSubmitted && record.native_outcome_unknown {
+                if outcome != HixlReleaseOutcome::Unknown && record.native_outcome_unknown {
                     return Err(coded_status(
                         afs_error::NODE_TRANSFER_INVALID,
                         "OwnerFs HIXL read has an unknown native transfer outcome",
@@ -1411,7 +1483,7 @@ impl OwnerHixlService {
                 session.last_used = Instant::now();
                 if outcome == HixlReleaseOutcome::Unknown {
                     record.native_outcome_unknown = true;
-                    pinned = true;
+                    pinned_lane = Some(record.lane_id);
                     OwnerReleaseHixlReadReply::default()
                 } else {
                     let lane_id = record.lane_id;
@@ -1425,11 +1497,11 @@ impl OwnerHixlService {
                     // identified this read generation and confirmed a terminal outcome for the group.
                     if let Err(error) = unsafe { self.provider.release_exports(lane_id, slots) } {
                         release_error = Some(runtime_status(error));
-                        pinned = true;
+                        pinned_lane = Some(lane_id);
                     }
                     if release_error.is_none() {
                         session.reads.remove(&request.read_id);
-                        session.tombstones.insert(request);
+                        session.record_read_release(request);
                         OwnerReleaseHixlReadReply {
                             consumed: true,
                             already_released: false,
@@ -1441,8 +1513,8 @@ impl OwnerHixlService {
                 }
             }
         };
-        if pinned {
-            self.quarantine_pending(registry, true)?;
+        if let Some(lane) = pinned_lane {
+            self.quarantine_lane(registry, lane)?;
         }
         if let Some(status) = release_error {
             return Err(status);
@@ -1462,7 +1534,13 @@ impl OwnerHixlService {
             ));
         }
         let mut registry = self.lock_registry()?;
-        let drained = {
+        let drained = if request.session_id < registry.next_session
+            && !registry.sessions.contains_key(&request.session_id)
+        {
+            // Only issued grants that no longer own slots can leave the registry.
+            // There is no live state to mutate or release.
+            true
+        } else {
             let session =
                 registry.bound_session(request.session_id, peer, &request.home_session_id)?;
             session.closed = true;
@@ -1474,10 +1552,24 @@ impl OwnerHixlService {
     }
 
     fn quarantine_pending(&self, registry: &mut Registry, force: bool) -> Result<(), Status> {
+        // In a multi-lane group a closed session only implicates the lanes
+        // with unresolved records. Failed retention leaves those lanes fenced.
+        let has_closed_pending = registry.has_closed_pending_slots();
+        if !force && !registry.admission_frozen && self.lane_count > 1 {
+            if !has_closed_pending {
+                return Ok(());
+            }
+            for lane in registry.closed_uncertain_lanes() {
+                if !registry.lane_quarantines.contains_key(&lane) {
+                    let _ = self.quarantine_lane(registry, lane);
+                }
+            }
+            return Ok(());
+        }
         // A frozen registry whose runtime quarantine failed keeps retrying it,
         // even when the trigger was a forced one with no closed session.
         let retry = registry.admission_frozen && !registry.runtime_quarantined;
-        if !force && !retry && !registry.has_closed_pending_slots() {
+        if !force && !retry && !has_closed_pending {
             return Ok(());
         }
         registry.admission_frozen = true;
@@ -1487,6 +1579,38 @@ impl OwnerHixlService {
         self.provider.quarantine().map_err(runtime_status)?;
         registry.runtime_quarantined = true;
         Ok(())
+    }
+
+    fn quarantine_lane(&self, registry: &mut Registry, lane: usize) -> Result<(), Status> {
+        if self.lane_count == 1 || registry.admission_frozen {
+            return self.quarantine_pending(registry, true);
+        }
+        let quarantined = registry.lane_quarantines.entry(lane).or_default();
+        if !*quarantined {
+            self.provider
+                .quarantine_lane(lane)
+                .map_err(runtime_status)?;
+            *quarantined = true;
+        }
+        Ok(())
+    }
+
+    fn retry_lane_quarantines(&self, registry: &mut Registry) -> Result<(), Status> {
+        if registry.runtime_quarantined {
+            return Ok(());
+        }
+        let mut first_error = None;
+        for (&lane, quarantined) in &mut registry.lane_quarantines {
+            if !*quarantined {
+                match self.provider.quarantine_lane(lane) {
+                    Ok(()) => *quarantined = true,
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| runtime_status(error));
+                    }
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -1723,6 +1847,8 @@ struct Registry {
     sessions: HashMap<u64, Session>,
     admission_frozen: bool,
     runtime_quarantined: bool,
+    // An entry fences admission immediately; true means native retention was acknowledged.
+    lane_quarantines: HashMap<usize, bool>,
     draining: bool,
 }
 
@@ -1738,9 +1864,36 @@ impl Registry {
         self.sessions.retain(|_, session| {
             !(session.closed
                 && !session.has_pending_slots()
+                && session.preparing_reads.is_empty()
                 && session.tombstones.is_empty()
                 && now.duration_since(session.last_used) >= OWNER_HIXL_SESSION_TTL)
         });
+    }
+
+    fn ensure_lane_unfenced(&self, lane: usize) -> Result<(), Status> {
+        if self.lane_quarantines.contains_key(&lane) {
+            return Err(coded_status(
+                afs_error::NODE_TRANSFER_UNAVAILABLE,
+                "OwnerFs HIXL lane is quarantined",
+            ));
+        }
+        Ok(())
+    }
+
+    fn closed_uncertain_lanes(&self) -> HashSet<usize> {
+        self.sessions
+            .values()
+            .filter(|session| session.closed)
+            .flat_map(|session| {
+                session.reads.values().map(|read| read.lane_id).chain(
+                    session
+                        .writes
+                        .values()
+                        .filter(|write| write.needs_quarantine())
+                        .filter_map(write::WriteRecord::lane_id),
+                )
+            })
+            .collect()
     }
 
     fn has_closed_pending_slots(&self) -> bool {
@@ -1816,6 +1969,11 @@ impl Registry {
     }
 }
 
+struct PreparingReadId {
+    attempts: usize,
+    released: bool,
+}
+
 struct Session {
     peer: String,
     home_session_id: String,
@@ -1823,6 +1981,8 @@ struct Session {
     closed: bool,
     last_used: Instant,
     reads: HashMap<String, ReadRecord>,
+    preparing_reads: HashMap<String, PreparingReadId>,
+    preparing_count: usize,
     writes: HashMap<String, write::WriteRecord>,
     cancelled_successors: HashMap<String, u64>,
     tombstones: Tombstones,
@@ -1942,7 +2102,7 @@ impl Session {
             ));
         }
         self.last_used = Instant::now();
-        self.tombstones.insert(request);
+        self.record_read_release(request);
         Ok(OwnerReleaseHixlReadReply {
             consumed: true,
             already_released: false,
@@ -1950,40 +2110,78 @@ impl Session {
         })
     }
 
-    fn admit_read_id(&mut self, read_id: &str) -> Result<Instant, Status> {
-        self.check_read_id(read_id, None)?;
-        self.last_used = Instant::now();
-        Ok(self.last_used)
+    fn record_read_release(&mut self, request: &OwnerReleaseHixlReadRequest) {
+        if let Some(preparing) = self.preparing_reads.get_mut(&request.read_id) {
+            preparing.released = true;
+        }
+        self.tombstones.insert(request);
     }
 
-    fn check_read_id(&self, read_id: &str, admitted_at: Option<Instant>) -> Result<(), Status> {
-        if self.tombstones.contains(read_id) {
-            return Err(coded_status(
-                afs_error::NODE_TRANSFER_INVALID,
-                "OwnerFs HIXL read was already released",
-            ));
+    fn start_prepare(&mut self, read_id: &str) -> Result<(), Status> {
+        if self.tombstones.contains(read_id)
+            || self
+                .preparing_reads
+                .get(read_id)
+                .is_some_and(|read| read.released)
+        {
+            return Err(read_already_released());
         }
-        // Legacy IDs are opaque. Once an abandoned ID leaves bounded history,
-        // the session can drain existing replies but cannot admit another read.
+        // Opaque legacy IDs cannot be distinguished from an evicted cancellation.
+        // Only workers already registered before eviction may finish.
         if self.tombstones.evicted_not_submitted {
             return Err(coded_status(
                 afs_error::NODE_TRANSFER_UNAVAILABLE,
                 "OwnerFs HIXL session no longer covers abandoned read IDs",
             ));
         }
-        // A release could have retired this attempt while source I/O ran.
-        // Fail closed if its tombstone could already have left bounded history.
-        if admitted_at
-            .zip(self.tombstones.last_evicted_release)
-            .is_some_and(|(admitted_at, released_at)| released_at >= admitted_at)
-        {
+        if self.preparing_count >= MAX_OWNER_HIXL_PREPARING_READS_PER_SESSION {
             return Err(coded_status(
-                afs_error::NODE_TRANSFER_INVALID,
-                "OwnerFs HIXL release history no longer covers the preparing read",
+                afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
+                "OwnerFs HIXL session has too many active read prepares",
             ));
         }
+        let preparing = self
+            .preparing_reads
+            .entry(read_id.to_owned())
+            .or_insert(PreparingReadId {
+                attempts: 0,
+                released: false,
+            });
+        preparing.attempts += 1;
+        self.preparing_count += 1;
+        self.last_used = Instant::now();
         Ok(())
     }
+
+    fn finish_prepare(&mut self, read_id: &str) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.preparing_reads.entry(read_id.to_owned())
+        {
+            self.preparing_count -= 1;
+            if entry.get().attempts == 1 {
+                entry.remove();
+            } else {
+                entry.get_mut().attempts -= 1;
+            }
+        }
+    }
+
+    fn check_preparing_read(&self, read_id: &str) -> Result<(), Status> {
+        match self.preparing_reads.get(read_id) {
+            Some(preparing) if !preparing.released => Ok(()),
+            Some(_) => Err(read_already_released()),
+            None => Err(Status::internal(
+                "OwnerFs HIXL active read registration is missing",
+            )),
+        }
+    }
+}
+
+fn read_already_released() -> Status {
+    coded_status(
+        afs_error::NODE_TRANSFER_INVALID,
+        "OwnerFs HIXL read was already released",
+    )
 }
 
 fn prepare_replay_mismatch() -> Status {
@@ -2054,7 +2252,6 @@ struct ReleaseTombstone {
 struct Tombstones {
     by_read: HashMap<String, ReleaseTombstone>,
     order: VecDeque<String>,
-    last_evicted_release: Option<Instant>,
     evicted_not_submitted: bool,
 }
 
@@ -2110,7 +2307,6 @@ impl Tombstones {
         if let Some(read_id) = self.order.pop_front()
             && let Some(entry) = self.by_read.remove(&read_id)
         {
-            self.last_evicted_release = Some(entry.inserted_at);
             self.evicted_not_submitted |= entry.outcome == HixlReleaseOutcome::NotSubmitted as i32;
         }
     }

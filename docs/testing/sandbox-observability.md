@@ -45,13 +45,13 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 
 | 指标 | 类型/单位 | 标签和边界 | 上报位置 |
 | --- | --- | --- | --- |
-| `adx_environment_create_requests_total` | counter/调用 | 原有 source=http、embedded；HTTP 在鉴权前 | API Server |
+| `adx_environment_create_requests_total` | counter/调用 | `source="http"`；HTTP 在鉴权前 | API Server |
 | `adx_environment_create_responses_total` | counter/调用 | 原有 outcome=success、failure、unknown、cancelled；含重试与重放 | API Server create 完成/取消 |
 | `adx_environment_create_in_flight` | gauge/调用 | 原有；只表示活跃调用 | API Server |
 | `adx_environment_create_duration_seconds` | histogram/秒 | 原有混合结果调用耗时 | API Server |
 | `adx_environment_create_success_call_duration_seconds` | histogram/秒 | 新增，成功实际新建调用；无业务 ID 标签 | API Server 完整 create 调用成功时 |
 | `adx_environment_create_errors_total` | counter/调用 | 新增 outcome=failure、unknown、cancelled；stage、reason 有限分类 | API Server 调用结束 |
-| `adx_environment_create_rejections_total` | counter/请求 | 新增 reason 有限分类；不属于 create 调用结果分母 | API Server HTTP/embedded 入口 |
+| `adx_environment_create_rejections_total` | counter/请求 | 新增 reason 有限分类；不属于 create 调用结果分母 | API Server HTTP 入口 |
 | `adx_environment_owned_creation_results_total` | counter/env | 新增 outcome=success、failure、timeout；已持久化的初次结果 | Coordinator 与 env 结果同 Redis CAS |
 | `adx_environment_creating` | gauge/env | 新增 state=queued、starting；中央队列或已分配未裁定 | Coordinator 当前目录 |
 | `adx_environment_create_oldest_wait_seconds` | gauge/秒 | 新增 state=queued、starting；任一起点未知时该状态年龄样本缺失 | Coordinator 当前目录 |
@@ -109,7 +109,7 @@ adxlet 在准备、启动、readiness、路由及发布阶段更新 `observation
 `adx-create-stage`、`adx-create-reason`。只有已确认发布的终态 Failed 才设置 `adx-create-terminal`。
 普通 Unavailable/DeadlineExceeded 不因为错误码相同就升级为确定创建失败。
 
-运行中断 reason：oom、runtime_exit、probe_failed、execution_missing、node_unreachable、
+运行中断 reason：oom、runtime_exit、runtime_stopped、probe_failed、execution_missing、node_unreachable、
 control_unhealthy、unknown。保留原退出码，不按 137 等单一退出码推断 OOM；用户命令非零退出
 不属于 runtime 退出。runtime_class 只有 runsc、firecracker、runc、other。
 现有 sandboxd adapter 的 OOM 分类依赖 backend 明确的 OOM 消息；没有这份证据时保留一般退出分类。

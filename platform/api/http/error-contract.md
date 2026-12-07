@@ -48,11 +48,15 @@ SSE 创建的 `final` 事件保留 `errorCode` 数值字段，并携带同一个
 
 ## 稳定错误码
 
+默认部署要求用户 API Key，缺失、无效或过期的 Key 返回 401。可信单租户部署可配置
+`unauthenticated_tenant`：公共请求统一使用配置的租户及管理员身份，不校验 API Key；
+请求参数校验、资源状态和执行错误仍遵循下表。配置与使用方法见[无 TLS 部署](../../../docs/deployment/no-tls.md)。
+
 | 稳定码 | gRPC | HTTP | retry | outcome | 说明 |
 |---|---|---:|---|---|---|
 | `INVALID_ARGUMENT` | `InvalidArgument`、`OutOfRange` | 400、413 | `never` | `not_started` | 请求格式、范围或不支持的字段组合无效 |
 | `UNAUTHENTICATED` | `Unauthenticated` | 401 | `never` | `not_started` | 凭据缺失、无效或过期 |
-| `PERMISSION_DENIED` | `PermissionDenied` | 403 | `never` | `not_started` | 已认证身份没有权限，包括创建请求的 host_path 不匹配 API Server 的 allowed_host_paths；实例接口可以为租户隔离映射成 404 |
+| `PERMISSION_DENIED` | `PermissionDenied` | 403 | `never` | `not_started` | 已认证身份没有权限，包括创建请求的 host_path 不匹配 API Server 的 `allowed_host_paths` 或命中 `denied_host_paths`；实例接口可以为租户隔离映射成 404 |
 | `NOT_FOUND` | `NotFound` | 404 | `never` | `terminal` | 权威状态确认资源不存在；删除接口可以将其视为幂等成功 |
 | `CONFLICT` | `AlreadyExists`、`FailedPrecondition`、`Aborted` | 409 | `never` | `not_started` | 身份、规格、代次、状态或操作参数冲突 |
 | `RESOURCE_EXHAUSTED` | `ResourceExhausted` | 429 | `after_backoff` / `never` | `not_started` / `terminal` | 准入、队列或资源暂时不足可退避；后端明确返回的创建限流失败为 terminal/never |
@@ -79,7 +83,7 @@ E2B 管理入口使用自己的协议错误响应。`POST /v2/sandboxes` 调用�
 
 创建超时使用 HTTP 504 和 `DEADLINE_EXCEEDED`。节点确认该创建已失败时，返回
 `retry=never`、`outcome=terminal`；`message` 指明 `backend preparation/runtime start`、
-`Execd readiness` 或 `route activation`，不增加公开 `stage` 字段。后端准备和运行时启动
+`Execd readiness` 或 `route activation`。生产方提供结构化阶段时，JSON 和 SSE 都返回可选的 `error.stage`。支持 `scheduling`、`runtime_prepare`、`runtime_start`、`readiness`、`route_activation`、`state_publish` 和 `unknown`。后端准备和运行时启动
 属于同一次 sandboxd Start。后端明确返回的内部超时保留 `image pull (rootfs)`、
 `image pull (volume <target>)` 或 `runtime start (<runtime>)` 及原始原因，即使创建总期限尚未到。
 只有外层计时器先到且未收到后端阶段结果时，才使用合并的准备/启动阶段文案。
@@ -120,6 +124,8 @@ sandboxd Start 的 gRPC 错误消息同样进入 HTTP `message`。创建完成�
 
 - `snapshotRevision`、`nodeCount`、`eligibleNodes`：快照版本、已知 worker 数、当前通过全部硬过滤器的 worker 数。
 - `requested`、`maxCapacity`、`maxAvailable`：请求资源、逐维最大 worker 总容量、逐维最大可用资源。资源字段为 `cpu_millis`、`memory_bytes`、`disk_bytes`；可用量已扣除预留，最大值可能来自不同 worker，不能拼成一台可用机器。
+- `compatibleResources` 为可选字段。其 `nodeCount`、`maxCapacity`、`maxAvailable` 只统计通过全部非标量硬约束的 worker。`fitsCapacityNodes` 统计在同一台 worker 的总容量上同时满足完整请求的数量。当前没有 eligible worker 且有标量不足、至少一台兼容时，零表示请求超过兼容机器总容量，正数表示已有预留阻碍放置。
+- `device_fit` 可附加 `devices_reserved`、`device_kind_unavailable`、`device_model_unavailable`、`devices_unhealthy` 或 `insufficient_devices`，计数按 worker 聚合。
 - `rejections`：各失败条件的节点计数，可重叠。标量不足使用 `insufficient_cpu`、`insufficient_memory`、`insufficient_disk`；其他键为失败过滤器名的下划线形式，如 `node_available`、`runtime_fit`、`device_fit`、`node_affinity`、`placement_groups`、`environment_affinity`、`topology_spread`。Volume 检查增加 `waiting_for_volume`（卷被占用）和 `volume_topology`（节点不可访问相关存储域）；同卷等待不阻塞其他请求，没有严格 FIFO。没有 worker 时为 `no_workers=1`。
 
 诊断不包含节点 ID、标签、其他租户的实例或内部地址。它描述到期时的集群状态，
@@ -128,7 +134,7 @@ sandboxd Start 的 gRPC 错误消息同样进入 HTTP `message`。创建完成�
 已确认撤销的响应进入普通完成缓存；同一 Request ID 的重放在缓存保留期间返回
 原失败，不重新排队，也不生成运行时失败实例记录。
 
-Activator 将完整的确定取消诊断与普通 RPC 超时分开处理：保持候选 Env ID和规格，CAS推进持久化的创建尝试序号，退避后使用新的 Request ID开始下一次尝试；旧 Request ID的缓存不被清除或刷新。结果未知、仅查询不到Env或已有执行启动/重启/恢复不会授权推进序号。该行为是Agent编排层开启新的已取消尝试，不改变SDK对单次 `retry=never` 的处理。详情见[Activator重试规则](../../../agent/activator/README.md#创建排队取消与退避)。
+Activator 将完整的确定取消诊断与普通 RPC 超时分开处理：保持候选 Env ID和规格，CAS推进持久化的创建尝试序号，退避后使用新的 Request ID开始下一次尝试；旧 Request ID的缓存不被清除或刷新。结果未知、仅查询不到Env或已有执行启动/重启/恢复不会授权推进序号。该行为是Agent编排层开启新的已取消尝试，不改变SDK对单次 `retry=never` 的处理。详情见[Activator重试规则](../../../recipes/adx-run/activator/README.md#创建排队取消与退避)。
 
 ### 创建重放缓存
 
@@ -178,6 +184,10 @@ Python SDK 对结构化错误抛出 `EnvironmentHTTPError`，并公开 `status_c
 首次状态读取失败仍抛出原异常；首次异步读取的本地计时器到期仍报告 `COMMAND_STATE_UNAVAILABLE / same_operation / unknown`。
 明确终态、不可重试错误，以及在调用方等待期限之前耗尽 30 秒读取重试预算的错误保留原有异常与诊断。
 
+watch 传输连续不可用达到 30 秒时，SDK 唤醒该连接上的等待者，继续通过 HTTP 查询原 `command_id`，不将通知通道故障报告为命令失败。后续等待仍按最多 10 秒的间隔读取状态，并沿用调用方的等待期限；watch 可在后续等待区间重新连接。服务端明确拒绝订阅仍抛出 `CommandUnavailable`，HTTP 查询的鉴权、终态和不可重试错误保留原语义。
+
+同一 watch WebSocket 内各命令订阅独立初始化，慢 Environment 不阻塞其他 Environment 的订阅和通知。单连接订阅数量上限同时覆盖初始化、已建立及正在清理的订阅，超限仍返回 `REJECTED`。退订或断开连接会取消相应订阅的初始化并释放订阅引用；命令执行继续由原生命周期管理。
+
 创建请求未显式提供名称时，SDK 使用 `create-*` Request ID 中的 UUID 生成稳定名称。跨 API Server 重试因此仍得到相同 Environment ID；查询暂时返回 404 不能触发换名称或创建第二个实例。
 
 实现位置：
@@ -210,12 +220,36 @@ Ingress 的无标记 504 时，均沿用未知结果路径。
 OOM 分为命令级与 Environment 级，不由 HTTP 502/503 或 exit_code=137 推断。
 
 - **用户进程**：Execd 只保留命令退出结果，不观测或判断 OOM。SDK `CommandResult.exit_signal` / `CommandInfo.exit_signal` 表示命令实际终止信号（如 SIGKILL=9），没有普通退出码时继续保留原来的 `exit_code=-1`。用户进程退出而 Execd/后端仍 Running 时，只是命令失败；普通 SIGKILL 不能证明 OOM。当前 sandboxd 接口没有单独的用户进程 OOM 事件，不提供 `PROCESS_OOM` 之类推断码。
-- **整个运行环境**：Adxlet 观察到后端 Exited 后、删除前调用 sandboxd `Wait`，仅将后端提供的 OOM message 转换为 `failure.reason=OomKilled`，同时保留后端 `exit_code`。原因与同一个 Environment 记录一起持久化、发布到订阅目录。`GET /api/instances?instance_id=...` 和 SDK `get_info().failure` 可读取；成功启动/恢复的新执行清除旧原因。
+- **整个运行环境**：Adxlet 观察到后端 Exited 后、删除前调用 sandboxd `Wait`，优先读取成功 RPC 的 `sandboxd-exit-reason` 元数据（`oom_killed`、`exited` 或 `runtime_stopped`）。旧 sandboxd 未返回该字段时才识别其固定的完整 OOM 消息，将已确认 OOM 转换为 `failure.reason=OomKilled`，同时保留后端 `exit_code`。`runtime_stopped` 映射为 `RuntimeStopped`，表示 VMM 或 shim 已停止且没有返回工作负载退出状态；此时数值来自后端。原因与同一个 Environment 记录一起持久化、发布到订阅目录。`GET /api/instances?instance_id=...` 和 SDK `get_info().failure` 可读取；成功启动/恢复的新执行清除旧原因。
 - SDK direct invoke 的普通传输重试耗尽后，在原 deadline 剩余时间内进行一次最长 2 秒的认证目录查询。仅当目录已经提交 `status=failed` 且 `failure.reason=OomKilled` 时返回 `EnvironmentError(code=ENVIRONMENT_OOM, retry=never, outcome=terminal)`，`failure` 属性保留详情。这是 SDK 对已确认 Environment 终态的分类，不是新的管理面 gRPC 状态，也不改变数据网关的通用 502/503 响应。
 - 当目录已提交 `status=failed` 且存在其他结构化 `failure` 时，返回 `ENVIRONMENT_FAILED / never / terminal`，不把普通退出猜测成 OOM。异常保留 `request_id`、`operation_id`、`environment_id`、`failure` 与首次数据路径错误 `first_error`。
 - 网关直接拒绝 `ENV_UNAVAILABLE / never` 时，也会在剩余 deadline 内查询一次目录以补全已提交的后端失败原因，不重试被拒绝的操作。若目录没有确认后端失败，保持网关原错误及其 retry/outcome 语义。
 - 原因尚未提交或目录 API 暂不可用时，不自动重放到不支持 invoke 的控制面接口，也不永久禁用后续 direct 调用。仅有已确认未发送的连接错误、连接池超时或缺失路由时，返回 `ENVIRONMENT_UNAVAILABLE / same_operation / not_started`；存在执行歧义时继续保留 `OUTCOME_UNKNOWN / same_operation / unknown`。失败查询不会刷新 deadline。之后可用 `get_info()` 确认原因，普通成功调用不会增加目录查询。
 - 普通退出记录 `failure.reason=Exited`；后端已消失且没有可读取退出记录时为 `Missing`，不猜测 OOM。SDK 未知结果查询的权限与普通实例查询相同，不能跨租户读取原因。
+
+### Guest file and command capacity
+
+Direct uploads and file actions return HTTP 507 on ENOSPC
+(`FILESYSTEM_NO_SPACE`) or EDQUOT (`FILESYSTEM_QUOTA_EXCEEDED`). Their flat JSON
+contains `error_code`, `retry=never`, `outcome=terminal` and a `filesystem`
+object with `scope=filesystem`, `operation` and optional numerical `errno`.
+ENOSPC can include `available_bytes` and `available_inodes` sampled after the
+operation. Filesystems may omit or change either counter. An upload can leave
+partial data. An external tar extraction failure carries its own
+`ARCHIVE_EXTRACTION_FAILED` code. A connection loss carries no errno evidence.
+File downloads report filesystem open and stat failures with the same errno and
+operation fields before streaming begins.
+
+For resumable file uploads, chunk appends, status reads and commits share a lock
+for the same staged part, including when paths reach its parent directory through
+different aliases. Uploads with the same filename and upload ID in separate
+directories can proceed independently. A status read waits for the active append
+to that part and returns the bytes retained even after a short transfer. A retry
+with a stale offset receives HTTP 409. Chunked HTTP uploads stream through a
+bounded buffer even when one wire chunk is large.
+
+A full tracked-command registry rejects a new start before spawn with HTTP 429,
+`RESOURCE_EXHAUSTED / after_backoff / not_started` and the submitted command ID.
 
 ### Confirmed creation failures
 
@@ -253,6 +287,36 @@ Volume 管理沿用上述错误结构。ensure 与删除应答未知时用相同
 Pause 的节点排队计入 checkpoint 预算。没有在预算内取得节点名额时，节点返回 `Unavailable`，保留已运行的执行和路由。Checkpoint 已落盘而 Paused 提交暂不可用时，节点在同一操作内有界重试提交。即使本地已保存制品，公开调用仍需以同一操作身份重试或查询，直到权威状态确认 Paused。
 
 恢复在节点明确返回容量不足或找不到本地执行时可换节点。自动跨节点恢复在后端 restore 之前的执行准入阶段对临时 `Unavailable`、`VolumeBusy`、`NoCapacity` 保留重试。相同错误若来自 checkpoint 读取或后端 restore/初始化/readiness/路由阶段，确认清理后进入 Failed。执行准入控制 RPC 的明确 `Unauthenticated`、`PermissionDenied` 保留认证/权限错误码及原因，清理确认后进入 Failed，不自动重试；`Internal` 保留诊断原因并沿用阶段重试策略。准入失败清理确认后保留 Paused、checkpoint 与待恢复计划；清理或结果发布未知时保留实际进度和必要占用。公开恢复请求等待超时仍使用原 `same_operation / unknown` 契约，不能从内部授权暂不可用推断 `never / not_started`，也不能换 Environment ID 重建。
+
+### Host path 黑名单准入
+
+创建请求的 Local 挂载源（包括 `create_if_missing` 触发的目录创建）在进入调度前按固定顺序判定：
+
+1. canonical 校验失败返回 `INVALID_ARGUMENT`；
+2. 命中 Coordinator 下发的 `denied_host_paths`（条目本身或组件级后代：`/mnt/w` 不匹配 `/mnt/workspace-x`）返回 403 `PERMISSION_DENIED / never / not_started`，message 为 `host_path is denied by denied_host_paths`；
+3. 不匹配 `allowed_host_paths` 返回 403 `PERMISSION_DENIED / never / not_started`。
+
+黑名单优先于白名单，包括 `allowed_host_paths: ["*"]`；administrator 身份不豁免。判定作用于构建后的 `spec.execution.mounts`，因此覆盖 HTTP 原生创建、E2B `/v2/sandboxes`、Agent Activator 的共同创建路径，以及快照恢复继承和模板渲染产生的挂载。它只作用于创建准入：已运行沙箱不受影响，由运行中盘点与带原因终止处理。
+
+父目录挂载不因任何子目录被拉黑而被拒绝：黑名单只拒绝等于条目或位于条目之下的挂载源，不会因为查询或白名单里存在更深的条目而扩大到父路径。反过来，`allowed_host_paths` 必须收敛到工作区叶子目录，不能以 `*` 或父目录作为黑名单场景的基线；否则同一父目录下未被拉黑的兄弟子目录仍可通过挂载，准入只能依赖运行中反查兜底。按挂载路径反查只承诺“挂载点等于查询目录或位于查询目录之下”，不承诺从子目录查询反查出父目录挂载。
+
+黑名单的唯一权威是 Coordinator，API Server 只缓存其推送的完整帧并通过管理员接口转发写入（`/api/admin/v1/host-path-denylist`，见 [Environment OpenAPI](../openapi/environment.yaml)）：
+
+- 首帧未到（Coordinator 刚启动或 watch 不可达）时 **fail-open**：视为空集合放行，`adx_apiserver_host_path_policy_revision` 为 0，创建拒绝日志携带判定所用帧 revision，运维据此识别该窗口。窗口内新增条目不生效，由监控服务的"盘点 + 带原因终止"兜底。
+- 首帧到达后断流沿用最后已知帧；帧损坏或同 epoch 的 revision 回退时丢弃缓存，等待重连重发全量。
+- 每次变更写入审计日志（动作、path、reason、操作者租户、revision），不含凭据。
+
+### 配额终止与自动恢复
+
+带原因删除（`DELETE` 携带 `reason: WorkspaceQuotaExceeded` 请求体，administrator 专属，能力串 `workspace-quota-termination-v1`）把 Environment 终止为 `Failed` 并保留 `failure`（含结构化 `quota` 证据）：记录与名字一并保留，同名 create 持续 409，`GET /api/instances` 的视图带 `recovery_blocked: true`。空体保持普通删除语义完全不变。
+
+请求体校验失败（未知 `reason`、缺 `quota`、未知字段、`message` 超 256 字节、非法 `host_path`）返回 400 `INVALID_ARGUMENT / never / not_started`；非 administrator 携带 `reason` 返回 403 `PERMISSION_DENIED / never / not_started`。对已配额终止且清理已完成的记录重放同一请求返回 200 与当前记录（幂等成功，不重复停止）；若 `resources_held` 仍为 true 或仍保留 checkpoint，请求回到节点重试清理并可能返回 503，不能用 200 掩盖未释放的持有。对已 `Deleted` 的记录或 `NOT_FOUND` 沿删除幂等返回 200 空数据。
+
+自动恢复闸门：该记录存在期间，节点重启策略（`schedule_restart`）、Coordinator 恢复规划与自动 GC 全部关闭——失败记录的保留期 = 从终止到显式普通删除，由监控按恢复窗口驱动。`EnsureRunning` / resume 命中该记录时返回 409 `CONFLICT / never / not_started`（gRPC `FailedPrecondition`，details 携带 `RuntimeFailure` JSON，`adx_protocol::quota_recovery_blocked` 可分类），message 指明 `WorkspaceQuotaExceeded`；Agent/Activator 把该 409 视为终态拒绝，不得换新身份重建。清除顺序为：解禁黑名单 → 空体普通 DELETE 清记录释放名字 → 显式重建。
+
+同一 Environment 的普通 delete 与带原因终止并发时允许合并：普通 delete 先到会释放记录和名字，随后 terminate 不保证仍留下 `Failed` 留痕；调用方以记录/名字是否仍可观察为准，不能把 terminate 的 200 当作必然产生失败记录。
+
+停止/退出确认超时或应答丢失时，与普通删除一致返回 `OUTCOME_UNKNOWN / same_operation / unknown`（503/504）；删除屏障不撤销。请求未确认时由监控按同一 Environment ID 和操作重试收敛，节点不保证在重启后自动补写 `Failed` 记录；调用方应以重试后的权威记录为准。
 
 ### E2B HTTP admission
 

@@ -28,6 +28,7 @@ const META_RPCS: &[&str] = &[
     "afs.meta.v1.OwnerRoots/PollRootCommandBatch",
     "afs.meta.v1.OwnerRoots/AckRevocation",
     "afs.meta.v1.OwnerRoots/RecoverRoot",
+    "afs.meta.v1.OwnerRoots/UpdateRootQuota",
     "afs.meta.v1.DfsMeta/UpdateGcReference",
     "afs.meta.v1.DfsMeta/ReleaseGcReferences",
     "afs.meta.v1.DfsMeta/RetainReader",

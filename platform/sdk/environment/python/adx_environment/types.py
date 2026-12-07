@@ -634,6 +634,9 @@ class CommandResult:
     stdout_truncated: bool = False
     stderr_truncated: bool = False
     exit_signal: Optional[int] = None
+    output_complete: Optional[bool] = None
+    stdout_end_reason: Optional[str] = None
+    stderr_end_reason: Optional[str] = None
 
 
 @dataclass(frozen=True)

@@ -16,7 +16,8 @@ import threading
 import uuid
 from typing import Iterator, List, Literal, Union, overload
 
-from ._transport import EnvironmentClient, EnvironmentHTTPError
+from ._file_stream import FileStream
+from ._transport import EnvironmentClient, EnvironmentError as SDKEnvironmentError, EnvironmentHTTPError
 from .types import EntryInfo
 
 _RPC_FILE_CHUNK_SIZE = 1024 * 1024
@@ -85,6 +86,19 @@ class Filesystem:
     def _invoke(self, action: str, **args) -> dict:
         return self._client.invoke(self._sid, action, args)
 
+    def _invoke_file_read(self, action: str, args: dict, timeout: float, deadline: float | None) -> dict:
+        if deadline is not None:
+            EnvironmentClient.download_remaining(deadline)
+        try:
+            result = self._client.invoke(self._sid, action, args, timeout=timeout, _deadline=deadline)
+        except SDKEnvironmentError as error:
+            if deadline is not None:
+                EnvironmentClient.download_remaining(deadline)
+            raise error
+        if deadline is not None:
+            EnvironmentClient.download_remaining(deadline)
+        return result
+
     def _write_rpc_chunks(self, path: str, chunks: Iterator[bytes]) -> EntryInfo:
         offset = 0
         wrote_chunk = False
@@ -114,16 +128,19 @@ class Filesystem:
             )
         return self.get_info(path)
 
-    def _read_rpc_chunks(self, path: str) -> Iterator[bytes]:
+    def _read_rpc_chunks(
+        self, path: str, *, chunk_size: int = _RPC_FILE_CHUNK_SIZE,
+        timeout: float | None = None, deadline: float | None = None,
+    ) -> Iterator[bytes]:
         offset = 0
         while True:
+            args = {"path": path, "offset": offset, "limit": min(chunk_size, _RPC_FILE_CHUNK_SIZE)}
+            if timeout is None:
+                response = self._invoke("file.read_chunk", **args)
+            else:
+                response = self._invoke_file_read("file.read_chunk", args, timeout, deadline)
             result = _check(
-                self._invoke(
-                    "file.read_chunk",
-                    path=path,
-                    offset=offset,
-                    limit=_RPC_FILE_CHUNK_SIZE,
-                ),
+                response,
                 f"Failed to read {path}",
             )
             try:
@@ -132,6 +149,8 @@ class Filesystem:
                 raise RuntimeError(f"Invalid RuntimeRPC file data for {path}") from exc
             if int(result.get("bytes_read", -1)) != len(chunk):
                 raise RuntimeError(f"Invalid RuntimeRPC byte count for {path}")
+            if len(chunk) > args["limit"]:
+                raise RuntimeError(f"RuntimeRPC read exceeded requested size for {path}")
             if chunk:
                 yield chunk
                 offset += len(chunk)
@@ -178,6 +197,61 @@ class Filesystem:
         if format == "bytes":
             return data
         return data.decode("utf-8", errors="replace")
+
+    def stream_file(self, path: str, *, chunk_size: int = 262144, timeout: float | None = None) -> FileStream:
+        """Stream a completed file without writing local disk or reading ahead.
+
+        Chunks are nonempty bytes of at most ``chunk_size``. Use ``with`` or
+        explicitly close on early exit. The source must remain unchanged until
+        iteration completes. Check ``completed`` before publishing the result;
+        closing an unfinished stream leaves it false. Direct downloads resume interrupted responses from
+        the delivered offset; an ignored Range fails instead of replaying bytes.
+        ``timeout`` uses the download budget (300 seconds by default); a negative
+        value disables the total deadline. Metadata, retries and consumer waits
+        share that budget, which starts on first iteration. Network inactivity
+        uses ``ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT`` (30 seconds by default).
+        """
+        _validate_file_path(path)
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer")
+
+        def read_chunks(stream: FileStream):
+            settings = EnvironmentClient.download_settings(timeout)
+            total_timeout, _, deadline = settings
+            metadata = self._invoke_file_read("file.stat", {"path": path}, total_timeout, deadline)
+            entry = self._entry(_check(metadata, f"Failed to get info for {path}"))
+            if stream.closed:
+                return
+            if entry.type == "dir":
+                raise IsADirectoryError(path)
+            # file.stat describes the symlink itself; /download follows it.
+            expected_size = entry.size if entry.type == "file" else None
+            if self._client.direct_enabled:
+                yield from self._client.stream_file_direct(
+                    self._sid, path, stream, chunk_size=chunk_size, expected_size=expected_size, settings=settings,
+                )
+                return
+            offset = 0
+            chunks = self._read_rpc_chunks(path, chunk_size=chunk_size, timeout=total_timeout, deadline=deadline)
+            try:
+                for chunk in EnvironmentClient.download_chunks(chunks, deadline):
+                    if stream.closed:
+                        return
+                    offset += len(chunk)
+                    if expected_size is not None and offset > expected_size:
+                        raise SDKEnvironmentError(
+                            "file stream exceeded expected size", code="INVALID_DOWNLOAD_RESPONSE",
+                        )
+                    yield chunk
+                if expected_size is not None and offset != expected_size:
+                    raise SDKEnvironmentError(
+                        f"file stream ended at {offset} bytes, expected {expected_size}",
+                        code="INVALID_DOWNLOAD_RESPONSE",
+                    )
+            finally:
+                chunks.close()
+
+        return FileStream(read_chunks)
 
     def write(self, path: str, data: Union[str, bytes]) -> EntryInfo:
         payload = data if isinstance(data, bytes) else data.encode("utf-8")

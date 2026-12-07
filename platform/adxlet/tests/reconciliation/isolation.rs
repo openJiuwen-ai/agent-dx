@@ -684,18 +684,26 @@ async fn session_invalidation_still_drains_pending_environment_work_before_reope
         .authority
         .requires_handshake
         .store(true, Ordering::SeqCst);
-    let mut fencing = tokio::spawn({
+    let server = authority.authority.clone();
+    let before = server.reports.lock().unwrap().len();
+    let fencing = tokio::spawn({
         let node = node.clone();
         async move {
             let result = authority.cycle(&node).await;
             (authority, result)
         }
     });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), &mut fencing)
-            .await
-            .is_err()
-    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server.reports.lock().unwrap().len() < before + 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("coordinator should accept heartbeats while lifecycle work drains");
+    assert!(server.reports.lock().unwrap()[before..]
+        .iter()
+        .all(|report| report.reconciling && !report.accepting_allocations));
+    assert!(!fencing.is_finished());
     assert!(!node.accepting_allocations());
     let new = record("new", EnvironmentState::Pending);
     assert!(node.environment(new.spec, new.assignment).is_err());

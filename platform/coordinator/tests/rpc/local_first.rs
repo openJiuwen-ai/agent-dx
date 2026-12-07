@@ -1,3 +1,5 @@
+#[path = "../common/node_reporting.rs"]
+mod node_reporting;
 use super::*;
 
 #[path = "create_identity.rs"]
@@ -86,11 +88,10 @@ async fn live_catalog_keeps_a_durable_claim_pending_until_the_create_rpc() {
     let mut authority = pb::coordinator_service_client::CoordinatorServiceClient::new(
         adx_transport::rpc::authenticated_channel(channel(rig.address, "node").await),
     );
-    adxlet::node_reconciliation::reconcile_node(
+    node_reporting::reconcile(
         &mut authority,
         &mut registration,
         &rig.managers[0],
-        None,
         Duration::from_secs(2),
         Duration::from_millis(10),
     )
@@ -112,6 +113,108 @@ async fn live_catalog_keeps_a_durable_claim_pending_until_the_create_rpc() {
     assert_eq!(created.state, pb::EnvironmentState::Running as i32);
     assert_eq!(rig.backends[0].started.load(Ordering::SeqCst), 1);
     rig.delete(&created).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis and generated mTLS certificates; run control-rpc suite"]
+async fn independent_reporter_preserves_live_admission_across_primary_change() {
+    use adxlet::node_reconciliation::{reconcile_node, NodeReporting};
+
+    let mut rig = Rig::new().await;
+    let manager = rig.managers[0].clone();
+    manager.reconcile(vec![]).await.unwrap();
+    manager.observe_coordinator_epoch(rig.session.epoch());
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        adx_transport::rpc::authenticated_channel(channel(rig.address, "node").await),
+    );
+    let (reporting, task) = NodeReporting::new(
+        (*manager).clone(),
+        client.clone(),
+        rig.registrations[0].clone(),
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    rig._servers.0.push(tokio::spawn(async move {
+        task.run(|_| {}).await.unwrap();
+    }));
+    reconcile_node(
+        &mut client,
+        &reporting,
+        &manager,
+        None,
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    let generation = reporting.state().generation;
+    let previous_sequence = reporting.state().registration.heartbeat_sequence;
+
+    let session = rig._redis.store().await.begin(1).await.unwrap();
+    assert!(session.epoch() > rig.session.epoch());
+    let rpc = CoordinatorRpc::with_heartbeat_timeout(
+        session.clone(),
+        Placement::Pack,
+        local_peers(),
+        client_tls("coordinator"),
+        Duration::from_secs(2),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    rig._servers.0.push(tokio::spawn(async move {
+        Server::builder()
+            .tls_config(server_tls("coordinator"))
+            .unwrap()
+            .add_service(pb::coordinator_service_server::CoordinatorServiceServer::new(rpc))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    }));
+    let channel = adx_transport::rpc::authenticated_channel(channel(address, "node").await);
+    rig.sinks[0].reconnect(channel.clone()).unwrap();
+    reporting
+        .reconnect(pb::coordinator_service_client::CoordinatorServiceClient::new(channel))
+        .await
+        .unwrap();
+    assert!(manager.accepting_allocations());
+    // The reporter alone continues the persisted session on the new primary.
+    // No recovery or periodic reconciliation is driven after the handover.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.observed_coordinator_epoch() < session.epoch() {
+            assert!(manager.accepting_allocations());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let state = reporting.state();
+    assert_eq!(state.generation, generation);
+    assert_eq!(state.registration.session_id, "boot-a");
+    assert!(state.registration.heartbeat_sequence > previous_sequence);
+    assert!(!state.registration.reconciling);
+    assert!(state.registration.accepting_allocations);
+    assert!(manager.accepting_allocations());
+    let saved = session.snapshot().await.unwrap();
+    assert!(saved.nodes["a"].session.as_ref().unwrap().routable);
+    assert!(saved.nodes["a"].node.available);
+
+    let created = rig.nodes[0]
+        .create_local_environment(Rig::request("after-primary-change", 0))
+        .await
+        .unwrap()
+        .into_inner()
+        .record
+        .unwrap();
+    assert_eq!(created.state, pb::EnvironmentState::Running as i32);
+    assert_eq!(
+        created.assignment.as_ref().unwrap().generation >> 32,
+        session.epoch()
+    );
+    assert_eq!(session.snapshot().await.unwrap().routes().unwrap().len(), 1);
 }
 
 fn local_peers() -> Peers {
@@ -167,8 +270,17 @@ impl Rig {
         Self::new_with_shards(1).await
     }
     async fn new_with_shards(shards: usize) -> Self {
+        Self::with_redis_timeout(shards, common::Redis::COMMAND_TIMEOUT).await
+    }
+
+    async fn with_redis_timeout(shards: usize, timeout: Duration) -> Self {
         let redis = common::Redis::new().await;
-        let session = redis.store().await.begin(shards).await.unwrap();
+        let session = redis
+            .store_with_timeout(timeout)
+            .await
+            .begin(shards)
+            .await
+            .unwrap();
         let rpc = CoordinatorRpc::with_heartbeat_timeout(
             session.clone(),
             Placement::Pack,
@@ -362,6 +474,7 @@ impl Rig {
                 assignment: Some(owner.clone()),
                 caller: caller(),
                 coordinator_epoch: 0,
+                termination: None,
             })
             .await
             .unwrap();
@@ -399,6 +512,7 @@ async fn volume_rig_with_mode(
                 ("b".into(), root.path().to_str().unwrap().into()),
             ]
             .into(),
+            base_path: None,
             tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
         },
     )]);
@@ -663,6 +777,7 @@ async fn volume_wait_releases_local_capacity_and_expiry_removes_only_the_waiting
                 ("b".into(), "/mnt/sfs".into()),
             ]
             .into(),
+            base_path: None,
             tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
         },
     )]);
@@ -816,6 +931,7 @@ async fn failed_gc_cleans_node_controller_redis_and_allows_same_name() {
         assignment: Some(assignment.clone()),
         caller: None,
         coordinator_epoch: 0,
+        termination: None,
     };
     let replayed = rig.coordinator_nodes[0]
         .delete_environment(replay.clone())
@@ -829,11 +945,13 @@ async fn failed_gc_cleans_node_controller_redis_and_allows_same_name() {
     for invalid in [
         pb::DeleteEnvironmentRequest {
             failed_revision: Some(failed_fence + 1),
+            termination: None,
             ..replay.clone()
         },
         pb::DeleteEnvironmentRequest {
             failed_revision: None,
             expected_revision: Some(failed_fence),
+            termination: None,
             ..replay.clone()
         },
         {
@@ -841,6 +959,7 @@ async fn failed_gc_cleans_node_controller_redis_and_allows_same_name() {
             changed_assignment.generation += 1;
             pb::DeleteEnvironmentRequest {
                 assignment: Some(changed_assignment),
+                termination: None,
                 ..replay.clone()
             }
         },
@@ -1110,6 +1229,10 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
     let creator = Rig::request("directory-case", 0).create.unwrap().request_id;
     assert_eq!(created.creation_request_id, creator);
     assert_eq!(upsert.record.as_ref().unwrap().creation_request_id, creator);
+    assert_eq!(
+        upsert.record.as_ref().unwrap().creation_generation,
+        created.creation_generation
+    );
     let mut reuse = Rig::request("directory-case", 0);
     reuse.create.as_mut().unwrap().request_id = "directory-reuse".into();
     let reused = rig.nodes[0]
@@ -1210,13 +1333,18 @@ async fn environment_directory_streams_full_then_incremental_ownership() {
             .is_none_or(|spec| spec.id != "directory-case")
     }));
 
-    let error = pb::environment_directory_service_client::EnvironmentDirectoryServiceClient::new(
-        channel(rig.address, "node").await,
-    )
-    .watch_environments(pb::WatchEnvironmentsRequest {})
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    // Node-level identities satisfy component-role checks by design; a node
+    // certificate may watch the environment directory without component
+    // authorization.
+    let mut node_directory =
+        pb::environment_directory_service_client::EnvironmentDirectoryServiceClient::new(
+            channel(rig.address, "node").await,
+        )
+        .watch_environments(pb::WatchEnvironmentsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(node_directory.message().await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -1614,7 +1742,7 @@ async fn concurrent_local_claims_share_bounded_redis_commits() {
 #[tokio::test]
 #[ignore = "requires real Redis and generated mTLS certificates"]
 async fn claim_rpc_auth_session_directory_and_real_delayed_redis_write() {
-    let mut rig = Rig::new().await;
+    let mut rig = Rig::with_redis_timeout(1, Duration::from_millis(300)).await;
     let claim = pb::ClaimEnvironmentRequest {
         create_deadline_unix_millis: 0,
         request_id: String::new(),
@@ -1644,14 +1772,14 @@ async fn claim_rpc_auth_session_directory_and_real_delayed_redis_write() {
             .code(),
         tonic::Code::PermissionDenied
     );
-    assert_eq!(
-        rig.claimants[0]
-            .watch_nodes(pb::WatchNodesRequest {})
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::PermissionDenied
-    );
+    // Node-level identities satisfy component-role checks by design; a node
+    // certificate may watch the node directory without component authorization.
+    let mut node_directory = rig.claimants[0]
+        .watch_nodes(pb::WatchNodesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(node_directory.message().await.unwrap().is_some());
     let mut directory = rig
         .coordinator
         .watch_nodes(pb::WatchNodesRequest {})
@@ -1707,7 +1835,7 @@ async fn claim_rpc_auth_session_directory_and_real_delayed_redis_write() {
 #[tokio::test]
 #[ignore = "requires real Redis and generated mTLS certificates"]
 async fn abandoned_unknown_claim_is_retried_and_shared_hold_converges() {
-    let mut rig = Rig::new().await;
+    let mut rig = Rig::with_redis_timeout(1, Duration::from_millis(300)).await;
     let mut control = redis::Client::open(rig._redis.url.as_str())
         .unwrap()
         .get_multiplexed_async_connection()
@@ -1955,6 +2083,10 @@ async fn local_first_https_directory_round_robin_and_concurrent_creation() {
         "b"
     );
     // Check placement while the records exist, then release the executions.
+    assert_eq!(
+        rig.session.get("lf-race").await.unwrap().spec.image,
+        "image"
+    );
     // A successful delete retires each record from the authoritative catalog.
     for id in ["lf-first", "lf-second", "lf-race"] {
         let record = rig.session.get(id).await.unwrap().result.unwrap();
@@ -2007,11 +2139,11 @@ async fn cancelled_local_rpc_finishes_once_and_retry_reuses_the_owner() {
         .create_local_environment(request)
         .await
         .is_err());
-    let record = tokio::time::timeout(Duration::from_secs(3), async {
+    let stored = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Ok(stored) = rig.session.get("cancelled").await {
-                if let Some(record) = stored.result {
-                    break record;
+                if stored.result.is_some() {
+                    break stored;
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2026,7 +2158,7 @@ async fn cancelled_local_rpc_finishes_once_and_retry_reuses_the_owner() {
         .into_inner()
         .record
         .unwrap();
-    let original: pb::EnvironmentRecord = record.try_into().unwrap();
+    let original: pb::EnvironmentRecord = (&stored).try_into().unwrap();
     assert_eq!(retry, original);
     assert_eq!(
         rig.backends
@@ -2059,24 +2191,137 @@ async fn existing_terminal_claim_reconciles_a_late_commit_into_scheduler_account
         .observation
         .get_or_insert_with(Default::default)
         .intent = Some(adx_core::observation::OperationIntent::User);
-    // Pause only the final result write, after the intent was acknowledged and
-    // the old runtime was removed.
+    // A cached lifecycle commit has one 300ms write budget, followed by a
+    // fenced publication repair and a fresh 300ms write budget. Pause long
+    // enough to keep the final write unknown after both attempts, while the
+    // intent (published before Backend::remove) remains acknowledged.
+    const PAUSE_MILLIS: u64 = 1500;
     *rig.backends[0].pause_writes_after_remove.lock().unwrap() =
-        Some((rig._redis.url.clone(), 500));
-    assert!(rig.nodes[0]
-        .delete_environment(pb::DeleteEnvironmentRequest {
-            expected_revision: None,
-
-            failed_revision: None,
-            node_session_id: String::new(),
-            assignment: running.assignment,
-            caller: caller(),
-            coordinator_epoch: 0,
-        })
+        Some((rig._redis.url.clone(), PAUSE_MILLIS));
+    let control_config = redis::AsyncConnectionConfig::new()
+        .set_response_timeout(Some(Duration::from_millis(PAUSE_MILLIS + 500)));
+    let mut control = redis::Client::open(rig._redis.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection_with_config(&control_config)
         .await
-        .is_err());
+        .unwrap();
+    let delete_started = std::time::Instant::now();
+    let mut deleting = tokio::spawn({
+        let mut node = rig.nodes[0].clone();
+        let assignment = running.assignment.clone();
+        async move {
+            node.delete_environment(pb::DeleteEnvironmentRequest {
+                expected_revision: None,
+                failed_revision: None,
+                node_session_id: String::new(),
+                assignment,
+                caller: caller(),
+                coordinator_epoch: 0,
+                termination: None,
+            })
+            .await
+        }
+    });
+    let blocked_after = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            if deleting.is_finished() {
+                panic!(
+                    "delete completed before the final-write delay witness: {:?}",
+                    (&mut deleting).await.unwrap()
+                );
+            }
+            let clients: String = redis::cmd("CLIENT")
+                .arg("LIST")
+                .query_async(&mut control)
+                .await
+                .unwrap();
+            let blocked = clients.lines().any(|line| {
+                line.split_whitespace().any(|field| {
+                    field
+                        .strip_prefix("flags=")
+                        .is_some_and(|flags| flags.contains('b'))
+                }) && line.split_whitespace().any(|field| field == "cmd=eval")
+            });
+            if rig.backends[0].removed.load(Ordering::SeqCst) == 1 && blocked {
+                break delete_started.elapsed();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("final Deleted Lua must reach Redis after runtime removal");
+    // Never queue this witness behind the blocked business connection.
+    let raw: String = redis::cmd("HGET")
+        .arg("adx:{test}:control:v1")
+        .arg("environment:late-delete")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    let before: adx_coordinator::storage::StoredEnvironment = serde_json::from_str(&raw).unwrap();
+    let intent = before.result.as_ref().unwrap();
+    assert_eq!(intent.state, adx_core::EnvironmentState::Running);
+    assert_eq!(intent.revision, terminal.revision - 2);
+    assert_eq!(
+        intent.observation.as_ref().unwrap().intent,
+        Some(adx_core::observation::OperationIntent::User)
+    );
+    assert!(intent.resources_held);
+    let error = deleting
+        .await
+        .unwrap()
+        .expect_err("unconfirmed Deleted publication must not report success");
+    let error_after = delete_started.elapsed();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
     assert_eq!(rig.backends[0].removed.load(Ordering::SeqCst), 1);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let raw: String = redis::cmd("HGET")
+        .arg("adx:{test}:control:v1")
+        .arg("environment:late-delete")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    let unconfirmed: adx_coordinator::storage::StoredEnvironment =
+        serde_json::from_str(&raw).unwrap();
+    assert_eq!(unconfirmed.result.as_ref().unwrap(), intent);
+    let receipt: Option<String> = redis::cmd("GET")
+        .arg("adx:{test}:control:v1:deleted:late-delete")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    assert!(
+        receipt.is_none(),
+        "Deleted must still be unconfirmed at the failed reply"
+    );
+    assert_eq!(rig.managers[0].used(), Resources::default());
+    let metrics = rig.rpc.metrics().await.unwrap();
+    assert!(
+        metrics
+            .contains("adx_coordinator_node_reserved_cpu_millis{shard_id=\"0\",node_id=\"a\"} 100"),
+        "{metrics}"
+    );
+    // An independent sentinel write acknowledges natural expiry. It does not
+    // unpause Redis or share the connection carrying the terminal mutation.
+    let _: String = redis::cmd("SET")
+        .arg("test:fixture:late-delete:pause-ended")
+        .arg("1")
+        .arg("PX")
+        .arg(5000)
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    eprintln!(
+        "late_delete_fault_evidence={}",
+        serde_json::json!({
+            "pause_ms": PAUSE_MILLIS, "store_command_timeout_ms": 300,
+            "budget_model": "cached write; fenced repair; at most one fresh retry",
+            "blocked_final_write_after_ms": blocked_after.as_secs_f64() * 1000.0,
+            "delete_error_after_ms": error_after.as_secs_f64() * 1000.0,
+            "delete_error_code": format!("{:?}", error.code()),
+            "acknowledged_intent_revision": intent.revision,
+            "runtime_removed": 1, "deleted_receipt_at_error": false,
+            "local_reserved_cpu_at_error": 0, "coordinator_reserved_cpu_at_error": 100,
+            "natural_expiry_ack_after_ms": delete_started.elapsed().as_secs_f64() * 1000.0,
+        })
+    );
     // Fault injection: complete the already-cleaned result directly in storage,
     // without the coordinator observing it. CLIENT PAUSE alone may discard a
     // command when its connection closes, so it does not prove late application.
@@ -2187,6 +2432,70 @@ async fn central_create_has_no_durable_pending_and_one_success_publication() {
     assert_eq!(
         stored.result.unwrap().runtime.id,
         created.runtime.unwrap().id
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis and mTLS; run control-rpc suite"]
+async fn ordinary_central_create_does_not_read_redis_before_dispatch() {
+    let mut rig = Rig::new().await;
+    let before_get = redis_command_calls(&rig._redis, "get").await;
+    let before_hmget = redis_command_calls(&rig._redis, "hmget").await;
+    let mut client = rig.coordinator.clone();
+    let task = tokio::spawn(async move {
+        let mut request = create("unpublished-central");
+        request.request_id = "ordinary-fresh-request".into();
+        client.create_environment(request).await
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while rig
+            .backends
+            .iter()
+            .map(|backend| backend.started.load(Ordering::SeqCst))
+            .sum::<usize>()
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // This fixture performs exactly one real Session::get at the execution
+    // boundary, then pauses before Running publication. Admission itself must
+    // neither inspect the request receipt nor read the Environment from Redis.
+    assert_eq!(
+        redis_command_calls(&rig._redis, "get").await - before_get,
+        0
+    );
+    assert_eq!(
+        redis_command_calls(&rig._redis, "hmget").await - before_hmget,
+        1
+    );
+    let created = task.await.unwrap().unwrap().into_inner().record.unwrap();
+    rig.delete(&created).await;
+
+    // The successful request receipt outlives its Environment. A fresh name
+    // with the same public Request ID must replay without a second runtime.
+    let mut replay = create("fresh-name-for-retired-request");
+    replay.request_id = "ordinary-fresh-request".into();
+    let replayed = rig
+        .coordinator
+        .clone()
+        .create_environment(replay)
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!replayed.newly_created);
+    assert_eq!(
+        replayed.record.unwrap().state,
+        pb::EnvironmentState::Deleted as i32
+    );
+    assert_eq!(
+        rig.backends
+            .iter()
+            .map(|backend| backend.started.load(Ordering::SeqCst))
+            .sum::<usize>(),
+        1
     );
 }
 
@@ -2342,11 +2651,10 @@ async fn coordinator_restart_reclaims_unconfirmed_runtime_before_reassignment() 
             labels: Default::default(),
             devices: vec![],
         };
-        adxlet::node_reconciliation::reconcile_node(
+        node_reporting::reconcile(
             &mut authority,
             &mut report,
             &rig.managers[index],
-            None,
             Duration::from_secs(2),
             Duration::from_millis(20),
         )
@@ -2559,6 +2867,30 @@ async fn default_local_create_persists_only_success() {
             .spec
             .id,
         "unpublished-central"
+    );
+    let deadline = adx_transport::deadline::Deadline::after(Duration::from_secs(2)).unwrap();
+    let replay = rig.claimants[0]
+        .reserve_local_environment(pb::ClaimEnvironmentRequest {
+            spec: Some(spec("fresh-name-with-existing-receipt").into()),
+            caller: caller(),
+            node_session_id: "boot-a".into(),
+            devices: vec![],
+            request_id: "local-memory-request".into(),
+            create_deadline_unix_millis: deadline.unix_millis(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        replay.outcome,
+        Some(pb::claim_environment_response::Outcome::Fallback(true))
+    ));
+    assert_eq!(
+        rig.session
+            .get("fresh-name-with-existing-receipt")
+            .await
+            .unwrap_err(),
+        adx_core::Error::NotFound
     );
     rig.delete(&record).await;
 }
@@ -2820,6 +3152,7 @@ async fn dynamic_storage_refreshes_waiting_topology_and_withdraws_without_restar
                         ("b".into(), root.path().to_str().unwrap().into()),
                     ]
                     .into(),
+                    base_path: None,
                     tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
                 },
             )]))
@@ -2987,6 +3320,7 @@ async fn dynamic_storage_refresh_keeps_exclusive_wait_until_release() {
                     ("b".into(), root.path().to_str().unwrap().into()),
                 ]
                 .into(),
+                base_path: None,
                 tenant_paths: [("tenant".into(), "workspaces/tenant".into())].into(),
             },
         )]))

@@ -1,0 +1,26 @@
+# `agent-dx` Core Helm Chart
+
+Deploys the Core Agent-DX platform (`adx-coordinator`, `adx-apiserver`, `adx-node` / `adxlet`, optional managed Redis/SFS, and configurable generic Ingress). It has zero Agent recipe dependencies.
+
+`helm show values deploy/helm` lists the default configuration. Helm merges the environment values into these defaults. Workload manifests live under `templates/`, and `files/node/` contains only the runtime assets bundled into the Node ConfigMap.
+
+## `ingress.mode`
+
+| `ingress.mode` | API Server `ingress_mode` | Rendered Core Ingress Resources |
+| --- | --- | --- |
+| `standalone` (default) | `standalone` | Renders `Deployment/ingress`, `ServiceAccount/adx-ingress`, `ConfigMap`, and `Service/ingress` selecting `app: ingress`. |
+| `embedded` | `embedded` | Omits `Deployment/ingress` and `ServiceAccount/adx-ingress`; merges logical `ingress` service (`adxctl` writes `ingress_control`) into `adx-apiserver` and routes `Service/ingress` to `app: apiserver`. |
+| `disabled` | `standalone` | Renders API Server management entrypoint only; omits Core data-plane Ingress `Deployment` and `Service` (for example when pairing with [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml)). |
+
+## Usage
+
+```bash
+helm lint --strict deploy/helm -f deploy/helm/examples/minimal/values.yaml
+helm template agent-dx deploy/helm -f deploy/helm/examples/minimal/values.yaml
+```
+
+Start with the [minimal values](examples/minimal/values.yaml) and replace the image and EROFS placeholders before installation. This example uses local sandbox storage. For SFS, set `node.sfs.enabled: true` and provide `sfs.server` and the export path for your environment; Coordinator's default `sfs` domain configures `base_path: "<release-namespace>/workspaces"` so tenants created later via `adxadmin` are dynamically isolated without redeploying the chart. Deployment creates only the bootstrap admin credential (`admin-key`); create operational tenants and API keys after rollout with `adxadmin`. For trusted-network single-tenant deployments without API key auth, set `auth.unauthenticated_tenant` (for example `default`), which configures `unauthenticated_tenant` across Coordinator, API Server, and Ingress with `bootstrap_credentials: []` and administrator scope for that fixed tenant; keep Ingress and API Server isolated from untrusted callers in that mode.
+
+The Node runtime uses `images.node` or its `images.adx-node` override. Helm renders its deployment config, sandboxd config, and sandbox resolver options into the Node ConfigMap. At Pod startup, Node reads its identity and IP from the Downward API, reads credentials from mounted Secrets, and uses the Pod DNS when `node.dns_address` is unset. Node uses a single runtime image and can be installed independently of the control-plane images.
+
+To add the Agent recipe (`adx-activator` and `adx-run-ingress`), install [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml) as a separate release using the same namespace.

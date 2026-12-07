@@ -105,9 +105,16 @@ async fn restored_original_serves_direct_commands_and_files_after_on_demand_adop
         return;
     };
     let network = std::fs::read_to_string("/proc/net/dev").unwrap();
+    // Linux may create disabled fallback tunnel devices in an isolated namespace.
+    // Any enabled interface other than loopback still makes this fixture unsafe.
+    const IFF_UP: u32 = 1;
     let interfaces: Vec<_> = network
         .lines()
         .filter_map(|line| line.split_once(':').map(|(name, _)| name.trim()))
+        .filter(|name| {
+            let flags = std::fs::read_to_string(format!("/sys/class/net/{name}/flags")).unwrap();
+            u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).unwrap() & IFF_UP != 0
+        })
         .collect();
     assert_eq!(
         interfaces,

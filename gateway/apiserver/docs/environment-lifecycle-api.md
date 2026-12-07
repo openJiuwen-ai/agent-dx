@@ -98,6 +98,7 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
 | List reusable snapshots | `GET /api/environment/v1/snapshots?name=&environmentId=&pageToken=&pageSize=` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService; a non-empty `environmentId` keeps only snapshots captured from that source Environment |
 | Delete reusable snapshot | `DELETE /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
+| Confirm worker stop | `POST /api/environment/v1/environments/{environmentID}/stop` | `{"generation":7}` | `{"environmentId":"...","generation":7,"requestId":"...","state":"deleted","resourcesHeld":false}` |
 | Pause | `POST /api/environment/v1/environments/{environmentID}/pause` | `{"retention":{"kind":"ttl","ttlSeconds":90000},"timeoutSeconds":300}` | `{"environmentId":"...","snapshotId":"...","size":8192,"state":"paused","expiresAt":...}` |
 | Resume | `POST /api/environment/v1/environments/{environmentID}/resume` | none | `{"environmentId":"...","state":"running","routeAddress":"host:port","functionProxyId":"...","nodeId":"...","portMappings":{}}` |
 | Reload latest recovery point | `POST /api/environment/v1/environments/{environmentID}/reload` | none | `{"success":true}` after a new backend execution reaches Running and is published |
@@ -109,7 +110,20 @@ directory triggers a read-only Coordinator lookup; both paths enforce tenant
 ownership, while administrator keys can read all tenants. The query does not
 acquire a lifecycle operation lock or invoke the workload. Deleted or absent IDs
 return 404. Views include runtime identity, assignment generation, runtime class,
-revision, failure and restart evidence.
+revision, failure and restart evidence. `creation_generation` identifies the first
+assignment of this lifetime. It remains stable across cross-node resume and changes
+on same-name recreation. CREATE also returns the confirmed assignment as `generation`
+and its known first assignment as `creationGeneration`, so an owning handle can
+fence a later stop from its original create response. A missing or null value means continuity is unknown.
+
+For exclusive handoff or resource release, send the observed positive assignment
+generation to `/stop` with a stable `X-Request-Id`. The gateway checks the fresh
+Coordinator assignment and sends that exact assignment to the worker. Only a
+published worker result for that assignment with no resources held yields the
+receipt above, encoded in the usual success envelope. A stale assignment, missing
+worker or unknown outcome leaves teardown unconfirmed, including for a paused
+environment. A client requiring proof must validate the receipt before releasing
+resources. The idempotent DELETE endpoint remains available for ordinary deletion.
 
 Administrator queries by ID additionally return `execution` (native mounts,
 readiness/healthcheck probes and workload process) and `env_vars`. These selected
@@ -313,11 +327,22 @@ alphanumeric and the remaining suffix may use alphanumerics, `.`, `_`, or
 callers may supply a matching value. Pause additionally requires that its
 returned `snapshotId` match that header value.
 
-Create replay is separate from lifecycle IDs: it keys a request on tenant plus
-`X-Request-Id` and compares the decoded create request. A changed decoded
-request under that identity conflicts, as does a named create already in
-flight under another identity. JSON object key order does not change the digest; omission, explicit zero and null are distinct request shapes. The cache is an HTTP create boundary, not a guarantee
-about an unknown network outcome outside API Server.
+Create replay is separate from lifecycle IDs: a request is keyed by tenant plus
+`X-Request-Id`, not by a digest of its arguments. While that identity is retained,
+a valid retry resolves the Environment ID associated with the original request,
+even if its supplied name or configuration differs. The retry does not create the
+newly supplied name or modify the existing Environment. Ordinary input validation
+and tenant authorization still apply; this is not permission to submit malformed
+options or access another tenant's Environment.
+
+A distinct request for an already Running name returns that current Environment,
+its original creation request ID, and `newlyCreated: false`; different image or
+resource arguments do not reconfigure or restart it. Concurrent requests still
+arbitrate one execution through Coordinator and Worker ownership. Pending requests
+retain their accepted configuration, while Paused and terminal results keep the
+responses described below. Use the corresponding explicit lifecycle operation to
+change an existing Environment. The API process cache is bounded; durable receipt
+retention and expiry are described in the Environment create contract.
 
 Completed CREATE requests remain in a bounded 600-second cache, keyed by tenant
 and the incoming request ID. Replays read the current Env from the existing local
@@ -367,6 +392,16 @@ SDK behavior is deliberately not identical to raw HTTP behavior:
   uncertain-result attempt above. `reload()` returns `false` for a closed
   environment or `EnvironmentError`; callers needing the HTTP status and error message
   should use the REST response.
+
+## Resource view consistency
+
+The resource listing endpoints read the subscribed Node directory. Capacity
+notifications can arrive after an allocation or release has been confirmed, so
+this monitoring view is eventually consistent; it is not the authoritative
+resource reservation ledger. A resource-baseline check must wait for the view to
+converge and fail on a bounded timeout, rather than capture a stale allocation as
+its expected baseline. This does not weaken lifecycle acknowledgement or permit
+capacity to be reused before Coordinator has recorded its release.
 
 ## Create HTTP versus SSE
 
@@ -514,7 +549,7 @@ using path-component matching: `/mnt/sfs/workspaces-backup` is outside
 this check, independent of runtime class or administrator status. A denied source
 rejects the whole create request with `PERMISSION_DENIED` (HTTP 403), before
 scheduling or directory creation. Mount options and initialization attributes are
-preserved. HTTP, embedded Agent and E2B/template creation share this admission.
+preserved. HTTP and E2B/template creation share this admission.
 
 The policy matches the requested source path lexically; the API Server does not
 access the worker's filesystem or resolve symlinks on that worker. Operators must

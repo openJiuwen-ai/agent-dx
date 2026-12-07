@@ -11,6 +11,16 @@ pub(super) struct Lease {
     failed: AtomicBool,
 }
 
+pub(super) struct CreateInspectionFacts {
+    pub(super) control: Vec<Option<String>>,
+    pub(super) receipts: Vec<Result<Option<String>>>,
+}
+
+enum Operation {
+    Command(redis::Cmd),
+    ReadPipeline(redis::Pipeline),
+}
+
 struct Request {
     lease: Arc<Lease>,
     completed: bool,
@@ -64,18 +74,51 @@ impl RedisStore {
         })
     }
 
-    async fn lease(&self) -> Result<Arc<Lease>> {
-        // Serialize replacement only. Ordinary commands release this mutex
-        // before awaiting Redis and continue to use its multiplexed transport.
-        let mut current = self.connection.current.lock().await;
-        if let Some(lease) = current
+    pub(super) fn healthy_transport_generation(&self) -> Option<u64> {
+        let current = self.connection.current.try_read().ok()?;
+        let lease = current.as_ref()?;
+        (!lease.failed.load(Ordering::Acquire))
+            .then(|| self.connection.transport_generation.load(Ordering::Acquire))
+    }
+
+    pub(super) fn transport_invalidated(&self, generation: u64) -> bool {
+        if self.connection.transport_generation.load(Ordering::Acquire) != generation {
+            return true;
+        }
+        let Ok(current) = self.connection.current.try_read() else {
+            // Contention alone is not evidence of a failed transport.
+            return false;
+        };
+        self.connection.transport_generation.load(Ordering::Acquire) != generation
+            || current
+                .as_ref()
+                .is_some_and(|lease| lease.failed.load(Ordering::Acquire))
+    }
+
+    fn current_lease(&self) -> Result<Option<Arc<Lease>>> {
+        let current = self.connection.current.read().map_err(|_| unavailable())?;
+        Ok(current
             .as_ref()
             .filter(|lease| !lease.failed.load(Ordering::Acquire))
-        {
-            return Ok(lease.clone());
+            .cloned())
+    }
+
+    async fn lease(&self) -> Result<Arc<Lease>> {
+        if let Some(lease) = self.current_lease()? {
+            return Ok(lease);
         }
+        let _replacement = self.connection.replacement.lock().await;
+        if let Some(lease) = self.current_lease()? {
+            return Ok(lease);
+        }
+        let previous = self
+            .connection
+            .current
+            .read()
+            .map_err(|_| unavailable())?
+            .clone();
         let mut next = self.open_lease().await?;
-        if let Some(previous) = current.as_ref() {
+        if let Some(previous) = &previous {
             if previous.server_id == next.server_id {
                 if previous.client_id == next.client_id {
                     return Err(unavailable());
@@ -95,29 +138,104 @@ impl RedisStore {
             }
             // A Redis restart changes run_id and destroys its old clients. Never
             // use an ID from that process to kill a client of the new process.
-            // Reconnecting does not revalidate committed in-memory inventories:
-            // Redis may have restored older persisted state. In-flight cache
-            // writers must also notice replacement before restoring their view.
-            self.connection
-                .transport_generation
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
-                    generation.checked_add(1)
-                })
-                .map_err(|_| unavailable())?;
         }
         let next = Arc::new(next);
-        *current = Some(next.clone());
+        let retired = {
+            let mut current = self.connection.current.write().map_err(|_| unavailable())?;
+            if previous.is_some() {
+                // Reconnection does not revalidate in-memory inventories. Publish
+                // the new transport and its invalidation generation together.
+                self.connection
+                    .transport_generation
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
+                        generation.checked_add(1)
+                    })
+                    .map_err(|_| unavailable())?;
+            }
+            current.replace(next.clone())
+        };
+        drop(retired);
         Ok(next)
     }
 
     pub(super) async fn query<T: FromRedisValue>(&self, cmd: redis::Cmd) -> Result<T> {
+        let retry_read = matches!(
+            cmd.args_iter().next(),
+            Some(redis::Arg::Simple(
+                b"GET" | b"HGET" | b"HMGET" | b"HGETALL" | b"HKEYS" | b"HVALS" | b"PING"
+            ))
+        );
+        self.exchange(&Operation::Command(cmd), retry_read).await
+    }
+
+    pub(super) async fn request_receipt_facts(
+        &self,
+        receipt_key: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        // The receipt and the epoch header must come from the same Redis view.
+        let mut pipeline = redis::pipe();
+        pipeline.atomic();
+        pipeline.cmd("HGET").arg(&self.key).arg(HEADER);
+        pipeline.cmd("GET").arg(receipt_key);
+        self.exchange(&Operation::ReadPipeline(pipeline), true)
+            .await
+    }
+
+    pub(super) async fn create_inspection_facts(
+        &self,
+        fields: &[String],
+        receipt_keys: &[String],
+    ) -> Result<CreateInspectionFacts> {
+        let mut pipeline = redis::pipe();
+        pipeline.atomic().ignore_errors();
+        pipeline.cmd("HMGET").arg(&self.key).arg(HEADER).arg(fields);
+        // GET preserves wrong-type errors rather than treating them as misses.
+        for key in receipt_keys {
+            pipeline.cmd("GET").arg(key);
+        }
+        let responses: Vec<redis::Value> = self
+            .exchange(&Operation::ReadPipeline(pipeline), true)
+            .await?;
+        let mut responses = responses.into_iter();
+        let control = responses.next().ok_or_else(unavailable)?;
+        Ok(CreateInspectionFacts {
+            control: redis::from_redis_value(control).map_err(|_| unavailable())?,
+            receipts: responses
+                .map(|value| redis::from_redis_value(value).map_err(|_| unavailable()))
+                .collect(),
+        })
+    }
+
+    pub(super) async fn environment_commit_facts(
+        &self,
+        field: &str,
+    ) -> Result<([Option<String>; 2], Option<String>)> {
+        let mut pipeline = redis::pipe();
+        pipeline.cmd("HMGET").arg(&self.key).arg(HEADER).arg(field);
+        pipeline
+            .cmd("HGET")
+            .arg(format!("{}:business", self.key))
+            .arg(field);
+        self.environment_facts(pipeline).await
+    }
+
+    async fn environment_facts(
+        &self,
+        pipeline: redis::Pipeline,
+    ) -> Result<([Option<String>; 2], Option<String>)> {
+        let (control, other): (Vec<Option<String>>, Option<String>) = self
+            .exchange(&Operation::ReadPipeline(pipeline), true)
+            .await?;
+        let control = control.try_into().map_err(|_| unavailable())?;
+        Ok((control, other))
+    }
+
+    async fn exchange<T: FromRedisValue>(
+        &self,
+        operation: &Operation,
+        mut retry_read: bool,
+    ) -> Result<T> {
         let operation = async {
-            let mut retry_read = matches!(
-                cmd.args_iter().next(),
-                Some(redis::Arg::Simple(
-                    b"GET" | b"HGET" | b"HMGET" | b"HGETALL" | b"HKEYS" | b"HVALS" | b"PING"
-                ))
-            );
             loop {
                 let lease = self.lease().await?;
                 let mut request = Request {
@@ -125,7 +243,10 @@ impl RedisStore {
                     completed: false,
                 };
                 let mut connection = lease.connection.clone();
-                let result = cmd.query_async(&mut connection).await;
+                let result = match operation {
+                    Operation::Command(cmd) => cmd.query_async(&mut connection).await,
+                    Operation::ReadPipeline(pipe) => pipe.query_async(&mut connection).await,
+                };
                 request.completed = true;
                 let dropped = result
                     .as_ref()

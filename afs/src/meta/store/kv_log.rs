@@ -381,9 +381,11 @@ impl EtcdLog {
         prefix: &str,
         max_request_bytes: usize,
         options: KvLogOptions,
+        tls: &afs_transport::grpc::TlsConfig,
     ) -> Result<Self> {
         let service =
-            super::etcd_log::EtcdService::connect(endpoints, prefix, max_request_bytes).await?;
+            super::etcd_log::EtcdService::connect(endpoints, prefix, max_request_bytes, tls)
+                .await?;
         match service.quota_bytes().await {
             Ok(Some(quota)) => {
                 if let Some(warning) = etcd_quota_warning(quota, options) {

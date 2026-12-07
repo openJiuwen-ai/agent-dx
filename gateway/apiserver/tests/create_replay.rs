@@ -1329,6 +1329,74 @@ async fn registered_family_cannot_create_for_a_different_tenant() {
 }
 
 #[tokio::test]
+async fn native_create_identity_replay_preserves_the_original_environment_and_configuration() {
+    let fixture = Fixture::new().await;
+    let mut original = spec("identity-owner");
+    original.image = "original-image".into();
+    let first = fixture
+        .service
+        .create(
+            original.clone(),
+            json!({"name":"identity-owner", "image":"original-image"}),
+            "identity-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    let mut changed = spec("different-name");
+    changed.image = "different-image".into();
+    let replay = fixture
+        .service
+        .create(
+            changed.clone(),
+            json!({"name":"different-name", "image":"different-image"}),
+            "identity-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["environmentId"], first["environmentId"]);
+    assert_eq!(replay["requestId"], "identity-request");
+    assert_eq!(replay["newlyCreated"], true);
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 1);
+    assert!(!fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .contains_key("different-name"));
+
+    // A distinct request for the already-running name reuses the current Env.
+    // It does not rewrite its image or claim ownership of initialization.
+    changed.id = original.id.clone();
+    let reused = fixture
+        .service
+        .create(
+            changed,
+            json!({"name":"identity-owner", "image":"different-image"}),
+            "another-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused["environmentId"], first["environmentId"]);
+    assert_eq!(reused["requestId"], "identity-request");
+    assert_eq!(reused["newlyCreated"], false);
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.state.owners.lock().unwrap()["identity-owner"]
+            .record
+            .as_ref()
+            .unwrap()
+            .spec
+            .as_ref()
+            .unwrap()
+            .image,
+        "original-image"
+    );
+}
+
+#[tokio::test]
 async fn create_replay_keeps_labels_and_native_name_reuse() {
     let fixture = Fixture::new().await;
     let mut original = spec("metadata-replay");
@@ -2542,41 +2610,32 @@ async fn traced_create(
     });
     let before = exporter.get_finished_spans().unwrap().len();
     let input = json!({"name":"trace-create", "image":"image", "runtimeClass":"runsc"});
-    let embedded = mode == "embedded";
-    let service = api.environment_service.clone();
     let mode = mode.to_owned();
     let request = tokio::spawn(async move {
-        if embedded {
-            let result = adx_observability::trace::Trace::child("test.embedded_create")
-                .run(service.create_request(input, "trace-create", &caller()))
-                .await;
-            assert_eq!(result.is_err(), failure);
-        } else {
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let response = client
-                .post(format!("http://{address}/api/environment/v1/environments"))
-                .header(
-                    "authorization",
-                    format!("Bearer {}", "trace-test".repeat(4)),
-                )
-                .header(
-                    "accept",
-                    if mode == "sse" {
-                        "text/event-stream"
-                    } else {
-                        "application/json"
-                    },
-                )
-                .body(input.to_string())
-                .send()
-                .await
-                .unwrap();
-            let text = response.text().await.unwrap();
-            if mode == "sse" {
-                assert!(text.contains("event: final"), "{text}");
-            }
-            assert_eq!(text.contains("error"), failure, "{text}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://{address}/api/environment/v1/environments"))
+            .header(
+                "authorization",
+                format!("Bearer {}", "trace-test".repeat(4)),
+            )
+            .header(
+                "accept",
+                if mode == "sse" {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .body(input.to_string())
+            .send()
+            .await
+            .unwrap();
+        let text = response.text().await.unwrap();
+        if mode == "sse" {
+            assert!(text.contains("event: final"), "{text}");
         }
+        assert_eq!(text.contains("error"), failure, "{text}");
     });
     fixture.wait_starts(1).await;
     let in_progress = exporter.get_finished_spans().unwrap();
@@ -2617,14 +2676,14 @@ async fn traced_create(
 }
 
 #[tokio::test]
-async fn create_total_span_matches_metric_boundary_for_json_sse_and_embedded() {
+async fn create_total_span_matches_metric_boundary_for_json_and_sse() {
     let _serial = TRACE_TEST_LOCK.lock().await;
     let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
     opentelemetry::global::set_tracer_provider(provider.clone());
-    for mode in ["json", "sse", "embedded"] {
+    for mode in ["json", "sse"] {
         let (spans, metrics) = traced_create(&exporter, mode, false, false).await;
         let creates: Vec<_> = spans
             .iter()
@@ -2682,14 +2741,7 @@ async fn create_total_span_matches_metric_boundary_for_json_sse_and_embedded() {
             parent.span_context.trace_id(),
             create.span_context.trace_id()
         );
-        assert_eq!(
-            parent.name,
-            if mode == "embedded" {
-                "test.embedded_create"
-            } else {
-                "POST /api/environment/v1/environments"
-            }
-        );
+        assert_eq!(parent.name, "POST /api/environment/v1/environments");
         if mode == "sse" {
             assert!(parent.end_time < create.end_time);
         }
@@ -2765,14 +2817,14 @@ async fn local_first_create_propagates_trace_into_node_rpc() {
 }
 
 #[tokio::test]
-async fn create_total_span_records_errors_for_json_sse_and_embedded() {
+async fn create_total_span_records_errors_for_json_and_sse() {
     let _serial = TRACE_TEST_LOCK.lock().await;
     let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
     opentelemetry::global::set_tracer_provider(provider.clone());
-    for mode in ["json", "sse", "embedded"] {
+    for mode in ["json", "sse"] {
         let (spans, _) = traced_create(&exporter, mode, true, false).await;
         let create = spans
             .iter()
@@ -2815,12 +2867,10 @@ async fn cancelled_create_ends_total_span_without_losing_its_parent() {
     let service = fixture.service.clone();
     let request = tokio::spawn(
         adx_observability::trace::Trace::child("test.cancelled_create").run(async move {
+            let input = json!({"name":"cancelled-create","image":"image"});
+            let spec = service.prepare_create(input.clone(), &caller()).unwrap();
             service
-                .create_request(
-                    json!({"name":"cancelled-create","image":"image"}),
-                    "cancelled-create",
-                    &caller(),
-                )
+                .create(spec, input, "cancelled-create", &caller())
                 .await
         }),
     );

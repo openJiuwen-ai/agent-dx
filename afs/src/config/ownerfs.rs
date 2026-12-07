@@ -38,6 +38,11 @@ pub(super) fn validate(role: Role, cfg: &Config) -> Result<()> {
     if !cfg.ownerfs_data_dir.is_absolute() {
         return Err(invalid("ownerfs_data_dir must be absolute"));
     }
+    if cfg.ownerfs_quota_enforced && cfg.ownerfs_quota_default_limit_bytes == 0 {
+        return Err(invalid(
+            "ownerfs_quota_default_limit_bytes must be positive when quota is enforced",
+        ));
+    }
     // The default is derived locally, so a value that differs from it is the
     // operator's explicit choice and must obey the same role/backend rule as
     // the adoption switch it is normally used with.

@@ -56,7 +56,7 @@ contains an `EnvironmentFailure(reason="OomKilled", exit_code=..., message=...)`
 after the terminal state is committed. A failed direct invocation can raise
 `EnvironmentError` with `code="ENVIRONMENT_OOM"`, `retry="never"`, `outcome="terminal"`
 and `failure` details. A committed Failed record with another structured reason
-raises `ENVIRONMENT_FAILED` with the same terminal contract. These exceptions
+raises `ENVIRONMENT_FAILED` with the same terminal contract. A backend that stops before reporting the workload status yields `failure.reason="RuntimeStopped"` and preserves the backend code. These exceptions
 retain `request_id`, `operation_id`, `environment_id` and `first_error` (the first
 transport failure). An unavailable route known not to have accepted the operation
 raises `ENVIRONMENT_UNAVAILABLE` / `same_operation` / `not_started`. Otherwise,
@@ -654,6 +654,12 @@ A fast PTY child may finish before the initial resize. The SDK drains queued
 terminal frames when that resize encounters an already closed connection; a
 closed connection without terminal status still raises `PtyError`.
 
+`get_port_auth_headers()` returns headers built from the configured token. The
+caller chooses whether to attach them according to the port-forwarding policy;
+optional port authentication refers to that policy. WSS reverse tunnels also use
+the configured token. `token_provider` refreshes credentials for pooled HTTP
+requests, command watch connections, and explicitly configured PTY sessions.
+
 ## Build and test
 
 From this directory:
@@ -711,6 +717,62 @@ See [`TODO.md`](TODO.md) for remaining SDK work.
 
 ## File listing and concurrent transfers
 
+`files.stream_file(path, *, chunk_size=262144, timeout=None)` returns a synchronous
+byte iterator with `close()`, `closed`, `completed`, and context-manager support. It reads on
+demand, yields nonempty `bytes` no larger than `chunk_size`, and neither writes
+local files nor starts a background reader. Chunks may be shorter than requested:
+
+```python
+import hashlib
+
+digest = hashlib.sha256()
+with environment.files.stream_file("/workspace/output.zip", timeout=1800) as chunks:
+    for chunk in chunks:
+        digest.update(chunk)
+    if not chunks.completed:
+        raise RuntimeError("file stream was cancelled before completion")
+artifact_sha256 = digest.hexdigest()
+```
+
+The source must remain unchanged from metadata lookup until iteration completes;
+rotate active logs or finish writing artifacts before streaming them. Direct
+streams use the authenticated `/direct` download route and the same gateway-error
+and retry budgets as file copies. Interrupted or short responses resume at the
+number of bytes already delivered to the caller. After bytes have been delivered,
+an ignored Range (HTTP 200), conflicting Content-Range, changed size, non-identity
+encoding, or excess data fails with `EnvironmentError(code="INVALID_DOWNLOAD_RESPONSE")`;
+bytes are never replayed. Normal EOF succeeds only when the known length matches.
+A transport error after all bytes of a known-length response have been delivered
+also completes the stream; it does not request a range beyond the file end.
+Symlinks follow the download endpoint and use response length information instead
+of the link's own stat size. Length checks cannot detect same-size modifications.
+Explicit non-direct clients use bounded `file.read_chunk` RPC requests instead.
+
+The total timeout defaults to `ADX_DIRECT_DOWNLOAD_TIMEOUT` (300 seconds), starts
+on first iteration, and includes metadata, retries, and consumer waits. A negative
+timeout disables that deadline. Direct body reads retain
+`ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` (30 seconds). Deadlines are checked between
+network reads and delivered chunks; an already running network operation remains
+subject to its transport timeout. Expiry raises `EnvironmentError(code="DOWNLOAD_TIMEOUT")`.
+
+Use `with` or `close()` when stopping early; `break` alone does not close a retained
+stream. One thread may iterate while another closes it. Close releases the active
+download response without closing the shared HTTP client, prevents subsequent
+reads/retries, and lets an in-progress reader clean up when its network call
+returns. Metadata and RPC calls already in progress also finish within their
+transport budgets. There is no watchdog while a consumer is idle, so explicit
+close is required on cancellation. An incomplete HTTP connection may be discarded.
+`closed` describes resource cleanup, including failure and cancellation.
+`completed` becomes true only after successful iteration and available length
+checks; closing an unfinished stream leaves it false, even if iteration then
+ends without an exception. Closing a completed stream preserves that result.
+
+SDK buffering is independent of file size; total process memory also includes
+transport buffers and queues or multipart bodies retained by the consumer. For
+multipart uploads, complete the object only when `stream.completed` is true,
+and abort unfinished uploads on failure or cancellation. The SDK does not manage
+the destination object. See [`examples/stream_file.py`](examples/stream_file.py).
+
 `files.list()` raises `FileNotFoundError`, `NotADirectoryError`, or `PermissionError`
 when Execd returns the corresponding typed filesystem error. The exception includes
 both the requested path and the original HTTP error. Other failures remain SDK errors.
@@ -727,12 +789,33 @@ responses use chunked framing without a fixed Content-Length. The server can
 emit a valid ending chunk after an in-place truncation. For a direct regular-file
 `files.copy_to_local()`, the SDK checks the received length against the size from
 the initial `file.stat`, even when the response uses chunked framing. A length
-mismatch raises `EnvironmentError` and preserves any existing destination.
-A transfer interrupted before the ending chunk remains eligible for Range
-resume. Copy and resume require the source length to stay stable from the
-metadata lookup through the transfer. Size checks cannot detect changes that
-preserve the file length. The stat size of a symbolic link describes the link
+mismatch never publishes the destination. A clean response that ends short
+rolls back bytes written by that attempt and retries using the existing
+`ADX_RESUME_MAX_RETRIES` limit (default 3) and remaining download budget. A
+retry can use Range from the retained partial-file offset. Exhaustion raises
+`EnvironmentError(code="INVALID_DOWNLOAD_RESPONSE")` and preserves any existing
+destination. Invalid ranges, conflicting lengths and excess response bytes
+fail without these retries. A transfer interrupted before the ending chunk
+also remains eligible for Range resume. Copy and resume require the source length
+to stay stable from the metadata lookup through the transfer. Size checks cannot
+detect changes that preserve the file length. The stat size of a symbolic link describes the link
 itself, so a copy through a link uses the response's length information.
+
+Regular-file downloads also retry HTTP 502/503/504 unless the error explicitly
+declares `retry="never"` or `outcome="terminal"`. These failures share the
+`ADX_RESUME_MAX_RETRIES` allowance with interrupted and short-body attempts;
+the SDK retains the partial-file offset and original download deadline. Gateway
+status retries use exponential backoff starting at 0.1 seconds, capped at
+30 seconds, plus 0–0.1 seconds of jitter. With a total timeout, the SDK waits at
+least the numeric `Retry-After` delay when supplied; if that delay cannot fit the
+remaining budget, it fails with `DOWNLOAD_TIMEOUT` before sleeping or sending
+another request. When a negative total timeout disables the deadline, each retry
+wait is capped at 30 seconds, including `Retry-After` and jitter. Exhausting the
+retry count preserves the final HTTP status and error metadata. Other HTTP
+errors remain immediate failures. This policy applies to regular-file copies and
+`stream_file()`; complete in-memory reads and directory tar downloads retain their existing policy.
+Ordinary uploads do not acquire these gateway-status retries. Resumable uploads
+retain their existing upload-ID and progress-query recovery.
 
 For a direct ordinary-file copy, `ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` defaults
 to 30 seconds of HTTP read inactivity. `ADX_DIRECT_DOWNLOAD_TIMEOUT` defaults
@@ -824,6 +907,35 @@ Environment variables. `CommandResult.truncated`, `stdout_truncated`, and
 redirect it to a file and download that file. Increasing the stream limits retains
 the independent command-registry memory budget.
 
+Recoverable commands share their execution timeout with stdout/stderr capture:
+if the tracked process exits early, capture uses the remaining time from the
+original launch deadline. With no execution timeout, capture continues for up
+to 600 seconds after the tracked process exits. Both streams complete early at
+EOF. Repeated reads do not restart these budgets.
+
+While output is pending, `poll()` returns `RUNNING` promptly and `wait(timeout)`
+respects its own wait deadline. A shorter wait returns `WAIT_TIMEOUT` without
+stopping the command or discarding its remaining output. Once capture ends,
+repeated reads return the same captured result. A stream that has not reached
+EOF at the capture deadline is marked truncated; the process exit code and
+signal are preserved. Existing result TTL and capacity limits still apply;
+eviction wakes pending waits and releases their output budget for other commands.
+
+Output written after the capture deadline is discarded from the command result.
+To retain output beyond that budget, redirect it to a file and download it.
+The capture deadline does not terminate a background child that outlives the
+tracked process. The `run()` and `wait()` call signatures are unchanged. Use SDK
+0.1.0rc18 or later for foreground runs: after the local execution deadline it
+allows one normal observation interval to retrieve a result still being
+published. This does not renew the execution or output-capture budget.
+
+`CommandResult.output_complete` reports whether both streams reached EOF;
+output size limits can still make `truncated=True` when `output_complete=True`.
+`stdout_end_reason` and `stderr_end_reason` identify `eof`, `deadline`,
+`read_error`, or `reading`. These three optional fields are `None` when the
+server does not provide capture metadata. Existing `run()` and `wait()` calls
+require no additional retries or exception handling for incomplete capture.
+
 The SDK process does not persist command handles. Generate a command ID and
 persist the `(environment_id, command_id)` pair in the caller's own database before
 submission, then bind fresh handles after a restart:
@@ -862,7 +974,12 @@ the running command; automatic idle checkpointing waits for client activity to e
 For watch-backed waits with a positive `timeout`, the initial registry read,
 watch intervals, subsequent reads and transport retries share the same deadline.
 For `wait_async()`, this includes waiting for a thread to run the registry read.
-If the initial read fails, its exception is preserved; an async timer expiry
+Transient failures of the initial status read get at most three read attempts,
+one second apart, within the existing 30-second read-retry ceiling and caller
+deadline. Each attempt is capped at the 10-second poll interval. These reads
+query the same command ID and do not resubmit the command; underlying transport
+retries still share each attempt's budget. The first successful read needs no
+additional RPC. Exhaustion preserves the read exception; an async timer expiry
 before the first observation reports `COMMAND_STATE_UNAVAILABLE` with an unknown
 outcome. HTTP request timeouts are enforced per network phase. Retryable failures
 in periodic reads during a checkpoint or transport interruption keep their
@@ -875,7 +992,8 @@ queued for a worker. This result ends only the local wait; it does not confirm
 the command's current state. The same handle can wait again for its authoritative
 result. Terminal and nonretryable errors, and read retries exhausted before the
 caller's wait deadline, preserve their exception metadata. `wait(0)` and
-`wait_async(0)` query the registry without opening a watch.
+`wait_async(0)` remain one-shot registry queries without opening a watch or
+adding these initial-read retries.
 A client restart also
 does not terminate the remote command. `CommandHandle.kill()` and
 `environment.commands.kill()` return `False` when the command is absent or already
@@ -887,6 +1005,16 @@ reconnect the watch for the same command, without starting it again. The SDK
 uses a 30-second continuous-outage budget; an Ingress WebSocket handshake alone
 does not reset it. Receipt of an actual PENDING/RUNNING or terminal command state
 resets the budget. Authorization and permanent subscription errors fail directly.
+When that transport budget expires, the SDK wakes every waiting command to read
+its HTTP registry state instead of failing the waits. Periodic reads keep their
+existing ten-second interval and caller deadline; the next wait interval can
+reconnect the shared watch. A watch outage never resubmits or kills the command,
+and HTTP registry errors retain their normal retry and failure semantics.
+
+Subscriptions on the shared watch initialize independently. A stalled environment
+handshake does not delay other environments' subscriptions or state notifications
+on that connection. Unsubscribing cancels pending initialization, and disconnecting
+releases the connection's pending and active subscriptions.
 
 
 ### Placement
@@ -1024,3 +1152,11 @@ stored Environment specification. Unmarked mounts and other runtimes are unchang
 Source observation failure or an unresolved autofs mount fails creation/restore;
 the node and sandboxd must share the same source-path mount view. Existing snapshots
 retain their captured options and must be checked before changing their mount policy.
+
+### Filesystem and command capacity errors
+
+A direct filesystem failure exposes `EnvironmentHTTPError.code` and `filesystem`. HTTP 507 carries `FILESYSTEM_NO_SPACE` or `FILESYSTEM_QUOTA_EXCEEDED` with the reported errno and operation. ENOSPC may include sampled available bytes and inodes. A failed upload may have written part of its destination. Resumable uploads honor a terminal error and restart reads at the server's confirmed offset after a lost response. A full command registry reports its request, environment and command IDs, HTTP 429, and the service's retry and outcome fields on `ResourceExhausted`.
+
+Resumable uploads require a nonnegative integer offset in each status reply and chunk acknowledgement. If the value is missing, malformed or outside the attempted byte range, the SDK stops before commit with `INVALID_UPLOAD_RESPONSE` and exposes the upload ID as `operation_id`. Other command-start service errors retain their HTTP status and code, including rate limiting and service unavailability.
+
+Create failures can include `EnvironmentHTTPError.stage`. Scheduling diagnostics in `scheduling_failure["compatibleResources"]` include the count of workers that fit the whole request at total capacity after non-scalar placement filtering.

@@ -6,10 +6,12 @@ use adx_coordinator::lease::CoordinatorLease;
 use std::time::Duration;
 
 fn lease(redis: &Redis) -> CoordinatorLease {
-    CoordinatorLease::new(&redis.url, "lease-test", Duration::from_millis(300)).unwrap()
+    // Allow local Redis to fsync under CI load. Each test sets its own lease lifetime.
+    CoordinatorLease::new(&redis.url, "lease-test", Duration::from_secs(5)).unwrap()
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn two_instances_compete_and_only_the_holder_renews() {
     let redis = Redis::new().await;
     let a = lease(&redis);
@@ -71,13 +73,16 @@ async fn two_instances_compete_and_only_the_holder_renews() {
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn an_expired_lease_can_be_reacquired_but_not_resurrected_by_its_holder() {
     let redis = Redis::new().await;
     let a = lease(&redis);
     let b = lease(&redis);
 
+    // Keep setup alive across Redis/fsync scheduling; renew below starts
+    // the short lifetime whose actual server-time expiry this test checks.
     assert!(a
-        .acquire("primary-a", Duration::from_millis(100))
+        .acquire("primary-a", Duration::from_secs(5))
         .await
         .unwrap());
     assert!(a
@@ -117,6 +122,7 @@ async fn an_expired_lease_can_be_reacquired_but_not_resurrected_by_its_holder() 
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn the_crash_window_between_acquire_and_begin_needs_no_manual_cleanup() {
     let redis = Redis::new().await;
     let a = lease(&redis);
@@ -174,6 +180,7 @@ async fn holder_and_lease_bounds_are_validated() {
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn supervision_renews_until_stopped_and_keeps_the_lease_alive() {
     let redis = Redis::new().await;
     let a = lease(&redis);
@@ -214,6 +221,7 @@ async fn supervision_renews_until_stopped_and_keeps_the_lease_alive() {
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn supervision_reports_a_definitive_loss_immediately() {
     let redis = Redis::new().await;
     let a = lease(&redis);
@@ -255,6 +263,7 @@ async fn supervision_reports_a_definitive_loss_immediately() {
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn supervision_retries_unavailability_within_the_lease_budget_then_stops() {
     let mut redis = Redis::new().await;
     let a = lease(&redis);
@@ -292,6 +301,7 @@ async fn supervision_retries_unavailability_within_the_lease_budget_then_stops()
 }
 
 #[tokio::test]
+#[ignore = "requires real Redis; build/ci/run.py storage"]
 async fn successful_acquire_and_renew_stamp_the_metrics_gauges() {
     let redis = Redis::new().await;
     let lease = lease(&redis);

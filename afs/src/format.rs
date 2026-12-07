@@ -127,8 +127,11 @@ pub mod version {
     pub const META_IDENTITY: u16 = 1;
     pub const META_CURRENT: u16 = 3;
     pub const META_CHECKPOINT_FILE: u16 = 1;
-    pub const META_STATE_IMAGE: u16 = 5;
-    pub const META_RECORD_DECISION: u16 = 4;
+    /// 6: `RootRecord` gained `quota_limit_bytes` (OwnerFS workspace disk
+    /// hard quota, milestone 1); the entity postcard layout changed.
+    pub const META_STATE_IMAGE: u16 = 6;
+    /// 5: same `RootRecord` entity encoding change enters WAL decision frames.
+    pub const META_RECORD_DECISION: u16 = 5;
     /// 2: `SetInodeAttrRequest` is digested (optional client revision) and
     /// `CreateFileRequest` names the first write generation (round 2 B1/B4).
     pub const META_REQUEST_DIGEST: u32 = 2;
@@ -348,7 +351,9 @@ mod tests {
             // tombstones (entity, key and the mark/clear operations).
             // Chunk catalog snapshot 2: the append layout is persisted
             // incrementally, so the snapshot shape changed as well.
-            (3, 5, 4, 2, 1, 1, 1)
+            // State image 6 and decision 5: RootRecord carries the workspace
+            // disk hard-quota limit (quota_limit_bytes, epoch-stable).
+            (3, 6, 5, 2, 1, 1, 1)
         );
     }
 

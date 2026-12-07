@@ -7,14 +7,17 @@ use adx_protocol::{
     auth::{Peers, Principal},
     control as pb,
 };
+use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
+mod directory_history;
+
 fn security(value: adx_core::execution::DataPlaneSecurityMode) -> i32 {
     match value.effective() {
         // The current deployment default is tls-token. Resolve inheritance at
@@ -42,6 +45,7 @@ struct View {
     sources: BTreeMap<String, Arc<StoredEnvironment>>,
     routes: BTreeMap<String, pb::PublishedRoute>,
     environments: BTreeMap<String, pb::PublishedEnvironment>,
+    environment_history: directory_history::History,
 }
 #[derive(Clone)]
 pub struct RoutePublisher {
@@ -51,13 +55,12 @@ pub struct RoutePublisher {
     refresh_lock: Arc<Mutex<()>>,
     committed: Arc<Mutex<Option<broadcast::Receiver<ControlChange>>>>,
     changes: broadcast::Sender<pb::RouteFrame>,
-    environment_changes: broadcast::Sender<pb::EnvironmentDirectoryFrame>,
+    environment_changed: Arc<Notify>,
     closing: watch::Sender<bool>,
 }
 impl RoutePublisher {
     pub fn new(session: Session, peers: Peers) -> Self {
         let (changes, _) = broadcast::channel(64);
-        let (environment_changes, _) = broadcast::channel(64);
         let committed = session.committed_changes();
         Self {
             session,
@@ -69,11 +72,12 @@ impl RoutePublisher {
                 sources: BTreeMap::new(),
                 routes: BTreeMap::new(),
                 environments: BTreeMap::new(),
+                environment_history: Default::default(),
             })),
             committed: Arc::new(Mutex::new(Some(committed))),
             refresh_lock: Arc::new(Mutex::new(())),
             changes,
-            environment_changes,
+            environment_changed: Arc::new(Notify::new()),
             closing: watch::channel(false).0,
         }
     }
@@ -124,20 +128,11 @@ impl RoutePublisher {
             if environment.effective_record().state == adx_core::EnvironmentState::Deleted {
                 continue;
             }
-            let record = environment.effective_record();
             let node = snapshot
                 .nodes
                 .get(&environment.assignment.node_id)
                 .ok_or(Error::Conflict)?;
-            next_environments.insert(
-                id.clone(),
-                pb::PublishedEnvironment {
-                    compatibility: route_compatibility(environment),
-                    record: Some(record.try_into()?),
-                    node_address: node.address.clone(),
-                    relay_address: node.proxy_address.clone(),
-                },
-            );
+            next_environments.insert(id.clone(), published_environment(environment, node)?);
         }
         let mut view = self.view.lock().await;
         let frame = pb::RouteFrame {
@@ -151,7 +146,7 @@ impl RoutePublisher {
         let environment_frame = pb::EnvironmentDirectoryFrame {
             epoch: self.session.epoch(),
             revision: snapshot.revision,
-            base_revision: view.revision.unwrap_or(0),
+            base_revision: 0,
             reset: true,
             upserts: next_environments.values().cloned().collect(),
             deleted: vec![],
@@ -165,7 +160,8 @@ impl RoutePublisher {
         self.session.publication_applied(snapshot.revision);
         *self.committed.lock().await = Some(receiver);
         let _ = self.changes.send(frame);
-        let _ = self.environment_changes.send(environment_frame);
+        view.environment_history.publish(environment_frame);
+        self.environment_changed.notify_waiters();
         Ok(())
     }
 
@@ -329,7 +325,8 @@ impl RoutePublisher {
         view.state = PublicationState::Ready;
         self.session.publication_applied(revision);
         let _ = self.changes.send(frame);
-        let _ = self.environment_changes.send(environment_frame);
+        view.environment_history.publish(environment_frame);
+        self.environment_changed.notify_waiters();
         Ok(())
     }
 
@@ -557,17 +554,20 @@ fn apply_route(
 
 #[tonic::async_trait]
 impl pb::environment_directory_service_server::EnvironmentDirectoryService for RoutePublisher {
-    type WatchEnvironmentsStream =
-        ReceiverStream<std::result::Result<pb::EnvironmentDirectoryFrame, Status>>;
+    type WatchEnvironmentsStream = directory_history::EnvironmentStream;
 
     async fn watch_environments(
         &self,
         request: Request<pb::WatchEnvironmentsRequest>,
     ) -> std::result::Result<Response<Self::WatchEnvironmentsStream>, Status> {
-        if self.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server identity required"));
         }
-        let mut closing = self.closing.subscribe();
+        let closing = self.closing.subscribe();
         if *closing.borrow() {
             return Err(Status::unavailable("Coordinator shutting down"));
         }
@@ -575,7 +575,6 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
         if view.state != PublicationState::Ready {
             return Err(Status::unavailable("environment publication not ready"));
         }
-        let mut updates = self.environment_changes.subscribe();
         let revision = view
             .revision
             .ok_or_else(|| Status::unavailable("environment publication has no revision"))?;
@@ -587,38 +586,18 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
             upserts: view.environments.values().cloned().collect(),
             deleted: Vec::new(),
         };
+        if full.encoded_len() > directory_history::MAX_FRAME_BYTES {
+            return Err(directory_history::frame_too_large());
+        }
+        let cursor = view.environment_history.cursor();
         drop(view);
-        let (tx, rx) = mpsc::channel(8);
-        tokio::spawn(async move {
-            let forward = async {
-                if tx.send(Ok(full)).await.is_err() {
-                    return;
-                }
-                loop {
-                    let next = tokio::select! {_=tx.closed()=>return,next=updates.recv()=>next};
-                    match next {
-                        Ok(frame) => {
-                            if tx.send(Ok(frame)).await.is_err() {
-                                return;
-                            }
-                        }
-                        Err(_) => {
-                            let _ = tx
-                                .send(Err(Status::out_of_range(
-                                    "environment history lost; resubscribe for full snapshot",
-                                )))
-                                .await;
-                            return;
-                        }
-                    }
-                }
-            };
-            tokio::select! {
-                _ = closing.wait_for(|value| *value) => {},
-                _ = forward => {},
-            }
-        });
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(Response::new(directory_history::subscriber(
+            self.view.clone(),
+            self.environment_changed.clone(),
+            full,
+            cursor,
+            closing,
+        )))
     }
 }
 fn tracing_unavailable() {
@@ -632,7 +611,11 @@ impl pb::route_service_server::RouteService for RoutePublisher {
         &self,
         request: Request<pb::WatchRoutesRequest>,
     ) -> std::result::Result<Response<Self::WatchRoutesStream>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Ingress {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Ingress)
+        {
             return Err(Status::permission_denied("Ingress identity required"));
         }
         let mut closing = self.closing.subscribe();

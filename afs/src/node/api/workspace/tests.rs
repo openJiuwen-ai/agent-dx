@@ -29,6 +29,13 @@ struct LookupFault {
     fail: AtomicBool,
     hide_next: AtomicBool,
 }
+struct FixedPeerAuthenticator(&'static str);
+
+impl crate::node::rpc::data::PeerAuthenticator for FixedPeerAuthenticator {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
+        Ok(self.0.into())
+    }
+}
 struct FaultMeta {
     inner: MetaRpc,
     fault: Arc<LookupFault>,
@@ -98,8 +105,14 @@ impl RootMeta for LossyActivation {
     ) -> afs_error::Result<RootReservation> {
         self.inner.reserve_root(id, intent, _pin_home)
     }
-    fn activate_root(&self, prepared: &root::PreparedRoot) -> afs_error::Result<root::RootGrant> {
-        let grant = self.inner.activate_root(prepared)?;
+    fn activate_root(
+        &self,
+        prepared: &root::PreparedRoot,
+        capacity_available_bytes: u64,
+    ) -> afs_error::Result<root::RootGrant> {
+        let grant = self
+            .inner
+            .activate_root(prepared, capacity_available_bytes)?;
         if self.lose.swap(false, Ordering::SeqCst) {
             self.fail_recovery.store(true, Ordering::SeqCst);
             return Err(Error::coded(
@@ -282,7 +295,11 @@ impl Fixture {
             "-subj",
             "/CN=entry",
         ]);
-        std::fs::write(tls_path.join("leaf.ext"), "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth,clientAuth\n").unwrap();
+        std::fs::write(
+            tls_path.join("leaf.ext"),
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth,clientAuth\n",
+        )
+        .unwrap();
         generate(&[
             "x509",
             "-req",
@@ -305,7 +322,7 @@ impl Fixture {
             ca_certificate: tls_path.join("ca.pem"),
             identity_certificate: tls_path.join("entry.pem"),
             identity_private_key: tls_path.join("entry.key"),
-            server_name: "localhost".into(),
+            allowed_node_ips: vec![],
         };
         let trusted = std::collections::HashMap::from([(
             crate::config::read_certificate_der(&tls_path.join("entry.pem")).unwrap(),
@@ -338,7 +355,7 @@ impl Fixture {
             "https://localhost:{}",
             listener.local_addr().unwrap().port()
         );
-        let meta = Arc::new(Meta::with_store_and_peer_identity(
+        let meta = Arc::new(Meta::with_store_and_test_peer_identity(
             "workspace-test".into(),
             Observability::new().unwrap(),
             store.clone(),
@@ -470,6 +487,7 @@ impl Fixture {
             api.prepare(
                 &reservation,
                 &CreateWorkspace {
+                    quota_limit_bytes: None,
                     owner,
                     uid: Some(uid),
                     gid: Some(gid),
@@ -511,6 +529,7 @@ async fn repeated_home_preparation_reports_only_one_creation() {
     let gid = fixture.directory.path().metadata().unwrap().gid();
     bridge::spawn_blocking(move || {
         let request = CreateWorkspace {
+            quota_limit_bytes: None,
             owner: "concurrent".into(),
             uid: Some(uid),
             gid: Some(gid),
@@ -798,6 +817,7 @@ async fn workspace_list_keeps_all_matching_roots_when_attributes_are_unavailable
         bridge::spawn_blocking(move || {
             for owner in ["alice", "bob", "legacy name"] {
                 let request = CreateWorkspace {
+                    quota_limit_bytes: None,
                     owner: owner.into(),
                     uid: Some(uid),
                     gid: Some(gid),
@@ -856,6 +876,83 @@ fn permanent_workspace_errors_do_not_advertise_retry() {
         ApiError::operation(Error::coded(afs_error::IO_UNAVAILABLE, "offline")).into_response();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()[RETRY_AFTER], "1");
+    // quota_not_supported 是永久环境信号（卷缺 prjquota）：保持 503 但
+    // 不引导客户端每秒重试（M11）。
+    let response = ApiError::operation(Error::coded(
+        afs_error::IO_QUOTA_NOT_SUPPORTED,
+        "project quota is not enabled on the volume",
+    ))
+    .into_response();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(RETRY_AFTER));
+}
+
+/// 7.1 状态块数值契约：usage_ratio 保留两位小数；near_limit 按未取整
+/// 比值判定（0.895 不得因展示取整而提前告警，m6 回归）；over_quota 在
+/// 用量达到 limit 时为真。
+#[test]
+fn quota_json_reports_section_7_1_numbers() {
+    let block = quota_json(QuotaState {
+        limit_bytes: 1000,
+        used_bytes: 895,
+    });
+    assert_eq!(block["usage_ratio"], json!(0.9));
+    assert_eq!(block["near_limit"], json!(false));
+    let block = quota_json(QuotaState {
+        limit_bytes: 1000,
+        used_bytes: 900,
+    });
+    assert_eq!(block["near_limit"], json!(true));
+    assert_eq!(block["over_quota"], json!(false));
+    let block = quota_json(QuotaState {
+        limit_bytes: 1000,
+        used_bytes: 0,
+    });
+    assert_eq!(block["usage_ratio"], json!(0.0));
+    assert_eq!(block["over_quota"], json!(false));
+    let block = quota_json(QuotaState {
+        limit_bytes: 1000,
+        used_bytes: 1000,
+    });
+    assert_eq!(block["over_quota"], json!(true));
+    // limit=0 是调用方 bug（门禁保证 > 0）：不静默算成"超限"，否则响应块
+    // 自相矛盾（over_quota 恒真、ratio 由 max(1) 得出）。如实报 0 并保持
+    // over_quota=false，与"没有配额"语义一致。
+    let block = quota_json(QuotaState {
+        limit_bytes: 0,
+        used_bytes: 0,
+    });
+    assert_eq!(block["limit_bytes"], json!(0));
+    assert_eq!(block["usage_ratio"], json!(0.0));
+    assert_eq!(block["over_quota"], json!(false));
+    assert_eq!(block["near_limit"], json!(false));
+    let block = quota_json(QuotaState {
+        limit_bytes: 0,
+        used_bytes: 4096,
+    });
+    assert_eq!(block["usage_ratio"], json!(0.0));
+    assert_eq!(block["over_quota"], json!(false));
+    assert_eq!(block["near_limit"], json!(false));
+}
+
+/// 读账失败时的降级块：limit 用 Meta 权威值，used 留 0，并带 `degraded: true`。
+/// 没有这个标记，`usage_ratio: 0` 与"确实空"无法区分。
+#[test]
+fn degraded_quota_json_marks_the_block_and_keeps_the_authoritative_limit() {
+    let block = degraded_quota_json(64 * 1024 * 1024);
+    assert_eq!(block["limit_bytes"], json!(64 * 1024 * 1024));
+    assert_eq!(block["used_bytes"], json!(0));
+    assert_eq!(block["usage_ratio"], json!(0.0));
+    assert_eq!(block["over_quota"], json!(false));
+    assert_eq!(block["degraded"], json!(true));
+    // 正常块不带这个字段，调用方按字段是否存在判断可信度。
+    assert!(
+        quota_json(QuotaState {
+            limit_bytes: 1024,
+            used_bytes: 0
+        })["degraded"]
+            .is_null()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -956,6 +1053,7 @@ async fn create_rejects_generation_replaced_after_preparation() {
         api.prepare(
             &second,
             &CreateWorkspace {
+                quota_limit_bytes: None,
                 owner: "replaced".into(),
                 uid: Some(uid),
                 gid: Some(gid),
@@ -1245,16 +1343,10 @@ async fn remote_delete_retries_cleanup_and_meta_without_directory_lookup() {
         ca_certificate: tls_path.join("ca.pem"),
         identity_certificate: tls_path.join("entry.pem"),
         identity_private_key: tls_path.join("entry.key"),
-        server_name: "localhost".into(),
+        allowed_node_ips: vec![],
     })
     .unwrap();
-    let authenticator = Arc::new(
-        crate::node::rpc::data::MtlsPeerAuthenticator::new([(
-            "entry".into(),
-            crate::config::read_certificate_der(&tls_path.join("entry.pem")).unwrap(),
-        )])
-        .unwrap(),
-    );
+    let authenticator = Arc::new(FixedPeerAuthenticator("entry"));
     let service = crate::node::rpc::control::OwnerControlService::new(Default::default())
         .with_owner_locks(fixture.api.owner.peer_executor().unwrap(), authenticator)
         .into_server();
@@ -1289,7 +1381,9 @@ async fn remote_delete_retries_cleanup_and_meta_without_directory_lookup() {
     assert!(
         stale_session_error
             .message()
-            .contains("requester Meta session")
+            .contains("requester Meta session"),
+        "{}",
+        stale_session_error.message()
     );
     // Exercise entry-to-Home gRPC against the same durable authority.
     Arc::get_mut(&mut Arc::get_mut(&mut fixture.api).unwrap().node)
@@ -1641,4 +1735,135 @@ async fn ip_filtered_list_is_incomplete_when_home_session_expired() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(list["total"], 0);
     assert_eq!(list["complete"], false);
+}
+
+/// 配额 API（7.2/7.3/7.5，配额未启用的 Home）：`quota_limit_bytes=0`
+/// 拒绝为 400；record/lookup/list 的 `quota` 字段存在且为 null（UC15
+/// 兼容：既有消费方忽略新字段）；`GET /v1/workspaces/{owner}/quota` 对
+/// 未启用配额的 workspace 报 404。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_fields_and_quota_endpoint_report_unenforced_workspaces() {
+    let fixture = Fixture::new().await;
+    let uid = fixture.directory.path().metadata().unwrap().uid();
+    let gid = fixture.directory.path().metadata().unwrap().gid();
+    // 7.2：quota_limit_bytes ≤ 0 是非法值（400 invalid_request）。
+    let (status, error) = fixture
+        .request(
+            "POST",
+            "/v1/workspaces",
+            json!({"owner":"quota","uid":uid,"gid":gid,"quota_limit_bytes":0}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"], "invalid_request");
+    // Home 未启用配额：显式请求硬限必须明确失败，不能静默降成无限额。
+    // `quota_not_supported` 是永久环境信号，保持 503 且不带 Retry-After。
+    let (status, error) = fixture
+        .request(
+            "POST",
+            "/v1/workspaces",
+            json!({"owner":"quota","uid":uid,"gid":gid,"quota_limit_bytes":1073741824}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["error"], "quota_not_supported");
+    // 普通无配额创建继续成功：该 fixture 的 outlet 永不就绪，HTTP create
+    // 沿用现有语义返回 503，但 workspace 已激活（既有测试同型）。
+    let (status, _) = fixture
+        .request(
+            "POST",
+            "/v1/workspaces",
+            json!({"owner":"quota","uid":uid,"gid":gid}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, lookup) = fixture
+        .request("GET", "/v1/workspaces/quota", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "lookup={lookup:?}");
+    assert_eq!(lookup["quota"], Value::Null);
+    // 同名重复请求带显式额度：既有 workspace 没有硬限，必须冲突而不是
+    // 用成功响应暗示一个没落实的额度。
+    let (status, error) = fixture
+        .request(
+            "POST",
+            "/v1/workspaces",
+            json!({"owner":"quota","uid":uid,"gid":gid,"quota_limit_bytes":1073741824}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "owner_conflict");
+    let (status, list) = fixture.request("GET", "/v1/workspaces", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["quota"], Value::Null);
+    // 7.3：workspace 存在但未启用配额 → 404 not_found（沿用现有语义）。
+    let (status, error) = fixture
+        .request("GET", "/v1/workspaces/quota/quota", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error"], "not_found");
+}
+
+/// 7.4 调额（PUT /v1/workspaces/{owner}/quota）：0 限额与非法 body → 400；
+/// workspace 不存在或未纳管配额 → 404（与 GET 语义对齐，不能凭 PUT 补
+/// 启用配额）。本 fixture 未启用配额，内核生效路径由真机 gated 验证。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_update_endpoint_validates_the_request_and_reports_missing_quota() {
+    let fixture = Fixture::new().await;
+    let uid = fixture.directory.path().metadata().unwrap().uid();
+    let gid = fixture.directory.path().metadata().unwrap().gid();
+    // 建一个未纳管配额的 workspace（Home 未启用配额，create 503 但已激活）。
+    let (status, _) = fixture
+        .request(
+            "POST",
+            "/v1/workspaces",
+            json!({"owner":"quota2","uid":uid,"gid":gid}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // limit_bytes 0 → 400 invalid_request。
+    let (status, error) = fixture
+        .request(
+            "PUT",
+            "/v1/workspaces/quota2/quota",
+            json!({"limit_bytes":0}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["error"], "invalid_request");
+    // body 缺 limit_bytes → 400。
+    let (status, _) = fixture
+        .request("PUT", "/v1/workspaces/quota2/quota", json!({}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // epoch 等未实现字段不得被静默丢弃（M8：deny_unknown_fields → 400，
+    // 防止调用方误以为 CAS 语义已生效）。
+    let (status, _) = fixture
+        .request(
+            "PUT",
+            "/v1/workspaces/quota2/quota",
+            json!({"limit_bytes":1048576,"epoch":3}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    // 未纳管配额 → 404 not_found。
+    let (status, error) = fixture
+        .request(
+            "PUT",
+            "/v1/workspaces/quota2/quota",
+            json!({"limit_bytes":1048576}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["error"], "not_found");
+    // workspace 不存在 → 404。
+    let (status, _) = fixture
+        .request(
+            "PUT",
+            "/v1/workspaces/nosuch/quota",
+            json!({"limit_bytes":1048576}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
