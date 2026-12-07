@@ -228,7 +228,7 @@ curl --get 'https://gateway.example/agent/http/chat' \
 
 受管 HTTP/SSE、WS 101 和选定身份后的失败响应都带 `X-ADX-Binding-Id`；Gateway 覆盖后端同名 Header，并移除后端的 `X-ADX-Binding-Urn`。ID 通知不代表创建成功。独立的不带 Binding Header 请求生成新 ID，同一请求的内部重试复用 ID 和 generation；后续访问使用相同 template target，并原样回传响应中的 Binding Header。
 
-HTTP/WS 入口使用与 Agent v2 管理端点相同的 TLS 和 `X-ADX-AUTH` 鉴权。Ingress 消费 `target`、`port` 及平台 Header，向 Harness 转发业务路径、原样的 `Authorization` 和剩余 query。其余 query 键均可用于业务，包括 `instance` 与 `token`，保留重复键、裸键、空值、顺序和原始编码。响应体按流转发，WS 升级后使用现有双向字节通道，不增加业务 envelope。Relay 连接和路由由共享 Gateway 数据面管理。直接按 Environment ID 的数据访问使用原有 `/direct`、CONNECT 等入口。
+HTTP/WS 入口使用与 Agent v2 管理端点相同的 TLS 和 `X-ADX-AUTH` 鉴权。Ingress 消费 `target`、`port` 及平台 Header，移除 E2B 专用的 `E2B-Traffic-Access-Token`、`E2B-Sandbox-Id` 和 `E2B-Sandbox-Port`，向 Harness 转发业务路径、原样的 `Authorization` 和剩余 query。其余 query 键均可用于业务，包括 `instance` 与 `token`，保留重复键、裸键、空值、顺序和原始编码。响应体按流转发，WS 升级后使用现有双向字节通道，不增加业务 envelope。Relay 连接和路由由共享 Gateway 数据面管理。直接按 Environment ID 的数据访问使用原有 `/direct`、CONNECT 等入口。
 
 ## SSH 交互终端
 

@@ -951,6 +951,14 @@ async fn agent_routes_require_only_the_adx_auth_header() {
 async fn unified_access_forwards_payloads_and_returns_binding_headers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const QUERY: &str = "instance=desk&token=a%2fb&room=A%20B&room&flag=&q=a+b&&q=%2F";
+    // Host alone can select an E2B route, so the dispatch check remains meaningful
+    // after the Agent extension consumes the E2B headers.
+    const HOST: &str = "8080-unpublished-test-sandbox.sandbox.test";
+    const E2B_HEADERS: [(&str, &str); 3] = [
+        ("e2b-traffic-access-token", "fixture"),
+        ("e2b-sandbox-id", "unpublished-test-sandbox"),
+        ("e2b-sandbox-port", "8080"),
+    ];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (seen_tx, mut seen) = mpsc::unbounded_channel();
@@ -1104,14 +1112,15 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         let mut req = Request::builder()
             .method("POST")
             .uri(format!("/agent/http/chat?{selector}&port={port}&{QUERY}"))
-            .header("host", "public.example")
-            .header("e2b-sandbox-id", "unpublished-test-sandbox")
-            .header("e2b-sandbox-port", "8080")
+            .header("host", HOST)
             .header("x-business", "keep")
             .header("x-adx-auth", "tenant")
             .header("authorization", "Basic business-http")
             .header("x-auth", "not-the-platform-credential")
             .header("x-adx-parameters", "%malformed");
+        for (name, value) in E2B_HEADERS {
+            req = req.header(name, value);
+        }
         if binding_headers {
             req = req.header("x-adx-binding-id", "user%3Aa%2F%E4%B8%AD%E6%96%87%252F");
         }
@@ -1134,9 +1143,12 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         );
         let (uri, headers) = seen.recv().await.unwrap();
         assert_eq!(uri, format!("/chat?{QUERY}"));
-        assert_eq!(headers["host"], "public.example");
+        assert_eq!(headers["host"], HOST);
         assert_eq!(headers["x-business"], "keep");
         assert_eq!(headers["authorization"], "Basic business-http");
+        for (name, _) in E2B_HEADERS {
+            assert!(!headers.contains_key(name), "HTTP {selector}: {name}");
+        }
         assert!(!headers.contains_key("x-adx-auth"));
         assert!(!headers.contains_key("x-auth"));
         assert!(!headers.contains_key("x-adx-parameters"));
@@ -1147,15 +1159,16 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         let (mut sender, server, client) = connection(gateway.clone(), IngressSecurity::Tls).await;
         let mut req = Request::builder()
             .uri(format!("/agent/ws/socket?{selector}&port={port}&{QUERY}"))
-            .header("host", "public.example")
-            .header("e2b-sandbox-id", "unpublished-test-sandbox")
-            .header("e2b-sandbox-port", "8080")
+            .header("host", HOST)
             .header("connection", "upgrade")
             .header("upgrade", "websocket")
             .header("sec-websocket-protocol", "chat")
             .header("x-adx-auth", "Bearer tenant")
             .header("authorization", "Sandbox business-ws")
             .header("x-auth", "not-the-platform-credential");
+        for (name, value) in E2B_HEADERS {
+            req = req.header(name, value);
+        }
         if binding_headers {
             req = req.header("x-adx-binding-id", "user%3Aa%2F%E4%B8%AD%E6%96%87%252F");
         }
@@ -1178,6 +1191,9 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         let (uri, headers) = seen.recv().await.unwrap();
         assert_eq!(uri, format!("/socket?{QUERY}"));
         assert_eq!(headers["authorization"], "Sandbox business-ws");
+        for (name, _) in E2B_HEADERS {
+            assert!(!headers.contains_key(name), "WebSocket {selector}: {name}");
+        }
         assert!(!headers.contains_key("x-adx-auth"));
         assert!(!headers.contains_key("x-auth"));
         assert_eq!(headers["sec-websocket-protocol"], "chat");
@@ -1677,6 +1693,9 @@ async fn instance_access_authenticates_without_activator_and_keeps_fixed_target(
         let builder = Request::builder()
             .uri(format!("{path}?target=urn:adx:instance:api&port=18092&q=1"))
             .header("x-adx-auth", "Bearer tenant")
+            .header("e2b-traffic-access-token", "fixture")
+            .header("e2b-sandbox-id", "fixture")
+            .header("e2b-sandbox-port", "8080")
             .header("x-adx-parameters", "%malformed");
         let builder = if path.starts_with("/agent/ws") {
             builder.header("upgrade", "websocket")
@@ -1701,6 +1720,13 @@ async fn instance_access_authenticates_without_activator_and_keeps_fixed_target(
             "tenant"
         );
         assert!(!request.headers().contains_key("x-adx-parameters"));
+        for name in [
+            "e2b-traffic-access-token",
+            "e2b-sandbox-id",
+            "e2b-sandbox-port",
+        ] {
+            assert!(!request.headers().contains_key(name), "{name}");
+        }
         assert!(request
             .extensions()
             .get::<crate::agent_access::BindingNotice>()

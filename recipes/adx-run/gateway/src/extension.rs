@@ -64,6 +64,9 @@ impl AgentExtension {
             H_TARGET_IP,
             H_TARGET_PORT,
             H_ACCESS_KIND,
+            "e2b-traffic-access-token",
+            "e2b-sandbox-id",
+            "e2b-sandbox-port",
             "x-adx-binding-urn",
         ] {
             request.headers_mut().remove(name);
