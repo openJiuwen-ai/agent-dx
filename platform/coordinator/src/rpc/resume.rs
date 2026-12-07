@@ -53,12 +53,22 @@ impl CoordinatorRpc {
         let completion = tokio::spawn(async move {
             let _publication = service.create_guard(format!("publication:{id}")).await;
             let (session, evidence, lifetime) = {
-                let mut state = service.0.state.lock().await;
-                if state.needs_recovery
-                    && matches!(mutation, ResumeMutation::Admit { only_pending: true, .. })
-                {
-                    Box::pin(state.recover_authoritative_state()).await.map_err(status)?;
-                }
+                let state = service.0.state.lock().await;
+                let state = if state.needs_recovery
+                    && matches!(
+                        mutation,
+                        ResumeMutation::Admit {
+                            only_pending: true,
+                            ..
+                        }
+                    ) {
+                    drop(state);
+                    Box::pin(service.0.recovered_state())
+                        .await
+                        .map_err(status)?
+                } else {
+                    state
+                };
                 let evidence = ReconciliationEvidence::capture(&state, &id).map_err(status)?;
                 let lifetime = state
                     .lifecycle
@@ -451,7 +461,12 @@ impl CoordinatorRpc {
             let work = {
                 let mut state = self.0.state.lock().await;
                 let mut stored = match admission {
-                    ResumeAdmission::Idle => return Ok(ResumeDrive::Idle),
+                    ResumeAdmission::Idle => {
+                        if evidence.valid(&state, id, None) {
+                            return Ok(ResumeDrive::Idle);
+                        }
+                        continue;
+                    }
                     ResumeAdmission::Demanded(stored) | ResumeAdmission::Running(stored) => stored,
                     ResumeAdmission::Upgrading => {
                         drop(state);
@@ -464,7 +479,9 @@ impl CoordinatorRpc {
                 }
                 let coordinator_epoch = state.session.epoch();
                 if stored.resume.is_some()
-                    && stored.resume_point(recovery::now().map_err(status)?).is_some()
+                    && stored
+                        .resume_point(recovery::now().map_err(status)?)
+                        .is_some()
                 {
                     // Only an absent execution or a definitive admission rejection
                     // permits transfer. An ambiguous RPC never enters this branch.
@@ -660,7 +677,8 @@ impl CoordinatorRpc {
                         "local restore point is unavailable on another node",
                     ));
                 }
-                let resume_allowed = if node.scheduling_paused || node.process_maintenance.is_some() {
+                let resume_allowed = if node.scheduling_paused || node.process_maintenance.is_some()
+                {
                     let evidence = ReconciliationEvidence::capture(&state, id).map_err(status)?;
                     let session = state.session.clone();
                     drop(state);
@@ -793,7 +811,9 @@ impl CoordinatorRpc {
                         ResumeAdmission::Demanded(stored) | ResumeAdmission::Running(stored) => {
                             stored
                         }
-                        ResumeAdmission::Idle | ResumeAdmission::Upgrading => return Err(status(Error::Conflict)),
+                        ResumeAdmission::Idle | ResumeAdmission::Upgrading => {
+                            return Err(status(Error::Conflict))
+                        }
                     };
                     {
                         let state = self.0.state.lock().await;
@@ -1075,13 +1095,24 @@ mod tests {
             rpc.0.state.lock().await.remember_environment(stale);
         }
         let view = rpc.0.lifecycle.recovery_view().unwrap();
-        let page = || rpc.maintenance_candidates(
-            maintenance::Cursor::Resume, view.epoch, view.generation, |e| e.resume.is_some()
-        );
+        let page = || {
+            rpc.maintenance_candidates(
+                maintenance::Cursor::Resume,
+                view.epoch,
+                view.generation,
+                |e| e.resume.is_some(),
+            )
+        };
         let first = page().await.unwrap();
         assert_eq!(first.len(), 16);
         rpc.0.maintenance_cursors.reset(maintenance::Cursor::Resume);
-        let locked_id = first.iter().find(|e| e.spec.id == "resume").unwrap_or(&first[0]).spec.id.as_str();
+        let locked_id = first
+            .iter()
+            .find(|e| e.spec.id == "resume")
+            .unwrap_or(&first[0])
+            .spec
+            .id
+            .as_str();
         let lock = rpc.resume_lock(locked_id).unwrap();
         assert!(Arc::ptr_eq(&lock, &rpc.resume_lock(locked_id).unwrap()));
         let _guard = lock.lock().await;

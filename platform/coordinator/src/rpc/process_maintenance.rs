@@ -136,6 +136,7 @@ mod tests {
             state.live.insert(
                 "node".into(),
                 LiveNode {
+                    create_channel: Default::default(),
                     session: "new".into(),
                     sequence: 1,
                     expired: false,
@@ -655,8 +656,7 @@ impl CoordinatorRpc {
         let suffix = path
             .strip_prefix("/v1/node-process-maintenance/")
             .ok_or(Error::NotFound)?;
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
+        let mut state = self.0.recovered_state().await?;
         state.healthy()?;
         let owner = if method == hyper::Method::POST && suffix == "prepare" {
             let request: Prepare = serde_json::from_value(body)
@@ -674,7 +674,8 @@ impl CoordinatorRpc {
             state
                 .scheduler
                 .register_at(node.node.clone(), node.shard_id)?;
-            state.nodes.insert(request.node_id, node);
+            state.nodes.insert(request.node_id.clone(), node);
+            state.observe_metric_node(&request.node_id);
             request.owner
         } else if method == hyper::Method::POST && suffix == "release" {
             let request: Release = serde_json::from_value(body)
@@ -710,7 +711,8 @@ impl CoordinatorRpc {
             state
                 .scheduler
                 .register_at(node.node.clone(), node.shard_id)?;
-            state.nodes.insert(request.node_id, node);
+            state.nodes.insert(request.node_id.clone(), node);
+            state.observe_metric_node(&request.node_id);
             request.owner
         } else if method == hyper::Method::GET && !suffix.is_empty() && !suffix.contains('/') {
             suffix.to_owned()
