@@ -1,0 +1,23 @@
+{{- $v := include "adx.config" . | fromYaml -}}
+{{- if and (has $v.deployment_component (list "all" "adx-node")) (dig "enabled" true $v.sandbox_network) -}}
+{{- $egress := list -}}
+{{- $reserved := include "adx.network.reservedCIDRs" . | fromJsonArray -}}
+{{- if $v.sandbox_network.public_egress }}{{ $egress = append $egress (dict "to" (list (dict "ipBlock" (dict "cidr" "0.0.0.0/0" "except" (concat $reserved (default (list) $v.sandbox_network.internal_cidrs) (default (list) $v.sandbox_network.sandbox_cidrs) | uniq))))) }}{{ end -}}
+{{- range $allow := default (list) $v.sandbox_network.egress_allow -}}
+{{- if has $allow.protocol (list "tcp" "udp") -}}
+{{- $port := dict "protocol" (upper $allow.protocol) "port" $allow.ports.first -}}
+{{- if ne $allow.ports.first $allow.ports.last }}{{ $_ := set $port "endPort" $allow.ports.last }}{{ end -}}
+{{- $egress = append $egress (dict "to" (list (dict "ipBlock" (dict "cidr" $allow.cidr))) "ports" (list $port)) -}}
+{{- end -}}{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: adx-node-public-egress
+  namespace: {{ $v.namespace }}
+spec:
+  podSelector:
+    matchLabels: {app: adx-node}
+  policyTypes: [Egress]
+  egress: {{ $egress | toJson }}
+{{- end }}

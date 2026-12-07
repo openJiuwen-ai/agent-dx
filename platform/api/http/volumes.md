@@ -37,6 +37,11 @@ An ensure request contains a tenant-local ID and directory definition:
 mount roots and tenant path prefixes come from Coordinator's trusted
 `storage_domains` configuration. Registration does not mount storage or touch data.
 
+Configure `base_path` on a storage domain (for example `"base_path": "workspaces"`)
+to automatically isolate dynamically created tenants under `<base_path>/<tenant_id>`
+without static per-tenant enumeration; `tenant_paths` may still provide explicit
+per-tenant overrides.
+
 For elastic shared-storage nodes, enable `dynamic_nodes` on the Coordinator domain.
 These are fragments merged into the respective service configurations:
 
@@ -47,6 +52,7 @@ These are fragments merged into the respective service configurations:
       "backend_id": "server:/export",
       "dynamic_nodes": true,
       "node_roots": {},
+      "base_path": "workspaces",
       "tenant_paths": {"tenant-a": "workspaces/tenant-a"}
     }
   }

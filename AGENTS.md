@@ -2,12 +2,12 @@
 
 ## Boundaries
 
-- `agent/` owns Template/AgentBinding APIs and stateless Activators. Platform lifecycle access goes through the Environment capability interface; user Harness traffic uses shared Gateway forwarding.
+- `recipes/adx-run/` owns the official optional Agent reference implementation (Template/AgentBinding APIs, stateless Activators, and `adx-run-ingress`). Platform lifecycle access goes through the Environment capability interface; user Harness traffic uses shared Gateway forwarding.
 - `platform/` owns Environment scheduling and execution, the Environment SDK, Coordinator, adxlet and Execd.
-- `gateway/` owns the public Environment API Server, shared entrypoints, routing and node forwarding; it does not own Environment lifecycle.
+- `gateway/` owns the core Environment API Server (`gateway/apiserver`) and shared data-plane Gateway (`data-plane-gateway`, `adx-ingress`, `adx-relay`), with zero dependency on `recipes/adx-run/` or Agent lifecycle.
 - Root `crates/` owns product-wide error semantics, observability, process bootstrap support and transport mechanics. Platform domain models, protocol, scheduling and discovery remain under `platform/crates/`.
 - Environment SDK uses adx-environment / adx_environment / ADX_ naming. Owned Agent namespaces use adx, Gateway commands use adx-, and config/headers use ADX. External runtime dependencies require functional replacement, not fabricated import renames. `docs/migration/sources.json` records exact provenance.
-- Keep the Rust API Server small: public HTTP types, validation and direct Environment RPC clients. Preserve Environment and Agent entrypoints. Do not reintroduce the removed runtime SDK, function/Job packages or metadata watchers to satisfy a helper import. Agent business logic belongs under `agent/`.
+- Keep the Rust API Server small: public HTTP types, validation and direct Environment RPC clients. Preserve Environment entrypoints and legacy `/api/agent` proxy forwarding. Do not reintroduce the removed runtime SDK, function/Job packages, metadata watchers, or Agent dependencies into `gateway/`. Agent business logic and `adx-run-ingress` belong under `recipes/adx-run/`.
 
 - Queue-expiry diagnostics use `adx_core::scheduling::SchedulingFailure`. Only confirmed cancellation before assignment may return `never / not_started`; preserve unknown outcomes for runtime/transport ambiguity. Keep JSON, SSE and SDK error fields aligned with `platform/api/http/error-contract.md`.
 

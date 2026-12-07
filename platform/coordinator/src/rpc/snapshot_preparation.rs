@@ -1382,6 +1382,7 @@ mod tests {
                     backend_id: "test-backend".into(),
                     dynamic_nodes: true,
                     node_roots: Default::default(),
+                    base_path: None,
                     tenant_paths: [("tenant".into(), "test/workspaces".into())].into(),
                 },
             )]

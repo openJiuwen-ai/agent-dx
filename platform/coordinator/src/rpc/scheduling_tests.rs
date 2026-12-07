@@ -51,6 +51,7 @@ impl Rig {
                 dynamic_nodes: false,
                 backend_id: "server:/export".into(),
                 node_roots: BTreeMap::from([("target".into(), "/mnt/sfs".into())]),
+                base_path: None,
                 tenant_paths: BTreeMap::from([("tenant".into(), "workspaces".into())]),
             },
         )]);

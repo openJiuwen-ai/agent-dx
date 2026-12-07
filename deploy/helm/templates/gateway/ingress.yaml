@@ -1,0 +1,161 @@
+{{- $v := include "adx.config" . | fromYaml -}}
+{{- if and (eq $v.ingress.mode "standalone") (has $v.deployment_component (list "all" "control" "ingress")) -}}
+{{ include "adx.workload" (dict "root" . "config" $v "role" "ingress" "objects" (list (include "adx.ingress.deployment" . | fromYaml) (include "adx.ingress.service" . | fromYaml))) }}
+{{- else if and (eq $v.ingress.mode "embedded") (has $v.deployment_component (list "all" "control" "apiserver" "ingress")) -}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    adx.deployment: {{ $v.namespace }}
+    app.kubernetes.io/part-of: adx
+  name: ingress
+  namespace: {{ $v.namespace }}
+spec:
+  internalTrafficPolicy: Cluster
+  ports:
+  - name: tcp
+    port: 8443
+    protocol: TCP
+    targetPort: 8443
+  selector:
+    app: apiserver
+  sessionAffinity: None
+  type: ClusterIP
+{{- end -}}
+
+{{- define "adx.ingress.deployment" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: ingress
+  name: ingress
+spec:
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: ingress
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: ingress
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: ingress
+              topologyKey: kubernetes.io/hostname
+            weight: 100
+      automountServiceAccountToken: false
+      containers:
+      - env:
+        - name: ADX_RUNTIME_PAYLOAD
+        imagePullPolicy: IfNotPresent
+        name: ingress
+        ports:
+        - containerPort: 8080
+          protocol: TCP
+        - containerPort: 8443
+          protocol: TCP
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /readyz
+            port: 18080
+            scheme: HTTP
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 1
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        startupProbe:
+          failureThreshold: 36
+          httpGet:
+            path: /healthz
+            port: 18080
+            scheme: HTTP
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 1
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /secrets
+          name: credentials
+        - mountPath: /work
+          name: work
+        - mountPath: /tmp
+          name: tmp
+      dnsPolicy: ClusterFirst
+      enableServiceLinks: false
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext:
+        fsGroup: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: credentials
+        secret:
+          defaultMode: 288
+          items:
+          - key: ca.pem
+            path: ca.pem
+          - key: ingress.pem
+            path: ingress.pem
+          - key: ingress.key
+            path: ingress.key
+          - key: coordinator.der
+            path: coordinator.der
+          - key: redis-key
+            path: redis-key
+          - key: execd-token
+            path: execd-token
+      - emptyDir: {}
+        name: work
+      - emptyDir: {}
+        name: tmp
+      - configMap:
+          defaultMode: 420
+        name: configuration
+{{- end -}}
+
+{{- define "adx.ingress.service" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    adx.deployment: adx
+    app.kubernetes.io/part-of: adx
+  name: ingress
+spec:
+  internalTrafficPolicy: Cluster
+  ports:
+  - name: tcp
+    port: 8443
+    protocol: TCP
+    targetPort: 8443
+  selector:
+    app: ingress
+  sessionAffinity: None
+  type: ClusterIP
+{{- end -}}

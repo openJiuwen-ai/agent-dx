@@ -618,41 +618,6 @@ and generated data. Retain one frozen package/identity and original failure
 evidence. Follow the VM provider's normal close/release procedure; do not clean
 other projects or shared caches.
 
-## Activator deployment acceptance
-
-The native Linux Docker driver supports complete Activator deployment acceptance in
-both independent and embedded modes. Add `--activator` to the `prepare.py` command
-above to include a digest-verified inherited HTTP workload. Use a newly built
-package containing `bin/adx-activator`, API Server, Coordinator, adxlet, Execd and
-Redis, plus the pinned sandboxd backend. Then run both modes:
-
-```sh
-make activator-e2e BUNDLE=/absolute/path/to/bundle OUT=/absolute/path/to/new-results
-```
-
-Set `E2E_CGROUPNS=host` when the Docker host requires the host cgroup namespace
-(the same option as `run.py --cgroupns host`).
-
-Each mode gets its own isolated two-node deployment and writes `result.json`,
-`activator-result.json`, JUnit and component logs. Both public HTTPS Agent
-entrypoints share real Redis. Independent mode starts one `adx-activator` process
-per node and exercises both private control endpoints; embedded mode runs one
-Activator inside each API Server. The tests publish a Template, reject foreign
-traffic before side effects, send concurrent cold HTTP traffic, compare durable
-AgentBinding and Platform identities, inspect the real sandboxd label/inventory,
-run installed SDK commands and binary file operations through Execd, refresh the
-binding cache, restart both Activators, delete and recreate the binding, and
-require empty backend inventories and no remaining bindings/Environments.
-
-The independent restart sends SIGTERM to the Activator; the embedded restart
-restarts its API Server process through the supervisor. Stable binding generation,
-Environment ID, runtime identity, backend inventory and workload boot ID must all
-survive. These are logical two-node tests on one Docker host; they do not establish
-cross-host or Kubernetes acceptance. Individual modes can be run with
-`run.py --profile standalone --case activator-standalone` or
-`--case activator-embedded`. They are additional targeted groups and do not replace
-the eleven-group standalone profile.
-
 ## Installed example reproduction
 
 [Installed example acceptance](example/README.md) runs the shipped complete

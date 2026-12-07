@@ -1,0 +1,123 @@
+{{- $v := include "adx.config" . | fromYaml -}}
+{{- if has $v.deployment_component (list "all" "control" "apiserver") -}}
+{{ include "adx.workload" (dict "root" . "config" $v "role" "apiserver" "objects" (list (include "adx.apiserver.deployment" . | fromYaml) (include "adx.apiserver.service" . | fromYaml))) }}
+{{- end -}}
+
+{{- define "adx.apiserver.deployment" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: apiserver
+  name: apiserver
+spec:
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: apiserver
+  strategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: apiserver
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - env:
+        - name: ADX_RUNTIME_PAYLOAD
+        imagePullPolicy: IfNotPresent
+        name: apiserver
+        ports:
+        - containerPort: 8888
+          protocol: TCP
+        - containerPort: 18888
+          protocol: TCP
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /readyz
+            port: 18888
+            scheme: HTTP
+          initialDelaySeconds: 3
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 1
+        startupProbe:
+          failureThreshold: 36
+          httpGet:
+            path: /healthz
+            port: 18888
+            scheme: HTTP
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 1
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /secrets
+          name: credentials
+        - mountPath: /work
+          name: work
+        - mountPath: /tmp
+          name: tmp
+      dnsPolicy: ClusterFirst
+      enableServiceLinks: false
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext:
+        fsGroup: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: credentials
+        secret:
+          defaultMode: 288
+          items:
+          - key: ca.pem
+            path: ca.pem
+          - key: apiserver.pem
+            path: apiserver.pem
+          - key: apiserver.key
+            path: apiserver.key
+          - key: redis-key
+            path: redis-key
+          - key: execd-token
+            path: execd-token
+      - emptyDir: {}
+        name: work
+      - emptyDir: {}
+        name: tmp
+      - configMap:
+          defaultMode: 420
+        name: configuration
+{{- end -}}
+
+{{- define "adx.apiserver.service" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: apiserver
+spec:
+  internalTrafficPolicy: Cluster
+  ports:
+  - name: https
+    port: 8888
+    protocol: TCP
+    targetPort: 8888
+  selector:
+    app: apiserver
+  sessionAffinity: None
+  type: ClusterIP
+{{- end -}}

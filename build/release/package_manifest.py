@@ -15,7 +15,6 @@ BINARIES = (
     "adx-coordinator",
     "adxlet",
     "adx-apiserver",
-    "adx-activator",
     "adx-ingress",
     "adx-relay",
 )
