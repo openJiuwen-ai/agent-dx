@@ -269,12 +269,18 @@ async fn scoped_validation_enrolls_and_rebinds_verified_workers_without_fencing_
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn scoped_validation_replaces_an_unverified_pod_and_finishes_the_same_task() {
-    for quiesced in [false, true] {
-        replace_unverified_pod(quiesced).await;
+    for phase in ["pending", "quiescing"] {
+        replace_scoped_pod(phase).await;
     }
 }
 
-async fn replace_unverified_pod(quiesced: bool) {
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_validation_replaces_a_verified_pod_and_finishes_the_same_task() {
+    replace_scoped_pod("verified").await;
+}
+
+async fn replace_scoped_pod(phase: &str) {
     let rig = Rig::new(Duration::from_secs(2)).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -291,11 +297,20 @@ async fn replace_unverified_pod(quiesced: bool) {
     post_upgrade(address, "tasks", json!({"task_id":"group","epoch":1,"namespace":"test",
         "daemonset_uid":"ds","target_image":format!("image@sha256:{}", "e".repeat(64)),
         "scoped_registration":true,"nodes":[{"node_id":"c","pod_uid":"old-pod","node_session_id":old.report.session_id}]})).await;
-    let old_permit = if quiesced {
+    let old_permit = if phase != "pending" {
         post_upgrade(address, "tasks/group/quiesce", action.clone()).await["permit_id"].clone()
     } else {
         json!("never-issued")
     };
+    if phase == "verified" {
+        let mut verify = action.clone();
+        verify["permit_id"] = old_permit.clone();
+        assert_eq!(
+            post_upgrade(address, "tasks/group/verify-node", verify).await["nodes"]["c"]["phase"],
+            "verified"
+        );
+        assert!(old.manager.accepting_allocations());
+    }
     let stale = action.clone();
     action["pod_uid"] = "new-pod".into();
     let enroll = "tasks/group/enroll-node";
@@ -329,6 +344,8 @@ async fn replace_unverified_pod(quiesced: bool) {
     new.backend.fail_inventory.store(false, Ordering::SeqCst);
     let enrolled = post_upgrade(address, enroll, action.clone()).await;
     assert_eq!(enrolled["nodes"]["c"]["pod_uid"], "new-pod");
+    assert_eq!(enrolled["nodes"]["c"]["phase"], "quiescing");
+    assert!(!new.manager.accepting_allocations());
     assert_eq!(
         enrolled,
         post_upgrade(address, enroll, action.clone()).await
@@ -365,6 +382,16 @@ async fn replace_unverified_pod(quiesced: bool) {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn scoped_task_can_finish_after_an_empty_lost_worker_is_replaced_on_a_different_node() {
+    replace_lost_scoped_worker(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_task_can_finish_after_a_verified_worker_is_lost() {
+    replace_lost_scoped_worker(true).await;
+}
+
+async fn replace_lost_scoped_worker(verified: bool) {
     let mut rig = Rig::new(Duration::from_secs(2)).await;
     let heartbeat = Duration::from_secs(1);
     rig.restart_coordinator_with(false, heartbeat, 1, Duration::from_secs(60))
@@ -390,11 +417,20 @@ async fn scoped_task_can_finish_after_an_empty_lost_worker_is_replaced_on_a_diff
     retire["epoch"] = 1.into();
     retire["operation_id"] = "retire-lost".into();
     retire["target_node_id"] = "replacement".into();
-    // Exercise loss after an empty permit exists, without a graceful unregister.
+    // Exercise loss after an empty permit or verification, without graceful unregister.
     let old_policy = "/global-scheduler/node/localschedulingstatus?node_id=lost";
     upgrade_request(address, "POST", old_policy, String::new()).await;
     let permit = post_upgrade(address, "tasks/group/quiesce", retire.clone()).await;
     assert!(permit["permit_id"].is_string());
+    if verified {
+        let mut verify = retire.clone();
+        verify["permit_id"] = permit["permit_id"].clone();
+        assert_eq!(
+            post_upgrade(address, "tasks/group/verify-node", verify).await["nodes"]["lost"]
+                ["phase"],
+            "verified"
+        );
+    }
     old.task.abort();
     let _ = (&mut old.task).await;
     tokio::time::sleep(heartbeat + Duration::from_millis(30)).await;
@@ -416,7 +452,7 @@ async fn scoped_task_can_finish_after_an_empty_lost_worker_is_replaced_on_a_diff
             .0
     };
     let endpoint = "tasks/group/retire-node";
-    assert_eq!(call("tasks/group/complete", next.clone()).await, 409);
+    assert_ne!(call("tasks/group/complete", next.clone()).await, 200);
     assert_eq!(
         call(endpoint, retire.clone()).await,
         409,
@@ -435,7 +471,7 @@ async fn scoped_task_can_finish_after_an_empty_lost_worker_is_replaced_on_a_diff
         }
     })
     .await
-    .expect("unverified empty offline worker can retire after retention");
+    .expect("empty offline worker can retire after retention");
     report(&mut new, &rig.address, period).await.unwrap();
     begin["task_id"] = "another-task".into();
     begin["scoped_registration"] = false.into();
@@ -635,6 +671,27 @@ async fn scoped_worker_rebuild_can_resume_an_undelivered_verify_intent() {
                 "confirmed while still task-paused"
             );
             assert!(!node.scheduling_paused);
+            let (_, unrelated) = timeout(
+                Duration::from_millis(300),
+                upgrade_response(
+                    address,
+                    "GET",
+                    "/instance-manager/query-tenant-instances?node_id=b",
+                    String::new(),
+                ),
+            )
+            .await
+            .expect("unrelated inventory must respond while verifying C");
+            assert_eq!(unrelated["node"]["accepting_allocations"], true);
+            let mut heartbeat = rig.target.report.clone();
+            heartbeat.heartbeat_sequence += 1;
+            let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+                channel(&rig.address, Principal::Node("b".into())).await,
+            );
+            timeout(Duration::from_millis(300), client.register_node(heartbeat))
+                .await
+                .expect("unrelated heartbeat must respond while verifying C")
+                .unwrap();
             let (status, error) = timeout(Duration::from_secs(8), confirming)
                 .await
                 .unwrap()
@@ -684,30 +741,22 @@ async fn scoped_worker_rebuild_can_resume_an_undelivered_verify_intent() {
             action.to_string(),
         )
         .await;
-        if retry_original {
-            assert_eq!(status, 409, "{enrolled}");
-            assert_eq!(
-                rig.session.upgrade_task().await.unwrap().unwrap().nodes["c"].pod_uid,
-                "old-pod"
-            );
-        } else {
-            assert_eq!(status, 200, "{enrolled}");
-            assert_eq!(enrolled["nodes"]["c"]["pod_uid"], "new-pod");
-            let fresh = post_upgrade(address, quiesce, action.clone()).await;
-            assert_ne!(fresh["permit_id"], permit["permit_id"]);
-            assert_eq!(
-                upgrade_response(address, "POST", verify, action.to_string())
-                    .await
-                    .0,
-                409
-            );
-            action["permit_id"] = fresh["permit_id"].clone();
-            post_upgrade(address, verify, action.clone()).await;
-            assert_eq!(
-                post_upgrade(address, "tasks/group/complete", action).await["phase"],
-                "Completed"
-            );
-        }
+        assert_eq!(status, 200, "{enrolled}");
+        assert_eq!(enrolled["nodes"]["c"]["pod_uid"], "new-pod");
+        let fresh = post_upgrade(address, quiesce, action.clone()).await;
+        assert_ne!(fresh["permit_id"], permit["permit_id"]);
+        assert_eq!(
+            upgrade_response(address, "POST", verify, action.to_string())
+                .await
+                .0,
+            409
+        );
+        action["permit_id"] = fresh["permit_id"].clone();
+        post_upgrade(address, verify, action.clone()).await;
+        assert_eq!(
+            post_upgrade(address, "tasks/group/complete", action).await["phase"],
+            "Completed"
+        );
         server.abort();
     }
 }

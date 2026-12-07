@@ -108,11 +108,12 @@ Later capacity is added by POSTing `enroll-node` with the task identity,
 idempotent for that Pod and session. After a same-Pod restart, replay enrollment
 for an unverified worker, or use `rebind-session` for an already verified worker.
 The latter rechecks recovery capabilities without requiring running Sandboxes
-to exit. If Kubernetes rebuilt an unverified Pod on the same worker, the executor
+to exit. If Kubernetes rebuilt a Pod on the same worker, the executor
 must recheck its cloud instance, Node, DaemonSet, image and rootfs before replaying
 `enroll-node` with the new Pod UID and session. Replacement requires a task-owned
-isolated session, strict empty evidence and no outstanding ownership. It invalidates
-the old permit.
+isolated session, strict empty evidence and no outstanding ownership. It resets
+the binding to `quiescing`, including for a previously verified worker, and
+requires a fresh permit and verification.
 
 Run `quiesce` and `verify-node` for each first acceptance. While the task shows
 `verifying`, the permit has been consumed and the worker remains paused for
@@ -121,8 +122,8 @@ saved control revision. If the session changes, enroll the current binding and
 obtain a fresh empty permit. After the bound session acknowledges the control
 with a known inventory, the Coordinator records `verified` and releases the
 task's scheduling pause in one write. A lost response can be reconciled by
-reading the same task. A verified worker remains pinned to its Pod UID,
-including workers marked `verified` by earlier Coordinator versions.
+reading the same task. Within a session, a verified worker remains pinned to its
+Pod UID.
 Run `complete` after all remaining members are verified. Verification and completion
 preserve an independent administrative pause. A scoped task accepts no migration, Pod deletion
 or in-place rollback actions. Keep serving workers running and retry the same
@@ -132,10 +133,10 @@ writers on a version that recognizes `verifying` until the task completes.
 Coordinators predating scoped registration reject its persisted task field,
 including after completion while that task remains the latest record.
 
-#### Permanent loss of an unverified worker
+#### Permanent loss of a worker
 
-If worker A disappears before verification, first confirm its cloud and Kubernetes
-identities have been removed. Enroll and verify replacement B in the same task.
+If worker A disappears, first confirm its cloud and Kubernetes identities
+have been removed. Enroll and verify replacement B in the same task.
 Check that every Coordinator supports `capabilities.scoped_retirement`, then
 POST `/tasks/{task_id}/retire-node` with the task ID, epoch, a stable operation
 ID, A's last enrolled Pod UID and session, and B's node ID.

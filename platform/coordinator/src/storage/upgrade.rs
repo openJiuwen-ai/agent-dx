@@ -162,7 +162,10 @@ impl UpgradeTask {
             && self.scoped_registration
             && self.nodes.get(id).is_some_and(|n| {
                 n.node_session_id == session
-                    && matches!(n.phase.as_str(), "pending" | "quiescing" | "verifying")
+                    && matches!(
+                        n.phase.as_str(),
+                        "pending" | "quiescing" | "verifying" | "verified"
+                    )
             })
     }
     pub(crate) fn retains_offline_worker(&self, id: &str, session: &str) -> bool {
@@ -506,6 +509,7 @@ impl Session {
                     checks.extend([(field, value), (token_field, token)]);
                 }
             }
+            let mut replaced_verified_workers = BTreeSet::new();
             for (id, node) in &task.nodes {
                 let previous = old_active.and_then(|old| old.nodes.get(id));
                 let enrolls_session = task.scoped_registration
@@ -532,11 +536,22 @@ impl Session {
                     // This transition must release scheduling in the same write.
                     return Err(Error::Conflict);
                 }
-                let verifies = task.scoped_registration
+                let replaces_verified = task.scoped_registration
                     && previous.is_some_and(|old| {
-                        (old.phase == "quiescing" && node.phase == "verifying")
-                            || (old.phase == "verifying" && node.phase != "verifying")
+                        old.phase == "verified"
+                            && node.phase == "quiescing"
+                            && old.pod_uid != node.pod_uid
+                            && old.node_session_id != node.node_session_id
                     });
+                if replaces_verified {
+                    replaced_verified_workers.insert(id.as_str());
+                }
+                let verifies = replaces_verified
+                    || task.scoped_registration
+                        && previous.is_some_and(|old| {
+                            (old.phase == "quiescing" && node.phase == "verifying")
+                                || (old.phase == "verifying" && node.phase != "verifying")
+                        });
                 if verifies {
                     // Registration or a pause change cannot race a verification acknowledgement.
                     let field = format!("node:{id}");
@@ -636,6 +651,13 @@ impl Session {
                 for (field, value) in &values {
                     if field.starts_with("environment:") {
                         let stored: StoredEnvironment = decode(value)?;
+                        if replaced_verified_workers.contains(stored.assignment.node_id.as_str())
+                            && stored.result.as_ref().is_none_or(|record| {
+                                record.state != EnvironmentState::Deleted || record.resources_held
+                            })
+                        {
+                            return Err(Error::Conflict);
+                        }
                         if stored.resume.is_some()
                             && task.blocks_resume(&stored)
                             && !old_active.is_some_and(|old| old.blocks_resume(&stored))

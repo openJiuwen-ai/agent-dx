@@ -38,6 +38,8 @@ pub(super) struct Catalog<T> {
     shards: Box<[Shard<T>]>,
     #[cfg(test)]
     successor_visits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub(super) snapshot_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl<T> Default for Catalog<T> {
@@ -47,6 +49,8 @@ impl<T> Default for Catalog<T> {
             shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
             #[cfg(test)]
             successor_visits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -109,6 +113,9 @@ impl<T> Catalog<T> {
     /// Explicit ordered view of shared records; callers fence global repairs.
     /// This clones keys and Arc handles, never the record payloads.
     pub(super) fn snapshot(&self) -> BTreeMap<String, Arc<T>> {
+        #[cfg(test)]
+        self.snapshot_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut snapshot = BTreeMap::new();
         for shard in &self.shards {
             snapshot.extend(
@@ -178,6 +185,74 @@ impl<T> Catalog<T> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct EnvironmentCatalog {
+    records: Catalog<StoredEnvironment>,
+    by_node: RwLock<crate::storage::NodeOwners>,
+}
+
+impl EnvironmentCatalog {
+    pub(super) fn insert(&self, id: String, value: StoredEnvironment) {
+        let mut by_node = write(&self.by_node);
+        let node = value.assignment.node_id.clone();
+        let previous = self.records.insert_retired(id.clone(), value);
+        by_node.update(
+            &id,
+            previous.as_deref().map(|e| e.assignment.node_id.as_str()),
+            Some(&node),
+        );
+        drop(by_node);
+        drop(previous);
+    }
+
+    pub(super) fn remove(&self, id: &str) {
+        drop(self.remove_retired(id));
+    }
+
+    pub(super) fn remove_retired(&self, id: &str) -> Option<Arc<StoredEnvironment>> {
+        let mut by_node = write(&self.by_node);
+        let previous = self.records.remove_retired(id);
+        by_node.update(
+            id,
+            previous.as_deref().map(|e| e.assignment.node_id.as_str()),
+            None,
+        );
+        previous
+    }
+
+    pub(super) fn replace(&self, values: BTreeMap<String, StoredEnvironment>) {
+        let mut by_node = crate::storage::NodeOwners::default();
+        for (id, record) in &values {
+            by_node.update(id, None, Some(&record.assignment.node_id));
+        }
+        let mut membership = write(&self.by_node);
+        self.records.replace(values);
+        *membership = by_node;
+    }
+
+    pub(super) fn on_node(&self, node: &str) -> Result<Vec<Arc<StoredEnvironment>>> {
+        read(&self.by_node)
+            .ids(node)
+            .map(|id| {
+                self.records
+                    .get(id)
+                    .filter(|record| record.assignment.node_id == node)
+                    .ok_or_else(|| Error::Unavailable("lifecycle ownership is reconciling".into()))
+            })
+            .collect()
+    }
+}
+
+// The sharded read helpers and the same-assignment Running refresh do not
+// change membership. Ownership mutations use the methods above.
+impl std::ops::Deref for EnvironmentCatalog {
+    type Target = Catalog<StoredEnvironment>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.records
+    }
+}
+
 /// Payloads detached by one committed deletion. Existing bounded drainers
 /// retain these until State unlock; there is no separate destruction queue.
 pub(super) struct RetiredDelete {
@@ -199,7 +274,7 @@ pub(super) struct RecoveryView {
 #[derive(Default)]
 pub(super) struct Lifecycle {
     recovery_view: RwLock<RecoveryView>,
-    pub(super) environments: Catalog<StoredEnvironment>,
+    pub(super) environments: EnvironmentCatalog,
     pub(super) requests: Catalog<BTreeSet<String>>,
     pub(super) deadlines: Catalog<(adx_core::Assignment, tokio::time::Instant)>,
     // Even versions admit independent writes. All global repairs mark an

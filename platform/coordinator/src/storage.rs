@@ -1,7 +1,7 @@
 //! Single-Coordinator Redis persistence. Lua only compares opaque bytes and performs
 //! atomic hash writes; JSON and u64 counters are validated in Rust, never Lua doubles.
 mod catalog;
-pub(crate) use catalog::{PublicationReset, PublicationValue};
+pub(crate) use catalog::{NodeOwners, PublicationReset, PublicationValue};
 mod checkpoint_cleanup;
 mod claims;
 mod publication;
@@ -1449,15 +1449,7 @@ impl Session {
     }
 
     pub(crate) async fn get_node(&self, id: &str) -> Result<StoredNode> {
-        if let Some(node) = self
-            .store
-            .connection
-            .live_nodes
-            .read()
-            .expect("node overlay lock poisoned")
-            .get(id)
-            .cloned()
-        {
+        if let Some(node) = self.observed_node(id) {
             node.node.validate()?;
             return Ok(node);
         }
@@ -1469,6 +1461,15 @@ impl Session {
         let node: StoredNode = decode(node.as_deref().ok_or(Error::NotFound)?)?;
         node.node.validate()?;
         Ok(node)
+    }
+    pub(crate) fn observed_node(&self, id: &str) -> Option<StoredNode> {
+        self.store
+            .connection
+            .live_nodes
+            .read()
+            .expect("node overlay lock poisoned")
+            .get(id)
+            .cloned()
     }
     fn header(&self, value: &Option<String>) -> Result<Header> {
         let header: Header = decode(value.as_deref().ok_or(Error::Conflict)?)?;

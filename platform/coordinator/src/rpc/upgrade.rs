@@ -727,17 +727,59 @@ impl CoordinatorRpc {
                             vec![],
                         )
                         .await?;
-                        let mut state = self.0.state.lock().await;
-                        let result = state
-                            .session
+                        let session = self.upgrade_session().await;
+                        let transport = session.transport_generation();
+                        let result = session
                             .confirm_scoped_verification(&task, &request.node_id)
                             .await;
-                        let (confirmed, node) = result.inspect_err(|error| {
+                        let mut state = self.0.state.lock().await;
+                        let (confirmed, _) = result.inspect_err(|error| {
                             if matches!(error, Error::Unavailable(_)) {
                                 state.set_recovery(true);
                             }
                         })?;
-                        self.publish_upgrade_scheduling(&mut state, &request.node_id, node)?;
+                        if state.session.epoch() != session.epoch()
+                            || session.transport_generation() != transport
+                        {
+                            state.set_recovery(true);
+                            return Err(Error::Unavailable(
+                                "verification publication changed; retry".into(),
+                            ));
+                        }
+                        state.healthy()?;
+                        let id = &request.node_id;
+                        let expected = &confirmed.nodes[id].node_session_id;
+                        let current = state.nodes.get(id).ok_or(Error::Conflict)?;
+                        let mut node = session.observed_node(id).ok_or(Error::Conflict)?;
+                        let same_session = |node: &StoredNode| {
+                            node.session
+                                .as_ref()
+                                .is_some_and(|s| s.routable && &s.id == expected)
+                        };
+                        if !same_session(current) || !same_session(&node) {
+                            return Err(Error::Conflict);
+                        }
+                        // A heartbeat can refresh this session while the CAS is
+                        // in flight. Keep its current resources and the durable pause.
+                        if current.session.as_ref().map(|s| s.sequence)
+                            > node.session.as_ref().map(|s| s.sequence)
+                        {
+                            let mut refreshed = current.clone();
+                            refreshed.upgrade_pause = node.upgrade_pause;
+                            refreshed.scheduling_paused = node.scheduling_paused;
+                            refreshed.node.available = !refreshed.scheduling_paused
+                                && state.live.get(id).is_some_and(|live| {
+                                    &live.session == expected
+                                        && live.inspected
+                                        && !live.expired
+                                        && !live.report.reconciling
+                                        && live.report.accepting_allocations
+                                        && live.last_seen.elapsed() < self.0.heartbeat_timeout
+                                });
+                            state.session.observe_node(refreshed.clone());
+                            node = refreshed;
+                        }
+                        self.publish_upgrade_scheduling(&mut state, id, node)?;
                         task = confirmed;
                     } else {
                         self.control(&mut task, &request.node_id, "verified", vec![])
@@ -1310,34 +1352,60 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
+        let eligible = |state: &State| {
+            state.live.get(&r.target_node_id).is_some_and(|live| {
+                live.session == target.node_session_id
+                    && !live.expired
+                    && live.inspected
+                    && !live.report.reconciling
+                    && live.report.accepting_allocations
+                    && live.last_seen.elapsed() < self.0.heartbeat_timeout
+            }) && !state.nodes.contains_key(id)
+                && !state.claims_by_node.contains_key(id)
+        };
+        let session = {
+            let state = self.0.state.lock().await;
+            state.healthy()?;
+            if !eligible(&state) {
+                return Err(Error::Conflict);
+            }
+            state.session.clone()
+        };
+        let transport = session.transport_generation();
+        if !session.inspection_ready().await {
+            return Err(Error::Unavailable(
+                "retirement inventory requires recovery".into(),
+            ));
+        }
+        let result = session
+            .withdraw_retired_worker(task, id, r.retirement())
+            .await;
         let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
-        if state.live.get(&r.target_node_id).is_none_or(|live| {
-            live.session != target.node_session_id
-                || live.expired
-                || !live.inspected
-                || live.report.reconciling
-                || !live.report.accepting_allocations
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-        }) || state.nodes.contains_key(id)
-            || state
-                .claims_in_flight
-                .values()
-                .any(|nodes| nodes.contains_key(id))
-        {
+        let confirmed = result.inspect_err(|error| {
+            if matches!(error, Error::Unavailable(_)) {
+                state.set_recovery(true);
+            }
+        })?;
+        if state.session.epoch() != session.epoch() {
             return Err(Error::Conflict);
         }
-        *task = state
-            .session
-            .withdraw_retired_worker(task, id, r.retirement())
-            .await?;
         state
             .retired_sessions
             .insert((id.clone(), r.node_session_id.clone()));
+        if session.transport_generation() != transport || !eligible(&state) {
+            // Storage may already have committed the receipt. Reconcile before
+            // acknowledging or accepting a claim on a changed binding.
+            state.set_recovery(true);
+            return Err(Error::Unavailable(
+                "retirement publication changed; retry".into(),
+            ));
+        }
+        state.healthy()?;
+        *task = confirmed;
         Ok(())
     }
     /// The operator has checked the Kubernetes/ACK identity. Only bind its
-    /// current isolated adxlet; a rebuilt, unverified worker must prove it is empty.
+    /// current isolated adxlet; a rebuilt worker must prove it is empty.
     async fn enroll_scoped_node(&self, task: &mut UpgradeTask, r: &Action) -> Result<()> {
         if task.retired_nodes.contains_key(&r.node_id)
             || !task.scoped_registration
@@ -1464,7 +1532,7 @@ impl CoordinatorRpc {
                     && task.scoped_registration
                     && matches!(
                         previous.phase.as_str(),
-                        "pending" | "quiescing" | "verifying"
+                        "pending" | "quiescing" | "verifying" | "verified"
                     )))
         {
             return Ok(false);
@@ -1478,6 +1546,7 @@ impl CoordinatorRpc {
             "evacuating" | "draining" => original_pod,
             "quiescing" => original_pod || rollback,
             "verifying" => task.scoped_registration && scoped_enrollment && original_pod,
+            "verified" => task.scoped_registration && scoped_enrollment && new_pod,
             _ => false,
         };
         if !eligible

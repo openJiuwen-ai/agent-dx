@@ -291,6 +291,7 @@ struct State {
     // Local ownership CAS batches run outside the state lock. Cancellation must
     // wait until their result has been synchronized or authoritatively fenced.
     claims_in_flight: BTreeMap<String, BTreeMap<String, usize>>,
+    claims_by_node: BTreeMap<String, usize>,
     volume_waiters: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -933,6 +934,7 @@ impl CoordinatorRpc {
                 retired_sessions: departed_sessions,
                 scheduling_deadlines: BTreeMap::new(),
                 claims_in_flight: BTreeMap::new(),
+                claims_by_node: BTreeMap::new(),
                 volume_waiters: BTreeMap::new(),
             }),
             volume_domains: Default::default(),

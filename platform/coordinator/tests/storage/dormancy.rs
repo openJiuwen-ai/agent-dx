@@ -522,13 +522,14 @@ async fn maintenance_admission_and_terminal_registration_matrix() {
 
 #[tokio::test]
 #[ignore = "requires isolated real Redis"]
-async fn scoped_retirement_only_collects_expired_unverified_sessions() {
+async fn scoped_retirement_only_collects_expired_bound_sessions() {
     for (scoped, phase, successor, eligible) in [
         (true, "pending", false, true),
         (true, "pending", true, false),
         (true, "quiescing", false, true),
         (true, "verifying", false, true),
-        (true, "verified", false, false),
+        (true, "verified", false, true),
+        (true, "verified", true, false),
         (false, "quiescing", false, false),
     ] {
         let rig = common::Redis::new().await;

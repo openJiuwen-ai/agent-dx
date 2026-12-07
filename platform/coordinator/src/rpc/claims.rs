@@ -601,6 +601,7 @@ impl CoordinatorRpc {
             .or_default()
             .entry(node.clone())
             .or_default() += 1;
+        *state.claims_by_node.entry(node.clone()).or_default() += 1;
         drop(state);
         let outcome = self.0.claim(spec.clone(), candidate.clone()).await;
         let mut state = self.0.state.lock().await;
@@ -617,6 +618,14 @@ impl CoordinatorRpc {
         }
         if in_flight.is_empty() {
             state.claims_in_flight.remove(&spec.id);
+        }
+        let count = state
+            .claims_by_node
+            .get_mut(&node)
+            .ok_or_else(|| Status::internal("missing in-flight node count"))?;
+        *count -= 1;
+        if *count == 0 {
+            state.claims_by_node.remove(&node);
         }
         self.0.changed.notify_waiters();
         let outcome = match outcome {

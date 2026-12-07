@@ -3,6 +3,34 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// The records remain authoritative. Maintain membership under the lock that
+/// guards insert, removal and reassignment in each catalog.
+#[derive(Default)]
+pub(crate) struct NodeOwners(BTreeMap<String, BTreeSet<String>>);
+
+impl NodeOwners {
+    pub(crate) fn update(&mut self, id: &str, previous: Option<&str>, next: Option<&str>) {
+        if previous == next {
+            return;
+        }
+        if let Some(node) = previous {
+            if let Some(ids) = self.0.get_mut(node) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.0.remove(node);
+                }
+            }
+        }
+        if let Some(node) = next {
+            self.0.entry(node.to_owned()).or_default().insert(id.into());
+        }
+    }
+
+    pub(crate) fn ids(&self, node: &str) -> impl Iterator<Item = &str> {
+        self.0.get(node).into_iter().flatten().map(String::as_str)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PublicationValue {
     Node(String, Option<Arc<StoredNode>>),
@@ -32,6 +60,7 @@ pub(super) struct Catalog {
     revision: u64,
     pub(super) nodes: BTreeMap<String, Arc<StoredNode>>,
     environments: BTreeMap<String, Arc<StoredEnvironment>>,
+    node_owners: NodeOwners,
     lifecycle_facts: BTreeMap<String, Arc<LifecycleFacts>>,
     // Object ambiguity is scoped by `dirty`; unknown shared-header writes and
     // publication repair remain global fences for every speculative read.
@@ -317,7 +346,12 @@ impl RedisStore {
                         .remove(id);
                 }
                 PublicationValue::Environment(id, Some(environment)) => {
-                    catalog.environments.insert(id.clone(), environment.clone());
+                    let previous = catalog.environments.insert(id.clone(), environment.clone());
+                    catalog.node_owners.update(
+                        id,
+                        previous.as_deref().map(|e| e.assignment.node_id.as_str()),
+                        Some(&environment.assignment.node_id),
+                    );
                     retired_facts.extend(catalog.lifecycle_facts.remove(id));
                     if let Some(facts) = facts.take().filter(|facts| {
                         facts.transport == catalog.transport_generation
@@ -327,7 +361,12 @@ impl RedisStore {
                     }
                 }
                 PublicationValue::Environment(id, None) => {
-                    catalog.environments.remove(id);
+                    let previous = catalog.environments.remove(id);
+                    catalog.node_owners.update(
+                        id,
+                        previous.as_deref().map(|e| e.assignment.node_id.as_str()),
+                        None,
+                    );
                     retired_facts.extend(catalog.lifecycle_facts.remove(id));
                 }
             }
@@ -364,6 +403,15 @@ impl RedisStore {
             .catalog
             .lock()
             .expect("publication catalog poisoned");
+        let mut node_owners = NodeOwners::default();
+        let environments = saved
+            .environments
+            .into_iter()
+            .map(|(id, environment)| {
+                node_owners.update(&id, None, Some(&environment.assignment.node_id));
+                (id, Arc::new(environment))
+            })
+            .collect();
         let revision = self
             .connection
             .publication_sequence
@@ -378,11 +426,8 @@ impl RedisStore {
                 .into_iter()
                 .map(|(id, n)| (id, Arc::new(n)))
                 .collect(),
-            environments: saved
-                .environments
-                .into_iter()
-                .map(|(id, e)| (id, Arc::new(e)))
-                .collect(),
+            environments,
+            node_owners,
             lifecycle_facts: BTreeMap::new(),
             lifecycle_header: header,
             header_revision: 0,
@@ -412,6 +457,11 @@ impl PublicationReset {
     }
 }
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn seed_inventory_fixture(&self, saved: StoredSnapshot) {
+        self.store.seed_publication(self.epoch, saved, None);
+    }
+
     pub(super) fn cached_lifecycle_facts(
         &self,
         id: &str,
@@ -746,10 +796,14 @@ impl Session {
             .iter()
             .map(|(id, node)| (id.clone(), Arc::new(node.clone())))
             .collect();
+        let mut node_owners = NodeOwners::default();
         let environments = saved
             .environments
             .iter()
-            .map(|(id, environment)| (id.clone(), Arc::new(environment.clone())))
+            .map(|(id, environment)| {
+                node_owners.update(id, None, Some(&environment.assignment.node_id));
+                (id.clone(), Arc::new(environment.clone()))
+            })
             .collect();
         let mut catalog = self
             .store
@@ -771,6 +825,7 @@ impl Session {
         catalog.transport_generation = transport;
         let retired_nodes = std::mem::replace(&mut catalog.nodes, nodes);
         let retired_environments = std::mem::replace(&mut catalog.environments, environments);
+        let retired_owners = std::mem::replace(&mut catalog.node_owners, node_owners);
         let retired_facts = std::mem::take(&mut catalog.lifecycle_facts);
         let retired_header = catalog.lifecycle_header.take();
         let retired_dirty = std::mem::take(&mut catalog.dirty);
@@ -785,6 +840,7 @@ impl Session {
         drop((
             retired_nodes,
             retired_environments,
+            retired_owners,
             retired_facts,
             retired_header,
             retired_dirty,
@@ -830,6 +886,60 @@ impl Session {
     pub(crate) fn publication_snapshot(
         &self,
     ) -> Result<(PublicationSnapshot, broadcast::Receiver<ControlChange>)> {
+        let catalog = self.ready_publication()?;
+        let receiver = self.store.connection.committed_changes.subscribe();
+        Ok((
+            PublicationSnapshot {
+                revision: catalog.revision,
+                nodes: catalog.nodes.clone(),
+                environments: catalog.environments.clone(),
+            },
+            receiver,
+        ))
+    }
+
+    pub(crate) fn node_publication(
+        &self,
+        node: &str,
+        local_owners: &[Arc<StoredEnvironment>],
+    ) -> Result<PublicationSnapshot> {
+        let catalog = self.ready_publication()?;
+        let mut environments = BTreeMap::new();
+        if catalog.nodes.contains_key(node) {
+            for id in catalog.node_owners.ids(node) {
+                let record = catalog
+                    .environments
+                    .get(id)
+                    .filter(|record| record.assignment.node_id == node)
+                    .ok_or_else(|| {
+                        Error::Unavailable("publication ownership is reconciling".into())
+                    })?;
+                environments.insert(id.to_owned(), record.clone());
+            }
+            // An owner in memory can already belong to another node in Redis.
+            // Include its current publication so the caller detects disagreement.
+            for owner in local_owners {
+                let id = &owner.spec.id;
+                if !environments.contains_key(id) {
+                    if let Some(record) = catalog.environments.get(id) {
+                        environments.insert(id.clone(), record.clone());
+                    }
+                }
+            }
+        }
+        Ok(PublicationSnapshot {
+            revision: catalog.revision,
+            nodes: catalog
+                .nodes
+                .get(node)
+                .map(|record| (node.to_owned(), record.clone()))
+                .into_iter()
+                .collect(),
+            environments,
+        })
+    }
+
+    fn ready_publication(&self) -> Result<std::sync::MutexGuard<'_, Catalog>> {
         let catalog = self
             .store
             .connection
@@ -844,15 +954,7 @@ impl Session {
                 "publication awaiting ambiguous write resolution".into(),
             ));
         }
-        let receiver = self.store.connection.committed_changes.subscribe();
-        Ok((
-            PublicationSnapshot {
-                revision: catalog.revision,
-                nodes: catalog.nodes.clone(),
-                environments: catalog.environments.clone(),
-            },
-            receiver,
-        ))
+        Ok(catalog)
     }
     pub(crate) async fn repair_publication(&self) -> Result<()> {
         let _repair = self.lifecycle_repair();
