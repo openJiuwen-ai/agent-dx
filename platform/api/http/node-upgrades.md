@@ -178,10 +178,11 @@ Sandbox placements. Start a migration from a source with an explicit compatible
 receiver, expected source generation and expected source revision. If
 capacity is lost or the captured checkpoint lacks cross-node compatibility
 evidence, the Coordinator settles the attempt on the source before ownership
-transfers. A user Pause that wins the race stays paused. A completed
-user operation that supersedes the Pause revision or an explicit checkpoint
-capability rejection leaves a confirmed Running execution in place. Use the
-task's Deferred receipt to resume draining.
+transfers. A user Pause that wins the race stays paused. If an old checkpoint
+expires or a completed user operation supersedes the Pause revision, or the
+runtime rejects checkpoint capture as unsupported, the Coordinator defers
+the attempt after confirming the source is still Running. Use the task's
+Deferred receipt to resume draining.
 If adxlet restarts in the same Pod, use `rebind-session` with the current
 isolated session, then wait for reconciliation before retrying the same move.
 The new session can adopt only the generations it owns in the durable catalog.

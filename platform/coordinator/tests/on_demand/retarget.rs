@@ -505,6 +505,72 @@ async fn scoped_v1_defers_prepared_pause_superseded_by_user_network_policy() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_defers_prepared_pause_after_checkpoint_expiry() {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let stored = rig.session.get("sleep").await.unwrap();
+    let original = stored.assignment.clone();
+    let expiry = stored
+        .result
+        .as_ref()
+        .unwrap()
+        .checkpoint
+        .as_ref()
+        .unwrap()
+        .expires_at_unix_seconds
+        .unwrap();
+    let controller = rig
+        .source
+        .manager
+        .environment(stored.spec, original.clone())
+        .unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) =
+        prepare_scoped_v1_migration(&rig, original.generation, running.revision, period).await;
+    save_prepared_v1_move(&rig, original.generation, running.revision).await;
+    // Deliver the existing checkpoint's timer before sending the migration Pause.
+    assert!(controller
+        .expire_checkpoint(expiry)
+        .await
+        .unwrap()
+        .is_none());
+    let expired = rig.session.get("sleep").await.unwrap();
+    let record = expired.result.as_ref().unwrap();
+    assert_eq!(expired.assignment, original);
+    assert_eq!(record.state, adx_core::EnvironmentState::Running);
+    assert_eq!(record.runtime.id, running.runtime.unwrap().id);
+    assert_eq!(record.revision, running.revision + 1);
+    assert!(record.checkpoint.is_none() && record.last_operation.is_none());
+
+    let first = upgrade_response(address, "POST", MIGRATE_PATH, migrate.to_string()).await;
+    let replay = upgrade_response(address, "POST", MIGRATE_PATH, migrate.to_string()).await;
+    assert_eq!((first.0, replay.0), (200, 200), "{first:?}, {replay:?}");
+    assert_eq!(first.1["outcome"], "deferred");
+    assert_eq!(first.1, replay.1);
+    let task = rig.session.upgrade_task().await.unwrap().unwrap();
+    assert_eq!(task.operations["move"].phase, "Deferred");
+    assert_eq!(task.operations["move"].source_stopped_revision, None);
+    assert_eq!(rig.session.get("sleep").await.unwrap(), expired);
+    assert_eq!(rig.source.backend.running.lock().unwrap().len(), 1);
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+
+    migrate["operation_id"] = "move-after-checkpoint-expiry".into();
+    migrate["expected_source_revision"] = record.revision.into();
+    retry_after_capacity(&mut rig, address, migrate, period).await;
+    let moved = rig.session.get("sleep").await.unwrap();
+    assert_eq!(moved.assignment.node_id, "b");
+    assert!(moved.assignment.generation > original.generation);
+    assert_eq!(
+        moved.result.unwrap().state,
+        adx_core::EnvironmentState::Running
+    );
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn migration_acceptance_rejects_source_version_changed_by_resume() {
     let rig = Rig::new(Duration::from_secs(4)).await;
     let paused = rig.session.get("sleep").await.unwrap();

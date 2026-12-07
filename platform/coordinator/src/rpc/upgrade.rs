@@ -2884,20 +2884,24 @@ impl CoordinatorRpc {
                 if stored.assignment.generation != op.source_generation {
                     return Err(Error::Conflict);
                 }
-                // A completed user mutation invalidates the old Pause revision.
+                // Checkpoint expiry or a completed user mutation invalidates the old Pause revision.
                 // Settle only on the same generation and exact live record.
                 if scoped
+                    && op.phase == "Prepared"
                     && source.state == EnvironmentState::Running
                     && source.revision > op.source_revision
-                    && source.last_operation.as_ref().is_some_and(|receipt| {
-                        matches!(
-                            receipt.kind,
-                            adx_core::LifecycleKind::Network
-                                | adx_core::LifecycleKind::Reload
-                                | adx_core::LifecycleKind::Snapshot
-                        ) && !receipt.id.starts_with("task:")
-                            && receipt.expected_revision >= op.source_revision
-                    })
+                    && match &source.last_operation {
+                        None => source.checkpoint.is_none(),
+                        Some(receipt) => {
+                            matches!(
+                                receipt.kind,
+                                adx_core::LifecycleKind::Network
+                                    | adx_core::LifecycleKind::Reload
+                                    | adx_core::LifecycleKind::Snapshot
+                            ) && !receipt.id.starts_with("task:")
+                                && receipt.expected_revision >= op.source_revision
+                        }
+                    }
                 {
                     return self
                         .defer_running_migration(
