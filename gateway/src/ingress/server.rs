@@ -1555,14 +1555,16 @@ impl Ingress {
         };
         let response = if let Some(response) = extension_error {
             response
+        } else if agent_forward {
+            // The extension has already selected the Environment. Go directly to
+            // its data plane without considering another public route selector.
+            self.proxy_direct(request, ingress_security).await
         } else if let Some(target) = match self.e2b_target(&request) {
             Ok(target) => target,
             Err(_) => return Ok(plain(StatusCode::BAD_REQUEST, "invalid E2B sandbox target")),
         } {
             self.proxy_e2b(request, ingress_security, target).await
-        } else if host_route || agent_forward {
-            // A selected Environment is already a data-plane target. Its ID must never
-            // be interpreted again as a public management or configured proxy path.
+        } else if host_route {
             self.proxy_direct(request, ingress_security).await
         } else {
             match request.uri().path() {

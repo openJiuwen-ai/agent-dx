@@ -36,7 +36,7 @@ adx http --template assistant --version 1 --binding-id demo --port 8080 \
 adx http --template assistant --version 1 --binding-id demo --path /health
 ```
 
-CLI 使用 `X-ADX-AUTH` 将租户 API Key 发送到 `/agent/http` 和 Agent v2 管理端点。target 始终为 template URN；`--binding-id` 经百分号编码后写入 `X-ADX-Binding-Id`，省略时由服务端生成 ID。`--path` 为 Harness 路径，可带业务 query；不能覆盖 target、instance、port 或认证 query。`--header` 可重复，可用 `--header "Authorization: Bearer <业务凭据>"` 向 Harness 传递业务授权。CLI 保留 `X-ADX-AUTH`、`X-ADX-Binding-Id`、Host 和传输控制 Header；`--data` 与 `--data-file` 二选一。文件及 stdin 请求体流式读取，HTTP/SSE 响应逐块写入 stdout。
+CLI 使用 `X-ADX-AUTH` 将租户 API Key 发送到 `/agent/http` 和 Agent v2 管理端点。target 始终为 template URN；`--binding-id` 经百分号编码后写入 `X-ADX-Binding-Id`，省略时由服务端生成 ID。`--path` 为 Harness 路径，可带业务 query。`target` 和 `port` 由 CLI 构造，在 `--path` 的 query 中填写这两个字段会报错。其余业务字段（如 `instance`、`token` 和 `tenant_id`）保留原有的百分号编码。`--header` 可重复，可用 `--header "Authorization: Bearer <业务凭据>"` 向 Harness 传递业务授权。CLI 保留 `X-ADX-AUTH`、`X-ADX-Binding-Id`、Host 和传输控制 Header；`--data` 与 `--data-file` 二选一。文件及 stdin 请求体流式读取，HTTP/SSE 响应逐块写入 stdout。
 
 服务端返回有效的 `X-ADX-Binding-Id` 时，CLI 解码后先在 stdout 打印 `AgentBinding: ...`，随后输出原始响应体。响应头无法解码或 ID 无效时仅跳过身份提示，继续输出正文并按 HTTP 状态处理结果，不因此重试请求。该通知也可能出现在失败响应前，表示身份已确定，不表示创建成功。需要纯二进制内容时应直接使用 HTTP 客户端读取响应头和正文；CLI 的 stdout 包含身份提示。
 

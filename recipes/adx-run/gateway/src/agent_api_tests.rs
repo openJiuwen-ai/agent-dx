@@ -1078,6 +1078,8 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             "127.0.0.1:1",
             vec![StaticRoute::Prefix("/api".into())],
         )
+        .with_port_host_domain(Some("sandbox.test".into()))
+        .with_e2b_enabled(true)
         .with_extension(Arc::new(AgentExtension::new(api))),
     );
     let fixed = Arc::new(
@@ -1090,6 +1092,8 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             "127.0.0.1:1",
             vec![StaticRoute::Prefix("/api".into())],
         )
+        .with_port_host_domain(Some("sandbox.test".into()))
+        .with_e2b_enabled(true)
         .with_extension(Arc::new(AgentExtension::instance_only())),
     );
     for (gateway, selector, binding_headers) in [
@@ -1101,6 +1105,8 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             .method("POST")
             .uri(format!("/agent/http/chat?{selector}&port={port}&{QUERY}"))
             .header("host", "public.example")
+            .header("e2b-sandbox-id", "unpublished-test-sandbox")
+            .header("e2b-sandbox-port", "8080")
             .header("x-business", "keep")
             .header("x-adx-auth", "tenant")
             .header("authorization", "Basic business-http")
@@ -1142,6 +1148,8 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         let mut req = Request::builder()
             .uri(format!("/agent/ws/socket?{selector}&port={port}&{QUERY}"))
             .header("host", "public.example")
+            .header("e2b-sandbox-id", "unpublished-test-sandbox")
+            .header("e2b-sandbox-port", "8080")
             .header("connection", "upgrade")
             .header("upgrade", "websocket")
             .header("sec-websocket-protocol", "chat")

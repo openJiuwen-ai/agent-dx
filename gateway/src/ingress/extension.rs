@@ -28,6 +28,7 @@ impl ResponseHeaderMutations {
 #[derive(Debug)]
 pub enum PrepareOutcome {
     PassThrough,
+    /// The extension selected the data-plane target and owns further routing.
     ForwardDirect {
         direct_override: Option<ParsedDirectPath>,
         retryable: bool,
