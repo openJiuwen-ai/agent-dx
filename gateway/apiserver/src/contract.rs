@@ -362,6 +362,23 @@ pub(crate) fn canonical_local_path(path: &str) -> bool {
         && !path.split('/').any(|part| matches!(part, "." | ".."))
 }
 
+/// A denied host path names one concrete directory. Wildcards, `/`, traversal,
+/// control bytes and empty components are rejected so an entry can only ever
+/// match a canonical Local mount source and cannot widen itself into a rule.
+pub(crate) fn validate_denied_host_path(path: &str) -> Result<(), Status> {
+    if canonical_local_path(path)
+        && path != "/"
+        && !path.contains('*')
+        && !path[1..].split('/').any(str::is_empty)
+    {
+        Ok(())
+    } else {
+        Err(invalid(
+            "denied host path must be a canonical absolute directory",
+        ))
+    }
+}
+
 fn validate_rootfs_object(
     fields: &serde_json::Map<String, Value>,
     top_level_image: &str,

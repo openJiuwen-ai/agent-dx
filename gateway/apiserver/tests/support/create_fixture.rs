@@ -118,6 +118,12 @@ macro_rules! service_impl {
 }
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
     type WatchNodesStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::NodeDirectory, Status>> + Send>>;
+    type WatchHostPathPolicyStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::HostPathPolicyFrame, Status>> + Send>>;
+    async fn watch_host_path_policy(&self, _: Request<pb::WatchHostPathPolicyRequest>) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+        // Withhold every frame: this fixture exercises create semantics, so
+        // admission stays in its unsynchronized (fail-open) state.
+        Ok(Response::new(Box::pin(futures_util::stream::pending())))
+    }
     async fn watch_nodes(&self, _: Request<pb::WatchNodesRequest>) -> Result<Response<Self::WatchNodesStream>, Status> {
         let node = self.0.entry_node.lock().unwrap().clone().ok_or_else(|| Status::unimplemented("central create fixture"))?;
         Ok(Response::new(Box::pin(futures_util::stream::once(async move {
@@ -308,6 +314,9 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
     retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
+    remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
+    list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
 ]);
 
 #[tonic::async_trait]

@@ -4,6 +4,7 @@ use crate::{
         EnvironmentDirectory, EnvironmentPage, PreparedCreateSeed, PreparedDirectoryFrame,
         PreparedOwner,
     },
+    host_path_policy::HostPathPolicy,
     ownership::Cache,
     workspace_affinity::WorkspaceAffinityResolver,
 };
@@ -57,6 +58,10 @@ pub struct Clients {
     environment_directory_lock_handoff_timing: bool,
     reconnect_directory_on_history_gap: bool,
     seed_create_owner: bool,
+    /// Denied host path policy published by the Coordinator. Create admission
+    /// reads it synchronously, so it carries its own lock instead of the async
+    /// mutex used by the directory caches.
+    pub host_path_policy: Arc<HostPathPolicy>,
     nodes_synced: AtomicBool,
 }
 
@@ -115,6 +120,7 @@ impl Clients {
             reconnect_directory_on_history_gap: true,
             environment_directory_lock_handoff_timing: false,
             seed_create_owner: true,
+            host_path_policy: Arc::new(HostPathPolicy::default()),
             nodes_synced: AtomicBool::new(false),
         });
         let weak = Arc::downgrade(&clients);
@@ -179,6 +185,17 @@ impl Clients {
             while let Some(clients) = weak.upgrade() {
                 let _ = clients.watch_directory().await;
                 clients.directory.lock().await.clear();
+                clients.invalidate_coordinator().await;
+                drop(clients);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        let weak = Arc::downgrade(&clients);
+        tokio::spawn(async move {
+            while let Some(clients) = weak.upgrade() {
+                if let Err(error) = clients.watch_host_path_policy().await {
+                    clients.host_path_policy.watch_failed(&error);
+                }
                 clients.invalidate_coordinator().await;
                 drop(clients);
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -263,6 +280,25 @@ impl Clients {
             }
         }
         Err(Status::unavailable("environment directory closed"))
+    }
+    /// Follow the Coordinator's denied host path policy. Every frame is a complete
+    /// view, so a reconnect needs no cursor; a failed frame propagates its status
+    /// so the reconnect loop can decide whether to discard the cache.
+    async fn watch_host_path_policy(&self) -> Result<(), Status> {
+        let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+            self.coordinator().await?,
+        )
+        .max_decoding_message_size(64 * 1024 * 1024);
+        let mut stream = self
+            .rpc(
+                "apiserver.watch_host_path_policy",
+                client.watch_host_path_policy(pb::WatchHostPathPolicyRequest {}),
+            )
+            .await?;
+        while let Some(frame) = stream.message().await? {
+            self.host_path_policy.apply(frame)?;
+        }
+        Err(Status::unavailable("host path policy stream closed"))
     }
     async fn watch_directory(&self) -> Result<(), Status> {
         let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
@@ -856,15 +892,6 @@ impl Clients {
         .await
     }
 
-    pub(crate) async fn visible_environments(
-        &self,
-        caller: &pb::CallerContext,
-        after: Option<&str>,
-        limit: NonZeroUsize,
-    ) -> Result<EnvironmentPage, Status> {
-        self.filtered_environments(caller, after, limit, |_| Ok(true))
-            .await
-    }
     /// Apply entrypoint filters before the common directory counts a page.
     pub(crate) async fn filtered_environments<F>(
         &self,
@@ -1279,6 +1306,7 @@ mod tests {
             environment_directory_lock_handoff_timing: false,
             reconnect_directory_on_history_gap: false,
             seed_create_owner: true,
+            host_path_policy: Arc::new(HostPathPolicy::default()),
             nodes_synced: AtomicBool::new(false),
         }
     }
@@ -1335,7 +1363,7 @@ mod tests {
             assert_eq!(cached.0.unwrap().record, Some(record.clone()));
             assert!(cached.1.is_none());
             let page = clients
-                .visible_environments(&caller, None, NonZeroUsize::new(8).unwrap())
+                .filtered_environments(&caller, None, NonZeroUsize::new(8).unwrap(), |_| Ok(true))
                 .await
                 .unwrap();
             assert_eq!(page.entries.len(), 1);
