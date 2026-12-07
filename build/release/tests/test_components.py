@@ -24,15 +24,14 @@ class ComponentManifestTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "legacy with_dfs"):
                     component.verify_build_manifest(path, "a" * 40, "test", root, root, root, root, root)
 
-    def test_gateway_component_contains_both_process_modes(self):
+    def test_gateway_component_contains_core_gateway_binaries(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "adx-apiserver").write_bytes(b"fixture")
             (root / "adx-ingress").write_bytes(b"fixture")
             (root / "adx-relay").write_bytes(b"fixture")
-            (root / "adx-activator").write_bytes(b"fixture")
             manifest = component.create_manifest("gateway", root, "a" * 40, "x86_64-unknown-linux-gnu")
-            self.assertEqual(set(manifest["files"]), {"adx-apiserver", "adx-ingress", "adx-relay", "adx-activator"})
+            self.assertEqual(set(manifest["files"]), {"adx-apiserver", "adx-ingress", "adx-relay"})
             component.verify_manifest(root)
             (root / "adx-data-plane-forward").write_bytes(b"unexpected")
             with self.assertRaises(ValueError):

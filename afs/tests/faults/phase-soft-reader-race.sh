@@ -11,10 +11,11 @@ python3 -u - "$ROOT" "$OUT" <<'PY'
 import glob, mmap, os, random, sys, threading, time
 
 root, out = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.environ["FAULTS"])
+from ns_http import get_text
 
 def reader_pins(port):
-    import urllib.request
-    text = urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=5).read().decode()
+    text = get_text(f"http://127.0.0.1:{port}/metrics")
     out = {}
     for line in text.splitlines():
         if line.startswith("afs_dfs_reader_references_total{"):

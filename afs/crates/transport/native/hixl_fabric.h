@@ -21,6 +21,7 @@ public:
     ~Provider();
     Provider(const Provider &) = delete;
     Provider &operator=(const Provider &) = delete;
+    bool uses_adxl() const noexcept { return !vmm_; }
     const char *placement_source() const noexcept { return vmm_ ? "acl-vmm" : "sdk-managed"; }
     // Whether a synchronous failed RegisterMem with no output handle leaves
     // the allocator's original backing reference safe to free.

@@ -75,7 +75,8 @@ Base231冻结同源新ELF；Full89组件24/24与四内核实跑通过。正常Fu
 - 多 VM 预先提供 SSH 信任/认证、guest 地址互通及专用目录；不接受交互认证，不关闭主机密钥校验。
 
 默认使用local-file Meta、真实双向证书认证、OwnerFs本地egress bind/远端FUSE、DFS NodeReplicated R1。
-应用数据持续加密以有效`tls_encryption_enabled`配置为准，当前生产默认关闭；证书认证不代表正文持续加密。
+`auth_mode`默认`"mtls"`，Plain必须显式配置。数据持续加密以有效
+`tls_encryption_enabled`配置为准；证书认证不代表正文持续加密。
 实际解析配置保留在每例证据中，不为说明文字调整运行模式。
 S3、etcd、Redis、RDMA、VM 断电、HA、长稳和性能不在这些基础集合的验收范围。
 
@@ -362,7 +363,7 @@ python3 afs/tests/run.py run --case 'ownerfs.basic.*' --case 'dfs.basic.*' \
   坏副本、R81 固定版本读者、S4-16 巡检、R16 Meta 在 Redis／etcd 上被杀、被 fence、后端丢失（判定见
   `faults/meta_backend_judge.py`）、R94 读者跨本机提交与他机提交后在 GC 下仍读到推进后的版本（写者正常关闭；写者未关而写租约
   失效），以及 R84 的 strict 副本失联和本地暂存盘满，检查截止时间、后台日志上限和原文件恢复。每个用例停掉套件集群，
-  用 `faults/harness.sh` 在本机起一个短时集群（Meta 与至多两个 Node，端口 7400–7521），由 `faults/` 中的阶段脚本
+  用 `faults/harness.sh` 在本机为 Meta 与至多两个 Node 建立独立网络命名空间，仅对本次临时桥增加 FORWARD 放行并在结束时删除，按节点 IP 生成证书和授权名单，由 `faults/` 中的阶段脚本
   注入故障并判定；这是"复用 `Cluster`"原则的例外，因为 kill -9、擦盘、改坏副本、满盘、冻结 S3 连接不在 `Cluster`
   的能力内。需要 root；S3、Redis、etcd 场景需在环境文件写 `"fault_tools": {"minio", "redis_server", "redis_cli",
   "etcd"}` 的路径，缺失即 BLOCKED。单个用例最长约 25 分钟，运行时加 `--case-timeout 1800`。不属于默认基础集合。

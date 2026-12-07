@@ -9,6 +9,7 @@ pub mod auth;
 pub mod autoscaling;
 #[cfg(test)]
 mod central_round_tests;
+mod host_path_policy;
 mod journal;
 pub mod lease;
 pub mod metrics;
@@ -79,6 +80,7 @@ impl SchedulingFailureView {
         let mut failure = adx_core::scheduling::SchedulingFailure {
             snapshot_revision: self.snapshot.revision,
             requested: spec.resources,
+            compatible_resources: Some(Default::default()),
             ..Default::default()
         };
         for shard in &self.shards {

@@ -40,6 +40,7 @@ mod fs;
 mod httpserver;
 mod probes;
 mod tunnel;
+mod upload_part;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimeReadyState {

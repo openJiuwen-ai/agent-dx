@@ -1,0 +1,121 @@
+{{- $v := include "adx.config" . | fromYaml -}}
+{{- if has $v.deployment_component (list "all" "control" "coordinator") -}}
+{{ include "adx.workload" (dict "root" . "config" $v "role" "coordinator" "objects" (list (include "adx.coordinator.deployment" . | fromYaml) (include "adx.coordinator.service" . | fromYaml))) }}
+{{- end -}}
+
+{{- define "adx.coordinator.deployment" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: coordinator
+  name: coordinator
+spec:
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: coordinator
+  strategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: coordinator
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - env:
+        - name: ADX_RUNTIME_PAYLOAD
+        imagePullPolicy: IfNotPresent
+        name: coordinator
+        ports:
+        - containerPort: 17000
+          protocol: TCP
+        readinessProbe:
+          failureThreshold: 3
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          successThreshold: 1
+          tcpSocket:
+            port: 17000
+          timeoutSeconds: 1
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /secrets
+          name: credentials
+        - mountPath: /work
+          name: work
+        - mountPath: /tmp
+          name: tmp
+      dnsPolicy: ClusterFirst
+      enableServiceLinks: false
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext:
+        fsGroup: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: credentials
+        secret:
+          defaultMode: 288
+          items:
+          - key: ca.pem
+            path: ca.pem
+          - key: coordinator.pem
+            path: coordinator.pem
+          - key: coordinator.key
+            path: coordinator.key
+          - key: apiserver.der
+            path: apiserver.der
+          - key: ingress.der
+            path: ingress.der
+          - key: node.der
+            path: node.der
+          - key: admin-key
+            path: admin-key
+          - key: redis-key
+            path: redis-key
+          - key: execd-token
+            path: execd-token
+      - emptyDir: {}
+        name: work
+      - emptyDir: {}
+        name: tmp
+      - configMap:
+          defaultMode: 420
+        name: configuration
+{{- end -}}
+
+{{- define "adx.coordinator.service" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    adx.deployment: adx
+    app.kubernetes.io/part-of: adx
+  name: coordinator
+spec:
+  internalTrafficPolicy: Cluster
+  ports:
+  - name: tcp
+    port: 17000
+    protocol: TCP
+    targetPort: 17000
+  selector:
+    app: coordinator
+  sessionAffinity: None
+  type: ClusterIP
+{{- end -}}

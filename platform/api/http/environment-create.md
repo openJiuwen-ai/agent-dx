@@ -134,6 +134,40 @@ an explicitly disabled workload. If no managed entrypoint exists, that query
 returns an error; it never starts a new process.
 
 
+## Local mount admission
+
+Every caller-supplied Local mount source is checked before scheduling, in this
+order: canonical absolute path, then the Coordinator's `denied_host_paths`, then
+the deployment's `allowed_host_paths`. A denied source returns
+`PERMISSION_DENIED` even when `allowed_host_paths` contains `*`, and
+`create_if_missing` is refused with it, so no directory is created on a denied
+path. The check applies to the built mount list, which covers native HTTP
+creation, E2B `/v2/sandboxes`, Agent Activator creation, snapshot restore
+inheritance and template rendering.
+
+The denied set is maintained through `POST`/`GET`/`DELETE
+/api/admin/v1/host-path-denylist` (administrator only) and published to every
+API Server as complete frames. Until the first frame arrives admission fails
+open, because the Coordinator may still be starting; the served
+`adx_apiserver_host_path_policy_revision` is `0` for that window. Clients can
+check for `host-path-denylist-v1` in `GET /api/environment/v1/capabilities`.
+Details and error semantics are in the [error contract](error-contract.md#host-path-黑名单准入).
+
+A parent-directory mount is not rejected merely because one of its children is
+denied: the denylist rejects only a source equal to an entry or beneath it.
+Deployments must therefore make `allowed_host_paths` converge on the workspace
+leaf directories instead of using `*` or a parent directory as the baseline for
+a denylist scenario; otherwise unlisted siblings remain mountable and only the
+running lookup/termination loop catches them. Host-path lookup promises that a
+mount source equals the queried directory or lies beneath it; querying a child
+does not discover a parent-directory mount.
+
+Environments exceeding their workspace quota can be terminated by monitoring
+through the reason-carrying delete (`workspace-quota-termination-v1`); a
+terminated Environment holds its name and blocks recovery until an explicit
+plain delete clears the record. Details are in the
+[error contract](error-contract.md#配额终止与自动恢复).
+
 ## Caller-prepared Local rootfs
 
 Public creation accepts an absolute path on the execution node when it is a
@@ -178,8 +212,10 @@ Local workload entrypoints are supplied through the existing `process` field;
 `inheritEntrypoint=true` is rejected for an explicit Local source. Image metadata
 must be resolved by the caller into `env` and, when needed, `process`.
 
-### Agent Golden Catalog references
+### Agent Golden Catalog references & Delegated Service Auth
 
-The Agent service calls `PUT /api/environment/v1/snapshot-references/{snapshotId}` with its tenant bearer credential and its service identity in `x-adx-agent-authorization`. Standalone Activator and API Server use the same `ADX_ACTIVATOR_SERVICE_TOKEN`. Acquire and release name the template version or the Binding and Environment. Replay an unknown outcome with the original owner. Independent acquisitions can reuse the same observed revision. Releasing a Binding reference or cancelling its pending admission fences earlier observations. The Catalog returns HTTP 503 with `adx-snapshot-admission-stale: true` when an acquire was rejected before it wrote. The caller rereads the Catalog revision first, then the same Binding allocation, and retries within the original deadline. Agent template names and Binding IDs support up to 512 UTF-8 bytes. Retirement withdraws template recipes and closes new allocations. A committed Binding keeps its reference until cleanup. When the last reference is released, the Catalog marks the retired snapshot for collection. The Coordinator checks execution and artifact holds before reclaiming the bytes.
+Standalone `adx-activator` shares `ADX_ACTIVATOR_SERVICE_TOKEN` with API Server.
+- For general tenant Environment, Volume, and Catalog operations when no per-tenant API Key is configured, Activator authenticates with the service token in `x-adx-agent-authorization` paired with the target tenant ID in `x-adx-tenant` (with `%`, spaces, and non-ASCII UTF-8 bytes percent-encoded as `%XX` and visible ASCII otherwise preserved; raw UTF-8 header bytes are also accepted on decode). API Server verifies the shared service secret and validates the decoded tenant ID against the shared 1–256 byte tenant contract before scoping the caller to that non-admin tenant; delegated service auth is rejected on `/api/admin*` and E2B compatibility routes, and rejects duplicate headers or invalid tenant segments (`.`, `..`, `/`, `\`, control characters, or surrounding whitespace).
+- For Golden catalog updates (`PUT /api/environment/v1/snapshot-references/{snapshotId}`), Activator sends both its tenant bearer credential (or `x-adx-tenant` under delegated service auth) and `x-adx-agent-authorization`. Acquire and release name the template version or the Binding and Environment. Replay an unknown outcome with the original owner. Independent acquisitions can reuse the same observed revision. Releasing a Binding reference or cancelling its pending admission fences earlier observations. The Catalog returns HTTP 503 with `adx-snapshot-admission-stale: true` when an acquire was rejected before it wrote. The caller rereads the Catalog revision first, then the same Binding allocation, and retries within the original deadline. Agent template names and Binding IDs support up to 512 UTF-8 bytes. Retirement withdraws template recipes and closes new allocations. A committed Binding keeps its reference until cleanup. When the last reference is released, the Catalog marks the retired snapshot for collection. The Coordinator checks execution and artifact holds before reclaiming the bytes.
 
 For a Binding allocation, read the snapshot revision, recheck the pending Binding identity, then send `acquire_binding` with the observed revision. A superseded revision requires a fresh read. Cleanup of an undecided allocation uses `cancel_pending` to fence delayed requests. A definitive unavailable Golden selects cold creation. Transport ambiguity keeps the pending identity for replay.

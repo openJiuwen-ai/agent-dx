@@ -59,9 +59,11 @@ curl -f http://127.0.0.1:18080/readyz
 adxadmin --endpoint "http://$ADX_SERVER_ADDRESS" key list
 ```
 
-Environment SDK 可使用上述环境变量或 `ConnectionConfig(server_address="adx.internal:8080", use_tls=False)`。SDK/CLI 的 `ADX_TOKEN` 和 adxadmin 的 `--token-file` 均可选：提供就发送，未提供就省略凭据，由服务端决定是否接受。
+只有集群显式配置 HTTP 入口后，客户端才应选择 HTTP 模式。Environment SDK 使用已有的 `ADX_TLS=0` 或 `ConnectionConfig(server_address="adx.internal:8080", token="local", use_tls=False)`；不设置单独的 Gateway 覆盖时，控制面和反向隧道共用入口，分别使用 HTTP 和 WS。
 
-Agent CLI 同样支持可选 Key，HTTP 入口使用 `adx --endpoint http://adx.internal:8080 --allow-http ...`。独立 Activator 连接免 Key 的 API Server 时，省略 `environment_api_key_envs` 或设为 `{}`；若配置了租户到 Key 环境变量的映射，则仍按租户选取凭据。其余 [Activator 配置](../../agent/activator/README.md)和服务间身份要求继续适用。
+Environment SDK 保持非空 Token 的配置要求。连接上述固定租户集群时，可设置 `ADX_TOKEN=local`；服务端将请求归属到配置的固定租户，不校验该值。SDK 的 HTTP 控制请求保留原有鉴权头，WS 反向隧道不携带凭据，WSS 反向隧道携带配置的 Token。默认 HTTPS 部署和已有 HTTPS 控制面加独立 WS 网关的部署继续使用原有配置。
+
+Agent CLI 同样支持可选 Key，HTTP 入口使用 `adx --endpoint http://adx.internal:8080 --allow-http ...`。独立 Activator 连接免 Key 的 API Server 时，可不设置 `ADX_ACTIVATOR_SERVICE_TOKEN` 与 `environment_api_key_envs`；若配置了 `ADX_ACTIVATOR_SERVICE_TOKEN`，则通过 `x-adx-agent-authorization` + `x-adx-tenant` 进行服务委托鉴权；若配置了 `environment_api_key_envs` 映射，则仍按租户选取凭据。其余 [Activator 配置](../../recipes/adx-run/activator/README.md)和服务间身份要求继续适用。
 
 需要 API Key 鉴权时，省略服务端 `unauthenticated_tenant` 并设置 `ADX_TOKEN`；缺失或无效的 Key 由服务端拒绝。adxadmin 向远端 HTTP 发送 Key 时使用 `--allow-http-credentials --token-file /path/to/admin-key`。
 

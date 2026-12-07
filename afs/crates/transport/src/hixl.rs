@@ -627,18 +627,35 @@ fn fresh_generation() -> Result<u64, HixlError> {
 }
 
 #[cfg(any(feature = "hixl", test))]
+fn reserve_slot_states<T>(count: usize, pool: &str) -> Result<Vec<T>, HixlError> {
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(count).map_err(|error| {
+        HixlError::new(
+            HixlPhase::Initialize,
+            HixlErrorKind::ResourceExhausted,
+            Some(HIXL_RESOURCE_EXHAUSTED),
+            format!("cannot reserve HIXL {pool} slot state: {error}"),
+        )
+    })?;
+    Ok(slots)
+}
+
+#[cfg(any(feature = "hixl", test))]
 impl<B: NativeBackend> RuntimeCore<B> {
     #[cfg(test)]
     fn new(backend: B, options: RuntimeOptions) -> Result<Self, HixlError> {
-        Self::new_with_generation(backend, options, fresh_generation()?)
+        Self::new_with_generation(|_| Ok(backend), options, fresh_generation()?)
     }
 
     fn new_with_generation(
-        backend: B,
+        start_backend: impl FnOnce(&RuntimeOptions) -> Result<B, HixlError>,
         options: RuntimeOptions,
         generation: u64,
     ) -> Result<Self, HixlError> {
         let host_pool_bytes = validate_options(&options)?;
+        let mut exports = reserve_slot_states(options.export_slots, "export")?;
+        let mut receives = reserve_slot_states(options.receive_slots, "receive")?;
+        let backend = start_backend(&options)?;
         let hccs_domain_id = if options.transport.is_hccs() {
             Some(backend.hccs_domain_id().ok_or_else(|| {
                 HixlError::new(
@@ -651,8 +668,21 @@ impl<B: NativeBackend> RuntimeCore<B> {
         } else {
             None
         };
-        let export_count = options.export_slots;
-        let receive_count = options.receive_slots;
+        // Capacity is already reserved. Do not touch every metadata page until
+        // the native allocation has actually succeeded.
+        exports.resize(
+            options.export_slots,
+            ExportSlot {
+                generation: 0,
+                state: SlotState::Free,
+            },
+        );
+        receives.resize(
+            options.receive_slots,
+            ReceiveSlot {
+                state: SlotState::Free,
+            },
+        );
         let (buffer_pool_count, buffer_pool_size_mib) = options.buffer_pool_dims();
         Ok(Self {
             backend,
@@ -667,17 +697,8 @@ impl<B: NativeBackend> RuntimeCore<B> {
             },
             state: RuntimeState::Running,
             connected_peers: HashSet::new(),
-            exports: (0..export_count)
-                .map(|_| ExportSlot {
-                    generation: 0,
-                    state: SlotState::Free,
-                })
-                .collect(),
-            receives: (0..receive_count)
-                .map(|_| ReceiveSlot {
-                    state: SlotState::Free,
-                })
-                .collect(),
+            exports,
+            receives,
             options,
             host_pool_bytes,
             quarantined_bytes: 0,
@@ -1149,33 +1170,40 @@ impl<B: NativeBackend> RuntimeCore<B> {
 
     fn release_receives(&mut self, slots: &[usize]) -> Result<(), HixlError> {
         self.ensure_running(HixlPhase::CompleteRead)?;
-        let pinned = slots.iter().all(|&slot_id| {
-            self.receives
-                .get(slot_id)
-                .is_some_and(|slot| slot.state == SlotState::Active)
-        });
-        if !pinned {
+        let mut seen = HashSet::new();
+        if slots.is_empty()
+            || !slots.iter().all(|&id| {
+                self.receives
+                    .get(id)
+                    .is_some_and(|slot| slot.state == SlotState::Active)
+                    && seen.insert(id)
+            })
+        {
             return Err(HixlError::new(
                 HixlPhase::CompleteRead,
                 HixlErrorKind::InvalidArgument,
                 None,
-                "receive slot is not pinned",
+                "expected distinct pinned receive slots",
             ));
         }
-        let slot_ids = slots
-            .iter()
-            .map(|&slot_id| slot_id as u64)
-            .collect::<Vec<_>>();
-        if let Err(error) = self.backend.release_receives(&slot_ids) {
-            self.quarantine_receives(slots);
-            return Err(HixlError::new(
-                HixlPhase::CompleteRead,
-                HixlErrorKind::EnginePoisoned,
-                error.status,
-                error.message,
-            ));
+        // Several completed reads may be returned together. Acknowledge each
+        // native batch before reusing its slots; never quarantine a freed batch.
+        let mut remaining = slots;
+        while !remaining.is_empty() {
+            let (batch, rest) = remaining.split_at(remaining.len().min(MAX_BATCH_WINDOWS));
+            let ids = batch.iter().map(|&id| id as u64).collect::<Vec<_>>();
+            if let Err(error) = self.backend.release_receives(&ids) {
+                self.quarantine_receives(remaining);
+                return Err(HixlError::new(
+                    HixlPhase::CompleteRead,
+                    HixlErrorKind::EnginePoisoned,
+                    error.status,
+                    error.message,
+                ));
+            }
+            self.free_receives(batch);
+            remaining = rest;
         }
-        self.free_receives(slots);
         Ok(())
     }
 
@@ -1327,10 +1355,8 @@ fn validate_options(options: &RuntimeOptions) -> Result<usize, HixlError> {
         || options.engine_id.contains('\0')
         || options.window_bytes == 0
         || options.window_bytes > MAX_WINDOW_BYTES
-        || options.receive_slots == 0
-        || options.export_slots == 0
-        || options.receive_slots > MAX_HOST_SLOTS_PER_POOL
-        || options.export_slots > MAX_HOST_SLOTS_PER_POOL
+        || !(1..=MAX_HOST_SLOTS_PER_POOL).contains(&options.receive_slots)
+        || !(1..=MAX_HOST_SLOTS_PER_POOL).contains(&options.export_slots)
         || (options.buffer_pool
             && (!(1..=64).contains(&options.buffer_pool_count)
                 || !(1..=64).contains(&options.buffer_pool_size_mib)))
@@ -1552,17 +1578,19 @@ impl HixlRuntime {
             let owner = thread::Builder::new()
                 .name("afs-hixl-acl-owner".to_owned())
                 .spawn(move || {
-                    let result = RealNative::start(&owner_options)
-                        .map_err(|error| {
-                            map_native_error(
-                                HixlPhase::Initialize,
-                                error,
-                                HixlErrorKind::NativeFailure,
-                            )
-                        })
-                        .and_then(|backend| {
-                            RuntimeCore::new_with_generation(backend, owner_options, generation)
-                        });
+                    let result = RuntimeCore::new_with_generation(
+                        |options| {
+                            RealNative::start(options).map_err(|error| {
+                                map_native_error(
+                                    HixlPhase::Initialize,
+                                    error,
+                                    HixlErrorKind::NativeFailure,
+                                )
+                            })
+                        },
+                        owner_options,
+                        generation,
+                    );
                     match result {
                         Ok(core) => {
                             let info = core.info();

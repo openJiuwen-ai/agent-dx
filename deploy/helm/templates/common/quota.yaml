@@ -1,0 +1,10 @@
+{{- $v := include "adx.config" . | fromYaml -}}
+{{- if has $v.deployment_component (list "all" "budget") }}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: deployment-budget
+  namespace: {{ $v.namespace }}
+spec:
+  hard: {{ $v.resource_quota | toJson }}
+{{ end }}

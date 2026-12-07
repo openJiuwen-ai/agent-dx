@@ -144,7 +144,7 @@ pub async fn handle(
     let path = raw_path.trim_end_matches('/').to_owned();
     let query = request.uri().query().unwrap_or("").to_owned();
     let result = if super::keys::route(&path) {
-        super::keys::handle(&api, request, &path, &caller).await
+        Box::pin(super::keys::handle(&api, request, &path, &caller)).await
     } else {
         match (request.method().as_str(), path.as_str()) {
             // Creating a sandbox builds a large lifecycle/RPC future. Keep that
@@ -153,12 +153,12 @@ pub async fn handle(
                 .await
                 .map(|v| (201, v)),
             ("GET", _) if raw_path.starts_with(TEMPLATE_ALIAS_PREFIX) => {
-                template_alias_lookup(&api, &raw_path, &caller)
+                Box::pin(template_alias_lookup(&api, &raw_path, &caller))
                     .await
                     .map(|v| (200, v))
             }
             ("POST", "/v3/templates") => match decode(request).await {
-                Ok(input) => super::template_api::register(&api, input, &caller)
+                Ok(input) => Box::pin(super::template_api::register(&api, input, &caller))
                     .await
                     .map(|value| (202, value)),
                 Err(error) => Err(error),
@@ -170,11 +170,11 @@ pub async fn handle(
                 let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
                 if parts.len() == 5 && parts[3] == "builds" {
                     match decode(request).await {
-                        Ok(input) => {
-                            super::template_api::start(&api, parts[2], parts[4], input, &caller)
-                                .await
-                                .map(|value| (202, value))
-                        }
+                        Ok(input) => Box::pin(super::template_api::start(
+                            &api, parts[2], parts[4], input, &caller,
+                        ))
+                        .await
+                        .map(|value| (202, value)),
                         Err(error) => Err(error),
                     }
                 } else {
@@ -184,16 +184,22 @@ pub async fn handle(
             ("GET", _) if path.starts_with("/templates/") && path.ends_with("/status") => {
                 let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
                 if parts.len() == 5 && parts[2] == "builds" {
-                    super::template_api::status(&api, parts[1], parts[3], &caller)
-                        .await
-                        .map(|value| (200, value))
+                    Box::pin(super::template_api::status(
+                        &api, parts[1], parts[3], &caller,
+                    ))
+                    .await
+                    .map(|value| (200, value))
                 } else {
                     Err(Status::not_found("template route not found"))
                 }
             }
-            ("GET", "/v2/sandboxes") => list(&api, &query, &caller).await.map(|v| (200, v)),
-            ("GET", "/snapshots") => snapshots(&api, &query, &caller).await.map(|v| (200, v)),
-            _ => action(&api, request, &path, &caller).await,
+            ("GET", "/v2/sandboxes") => Box::pin(list(&api, &query, &caller))
+                .await
+                .map(|v| (200, v)),
+            ("GET", "/snapshots") => Box::pin(snapshots(&api, &query, &caller))
+                .await
+                .map(|v| (200, v)),
+            _ => Box::pin(action(&api, request, &path, &caller)).await,
         }
     };
     let mut response = match result {
@@ -527,39 +533,46 @@ async fn action(
         return Err(Status::not_found("route not found"));
     }
     match (request.method().as_str(), prefix, operation) {
-        ("PUT", "sandbox", "network") => update_network(api, request, id, caller).await,
-        ("GET", "sandbox", "") => Ok((
-            200,
-            sandbox_detail(
-                api,
-                &api.clients.environment_control(id, caller).await?,
-                caller,
-            )
-            .await?,
-        )),
+        ("PUT", "sandbox", "network") => Box::pin(update_network(api, request, id, caller)).await,
+        ("GET", "sandbox", "") => {
+            let control = Box::pin(api.clients.environment_control(id, caller)).await?;
+            Ok((200, Box::pin(sandbox_detail(api, &control, caller)).await?))
+        }
         ("DELETE", "sandbox", "") => {
-            sandbox_owner(api, id, caller, true).await?;
-            api.environment_service
-                .execute(Kind::Delete, id, &operation_id("delete"), json!({}), caller)
-                .await?;
+            Box::pin(sandbox_owner(api, id, caller, true)).await?;
+            Box::pin(api.environment_service.execute(
+                Kind::Delete,
+                id,
+                &operation_id("delete"),
+                json!({}),
+                caller,
+            ))
+            .await?;
             Ok((204, Value::Null))
         }
         ("POST", "sandbox", "timeout") => {
             let input: TimeoutRequest = decode(request).await?;
             input.validate().map_err(validation)?;
-            sandbox_owner(api, id, caller, true).await?;
-            api.clients
-                .update_environment_control(id, caller, input.timeout, false)
-                .await?;
+            Box::pin(sandbox_owner(api, id, caller, true)).await?;
+            Box::pin(
+                api.clients
+                    .update_environment_control(id, caller, input.timeout, false),
+            )
+            .await?;
             Ok((204, Value::Null))
         }
         ("POST", "sandbox", "pause") => {
             let input = pause_request(body(request.into_body(), BODY_LIMIT).await?)?;
             input.validate().map_err(validation)?;
-            sandbox_owner(api, id, caller, true).await?;
-            api.environment_service
-                .execute(Kind::Pause, id, &operation_id("pause"), json!({}), caller)
-                .await?;
+            Box::pin(sandbox_owner(api, id, caller, true)).await?;
+            Box::pin(api.environment_service.execute(
+                Kind::Pause,
+                id,
+                &operation_id("pause"),
+                json!({}),
+                caller,
+            ))
+            .await?;
             Ok((204, Value::Null))
         }
         ("POST", "sandbox", "snapshots") => {
@@ -575,32 +588,33 @@ async fn action(
                 ))
             })?;
             input.validate().map_err(validation)?;
-            sandbox_owner(api, id, caller, true).await?;
-            let value = api
-                .environment_service
-                .execute(
-                    Kind::Snapshot,
-                    id,
-                    &operation_id("snapshot"),
-                    snapshot_payload(input),
-                    caller,
-                )
-                .await?;
+            Box::pin(sandbox_owner(api, id, caller, true)).await?;
+            let value = Box::pin(api.environment_service.execute(
+                Kind::Snapshot,
+                id,
+                &operation_id("snapshot"),
+                snapshot_payload(input),
+                caller,
+            ))
+            .await?;
             Ok((
                 201,
                 json!({"snapshotID": value["snapshotId"], "names": value["names"]}),
             ))
         }
-        ("POST", "v2", "connect") => connect(api, request, id, caller).await,
-        ("POST", "sandbox", "resume") => resume(api, request, id, caller).await,
-        ("GET", "template", "") => {
-            super::template_api::detail(api, id, request.uri().query().unwrap_or(""), caller)
-                .await
-                .map(|value| (200, value))
-        }
+        ("POST", "v2", "connect") => Box::pin(connect(api, request, id, caller)).await,
+        ("POST", "sandbox", "resume") => Box::pin(resume(api, request, id, caller)).await,
+        ("GET", "template", "") => Box::pin(super::template_api::detail(
+            api,
+            id,
+            request.uri().query().unwrap_or(""),
+            caller,
+        ))
+        .await
+        .map(|value| (200, value)),
         ("DELETE", "template", "") => {
-            if !super::template_api::delete(api, id, caller).await? {
-                delete_snapshot(api, id, caller).await?;
+            if !Box::pin(super::template_api::delete(api, id, caller)).await? {
+                Box::pin(delete_snapshot(api, id, caller)).await?;
             }
             Ok((204, Value::Null))
         }

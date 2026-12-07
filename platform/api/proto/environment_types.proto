@@ -275,10 +275,21 @@ message EnvironmentRecord {
 
 message RuntimeFailure {
   ProbeFailure probe_failure = 4;
-  enum Reason { REASON_UNSPECIFIED = 0; REASON_OOM_KILLED = 1; REASON_EXITED = 2; REASON_MISSING = 3; REASON_PROBE_FAILED = 4; REASON_DEADLINE_EXCEEDED = 5; }
+  enum Reason { REASON_UNSPECIFIED = 0; REASON_OOM_KILLED = 1; REASON_EXITED = 2; REASON_MISSING = 3; REASON_PROBE_FAILED = 4; REASON_DEADLINE_EXCEEDED = 5; REASON_RUNTIME_STOPPED = 6; REASON_WORKSPACE_QUOTA_EXCEEDED = 7; }
   Reason reason = 1;
   optional int32 exit_code = 2;
   string message = 3;
+  // Set exactly when reason is REASON_WORKSPACE_QUOTA_EXCEEDED.
+  WorkspaceQuota quota = 5;
+}
+
+// External quota evidence supplied by the monitoring service that requested a
+// workspace quota termination; retained verbatim in the failure record.
+message WorkspaceQuota {
+  string host_path = 1;
+  uint64 quota_bytes = 2;
+  uint64 usage_bytes = 3;
+  uint64 sampled_at_unix_millis = 4;
 }
 
 message Runtime { string id = 1; string ip = 2; }

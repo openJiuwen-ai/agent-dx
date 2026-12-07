@@ -304,6 +304,7 @@ async fn list_filters_and_owner_authorization_run_after_bounded_read_unlock() {
         environment_directory_lock_handoff_timing: false,
         reconnect_directory_on_history_gap: false,
         seed_create_owner: true,
+        host_path_policy: Arc::new(crate::host_path_policy::HostPathPolicy::default()),
         nodes_synced: AtomicBool::new(false),
     };
     let mut reset = frame(1, 0, true);
@@ -352,10 +353,11 @@ async fn list_filters_and_owner_authorization_run_after_bounded_read_unlock() {
     assert_eq!(ids, ["environment-0800", "environment-0801"]);
     assert_eq!(page.next_after.as_deref(), Some("environment-0801"));
     let next = clients
-        .visible_environments(
+        .filtered_environments(
             &caller,
             page.next_after.as_deref(),
             NonZeroUsize::new(250).unwrap(),
+            |_| Ok(true),
         )
         .await
         .unwrap();

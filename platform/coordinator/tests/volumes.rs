@@ -19,6 +19,7 @@ fn domains() -> BTreeMap<String, StorageDomain> {
                 ("node-a".into(), "/mnt/sfs".into()),
                 ("node-b".into(), "/data/sfs".into()),
             ]),
+            base_path: None,
             tenant_paths: BTreeMap::from([("tenant".into(), "workspaces/tenant".into())]),
         },
     )])

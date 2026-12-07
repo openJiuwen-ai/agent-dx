@@ -1,0 +1,255 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "bootstrap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "images": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "coordinator": {
+          "type": "string",
+          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "apiserver": {
+          "type": "string",
+          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "ingress": {
+          "type": "string",
+          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "adx-node": {
+          "type": "string",
+          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "control": {
+          "type": "string",
+          "pattern": "^$|^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "node": {
+          "type": "string",
+          "pattern": "^$|^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "standalone",
+            "embedded",
+            "disabled"
+          ]
+        }
+      }
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "unauthenticated_tenant": {
+          "type": "string",
+          "pattern": "^$|^[^\\s/\\\\]([^/\\\\]*[^\\s/\\\\])?$"
+        }
+      }
+    },
+    "components": {
+      "type": "object"
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runtime": {
+          "type": "string"
+        },
+        "registry": {
+          "type": "string"
+        },
+        "obs": {
+          "type": "string"
+        }
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "redis_host": {
+          "type": "string"
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "const": "redis"
+          }
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "properties": {
+        "shutdown_mode": {
+          "type": "string",
+          "enum": [
+            "preserve",
+            "drain"
+          ]
+        },
+        "sfs": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "checkpoint_storage": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "node_identities": {
+      "type": "object"
+    },
+    "allowed_host_paths": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^/[^/]+(/[^/]+)*$",
+        "not": {"pattern": "(^|/)\\.{1,2}(/|$)"}
+      }
+    },
+    "sandbox_network": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "public_egress": {
+          "type": "boolean"
+        },
+        "sandbox_cidrs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "internal_cidrs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "egress_allow": {
+          "type": "array"
+        }
+      }
+    },
+    "resource_quota": {
+      "type": "object"
+    },
+    "scheduling": {
+      "type": "object"
+    },
+    "namespace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "context": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform_namespace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "deployment_component": {
+      "enum": [
+        "all",
+        "control",
+        "coordinator",
+        "apiserver",
+        "ingress",
+        "adx-node",
+        "budget",
+        "dependencies"
+      ]
+    },
+    "kubernetes_scheduling": {
+      "type": "object",
+      "properties": {
+        "node_names": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "managed_dependencies": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "redis": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "use_image_entrypoint": {
+              "type": "boolean"
+            },
+            "image": {
+              "type": "string",
+              "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime_payload_path": {
+      "type": "string",
+      "pattern": "^$|^/opt/adx/runtime/[0-9a-f]{64}\\.erofs$"
+    },
+    "sfs": {
+      "type": "object",
+      "properties": {
+        "server": {
+          "type": "string"
+        },
+        "export_path": {
+          "type": "string",
+          "pattern": "^/"
+        }
+      }
+    },
+    "storage_domains": {
+      "type": "object"
+    },
+    "checkpoint_reclaimers": {
+      "type": "array"
+    }
+  }
+}

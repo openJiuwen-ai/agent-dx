@@ -4,6 +4,9 @@ use adx_core::observation::{
     now_millis, EvidenceSource, InterruptionEvidence, InterruptionReason, OperationIntent,
 };
 
+#[cfg(test)]
+mod tests;
+
 const PENDING_RETIREMENT_PREFIX: &str = "retired-pending:";
 const RETIREMENT_SCAN_COUNT: usize = 512;
 
@@ -39,10 +42,48 @@ pub struct BusinessCounters {
     #[serde(default)]
     pub started_at_unix_millis: u64,
     pub creations: [u64; 3],
-    pub interruptions: [[u64; 7]; 4],
+    #[serde(deserialize_with = "deserialize_interruptions")]
+    pub interruptions: [[u64; InterruptionReason::ALL.len()]; 4],
     pub worker_incidents: u64,
     pub recoveries: [u64; 3],
 }
+
+fn deserialize_interruptions<'de, D>(
+    deserializer: D,
+) -> std::result::Result<[[u64; InterruptionReason::ALL.len()]; 4], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Encoded {
+        Current([[u64; InterruptionReason::ALL.len()]; 4]),
+        Legacy([[u64; 7]; 4]),
+    }
+    let legacy = match Encoded::deserialize(deserializer)? {
+        Encoded::Current(current) => return Ok(current),
+        Encoded::Legacy(legacy) => legacy,
+    };
+    // RuntimeStopped was inserted between RuntimeExit and ProbeFailed. Preserve
+    // the original persisted labels instead of shifting historical counts.
+    let reasons = [
+        InterruptionReason::Oom,
+        InterruptionReason::RuntimeExit,
+        InterruptionReason::ProbeFailed,
+        InterruptionReason::ExecutionMissing,
+        InterruptionReason::NodeUnreachable,
+        InterruptionReason::ControlUnhealthy,
+        InterruptionReason::Unknown,
+    ];
+    let mut current = [[0; InterruptionReason::ALL.len()]; 4];
+    for (row, values) in current.iter_mut().zip(legacy) {
+        for (reason, value) in reasons.into_iter().zip(values) {
+            row[reason as usize] = value;
+        }
+    }
+    Ok(current)
+}
+
 fn increment(counter: &mut u64) -> Result<()> {
     *counter = counter.checked_add(1).ok_or(Error::Conflict)?;
     Ok(())

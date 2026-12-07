@@ -1,0 +1,125 @@
+{{- $v := include "adxrun.config" . | fromYaml -}}
+{{- if has $v.deployment_component (list "all" "activator") -}}
+{{ include "adxrun.workload" (dict "root" . "config" $v "role" "activator" "objects" (list (include "adxrun.activator.deployment" . | fromYaml) (include "adxrun.activator.service" . | fromYaml))) }}
+{{- end -}}
+
+{{- define "adxrun.activator.deployment" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: activator
+  name: activator
+spec:
+  progressDeadlineSeconds: 600
+  revisionHistoryLimit: 10
+  selector:
+    matchLabels:
+      app: activator
+  strategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: activator
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: status.podIP
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: metadata.name
+        imagePullPolicy: IfNotPresent
+        name: activator
+        ports:
+        - containerPort: 8091
+          protocol: TCP
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health/live
+            port: 8091
+            scheme: HTTP
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 1
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health/ready
+            port: 8091
+            scheme: HTTP
+          initialDelaySeconds: 3
+          periodSeconds: 5
+          successThreshold: 1
+          timeoutSeconds: 1
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+        - mountPath: /secrets
+          name: credentials
+        - mountPath: /work
+          name: work
+        - mountPath: /tmp
+          name: tmp
+      dnsPolicy: ClusterFirst
+      enableServiceLinks: false
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext:
+        fsGroup: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      terminationGracePeriodSeconds: 30
+      volumes:
+      - name: credentials
+        secret:
+          defaultMode: 288
+          items:
+          - key: ca.pem
+            path: ca.pem
+          - key: redis-key
+            path: redis-key
+      - emptyDir: {}
+        name: work
+      - emptyDir: {}
+        name: tmp
+      - configMap:
+          defaultMode: 420
+        name: configuration
+{{- end -}}
+
+{{- define "adxrun.activator.service" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: activator
+spec:
+  internalTrafficPolicy: Cluster
+  ports:
+  - name: http
+    port: 8091
+    protocol: TCP
+    targetPort: 8091
+  selector:
+    app: activator
+  sessionAffinity: None
+  type: ClusterIP
+{{- end -}}

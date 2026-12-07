@@ -38,6 +38,7 @@ use crate::Node;
 use adx_core::{
     scheduling::{validate_device_assignment, NODE_HOST_UUID_LABEL},
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Result,
+    RuntimeFailureReason,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -360,21 +361,30 @@ impl DeletedReceipt {
 }
 impl StoredEnvironment {
     pub fn failed_collectable(&self, now: u64, retention_seconds: u64) -> bool {
-        self.result
-            .as_ref()
-            .is_some_and(|r| r.state == EnvironmentState::Failed && !r.restart_pending)
-            && !self.recovery.as_ref().is_some_and(|r| r.pending)
+        // A quota termination keeps its record and its name until an explicit
+        // plain delete; automatic GC must never release it.
+        self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && !r
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded)
+        }) && !self.recovery.as_ref().is_some_and(|r| r.pending)
             && self.recovery_point(now).is_none()
             && self
                 .failed_since_unix_seconds
                 .is_some_and(|since| now.saturating_sub(since) >= retention_seconds)
     }
     pub(crate) fn track_failure(&mut self, now: u64) {
-        if self
-            .result
-            .as_ref()
-            .is_some_and(|r| r.state == EnvironmentState::Failed && !r.restart_pending)
-        {
+        if self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && !r
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded)
+        }) {
             self.failed_since_unix_seconds.get_or_insert(now);
         } else {
             self.failed_since_unix_seconds = None;
@@ -394,6 +404,23 @@ impl StoredEnvironment {
         }
         (!self.invalidated && self.recovery.as_ref().is_some_and(|r| r.pending))
             || self.result.as_ref().is_none_or(|r| r.resources_held)
+    }
+    /// A quota termination that has fully settled: the record stays Failed with
+    /// its evidence, no resource or checkpoint is retained, and its node is
+    /// gone. Only this shape may be retired without the original node, because
+    /// the terminal commit already released every hold the node would clear.
+    pub fn quota_failed_retirement_settled(&self) -> bool {
+        if self.resources_held() {
+            return false;
+        }
+        self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && r.checkpoint.is_none()
+                && r.failure.as_ref().is_some_and(|failure| {
+                    failure.reason == RuntimeFailureReason::WorkspaceQuotaExceeded
+                })
+        })
     }
     pub(crate) fn effective_record(&self) -> EnvironmentRecord {
         let mut record = self.result.clone().unwrap_or_else(|| EnvironmentRecord {
@@ -647,7 +674,15 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
                 && old
                     .result
                     .as_ref()
-                    .is_none_or(|previous| previous.checkpoint != r.checkpoint)))
+                    .is_none_or(|previous| previous.checkpoint != r.checkpoint)
+                // A quota termination retires a paused record as Failed with
+                // its checkpoint hold released, unlike failures that retain
+                // the checkpoint for their restart policy.
+                && !(r.state == EnvironmentState::Failed
+                    && r.checkpoint.is_none()
+                    && r.failure.as_ref().is_some_and(
+                        |f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded,
+                    ))))
     {
         return Err(Error::Conflict);
     }
@@ -759,11 +794,10 @@ impl RedisStore {
             return Err(Error::Invalid("invalid Redis namespace or timeout".into()));
         }
         // Do not include connection strings or payloads in errors (may contain secrets).
-        let info = redis::IntoConnectionInfo::into_connection_info(url)
-            .map_err(|_| Error::Invalid("invalid Redis endpoint".into()))?;
-        let settings = info.tcp_settings().clone().set_nodelay(true);
-        let client = redis::Client::open(info.set_tcp_settings(settings))
-            .map_err(|_| Error::Invalid("invalid Redis endpoint".into()))?;
+        // redis_client() supplies TLS/mTLS settings and maps third-party errors
+        // to fixed text, so its message is safe to surface.
+        let client = adx_discovery::redis_client(url)
+            .map_err(|error| Error::Invalid(format!("invalid Redis endpoint: {error}")))?;
         let (committed_changes, _) = broadcast::channel(1024);
         let store = Self {
             connection: Arc::new(Connection {
@@ -885,6 +919,18 @@ impl RedisStore {
         counters: Option<&CounterUpdate>,
         checks: &[(String, Option<String>)],
     ) -> Result<bool> {
+        self.object_cas_checked_with_cleanup(header, field, counters, checks, None)
+            .await
+    }
+
+    async fn object_cas_checked_with_cleanup(
+        &self,
+        header: &Header,
+        field: Option<(&str, Option<&str>, String)>,
+        counters: Option<&CounterUpdate>,
+        checks: &[(String, Option<String>)],
+        cleanup: Option<&adx_core::CheckpointCleanup>,
+    ) -> Result<bool> {
         let (name, old, next) = field.ok_or(Error::Conflict)?;
         let values = Self::publication_values([(name, Some(next.as_str()))])?;
         let facts = if checks.is_empty()
@@ -975,9 +1021,10 @@ impl RedisStore {
             if facts[1] ~= '' then redis.call('HSET',KEYS[3],facts[1],facts[3]) end
             if ARGV[5] ~= '' then redis.call('HSET',KEYS[1],'node-session:' .. string.sub(ARGV[2],6),ARGV[5]) end
             if ARGV[6] ~= '' then redis.call('HINCRBY',KEYS[1],ARGV[6],1) end
-            for i=11,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
+            for i=11,#ARGV-2,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
+            if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[4],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
-        "#).arg(3).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key))
+        "#).arg(4).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key)).arg(format!("{}:checkpoint-cleanups", self.key))
             .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(counter_to_advance)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
             .arg(guarded_header.as_ref().map(|pair| pair.0.as_str()).unwrap_or(""))
@@ -986,6 +1033,14 @@ impl RedisStore {
         for artifact in references.into_iter().filter(|a| a.storage != "local") {
             cmd.arg(artifacts::artifact_key(&artifact))
                 .arg(encode(&artifact)?);
+        }
+        match cleanup {
+            Some(task) => {
+                cmd.arg(task.id()).arg(encode(task)?);
+            }
+            None => {
+                cmd.arg("").arg("");
+            }
         }
         let mut write = self
             .publication_prepare(header.epoch, vec![name.into()])
@@ -2537,14 +2592,25 @@ impl Session {
             } else {
                 None
             };
+            // A quota-terminated Paused record is retained as Failed, but its
+            // old checkpoint/snapshot/execution artifacts are dead. Enqueue
+            // them with the same atomic commit that clears the references so a
+            // crash cannot leave an untracked local object behind.
+            let quota_failed_retirement = result.state == EnvironmentState::Failed
+                && result.failure.as_ref().is_some_and(|failure| {
+                    failure.reason == RuntimeFailureReason::WorkspaceQuotaExceeded
+                })
+                && result.checkpoint.is_none()
+                && result.snapshot_source.is_none();
             // Keep artifact exclusion through retirement, including Redis
             // cancellation: a stale cleanup scan must not race a new reference.
-            let prepared_cleanup = if result.state == EnvironmentState::Deleted {
-                self.prepare_checkpoint_cleanup(&stored_environment, &result, cleanup_artifacts)
-                    .await?
-            } else {
-                None
-            };
+            let prepared_cleanup =
+                if result.state == EnvironmentState::Deleted || quota_failed_retirement {
+                    self.prepare_checkpoint_cleanup(&stored_environment, &result, cleanup_artifacts)
+                        .await?
+                } else {
+                    None
+                };
             let cleanup = prepared_cleanup.as_ref().map(|(task, _guards)| task);
             if cleanup.is_some() && catalog.is_none() {
                 header.advance()?;
@@ -2594,12 +2660,14 @@ impl Session {
                     )
                     .await
             } else {
-                self.assignment_cas(
+                self.assignment_cas_checked_with_cleanup(
                     &header,
                     Some(environment_value),
                     &stored_environment,
                     catalog.as_ref(),
                     Some(&counters),
+                    &[],
+                    cleanup,
                 )
                 .await
             };

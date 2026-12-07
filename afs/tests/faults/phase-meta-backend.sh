@@ -19,7 +19,7 @@ meta_up() { "$BIN/afs-meta" --config "$1" >>"$OUT/$2.log" 2>&1 & echo $! > "$ROO
 node_up() { kill -0 "$(cat node.pid)" 2>/dev/null && return 0; fusermount3 -u -z "$F" 2>/dev/null; "$BIN/afs-node" --config node.toml >>"$OUT/node.log" 2>&1 & echo $! > node.pid; for _ in $(seq 1 240); do findmnt -n "$F" >/dev/null 2>&1 && { echo "    (node restarted)"; return 0; }; sleep 0.25; done; echo "node not mounted"; return 1; }
 wait_ok() { for _ in $(seq 1 ${2:-120}); do timeout 10 bash -c "$1" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 started() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
-listening() { ss -ltn 2>/dev/null | grep -q "127.0.0.1:$1 "; }
+listening() { ip netns exec "$META_NS" ss -ltn 2>/dev/null | grep -q "$META_IP:$1 "; }
 # kill_checked LABEL PID PORT [TARGET]: SIGKILL TARGET (default PID) and report whether PID, as identified
 # by its start time, is gone and PORT closed.
 kill_checked() {
@@ -98,7 +98,7 @@ case "${META_BACKEND:-}" in
   # Redis rewrites its process title but runs in its --dir; etcd keeps --data-dir on its command line.
   redis) bport=6380; bready() { "$REDIS_CLI" -p 6380 ping 2>/dev/null | grep -q PONG; }
          bdir() { [ "$(readlink "/proc/$1/cwd")" = "$ROOT/backend" ]; };;
-  etcd) bport=2389; bready() { curl -fsS http://127.0.0.1:2389/health 2>/dev/null | grep -q '"health":"true"'; }
+  etcd) bport=2389; bready() { curl -fsS --cacert "$ROOT/tls/ca.pem" --cert "$ROOT/tls/meta.pem" --key "$ROOT/tls/meta.key" "https://$BRIDGE_IP:2389/health" 2>/dev/null | grep -q '"health":"true"'; }
         bdir() { tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | grep -qxF -- "$ROOT/backend/etcd"; };;
   *) bport=0; bready() { return 1; }; bdir() { return 1; };;
 esac

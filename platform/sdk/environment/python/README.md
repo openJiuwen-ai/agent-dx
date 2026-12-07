@@ -56,7 +56,7 @@ contains an `EnvironmentFailure(reason="OomKilled", exit_code=..., message=...)`
 after the terminal state is committed. A failed direct invocation can raise
 `EnvironmentError` with `code="ENVIRONMENT_OOM"`, `retry="never"`, `outcome="terminal"`
 and `failure` details. A committed Failed record with another structured reason
-raises `ENVIRONMENT_FAILED` with the same terminal contract. These exceptions
+raises `ENVIRONMENT_FAILED` with the same terminal contract. A backend that stops before reporting the workload status yields `failure.reason="RuntimeStopped"` and preserves the backend code. These exceptions
 retain `request_id`, `operation_id`, `environment_id` and `first_error` (the first
 transport failure). An unavailable route known not to have accepted the operation
 raises `ENVIRONMENT_UNAVAILABLE` / `same_operation` / `not_started`. Otherwise,
@@ -654,11 +654,11 @@ A fast PTY child may finish before the initial resize. The SDK drains queued
 terminal frames when that resize encounters an already closed connection; a
 closed connection without terminal status still raises `PtyError`.
 
-`token` and `ADX_TOKEN` are optional: transports send the Key when present and
-omit ADX credentials otherwise; the server enforces authentication. A trusted
-single-tenant server accepts either form with
-`ConnectionConfig(server_address="adx.internal:8080", use_tls=False)`;
-see [deployment configuration](../../../../docs/deployment/no-tls.md).
+`get_port_auth_headers()` returns headers built from the configured token. The
+caller chooses whether to attach them according to the port-forwarding policy;
+optional port authentication refers to that policy. WSS reverse tunnels also use
+the configured token. `token_provider` refreshes credentials for pooled HTTP
+requests, command watch connections, and explicitly configured PTY sessions.
 
 ## Build and test
 
@@ -1005,6 +1005,16 @@ reconnect the watch for the same command, without starting it again. The SDK
 uses a 30-second continuous-outage budget; an Ingress WebSocket handshake alone
 does not reset it. Receipt of an actual PENDING/RUNNING or terminal command state
 resets the budget. Authorization and permanent subscription errors fail directly.
+When that transport budget expires, the SDK wakes every waiting command to read
+its HTTP registry state instead of failing the waits. Periodic reads keep their
+existing ten-second interval and caller deadline; the next wait interval can
+reconnect the shared watch. A watch outage never resubmits or kills the command,
+and HTTP registry errors retain their normal retry and failure semantics.
+
+Subscriptions on the shared watch initialize independently. A stalled environment
+handshake does not delay other environments' subscriptions or state notifications
+on that connection. Unsubscribing cancels pending initialization, and disconnecting
+releases the connection's pending and active subscriptions.
 
 
 ### Placement
@@ -1142,3 +1152,11 @@ stored Environment specification. Unmarked mounts and other runtimes are unchang
 Source observation failure or an unresolved autofs mount fails creation/restore;
 the node and sandboxd must share the same source-path mount view. Existing snapshots
 retain their captured options and must be checked before changing their mount policy.
+
+### Filesystem and command capacity errors
+
+A direct filesystem failure exposes `EnvironmentHTTPError.code` and `filesystem`. HTTP 507 carries `FILESYSTEM_NO_SPACE` or `FILESYSTEM_QUOTA_EXCEEDED` with the reported errno and operation. ENOSPC may include sampled available bytes and inodes. A failed upload may have written part of its destination. Resumable uploads honor a terminal error and restart reads at the server's confirmed offset after a lost response. A full command registry reports its request, environment and command IDs, HTTP 429, and the service's retry and outcome fields on `ResourceExhausted`.
+
+Resumable uploads require a nonnegative integer offset in each status reply and chunk acknowledgement. If the value is missing, malformed or outside the attempted byte range, the SDK stops before commit with `INVALID_UPLOAD_RESPONSE` and exposes the upload ID as `operation_id`. Other command-start service errors retain their HTTP status and code, including rate limiting and service unavailability.
+
+Create failures can include `EnvironmentHTTPError.stage`. Scheduling diagnostics in `scheduling_failure["compatibleResources"]` include the count of workers that fit the whole request at total capacity after non-scalar placement filtering.

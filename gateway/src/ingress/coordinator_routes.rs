@@ -414,6 +414,8 @@ pub struct ControlConfig {
     #[serde(default)]
     pub unauthenticated_tenant: Option<String>,
     pub redis_url: String,
+    #[serde(default)]
+    pub redis_password_env: Option<String>,
     pub namespace: String,
     pub tls: TlsFiles,
     pub rpc_timeout_seconds: u64,
@@ -447,8 +449,10 @@ impl CoordinatorConnection {
         }
         let (_, tls, _) = c.tls.load_rpc(adx_protocol::auth::Principal::Ingress)?;
         let timeout = Duration::from_secs(c.rpc_timeout_seconds);
+        let redis_url =
+            adx_core::redis_url::resolve(&c.redis_url, c.redis_password_env.as_deref())?;
         Ok(Self {
-            discovery: RedisDiscovery::new(&c.redis_url, &c.namespace, timeout)?,
+            discovery: RedisDiscovery::new(&redis_url, &c.namespace, timeout)?,
             tls,
             channel: RwLock::new(None),
             timeout,
@@ -754,5 +758,47 @@ impl CredentialVerifier for CoordinatorConnection {
             },
         );
         Ok(identity)
+    }
+}
+
+#[cfg(test)]
+mod control_config_tests {
+    use super::ControlConfig;
+
+    #[test]
+    fn control_config_supports_optional_redis_password_env() {
+        let with_env: ControlConfig = serde_json::from_str(
+            r#"{
+                "redis_url": "redis://redis:6379/0",
+                "redis_password_env": "ADX_CONTROL_TEST_REDIS_PASS",
+                "namespace": "test",
+                "tls": {
+                    "ca": "/secrets/ca.pem",
+                    "certificate": "/secrets/ingress.pem",
+                    "private_key": "/secrets/ingress.key",
+                    "server_name": "adx.internal",
+                    "peers": {"coordinator": "/secrets/coordinator.der"}
+                },
+                "rpc_timeout_seconds": 10,
+                "refresh_seconds": 2,
+                "auth_cache_seconds": 10,
+                "auth_cache_entries": 100
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_env.redis_password_env.as_deref(),
+            Some("ADX_CONTROL_TEST_REDIS_PASS")
+        );
+        let resolved = adx_core::redis_url::resolve_with(
+            &with_env.redis_url,
+            with_env.redis_password_env.as_deref(),
+            |name| {
+                assert_eq!(name, "ADX_CONTROL_TEST_REDIS_PASS");
+                Ok("s@cr#et".to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, "redis://:s%40cr%23et@redis:6379/0");
     }
 }

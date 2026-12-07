@@ -1,0 +1,4 @@
+# Replace this with an image containing adx-activator and adx-run-ingress.
+# Install in the same namespace as the Core release with its default connection settings.
+images:
+  run: example.invalid/adx-run:v1

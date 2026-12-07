@@ -12,7 +12,14 @@ use thiserror::Error;
 pub const INGRESS_ETCD_ENDPOINTS_ENV: &str = "ADX_DATA_PLANE_INGRESS_ETCD_ENDPOINTS";
 const CONTROL_PLANE_ADDRESS_ENV: &str = "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS";
 const CONTROL_PLANE_CA_FILE_ENV: &str = "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_CA_FILE";
-pub const DEFAULT_CONTROL_PLANE_ROUTES: &str = "exact:/,exact:/healthz,prefix:/terminal,prefix:/api/instances,prefix:/api/admin/v1/keys,prefix:/api/jobs,prefix:/api/environment,prefix:/functions,prefix:/api-docs,prefix:/admin/v1/functions,prefix:/serverless/v1/functions,prefix:/serverless/v1/stream,prefix:/serverless/v1/componentshealth,prefix:/serverless/v1/posix,prefix:/frontend/v1/instance,prefix:/datasystem/v1,prefix:/serverless/v2,prefix:/app/v1,prefix:/client/v1/lease,prefix:/invocations,prefix:/global-scheduler";
+pub const DEFAULT_CONTROL_PLANE_ROUTES: &str = "exact:/,exact:/healthz,prefix:/terminal,prefix:/api/instances,prefix:/api/admin,prefix:/api/jobs,prefix:/api/environment,prefix:/functions,prefix:/api-docs,prefix:/admin/v1/functions,prefix:/serverless/v1/functions,prefix:/serverless/v1/stream,prefix:/serverless/v1/componentshealth,prefix:/serverless/v1/posix,prefix:/frontend/v1/instance,prefix:/datasystem/v1,prefix:/serverless/v2,prefix:/app/v1,prefix:/client/v1/lease,prefix:/invocations,prefix:/global-scheduler";
+
+/// Host-side Ingress/Relay listeners default to loopback. Deployments that
+/// need cross-node or sandbox-network reachability must set the corresponding
+/// `ADX_DATA_PLANE_*_BIND` explicitly to the node IP or bridge IP.
+pub const DEFAULT_INGRESS_TLS_BIND: &str = "127.0.0.1:8443";
+pub const DEFAULT_INGRESS_PLAIN_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_RELAY_BIND: &str = "127.0.0.1:8443";
 
 /// Strongly typed process configuration for the Ingress.
 ///
@@ -160,7 +167,7 @@ impl std::str::FromStr for WsDrainMode {
 
 impl RelayConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let bind = parse_env("ADX_DATA_PLANE_RELAY_BIND", "0.0.0.0:8443")?;
+        let bind = parse_env("ADX_DATA_PLANE_RELAY_BIND", DEFAULT_RELAY_BIND)?;
         let advertise_address =
             env::var("ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS").unwrap_or_default();
         let health_bind = parse_env("ADX_DATA_PLANE_RELAY_HEALTH_BIND", "127.0.0.1:18443")?;
@@ -237,8 +244,11 @@ impl RelayConfig {
 impl IngressConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         let etcd_endpoints = Vec::new();
-        let tls_bind = parse_env("ADX_DATA_PLANE_INGRESS_TLS_BIND", "0.0.0.0:8443")?;
-        let plain_bind = parse_env("ADX_DATA_PLANE_INGRESS_PLAIN_BIND", "0.0.0.0:8080")?;
+        let tls_bind = parse_env("ADX_DATA_PLANE_INGRESS_TLS_BIND", DEFAULT_INGRESS_TLS_BIND)?;
+        let plain_bind = parse_env(
+            "ADX_DATA_PLANE_INGRESS_PLAIN_BIND",
+            DEFAULT_INGRESS_PLAIN_BIND,
+        )?;
         let health_bind = parse_env("ADX_DATA_PLANE_INGRESS_HEALTH_BIND", "127.0.0.1:18080")?;
         let tls_cert = env::var("ADX_DATA_PLANE_INGRESS_TLS_CERT").unwrap_or_default();
         let tls_key = env::var("ADX_DATA_PLANE_INGRESS_TLS_KEY").unwrap_or_default();
@@ -574,7 +584,10 @@ impl IngressConfig {
                     .add(certificate)
                     .map_err(|error| ConfigError::Invalid(format!("add node TLS CA: {error}")))?;
             }
-            let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+            let builder = rustls::ClientConfig::builder_with_protocol_versions(
+                adx_transport::tls::tls_protocol_versions(),
+            )
+            .with_root_certificates(roots);
             let mut cert_reader =
                 BufReader::new(File::open(&self.node_tls_client_cert).map_err(|error| {
                     ConfigError::Invalid(format!("open Relay TLS client certificate: {error}"))
@@ -607,8 +620,13 @@ impl IngressConfig {
             connections_per_node: self.connections_per_node,
             max_connections_per_node: self.max_connections_per_node,
             tls_config,
+            // `auto` derives the SNI from each target node address so a fleet
+            // addressed by node IP validates per-node IP SANs.
             tls_server_name: (self.node_security_mode == IngressNodeSecurityMode::Mtls)
-                .then(|| self.node_tls_server_name.clone()),
+                .then(|| self.node_tls_server_name.clone())
+                .filter(|name| {
+                    !name.trim().is_empty() && !adx_transport::tls::is_auto_server_name(name)
+                }),
             ..Default::default()
         })
     }
@@ -920,6 +938,23 @@ mod tests {
         assert_eq!(
             IngressConfig::parse_etcd_endpoints(" , ").unwrap_err(),
             ConfigError::EmptyEtcdEndpoints
+        );
+    }
+
+    #[test]
+    fn agent_side_listener_defaults_are_loopback() {
+        // Host-side Ingress/Relay listeners must not default to a wildcard.
+        assert_eq!(
+            DEFAULT_INGRESS_TLS_BIND.parse::<SocketAddr>().unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 8443))
+        );
+        assert_eq!(
+            DEFAULT_INGRESS_PLAIN_BIND.parse::<SocketAddr>().unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 8080))
+        );
+        assert_eq!(
+            DEFAULT_RELAY_BIND.parse::<SocketAddr>().unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 8443))
         );
     }
 

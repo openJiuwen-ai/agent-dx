@@ -349,12 +349,7 @@ struct AllowOwnerTestPeer;
 
 #[cfg(feature = "ownerfs")]
 impl PeerAuthenticator for AllowOwnerTestPeer {
-    fn authenticate(
-        &self,
-        _: &MetadataMap,
-        _: Option<SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok("node-b".into())
     }
 }
@@ -730,12 +725,7 @@ async fn spawn_grpc_server() -> (tempfile::TempDir, String, tokio::task::JoinHan
 struct AllowDfsTestPeer;
 #[cfg(feature = "dfs")]
 impl PeerAuthenticator for AllowDfsTestPeer {
-    fn authenticate(
-        &self,
-        _: &MetadataMap,
-        _: Option<SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok("reader".into())
     }
 }
@@ -911,12 +901,7 @@ async fn dfs_replica_grpc_stream_durable_retry_and_malformed_body() {
 struct FixtureReplicaPeer(String);
 #[cfg(feature = "dfs")]
 impl PeerAuthenticator for FixtureReplicaPeer {
-    fn authenticate(
-        &self,
-        _: &MetadataMap,
-        _: Option<SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok(self.0.clone())
     }
 }

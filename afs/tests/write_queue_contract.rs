@@ -9,7 +9,11 @@ fn front_write_queue_default_and_cli_override_preserve_back_end_limits() {
     assert_eq!(json["dfs_write_queue_bytes"], 2147483648_u64);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("node.toml");
-    std::fs::write(&path, "fs='dfs'\ndfs_write_queue_bytes=67108864\n").unwrap();
+    std::fs::write(
+        &path,
+        "auth_mode='plain'\nfs='dfs'\ndfs_write_queue_bytes=67108864\n",
+    )
+    .unwrap();
     let file_only = Config::resolve(
         Role::Node,
         Cli::parse_from(["afs-node", "--config", path.to_str().unwrap()]),

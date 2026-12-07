@@ -17,6 +17,23 @@ enum ResumeMutation {
     },
 }
 
+/// The failure record rides in the status details so callers can classify the
+/// rejection as a quota termination without a follow-up read.
+fn recovery_blocked_status(record: &EnvironmentRecord) -> Status {
+    let failure = record
+        .failure
+        .clone()
+        .expect("quota-terminated record carries failure");
+    match serde_json::to_vec(&failure) {
+        Ok(details) => Status::with_details(
+            tonic::Code::FailedPrecondition,
+            "environment recovery is blocked by a WorkspaceQuotaExceeded termination",
+            details.into(),
+        ),
+        Err(_) => Status::internal("quota termination encoding failed"),
+    }
+}
+
 impl CoordinatorRpc {
     async fn resume_mutation(
         &self,
@@ -75,6 +92,20 @@ impl CoordinatorRpc {
                     }
                 ) {
                     tenant(caller.as_ref(), &before.spec.tenant_id)?;
+                }
+                // A quota termination holds the record Failed until an explicit
+                // plain delete; recovery must answer as a terminal rejection
+                // instead of re-admitting the record and queueing behind the
+                // planner. The check lives here so every resume entry point,
+                // including background recovery, shares it.
+                if let Some(record) = before.result.as_ref() {
+                    if record.state == EnvironmentState::Failed
+                        && record.failure.as_ref().is_some_and(|failure| {
+                            failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded
+                        })
+                    {
+                        return Err(recovery_blocked_status(record));
+                    }
                 }
                 if let ResumeMutation::Reject {
                     assignment,
@@ -177,8 +208,13 @@ impl CoordinatorRpc {
 
     pub(super) async fn retire_dormant(
         &self,
-        request: pb::GetEnvironmentRequest,
+        request: pb::RetireDormantRequest,
     ) -> std::result::Result<pb::EnvironmentResult, Status> {
+        let termination = request
+            .termination
+            .map(TryInto::try_into)
+            .transpose()
+            .map_err(status)?;
         let mut state = self.0.state.lock().await;
         state.recover_authoritative_state().await.map_err(status)?;
         let stored = state
@@ -187,13 +223,21 @@ impl CoordinatorRpc {
             .await
             .map_err(status)?;
         tenant(request.caller.as_ref(), &stored.spec.tenant_id)?;
+        // Reject an ineligible retirement before closing the global gate.
+        // Closing it clears the node session authority irreversibly, and this
+        // refusal is the expected outcome for a live node's record or a
+        // non-dormant state, which changes no state at all. The durable CAS in
+        // the session still decides once the gate is closed.
+        if !Session::retirable(&stored) {
+            return Err(status(Error::Conflict));
+        }
         state.set_recovery(true);
         // A lost retirement reply must not requeue the removed durable record
         // as an in-memory creation that has not reached Redis yet.
         state.specs.remove(&request.environment_id);
-        let deleted = state
+        let retired = state
             .session
-            .retire_dormant(&stored)
+            .retire_dormant(&stored, termination)
             .await
             .map_err(status)?;
         if let Some(snapshot) = &stored.spec.snapshot_id {
@@ -222,7 +266,7 @@ impl CoordinatorRpc {
         self.0.changed.notify_waiters();
         Ok(pb::EnvironmentResult {
             newly_created: false,
-            record: Some(deleted.try_into().map_err(status)?),
+            record: Some(retired.try_into().map_err(status)?),
             durability: pb::Durability::Published as i32,
             ..Default::default()
         })
@@ -248,7 +292,7 @@ impl CoordinatorRpc {
         for stored in candidates {
             state.set_recovery(true);
             state.specs.remove(&stored.spec.id);
-            match state.session.retire_dormant(&stored).await {
+            match state.session.retire_dormant(&stored, None).await {
                 Ok(_) => {
                     if let Some(snapshot) = &stored.spec.snapshot_id {
                         state

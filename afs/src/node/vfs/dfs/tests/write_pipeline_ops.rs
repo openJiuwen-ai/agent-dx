@@ -576,15 +576,21 @@ fn p2_w2_unknown_request_keeps_original_identity_and_body_until_exact_retry() {
         "a real frozen read holder must keep its allocation live after publish"
     );
     drop(owner);
+    // The pipeline can release the last frozen-body allocation on a worker
+    // thread. Wait for the budget change before asserting the final state;
+    // a direct snapshot races with that release under CI load.
+    let pipeline = fs.write_resources.pipeline.as_ref().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut budget = pipeline.budget.snapshot();
+    while budget.live_bytes != 0 && Instant::now() < deadline {
+        budget = pipeline.budget.wait_for_change(
+            budget.epoch,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
     assert_eq!(
-        fs.write_resources
-            .pipeline
-            .as_ref()
-            .unwrap()
-            .budget
-            .snapshot()
-            .live_bytes,
-        0
+        budget.live_bytes, 0,
+        "dropped frozen read holder did not release its allocation"
     );
     fs.release(&context(), file.handle).unwrap();
 }
@@ -1047,7 +1053,20 @@ fn p2_w2_upload_error_is_owned_by_its_inode_while_drain_still_aggregates() {
         assert_eq!(commits[0].chunk_receipts[0].chunk, chunk);
     }
     drop(upload);
-    assert_eq!(pipeline.budget.snapshot().live_bytes, 0);
+    // The worker can still hold its last upload Arc after handing its result
+    // to fsync. Wait for allocation retirement before asserting the final budget.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut budget = pipeline.budget.snapshot();
+    while budget.live_bytes != 0 && Instant::now() < deadline {
+        budget = pipeline.budget.wait_for_change(
+            budget.epoch,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
+    assert_eq!(
+        budget.live_bytes, 0,
+        "published upload body was not released"
+    );
     assert!(pipeline.budget.snapshot().live_peak_bytes <= 16 * 1024 * 1024);
     // B has its own unpublished tail. Drain must publish B successfully,
     // but retain A's error even if B's preparation would harvest that task.

@@ -1797,7 +1797,7 @@ def test_reverse_tunnel_url_uses_gateway_tunnel_alias():
         f"tunnel URL should use gateway /tunnel alias, got {seen['url']}",
     )
     _check("8765" not in seen["url"], f"tunnel URL leaked control port: {seen['url']}")
-    _check(seen["token"] == "test-token", "plaintext tunnel should carry the provided token")
+    _check(seen["token"] is None, "HTTPS control credentials must stay off the plaintext tunnel")
     _check(
         seen["create_ports"] is None,
         f"SDK should not request EXECD/tunnel control ports, got {seen['create_ports']}",
@@ -1894,7 +1894,7 @@ def test_reverse_tunnel_uses_frontend_returned_tunnel_metadata():
         seen["create_tunnel"] == {"enabled": True, "proxyPort": 9876},
         f"declarative tunnel mismatch: {seen['create_tunnel']}",
     )
-    _check(seen["token"] == "test-token", "plaintext tunnel should carry the provided token")
+    _check(seen["token"] is None, "HTTPS control credentials must stay off the plaintext tunnel")
     print("ok: reverse tunnel uses frontend-returned metadata")
 
 

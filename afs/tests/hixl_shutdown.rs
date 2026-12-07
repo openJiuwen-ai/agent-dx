@@ -5,7 +5,7 @@
 
 use std::{
     fs,
-    net::TcpListener,
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
@@ -40,14 +40,10 @@ fn run(mode: &str, expected: Option<i32>) {
         .tempdir()
         .unwrap();
     let root = tmp.path();
-    prepare_mock(root);
-    let [meta_grpc, meta_rest, node_grpc, node_rest] = {
-        let listeners: [TcpListener; 4] =
-            std::array::from_fn(|_| TcpListener::bind("127.0.0.1:0").unwrap());
-        listeners
-            .each_ref()
-            .map(|listener| listener.local_addr().unwrap())
-    };
+    let peer_ip = host_ipv4();
+    let node_id = format!("node-{}", peer_ip.to_string().replace('.', "-"));
+    prepare_mock(root, &node_id);
+    let [meta_grpc, meta_rest, node_grpc, node_rest] = free_addresses(peer_ip);
     let mut meta = spawn(
         root,
         "meta",
@@ -56,6 +52,8 @@ fn run(mode: &str, expected: Option<i32>) {
             "grpc_listen = '{meta_grpc}'\nrest_listen = '{meta_rest}'\n\
              meta_store = 'local-file'\n"
         ),
+        &node_id,
+        peer_ip,
         None,
     );
     wait_for_log(root, "meta", "meta.ready", &mut meta.0);
@@ -69,6 +67,8 @@ fn run(mode: &str, expected: Option<i32>) {
              data_mode = 'hixl'\n",
             root.display()
         ),
+        &node_id,
+        peer_ip,
         Some(mode),
     );
     wait_for_log(root, "node-a", "node.ready", &mut node.0);
@@ -117,7 +117,24 @@ fn run(mode: &str, expected: Option<i32>) {
     }
 }
 
-fn prepare_mock(root: &Path) {
+fn free_addresses(ip: Ipv4Addr) -> [SocketAddr; 4] {
+    let listeners: [TcpListener; 4] = std::array::from_fn(|_| TcpListener::bind((ip, 0)).unwrap());
+    listeners.map(|listener| listener.local_addr().unwrap())
+}
+
+fn host_ipv4() -> Ipv4Addr {
+    let output = Command::new("hostname").arg("-I").output().unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter_map(|value| value.parse::<IpAddr>().ok())
+        .find_map(|ip| match ip {
+            IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+            _ => None,
+        })
+        .expect("HIXL shutdown test requires a non-loopback IPv4 address")
+}
+
+fn prepare_mock(root: &Path, node_id: &str) {
     let afs = Path::new(env!("CARGO_MANIFEST_DIR"));
     let sdk = std::path::PathBuf::from(
         std::env::var_os("ADX_CANN_PATH")
@@ -146,29 +163,44 @@ fn prepare_mock(root: &Path) {
     let tls = Command::new("bash")
         .arg(afs.join("../build/config/examples/afs/prepare-local-tls.sh"))
         .arg(root.join("tls"))
+        .args(["--node-id", node_id])
         .status()
         .unwrap();
     assert!(tls.success());
 }
 
-fn spawn(root: &Path, role: &str, bin: &str, extra: &str, mode: Option<&str>) -> Reaped {
+fn spawn(
+    root: &Path,
+    role: &str,
+    bin: &str,
+    extra: &str,
+    node_id: &str,
+    peer_ip: Ipv4Addr,
+    mode: Option<&str>,
+) -> Reaped {
     let config = root.join(format!("{role}.toml"));
     fs::write(
         &config,
         format!(
-            "id = '{role}'\nfs = 'ownerfs'\ndata_dir = '{0}/{role}'\n\
+            "id = '{1}'\nfs = 'ownerfs'\ndata_dir = '{0}/{role}'\n\
+             auth_mode = 'mtls'\n\
+             tls_encryption_enabled = true\n\
+             cluster_nodes = ['{2}']\n\
              tls_ca_certificate = '{0}/tls/ca.pem'\n\
-             tls_identity_certificate = '{0}/tls/{role}.pem'\n\
-             tls_identity_private_key = '{0}/tls/{role}-key.pem'\n\
-             tls_server_name = 'afs-cluster'\n{extra}\n\
-             [trusted_node_certs]\nnode-a = '{0}/tls/node-a.pem'\n{1}",
+             tls_identity_certificate = '{0}/tls/{1}.pem'\n\
+             tls_identity_private_key = '{0}/tls/{1}-key.pem'\n{extra}\n{3}",
             root.display(),
+            node_id,
+            peer_ip,
             if mode.is_some() {
                 // This test exercises shutdown ordering, not deployment-sized pools.
-                "[hixl]\nengine_id = '127.0.0.1:31000'\ntrusted_peers = ['node-a']\n\
-                 receive_slots = 8\nexport_slots_per_session = 8\nownerfs_sessions_per_home = 1\n"
+                format!(
+                    "[hixl]\ntrusted_peers = ['{node_id}']\n\
+                 receive_slots = 8\nexport_slots_per_session = 8\nownerfs_sessions_per_home = 1\n\
+                 [[hixl.devices]]\ndevice_id = 0\nengine_id = '127.0.0.1:31000'\n"
+                )
             } else {
-                ""
+                String::new()
             },
         ),
     )

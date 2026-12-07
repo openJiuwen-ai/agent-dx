@@ -215,17 +215,13 @@ class _SharedHTTPClientLease:
     def _request_headers(self, url: str, headers: Mapping[str, str] | None) -> httpx.Headers:
         request_headers = httpx.Headers(headers)
         token = self._token() if callable(self._token) else self._token
-        if not isinstance(token, str):
-            raise ValueError("token provider must return a string")
+        if not isinstance(token, str) or not token.strip():
+            raise ValueError("token provider must return a non-empty string")
         token = token.strip()
         # Keep the legacy Frontend contract alongside Ingress bearer authentication.
-        request_headers.pop("X-Auth", None)
+        request_headers["X-Auth"] = token
         if urlsplit(url).path.startswith("/direct/"):
-            request_headers.pop("Authorization", None)
-        if token:
-            request_headers["X-Auth"] = token
-            if urlsplit(url).path.startswith("/direct/"):
-                request_headers["Authorization"] = f"Bearer {token}"
+            request_headers["Authorization"] = f"Bearer {token}"
         return request_headers
 
 

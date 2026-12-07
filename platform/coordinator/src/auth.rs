@@ -80,10 +80,7 @@ impl CredentialMetadata {
 }
 impl Credential {
     pub fn validate(&self) -> Result<()> {
-        if self.tenant_id.trim().is_empty()
-            || self.tenant_id.len() > 256
-            || self.tenant_id.chars().any(char::is_control)
-        {
+        if !adx_core::is_valid_tenant_id(&self.tenant_id) {
             return Err(Error::Invalid("credential tenant required".into()));
         }
         if let Some(metadata) = &self.metadata {
@@ -158,10 +155,12 @@ impl pb::auth_service_server::AuthService for AuthRpc {
         &self,
         request: Request<pb::VerifyApiKeyRequest>,
     ) -> std::result::Result<Response<pb::VerifyApiKeyResponse>, Status> {
-        if !matches!(
-            self.peers.authenticate(&request)?,
-            Principal::ApiServer | Principal::Ingress
-        ) {
+        // Node-level peers intentionally represent the whole node; per the
+        // design there is no per-component authorization matrix, so a
+        // trusted node certificate may use the API Server/Ingress endpoints.
+        let principal = self.peers.authenticate(&request)?;
+        if !(principal.satisfies(&Principal::ApiServer) || principal.satisfies(&Principal::Ingress))
+        {
             return Err(Status::permission_denied(
                 "trusted ingress identity required",
             ));
@@ -196,7 +195,11 @@ impl AuthRpc {
         request: &Request<T>,
         caller: Option<&pb::CallerContext>,
     ) -> std::result::Result<(), Status> {
-        if self.peers.authenticate(request)? != Principal::ApiServer {
+        if !self
+            .peers
+            .authenticate(request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("Frontend identity required"));
         }
         if !caller.is_some_and(|c| c.administrator && !c.tenant_id.trim().is_empty()) {
@@ -381,5 +384,39 @@ mod tests {
         assert!(metadata("adx_").validate().is_ok());
         assert!(metadata("e2b_").validate().is_ok());
         assert!(metadata("custom_").validate().is_err());
+    }
+
+    #[test]
+    fn credential_validate_matches_shared_tenant_id_contract() {
+        let cred = |tenant: &str| super::Credential {
+            tenant_id: tenant.into(),
+            administrator: false,
+            expires_at_unix_seconds: 0,
+            metadata: None,
+        };
+        let max_len = "a".repeat(adx_core::MAX_TENANT_ID_BYTES);
+        for valid in ["org:team", "team@example.com", max_len.as_str()] {
+            assert!(
+                cred(valid).validate().is_ok(),
+                "expected valid tenant {valid}"
+            );
+        }
+        let over_len = "a".repeat(adx_core::MAX_TENANT_ID_BYTES + 1);
+        for invalid in [
+            "",
+            " team",
+            "team ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "team\nid",
+            over_len.as_str(),
+        ] {
+            assert!(
+                cred(invalid).validate().is_err(),
+                "expected invalid tenant {invalid:?}"
+            );
+        }
     }
 }
