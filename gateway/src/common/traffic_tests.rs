@@ -272,3 +272,81 @@ fn traffic_sampling_lock_bound() {
     drop(connections);
     assert_eq!(meter.snapshot(), (1_700_000, 0));
 }
+
+fn registrations_in_shard(
+    meter: &Arc<TrafficMeter>,
+    shard: usize,
+    count: usize,
+) -> Vec<Registration> {
+    let mut registrations = Vec::new();
+    while registrations.len() < count {
+        let registration = meter.register(ByteCounters::default());
+        if registration.shard == shard {
+            registrations.push(registration);
+        }
+    }
+    registrations
+}
+
+fn sample_each_shard(meter: &TrafficMeter) {
+    for _ in 0..SHARDS {
+        assert!(meter.sample_batch() <= SAMPLE_BATCH);
+    }
+}
+
+#[test]
+fn sampling_sweep_revisits_open_connection_under_constant_churn() {
+    let meter = Arc::new(TrafficMeter::default());
+    let counters = ByteCounters::default();
+    let oldest = meter.register(counters.clone());
+    let mut newer = registrations_in_shard(&meter, oldest.shard, SAMPLE_BATCH + 1);
+    counters.up.store(1, Ordering::Relaxed);
+    sample_each_shard(&meter);
+    assert_eq!(meter.snapshot(), (1, 0));
+
+    for expected in 2..=5 {
+        counters.up.store(expected, Ordering::Relaxed);
+        for _ in 0..2 {
+            drop(newer);
+            newer = registrations_in_shard(&meter, oldest.shard, SAMPLE_BATCH + 1);
+            assert_eq!(meter.active_connections(), (SAMPLE_BATCH + 2) as u64);
+            sample_each_shard(&meter);
+        }
+        assert_eq!(
+            meter.snapshot(),
+            (expected, 0),
+            "the old connection stays open"
+        );
+        assert!(meter.completed_sweep_ms[oldest.shard].load(Ordering::Relaxed) > 0);
+    }
+    drop(newer);
+    drop(oldest);
+    assert_eq!(meter.snapshot(), (5, 0));
+}
+
+#[test]
+fn sampling_sweep_finishes_after_boundary_connection_closes() {
+    let meter = Arc::new(TrafficMeter::default());
+    let counters = ByteCounters::default();
+    let oldest = meter.register(counters.clone());
+    let mut newer = registrations_in_shard(&meter, oldest.shard, SAMPLE_BATCH);
+    counters.up.store(1, Ordering::Relaxed);
+    sample_each_shard(&meter);
+    drop(newer.pop().unwrap()); // Remove the unvisited end of this sweep.
+    let next = registrations_in_shard(&meter, oldest.shard, 1);
+    next[0].counters.up.store(7, Ordering::Relaxed);
+    counters.up.store(11, Ordering::Relaxed);
+
+    sample_each_shard(&meter);
+    assert_eq!(meter.snapshot(), (1, 0), "new IDs belong to the next sweep");
+    assert!(meter.completed_sweep_ms[oldest.shard].load(Ordering::Relaxed) > 0);
+    for _ in 0..2 {
+        sample_each_shard(&meter);
+    }
+    assert_eq!(meter.snapshot(), (18, 0));
+    drop((oldest, newer, next));
+    assert_eq!(meter.snapshot(), (18, 0));
+    sample_each_shard(&meter);
+    assert_eq!(meter.active_connections(), 0);
+    assert!(meter.sampled_at_ms() > 0);
+}

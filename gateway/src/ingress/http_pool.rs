@@ -401,6 +401,7 @@ struct EndpointRegistry {
     reap_order: BTreeMap<u64, BackendHttpPoolKey>,
     next_id: u64,
     cursor: Option<u64>,
+    sweep_end: Option<u64>,
 }
 impl EndpointRegistry {
     fn remove(&mut self, key: &BackendHttpPoolKey) -> Option<Arc<EndpointPool>> {
@@ -415,26 +416,36 @@ impl EndpointRegistry {
         Some(endpoint)
     }
     fn candidates(&mut self) -> Vec<(BackendHttpPoolKey, Arc<EndpointPool>)> {
-        use std::ops::Bound::{Excluded, Unbounded};
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        // New endpoints belong to the next sweep, even if older candidates
+        // disappear while this sweep is in progress.
+        if self.sweep_end.is_none() {
+            self.sweep_end = self.reap_order.last_key_value().map(|(&id, _)| id);
+        }
         let start = self.cursor.map_or(Unbounded, Excluded);
+        let end = self.sweep_end.map_or(Unbounded, Included);
         let mut last = None;
+        let mut scanned = 0;
         let candidates = self
             .reap_order
-            .range((start, Unbounded))
+            .range((start, end))
             .take(REAP_ENDPOINT_BATCH)
             .filter_map(|(&id, key)| {
                 last = Some(id);
+                scanned += 1;
                 self.endpoints
                     .get(key)
                     .map(|endpoint| (key.clone(), endpoint.clone()))
             })
             .collect();
-        self.cursor =
-            if last.is_none() || last == self.reap_order.last_key_value().map(|(&id, _)| id) {
-                None
-            } else {
-                last
-            };
+        // The fixed boundary may have been removed; exhaustion still ends
+        // the sweep. A full last batch can require one empty follow-up batch.
+        if scanned < REAP_ENDPOINT_BATCH || last == self.sweep_end {
+            self.cursor = None;
+            self.sweep_end = None;
+        } else {
+            self.cursor = last;
+        }
         candidates
     }
 }

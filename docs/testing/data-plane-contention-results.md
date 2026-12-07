@@ -99,3 +99,37 @@ behavior with real traffic. This record does not establish 1000-node/100000-sock
 capacity, Environment creation latency/QPS, TLS or Relay H2 performance, or an
 agreed production SLO. Further microsecond-level attribution needs an isolated
 A/A baseline and randomized independent comparisons before changing parameters.
+
+## Fixed sweep boundaries: starvation regression follow-up
+
+Review of `c84c04272b48297099a753c1a16f0021319d5c01` identified that both cursors
+could chase newly inserted IDs indefinitely. Previous tests established batch
+budgets and accounting correctness but did not establish progress under sustained
+turnover. Four new Rust tests were run before the production fix: all four
+compiled and failed their intended assertions (exit 101). With fixed per-sweep
+upper IDs, the same four tests passed (exit 0).
+
+- `sampling_sweep_revisits_open_connection_under_constant_churn`: keep 258
+  registrations in one shard, replace the newer registrations between batches,
+  and require updated bytes from the still-open oldest connection within two
+  further visits to that shard. Repeat for four successive byte updates, with
+  every batch checked against the 256-entry budget; final close stays exact.
+- `sampling_sweep_finishes_after_boundary_connection_closes`: remove the
+  unvisited upper-bound registration, add a newer one, verify that it waits for
+  the next sweep, and check sweep completion, final totals and an empty meter.
+- `reaping_sweep_closes_returned_connection_under_constant_churn`: initially
+  borrow the oldest endpoint, return and expire a Hyper connection over a Tokio
+  duplex transport, replenish the population to 258 endpoints between reap
+  calls, and require cleanup within two further calls. Check idle/discard totals,
+  old endpoint removal, and EOF at the peer. Tokio time is paused; expiration is
+  set directly, avoiding timing-dependent sleeps.
+- `reaping_sweep_finishes_after_boundary_endpoint_is_removed`: delete the
+  unvisited upper endpoint, defer a newer endpoint, revisit the oldest endpoint,
+  and verify bounded batches plus clearing/reuse during a partial sweep.
+
+Both scans retain their existing locks and batch sizes. Their only new state is
+one optional upper ID per traffic shard or endpoint registry. Empty or short
+batches finish a sweep even when the upper entry was deleted. A full last batch
+may need one empty follow-up call. Forwarding byte updates and close-time merging
+are unchanged. These are real implementation-level regression tests; the duplex
+transport check is not a real TCP, Relay H2 or deployment-level acceptance test.

@@ -143,3 +143,96 @@ async fn borrowed_connection_and_concurrent_return_are_fenced_by_invalidation() 
     assert_eq!(pool.metrics().discarded_total, 1);
     assert!(pool.inner.take_idle(&endpoint).is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn reaping_sweep_closes_returned_connection_under_constant_churn() {
+    use tokio::io::AsyncReadExt;
+
+    let pool = BackendHttpPool::new(BackendHttpPoolConfig {
+        idle_timeout: Duration::from_secs(1),
+        ..Default::default()
+    });
+    let oldest_key = key(0, 1);
+    let oldest = pool.inner.endpoint(&oldest_key);
+    let permit = oldest.permits.clone().try_acquire_owned().unwrap();
+    for i in 1..REAP_ENDPOINT_BATCH + 2 {
+        pool.inner.endpoint(&key(i, 1));
+    }
+    pool.inner.reap_idle(); // The oldest endpoint is borrowed on its first visit.
+    assert!(oldest.is_valid());
+    let (sender, driver, mut peer) = idle_transport().await;
+    pool.inner
+        .return_idle(&oldest, sender, driver, Instant::now(), None);
+    drop(permit);
+    oldest.idle.lock().unwrap()[0].idle_since = Instant::now() - Duration::from_secs(2);
+    assert_eq!(pool.metrics().idle_connections, 1);
+
+    let mut next_instance = REAP_ENDPOINT_BATCH + 2;
+    for _ in 0..2 {
+        while pool.inner.endpoints.lock().unwrap().endpoints.len() < REAP_ENDPOINT_BATCH + 2 {
+            pool.inner.endpoint(&key(next_instance, 1));
+            next_instance += 1;
+        }
+        assert_eq!(
+            pool.inner.endpoints.lock().unwrap().endpoints.len(),
+            REAP_ENDPOINT_BATCH + 2
+        );
+        pool.inner.reap_idle();
+    }
+    assert_eq!(
+        pool.metrics().idle_connections,
+        0,
+        "churn must not postpone old idle connections"
+    );
+    assert_eq!(pool.metrics().discarded_total, 1);
+    assert!(!oldest.is_valid());
+    assert!(!pool
+        .inner
+        .endpoints
+        .lock()
+        .unwrap()
+        .endpoints
+        .contains_key(&oldest_key));
+    assert_eq!(
+        timeout(Duration::from_secs(1), peer.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn reaping_sweep_finishes_after_boundary_endpoint_is_removed() {
+    let pool = BackendHttpPool::new(BackendHttpPoolConfig::default());
+    for i in 0..=REAP_ENDPOINT_BATCH {
+        pool.inner.endpoint(&key(i, 1));
+    }
+    {
+        let mut registry = pool.inner.endpoints.lock().unwrap();
+        assert_eq!(registry.candidates().len(), REAP_ENDPOINT_BATCH);
+        registry.remove(&key(REAP_ENDPOINT_BATCH, 1)).unwrap();
+    }
+    let next_key = key(REAP_ENDPOINT_BATCH + 1, 1);
+    pool.inner.endpoint(&next_key);
+    {
+        let mut registry = pool.inner.endpoints.lock().unwrap();
+        assert!(
+            registry.candidates().is_empty(),
+            "new IDs belong to the next sweep"
+        );
+        let first = registry.candidates();
+        assert_eq!(first.len(), REAP_ENDPOINT_BATCH);
+        assert_eq!(first[0].0, key(0, 1));
+        let last = registry.candidates();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].0, next_key);
+        assert_eq!(registry.candidates().len(), REAP_ENDPOINT_BATCH);
+    }
+    pool.clear(); // Clear during a partial sweep must reset its boundary too.
+    assert!(pool.inner.endpoints.lock().unwrap().candidates().is_empty());
+    let replacement = pool.inner.endpoint(&key(0, 1));
+    let next = pool.inner.endpoints.lock().unwrap().candidates();
+    assert_eq!(next.len(), 1);
+    assert!(Arc::ptr_eq(&next[0].1, &replacement));
+}

@@ -2,7 +2,7 @@
 //! a bounded sampler and connection close each merge previously unseen bytes.
 use std::collections::BTreeMap;
 use std::io::{self, IoSlice};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,6 +45,7 @@ impl ActiveConnection {
 struct Shard {
     active: BTreeMap<u64, ActiveConnection>,
     cursor: Option<u64>,
+    sweep_end: Option<u64>,
 }
 #[cfg(test)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -149,23 +150,30 @@ impl TrafficMeter {
     fn sample_batch(&self) -> usize {
         let index = self.next_shard.fetch_add(1, Ordering::Relaxed) % SHARDS;
         let mut shard = self.shards[index].lock().unwrap_or_else(|e| e.into_inner());
+        // Freeze each shard's sweep boundary so registration churn cannot
+        // keep extending the current sweep past older live connections.
+        if shard.sweep_end.is_none() {
+            shard.sweep_end = shard.active.last_key_value().map(|(&key, _)| key);
+        }
         let start = shard.cursor.map_or(Unbounded, Excluded);
+        let end = shard.sweep_end.map_or(Unbounded, Included);
         let mut count = 0;
         let mut last = None;
         let mut delta = (0_u64, 0_u64);
-        for (&key, connection) in shard
-            .active
-            .range_mut((start, Unbounded))
-            .take(SAMPLE_BATCH)
-        {
+        for (&key, connection) in shard.active.range_mut((start, end)).take(SAMPLE_BATCH) {
             let bytes = connection.delta();
             delta.0 = delta.0.saturating_add(bytes.0);
             delta.1 = delta.1.saturating_add(bytes.1);
             last = Some(key);
             count += 1;
         }
-        let done = last.is_none() || last == shard.active.last_key_value().map(|(&key, _)| key);
+        // A short (including empty) batch also finishes a sweep whose final
+        // registration was closed before the sampler could visit it.
+        let done = count < SAMPLE_BATCH || last == shard.sweep_end;
         shard.cursor = if done { None } else { last };
+        if done {
+            shard.sweep_end = None;
+        }
         // Merge under the same shard lock as close, so an observed delta has
         // exactly one owner even when a connection closes during a scrape.
         self.add(delta);

@@ -123,7 +123,9 @@ still delay another writer during that final phase; admission reads continue.
 HTTP endpoint membership is indexed by instance. Invalidation visits only that
 instance's endpoints and fences their old revisions before draining idle queues.
 The background reaper visits at most 256 endpoints and 16 idle connections per
-endpoint every 10 ms, carrying a cursor between batches. It checks endpoint
+endpoint every 10 ms, carrying a cursor between batches. Each sweep fixes its
+maximum endpoint ID at the start; newer endpoints wait for the next sweep, so
+continuous endpoint turnover cannot indefinitely postpone older endpoints. It checks endpoint
 identity again before removing an empty pool, so an old candidate cannot evict a
 new pool using the same key. Transport destruction runs outside registry and idle
 queue locks. These are internal budgets; existing pool configuration is unchanged.
@@ -584,6 +586,9 @@ before it sends the next request on the same connection.
 
 Forwarding updates each connection's byte atomics. One background sampler per
 meter visits at most 256 connections in one of 16 registry shards every 10 ms.
+Each shard fixes its maximum connection ID for a sweep, deferring newer IDs to
+the next sweep. Removing that boundary connection still allows the sweep to
+finish; continuous connection turnover cannot indefinitely skip older connections.
 Metrics scrapes read the two published cumulative totals without scanning active
 connections. Close merges only the bytes not already sampled, and decrements the
 active gauge immediately. Published totals are monotonic and become exact when

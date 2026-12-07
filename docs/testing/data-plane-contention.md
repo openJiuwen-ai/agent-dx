@@ -120,3 +120,25 @@ records the effective interval, allowing frequency comparisons with one binary.
 
 The [author-run validation record](data-plane-contention-results.md) records
 manual stress checks, per-run measurements and their attribution limits.
+
+## Sweep progress under connection turnover
+
+Traffic sampling fixes an upper connection ID per shard at the start of each
+sweep. HTTP pool maintenance fixes an upper endpoint ID per sweep. Both scan
+only IDs above the previous cursor and at or below that boundary. New IDs wait
+for the next sweep; a short or empty batch completes a sweep even if its
+boundary entry was removed. A full final batch may need one empty follow-up
+batch. Work budgets, locks, close-time byte merging and endpoint identity checks
+are unchanged. Finite sweep progress assumes the background task keeps running;
+this does not promise a fixed wall-clock deadline under executor starvation.
+
+The four `sweep_` regression tests cover fixed-population turnover, a deleted
+boundary, empty registries and pool clearing during a partial sweep. They keep
+an old traffic connection open while requiring its newer bytes to be published.
+The pool test starts with a borrowed endpoint, returns an expired idle transport,
+then replenishes the endpoint population between reap calls and requires both
+resource accounting and peer EOF. Batch budgets remain asserted. Run them with:
+
+```sh
+cargo test --locked -p data-plane-gateway --features mock-e2e --lib -j 2 sweep_ -- --nocapture --test-threads=1
+```
