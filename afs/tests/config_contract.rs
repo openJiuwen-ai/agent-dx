@@ -965,7 +965,12 @@ cluster_nodes=['192.0.2.30','192.0.2.11']";
             let resolved = resolve_hixl_table(&prefix(mode), &table);
             if endpoints.contains("advertise_endpoint") {
                 // A HIXL override does not exempt the gRPC address from cluster identity checks.
-                assert!(resolved.unwrap_err().message().contains("advertise_endpoint"));
+                assert!(
+                    resolved
+                        .unwrap_err()
+                        .message()
+                        .contains("advertise_endpoint")
+                );
                 continue;
             }
             let cfg = resolved.unwrap();
@@ -1323,8 +1328,11 @@ tls_identity_private_key='/tmp/node.key'
         let error = resolve_hixl_table(prefix, &table).unwrap_err();
         assert!(error.message().contains("hixl.trusted_peers"));
     }
-    let cfg =
-        resolve_hixl_table(prefix, &format!("trusted_peers=['node-10-0-0-11']\n{HIXL_DEVICE}")).unwrap();
+    let cfg = resolve_hixl_table(
+        prefix,
+        &format!("trusted_peers=['node-10-0-0-11']\n{HIXL_DEVICE}"),
+    )
+    .unwrap();
     assert_eq!(cfg.hixl.trusted_peers, ["node-10-0-0-11"]);
     assert!(!cfg.hixl.ownerfs_buffered_writes);
     assert!(!cfg.hixl.ownerfs_snapshot_reads);
