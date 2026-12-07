@@ -16,14 +16,15 @@ impl Session {
         termination: Option<adx_core::RuntimeFailure>,
     ) -> Result<EnvironmentRecord> {
         let stored = self.get(&expected.spec.id).await?;
-        if stored != *expected
-            || !stored.invalidated
-            || stored.resources_held()
-            || stored
-                .result
-                .as_ref()
-                .is_none_or(|r| r.state != EnvironmentState::Paused)
-        {
+        // A dormant record is retirable either while still Paused or once a
+        // quota termination settled it as Failed. The second shape exists
+        // because a plain delete must still release the name when the original
+        // node never returns: the terminal commit already released every hold,
+        // so no node participation is required to finish it.
+        let dormant = stored.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Paused || stored.quota_failed_retirement_settled()
+        });
+        if stored != *expected || !stored.invalidated || !dormant || stored.resources_held() {
             return Err(Error::Conflict);
         }
         let mut retired = stored.result.ok_or(Error::Conflict)?;

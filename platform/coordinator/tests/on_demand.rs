@@ -2460,6 +2460,137 @@ async fn quota_termination_retire_keeps_the_failed_record_and_blocks_recovery() 
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn quota_terminated_record_is_releasable_by_plain_delete_after_node_loss() {
+    let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    let terminated = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: Some(pb::Termination {
+                reason: pb::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
+                message: "workspace usage exceeds quota".into(),
+                quota: Some(pb::WorkspaceQuota {
+                    host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+                    quota_bytes: 1_099_511_627_776,
+                    usage_bytes: 1_154_483_189_186,
+                    sampled_at_unix_millis: 1_767_168_000_000,
+                }),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        terminated.record.unwrap().state,
+        pb::EnvironmentState::Failed as i32
+    );
+    // The original node stays invalidated: a plain delete must still release
+    // the Failed record and its name without any node participation.
+    let released = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        released.record.unwrap().state,
+        pb::EnvironmentState::Deleted as i32
+    );
+    assert_eq!(
+        rig.session.get("sleep").await,
+        Err(adx_core::Error::NotFound)
+    );
+    // The name is free again: a same-name create must land on the surviving
+    // node. The denied host path is not on the denylist here, so admission
+    // itself is not what this case exercises; it proves the retained record no
+    // longer owns the identity.
+    let recreated = client
+        .create_environment(pb::CreateEnvironmentRequest {
+            request_id: String::new(),
+            spec: Some(spec().into()),
+            caller: caller(),
+            schedule_timeout_seconds: 3,
+            create_timeout_seconds: 10,
+            create_deadline_unix_millis: 0,
+            expected_assignment: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let record = recreated.record.unwrap();
+    assert_eq!(record.spec.as_ref().unwrap().id, "sleep");
+    assert_eq!(
+        record.assignment.as_ref().unwrap().node_id,
+        "b",
+        "the replacement must avoid the invalidated node"
+    );
+    assert_ne!(
+        record.state,
+        pb::EnvironmentState::Failed as i32,
+        "the replacement must not inherit the quota failure"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn ordinary_failure_is_not_retirable_without_its_node() {
+    let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut record = stored.result.clone().unwrap();
+    record.revision += 1;
+    record.state = adx_core::EnvironmentState::Failed;
+    record.resources_held = false;
+    record.checkpoint = None;
+    record.failure = Some(adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::OomKilled,
+        exit_code: Some(137),
+        probe_failure: None,
+        quota: None,
+        message: "environment backend was OOM-killed".into(),
+    });
+    rig.session.commit(record).await.unwrap();
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    // Only a settled quota termination may bypass the node; an ordinary failure
+    // keeps requiring it so the restart policy stays authoritative.
+    let error = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        rig.session
+            .get("sleep")
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .state,
+        adx_core::EnvironmentState::Failed
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn quota_failed_checkpoint_is_not_recovered_or_cleared() {
     let rig = Rig::new(Duration::from_secs(2)).await;
     let stored = rig.session.get("sleep").await.unwrap();

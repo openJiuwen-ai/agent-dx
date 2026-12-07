@@ -405,6 +405,23 @@ impl StoredEnvironment {
         (!self.invalidated && self.recovery.as_ref().is_some_and(|r| r.pending))
             || self.result.as_ref().is_none_or(|r| r.resources_held)
     }
+    /// A quota termination that has fully settled: the record stays Failed with
+    /// its evidence, no resource or checkpoint is retained, and its node is
+    /// gone. Only this shape may be retired without the original node, because
+    /// the terminal commit already released every hold the node would clear.
+    pub fn quota_failed_retirement_settled(&self) -> bool {
+        if self.resources_held() {
+            return false;
+        }
+        self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && r.checkpoint.is_none()
+                && r.failure.as_ref().is_some_and(|failure| {
+                    failure.reason == RuntimeFailureReason::WorkspaceQuotaExceeded
+                })
+        })
+    }
     pub(crate) fn effective_record(&self) -> EnvironmentRecord {
         let mut record = self.result.clone().unwrap_or_else(|| EnvironmentRecord {
             observation: None,

@@ -267,12 +267,16 @@ impl Operations {
             ))
             .await?
         };
-        if kind == Kind::Delete
-            && owner
-                .record
-                .as_ref()
-                .is_some_and(|r| r.state == pb::EnvironmentState::Paused as i32)
-        {
+        // Dormant records retire at the Coordinator: a Paused environment, or a
+        // quota termination that already settled as Failed. The second shape
+        // must still be releasable by a plain delete after its node is lost,
+        // and its terminal commit released every hold, so the node has nothing
+        // left to do. Terminating commands keep flowing to the node below.
+        let dormant = owner.record.as_ref().is_some_and(|r| {
+            r.state == pb::EnvironmentState::Paused as i32
+                || (termination.is_none() && quota_failed_settled(r))
+        });
+        if kind == Kind::Delete && dormant {
             let mut coordinator = pb::coordinator_service_client::CoordinatorServiceClient::new(
                 clients.coordinator().await?,
             );
@@ -748,6 +752,13 @@ fn replayable_termination(record: &pb::EnvironmentRecord) -> bool {
         && record.checkpoint.is_none()
 }
 
+/// A quota termination that fully settled and therefore needs no node to finish
+/// a plain delete. The Coordinator refuses to retire it while a restart is
+/// still pending, so the gateway must not route that shape away from the node.
+fn quota_failed_settled(record: &pb::EnvironmentRecord) -> bool {
+    replayable_termination(record) && !record.restart_pending
+}
+
 /// The terminated delete contract: Failed with the quota failure retained and
 /// every hold released.
 fn validate_termination(record: &pb::EnvironmentRecord) -> Result<(), Status> {
@@ -914,5 +925,75 @@ mod tests {
             snapshot_value(&snapshot, &foreign).unwrap_err().code(),
             Code::PermissionDenied
         );
+    }
+}
+
+#[cfg(test)]
+mod dormant_routing_tests {
+    use super::*;
+
+    fn record(
+        state: pb::EnvironmentState,
+        failure: Option<pb::RuntimeFailure>,
+    ) -> pb::EnvironmentRecord {
+        pb::EnvironmentRecord {
+            state: state as i32,
+            resources_held: false,
+            checkpoint: None,
+            restart_pending: false,
+            failure: failure.map(Box::new),
+            ..Default::default()
+        }
+    }
+
+    fn quota_failure() -> pb::RuntimeFailure {
+        pb::RuntimeFailure {
+            reason: pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32,
+            exit_code: None,
+            message: "workspace usage exceeds quota".into(),
+            probe_failure: None,
+            quota: Some(pb::WorkspaceQuota {
+                host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+                quota_bytes: 1,
+                usage_bytes: 2,
+                sampled_at_unix_millis: 3,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_settled_quota_failure_is_routable_to_the_coordinator() {
+        let settled = record(pb::EnvironmentState::Failed, Some(quota_failure()));
+        assert!(quota_failed_settled(&settled));
+    }
+
+    #[test]
+    fn an_ordinary_failure_is_not_routable_to_the_coordinator() {
+        let ordinary = record(
+            pb::EnvironmentState::Failed,
+            Some(pb::RuntimeFailure {
+                reason: pb::runtime_failure::Reason::OomKilled as i32,
+                ..quota_failure()
+            }),
+        );
+        assert!(!quota_failed_settled(&ordinary));
+    }
+
+    #[test]
+    fn a_quota_failure_that_still_holds_something_stays_on_the_node() {
+        // A pending restart, a retained resource or a checkpoint all mean the
+        // node still has work to do, so the Coordinator must not take over.
+        for mutate in [
+            |r: &mut pb::EnvironmentRecord| r.restart_pending = true,
+            |r: &mut pb::EnvironmentRecord| r.resources_held = true,
+            |r: &mut pb::EnvironmentRecord| {
+                r.checkpoint = Some(Default::default());
+            },
+            |r: &mut pb::EnvironmentRecord| r.state = pb::EnvironmentState::Running as i32,
+        ] {
+            let mut blocked = record(pb::EnvironmentState::Failed, Some(quota_failure()));
+            mutate(&mut blocked);
+            assert!(!quota_failed_settled(&blocked));
+        }
     }
 }
