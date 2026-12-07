@@ -177,13 +177,11 @@ class RemoteTargetIdentityTest(unittest.TestCase):
             "tls_identity_private_key": {"path": "/secret/key", "sha256": "e" * 64, "exists": True},
         }
 
-    def test_remote_identity_accepts_configured_tls_and_trusted_cert_digests(self):
+    def test_remote_identity_accepts_configured_tls_and_cluster_ips(self):
         tls = self.complete_tls()
         node = strict_identity("node", "afs-node", "a" * 64, boot="boot-b", machine="machine-b", tls=tls)
         node["config"]["tls_required"] = True
-        node["config"]["trusted_node_certs"] = {
-            "memory-node-a": {"path": "/secret/peer-a", "sha256": "f" * 64, "exists": True}
-        }
+        node["config"]["cluster_nodes"] = ["10.0.0.1", "10.0.0.2"]
         checks = self.remote_checks(node=node, node_after=dict(node))
         self.assertTrue(checks["tls-digests-recorded"])
 
@@ -240,22 +238,12 @@ class RemoteTargetIdentityTest(unittest.TestCase):
         checks = self.remote_checks(node=node, node_after=node_after)
         self.assertFalse(checks["tls-digests-recorded"])
 
-    def test_remote_identity_rejects_changed_trusted_node_cert_after_pre(self):
+    def test_remote_identity_rejects_changed_cluster_nodes_after_pre(self):
         tls = self.complete_tls()
         node = strict_identity("node", "afs-node", "a" * 64, boot="boot-b", machine="machine-b", tls=tls)
         node_after = strict_identity("node", "afs-node", "a" * 64, boot="boot-b", machine="machine-b", tls=tls)
-        node["config"].update(
-            {
-                "tls_required": True,
-                "trusted_node_certs": {"peer": {"path": "/peer", "sha256": "1" * 64, "exists": True}},
-            }
-        )
-        node_after["config"].update(
-            {
-                "tls_required": True,
-                "trusted_node_certs": {"peer": {"path": "/peer", "sha256": "2" * 64, "exists": True}},
-            }
-        )
+        node["config"].update({"tls_required": True, "cluster_nodes": ["10.0.0.1", "10.0.0.2"]})
+        node_after["config"].update({"tls_required": True, "cluster_nodes": ["10.0.0.1", "10.0.0.3"]})
         checks = self.remote_checks(node=node, node_after=node_after)
         self.assertFalse(checks["tls-digests-recorded"])
 

@@ -16,7 +16,7 @@ TOTAL=$(objs); echo "[written $N] objects=$TOTAL kib=$(du -sk "$BK" | cut -f1) g
 rm -f "$ROOT"/mnt-b/d-*; t0=$(date +%s); echo "[deleted at $t0]"
 for _ in $(seq 1 600); do
   read -r gen pend wait age <<<"$(gcj)"; n=$(objs)
-  if [ "${pend:-0}" -gt 0 ] && [[ ",$wait," == *",node-a,"* ]] && [ "$n" -lt "$TOTAL" ]; then break; fi
+  if [ "${pend:-0}" -gt 0 ] && [[ ",$wait," == *",$NODE_A_ID,"* ]] && [ "$n" -lt "$TOTAL" ]; then break; fi
   sleep 0.2
 done
 echo "[node-a deleting: objects=$(objs) gc=$(gcj)]"

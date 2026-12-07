@@ -1,10 +1,13 @@
-# Shared AFS internal TCP/gRPC policy: always authenticate configured mTLS identity; encrypt application traffic only when true.
-tls_encryption_enabled = false
+# Shared AFS internal TCP/gRPC policy: authenticated and encrypted mTLS.
+auth_mode = "mtls"
+tls_encryption_enabled = true
 
-id = "meta"
+id = "node-192-0-2-10"
 fs = "all"
-grpc_listen = "127.0.0.1:7400"
+grpc_listen = "0.0.0.0:7400"
 rest_listen = "127.0.0.1:7401"
+# Replace this documentation address and the derived id with the node's routable IPv4.
+cluster_nodes = ["192.0.2.10"]
 # The program defaults to etcd, but this single-host example keeps the log on
 # local disk. To use etcd, remove meta_store below and set the endpoints; with
 # the mTLS identity further down they must use https://.
@@ -37,15 +40,11 @@ dfs_local_copy = "required"
 log_level = "info"
 trace_enabled = false
 
-# Generate this local-only material with prepare-local-tls.sh. Never reuse
-# example identities or copy private keys between hosts.
+# Materialize these paths with the deployment certificate provider.
+# Never reuse example identities or copy private keys between hosts.
 tls_ca_certificate = "/opt/adx/config/afs/tls/ca.pem"
-tls_identity_certificate = "/opt/adx/config/afs/tls/meta.pem"
-tls_identity_private_key = "/opt/adx/config/afs/tls/meta-key.pem"
-tls_server_name = "afs-cluster"
-
-[trusted_node_certs]
-node-a = "/opt/adx/config/afs/tls/node-a.pem"
+tls_identity_certificate = "/opt/adx/config/afs/tls/node-192-0-2-10.pem"
+tls_identity_private_key = "/opt/adx/config/afs/tls/node-192-0-2-10-key.pem"
 
 # Optional external S3 durability for a NEW DFS filesystem only.
 # Configure the same store/generation on Meta and every DFS Node; retain R1

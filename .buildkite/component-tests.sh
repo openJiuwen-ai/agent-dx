@@ -13,7 +13,7 @@ case "$component" in
     export ADX_TEST_EVIDENCE="$PWD/out/buildkite/logs/redis-component"
     ;;
   gateway)
-    packages=(adx-apiserver data-plane-gateway adx-agent-core adx-agent-store adx-agent-api adx-activator adx-cli)
+    packages=(adx-apiserver data-plane-gateway)
     ;;
   execd)
     packages=(adx-execd)
@@ -26,7 +26,6 @@ case "$component" in
 esac
 args=()
 for package in "${packages[@]}"; do args+=(-p "$package"); done
-if [[ $component == gateway ]]; then args+=(--features adx-agent-store/test-memory); fi
 echo "--- :test_tube: $component unit and component tests"
 cargo test --locked -j "${JOBS:-4}" "${args[@]}"
 

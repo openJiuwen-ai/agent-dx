@@ -22,6 +22,7 @@ async fn volume_rpc_uses_tenant_auth_and_reuses_existing_definitions() {
             dynamic_nodes: false,
             backend_id: "server:/export".into(),
             node_roots: BTreeMap::from([("node".into(), "/mnt/sfs".into())]),
+            base_path: None,
             tenant_paths: BTreeMap::from([("tenant".into(), "workspaces/tenant".into())]),
         },
     )]))
@@ -168,6 +169,7 @@ async fn inspection_reports_latest_authorized_volume_execution() {
             dynamic_nodes: false,
             backend_id: "server:/export".into(),
             node_roots: BTreeMap::from([("node".into(), "/mnt/sfs".into())]),
+            base_path: None,
             tenant_paths: BTreeMap::from([("tenant".into(), "workspaces".into())]),
         },
     )]);
@@ -357,6 +359,7 @@ async fn release_volume_owner_rejects_foreign_pending_requests_before_cancellati
             dynamic_nodes: false,
             backend_id: "server:/export".into(),
             node_roots: BTreeMap::from([("node".into(), "/mnt/sfs".into())]),
+            base_path: None,
             tenant_paths: BTreeMap::from([("tenant-b".into(), "workspaces/b".into())]),
         },
     )]);
@@ -499,6 +502,7 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
             dynamic_nodes: false,
             backend_id: "server:/export".into(),
             node_roots: BTreeMap::from([("node".into(), "/mnt/sfs".into())]),
+            base_path: None,
             tenant_paths: BTreeMap::from([("tenant".into(), "workspaces".into())]),
         },
     )]);

@@ -14,6 +14,7 @@ pub mod environment_control;
 pub mod execution;
 pub mod observation;
 pub mod probes;
+pub mod redis_url;
 pub mod runtime;
 pub mod scheduling;
 pub mod volumes;
@@ -108,6 +109,92 @@ impl std::fmt::Display for UnsupportedCapability {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Maximum byte length accepted for a Platform tenant identifier.
+pub const MAX_TENANT_ID_BYTES: usize = 256;
+
+/// Returns whether `value` is a valid Platform tenant identifier across
+/// credential issuance, delegated service authentication, and storage paths.
+///
+/// A valid tenant identifier is 1..=256 bytes, has no leading or trailing
+/// whitespace, contains no control characters or path separators (`/` or `\`),
+/// and is neither `.` nor `..`.
+pub fn is_valid_tenant_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TENANT_ID_BYTES
+        && value.trim() == value
+        && !matches!(value, "." | "..")
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+}
+
+/// Encodes a validated Platform tenant identifier as an ASCII-safe HTTP header value
+/// for `x-adx-tenant`.
+///
+/// Visible ASCII bytes other than `%` are kept literal; `%`, spaces, and non-ASCII
+/// UTF-8 bytes are uppercase percent-encoded (`%XX`). Returns [`Error::Invalid`] if
+/// `tenant` fails [`is_valid_tenant_id`].
+pub fn encode_delegated_tenant_header(tenant: &str) -> Result<String> {
+    use std::fmt::Write as _;
+
+    if !is_valid_tenant_id(tenant) {
+        return Err(Error::Invalid("invalid tenant identifier".into()));
+    }
+    let mut encoded = String::with_capacity(tenant.len());
+    for &byte in tenant.as_bytes() {
+        if byte.is_ascii_graphic() && byte != b'%' {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    Ok(encoded)
+}
+
+/// Decodes an `x-adx-tenant` HTTP header value and validates the decoded UTF-8
+/// tenant identifier against [`is_valid_tenant_id`].
+///
+/// Trims surrounding HTTP OWS (` ` and `\t`), decodes `%XX` escape sequences (rejecting
+/// malformed escapes), and also accepts raw UTF-8 bytes so direct HTTP callers are
+/// preserved. Validation runs after decoding so encoded path traversal or control
+/// characters are rejected.
+pub fn decode_delegated_tenant_header(raw: &[u8]) -> Option<String> {
+    let start = raw.iter().position(|byte| !matches!(byte, b' ' | b'\t'))?;
+    let end = raw.iter().rposition(|byte| !matches!(byte, b' ' | b'\t'))?;
+    let trimmed = &raw[start..=end];
+    if trimmed.len() > MAX_TENANT_ID_BYTES * 3 {
+        return None;
+    }
+    let mut decoded = Vec::with_capacity(trimmed.len());
+    let mut index = 0;
+    while index < trimmed.len() {
+        let byte = trimmed[index];
+        if byte == b'%' {
+            let hi = decode_hex_nibble(*trimmed.get(index + 1)?)?;
+            let lo = decode_hex_nibble(*trimmed.get(index + 2)?)?;
+            decoded.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            decoded.push(byte);
+            index += 1;
+        }
+        if decoded.len() > MAX_TENANT_ID_BYTES {
+            return None;
+        }
+    }
+    let tenant = String::from_utf8(decoded).ok()?;
+    is_valid_tenant_id(&tenant).then_some(tenant)
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resources {
@@ -462,5 +549,110 @@ mod tests {
             EnvironmentState::Starting.apply(Event::Ready),
             Ok(EnvironmentState::Running)
         );
+    }
+
+    #[test]
+    fn tenant_id_validation_allows_standard_identities_and_rejects_traversal() {
+        let len_129 = "a".repeat(129);
+        let len_256 = "a".repeat(MAX_TENANT_ID_BYTES);
+        for valid in [
+            "team-a",
+            "dynamic-tenant.1",
+            "org:team",
+            "team@example.com",
+            len_129.as_str(),
+            len_256.as_str(),
+        ] {
+            assert!(is_valid_tenant_id(valid), "expected valid tenant {valid}");
+        }
+
+        let len_257 = "a".repeat(MAX_TENANT_ID_BYTES + 1);
+        for invalid in [
+            "",
+            " ",
+            " team",
+            "team ",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "team\nid",
+            "team\0id",
+            len_257.as_str(),
+        ] {
+            assert!(
+                !is_valid_tenant_id(invalid),
+                "expected invalid tenant {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delegated_tenant_header_round_trips_unicode_and_rejects_encoded_traversal() {
+        let len_256 = "a".repeat(MAX_TENANT_ID_BYTES);
+        for (tenant, expected_encoded) in [
+            ("team-a", Some("team-a")),
+            ("org:team", Some("org:team")),
+            ("team@example.com", Some("team@example.com")),
+            ("100%team", Some("100%25team")),
+            ("team a", Some("team%20a")),
+            ("租户甲", Some("%E7%A7%9F%E6%88%B7%E7%94%B2")),
+            ("café", Some("caf%C3%A9")),
+            (len_256.as_str(), None),
+        ] {
+            let encoded = encode_delegated_tenant_header(tenant).unwrap();
+            assert!(encoded.is_ascii());
+            if let Some(expected) = expected_encoded {
+                assert_eq!(encoded, expected);
+            }
+            assert_eq!(
+                decode_delegated_tenant_header(encoded.as_bytes()).as_deref(),
+                Some(tenant)
+            );
+        }
+
+        assert_eq!(
+            decode_delegated_tenant_header("租户甲".as_bytes()).as_deref(),
+            Some("租户甲")
+        );
+        assert_eq!(
+            decode_delegated_tenant_header(b"  caf\xc3\xa9\t").as_deref(),
+            Some("café")
+        );
+
+        let len_257 = "a".repeat(MAX_TENANT_ID_BYTES + 1);
+        let unicode_258 = "租".repeat(86);
+        let unicode_258_encoded = unicode_258
+            .as_bytes()
+            .iter()
+            .map(|b| format!("%{b:02X}"))
+            .collect::<String>();
+        for invalid in [
+            b"".as_slice(),
+            b"  ",
+            b"%2E%2E",
+            b"..%2Fescape",
+            b"a%5Cb",
+            b"%20team",
+            b"team%0Aid",
+            b"%ZZ",
+            b"100%",
+            b"%FF",
+            &[0xFF, 0xFE],
+            len_257.as_bytes(),
+            unicode_258.as_bytes(),
+            unicode_258_encoded.as_bytes(),
+        ] {
+            assert_eq!(
+                decode_delegated_tenant_header(invalid),
+                None,
+                "expected invalid header {invalid:?}"
+            );
+        }
+
+        for invalid in ["", "..", "a/b", len_257.as_str(), unicode_258.as_str()] {
+            assert!(encode_delegated_tenant_header(invalid).is_err());
+        }
     }
 }

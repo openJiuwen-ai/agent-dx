@@ -9,13 +9,15 @@ use afs::{
 use clap::Parser;
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    let cli = Cli::parse();
+    let cli = Cli::parse().with_production_defaults();
     if cli.build_info {
         println!("{}", Cli::build_info());
         return Ok(());
     }
     let cfg = Config::resolve(Role::Meta, cli)?;
     if cfg.print_config {
+        cfg.validate_runtime(Role::Meta)?;
+        cfg.validate_transport_identity()?;
         println!("{}", serde_json::to_string_pretty(&cfg)?);
         return Ok(());
     }

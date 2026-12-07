@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Local component, Socket interoperability, and packaging checks."""
+# ruff: noqa: T201
 
 import argparse
 import hashlib
@@ -35,7 +36,6 @@ SUITES = (
     "harness",
     "rust",
     "apiserver",
-    "agent",
     "environment-sdk",
     "interop",
     "package",
@@ -133,8 +133,6 @@ def commands_for(suite, output, jobs):
         ]
     if suite == "apiserver":
         return [[os.environ.get("CARGO", "cargo"), "test", "--locked", "-p", "adx-apiserver", "-j", str(jobs)]]
-    if suite == "agent":
-        return [make + ["agent-test"]]
     if suite == "environment-sdk":
         return [make + ["environment-sdk-test", f"PYTEST_ARGS=--junitxml={output / 'junit.xml'}"]]
     if suite == "interop":

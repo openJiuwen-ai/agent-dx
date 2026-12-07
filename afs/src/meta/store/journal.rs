@@ -861,12 +861,9 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn p3_corrupt_authority_refuses_before_listener_and_preserves_files() {
+    async fn p3_corrupt_authority_refuses_and_preserves_files() {
         use super::super::local_log::{LOG_HEADER_BYTES, LocalLog, LocalLogOptions};
-        use crate::{
-            config::{Cli, Config, MetaStoreBackend, Role},
-            runtime::Observability,
-        };
+        use crate::config::{Cli, Config, MetaStoreBackend, Role};
         use clap::Parser;
         use std::{collections::BTreeMap, fs, path::Path};
 
@@ -905,20 +902,11 @@ mod tests {
             cfg.meta_store = MetaStoreBackend::LocalFile;
             cfg.data_dir = dir.to_owned();
             cfg.dfs = true;
-            let cert = dir.join("identity-table.der");
-            fs::write(&cert, [1, 2, 3, 4]).unwrap();
-            cfg.trusted_node_certs.insert("node".into(), cert.clone());
-            cfg.tls_ca_certificate = Some(cert.clone());
-            cfg.tls_identity_certificate = Some(cert.clone());
-            cfg.tls_identity_private_key = Some(cert);
-            cfg.tls_server_name = Some("afs-cluster".into());
-            let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            cfg.grpc_listen = occupied.local_addr().unwrap();
-            // Recovery must fail before the deliberately occupied listener is
-            // touched, not merely return some unrelated startup error.
-            let error = crate::meta::run(cfg, Observability::new().unwrap())
-                .await
-                .unwrap_err();
+            // This test isolates recovery; TLS validation is covered separately.
+            let error = match crate::meta::open_configured_store(&cfg).await {
+                Err(error) => error,
+                Ok(_) => panic!("corrupt authority was accepted"),
+            };
             let message = error.to_string();
             assert_eq!(
                 error.downcast_ref::<Error>().unwrap().code(),

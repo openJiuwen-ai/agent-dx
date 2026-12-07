@@ -441,3 +441,15 @@ class PipelineContracts(unittest.TestCase):
         for package in ("sdk", "admin"):
             single = yaml.safe_load((ROOT / f".buildkite/pipeline-{package}.yml").read_text())["steps"][0]
             self.assertEqual(base[package + "-package"]["command"], single["command"])
+
+    def test_outer_ci_and_make_have_no_recipes_dependencies(self):
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertNotIn("recipes/", makefile)
+        self.assertNotIn("ADX_WITH_AGENT", makefile)
+        self.assertNotIn("agent-build", makefile)
+        for path in (ROOT / ".buildkite").iterdir():
+            if path.is_file():
+                content = path.read_text()
+                self.assertNotIn("recipes/", content, str(path))
+                self.assertNotIn("ADX_WITH_AGENT", content, str(path))
+                self.assertNotIn("--with-agent", content, str(path))

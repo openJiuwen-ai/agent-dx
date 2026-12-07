@@ -1,0 +1,14 @@
+# Open-source single-node Plain example. Replace the documentation IP and derived id.
+auth_mode = "plain"
+tls_encryption_enabled = false
+
+id = "node-192-0-2-10"
+fs = "all"
+grpc_listen = "0.0.0.0:7500"
+rest_listen = "127.0.0.1:7501"
+meta_endpoint = "http://192.0.2.10:7400"
+advertise_endpoint = "http://192.0.2.10:7500"
+cluster_nodes = ["192.0.2.10"]
+data_mode = "grpc"
+data_dir = "/opt/adx/data/afs/node-a"
+uds_path = "/opt/adx/run/afs/node-a.sock"

@@ -875,6 +875,15 @@ impl DfsService {
         &self,
         request: DfsVersionHoldersRequest,
     ) -> Result<Vec<VersionHolder>> {
+        self.version_holders_with_clock(request, now_unix_ms).await
+    }
+
+    // Sample the clock after acquiring the view, including in deterministic tests.
+    pub(super) async fn version_holders_with_clock(
+        &self,
+        request: DfsVersionHoldersRequest,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Vec<VersionHolder>> {
         require_id(&request.caller_id, "caller_id")?;
         require_id(&request.namespace_id.0, "namespace_id")?;
         require_id(&request.file_version_id.0, "file_version_id")?;
@@ -883,7 +892,7 @@ impl DfsService {
             return Ok(Vec::new());
         }
         let view = self.store.read_view().await?;
-        let now = now_unix_ms();
+        let now = clock();
         let deadline = holder_grant_deadline(now);
         let caller = match view
             .read(MetaRead::CurrentNodeSession {

@@ -1225,3 +1225,56 @@ fn example_creation_metrics_scrape_matches_the_private_api_listener() {
         json!(["127.0.0.1:19093"])
     );
 }
+
+#[test]
+fn redis_password_env_encodes_secret_and_expands_pod_uid_without_gomplate() {
+    let root = tempfile::tempdir().unwrap();
+    let var = "ADX_DEPLOY_TEST_REDIS_PASS";
+    let uid_var = "ADX_DEPLOY_TEST_POD_UID";
+    // SAFETY: this test owns uniquely named variables and no other test mutates them.
+    unsafe {
+        std::env::set_var(var, "p@ss#word/1");
+        std::env::set_var(uid_var, "pod-uid-42");
+    }
+    let path = root.path().join("deployment.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"
+schema_version: 1
+package_dir: /opt/adx
+state_dir: /work/supervisor-${{{uid_var}}}
+redis_url: redis://redis:6379/
+redis_password_env: {var}
+namespace: test
+restart_delay_ms: 1000
+stop_timeout_seconds: 30
+services:
+  - id: coordinator
+    role: coordinator
+    config: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let deployment = Deployment::load(&path).unwrap();
+    // SAFETY: this test removes the same uniquely named variables before returning.
+    unsafe {
+        std::env::remove_var(var);
+        std::env::remove_var(uid_var);
+    }
+    assert_eq!(
+        deployment.state_dir.to_string_lossy(),
+        "/work/supervisor-pod-uid-42"
+    );
+    assert_eq!(
+        deployment.redis_url,
+        "redis://:p%40ss%23word%2F1@redis:6379/"
+    );
+    assert!(deployment.redis_password_env.is_none());
+
+    let effective = deployment.effective_yaml().unwrap();
+    std::fs::write(&path, effective).unwrap();
+    let reloaded = Deployment::load(&path).unwrap();
+    assert_eq!(reloaded.redis_url, deployment.redis_url);
+}

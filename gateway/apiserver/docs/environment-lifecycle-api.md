@@ -549,7 +549,7 @@ using path-component matching: `/mnt/sfs/workspaces-backup` is outside
 this check, independent of runtime class or administrator status. A denied source
 rejects the whole create request with `PERMISSION_DENIED` (HTTP 403), before
 scheduling or directory creation. Mount options and initialization attributes are
-preserved. HTTP, embedded Agent and E2B/template creation share this admission.
+preserved. HTTP and E2B/template creation share this admission.
 
 The policy matches the requested source path lexically; the API Server does not
 access the worker's filesystem or resolve symlinks on that worker. Operators must
