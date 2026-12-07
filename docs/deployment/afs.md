@@ -1361,7 +1361,7 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 
 `rdma` 需要 `rdma` feature 和 `rdma_device`。`hixl` 需要 `hixl` feature、`fs = "ownerfs"`
 和至少一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS，并要求在 `[hixl].trusted_peers` 中列出
-允许使用同一注册内存池的节点 ID。每个 ID 都必须由 `cluster_nodes` 中的 IP 推导。两端分别配置对端，
+允许使用同一注册内存池的节点 ID。每个 ID 都必须由 `cluster_nodes` 中的 IP 推导，两端分别配置对端。
 设备网络只向这些受信节点开放。普通 Release 只释放软件槽位占用，native 注册仍在。
 在双机验证超时隔绝、保留与槽复用前保持生产 HIXL 关闭。`auto` 在设备列表为空时不启用 HIXL；列表非空时，也只在 HIXL 支持对应文件操作时尝试。
 本地或对端明确报告不支持时可以选择下一候选。鉴权、协议、校验失败、临时资源不足和提交结果未知
@@ -1436,9 +1436,8 @@ HCCS（`transport = "hccs"`）和 `fabric_mem = true`，关闭中转池（`buffe
 每个 Reader 到同一 Home 的所有 lane 共用 8 个在途读窗口名额（`ownerfs_sessions_per_home = 8`），
 默认最多同时预热两条 lane。这里的只读仅指该远端 HIXL 数据路径，不表示整个文件系统只读。
 
-模板以 `node-a` 为例，Node 和 Meta 的示例地址分别为 `192.0.2.10` 和 `192.0.2.20`，ACL 可见设备号为 `0`、`1`。
-两端分别改成本机的 Node ID、对端可达的本机地址、实际路径和本机证书，并配置各自的对端信任
-（`[hixl].trusted_peers` 与 `trusted_node_certs`）；Meta 的 `trusted_node_certs` 须分别将两端 Node ID 绑定到各自的证书。
+模板以 `node-192-0-2-10` 为例，Node 和 Meta 的示例地址分别为 `192.0.2.10` 和 `192.0.2.20`，ACL 可见设备号为 `0`、`1`。
+两端及 Meta 使用一致的 `cluster_nodes` 成员列表。各 Node 按本机 IP 设置身份、发布地址和证书，并在 `[hixl].trusted_peers` 中填写由对端 IP 推导的节点 ID。
 模板中的 `tls_encryption_enabled = true` 需与 Meta 和另一端一致。已有部署按需合并 `fs`、`data_mode` 和 `[hixl]`，保留现场身份、地址和一致的 TLS 策略。
 
 启用中转池时，只设置 `buffer_pool = true` 即可使用默认规格。`buffer_pool_count` 是每个设备池的块数，`buffer_pool_size_mib` 是每块的 MiB 数。每条 lane 有两个池，默认 `4 × 8 MiB × 2 = 64 MiB` HBM。每池块数和每块 MiB 数均为 1..=64，两池合计每条 lane 不超过 512 MiB；Host 收发槽另算。
@@ -1453,7 +1452,7 @@ export HCCL_INTER_HCCS_DISABLE=TRUE
 
 HCCS 中转池要求 `HCCL_INTER_HCCS_DISABLE` 未设置或为 `FALSE`，且 `HCCL_INTRA_ROCE_ENABLE` 未设置或为 `0`。使用服务管理器启动 Node 时，将变量设置在服务进程环境中。
 
-以下示例在已配置 加密 mTLS 和 `cluster_nodes` 的 Node 上设置双卡 Auto。将 `advertise_endpoint` 的示例 IP 换成对端可达的本机 IP；若 gRPC 和 HIXL 使用不同网络，可另设 `[hixl].engine_ip`。
+以下示例在已配置加密 mTLS 和 `cluster_nodes`的 Node 上设置双卡 Auto。将 `advertise_endpoint` 的示例 IP 换成对端可达的本机 IP；若 gRPC 和 HIXL 使用不同网络，可另设 `[hixl].engine_ip`。
 单卡部署只保留一个设备条目；共用参数写在 `[hixl]` 下、首个 `[[hixl.devices]]` 之前。
 
 ```toml

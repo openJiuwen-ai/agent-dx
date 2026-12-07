@@ -4,7 +4,10 @@
 //! other setting is merged, because its checks need the role, the enabled
 //! filesystems, the data mode and the TLS material.
 
-use super::{AuthMode, DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_WINDOWS_PER_HOME, Role, invalid};
+use super::{
+    AuthMode, DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_WINDOWS_PER_HOME, Role,
+    invalid,
+};
 use crate::node::storage::MAX_TRANSFER_BYTES;
 use afs_error::Result;
 use afs_transport::hixl::{

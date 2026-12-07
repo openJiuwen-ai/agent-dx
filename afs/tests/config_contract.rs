@@ -936,7 +936,8 @@ tls_encryption_enabled=true
 tls_ca_certificate='/tmp/ca.pem'
 tls_identity_certificate='/tmp/node.pem'
 tls_identity_private_key='/tmp/node.key'
-tls_server_name='node'";
+id='node-192-0-2-30'
+cluster_nodes=['192.0.2.30','192.0.2.11']";
     for endpoints in [
         "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='http://node.example:18890'",
         "grpc_listen='192.0.2.30:18889'\nadvertise_endpoint='https://[::]/'",
@@ -946,12 +947,8 @@ tls_server_name='node'";
         "grpc_listen='0.0.0.0:18889'",
         "grpc_listen='[::]:18889'",
     ] {
-        let prefix = |mode| {
-            format!(
-                "{ownerfs}\ndata_mode='{mode}'\n{endpoints}\n[trusted_node_certs]\npeer='/tmp/peer.pem'"
-            )
-        };
-        let table = format!("trusted_peers=['peer']\n{HIXL_DEVICE_ID_ONLY}");
+        let prefix = |mode| format!("{ownerfs}\ndata_mode='{mode}'\n{endpoints}");
+        let table = format!("trusted_peers=['node-192-0-2-11']\n{HIXL_DEVICE_ID_ONLY}");
         for mode in ["auto", "hixl"] {
             let error = resolve_hixl_table(&prefix(mode), &table).unwrap_err();
             assert!(
@@ -965,7 +962,13 @@ tls_server_name='node'";
             if mode == "hixl" && !cfg!(feature = "hixl") {
                 continue;
             }
-            let cfg = resolve_hixl_table(&prefix(mode), &table).unwrap();
+            let resolved = resolve_hixl_table(&prefix(mode), &table);
+            if endpoints.contains("advertise_endpoint") {
+                // A HIXL override does not exempt the gRPC address from cluster identity checks.
+                assert!(resolved.unwrap_err().message().contains("advertise_endpoint"));
+                continue;
+            }
+            let cfg = resolved.unwrap();
             let options = cfg.hixl.runtime_options_per_device().unwrap();
             assert_eq!(options[0].engine_id, "192.0.2.10:20007");
         }
@@ -1337,16 +1340,15 @@ tls_encryption_enabled=true
 tls_ca_certificate='/tmp/ca.pem'
 tls_identity_certificate='/tmp/node.pem'
 tls_identity_private_key='/tmp/node.key'
-tls_server_name='node'
-[trusted_node_certs]
-peer='/tmp/peer.pem'";
+id='node-192-0-2-10'
+cluster_nodes=['192.0.2.10','192.0.2.11']";
     let devices = "[[hixl.devices]]
 device_id=0
 [[hixl.devices]]
 device_id=1
 [[hixl.devices]]
 device_id=2";
-    let table = |options: &str| format!("trusted_peers=['peer']\n{options}\n{devices}");
+    let table = |options: &str| format!("trusted_peers=['node-192-0-2-11']\n{options}\n{devices}");
 
     let error = resolve_hixl_table(prefix, &table("ownerfs_sessions_per_home=2")).unwrap_err();
     assert!(error.message().contains("ownerfs_sessions_per_home"));
@@ -1373,7 +1375,7 @@ device_id=2";
     }
 
     let single_lane = format!(
-        "trusted_peers=['peer']\nownerfs_buffered_writes=true\nownerfs_sessions_per_home=1\n{HIXL_DEVICE}"
+        "trusted_peers=['node-192-0-2-11']\nownerfs_buffered_writes=true\nownerfs_sessions_per_home=1\n{HIXL_DEVICE}"
     );
     let cfg = resolve_hixl_table(prefix, &single_lane).unwrap();
     assert_eq!(cfg.hixl.ownerfs_sessions_per_home, 1);

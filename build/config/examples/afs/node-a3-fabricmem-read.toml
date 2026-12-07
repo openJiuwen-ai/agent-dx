@@ -1,6 +1,7 @@
 # Opt-in OwnerFs remote reads on two A3 devices per Node in one super-pod.
 # Replace the example IPs, node IDs, certificate paths and ACL-visible device IDs.
-id = "node-a"
+id = "node-192-0-2-10"
+cluster_nodes = ["192.0.2.10", "192.0.2.11", "192.0.2.20"]
 fs = "ownerfs"
 data_mode = "hixl"
 grpc_listen = "192.0.2.10:7500"
@@ -12,17 +13,14 @@ uds_path = "/opt/adx/run/afs/node-a.sock"
 ownerfs_mount = "/mnt/adx/ownerfs"
 
 # Match the TLS policy on Meta and both Nodes. Each Node uses its own key.
+auth_mode = "mtls"
 tls_encryption_enabled = true
 tls_ca_certificate = "/opt/adx/config/afs/tls/ca.pem"
 tls_identity_certificate = "/opt/adx/config/afs/tls/node-a.pem"
 tls_identity_private_key = "/opt/adx/config/afs/tls/node-a-key.pem"
-tls_server_name = "afs-cluster"
-
-[trusted_node_certs]
-node-b = "/opt/adx/config/afs/tls/node-b.pem"
 
 [hixl]
-trusted_peers = ["node-b"]
+trusted_peers = ["node-192-0-2-11"]
 transport = "hccs"
 buffer_pool = false
 fabric_mem = true

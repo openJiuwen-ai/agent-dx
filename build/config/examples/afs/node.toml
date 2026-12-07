@@ -172,7 +172,7 @@ dfs_write_buffer_idle_bytes = 134217728
 # Auto skips HIXL when no devices are configured. Explicit hixl mode requires
 # at least one device entry. HIXL requires a native HIXL build, encrypted mTLS,
 # cluster_nodes, and an explicit list of peers.
-# trusted_peers = ["node-b"]
+# trusted_peers = ["node-192-0-2-11"] # Add its IP to cluster_nodes first.
 # Enable only when opened data is immutable and read authorization stays valid.
 # ownerfs_snapshot_reads = false
 # Buffered HIXL writes require opt-in on both sides.
