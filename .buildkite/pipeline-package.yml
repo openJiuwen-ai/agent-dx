@@ -31,7 +31,7 @@ steps:
         imagePullSecrets:
         - name: swr-pull-secret
         containers:
-        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:7cd63f1d779963576ba3ddbf258a01af9fad289fb4f0e848a34dfb75d5139ade
+        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:cd24a5dc73a8d7dc4291b61d2a54563ea169f128bc6d76e878e0286087257ae1
           volumeMounts:
           - name: build-cache
             mountPath: /mnt/paas
@@ -164,7 +164,7 @@ steps:
         imagePullSecrets:
         - name: swr-pull-secret
         containers:
-        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:85699f1615b06b46ed214a8a7d689d5b13d5a052d19d498bc1c380ce5c759719
+        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:f9029cb00a54fee63dbdbba5b596c932f87a6dc0175c2c00b17ec19171a9bd3a
           volumeMounts:
           - name: build-cache
             mountPath: /mnt/paas
@@ -305,7 +305,7 @@ steps:
         imagePullSecrets:
         - name: swr-pull-secret
         containers:
-        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:7cd63f1d779963576ba3ddbf258a01af9fad289fb4f0e848a34dfb75d5139ade
+        - image: swr.cn-southwest-2.myhuaweicloud.com/yuanrong-dev/adx-build@sha256:cd24a5dc73a8d7dc4291b61d2a54563ea169f128bc6d76e878e0286087257ae1
           volumeMounts:
           - name: build-cache
             mountPath: /mnt/paas

@@ -14,7 +14,7 @@ export ADX_REDIS_CLI=/usr/local/bin/redis-cli
 
 mkdir -p out/buildkite/logs "$GOCACHE" "$GOMODCACHE"
 source .buildkite/setup-cargo.sh
-adx-verify-build-image
+bash .buildkite/verify-build-image.sh .buildkite/verify-redis-tls.sh
 
 printf 'Go cache=%s\nGo module cache=%s\nRedis=%s\n' \
   "$GOCACHE" "$GOMODCACHE" "$($ADX_REDIS_SERVER --version)"

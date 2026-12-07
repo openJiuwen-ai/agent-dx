@@ -131,6 +131,10 @@ build_args=()
 if [[ $arch == arm64 && ${1:-rust} == rust ]]; then
   build_args=(--build-arg GO_SHA256=b00b694903d126c588c378e72d3545549935d3982635ba3f7a964c9fa23fe3b9)
 fi
+if [[ ${1:-rust} == rust && -n ${ADX_BUILD_IMAGE_TOOLCHAIN:-} ]]; then
+  [[ $ADX_BUILD_IMAGE_TOOLCHAIN == *@sha256:* ]]
+  build_args+=(--build-arg "TOOLS_BASE=$ADX_BUILD_IMAGE_TOOLCHAIN")
+fi
 if [[ ${1:-rust} == rust && -n ${ADX_EROFS_SOURCE_ARCHIVE:-} ]]; then
   [[ -f $ADX_EROFS_SOURCE_ARCHIVE ]]
   cp "$ADX_EROFS_SOURCE_ARCHIVE" build/images/source-cache/erofs-utils-1.8.10.tar.gz
@@ -169,6 +173,7 @@ result = {
     'schema_version': 1,
     'commit': os.environ['BUILDKITE_COMMIT'],
     'source_image': source,
+    'toolchain_image': os.environ.get('ADX_BUILD_IMAGE_TOOLCHAIN', ''),
     'reference': published,
     'platform': platform,
     'dockerfile_sha256': recipe,

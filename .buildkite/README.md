@@ -685,6 +685,13 @@ checks Docker, Buildx/BuildKit, the native daemon platform, storage and access
 to the pinned source image; a failed prerequisite stops that job before build
 or push.
 
+Redis server and CLI are built with TLS and statically linked OpenSSL, so the
+release does not require the builder's OpenSSL shared-library ABI on deployment
+hosts. Image verification and regular build bootstrap run a real mutual-TLS
+PING and verify rejection of clients without a certificate and plaintext clients.
+Bootstrap uses the verifier from the selected checkout, so an older pinned image
+cannot silently bypass the current Redis contract.
+
 `.buildkite/setup-cargo.sh` restores the USTC sparse source settings in
 the persistent ADX Cargo home, including Git dependency caching.
 It exports `CARGO_HOME` from `ADX_CARGO_HOME` inside the build process so image
@@ -713,6 +720,12 @@ The image stage caches the pinned Ubuntu amd64 base in SWR. On a cache miss it
 pulls the identical manifest from a configurable regional mirror and checks its
 config/image digest before publishing. The runtime tools image is cached by its
 Dockerfile/bootstrap recipe; all final image inputs use SWR digest references.
+
+For a Redis-only builder update, `ADX_BUILD_IMAGE_TOOLCHAIN` can select an existing
+digest-pinned build image with the same Rust, Go, Python and OS baseline. The
+Dockerfile reuses that toolchain stage and rebuilds the packaged tools and checks.
+The result records the selected image, and the full verifier still runs before
+and after publication. Omit this variable when changing the base or compiler versions.
 
 ## Build page logs and artifact summary
 

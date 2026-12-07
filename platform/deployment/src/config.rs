@@ -1152,7 +1152,13 @@ fn resolve_profile(input: ProfileDeployment) -> Result<Deployment> {
                     format!("service override config must be an object: {}", role.name()).into(),
                 );
             }
+            // An explicit trust set replaces the profile's example identities.
+            // Retaining them can trust unintended peers or reference absent DER files.
+            let peers = config.pointer("/tls/peers").cloned();
             merge_value(&mut service.config, config);
+            if let Some(peers) = peers {
+                service.config["tls"]["peers"] = peers;
+            }
         }
         service.env.extend(patch.env);
     }

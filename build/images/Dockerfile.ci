@@ -1,7 +1,8 @@
 # ADX build environment bootstrapped from official Ubuntu 20.04.
 # Keep the focal glibc baseline for released GNU binaries.
 ARG BASE
-FROM ${BASE}
+ARG TOOLS_BASE=toolchain
+FROM ${BASE} AS toolchain
 
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -69,6 +70,8 @@ RUN curl --fail --location --retry 3 --connect-timeout 20 --max-time 600 \
     && make -j 8 && make install \
     && rm -rf /tmp/python /tmp/python.tar.xz
 
+FROM ${TOOLS_BASE}
+
 COPY build/runtime/erofs-tools.sh /tmp/erofs-tools.sh
 RUN --mount=type=bind,source=build/images/source-cache,target=/tmp/adx-source-cache \
     mkdir -p /opt/adx-build-tools \
@@ -90,7 +93,10 @@ RUN --mount=type=bind,source=build/images/source-cache,target=/tmp/adx-source-ca
     && echo "${REDIS_SHA256}  /tmp/redis.tar.gz" | sha256sum --check \
     && mkdir /tmp/redis \
     && tar -xzf /tmp/redis.tar.gz -C /tmp/redis --strip-components=1 \
-    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes REDIS_CFLAGS= REDIS_LDFLAGS= redis-server redis-cli \
+    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes REDIS_CFLAGS= REDIS_LDFLAGS= \
+      LIBSSL_LIBS="$(pkg-config --variable=libdir libssl)/libssl.a" \
+      LIBCRYPTO_LIBS="$(pkg-config --variable=libdir libcrypto)/libcrypto.a -ldl -pthread" \
+      redis-server redis-cli \
     && install -m 0755 /tmp/redis/src/redis-server /tmp/redis/src/redis-cli /usr/local/bin/ \
     && rm -rf /tmp/redis /tmp/redis.tar.gz
 
@@ -100,6 +106,7 @@ RUN python3 -m venv /opt/adx-build-tools/python \
        'PyYAML==6.0.2' 'build==1.2.2.post1' 'esdk-obs-python==3.25.8'
 
 COPY .buildkite/verify-build-image.sh /usr/local/bin/adx-verify-build-image
+COPY .buildkite/verify-redis-tls.sh /usr/local/bin/adx-verify-redis-tls
 RUN chmod 0755 /usr/local/bin/adx-verify-build-image \
     && /usr/local/bin/adx-verify-build-image
 

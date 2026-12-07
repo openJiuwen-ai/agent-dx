@@ -163,7 +163,7 @@ service_overrides:
 - 顶层标量覆盖 profile 默认值，未出现的字段保留默认值。
 - `logging` 和 `environment` 对象递归合并。
 - `service_overrides` 按本机角色名定位；默认 Node profile 只有 `adxlet`，Proxy 的环境项也覆盖在该角色下。不能改变角色或增加隐藏进程。
-- 服务 `config` 对象递归合并，`env` 按变量名覆盖。
+- 服务 `config` 对象递归合并，`env` 按变量名覆盖。显式配置的 `config.tls.peers` 整体替换 profile 的默认信任集合；省略时保留默认值，空对象会清空默认 peers。
 - 数组整体替换，不按下标合并。
 - profile 文件不能同时声明完整 `services`，避免两套来源产生歧义。
 - 合并后仍执行与完整部署文件相同的类型检查和部署校验。

@@ -6,7 +6,7 @@ source /etc/os-release
 
 for command in autoconf automake libtoolize pkg-config musl-gcc readelf curl busybox \
   rustc cargo rustup rustfmt clippy-driver go protoc protoc-gen-go protoc-gen-go-grpc \
-  mkfs.erofs fsck.erofs redis-server redis-cli python3 strace; do
+  mkfs.erofs fsck.erofs redis-server redis-cli python3 strace openssl timeout; do
   command -v "$command" >/dev/null || { echo "missing build command: $command" >&2; exit 1; }
 done
 
@@ -24,6 +24,13 @@ go version | grep -F "go1.25.5 linux/$arch"
 [[ $(go env GOROOT) == /usr/local/go ]]
 rustup target list --installed | grep -Fx "${host%-gnu}-musl"
 redis-server --version | grep -F 'v=7.2.5'
+bash "${1:-/usr/local/bin/adx-verify-redis-tls}"
+for redis_binary in redis-server redis-cli; do
+  if readelf -d "$(command -v "$redis_binary")" | grep -E 'NEEDED.*lib(ssl|crypto)\.'; then
+    echo 'Redis must link OpenSSL statically for deployment across supported distributions' >&2
+    exit 1
+  fi
+done
 mkfs.erofs --version | grep -F '1.8.10'
 fsck.erofs --version | grep -F '1.8.10'
 python3 -c 'import build, yaml'

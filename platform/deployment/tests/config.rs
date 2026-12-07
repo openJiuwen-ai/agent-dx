@@ -266,6 +266,42 @@ fn load_rejects_missing_or_malformed_environment_references() {
 }
 
 #[test]
+fn profile_tls_peer_override_replaces_default_trust_set() {
+    let root = tempfile::tempdir().unwrap();
+    for (profile, role) in [
+        ("node", Role::Adxlet),
+        ("coordinator", Role::Coordinator),
+        ("ingress-api", Role::Ingress),
+    ] {
+        for peers in [
+            json!({"node:worker-a": "/custom/tls/worker-a.der"}),
+            json!({}),
+        ] {
+            let mut source = json!({
+                "schema_version": 1,
+                "profile": profile,
+                "service_overrides": {
+                    role.name(): {"config": {"tls": {"peers": peers}}}
+                }
+            });
+            if role == Role::Adxlet {
+                source["service_overrides"][role.name()]["config"]["node_id"] = json!("worker-a");
+            }
+            let path = root.path().join("deployment.yaml");
+            std::fs::write(&path, serde_saphyr::to_string(&source).unwrap()).unwrap();
+            let deployment = Deployment::load(&path).unwrap();
+            let service = deployment
+                .services
+                .iter()
+                .find(|item| item.role == role)
+                .unwrap();
+            assert_eq!(service.config["tls"]["peers"], peers, "profile: {profile}");
+            assert_eq!(service.config["tls"]["server_name"], "auto");
+        }
+    }
+}
+
+#[test]
 fn profile_configuration_recursively_overrides_a_typed_default() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("deployment.yaml");
