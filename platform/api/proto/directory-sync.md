@@ -41,8 +41,13 @@ capture pins a fixed directory version even while writes continue. Traversal,
 value copying, size accounting and chunk construction run outside the View lock.
 A dedicated snapshot-build mutex shares the finished snapshot among watchers of
 the same version; publishers and control RPCs do not acquire this mutex. Replacing
-the cached snapshot releases that mutex before handing the old cache reference
-to the blocking pool for disposal; the request does not wait for that cleanup.
+the cached snapshot releases that mutex before releasing the old cache reference.
+Raw history frames and shared frame batches own their payload through a final-drop
+wrapper: when the last reference disappears, it moves the payload to the originating
+runtime's blocking pool. This also covers slow subscribers completing, closing or
+being cancelled after the cache/history has advanced. No reference-count checks or
+separate cleanup queue are needed. Requests do not wait for disposal; the runtime
+must remain running to execute cleanup and drains started blocking tasks on shutdown.
 Existing subscribers keep their shared references until they finish. Steady
 changes replace affected shared records and copy only their tree paths, not the
 whole directory. This uses the same persistent collection already used by the
@@ -51,7 +56,8 @@ scheduler.
 The shared history retains complete logical batches, bounded by 32 MiB encoded
 payload, 8192 updates and 4096 batches, with a single-batch exception so a large
 committed delta remains replayable. Chunk construction is cached per batch and
-runs outside the View lock. A slow subscriber holds one current shared batch and
+runs outside the View lock. Both full and incremental publishers release the View
+and publication locks before retiring history references. A slow subscriber holds one current shared batch and
 one emitted frame; it does not own a private history. If its cursor was evicted,
 OutOfRange ends the stream and the client starts a fresh snapshot. Snapshot
 capture records the history cursor under the same lock as the captured version.
@@ -82,3 +88,10 @@ records, reconnect, update-then-delete and atomic multipart publication. These
 component tests do not establish deployment-level capacity or control-API SLOs;
 run the combined scale acceptance with representative production records and
 concurrent control requests before claiming that capacity.
+
+Final-release tests use 100,000-record batches encoded above 64 MiB. They observe
+the thread after actual payload destruction for history eviction (with and without
+an outstanding reader), slow snapshot completion, task cancellation and explicit
+stream close. A current-thread runtime keeps async work on the test thread and
+names only its blocking-pool threads, so the tests check thread identity rather
+than inferring disposal from cache-reference counts or elapsed time.

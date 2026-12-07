@@ -96,7 +96,11 @@ impl RoutePublisher {
         if result.is_err() {
             self.view.lock().await.state = PublicationState::CatchingUp;
         }
-        result
+        drop(_refresh);
+        let retired = result?;
+        drop(retired);
+        self.environment_changed.notify_waiters();
+        Ok(())
     }
     /// Rebuild an unavailable publication view from committed storage.
     ///
@@ -111,7 +115,7 @@ impl RoutePublisher {
         }
         self.refresh().await
     }
-    async fn refresh_inner(&self) -> Result<()> {
+    async fn refresh_inner(&self) -> Result<Vec<Arc<directory_history::Entry>>> {
         self.session.repair_publication().await?;
         let (snapshot, receiver) = self.session.publication_snapshot()?;
         let mut next = BTreeMap::new();
@@ -174,9 +178,7 @@ impl RoutePublisher {
             .environment_history
             .publish_prepared(environment_frame, environment_bytes);
         drop(view);
-        drop(retired);
-        self.environment_changed.notify_waiters();
-        Ok(())
+        Ok(retired)
     }
 
     async fn refresh_incremental(&self, changes: Vec<ControlChange>) -> Result<()> {
@@ -352,6 +354,7 @@ impl RoutePublisher {
             .environment_history
             .publish_prepared(environment_frame, environment_bytes);
         drop(view);
+        drop(_refresh);
         drop(retired);
         self.environment_changed.notify_waiters();
         Ok(())

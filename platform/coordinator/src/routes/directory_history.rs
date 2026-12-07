@@ -10,12 +10,59 @@ const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HISTORY_UPDATES: usize = 8192;
 const MAX_HISTORY_FRAMES: usize = 4096;
 
-type Frames = Arc<[pb::EnvironmentDirectoryFrame]>;
+// Shared by the raw history frame and the chunked frame batch. Arc determines
+// the final owner even when a subscription is cancelled or outlives its cache.
+struct Payload<T: Default + Send + 'static> {
+    value: T,
+    runtime: tokio::runtime::Handle,
+    #[cfg(test)]
+    released: Option<tokio::sync::oneshot::Sender<(std::thread::ThreadId, String)>>,
+}
+
+impl<T: Default + Send + 'static> Payload<T> {
+    fn shared(value: T) -> Arc<Self> {
+        Arc::new(Self {
+            value,
+            runtime: tokio::runtime::Handle::current(),
+            #[cfg(test)]
+            released: None,
+        })
+    }
+}
+
+impl<T: Default + Send + 'static> std::ops::Deref for Payload<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: Default + Send + 'static> Drop for Payload<T> {
+    fn drop(&mut self) {
+        let value = std::mem::take(&mut self.value);
+        #[cfg(test)]
+        let released = self.released.take();
+        let release = move || {
+            drop(value);
+            #[cfg(test)]
+            if let Some(released) = released {
+                let thread = std::thread::current();
+                let _ = released.send((thread.id(), thread.name().unwrap_or("").to_owned()));
+            }
+        };
+        // Capture the originating runtime so cancellation need not enter a
+        // runtime context just to release the final shared reference.
+        let _cleanup = self.runtime.spawn_blocking(release);
+    }
+}
+
+type Frames = Arc<Payload<Vec<pb::EnvironmentDirectoryFrame>>>;
 pub type EnvironmentStream =
     Pin<Box<dyn Stream<Item = Result<pb::EnvironmentDirectoryFrame, Status>> + Send>>;
 
 pub(super) struct Entry {
-    frame: Arc<pb::EnvironmentDirectoryFrame>,
+    frame: Arc<Payload<pb::EnvironmentDirectoryFrame>>,
     chunks: OnceCell<Result<Frames, Status>>,
     updates: usize,
     bytes: usize,
@@ -27,7 +74,7 @@ impl Entry {
             .get_or_init(|| async {
                 let frame = self.frame.clone();
                 tokio::task::spawn_blocking(move || {
-                    directory::split(frame.as_ref().clone()).map(Frames::from)
+                    directory::split((**frame).clone()).map(Payload::shared)
                 })
                 .await
                 .map_err(|_| Status::unavailable("directory chunk construction failed"))?
@@ -62,7 +109,7 @@ impl History {
         let entry = Arc::new(Entry {
             bytes,
             updates: frame.upserts.len() + frame.deleted.len(),
-            frame: Arc::new(frame),
+            frame: Payload::shared(frame),
             chunks: OnceCell::new(),
         });
         self.updates += entry.updates;
@@ -169,7 +216,7 @@ pub(super) async fn snapshot(
                 .collect(),
             ..Default::default()
         })
-        .map(Frames::from)
+        .map(Payload::shared)
     })
     .await
     .map_err(|_| Status::unavailable("directory snapshot construction failed"))??;
@@ -180,9 +227,7 @@ pub(super) async fn snapshot(
     });
     let retired = cached.replace(snapshot.clone());
     drop(cached);
-    if let Some(retired) = retired {
-        let _cleanup = tokio::task::spawn_blocking(move || drop(retired));
-    }
+    drop(retired);
     Ok(snapshot)
 }
 
@@ -198,7 +243,7 @@ pub(super) fn subscriber(
         Some((
             view,
             changed,
-            snapshot.frames.clone(),
+            Some(snapshot.frames.clone()),
             0,
             snapshot.cursor,
             closing,
@@ -209,7 +254,7 @@ pub(super) fn subscriber(
                 if *closing.borrow() {
                     return None;
                 }
-                if let Some(frame) = frames.get(index) {
+                if let Some(frame) = frames.as_ref().and_then(|frames| frames.get(index)) {
                     let frame = frame.clone();
                     index += 1;
                     return Some((
@@ -218,7 +263,7 @@ pub(super) fn subscriber(
                     ));
                 }
                 // Release a completed snapshot before waiting for another update.
-                frames = Arc::from([]);
+                frames = None;
                 let ready = changed.notified();
                 tokio::pin!(ready);
                 ready.as_mut().enable();
@@ -226,7 +271,7 @@ pub(super) fn subscriber(
                 match next {
                     Ok(Some(entry)) => match entry.frames().await {
                         Ok(next) => {
-                            frames = next;
+                            frames = Some(next);
                             index = 0;
                             cursor += 1;
                         }
@@ -247,8 +292,8 @@ pub(super) fn subscriber(
 mod tests {
     use super::*;
 
-    #[test]
-    fn history_keeps_small_frames_and_detects_a_weighted_gap() {
+    #[tokio::test]
+    async fn history_keeps_small_frames_and_detects_a_weighted_gap() {
         let mut history = History::default();
         for _ in 0..100 {
             history.publish(pb::EnvironmentDirectoryFrame::default());
@@ -272,7 +317,7 @@ mod snapshot_tests {
     use futures_util::StreamExt;
     use std::collections::BTreeMap;
 
-    fn view(count: usize) -> Arc<Mutex<View>> {
+    pub(super) fn view(count: usize) -> Arc<Mutex<View>> {
         Arc::new(Mutex::new(View {
             revision: Some(1),
             state: PublicationState::Ready,
@@ -466,3 +511,7 @@ mod snapshot_tests {
         assert_eq!(next.revision, MAX_HISTORY_FRAMES as u64 + 3);
     }
 }
+
+#[cfg(test)]
+#[path = "directory_retirement_tests.rs"]
+mod retirement_tests;
