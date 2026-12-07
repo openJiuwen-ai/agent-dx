@@ -602,4 +602,3 @@ is registered from a Tokio runtime; close still publishes final bytes.
 The repeatable local contention probe is documented in
 [Data-plane contention validation](../docs/testing/data-plane-contention.md).
 Local synthetic and loopback results do not establish real cluster capacity.
-

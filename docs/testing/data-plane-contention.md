@@ -117,3 +117,6 @@ TLS, the Relay H2 implementation, or runtime creation.
 For a direct invocation, `ADX_SAMPLER_BENCH_INTERVAL_MS` overrides the sampling
 interval in test builds only; omission uses the production constant. The JSON
 records the effective interval, allowing frequency comparisons with one binary.
+
+The [author-run validation record](data-plane-contention-results.md) records
+manual stress checks, per-run measurements and their attribution limits.
