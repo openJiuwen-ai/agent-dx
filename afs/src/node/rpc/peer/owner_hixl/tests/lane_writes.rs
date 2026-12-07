@@ -1,0 +1,135 @@
+use super::*;
+
+// One request slot is enough to consume both directions sequentially. The
+// session count must be independent of the window admission limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_lane_reuses_one_wire_across_reads_and_writable_opens() {
+    let fixture = fixture(policy(DataMode::Hixl), true).await;
+    let offset = content().len() as u64;
+    fixture
+        .with_open(libc::O_WRONLY, move |client, file| {
+            assert_eq!(client.write(&grant(), &file, offset, b"abc").unwrap(), 3);
+        })
+        .await;
+    assert_eq!(fixture.negotiations(), 1, "a writer needs no read session");
+    fixture
+        .with_open(libc::O_RDONLY, move |client, file| {
+            assert_eq!(read(&client, &file, offset, 3).unwrap(), b"abc");
+        })
+        .await;
+    fixture
+        .with_open(libc::O_WRONLY, move |client, file| {
+            assert_eq!(client.write(&grant(), &file, offset, b"def").unwrap(), 3);
+        })
+        .await;
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(fixture.connects(), 1);
+    assert_eq!(fixture.native_read_batches(), 1);
+    assert_eq!(fixture.native_writes(), 2);
+    assert_eq!(fixture.grpc_reads(), 0);
+    assert_eq!(
+        &fixture.source.data.lock().unwrap()[content().len()..],
+        b"def"
+    );
+    fixture.wait_released().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_uses_the_same_wire_while_another_window_is_reading() {
+    let mut policy = policy(DataMode::Hixl);
+    policy.sessions_per_home = 2;
+    let fixture = fixture(policy, true).await;
+    let file = fixture
+        .with_client(|client| open(&client, libc::O_RDONLY))
+        .await;
+    let pause = lane_isolation::PauseFirstRead::new(&fixture.native);
+    let read_task = tokio::spawn(fixture.reader.clone().fetch(
+        FetchRequest {
+            home: "node-a".to_owned(),
+            client: fixture.client.cloned_client().unwrap(),
+            access: root_access(&grant()),
+            handle: file.handle,
+            offset: 0,
+            size: 1000,
+            deadline: Instant::now() + fixture.reader.timeout,
+        },
+        None,
+    ));
+    fixture
+        .wait_until("the reader entered native READ", |fixture| {
+            fixture.native.reads_started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+    let pinned = fixture.exports.active();
+    assert!(pinned > 0);
+    let offset = FILE_BYTES as u64;
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        fixture.with_open(libc::O_WRONLY, move |client, file| {
+            assert_eq!(client.write(&grant(), &file, offset, b"mixed").unwrap(), 5);
+            client.release(&grant(), file).unwrap();
+        }),
+    )
+    .await
+    .expect("WRITE and file Close must finish while the other window is reading");
+    fixture
+        .wait_until("the writer returned its successor window", |fixture| {
+            fixture.exports.active() == pinned
+        })
+        .await;
+    assert!(!read_task.is_finished());
+    assert_eq!(operations(&fixture.registry, "close"), 0);
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(fixture.connects(), 1);
+    assert_eq!(fixture.native_writes(), 1);
+    assert_eq!(fixture.handler.grpc_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(&fixture.source.data.lock().unwrap()[FILE_BYTES..], b"mixed");
+
+    drop(pause);
+    let Fetched::Window(window) = read_task.await.unwrap().unwrap() else {
+        panic!("the original read must complete through HIXL");
+    };
+    assert_eq!(window.bytes.as_ref(), &content()[..1000]);
+    fixture.wait_released().await;
+    assert_eq!(fixture.home_quarantines(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_lane_commit_recovers_the_original_append_receipt() {
+    let requests = Arc::new(StdMutex::new(Vec::new()));
+    let fixture = fixture_with_commit_loss(
+        policy(DataMode::Hixl),
+        true,
+        MemorySource::new(content(), 2),
+        Arc::new(MemoryExports::new(SLOT, 2)),
+        SLOT,
+        RELEASE_PARK,
+        Some(CommitLoss {
+            requests: requests.clone(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    fixture
+        .with_open(libc::O_WRONLY | libc::O_APPEND, |peer, file| {
+            assert_eq!(
+                peer.write(&grant(), &file, content().len() as u64, b"once")
+                    .unwrap(),
+                2
+            );
+        })
+        .await;
+    fixture.wait_released().await;
+    let observed = requests.lock().unwrap();
+    assert_eq!(observed.len(), PREPARE_ATTEMPTS);
+    assert!(
+        observed
+            .iter()
+            .all(|request| !request.is_empty() && request == &observed[0])
+    );
+    assert_eq!(fixture.native_writes(), 1);
+    assert_eq!(
+        *fixture.source.data.lock().unwrap(),
+        [content(), b"on".to_vec()].concat()
+    );
+}

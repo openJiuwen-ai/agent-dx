@@ -84,17 +84,24 @@ fn authenticated_node_id<T>(
     if !meta.enforce_peer_identity {
         return Ok(None);
     }
-    let certs = afs_transport::grpc::peer_certificates(request).ok_or_else(|| {
-        permission_denied("mTLS peer certificate is required for Meta authority RPC")
-    })?;
-    let leaf = certs.first().ok_or_else(|| {
-        permission_denied("mTLS peer certificate chain did not contain a leaf certificate")
-    })?;
-    let node_id = meta
-        .trusted_nodes_by_der
+    if let Some(node_id) = afs_transport::grpc::peer_node_id(request) {
+        return Ok(Some(node_id));
+    }
+    if meta.test_peer_nodes_by_der.is_empty() {
+        return Err(permission_denied(
+            "mTLS connection has no authenticated AFS node identity",
+        ));
+    }
+    let leaf = afs_transport::grpc::peer_certificates(request)
+        .and_then(|certs| certs.first().cloned())
+        .ok_or_else(|| {
+            permission_denied("test peer certificate is required for identity mapping")
+        })?;
+    meta.test_peer_nodes_by_der
         .get(leaf.as_ref())
-        .ok_or_else(|| permission_denied("mTLS peer certificate is not trusted for any node"))?;
-    Ok(Some(node_id.clone()))
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| permission_denied("test mTLS peer certificate is not mapped"))
 }
 
 fn validate_root_access_identities(
@@ -840,9 +847,18 @@ impl OwnerRootsService for OwnerRootsRpc {
         &self,
         request: Request<WatchRootCommandsRequest>,
     ) -> Result<Response<Self::WatchRootCommandsStream>, Status> {
+        let authenticated = authenticated_node_id(&self.0, &request)?;
         let request = request.into_inner();
         require_text(&request.node_id, "node_id")?;
         require_text(&request.session_id, "session_id")?;
+        if let Some(authenticated) = authenticated
+            && authenticated != request.node_id
+        {
+            return Err(permission_denied(format!(
+                "authenticated node {authenticated} does not match node_id {}",
+                request.node_id
+            )));
+        }
         let ownership = self
             .0
             .watch_budget

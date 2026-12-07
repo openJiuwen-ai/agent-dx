@@ -22,6 +22,7 @@ namespace afs_hixl_numa {
 const char *pci_root();
 const char *cpu_root();
 bool owner_cpus(cpu_set_t &mask);
+bool set_owner_cpus(const cpu_set_t &mask);
 bool pci_address(int32_t logic_id, unsigned &bus, unsigned &device, unsigned &function);
 long get_policy(int *mode);
 long set_policy(int mode, const unsigned long *mask, unsigned long maxnode);
@@ -31,6 +32,10 @@ static const char *cpu_root() { return "/sys/devices/system/cpu"; }
 static bool owner_cpus(cpu_set_t &mask) {
     // pid 0 selects the calling lane thread, including its cpuset restrictions.
     return sched_getaffinity(0, sizeof(mask), &mask) == 0;
+}
+
+static bool set_owner_cpus(const cpu_set_t &mask) {
+    return sched_setaffinity(0, sizeof(mask), &mask) == 0;
 }
 
 static bool pci_address(int32_t logic_id, unsigned &bus, unsigned &device, unsigned &function) {
@@ -122,6 +127,30 @@ HostNode preferred_node(int32_t user_device) {
     }
     return {-1, "unknown"};
 }
+
+ScopedDeviceCpus::ScopedDeviceCpus(int32_t user_device) {
+    if (user_device < 0) { return; }
+    node_ = pci_node(user_device);
+    if (node_ < 0 || !owner_cpus(original_)) { return; }
+    cpu_set_t local{};
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &original_) && cpu_node(cpu) == node_) { CPU_SET(cpu, &local); }
+    }
+    if (CPU_COUNT(&local) == 0) { return; }
+    if (!CPU_EQUAL(&local, &original_)) {
+        if (!set_owner_cpus(local)) { return; }
+        changed_ = true;
+    }
+    local_ = true;
+}
+
+bool ScopedDeviceCpus::restore() {
+    if (changed_ && !set_owner_cpus(original_)) { return false; }
+    changed_ = false;
+    return true;
+}
+
+ScopedDeviceCpus::~ScopedDeviceCpus() { restore(); }
 
 ScopedPreference::ScopedPreference(int node) {
     int mode;

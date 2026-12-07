@@ -139,6 +139,7 @@ impl CoordinatorRpc {
                     failed_revision: Some(record.revision),
                     node_session_id: session_id.clone(),
                     coordinator_epoch,
+                    termination: None,
                 })
                 .await
                 .map_err(adx_protocol::dependency_status)?

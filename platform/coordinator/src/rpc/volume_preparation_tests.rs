@@ -19,6 +19,7 @@ async fn volume_preparation_releases_state_and_rejects_changed_spec() {
                 dynamic_nodes: false,
                 backend_id: "server:/export".into(),
                 node_roots: BTreeMap::from([("node".into(), "/mnt/sfs".into())]),
+                base_path: None,
                 tenant_paths: BTreeMap::from([("tenant".into(), "workspaces".into())]),
             },
         )]);

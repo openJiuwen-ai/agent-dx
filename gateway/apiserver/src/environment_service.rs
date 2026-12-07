@@ -69,17 +69,13 @@ impl CreateReplays {
 pub struct EnvironmentService {
     pub(crate) creation_metrics: crate::metrics::CreationMetrics,
     pub(crate) clients: Arc<Clients>,
+    /// Same cache the Coordinator watch fills; read on every create admission.
+    host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
     operations: Operations,
     creates: Mutex<CreateReplays>,
     names: Mutex<HashMap<String, CreateKey>>,
     #[cfg(test)]
     cleanup_started: [tokio::sync::Notify; 2],
-    /// In-process embedded Activator operations (activations, bindings and
-    /// their environment management calls) currently executing. They run
-    /// inside Ingress connection tasks, so the management HTTP connection
-    /// count cannot see them; shutdown waits for this gauge instead —
-    /// "management HTTP at zero ≠ activations finished".
-    pub(crate) embedded_operations: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl EnvironmentService {
@@ -93,11 +89,11 @@ impl EnvironmentService {
                 pending: HashMap::new(),
                 completed: Cache::new(clients.config.cache_entries),
             }),
+            host_path_policy: clients.host_path_policy.clone(),
             clients,
             names: Mutex::default(),
             #[cfg(test)]
             cleanup_started: Default::default(),
-            embedded_operations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let weak = Arc::downgrade(&service);
         tokio::spawn(async move {
@@ -161,14 +157,18 @@ impl EnvironmentService {
     pub fn metrics(&self) -> String {
         let mut output = self.creation_metrics.render();
         output.push_str(&self.clients.environment_directory_metrics());
+        // Revision of the frame admission currently follows; 0 means no frame has
+        // arrived yet, so the create gate is failing open.
+        output.push_str(&format!(
+            "# TYPE adx_apiserver_host_path_policy_revision gauge\nadx_apiserver_host_path_policy_revision {}\n",
+            self.host_path_policy.revision()
+        ));
         output
     }
 
-    /// Embedded Activator operations currently executing (see the field
-    /// comment). The shutdown completion criterion reads this.
-    pub fn embedded_operations(&self) -> usize {
-        self.embedded_operations
-            .load(std::sync::atomic::Ordering::Relaxed)
+    /// The admission policy cache the Coordinator watch fills.
+    pub fn host_path_policy(&self) -> &crate::host_path_policy::HostPathPolicy {
+        &self.host_path_policy
     }
 
     /// Inspect the caller-visible Environment through the same versioned
@@ -243,6 +243,23 @@ impl EnvironmentService {
                 return Err(Status::invalid_argument(
                     "host_path must be an absolute path without traversal",
                 ));
+            }
+            // Denial precedes the allowlist: a path on the denied set stays denied
+            // even when an allowlist wildcard would otherwise admit it. While no
+            // policy frame has arrived the decision is absent and admission fails
+            // open, so an unsynchronized Coordinator cannot block all creates.
+            if let Some(decision) = self.host_path_policy.decision(path) {
+                if decision.denied {
+                    self.creation_metrics.host_path_denied();
+                    adx_observability::warn!(
+                        host_path = %path,
+                        policy_revision = decision.revision,
+                        "host_path denied by the Coordinator policy"
+                    );
+                    return Err(Status::permission_denied(
+                        "host_path is denied by denied_host_paths",
+                    ));
+                }
             }
             if !self
                 .clients
@@ -348,20 +365,6 @@ impl EnvironmentService {
             "Workspace affinity skipped; scheduling without the owner preference"
         );
         Ok(spec)
-    }
-
-    pub async fn create_request(
-        &self,
-        input: Value,
-        request_id: &str,
-        caller: &pb::CallerContext,
-    ) -> Result<Value, Status> {
-        self.creation_metrics.embedded_request();
-        let spec = self
-            .prepare_create_with_workspace_affinity(input.clone(), caller, request_id)
-            .await
-            .inspect_err(|error| self.creation_metrics.rejection(error))?;
-        Box::pin(self.create(spec, input, request_id, caller)).await
     }
 
     pub async fn create(
@@ -647,8 +650,8 @@ impl EnvironmentService {
         let budget = deadline.remaining().map_err(|_| {
             Status::deadline_exceeded("create deadline exceeded during ownership lookup")
         })?;
-        // The RPC future is large in debug builds; keep it off the nested
-        // embedded HTTP/Activator polling stack while preserving cancellation.
+        // The RPC future is large in debug builds; keep it off the HTTP
+        // polling stack while preserving cancellation.
         let (result, source) = Box::pin(self.clients.create_environment(
             pb::CreateEnvironmentRequest {
                 request_id: request_id.to_owned(),
@@ -907,45 +910,6 @@ fn map_create_owner_error(error: Status) -> Status {
         Status::already_exists("environment name is already owned by another tenant")
     } else {
         error
-    }
-}
-
-/// Embedded Ingress uses the same tenant-filtered directory as the public instance API.
-/// No runtime credentials or EnvironmentSpec are returned to business adapters.
-#[async_trait::async_trait]
-impl data_plane_gateway::ingress::environment_files::EnvironmentDirectory for EnvironmentService {
-    async fn authorize(
-        &self,
-        tenant: &str,
-        environment_id: &str,
-    ) -> Result<(), data_plane_gateway::ingress::environment_files::ReadError> {
-        use data_plane_gateway::ingress::environment_files::ReadError;
-        if tenant.trim().is_empty() || environment_id.trim().is_empty() {
-            return Err(ReadError::Identity);
-        }
-        let response = self
-            .inspect(tenant, environment_id)
-            .await
-            .map_err(|error| match error.code() {
-                Code::NotFound | Code::PermissionDenied => ReadError::NotFound,
-                _ => ReadError::Runtime,
-            })?
-            .ok_or(ReadError::NotFound)?;
-        let record = response.record.ok_or(ReadError::Runtime)?;
-        let spec = record.spec.ok_or(ReadError::Runtime)?;
-        if spec.tenant_id != tenant || spec.id != environment_id {
-            return Err(ReadError::NotFound);
-        }
-        if !matches!(
-            pb::EnvironmentState::try_from(record.state),
-            Ok(pb::EnvironmentState::Running
-                | pb::EnvironmentState::Pausing
-                | pb::EnvironmentState::Paused
-                | pb::EnvironmentState::Resuming)
-        ) {
-            return Err(ReadError::Runtime);
-        }
-        Ok(())
     }
 }
 

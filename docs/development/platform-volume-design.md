@@ -35,9 +35,9 @@ Kubernetes 的 ReadWriteOnce 限制节点，仍允许同节点多个 Pod 使用�
 
 ## 2 当前实现与改动位置
 
-当前 [Mount](../../platform/crates/core/src/execution.rs) 同时保存内联或 VolumeRef 来源、目标、选项和内联目录创建属性；[公共请求转换](../../gateway/apiserver/src/contract.rs) 将 host_path 等内联来源转成平台类型；[Agent 模板](../../agent/crates/core/src/mounts.rs) 渲染挂载路径；[节点目录准备](../../platform/adxlet/src/managed_mounts.rs) 在启动和恢复时处理显式目录创建。
+当前 [Mount](../../platform/crates/core/src/execution.rs) 同时保存内联或 VolumeRef 来源、目标、选项和内联目录创建属性；[公共请求转换](../../gateway/apiserver/src/contract.rs) 将 host_path 等内联来源转成平台类型；[Agent 模板](../../recipes/adx-run/crates/core/src/mounts.rs) 渲染挂载路径；[节点目录准备](../../platform/adxlet/src/managed_mounts.rs) 在启动和恢复时处理显式目录创建。
 
-现有 [Coordinator 恢复](../../platform/coordinator/src/lib.rs) 只恢复持久化分配，未分配创建等待为内存态；现有持久化 resume 意图继续保留，不与新建等待混同。[Activator](../../agent/activator/src/lib.rs) 已先保存稳定 Binding/Environment 身份，查询不到 Environment 时使用原 ID 创建，在请求总期限内，已按原身份查询并对可重试的断连或未知结果退避重试；不新增后台激活恢复。
+现有 [Coordinator 恢复](../../platform/coordinator/src/lib.rs) 只恢复持久化分配，未分配创建等待为内存态；现有持久化 resume 意图继续保留，不与新建等待混同。[Activator](../../recipes/adx-run/activator/src/lib.rs) 已先保存稳定 Binding/Environment 身份，查询不到 Environment 时使用原 ID 创建，在请求总期限内，已按原身份查询并对可重试的断连或未知结果退避重试；不新增后台激活恢复。
 
 现有 [expire_nodes / invalidate_node](../../platform/coordinator/src/rpc.rs) 根据心跳超时失效节点；[持久化失效处理](../../platform/coordinator/src/storage/failure.rs) 已将节点不可用、旧执行结果失效、资源不再持有和准确匹配的 exclusive 卷占用释放原子提交；初始化持有者失联会保留待修复状态。[跨节点恢复](../../platform/coordinator/src/storage/recovery.rs) 仍要求有效且可跨节点读取的恢复点，本方案不新增无恢复点时的冷启动回退。
 

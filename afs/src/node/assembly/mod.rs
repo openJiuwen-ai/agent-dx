@@ -83,6 +83,8 @@ async fn assemble_and_serve(
     on_shutdown: impl FnOnce() -> std::time::Instant,
     #[cfg(feature = "ownerfs")] hixl: &mut hixl::Hixl,
 ) -> Result<(), BoxError> {
+    // Validate credentials before binding any listener.
+    afs_transport::grpc::SecurityManager::new_for_node(cfg.tls_config(), cfg.local_node_ip())?;
     // 1–2. Bind all TCP ingress before spawning services. A failed bind
     // cannot leave a half-ready Node. Storage opens before registration.
     let management_labels = cfg.management.registration_labels()?;

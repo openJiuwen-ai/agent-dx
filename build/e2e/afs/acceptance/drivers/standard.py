@@ -499,22 +499,13 @@ def string_toml_value(values: dict[str, Any], key: str) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def string_map_toml_value(values: dict[str, Any], key: str) -> dict[str, str]:
+def string_list_toml_value(values: dict[str, Any], key: str) -> list[str]:
     value = first_toml_value(values, key)
-    if isinstance(value, dict):
-        return {str(name): str(path) for name, path in value.items() if isinstance(path, str) and path}
     if isinstance(value, list):
-        return {str(index): item for index, item in enumerate(value) if isinstance(item, str) and item}
+        return [item for item in value if isinstance(item, str) and item]
     if isinstance(value, str) and value:
-        return {key: value}
-    prefix = f"{key}."
-    prefix_length = len(prefix)
-    children = {
-        name[prefix_length:]: child
-        for name, child in values.items()
-        if name.startswith(prefix) and isinstance(child, str) and child
-    }
-    return children
+        return [value]
+    return []
 
 
 def file_digest(path_text: str | None) -> dict[str, Any] | None:
@@ -533,26 +524,23 @@ def config_summary(path: Path) -> dict[str, Any]:
     values = flattened_toml_values(parsed)
     tls_names = ("tls_ca_certificate", "tls_identity_certificate", "tls_identity_private_key")
     tls = {name: file_digest(string_toml_value(values, name)) for name in tls_names if string_toml_value(values, name)}
-    trusted_node_certs = {
-        name: file_digest(cert_path) for name, cert_path in string_map_toml_value(values, "trusted_node_certs").items()
-    }
-    tls_required = bool(
-        any(string_toml_value(values, name) for name in tls_names)
-        or string_toml_value(values, "tls_server_name")
-        or trusted_node_certs
-    )
+    auth_mode = string_toml_value(values, "auth_mode") or "mtls"
+    cluster_nodes = string_list_toml_value(values, "cluster_nodes")
+    tls_required = auth_mode == "mtls" or bool(tls)
     tls_missing = [name for name in tls_names if tls_required and not string_toml_value(values, name)]
+    encryption = first_toml_value(values, "tls_encryption_enabled")
     return {
         "path": str(path),
         "sha256": sha256_file(path),
         "grpc_listen": string_toml_value(values, "grpc_listen"),
         "rest_listen": string_toml_value(values, "rest_listen"),
         "meta_endpoint": string_toml_value(values, "meta_endpoint"),
-        "tls_server_name": string_toml_value(values, "tls_server_name"),
+        "auth_mode": auth_mode,
+        "cluster_nodes": cluster_nodes,
+        "tls_encryption_enabled": encryption if isinstance(encryption, bool) else auth_mode == "mtls",
         "tls_required": tls_required,
         "tls_missing": tls_missing,
         "tls": tls,
-        "trusted_node_certs": trusted_node_certs,
     }
 
 

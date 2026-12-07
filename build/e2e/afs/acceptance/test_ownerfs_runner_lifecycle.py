@@ -26,6 +26,7 @@ class OwnerFsRunnerEvidenceTests(unittest.TestCase):
     def runner(self, root="/unused-test"):
         args = MODULE.parse_args([
             "--host-b", "127.0.0.1", "--host-c", "127.0.0.1",
+            "--meta-ip", "192.0.2.10", "--node-a-ip", "192.0.2.11", "--node-b-ip", "192.0.2.12",
             "--bin-dir", "/unused-tools", "--run-id", "lifecycle",
             "--remote-tmp", root,
         ])
@@ -47,6 +48,17 @@ class OwnerFsRunnerEvidenceTests(unittest.TestCase):
         self.assertIn("A_mount", result)
         self.assertIn("B_mount", result)
 
+    def test_meta_arguments_use_ip_identity_and_cluster_allow_list(self):
+        runner = self.runner()
+        argv = shlex.split(runner.meta_arguments())
+        self.assertEqual(argv[argv.index("--id") + 1], "node-192-0-2-10")
+        self.assertEqual(
+            argv[argv.index("--cluster-nodes") + 1],
+            "192.0.2.10,192.0.2.11,192.0.2.12",
+        )
+        self.assertEqual(runner.node_a_id, "node-192-0-2-11")
+        self.assertEqual(runner.node_b_id, "node-192-0-2-12")
+
     def test_directory_name_is_not_proof_of_ownerfs_mount(self):
         runner = self.runner()
         for role in [runner.a, runner.b]:
@@ -61,8 +73,7 @@ class OwnerFsRunnerEvidenceTests(unittest.TestCase):
         runner = self.runner()
         root = "race-root"
         root_id = "root-" + root.encode().hex()
-        for winner in ("node-a-", "node-b-"):
-            expected = winner + runner.run_id
+        for expected in (runner.node_a_id, runner.node_b_id):
             runner.remote_wait_http = lambda *_args, **_kwargs: {
                 "body": json.dumps({"root_id": root_id, "home_node_id": expected}),
             }
@@ -188,6 +199,8 @@ class OwnerFsRestBodyTests(unittest.TestCase):
         self.thread.start()
         args = MODULE.parse_args([
             "--host-b", "127.0.0.1", "--host-c", "127.0.0.1",
+            "--meta-ip", "192.0.2.10", "--node-a-ip", "192.0.2.11", "--node-b-ip", "192.0.2.12",
+            "--expected-home-node-id", "node-a-rest-body",
             "--bin-dir", "/unused-tools", "--run-id", "rest-body",
             "--meta-rest-port", str(self.server.server_port),
         ])

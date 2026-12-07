@@ -15,10 +15,7 @@ use afs::node::rpc::{
 };
 use afs::node::{
     rpc::{
-        data::{
-            MtlsPeerAuthenticator, PeerAuthenticator, make_owner_files_handler,
-            make_owner_files_server_with_handler,
-        },
+        data::{PeerAuthenticator, make_owner_files_handler, make_owner_files_server_with_handler},
         peer::owner_files_client_from_channel,
     },
     storage::LocalFs,
@@ -57,11 +54,8 @@ use afs_protocol::node_data::{
 use afs_transport::rdma::RdmaEndpoint;
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
-use tonic::{
-    metadata::MetadataMap,
-    transport::{
-        Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig,
-    },
+use tonic::transport::{
+    Certificate, Channel, ClientTlsConfig, Endpoint, Identity, Server, ServerTlsConfig,
 };
 
 const CA_PEM: &str = r#"-----BEGIN CERTIFICATE-----
@@ -400,9 +394,8 @@ struct RequireMtlsNodeB;
 impl PeerAuthenticator for RequireMtlsNodeB {
     fn authenticate(
         &self,
-        _metadata: &MetadataMap,
-        _remote_addr: Option<std::net::SocketAddr>,
         peer_cert_der: Option<&[u8]>,
+        _: Option<&str>,
     ) -> afs_error::Result<String> {
         if peer_cert_der.is_none() {
             return Err(afs_error::Error::coded(
@@ -1993,7 +1986,7 @@ async fn mtls_ownerfiles_grpc_roundtrip_uses_real_ownerfs_backend() {
             ca_certificate: ca,
             identity_certificate: cert,
             identity_private_key: key,
-            server_name: "localhost".into(),
+            allowed_node_ips: vec![],
         },
         4,
     )
@@ -2484,11 +2477,6 @@ fn root_access_for(grant: &RootGrant) -> RootAccess {
         fencing_token: grant.fencing_token.clone(),
         home_session_id: grant.home_session_id.clone(),
     }
-}
-
-#[test]
-fn mtls_authenticator_is_available_for_exact_der_mapping() {
-    assert!(MtlsPeerAuthenticator::new(vec![("node-b".to_owned(), vec![1, 2, 3])]).is_ok());
 }
 
 fn owner_test_lock(

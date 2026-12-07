@@ -654,11 +654,11 @@ A fast PTY child may finish before the initial resize. The SDK drains queued
 terminal frames when that resize encounters an already closed connection; a
 closed connection without terminal status still raises `PtyError`.
 
-`token` and `ADX_TOKEN` are optional: transports send the Key when present and
-omit ADX credentials otherwise; the server enforces authentication. A trusted
-single-tenant server accepts either form with
-`ConnectionConfig(server_address="adx.internal:8080", use_tls=False)`;
-see [deployment configuration](../../../../docs/deployment/no-tls.md).
+`get_port_auth_headers()` returns headers built from the configured token. The
+caller chooses whether to attach them according to the port-forwarding policy;
+optional port authentication refers to that policy. WSS reverse tunnels also use
+the configured token. `token_provider` refreshes credentials for pooled HTTP
+requests, command watch connections, and explicitly configured PTY sessions.
 
 ## Build and test
 

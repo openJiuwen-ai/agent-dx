@@ -17,7 +17,7 @@ REPO = SCRIPT.resolve().parents[5]
 
 
 class ThreeNodeConfigTests(unittest.TestCase):
-    def test_node_c_has_distinct_paths_and_preserves_peer_certificates(self):
+    def test_node_c_has_distinct_ip_identity_paths_and_cluster_membership(self):
         owner = module.load_owner_helpers(REPO)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -27,17 +27,20 @@ class ThreeNodeConfigTests(unittest.TestCase):
                 scenario._rewrite_configs()
             b = (root / "etc/node-b.toml").read_text()
             c = (root / "etc/node-c.toml").read_text()
-            self.assertIn('id = "node-c"', c)
-            self.assertIn('grpc_listen = "127.0.0.4:', c)
+            self.assertIn('id = "node-10-203-0-42"', c)
+            self.assertIn('grpc_listen = "10.203.0.42:', c)
             self.assertIn(f'data_dir = "{root}/node-c/state"', c)
             self.assertIn(f'dfs_mount = "{root}/node-c/mount/dfs"', c)
             self.assertNotIn("ownerfs_mount =", c)
             self.assertIn('fs = "dfs"', c)
-            trusted_b = next(line for line in b.splitlines() if line.startswith("trusted_node_certs ="))
-            trusted_c = next(line for line in c.splitlines() if line.startswith("trusted_node_certs ="))
-            self.assertEqual(trusted_b, trusted_c)
-            for node in ("node-a", "node-b", "node-c"):
-                self.assertIn(f'{node} = "{root}/tls/{node}.pem"', trusted_c)
+            self.assertIn(f'rest_listen = "127.0.0.1:{owner.NODE_REST}"', c)
+            cluster_b = next(line for line in b.splitlines() if line.startswith("cluster_nodes ="))
+            cluster_c = next(line for line in c.splitlines() if line.startswith("cluster_nodes ="))
+            self.assertEqual(cluster_b, cluster_c)
+            for address in ("10.203.0.30", "10.203.0.40", "10.203.0.41", "10.203.0.42"):
+                self.assertIn(address, cluster_c)
+            self.assertIn('auth_mode = "mtls"', c)
+            self.assertIn("tls_encryption_enabled = true", c)
 
 
 if __name__ == "__main__":

@@ -600,7 +600,11 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
         &self,
         request: Request<pb::WatchEnvironmentsRequest>,
     ) -> std::result::Result<Response<Self::WatchEnvironmentsStream>, Status> {
-        if self.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server identity required"));
         }
         let closing = self.closing.subscribe();
@@ -647,7 +651,11 @@ impl pb::route_service_server::RouteService for RoutePublisher {
         &self,
         request: Request<pb::WatchRoutesRequest>,
     ) -> std::result::Result<Response<Self::WatchRoutesStream>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Ingress {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Ingress)
+        {
             return Err(Status::permission_denied("Ingress identity required"));
         }
         let mut closing = self.closing.subscribe();

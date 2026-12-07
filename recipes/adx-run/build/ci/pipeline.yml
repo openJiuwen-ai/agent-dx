@@ -1,0 +1,15 @@
+steps:
+  - label: "Check & Test · adx-run Recipe"
+    key: adx-run-check
+    command: bash recipes/adx-run/build/ci/check.sh
+    timeout_in_minutes: 30
+    env:
+      JOBS: "4"
+  - label: "Release · adx-run Recipe"
+    key: adx-run-release
+    depends_on:
+      - adx-run-check
+    command: bash recipes/adx-run/build/release.sh
+    timeout_in_minutes: 30
+    env:
+      JOBS: "4"

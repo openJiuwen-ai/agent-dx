@@ -231,6 +231,7 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
             reason: adx_core::RuntimeFailureReason::OomKilled,
             exit_code: Some(137),
             message: "environment backend was OOM-killed".into(),
+            quota: None,
         }),
         last_operation: None,
     };
@@ -253,6 +254,133 @@ fn record_roundtrip_preserves_identity_state_and_ownership() {
     let mut invalid = wire;
     invalid.assignment.as_mut().unwrap().environment_id = "other".into();
     assert!(EnvironmentRecord::try_from(invalid).is_err());
+}
+
+#[test]
+fn termination_rejects_non_quota_reasons_and_missing_evidence() {
+    let quota = control::WorkspaceQuota {
+        host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+        quota_bytes: 1,
+        usage_bytes: 2,
+        sampled_at_unix_millis: 3,
+    };
+    let termination = control::Termination {
+        reason: control::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
+        message: "terminated".into(),
+        quota: Some(quota.clone()),
+    };
+    assert!(adx_core::RuntimeFailure::try_from(termination.clone()).is_ok());
+
+    let mut oom = termination.clone();
+    oom.reason = control::termination::TerminationReason::Unspecified as i32;
+    assert!(adx_core::RuntimeFailure::try_from(oom).is_err());
+
+    let mut missing = termination;
+    missing.quota = None;
+    assert!(adx_core::RuntimeFailure::try_from(missing).is_err());
+}
+
+#[test]
+fn workspace_quota_failure_roundtrips_with_its_evidence() {
+    let failure = adx_core::RuntimeFailure {
+        probe_failure: None,
+        reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+        exit_code: None,
+        message: "workspace usage 1.05TiB exceeds quota 1TiB for 15m".into(),
+        quota: Some(adx_core::WorkspaceQuota {
+            host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+            quota_bytes: 1_099_511_627_776,
+            usage_bytes: 1_154_483_189_186,
+            sampled_at_unix_millis: 1_767_168_000_000,
+        }),
+    };
+    let wire = control::RuntimeFailure::from(failure.clone());
+    assert_eq!(
+        adx_core::RuntimeFailure::try_from(wire.clone()).unwrap(),
+        failure
+    );
+    let persisted = serde_json::to_vec(&failure).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<adx_core::RuntimeFailure>(&persisted).unwrap(),
+        failure
+    );
+    // The quota evidence survives a record roundtrip in its retained shape.
+    let spec = EnvironmentSpec {
+        envd: None,
+        run_policy: None,
+        compatibility: None,
+        runtime_profile: None,
+        snapshot_id: None,
+        lifecycle: Default::default(),
+        env: Default::default(),
+        id: "i".into(),
+        tenant_id: "t".into(),
+        image: "image".into(),
+        runtime_class: "runc".into(),
+        resources: Resources {
+            cpu_millis: 10,
+            memory_bytes: 100,
+            disk_bytes: 0,
+        },
+        priority: 0,
+        scheduling: Default::default(),
+        execution: Default::default(),
+    };
+    let record = EnvironmentRecord {
+        observation: None,
+        failure: Some(failure.clone()),
+        restart_attempts: 0,
+        restart_pending: false,
+        spec,
+        assignment: Assignment {
+            environment_id: "i".into(),
+            node_id: "n".into(),
+            shard_id: 0,
+            generation: 9,
+            devices: vec![],
+        },
+        state: EnvironmentState::Failed,
+        revision: 2,
+        runtime: Runtime {
+            id: "i-9".into(),
+            ip: None,
+        },
+        resources_held: false,
+        checkpoint: None,
+        execution_artifacts: vec![],
+        snapshot_source: None,
+        last_operation: None,
+    };
+    let wire = control::EnvironmentRecord::try_from(record.clone()).unwrap();
+    assert_eq!(EnvironmentRecord::try_from(wire.clone()).unwrap(), record);
+    let quota = wire.failure.as_ref().unwrap().quota.as_ref().unwrap();
+    assert_eq!(quota.quota_bytes, 1_099_511_627_776);
+    assert_eq!(quota.sampled_at_unix_millis, 1_767_168_000_000);
+}
+
+#[test]
+fn quota_evidence_must_match_the_workspace_quota_reason() {
+    let quota = control::WorkspaceQuota {
+        host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+        quota_bytes: 1,
+        usage_bytes: 2,
+        sampled_at_unix_millis: 3,
+    };
+    let mut failure = control::RuntimeFailure {
+        probe_failure: None,
+        reason: control::runtime_failure::Reason::WorkspaceQuotaExceeded as i32,
+        exit_code: None,
+        message: "terminated".into(),
+        quota: Some(quota.clone()),
+    };
+    assert!(adx_core::RuntimeFailure::try_from(failure.clone()).is_ok());
+    // The reason requires its quota evidence.
+    failure.quota = None;
+    assert!(adx_core::RuntimeFailure::try_from(failure.clone()).is_err());
+    // Other reasons must not carry quota evidence.
+    failure.reason = control::runtime_failure::Reason::OomKilled as i32;
+    failure.quota = Some(quota);
+    assert!(adx_core::RuntimeFailure::try_from(failure).is_err());
 }
 
 #[test]

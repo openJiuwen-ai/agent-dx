@@ -20,6 +20,7 @@ mod create_inspection;
 mod create_recovery;
 mod create_replay;
 mod environment_control;
+mod host_path_policy;
 #[cfg(test)]
 mod inspect_node_tests;
 mod lifecycle;
@@ -601,6 +602,10 @@ struct Inner {
     commit_preflights: mpsc::Sender<commit_preflight::Pending>,
     commit_applies: mpsc::Sender<commit_apply::Pending>,
     worker_releases: worker_release::Releases,
+    /// Host path admission policy. It keeps its own lock and revision instead of
+    /// living in `state`: the set is published independently of scheduler
+    /// recovery, so a Coordinator that is still reconciling can answer it.
+    host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
     changed: Notify,
     node_directory: watch::Sender<Option<node_directory::Published>>,
     closing: watch::Sender<bool>,
@@ -894,6 +899,12 @@ impl CoordinatorRpc {
             published_metrics.observe_node(id, node, None, recovering.get(id));
         }
         let lifecycle = Arc::new(lifecycle::Lifecycle::default());
+        // The policy set is not persisted: the monitor replays every denial it
+        // still observes, so a restart starts empty under a new epoch instead of
+        // reconciling a second copy of the truth.
+        let host_path_policy = Arc::new(crate::host_path_policy::HostPathPolicy::new(
+            session.epoch(),
+        ));
         let service = Self(Arc::new(Inner {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
@@ -952,6 +963,7 @@ impl CoordinatorRpc {
             central_admissions,
             commit_preflights,
             commit_applies,
+            host_path_policy,
             changed: Notify::new(),
             node_directory: watch::channel(None).0,
             closing: watch::channel(false).0,
@@ -2041,10 +2053,15 @@ impl CoordinatorRpc {
 impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
     async fn retire_dormant(
         &self,
-        request: Request<pb::GetEnvironmentRequest>,
+        request: Request<pb::RetireDormantRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
         self.admission()?;
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         self.retire_dormant(request.into_inner())
@@ -2056,10 +2073,9 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         request: Request<pb::EnsureRunningRequest>,
     ) -> std::result::Result<Response<pb::GetEnvironmentResponse>, Status> {
         self.admission()?;
-        if !matches!(
-            self.0.peers.authenticate(&request)?,
-            Principal::ApiServer | Principal::Ingress
-        ) {
+        let principal = self.0.peers.authenticate(&request)?;
+        if !(principal.satisfies(&Principal::ApiServer) || principal.satisfies(&Principal::Ingress))
+        {
             return Err(Status::permission_denied("API Server or Ingress required"));
         }
         let service = self.clone();
@@ -2101,10 +2117,112 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::WatchNodesRequest>,
     ) -> std::result::Result<Response<Self::WatchNodesStream>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         node_directory::subscribe(&self.0).map_err(|error| *error)
+    }
+    async fn add_denied_host_path(
+        &self,
+        request: Request<pb::AddDeniedHostPathRequest>,
+    ) -> std::result::Result<Response<pb::AddDeniedHostPathResponse>, Status> {
+        self.admission()?;
+        self.host_path_admin(&request, request.get_ref().caller.as_ref())?;
+        let request = request.into_inner();
+        let input = crate::host_path_policy::DeniedHostPathInput {
+            path: request.path,
+            reason: request.reason,
+            comment: request.comment,
+        };
+        let (entry, revision, created) = self.0.host_path_policy.add(input).map_err(status)?;
+        Ok(Response::new(pb::AddDeniedHostPathResponse {
+            entry: Some((&entry).into()),
+            revision,
+            created,
+        }))
+    }
+    async fn remove_denied_host_path(
+        &self,
+        request: Request<pb::RemoveDeniedHostPathRequest>,
+    ) -> std::result::Result<Response<pb::RemoveDeniedHostPathResponse>, Status> {
+        self.admission()?;
+        self.host_path_admin(&request, request.get_ref().caller.as_ref())?;
+        let (revision, removed) = self
+            .0
+            .host_path_policy
+            .remove(&request.into_inner().path)
+            .map_err(status)?;
+        Ok(Response::new(pb::RemoveDeniedHostPathResponse {
+            revision,
+            removed,
+        }))
+    }
+    async fn list_denied_host_paths(
+        &self,
+        request: Request<pb::ListDeniedHostPathsRequest>,
+    ) -> std::result::Result<Response<pb::ListDeniedHostPathsResponse>, Status> {
+        self.host_path_admin(&request, request.get_ref().caller.as_ref())?;
+        let (entries, revision) = self.0.host_path_policy.list();
+        Ok(Response::new(pb::ListDeniedHostPathsResponse {
+            entries: entries.iter().map(Into::into).collect(),
+            revision,
+        }))
+    }
+    type WatchHostPathPolicyStream = tokio_stream::wrappers::ReceiverStream<
+        std::result::Result<pb::HostPathPolicyFrame, Status>,
+    >;
+    async fn watch_host_path_policy(
+        &self,
+        request: Request<pb::WatchHostPathPolicyRequest>,
+    ) -> std::result::Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+            return Err(Status::permission_denied("API Server required"));
+        }
+        let mut closing = self.0.closing.subscribe();
+        if *closing.borrow() {
+            return Err(Status::unavailable("Coordinator shutting down"));
+        }
+        // The current frame and the subscription are taken together, so a change
+        // published while this stream starts is delivered exactly once.
+        let (current, mut updates) = self.0.host_path_policy.subscribe();
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let forward = async {
+                if tx.send(Ok(current)).await.is_err() {
+                    return;
+                }
+                loop {
+                    let frame = match updates.recv().await {
+                        Ok(frame) => frame,
+                        // A lagging subscriber missed changes, but every frame is a
+                        // complete view: ending the stream costs one resubscribe and
+                        // the caller keeps the frame it already had until then.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            adx_observability::warn!(
+                                "host path policy subscriber lagged; resubscription required"
+                            );
+                            return;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    };
+                    if tx.send(Ok(frame)).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = closing.wait_for(|value| *value) => {},
+                _ = forward => {},
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
+        )))
     }
     async fn get_scheduling_queue(
         &self,
@@ -2745,7 +2863,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("Frontend caller required"));
                 }
                 let result = Box::pin(self.create_from_request(request.into_inner())).await;
@@ -2795,6 +2918,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     // public endpoint's configured authentication mode.
                     Principal::Ingress => (),
                     Principal::Node(ref id) if id == &stored.assignment.node_id => (),
+                    // Node-level peers also serve API Server/Ingress roles.
+                    // Preserve tenant isolation whenever a caller context is
+                    // present; otherwise only the owner node may read.
+                    Principal::Node(_) if r.caller.is_some() => {
+                        tenant(r.caller.as_ref(), &stored.spec.tenant_id)?
+                    }
                     _ => {
                         return Err(Status::permission_denied(
                             "caller may not read this environment",

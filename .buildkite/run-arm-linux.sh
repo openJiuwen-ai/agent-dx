@@ -23,7 +23,8 @@ finish() {
     fi
   done
   if [[ $status == 0 && $phase == package && ${ADX_ARTIFACT_TRANSPORT:-obs} == buildkite ]]; then
-    buildkite-agent artifact upload 'out/buildkite/arm64/*.tar.gz' || status=$?
+    bash .buildkite/arm-archive-transfer.sh pack out/buildkite/arm64 &&
+      buildkite-agent artifact upload 'out/buildkite/arm64/transfer/*' || status=$?
   fi
   exit "$status"
 }

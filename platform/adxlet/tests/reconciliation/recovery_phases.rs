@@ -146,6 +146,7 @@ async fn restarting_adxlet_keeps_failed_owned_binding_retryable_on_existing_rela
     };
     let original = build();
     authority.cycle(&original).await.unwrap();
+    let _ = authority.stop_reporting().unwrap().await;
     drop(original);
     tokio::task::yield_now().await;
     let restored = build();
@@ -161,6 +162,7 @@ async fn restarting_adxlet_keeps_failed_owned_binding_retryable_on_existing_rela
         .await
         .expect("same-generation binding must reactivate after readiness recovers");
     assert!(relay.ready());
+    let _ = authority.stop_reporting().unwrap().await;
     drop(restored);
     let mut current = busy.clone();
     current.assignment.generation += 1;
@@ -364,6 +366,7 @@ async fn journaled_network_update_survives_takeover_and_restart_without_fencing_
         drop(rpc);
         assert_eq!(journal.pending().await.unwrap(), 1);
         let (restored, journal) = if restart {
+            let _ = authority.stop_reporting().unwrap().await;
             drop(original);
             drop(journal);
             let journal = Arc::new(JournalSink::new(path, sink.clone()));

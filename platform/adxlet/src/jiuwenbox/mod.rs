@@ -1086,6 +1086,7 @@ impl RuntimeDriver for Jiuwenbox {
                         exit_code: None,
                         probe_failure: None,
                         message: "runtime backend restarted".into(),
+                        quota: None,
                     }),
                 });
             }

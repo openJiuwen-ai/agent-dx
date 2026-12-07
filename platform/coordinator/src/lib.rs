@@ -9,6 +9,7 @@ pub mod auth;
 pub mod autoscaling;
 #[cfg(test)]
 mod central_round_tests;
+mod host_path_policy;
 mod journal;
 pub mod lease;
 pub mod metrics;

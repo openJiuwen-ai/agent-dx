@@ -204,3 +204,56 @@ fn dynamic_storage_domain_can_exist_before_any_node_registers() {
     .unwrap();
     assert!(fixed.validate().is_err());
 }
+
+#[test]
+fn base_path_isolates_dynamic_tenants_and_respects_explicit_overrides() {
+    let domain: adx_core::volumes::StorageDomain = serde_json::from_value(json!({
+        "backend_id": "server:/export",
+        "dynamic_nodes": true,
+        "node_roots": {},
+        "base_path": "adx/workspaces",
+        "tenant_paths": {"pinned": "custom/pinned"}
+    }))
+    .unwrap();
+    domain.validate().unwrap();
+
+    let volume_for = |tenant: &str, path: &str| VolumeSpec {
+        tenant_id: tenant.into(),
+        id: "workspace".into(),
+        source: adx_core::volumes::VolumeSource::Directory {
+            storage_domain: "sfs".into(),
+            path: path.into(),
+        },
+        access_mode: AccessMode::Shared,
+        create_if_missing: false,
+        create_options: None,
+    };
+
+    domain
+        .authorize(&volume_for("team-alpha", "adx/workspaces/team-alpha"))
+        .unwrap();
+    domain
+        .authorize(&volume_for(
+            "team-alpha",
+            "adx/workspaces/team-alpha/user-1",
+        ))
+        .unwrap();
+    domain
+        .authorize(&volume_for("pinned", "custom/pinned/user-1"))
+        .unwrap();
+
+    for (tenant, path) in [
+        ("team-alpha", "adx/workspaces/team-beta"),
+        ("team-alpha", "adx/workspaces/team-alpha2"),
+        ("team-alpha", "adx/workspaces/team-alpha2/user-1"),
+        ("pinned", "adx/workspaces/pinned/user-1"),
+        ("../escape", "adx/workspaces/../escape/user-1"),
+        ("a/b", "adx/workspaces/a/b/user-1"),
+        ("a\\b", "adx/workspaces/a\\b/user-1"),
+    ] {
+        assert!(
+            domain.authorize(&volume_for(tenant, path)).is_err(),
+            "accepted {tenant:?} at {path:?}"
+        );
+    }
+}

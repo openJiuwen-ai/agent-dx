@@ -303,6 +303,20 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
             .run_result(async {
                 let principal = self.0.peers.authenticate(&request)?;
                 let r = request.into_inner();
+                // The shared per-node certificate is also used by the API
+                // Server. Frontend requests carry a caller context and an empty
+                // node session; source-node requests carry a non-empty
+                // node_session_id and no caller. Treat the former as the
+                // node-level ApiServer role permitted by this release's trust
+                // model, while keeping the source-session check for the latter.
+                let principal = if principal.node_id().is_some()
+                    && r.caller.is_some()
+                    && r.node_session_id.is_empty()
+                {
+                    Principal::ApiServer
+                } else {
+                    principal
+                };
                 let state = self.0.state.lock().await;
                 state.healthy().map_err(status)?;
                 match &principal {
@@ -366,7 +380,12 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
             adx_observability::trace::Trace::rpc("coordinator.snapshot.list_snapshots", &request);
         trace
             .run_result(async {
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("Frontend identity required"));
                 }
                 let r = request.into_inner();
@@ -437,7 +456,12 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
         &self,
         request: Request<pb::UpdateSnapshotReferenceRequest>,
     ) -> std::result::Result<Response<pb::ReusableSnapshot>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("Frontend identity required"));
         }
         self.admission()?;
@@ -524,7 +548,12 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
         trace
             .run_result(async {
                 self.admission()?;
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("Frontend identity required"));
                 }
                 let r = request.into_inner();

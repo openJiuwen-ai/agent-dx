@@ -150,7 +150,11 @@ impl Submissions {
         wait(completion).await
     }
 
-    pub(super) async fn delete(&self, tx: &mpsc::Sender<Envelope>) -> Result<OperationResult> {
+    pub(super) async fn delete(
+        &self,
+        tx: &mpsc::Sender<Envelope>,
+        command: Command,
+    ) -> Result<OperationResult> {
         let completion = {
             let mut pending = self.lock_pending()?;
             if let Some(completion) = pending
@@ -162,7 +166,7 @@ impl Submissions {
             } else {
                 // Rejection before acceptance reopens this provisional latch.
                 self.deleting.send_replace(true);
-                let completion = submit_delete(tx.clone());
+                let completion = submit_delete(tx.clone(), command);
                 pending.delete = Some(completion.clone());
                 completion
             }
@@ -271,9 +275,9 @@ fn complete(
     });
 }
 
-fn submit_delete(tx: mpsc::Sender<Envelope>) -> Completion {
+fn submit_delete(tx: mpsc::Sender<Envelope>, command: Command) -> Completion {
     let (reply, result) = oneshot::channel();
-    let envelope = Envelope::new(Command::Delete, reply);
+    let envelope = Envelope::new(command, reply);
     let (completed, completion) = watch::channel(None);
     tokio::spawn(async move {
         let admitted = tx.send(envelope).await.map_err(|_| stopped());
@@ -355,7 +359,7 @@ mod tests {
         ));
         assert_pending(&mut restoring).await;
         let (delete_tx, mut delete_rx) = mpsc::channel(1);
-        let mut deleting = Box::pin(submissions.delete(&delete_tx));
+        let mut deleting = Box::pin(submissions.delete(&delete_tx, Command::Delete));
         assert_pending(&mut deleting).await;
         let delete_envelope = delete_rx.recv().await.unwrap();
 
@@ -381,12 +385,12 @@ mod tests {
     async fn rejected_delete_does_not_relatch_while_result_is_pending() {
         let submissions = Submissions::new();
         let (tx, mut rx) = mpsc::channel(1);
-        let mut first = Box::pin(submissions.delete(&tx));
+        let mut first = Box::pin(submissions.delete(&tx, Command::Delete));
         assert_pending(&mut first).await;
         let envelope = rx.recv().await.unwrap();
 
         submissions.reject_delete();
-        let mut shared = Box::pin(submissions.delete(&tx));
+        let mut shared = Box::pin(submissions.delete(&tx, Command::Delete));
         assert_pending(&mut shared).await;
         assert!(!submissions.deleting());
 

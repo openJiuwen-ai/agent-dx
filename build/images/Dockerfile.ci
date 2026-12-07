@@ -90,7 +90,7 @@ RUN --mount=type=bind,source=build/images/source-cache,target=/tmp/adx-source-ca
     && echo "${REDIS_SHA256}  /tmp/redis.tar.gz" | sha256sum --check \
     && mkdir /tmp/redis \
     && tar -xzf /tmp/redis.tar.gz -C /tmp/redis --strip-components=1 \
-    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=no REDIS_CFLAGS= REDIS_LDFLAGS= redis-server redis-cli \
+    && make -C /tmp/redis -j 4 MALLOC=libc BUILD_TLS=yes REDIS_CFLAGS= REDIS_LDFLAGS= redis-server redis-cli \
     && install -m 0755 /tmp/redis/src/redis-server /tmp/redis/src/redis-cli /usr/local/bin/ \
     && rm -rf /tmp/redis /tmp/redis.tar.gz
 
