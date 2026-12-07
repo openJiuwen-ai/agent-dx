@@ -3,11 +3,11 @@ use clap::Parser;
 use std::time::Duration;
 
 #[tokio::test]
-async fn http_omits_authorization_when_no_token_is_configured() {
+async fn http_omits_adx_auth_when_no_token_is_configured() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
-        assert!(!request.headers().contains_key("authorization"));
+        assert!(!request.headers().contains_key("x-adx-auth"));
         "hello"
     });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -29,7 +29,8 @@ async fn http_routes_body_and_reports_binding_before_streaming_output() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new().fallback(|request: axum::extract::Request| async {
         assert_eq!(request.method(), "POST");
-        assert_eq!(request.headers()["authorization"], "Bearer tenant-key");
+        assert_eq!(request.headers()["x-adx-auth"], "Bearer tenant-key");
+        assert_eq!(request.headers()["authorization"], "Sandbox business");
         assert_eq!(request.headers()["content-type"], "application/json");
         assert_eq!(
             request.headers()["x-adx-binding-id"],
@@ -69,6 +70,8 @@ async fn http_routes_body_and_reports_binding_before_streaming_output() {
         "/chat?q=1&q=2",
         "--header",
         "Content-Type: application/json",
+        "--header",
+        "Authorization: Sandbox business",
         "--data",
         "{\"message\":\"hi\"}",
     ])

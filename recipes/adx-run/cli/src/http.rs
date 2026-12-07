@@ -1,5 +1,5 @@
 //! Harness HTTP access. The header deadline never bounds the subsequent response stream.
-use crate::{Configuration, Error, Result, TemplateScope};
+use crate::{Configuration, Error, Result, TemplateScope, ADX_AUTH_HEADER};
 use adx_agent_core::target::{decode_binding_id, encode_binding_id, Target, BINDING_ID_HEADER};
 use clap::Args;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -81,7 +81,7 @@ impl HttpArgs {
                 .map_err(|_| Error::Invalid("无效 HTTP header 名".into()))?;
             if matches!(
                 key.as_str(),
-                "authorization"
+                ADX_AUTH_HEADER
                     | "x-auth"
                     | BINDING_ID_HEADER
                     | "host"
@@ -122,13 +122,12 @@ pub async fn execute(
     if method == reqwest::Method::CONNECT {
         return Err(Error::Invalid("HTTP 调用需要普通业务 method".into()));
     }
-    let mut request = config
-        .client_with_timeout(false)?
-        .request(method, args.url(&config.endpoint)?)
-        .headers(args.header_map()?);
-    if !config.token().is_empty() {
-        request = request.bearer_auth(config.token());
-    }
+    let mut request = config.with_tenant_key(
+        config
+            .client_with_timeout(false)?
+            .request(method, args.url(&config.endpoint)?)
+            .headers(args.header_map()?),
+    )?;
     if let Some(data) = &args.data {
         request = request.body(data.clone());
     }

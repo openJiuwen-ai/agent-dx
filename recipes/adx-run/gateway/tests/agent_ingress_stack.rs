@@ -174,7 +174,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 "/api/agent/v2/templates/app/versions/1/bindings/agent-ingress-stack/resolve",
             )
             .header("Host", "localhost")
-            .header("Authorization", "Bearer test-user")
+            .header("X-ADX-AUTH", "Bearer test-user")
             .header("Content-Type", "application/json")
             .body(http_body_util::Full::new(bytes::Bytes::from_static(
                 br#"{"protocol":"ws"}"#,
