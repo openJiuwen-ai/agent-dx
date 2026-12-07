@@ -10,21 +10,31 @@ pub(crate) enum ResumeAdmission {
 }
 
 impl Session {
+    /// Whether a stored record may be retired while dormant. Pure: the caller
+    /// passes the snapshot it already holds, so the RPC layer can reject an
+    /// ineligible request before closing global recovery state. The durable CAS
+    /// in `retire_dormant` remains the final authority.
+    pub fn retirable(stored: &StoredEnvironment) -> bool {
+        if !stored.invalidated || stored.resources_held() {
+            return false;
+        }
+        // A dormant record is retirable either while still Paused or once a
+        // quota termination settled it as Failed. The second shape exists
+        // because a plain delete must still release the name when the original
+        // node never returns: the terminal commit already released every hold,
+        // so no node participation is required to finish it.
+        stored.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Paused || stored.quota_failed_retirement_settled()
+        })
+    }
+
     pub async fn retire_dormant(
         &self,
         expected: &StoredEnvironment,
         termination: Option<adx_core::RuntimeFailure>,
     ) -> Result<EnvironmentRecord> {
         let stored = self.get(&expected.spec.id).await?;
-        // A dormant record is retirable either while still Paused or once a
-        // quota termination settled it as Failed. The second shape exists
-        // because a plain delete must still release the name when the original
-        // node never returns: the terminal commit already released every hold,
-        // so no node participation is required to finish it.
-        let dormant = stored.result.as_ref().is_some_and(|r| {
-            r.state == EnvironmentState::Paused || stored.quota_failed_retirement_settled()
-        });
-        if stored != *expected || !stored.invalidated || !dormant || stored.resources_held() {
+        if stored != *expected || !Self::retirable(&stored) {
             return Err(Error::Conflict);
         }
         let mut retired = stored.result.ok_or(Error::Conflict)?;

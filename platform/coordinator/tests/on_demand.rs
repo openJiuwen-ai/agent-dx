@@ -2543,6 +2543,66 @@ async fn quota_terminated_record_is_releasable_by_plain_delete_after_node_loss()
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn rejecting_a_live_node_retirement_leaves_global_recovery_untouched() {
+    let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    // A settled quota failure whose node is still valid. The retirement is
+    // ineligible because nothing invalidated the node, and that refusal must
+    // not close the global gate: doing so clears node session authority and
+    // stalls unrelated control-plane work.
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut record = stored.result.clone().unwrap();
+    record.revision += 1;
+    record.state = adx_core::EnvironmentState::Failed;
+    record.resources_held = false;
+    record.checkpoint = None;
+    record.failure = Some(adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+        exit_code: None,
+        probe_failure: None,
+        quota: Some(adx_core::WorkspaceQuota {
+            host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+            quota_bytes: 1,
+            usage_bytes: 2,
+            sampled_at_unix_millis: 3,
+        }),
+        message: "workspace usage exceeds quota".into(),
+    });
+    rig.session.commit(record).await.unwrap();
+    assert!(
+        rig.rpc.environment_metrics().await.is_ok(),
+        "recovery must be healthy before the rejected retirement"
+    );
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    let error = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        rig.rpc.environment_metrics().await.is_ok(),
+        "an expected refusal must not close the global recovery gate"
+    );
+    // The refused record is untouched, so the record and its name still stand.
+    assert_eq!(
+        rig.session
+            .get("sleep")
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .state,
+        adx_core::EnvironmentState::Failed
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn ordinary_failure_is_not_retirable_without_its_node() {
     let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
     let stored = rig.session.get("sleep").await.unwrap();

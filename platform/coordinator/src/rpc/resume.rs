@@ -223,6 +223,14 @@ impl CoordinatorRpc {
             .await
             .map_err(status)?;
         tenant(request.caller.as_ref(), &stored.spec.tenant_id)?;
+        // Reject an ineligible retirement before closing the global gate.
+        // Closing it clears the node session authority irreversibly, and this
+        // refusal is the expected outcome for a live node's record or a
+        // non-dormant state, which changes no state at all. The durable CAS in
+        // the session still decides once the gate is closed.
+        if !Session::retirable(&stored) {
+            return Err(status(Error::Conflict));
+        }
         state.set_recovery(true);
         // A lost retirement reply must not requeue the removed durable record
         // as an in-memory creation that has not reached Redis yet.
