@@ -168,6 +168,7 @@ fn s3_rootfs_and_mount_credentials_follow_sandboxd_contract() {
 #[test]
 fn unsafe_or_inconsistent_environment_options_are_rejected() {
     for body in [
+        json!({"image":"img","cpu":1000,"cpu_limit":500}),
         json!({"rootfs":{"runtime":"runsc","type":"local","path":"/host/root"},"inheritEntrypoint":true}),
         json!({"image":"img","cpu":-1}),
         json!({"image":"img","env":{"ADX_ENVIRONMENT_ID":"fake"}}),

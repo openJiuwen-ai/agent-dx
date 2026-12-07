@@ -535,7 +535,11 @@ Temporary writable storage is specified in MiB:
 Environment(storage_mb=153600, storage_limit_mb=153600)
 ```
 
-For fresh creates, a positive `storage_limit_mb` is the writable-layer limit
+The SDK sends resource fields unchanged. With API Server `oversubscription`
+omitted or `null`, `storage_mb` is the scheduling request, a zero limit follows
+that request, and a positive limit below the request is rejected by API Server.
+
+With an explicit cluster policy, for fresh creates a positive `storage_limit_mb` is the writable-layer limit
 and takes precedence over `storage_mb`. With a zero limit, `storage_mb` becomes
 the limit; omitting both leaves the disk limit at zero. API Server derives the
 scheduling request as `ceil(limit in bytes / oversubscription.disk)` while

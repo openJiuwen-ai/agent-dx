@@ -83,6 +83,25 @@ class CoreHelmChartTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "oversubscription"):
                 _render_core(extra_json=[f"oversubscription.{field}=0.5"])
 
+    def test_oversubscription_policy_is_opt_in(self):
+        for mode in ["standalone", "embedded", "disabled"]:
+            for override, expected in [
+                (None, None), ("null", None), ("{}", {}),
+                ('{"cpu":1,"memory":1,"disk":1}', {"cpu": 1, "memory": 1, "disk": 1}),
+            ]:
+                with self.subTest(mode=mode, override=override):
+                    docs = _render_core(mode=mode, extra_json=(
+                        [] if override is None else [f"oversubscription={override}"]))
+                    configs = [json.loads(doc["data"]["deployment.yaml"])
+                               for doc in docs if doc["kind"] == "ConfigMap"
+                               and "deployment.yaml" in doc.get("data", {})]
+                    api = next(service["config"] for config in configs
+                               for service in config["services"] if service["role"] == "apiserver")
+                    if expected is None:
+                        self.assertNotIn("oversubscription", api)
+                    else:
+                        self.assertEqual(api["oversubscription"], expected)
+
     def test_partial_values_override_preserves_component_defaults(self):
         core = _by_kind_name(_render_core(extra=["components.apiserver.replicas=2"]))
         api = core[("Deployment", "apiserver")]["spec"]

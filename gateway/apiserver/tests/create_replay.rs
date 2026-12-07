@@ -3153,3 +3153,73 @@ async fn http_oversubscription_reaches_central_and_local_first_rpc_without_chang
         );
     }
 }
+
+#[tokio::test]
+async fn http_resource_policy_preserves_default_requests_and_applies_explicit_ratio_one() {
+    for local_first in [false, true] {
+        for (policy, expected) in [
+            (Value::Null, (500, 256 << 20, 10 << 20)),
+            (json!({}), (2000, 1024 << 20, 80 << 20)),
+            (
+                json!({"cpu":1,"memory":1,"disk":1}),
+                (2000, 1024 << 20, 80 << 20),
+            ),
+        ] {
+            let fixture = Fixture::with_resources(600, local_first, None, policy).await;
+            if local_first {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while fixture.clients.nodes().await.is_err() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let response = http::request(
+                fixture.api.clone(),
+                "POST",
+                "/api/environment/v1/environments",
+                &[
+                    ("Authorization", format!("Bearer {}", "k".repeat(32))),
+                    ("Content-Type", "application/json".into()),
+                ],
+                &json!({"name":"policy", "image":"tools:1",
+                    "cpu":500,"memory":256,"storageMb":10,
+                    "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80})
+                .to_string(),
+            )
+            .await;
+            assert_eq!(response.status(), 200, "{:?}", response.body());
+            let owners = fixture.state.owners.lock().unwrap();
+            assert_eq!(owners.len(), 1);
+            let spec = owners
+                .values()
+                .next()
+                .unwrap()
+                .record
+                .as_ref()
+                .unwrap()
+                .spec
+                .as_ref()
+                .unwrap();
+            let requests = spec.resources.as_ref().unwrap();
+            let limits = spec.execution.as_ref().unwrap().limits.as_ref().unwrap();
+            assert_eq!(
+                (
+                    requests.cpu_millis,
+                    requests.memory_bytes,
+                    requests.disk_bytes
+                ),
+                expected
+            );
+            assert_eq!(
+                (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),
+                (2000, 1024 << 20, 80 << 20)
+            );
+            assert_eq!(
+                fixture.state.local_persistence.lock().unwrap().len(),
+                usize::from(local_first)
+            );
+        }
+    }
+}

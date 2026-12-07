@@ -628,7 +628,7 @@ impl Fixture {
         Self::with_claim_mode(retention, local_first, None).await
     }
     async fn with_claim_mode(retention: u64, local_first: bool, persist: Option<bool>) -> Self {
-        Self::with_resources(retention, local_first, persist, json!({})).await
+        Self::with_resources(retention, local_first, persist, Value::Null).await
     }
     async fn with_resources(retention: u64, local_first: bool, persist: Option<bool>, ratios: Value) -> Self {
         adx_transport::install_crypto_provider();
@@ -681,7 +681,9 @@ impl Fixture {
                 "env":{"ADX_ENVD_PATH":"/usr/local/bin/envd","ADX_ENVD_SHA256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ADX_ENVD_DEFAULT_USER":"user","ADX_ENVD_DEFAULT_WORKDIR":"/workspace"}
             }
         });
-        config["oversubscription"] = ratios;
+        if !ratios.is_null() {
+            config["oversubscription"] = ratios;
+        }
         if let Some(persist) = persist {
             config["persist_local_claim"] = json!(persist);
         }
@@ -741,12 +743,6 @@ fn snapshot_source(config: &Config) -> pb::ReusableSnapshot {
         config.runtime_profile.as_ref(),
     )
     .unwrap();
-    // Persisted snapshots can predate the deployment's current resource policy.
-    source.resources = Some(pb::Resources {
-        cpu_millis: 1250,
-        memory_bytes: 768 << 20,
-        disk_bytes: 0,
-    });
     let rules = vec![
         NetworkRule {
             action: NetworkAction::Deny,

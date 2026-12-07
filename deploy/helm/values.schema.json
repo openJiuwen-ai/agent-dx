@@ -167,7 +167,7 @@
       "type": "object"
     },
     "oversubscription": {
-      "type": "object",
+      "type": ["object", "null"],
       "additionalProperties": false,
       "properties": {
         "cpu": {"type": "number", "minimum": 1},

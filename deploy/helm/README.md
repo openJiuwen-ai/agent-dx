@@ -39,7 +39,8 @@ sandbox_network:
 
 ## Cluster resource oversubscription
 
-Set the top-level values once for all API Server replicas:
+The default `oversubscription: null` preserves caller requests and limits.
+Set a top-level object to enable the policy for all API Server replicas:
 
 ```yaml
 oversubscription:
@@ -48,7 +49,9 @@ oversubscription:
   disk: 8
 ```
 
-Each ratio defaults to 1 and must be at least 1; fractional ratios are supported.
+An explicit object, including `{}` or all ratios set to 1, enables limit-based
+requests. Each omitted ratio in that object defaults to 1 and must be at least 1;
+fractional ratios are supported. Setting the value to `null` disables the policy.
 The chart passes these values to API Server in standalone, embedded and disabled
 Ingress modes. For fresh Environment requests, API Server preserves execution
 limits and reserves `ceil(limit / ratio)` for scheduling. A supplied positive

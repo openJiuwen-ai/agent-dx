@@ -99,8 +99,9 @@ impl Oversubscription {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// An explicit object enables limit-derived requests; absence preserves caller requests.
     #[serde(default)]
-    pub oversubscription: Oversubscription,
+    pub oversubscription: Option<Oversubscription>,
     #[serde(default)]
     pub e2b: Option<crate::e2b::Config>,
     #[serde(default)]
@@ -170,7 +171,9 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
-        self.oversubscription.validate()?;
+        if let Some(oversubscription) = &self.oversubscription {
+            oversubscription.validate()?;
+        }
         if self
             .unauthenticated_tenant
             .as_ref()

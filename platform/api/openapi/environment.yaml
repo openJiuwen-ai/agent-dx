@@ -1205,33 +1205,33 @@ components:
           format: int64
           minimum: 0
           default: 1000
-          description: Fresh-create CPU limit fallback in millicores when cpu_limit is absent or zero; scheduling request is ceil(effective limit / cluster CPU oversubscription ratio). Snapshot restores inherit saved geometry.
+          description: CPU request in millicores. With an explicit cluster oversubscription policy, fresh creates instead derive the request from cpu_limit (falling back to cpu) divided by the CPU ratio, rounded up. Without that policy the caller request is preserved. Snapshot restores inherit saved geometry.
         cpu_limit:
           type: integer
           format: int64
           minimum: 0
-          description: Execution CPU limit in millicores. For fresh creates a positive value overrides cpu; zero uses cpu or 1000. Snapshot restores inherit the saved limit when omitted or zero.
+          description: Execution CPU limit in millicores; zero follows cpu for fresh creates. With an explicit cluster oversubscription policy, a positive limit determines the scheduling request; otherwise a limit below cpu is rejected. Snapshot restores inherit the saved limit when omitted or zero.
         memory:
           type: integer
           format: int64
           minimum: 0
           default: 2048
-          description: Fresh-create memory limit fallback in MiB when mem_limit is absent or zero; scheduling request is ceil(effective limit in bytes / cluster memory oversubscription ratio). Snapshot restores inherit saved geometry.
+          description: Memory request in MiB. With an explicit cluster oversubscription policy, fresh creates instead derive the request from mem_limit (falling back to memory) in bytes divided by the memory ratio, rounded up. Without that policy the caller request is preserved. Snapshot restores inherit saved geometry.
         mem_limit:
           type: integer
           format: int64
           minimum: 0
-          description: Execution memory limit in MiB. For fresh creates a positive value overrides memory; zero uses memory or 2048. Snapshot restores inherit the saved limit when omitted or zero.
+          description: Execution memory limit in MiB; zero follows memory for fresh creates. With an explicit cluster oversubscription policy, a positive limit determines the scheduling request; otherwise a limit below memory is rejected. Snapshot restores inherit the saved limit when omitted or zero.
         storageMb:
           type: integer
           format: int64
           minimum: 1
-          description: Fresh-create writable-disk limit fallback in MiB when storage_limit_mb is absent or zero; scheduling request is ceil(effective limit in bytes / cluster disk oversubscription ratio). Snapshot restores inherit saved geometry.
+          description: Writable-disk request in MiB. With an explicit cluster oversubscription policy, fresh creates instead derive the request from storage_limit_mb (falling back to storageMb) in bytes divided by the disk ratio, rounded up. Without that policy the caller request is preserved. Snapshot restores inherit saved geometry.
         storage_limit_mb:
           type: integer
           format: int64
           minimum: 0
-          description: Writable-layer limit in MiB. For fresh creates a positive value overrides storageMb; zero uses storageMb or zero. Snapshot restores inherit the saved limit when omitted or zero.
+          description: Writable-layer limit in MiB; zero follows storageMb for fresh creates. With an explicit cluster oversubscription policy, a positive limit determines the scheduling request; otherwise a limit below storageMb is rejected. Snapshot restores inherit the saved limit when omitted or zero.
         env:
           type: object
           additionalProperties: {type: string}

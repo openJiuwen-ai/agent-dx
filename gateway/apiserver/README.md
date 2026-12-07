@@ -98,14 +98,19 @@ within the 64 MiB frame limit.
 
 ## Cluster resource oversubscription
 
-Configure `oversubscription: {"cpu": 4, "memory": 2, "disk": 8}` in every API
-Server's JSON config, or in `services[].config` for the `apiserver` role in an
+Omitting `oversubscription`, or setting it to `null`, preserves independent
+caller-supplied requests and limits, including the existing defaults and
+validation that a positive limit cannot be below its request.
+
+To enable cluster-derived requests, configure
+`"oversubscription": {"cpu": 4, "memory": 2, "disk": 8}` in every API Server's JSON config, or in `services[].config` for the `apiserver` role in an
 adxctl deployment. Use the same values on all API Server replicas in a cluster
-and restart them to apply changes. Each omitted ratio defaults to 1; values
-must be finite and at least 1. This is deployment configuration, not a field a
+and restart them to apply changes. An explicit object enables the policy,
+including `{}` or an object with every ratio set to 1. Within that object,
+each omitted ratio defaults to 1; values must be finite and at least 1. This is deployment configuration, not a field a
 caller can override.
 
-For fresh Environment creates, the API Server selects each nonzero limit,
+With the policy enabled, for fresh Environment creates the API Server selects each nonzero limit,
 falling back to the request when the limit is omitted or zero, and reserves
 `ceil(limit / ratio)`. CPU uses millicores and memory/disk use bytes after MiB
 conversion. Runtime limits remain unchanged. With neither supplied, CPU and

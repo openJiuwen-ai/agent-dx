@@ -101,14 +101,21 @@ Reusable snapshot restores inherit scheduling reservations and execution limits
 independently. An omitted or zero CPU, memory or writable-storage limit inherits
 the saved limit; it must not become the smaller scheduling request. Explicit
 positive limits remain subject to runtime compatibility and request validation.
-Fresh creation uses the cluster-wide API Server `oversubscription` ratios.
+Fresh creation uses the deployment-owned API Server `oversubscription` policy.
+When this section is omitted or `null`, requests and execution limits remain
+independent. CPU/memory requests default to 1000 millicores / 2048 MiB, disk
+request defaults to zero, and omitted or zero limits follow their requests.
+A positive limit below its request is rejected.
+
+An explicit object enables limit-derived requests, including `{}` or an object
+with every ratio set to 1. The following rules apply when enabled:
 
 For each of CPU, memory and writable disk, a positive limit is authoritative:
 when both request and limit are supplied, the caller's request is ignored. If
 only a request is supplied, it becomes the execution limit. The API Server
 then sets the scheduling request to `ceil(limit / ratio)` in millicores for CPU
-and bytes for memory/disk. Execution limits are preserved. All three ratios
-default to 1, accept fractional values, and must be finite and at least 1.
+and bytes for memory/disk. Execution limits are preserved. Within the configured object,
+omitted ratios default to 1, accept fractional values, and must be finite and at least 1.
 
 The public pairs are `cpu` / `cpu_limit` (millicores), `memory` / `mem_limit`
 (MiB), and `storageMb` / `storage_limit_mb` (MiB). Omitted or zero CPU/memory

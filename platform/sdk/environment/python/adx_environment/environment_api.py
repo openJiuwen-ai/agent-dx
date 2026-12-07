@@ -464,13 +464,14 @@ class Environment:
             xpu: Optional whole-device XPU request in ``type:model:count``
                 format. Leave ``model`` empty to accept any model. The first
                 version supports one ``gpu`` or ``npu`` request.
-            storage_mb: Writable root filesystem limit fallback in MiB when
-                *storage_limit_mb* is zero. API Server computes the scheduling
-                reservation using the cluster's disk oversubscription ratio.
+            storage_mb: Writable root filesystem scheduling request in MiB.
+                With an explicit cluster oversubscription policy, API Server
+                instead derives the request from the effective limit and ratio.
             storage_limit_mb: Writable root filesystem hard limit in MiB.
-                A positive value takes precedence over *storage_mb*. ``0`` uses
-                *storage_mb*, or zero when both are omitted. Snapshot restores
-                retain the saved resource geometry.
+                ``0`` uses *storage_mb*, or zero when both are omitted. With an
+                explicit cluster policy, a positive limit takes precedence over
+                *storage_mb*; otherwise a limit below the request is rejected.
+                Snapshot restores retain the saved resource geometry.
             failover: Restore this environment on the same node from its latest
                 local anonymous checkpoint after a environment failure.
             inherit_entrypoint: Start the effective ``Entrypoint`` and ``Cmd``

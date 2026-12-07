@@ -32,7 +32,10 @@ Set `oversubscription: {cpu: 4, memory: 2, disk: 8}` in the API Server service
 config to derive fresh Environment scheduling requests from execution limits.
 For profiles, use `service_overrides.apiserver.config.oversubscription`. Apply
 the same values to every API Server in the cluster and restart the processes.
-Omitted ratios default to 1; each must be finite and at least 1. Existing
+Omitting the section or setting it to `null` preserves caller requests and
+limits. An explicit object enables the policy, including `{}` or all ratios
+set to 1. Within that object, omitted ratios default to 1; each must be finite
+and at least 1. Existing
 Environments and snapshot restores keep their saved resource values. See the
 [API Server configuration](../../../gateway/apiserver/README.md#cluster-resource-oversubscription).
 

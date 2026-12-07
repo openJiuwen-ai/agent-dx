@@ -3,13 +3,16 @@ use adx_protocol::control as pb;
 use serde_json::{json, Value};
 
 fn config(ratios: Value) -> Config {
-    serde_json::from_value(json!({
+    let mut value = json!({
         "listen":"127.0.0.1:0", "coordinator_address":"http://127.0.0.1:1",
         "internal_security":"network", "ingress_mode":"standalone",
         "rpc_timeout_seconds":1, "cache_entries":16, "auth_cache_ttl_seconds":1,
         "oversubscription":ratios
-    }))
-    .unwrap()
+    });
+    if ratios.is_null() {
+        value.as_object_mut().unwrap().remove("oversubscription");
+    }
+    serde_json::from_value(value).unwrap()
 }
 
 fn service(ratios: Value) -> std::sync::Arc<EnvironmentService> {
@@ -199,7 +202,85 @@ async fn invalid_resource_values_are_rejected_before_scheduling() {
 fn non_finite_ratios_are_invalid_even_for_programmatic_configuration() {
     for ratio in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let mut config = config(json!({}));
-        config.oversubscription.cpu = ratio;
+        config.oversubscription.as_mut().unwrap().cpu = ratio;
         assert!(config.validate().is_err());
     }
+}
+
+#[tokio::test]
+async fn omitted_policy_preserves_requests_limits_and_defaults() {
+    let service = service(Value::Null);
+    for (mut body, expected_request, expected_limit) in [
+        (
+            json!({"cpu":500,"memory":256,"storageMb":10,
+                "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
+            (500, 256 << 20, 10 << 20),
+            (2000, 1024 << 20, 80 << 20),
+        ),
+        (
+            json!({"cpu_limit":2000,"mem_limit":4096,"storage_limit_mb":80}),
+            (1000, 2048 << 20, 0),
+            (2000, 4096 << 20, 80 << 20),
+        ),
+        (
+            json!({"cpu":500,"memory":256,"storageMb":10}),
+            (500, 256 << 20, 10 << 20),
+            (500, 256 << 20, 10 << 20),
+        ),
+        (json!({}), (1000, 2048 << 20, 0), (1000, 2048 << 20, 0)),
+    ] {
+        body["image"] = json!("app:v1");
+        let spec = service.prepare_create(body, &caller()).unwrap();
+        let requests = spec.resources.unwrap();
+        let limits = spec.execution.unwrap().limits.unwrap();
+        assert_eq!(
+            (
+                requests.cpu_millis,
+                requests.memory_bytes,
+                requests.disk_bytes
+            ),
+            expected_request
+        );
+        assert_eq!(
+            (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),
+            expected_limit
+        );
+    }
+    for mut body in [
+        json!({"cpu":2000,"cpu_limit":500}),
+        json!({"memory":1024,"mem_limit":256}),
+        json!({"storageMb":80,"storage_limit_mb":10}),
+        json!({"cpu_limit":500}),
+        json!({"mem_limit":256}),
+    ] {
+        body["image"] = json!("app:v1");
+        assert_eq!(
+            service.prepare_create(body, &caller()).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+}
+
+#[test]
+fn unconfigured_contract_preserves_caller_reservations() {
+    let spec = adx_apiserver::contract::create_spec(
+        json!({"image":"app:v1","cpu":500,"cpu_limit":2000}),
+        &caller(),
+    )
+    .unwrap();
+    assert_eq!(spec.resources.unwrap().cpu_millis, 500);
+    assert_eq!(spec.execution.unwrap().limits.unwrap().cpu_millis, 2000);
+}
+
+#[test]
+fn null_policy_is_disabled_and_explicit_objects_enable_it() {
+    for raw in ["null", "{}", r#"{"cpu":1,"memory":1,"disk":1}"#] {
+        let policy: Option<adx_apiserver::config::Oversubscription> =
+            serde_json::from_str(raw).unwrap();
+        assert_eq!(policy.is_some(), raw != "null");
+        if let Some(policy) = policy {
+            assert_eq!((policy.cpu, policy.memory, policy.disk), (1.0, 1.0, 1.0));
+        }
+    }
+    assert!(config(Value::Null).oversubscription.is_none());
 }

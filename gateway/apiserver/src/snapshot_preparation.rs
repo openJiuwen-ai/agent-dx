@@ -199,7 +199,7 @@ impl EnvironmentService {
             input.environment,
             caller,
             self.clients.config.runtime_profile.as_ref(),
-            &self.clients.config.oversubscription,
+            self.clients.config.oversubscription.as_ref(),
         )?;
         let mut client =
             pb::snapshot_preparation_service_client::SnapshotPreparationServiceClient::new(
