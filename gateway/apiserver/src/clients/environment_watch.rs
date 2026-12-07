@@ -22,8 +22,83 @@ const BATCH_UPDATES: usize = 512;
 const BATCH_BYTES: usize = 1024 * 1024;
 const BATCH_FRAMES: usize = 512;
 
+// Keep ownership protected across async cancellation and abandoned blocking
+// results. Only consume the payload where its processing has no intervening await.
+struct ReceivePayload<T: Send + 'static> {
+    value: Option<T>,
+    runtime: tokio::runtime::Handle,
+    #[cfg(test)]
+    released: Option<receive_tests::ReleaseSender>,
+}
+
+impl<T: Send + 'static> ReceivePayload<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value: Some(value),
+            runtime: tokio::runtime::Handle::current(),
+            #[cfg(test)]
+            released: None,
+        }
+    }
+
+    fn into_inner(mut self) -> T {
+        // The value is present until this consuming method or Drop takes it.
+        self.value.take().expect("receive payload is owned")
+    }
+}
+
+impl<T: Send + 'static> std::ops::Deref for ReceivePayload<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // into_inner consumes self, so borrowed payloads always retain a value.
+        self.value
+            .as_ref()
+            .expect("borrowed receive payload is owned")
+    }
+}
+
+impl<T: Send + 'static> std::ops::DerefMut for ReceivePayload<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // into_inner consumes self, so borrowed payloads always retain a value.
+        self.value
+            .as_mut()
+            .expect("borrowed receive payload is owned")
+    }
+}
+
+impl<T: Send + 'static> Drop for ReceivePayload<T> {
+    fn drop(&mut self) {
+        let Some(value) = self.value.take() else {
+            return;
+        };
+        #[cfg(test)]
+        let released = self.released.take();
+        let release = move || {
+            drop(value);
+            #[cfg(test)]
+            if let Some(released) = released {
+                let _ = released.send(receive_tests::thread_observation());
+            }
+        };
+        let _cleanup = self.runtime.spawn_blocking(release);
+    }
+}
+
+fn completed_weight(frame: &pb::EnvironmentDirectoryFrame, _metrics: &DirectoryMetrics) -> Weight {
+    let weight = Weight {
+        updates: frame.upserts.len() + frame.deleted.len(),
+        bytes: frame.encoded_len(),
+    };
+    #[cfg(test)]
+    if let Some(measured) = _metrics.receive_probe.lock().unwrap().measured.take() {
+        let _ = measured.send((weight, receive_tests::thread_observation()));
+    }
+    weight
+}
+
 struct QueuedFrame {
-    frame: pb::EnvironmentDirectoryFrame,
+    frame: ReceivePayload<pb::EnvironmentDirectoryFrame>,
     weight: Weight,
     _pending: PendingFrame,
 }
@@ -66,6 +141,8 @@ pub(super) struct DirectoryMetrics {
     lock_wait: StageTiming,
     apply: StageTiming,
     dispose: StageTiming,
+    #[cfg(test)]
+    receive_probe: StdMutex<receive_tests::Probe>,
 }
 
 #[derive(Default)]
@@ -385,7 +462,7 @@ where
             .insert(id, Instant::now());
         let exclusive = frame.reset || frame.batch.is_some();
         let queued = QueuedFrame {
-            frame,
+            frame: ReceivePayload::new(frame),
             weight,
             _pending: PendingFrame {
                 id,
@@ -545,7 +622,16 @@ async fn apply(
 ) -> Result<(), Status> {
     let mut next: Option<Delivery<QueuedFrame>> = None;
     let mut cursor = None;
-    let mut assembly = adx_protocol::directory::Assembly::default();
+    let mut assembly = ReceivePayload::new(adx_protocol::directory::Assembly::default());
+    #[cfg(test)]
+    {
+        assembly.released = metrics
+            .receive_probe
+            .lock()
+            .unwrap()
+            .assembly_release
+            .take();
+    }
     loop {
         let first = match next.take() {
             Some(first) => first,
@@ -557,22 +643,27 @@ async fn apply(
         let (mut queued, permit) = first.into_parts();
         let multipart = queued.frame.batch.is_some() || assembly.is_pending();
         if multipart {
-            let frame = std::mem::take(&mut queued.frame);
+            let frame = queued.frame;
+            let assembly_metrics = metrics.clone();
             let (next_assembly, complete) = snapshot_blocking(None, move || {
-                let complete = assembly.push(frame);
+                let complete = assembly.push(frame.into_inner()).map(|frame| {
+                    frame.map(|frame| {
+                        // END yields a logical batch that can exceed 64 MiB.
+                        // Measure it before returning to the async executor.
+                        let weight = completed_weight(&frame, &assembly_metrics);
+                        (ReceivePayload::new(frame), weight)
+                    })
+                });
                 (assembly, complete)
             })
             .await?;
             assembly = next_assembly;
-            let Some(frame) = complete? else {
+            let Some((frame, weight)) = complete? else {
                 // Assembly owns one temporary batch; release each wire-frame
                 // permit so a transfer larger than the queue can make progress.
                 continue;
             };
-            queued.weight = Weight {
-                updates: frame.upserts.len() + frame.deleted.len(),
-                bytes: frame.encoded_len(),
-            };
+            queued.weight = weight;
             queued.frame = frame;
         }
         let mut weight = queued.weight;
@@ -619,11 +710,11 @@ async fn apply(
                         _pending: std::mem::take(&mut pending),
                     }));
                     snapshot_blocking(lease.clone(), move || {
-                        PreparedDirectoryFrame::new(queued.frame)
+                        PreparedDirectoryFrame::new(queued.frame.into_inner())
                     })
                     .await?
                 } else {
-                    PreparedDirectoryFrame::new(queued.frame)
+                    PreparedDirectoryFrame::new(queued.frame.into_inner())
                 };
                 end = Some(frame.validate_after(end)?);
                 prepared.push(frame);
@@ -788,3 +879,7 @@ fn count_for_sampling(metrics: &DirectoryMetrics) -> u64 {
 #[cfg(test)]
 #[path = "environment_watch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "environment_receive_tests.rs"]
+mod receive_tests;

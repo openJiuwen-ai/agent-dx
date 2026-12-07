@@ -66,6 +66,11 @@ The API Server receives through the existing bounded queue. Each multipart wire
 frame is exclusive in that queue, and its reservation is released after assembly;
 otherwise a snapshot larger than the queue would deadlock. Assembly owns one
 unfinished logical batch, whose advertised totals are checked as data arrives.
+The assembly and received frame payloads retain a blocking-pool drop owner across
+async waits and blocking-result handoffs. Disconnects, task cancellation and
+abandoned results therefore release these protobuf payloads on the originating
+runtime's blocking pool. END computes the complete logical frame's encoded size
+inside the assembly blocking job; the async executor receives the computed weight.
 At END the whole prepared batch is published using the existing constant-size
 reset swap or the existing large-delta capture/CAS path. Only complete batches
 advance the applied revision. Temporary memory therefore includes one assembly
