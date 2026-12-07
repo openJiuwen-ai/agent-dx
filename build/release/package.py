@@ -149,7 +149,6 @@ def assemble(binary_dir, redis, redis_cli, wheel, output, identity, *,
             shutil.copy2(source, dest)
             if name.startswith(("bin/", "runtime/")) or name in {
                 "install.sh",
-                "etc/examples/afs/prepare-local-tls.sh",
             }:
                 dest.chmod(0o755)
         manifest = {

@@ -108,9 +108,13 @@ finally:
         original = (root / "node-b.toml").read_text()
         config = []
         for line in original.splitlines():
-            if not line.startswith("trusted_node_certs"):
-                line = line.replace("node-b", "node-c").replace("mnt-b", "mnt-c")
-                line = line.replace("7510", "7520").replace("7511", "7521")
+            if line.startswith("cluster_nodes ="):
+                config.append(line)
+                continue
+            line = line.replace(os.environ["NODE_B_ID"], os.environ["NODE_C_ID"])
+            line = line.replace(os.environ["NODE_B_IP"], os.environ["NODE_C_IP"])
+            line = line.replace("node-b", "node-c").replace("mnt-b", "mnt-c")
+            line = line.replace("7510", "7520").replace("7511", "7521")
             config.append(line)
         (root / "node-c.toml").write_text("\n".join(config) + "\n")
         with (out / "node-c.log").open("w") as log:
@@ -166,8 +170,8 @@ def registered_peer_failure():
             assert live_peer.poll() is None, "faulty peer exited"
             entries = load_events(out / "node.log")[previous_events:]
             if any(item.get("msg") == "dfs.replica_write_replaced"
-                   and item.get("failed_node") == "node-b"
-                   and item.get("replacement_node") == "node-c" for item in entries):
+                   and item.get("failed_node") == os.environ["NODE_B_ID"]
+                   and item.get("replacement_node") == os.environ["NODE_C_ID"] for item in entries):
                 event(op="registered-peer-replacement", passed=True, attempts=index + 1)
                 return True
         return False

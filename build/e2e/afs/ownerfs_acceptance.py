@@ -16,6 +16,7 @@ The script prints one machine-readable JSON document followed by PASS/FAIL.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import shlex
@@ -33,6 +34,14 @@ from pathlib import Path
 from typing import Any, Callable
 
 DEFAULT_TIMEOUT = 20.0
+
+
+def node_id_for_ip(value: str) -> str:
+    address = ipaddress.IPv4Address(value)
+    if address.is_loopback or address.is_unspecified:
+        raise ValueError(f"cluster identity requires a non-loopback IPv4 address: {value}")
+    return "node-" + str(address).replace(".", "-")
+
 
 # The remote parent owns Popen.wait(); PID disappearance is not an exit code.
 # These are test-side records, not product persistence or crash-recovery logs.
@@ -258,6 +267,12 @@ class OwnerFsAcceptance:
         self.owner_a = self.mount_a
         self.owner_b = self.mount_b
         self.workspace = args.workspace
+        self.meta_id = node_id_for_ip(args.meta_ip)
+        self.node_a_id = node_id_for_ip(args.node_a_ip)
+        self.node_b_id = node_id_for_ip(args.node_b_ip)
+        self.cluster_nodes = args.cluster_nodes or ",".join(
+            (args.meta_ip, args.node_a_ip, args.node_b_ip)
+        )
         self.endpoint_scheme = args.endpoint_scheme or ("https" if args.tls_ca_certificate else "http")
         self.result: dict[str, Any] = {
             "run_id": self.run_id,
@@ -284,19 +299,22 @@ class OwnerFsAcceptance:
             ("--tls-ca-certificate", self.args.tls_ca_certificate),
             ("--tls-identity-certificate", self.args.tls_identity_certificate),
             ("--tls-identity-private-key", self.args.tls_identity_private_key),
-            ("--tls-server-name", self.args.tls_server_name),
         ):
             if value:
                 parts.extend([flag, value])
+        parts.extend(["--cluster-nodes", self.cluster_nodes])
+        if self.args.tls_ca_certificate:
+            parts.extend(["--auth-mode", "mtls"])
+        elif not config:
+            parts.extend(["--auth-mode", "plain"])
         return " ".join(shlex.quote(part) for part in parts)
 
     def meta_arguments(self, *, restart: bool = False) -> str:
         """Use one dedicated authority directory for admission, start and restart."""
-        suffix = "-restart" if restart else ""
         parts = [
-            "--id", f"meta-{self.run_id}{suffix}",
+            "--id", self.meta_id,
             "--grpc-listen", f"0.0.0.0:{self.meta_grpc}",
-            "--rest-listen", f"0.0.0.0:{self.meta_rest}",
+            "--rest-listen", f"127.0.0.1:{self.meta_rest}",
             "--meta-store", "local-file",
             "--data-dir", self.paths["C_ROOT"] + "/meta-data",
         ]
@@ -435,9 +453,9 @@ class OwnerFsAcceptance:
         node_b_advertise = self.args.node_b_advertise_endpoint or self.endpoint(self.args.host_b, self.node_b_grpc)
         node_a_cmd = (
             f"exec {shlex.quote(self.args.bin_dir)}/afs-node "
-            f"--id node-a-{shlex.quote(self.run_id)} "
+            f"--id {shlex.quote(self.node_a_id)} "
             f"--grpc-listen 0.0.0.0:{self.node_a_grpc} "
-            f"--rest-listen 0.0.0.0:{self.node_a_rest} "
+            f"--rest-listen 127.0.0.1:{self.node_a_rest} "
             f"--meta-endpoint {shlex.quote(meta_endpoint)} "
             f"--peer-endpoint {shlex.quote(node_a_advertise)} "
             f"--advertise-endpoint {shlex.quote(node_a_advertise)} "
@@ -449,9 +467,9 @@ class OwnerFsAcceptance:
         )
         node_b_cmd = (
             f"exec {shlex.quote(self.args.bin_dir)}/afs-node "
-            f"--id node-b-{shlex.quote(self.run_id)} "
+            f"--id {shlex.quote(self.node_b_id)} "
             f"--grpc-listen 0.0.0.0:{self.node_b_grpc} "
-            f"--rest-listen 0.0.0.0:{self.node_b_rest} "
+            f"--rest-listen 127.0.0.1:{self.node_b_rest} "
             f"--meta-endpoint {shlex.quote(meta_endpoint)} "
             f"--peer-endpoint {shlex.quote(node_a_advertise)} "
             f"--advertise-endpoint {shlex.quote(node_b_advertise)} "
@@ -519,7 +537,7 @@ class OwnerFsAcceptance:
             try:
                 response = self.remote_wait_http(self.c, url, timeout=5)
                 payload = json.loads(response["body"])
-                expected = expected_home or self.args.expected_home_node_id or "node-a-" + self.run_id
+                expected = expected_home or self.args.expected_home_node_id or self.node_a_id
                 if payload.get("root_id") != root_id or payload.get("home_node_id") != expected:
                     raise RunnerError(f"root location mismatch for {root}: {payload}")
                 return payload
@@ -544,8 +562,6 @@ class OwnerFsAcceptance:
                 tls_args.extend(
                     ["-cert", self.args.tls_identity_certificate, "-key", self.args.tls_identity_private_key]
                 )
-            if self.args.tls_server_name:
-                tls_args.extend(["-authority", self.args.tls_server_name])
         argv_parts = [
             self.args.grpcurl,
             *tls_args,
@@ -574,7 +590,7 @@ class OwnerFsAcceptance:
         if not payload.get("found"):
             raise RunnerError(f"LookupRoot did not find {root}: {payload}")
         location = payload.get("location") or {}
-        expected = expected_home or self.args.expected_home_node_id or "node-a-" + self.run_id
+        expected = expected_home or self.args.expected_home_node_id or self.node_a_id
         if location.get("homeNodeId") != expected:
             raise RunnerError(f"LookupRoot returned unexpected home node for {root}: {payload}")
         return payload
@@ -672,8 +688,8 @@ class OwnerFsAcceptance:
         ).stdout.strip()
         if (out_a.endswith("A")) == (out_b.endswith("B")):
             raise RunnerError(f"concurrent mkdir requires exactly one winner: A={out_a!r}, B={out_b!r}")
-        winner = "node-a-" if out_a.endswith("A") else "node-b-"
-        lookup = self.location_lookup(root, winner + self.run_id)
+        winner = self.node_a_id if out_a.endswith("A") else self.node_b_id
+        lookup = self.location_lookup(root, winner)
         return {"A": out_a, "B": out_b, "location": lookup,
                 "command_returncodes": [result.returncode for result in commands]}
 
@@ -810,9 +826,9 @@ class OwnerFsAcceptance:
         node_a_advertise = self.args.node_a_advertise_endpoint or self.endpoint(self.args.host_a, self.node_a_grpc)
         node_a_cmd = (
             f"exec {shlex.quote(self.args.bin_dir)}/afs-node "
-            f"--id node-a-{shlex.quote(self.run_id)} "
+            f"--id {shlex.quote(self.node_a_id)} "
             f"--grpc-listen 0.0.0.0:{self.node_a_grpc} "
-            f"--rest-listen 0.0.0.0:{self.node_a_rest} "
+            f"--rest-listen 127.0.0.1:{self.node_a_rest} "
             f"--meta-endpoint {shlex.quote(self.endpoint(self.args.host_c, self.meta_grpc))} "
             f"--peer-endpoint {shlex.quote(node_a_advertise)} "
             f"--advertise-endpoint {shlex.quote(node_a_advertise)} "
@@ -982,6 +998,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--host-a", default="127.0.0.1", help="node A address; A is executed locally")
     parser.add_argument("--host-b", required=True, help="node B ssh address")
     parser.add_argument("--host-c", required=True, help="meta node C ssh address")
+    parser.add_argument("--meta-ip", required=True, help="non-loopback Meta cluster IPv4 address")
+    parser.add_argument("--node-a-ip", required=True, help="non-loopback Node A cluster IPv4 address")
+    parser.add_argument("--node-b-ip", required=True, help="non-loopback Node B cluster IPv4 address")
+    parser.add_argument("--cluster-nodes", help="comma-separated cluster IPv4 list; defaults to meta/A/B")
     parser.add_argument("--ssh-user", default=os.environ.get("USER"), help="ssh user for B/C")
     parser.add_argument(
         "--ssh-option",
@@ -1003,7 +1023,6 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--tls-ca-certificate", help="CA certificate path available on every host")
     parser.add_argument("--tls-identity-certificate", help="identity certificate path available on every host")
     parser.add_argument("--tls-identity-private-key", help="identity private key path available on every host")
-    parser.add_argument("--tls-server-name", help="TLS server name/authority")
     parser.add_argument("--remote-tmp", default="/tmp/afs-ownerfs-acceptance", help="base temp dir on all hosts")
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--workspace", default="job-42")

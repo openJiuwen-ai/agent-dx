@@ -1060,12 +1060,7 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// The authenticated peer of a test server is always this Node.
 struct FixedPeer(&'static str);
 impl crate::node::rpc::data::PeerAuthenticator for FixedPeer {
-    fn authenticate(
-        &self,
-        _: &tonic::metadata::MetadataMap,
-        _: Option<std::net::SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok(self.0.into())
     }
 }

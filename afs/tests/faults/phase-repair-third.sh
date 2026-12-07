@@ -6,7 +6,10 @@ for i in 1 2 3 4; do dd if=/dev/urandom of="$ROOT/mnt/f$i" bs=1M count=8 conv=fs
 IDS=$(find "$ROOT/node/state/dfs/chunks" -type f -size +1M -printf '%f\n' | sort -u)
 [ -n "$IDS" ] || { echo "no chunk files found"; exit 1; }
 echo "chunks: $(echo $IDS | wc -w) health: $(health)"
-cd "$ROOT"; sed -e '/trusted_node_certs/!s/node-b/node-c/g' -e 's/7510/7520/g' -e 's/7511/7521/g' -e 's#mnt-b#mnt-c#g' node-b.toml > node-c.toml; "$BIN/afs-node" --config node-c.toml >"$OUT/node-c.log" 2>&1 & echo $! > "$ROOT/node-c.pid"
+cd "$ROOT"
+sed -e "s#$NODE_B_ID#$NODE_C_ID#g" -e "/^cluster_nodes =/!s#$NODE_B_IP#$NODE_C_IP#g" \
+  -e 's/7510/7520/g' -e 's/7511/7521/g' -e 's/node-b/node-c/g' -e 's/mnt-b/mnt-c/g' node-b.toml > node-c.toml
+"$BIN/afs-node" --config node-c.toml >"$OUT/node-c.log" 2>&1 & echo $! > "$ROOT/node-c.pid"
 for i in $(seq 1 40); do findmnt -n "$ROOT/mnt-c" >/dev/null 2>&1 && break; sleep 0.5; done; sleep 12
 kill -KILL "$(cat "$ROOT/node-b.pid")"; t0=$(date +%s); echo "[node-b SIGKILL]"
 findmnt -n "$ROOT/mnt-b" >/dev/null 2>&1 && fusermount3 -u -z "$ROOT/mnt-b"; rm -f "$ROOT/node-b.pid"

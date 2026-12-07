@@ -21,6 +21,7 @@ class OwnerFsMetaStorageTests(unittest.TestCase):
     def args(self, *extra):
         return MODULE.parse_args([
             "--host-b", "unused-b", "--host-c", "unused-c",
+            "--meta-ip", "192.0.2.10", "--node-a-ip", "192.0.2.11", "--node-b-ip", "192.0.2.12",
             "--bin-dir", "/tools with space", "--run-id", "storage-test",
             "--remote-tmp", "/tmp/ownerfs test", *extra,
         ])

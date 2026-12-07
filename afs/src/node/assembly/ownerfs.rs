@@ -330,9 +330,9 @@ pub(super) async fn mount_fuse(
 /// The `OwnerControl` gRPC service: OwnerFs locks and RDMA registry (段 18).
 pub(super) fn owner_control_server(
     state: &Node,
-    dfs_trusted: &[(String, Vec<u8>)],
     owner_rdma_sessions: &rpc::control::RdmaSessionRegistry,
     lock_waits: rpc::control::BlockingLockWaits,
+    authenticator: Arc<dyn rpc::data::PeerAuthenticator>,
 ) -> Result<
     afs_protocol::node_control::owner_control_server::OwnerControlServer<
         rpc::control::OwnerControlService,
@@ -342,10 +342,7 @@ pub(super) fn owner_control_server(
     let control = rpc::control::OwnerControlService::new(lock_waits);
     let control = if let Some(owner) = state.ownerfs.as_ref() {
         control
-            .with_owner_locks(
-                owner.peer_executor()?,
-                Arc::new(rpc::data::MtlsPeerAuthenticator::new(dfs_trusted.to_vec())?),
-            )
+            .with_owner_locks(owner.peer_executor()?, authenticator)
             .with_owner_rdma_registry(owner_rdma_sessions.clone())
     } else {
         control
@@ -355,21 +352,13 @@ pub(super) fn owner_control_server(
 
 /// The `owner_files` gRPC service (段 18).
 pub(super) fn owner_files_server(
-    cfg: &Config,
     state: &Node,
     owner_rpc_metrics: &rpc::OwnerRpcMetrics,
     owner_rdma_sessions: &rpc::control::RdmaSessionRegistry,
     hixl_source: Option<&Arc<rpc::data::owner_hixl::OwnerHixlService>>,
+    authenticator: Arc<dyn rpc::data::PeerAuthenticator>,
 ) -> Result<OwnerFilesServer<rpc::data::OwnerFilesService>, BoxError> {
     let owner_files = if let Some(ownerfs) = state.ownerfs.as_ref() {
-        let trusted = cfg
-            .trusted_node_certs
-            .iter()
-            .map(|(node_id, path)| {
-                Ok((node_id.clone(), crate::config::read_certificate_der(path)?))
-            })
-            .collect::<afs_error::Result<Vec<_>>>()?;
-        let authenticator = Arc::new(rpc::data::MtlsPeerAuthenticator::new(trusted)?);
         let handler = rpc::data::make_owner_files_handler(ownerfs.peer_executor()?);
         let service = rpc::data::OwnerFilesService::new(handler, authenticator)
             .with_metrics(owner_rpc_metrics.clone())

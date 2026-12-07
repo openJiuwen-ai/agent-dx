@@ -20,16 +20,21 @@ def file_usage(paths):
 
 
 class GcProbe:
-    def __init__(self, root, port, evidence):
+    def __init__(self, root, port, evidence, host="127.0.0.1", fetch=None):
         self.root = Path(root)
+        self.host = host
         self.port = int(port)
         self.evidence = Path(evidence)
+        self.fetch = fetch
         self.history = []
 
     def capture(self, phase):
-        opener = build_opener(ProxyHandler({}))
-        with opener.open(f"http://127.0.0.1:{self.port}/v1/store", timeout=10) as response:
-            meta = json.loads(response.read())
+        if self.fetch:
+            meta = json.loads(self.fetch("/v1/store"))
+        else:
+            opener = build_opener(ProxyHandler({}))
+            with opener.open(f"http://{self.host}:{self.port}/v1/store", timeout=10) as response:
+                meta = json.loads(response.read())
         physical = {}
         for node in ("node-a", "node-b", "node-c"):
             directory = self.root / node / "state/dfs"

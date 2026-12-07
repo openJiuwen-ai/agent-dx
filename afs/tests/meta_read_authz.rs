@@ -1,9 +1,11 @@
 #![cfg(feature = "dfs")]
 
-//! Meta read RPCs accept only certificates that map to a trusted node
+//! Meta read RPCs accept only transport identities mapped to a trusted node
 //! (R41, model M0: one trust domain; a trusted node may read all DFS metadata).
 
-use std::{collections::HashMap, path::Path, process::Command, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, net::Ipv4Addr, path::Path, process::Command, sync::Arc, time::Duration,
+};
 
 use afs::{
     dfs::{InodeAttributes, InodeId, NamespaceId, OperationId, WriteLease},
@@ -48,7 +50,7 @@ fn openssl(dir: &Path, args: &[&str]) {
 
 /// One CA signs every leaf, so TLS accepts `outsider`; only the trusted-node
 /// map tells it apart from `node-a`.
-fn generate_certificates(dir: &Path) -> HashMap<Vec<u8>, String> {
+fn generate_certificates(dir: &Path, expected_peer_ip: Ipv4Addr) -> HashMap<Vec<u8>, String> {
     std::fs::write(
         dir.join("ca.cnf"),
         concat!(
@@ -60,7 +62,9 @@ fn generate_certificates(dir: &Path) -> HashMap<Vec<u8>, String> {
     .unwrap();
     std::fs::write(
         dir.join("leaf.ext"),
-        "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth,clientAuth\n",
+        format!(
+            "basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost,IP:{expected_peer_ip}\nextendedKeyUsage=serverAuth,clientAuth\n"
+        ),
     )
     .unwrap();
     openssl(
@@ -70,7 +74,10 @@ fn generate_certificates(dir: &Path) -> HashMap<Vec<u8>, String> {
             "-keyout", "ca.key", "-out", "ca.pem",
         ],
     );
-    for (serial, name) in ["meta", "node-a", "outsider"].into_iter().enumerate() {
+    for (serial, name) in ["meta", "node-a", "node-127-0-0-1", "outsider"]
+        .into_iter()
+        .enumerate()
+    {
         let (key, csr, pem, der) = (
             format!("{name}.key"),
             format!("{name}.csr"),
@@ -121,7 +128,17 @@ fn tls(dir: &Path, name: &str) -> TlsConfig {
         ca_certificate: dir.join("ca.pem"),
         identity_certificate: dir.join(format!("{name}.pem")),
         identity_private_key: dir.join(format!("{name}.key")),
-        server_name: "localhost".into(),
+        allowed_node_ips: vec![],
+    }
+}
+
+fn tls_with_allowed_nodes(dir: &Path, name: &str, allowed_node_ips: Vec<Ipv4Addr>) -> TlsConfig {
+    TlsConfig::MutualTls {
+        encryption_enabled: true,
+        ca_certificate: dir.join("ca.pem"),
+        identity_certificate: dir.join(format!("{name}.pem")),
+        identity_private_key: dir.join(format!("{name}.key")),
+        allowed_node_ips,
     }
 }
 
@@ -230,11 +247,12 @@ impl MtlsMeta {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        let trusted = tokio::task::spawn_blocking(move || generate_certificates(&path))
-            .await
-            .unwrap();
+        let trusted =
+            tokio::task::spawn_blocking(move || generate_certificates(&path, Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap();
         let (store, lease) = store_with_file().await;
-        let meta = Arc::new(Meta::with_store_and_peer_identity(
+        let meta = Arc::new(Meta::with_store_and_test_peer_identity(
             "read-authz".into(),
             Observability::new().unwrap(),
             store,
@@ -247,6 +265,78 @@ impl MtlsMeta {
             listener.local_addr().unwrap().port()
         );
         let security = SecurityManager::new(tls(dir.path(), "meta")).unwrap();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(MetaServer::new(MetaRpc(Arc::clone(&meta))))
+                .add_service(DfsMetaServer::new(DfsMetaRpc(meta)))
+                .serve_with_incoming(security.incoming(TcpListenerStream::new(listener)).unwrap())
+                .await
+                .unwrap();
+        });
+        Self {
+            dir,
+            endpoint,
+            inode: lease.inode_id.0,
+            server,
+        }
+    }
+
+    async fn start_with_connection_identity() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let peer_ip = Ipv4Addr::LOCALHOST;
+        tokio::task::spawn_blocking(move || generate_certificates(&path, peer_ip))
+            .await
+            .unwrap();
+        let (store, lease) = store_with_file().await;
+        let meta = Arc::new(Meta::with_store_and_test_peer_identity(
+            "connection-authz".into(),
+            Observability::new().unwrap(),
+            store,
+            HashMap::new(),
+            true,
+        ));
+        let listener = TcpListener::bind((peer_ip, 0)).await.unwrap();
+        let endpoint = format!(
+            "https://{peer_ip}:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let security =
+            SecurityManager::new(tls_with_allowed_nodes(dir.path(), "meta", vec![peer_ip]))
+                .unwrap();
+        let server = tokio::spawn(async move {
+            Server::builder()
+                .add_service(MetaServer::new(MetaRpc(Arc::clone(&meta))))
+                .add_service(DfsMetaServer::new(DfsMetaRpc(meta)))
+                .serve_with_incoming(security.incoming(TcpListenerStream::new(listener)).unwrap())
+                .await
+                .unwrap();
+        });
+        Self {
+            dir,
+            endpoint,
+            inode: lease.inode_id.0,
+            server,
+        }
+    }
+
+    async fn start_with_plain_identity() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, lease) = store_with_file().await;
+        let meta = Arc::new(Meta::with_store_and_test_peer_identity(
+            "plain-authz".into(),
+            Observability::new().unwrap(),
+            store,
+            HashMap::new(),
+            true,
+        ));
+        let peer_ip = Ipv4Addr::LOCALHOST;
+        let listener = TcpListener::bind((peer_ip, 0)).await.unwrap();
+        let endpoint = format!("http://{peer_ip}:{}", listener.local_addr().unwrap().port());
+        let security = SecurityManager::new(TlsConfig::Plain {
+            allowed_node_ips: vec![peer_ip],
+        })
+        .unwrap();
         let server = tokio::spawn(async move {
             Server::builder()
                 .add_service(MetaServer::new(MetaRpc(Arc::clone(&meta))))
@@ -278,6 +368,53 @@ impl MtlsMeta {
     async fn meta_client(&self, name: &str) -> MetaClient<Channel> {
         MetaClient::new(self.channel(name).await)
     }
+}
+
+#[tokio::test]
+async fn connection_identity_is_bound_once_and_reused_by_requests() {
+    let meta = MtlsMeta::start_with_connection_identity().await;
+    let mut client = meta.meta_client("node-127-0-0-1").await;
+    for _ in 0..1_000 {
+        client
+            .ping(PingRequest {
+                node_id: "node-127-0-0-1".into(),
+            })
+            .await
+            .unwrap();
+    }
+    let error = client
+        .ping(PingRequest {
+            node_id: "node-a".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn plain_connection_identity_is_derived_from_peer_ip() {
+    let meta = MtlsMeta::start_with_plain_identity().await;
+    let security = SecurityManager::new(TlsConfig::Plain {
+        allowed_node_ips: vec![Ipv4Addr::LOCALHOST],
+    })
+    .unwrap();
+    let endpoint = Endpoint::from_shared(meta.endpoint.clone())
+        .unwrap()
+        .timeout(Duration::from_secs(5));
+    let mut client = MetaClient::new(security.connect(endpoint).await.unwrap());
+    client
+        .ping(PingRequest {
+            node_id: "node-127-0-0-1".into(),
+        })
+        .await
+        .unwrap();
+    let error = client
+        .ping(PingRequest {
+            node_id: "node-a".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::PermissionDenied);
 }
 
 impl Drop for MtlsMeta {
@@ -342,10 +479,7 @@ async fn read_rpcs_reject_a_same_ca_certificate_outside_the_trusted_node_list() 
     ]);
     for (rpc, error) in errors {
         assert_eq!(error.code(), Code::PermissionDenied, "{rpc}: {error:?}");
-        assert!(
-            error.message().contains("not trusted for any node"),
-            "{rpc}: {error:?}"
-        );
+        assert!(error.message().contains("not mapped"), "{rpc}: {error:?}");
     }
 }
 

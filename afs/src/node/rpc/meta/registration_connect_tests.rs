@@ -42,18 +42,17 @@ async fn registration_rejects_known_permanent_tls_transport_error() {
         Duration::from_secs(2),
         TlsConfig::MutualTls {
             encryption_enabled: true,
-            ca_certificate: tls.ca.clone(),
+            ca_certificate: tls.client_cert.with_file_name("missing-ca.pem"),
             identity_certificate: tls.client_cert.clone(),
             identity_private_key: tls.client_key.clone(),
-            server_name: "wrong.local".into(),
+            allowed_node_ips: vec![],
         },
     )
     .await
-    .expect_err("server_name mismatch must fail during TLS handshake");
+    .expect_err("missing CA must fail before a connection is established");
 
     server.abort();
     let _ = server.await;
-    assert!(error.message().contains("wrong.local"), "{error}");
     assert_eq!(error.code(), CLIENT_ARGUMENT_INVALID);
     assert_eq!(error.kind(), afs_error::ErrorKind::InvalidArgument);
 }

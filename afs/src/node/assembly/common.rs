@@ -12,7 +12,7 @@ use super::ownerfs;
 #[cfg(any(feature = "ownerfs", feature = "dfs"))]
 use crate::node::fuse;
 use crate::{
-    config::Config,
+    config::{Config, Role},
     node::{
         AfsMountIdentity, Node, NodeReadiness, api, background, diagnostics,
         registration::{
@@ -90,6 +90,7 @@ pub(super) struct Startup<'a> {
 
 impl<'a> Startup<'a> {
     pub(super) fn resolve(cfg: &'a Config) -> Result<Self, BoxError> {
+        cfg.validate_runtime(Role::Node)?;
         // OwnerFs 生产路径必须先建立 Meta 会话和本机普通文件后端，不能挂载
         // 这里的 session ID 来自 Linux 内核随机源，也用于隔离 DFS 操作身份。
         let session_id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
@@ -107,23 +108,7 @@ impl<'a> Startup<'a> {
         } else {
             None
         };
-        let advertised = if needs_meta {
-            Some(match cfg.advertise_endpoint.clone() {
-                Some(value) => value,
-                None if !cfg.grpc_listen.ip().is_unspecified() => {
-                    format!("http://{}", cfg.grpc_listen)
-                }
-                None => {
-                    return Err(afs_error::Error::coded(
-                        afs_error::CONFIG_INVALID,
-                        "Node listening on an unspecified address requires advertise_endpoint",
-                    )
-                    .into());
-                }
-            })
-        } else {
-            None
-        };
+        let advertised = cfg.effective_advertise_endpoint(Role::Node)?;
         Ok(Self {
             session_id,
             timeout,

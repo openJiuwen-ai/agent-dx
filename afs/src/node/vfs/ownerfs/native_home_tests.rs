@@ -1349,12 +1349,7 @@ include!("native_home_fuse_fixture.rs");
 struct RemoteCreatePeer;
 
 impl crate::node::rpc::data::PeerAuthenticator for RemoteCreatePeer {
-    fn authenticate(
-        &self,
-        _: &tonic::metadata::MetadataMap,
-        _: Option<std::net::SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> Result<String> {
         Ok("node-b".into())
     }
 }

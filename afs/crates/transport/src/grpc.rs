@@ -9,7 +9,7 @@
 mod authenticated;
 mod config;
 mod security;
-pub use authenticated::{AuthenticatedIo, peer_certificates, peer_remote_addr};
+pub use authenticated::{AuthenticatedIo, node_id_for_ipv4, peer_certificates, peer_node_id};
 
 pub use config::GrpcConfig;
 pub use security::{SecurityManager, TlsConfig};

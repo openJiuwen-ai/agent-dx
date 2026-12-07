@@ -199,10 +199,7 @@ async fn checkpoint_file_version_is_refused_without_fallback() {
 /// `STORAGE_FORMAT_INCOMPATIBLE`, not `CONFIG_INVALID`.
 #[tokio::test]
 async fn meta_startup_reports_the_format_code() {
-    use crate::{
-        config::{Cli, Config, MetaStoreBackend, Role},
-        runtime::Observability,
-    };
+    use crate::config::{Cli, Config, MetaStoreBackend, Role};
     use clap::Parser;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("meta-store");
@@ -216,18 +213,10 @@ async fn meta_startup_reports_the_format_code() {
     cfg.meta_store = MetaStoreBackend::LocalFile;
     cfg.data_dir = dir.path().to_owned();
     cfg.dfs = true;
-    let cert = dir.path().join("identity-table.der");
-    fs::write(&cert, [1, 2, 3, 4]).unwrap();
-    cfg.trusted_node_certs.insert("node".into(), cert.clone());
-    cfg.tls_ca_certificate = Some(cert.clone());
-    cfg.tls_identity_certificate = Some(cert.clone());
-    cfg.tls_identity_private_key = Some(cert);
-    cfg.tls_server_name = Some("afs-cluster".into());
-    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    cfg.grpc_listen = occupied.local_addr().unwrap();
-    let error = crate::meta::run(cfg, Observability::new().unwrap())
-        .await
-        .unwrap_err();
+    let error = match crate::meta::open_configured_store(&cfg).await {
+        Err(error) => error,
+        Ok(_) => panic!("incompatible authority was accepted"),
+    };
     assert_incompatible(
         error.downcast_ref::<Error>().unwrap().clone(),
         &["Meta IDENTITY", "version 2", "supports version 1"],
