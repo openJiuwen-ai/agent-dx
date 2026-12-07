@@ -424,7 +424,19 @@ fn p2_w2_nonrequired_upload_keeps_body_until_publication_and_pressure_progresses
     fs.fsync(&context(), file.handle, SyncMode::Full).unwrap();
     assert_eq!(meta.commits.lock().unwrap().len(), 2);
     let pipeline = fs.write_resources.pipeline.as_ref().unwrap();
-    assert_eq!(pipeline.budget.snapshot().live_bytes, 0);
+    // The worker can still own the upload body briefly after handing its result to fsync.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut budget = pipeline.budget.snapshot();
+    while budget.live_bytes != 0 && Instant::now() < deadline {
+        budget = pipeline.budget.wait_for_change(
+            budget.epoch,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
+    assert_eq!(
+        budget.live_bytes, 0,
+        "published upload body was not released"
+    );
     assert!(pipeline.metadata.state.lock().unwrap().pressure_live > 0);
     fs.release(&context(), file.handle).unwrap();
 }

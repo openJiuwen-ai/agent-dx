@@ -184,7 +184,8 @@ impl Operations {
         if let Some(network) = &network {
             network.validate().map_err(adx_protocol::status)?;
         }
-        self.execute_inner(
+        // Keep the same stack boundary as execute() for the revision-checked path.
+        Box::pin(self.execute_inner(
             Kind::Network,
             id,
             request_id,
@@ -194,7 +195,7 @@ impl Operations {
             },
             caller,
             Some(required_revision),
-        )
+        ))
         .await
     }
 
@@ -283,7 +284,7 @@ impl Operations {
                 Err(error) if error.code() == Code::NotFound => return Ok(Value::Null),
                 Err(error) if error.code() == Code::FailedPrecondition => {
                     owner = trace::Trace::child("apiserver.delete_owner_refresh")
-                        .run_result(clients.owner(id, caller, true))
+                        .run_result(Box::pin(clients.owner(id, caller, true)))
                         .await?;
                 }
                 Err(error) => return Err(error),
@@ -580,7 +581,7 @@ impl Operations {
                     let update = clients.put_owner(owner);
                     if kind == Kind::Delete {
                         trace::Trace::child("apiserver.delete_directory_update")
-                            .run_result(update)
+                            .run_result(Box::pin(update))
                             .await?;
                     } else {
                         update.await?;
@@ -606,7 +607,7 @@ impl Operations {
                     let lookup = clients.owner(id, caller, true);
                     owner = if kind == Kind::Delete {
                         trace::Trace::child("apiserver.delete_owner_refresh")
-                            .run_result(lookup)
+                            .run_result(Box::pin(lookup))
                             .await?
                     } else {
                         lookup.await?
