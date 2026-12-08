@@ -10,7 +10,10 @@ use adx_protocol::{
 use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
@@ -43,9 +46,132 @@ struct View {
     state: PublicationState,
     nodes: BTreeMap<String, Arc<StoredNode>>,
     sources: BTreeMap<String, Arc<StoredEnvironment>>,
+    node_members: BTreeMap<String, BTreeSet<String>>,
+    #[cfg(test)]
+    node_member_visits: usize,
     routes: BTreeMap<String, pb::PublishedRoute>,
     environments: BTreeMap<String, pb::PublishedEnvironment>,
     environment_history: directory_history::History,
+    environment_subscribers: Arc<AtomicUsize>,
+}
+/// Cached directory-history accounting. Encoded bytes are a protocol-size
+/// estimate, not allocated heap capacity or resident process memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryHistoryMemorySnapshot {
+    pub retained_encoded_bytes: usize,
+    pub retained_frames: usize,
+    pub retained_updates: usize,
+    pub encoded_bytes_budget: usize,
+    pub updates_budget: usize,
+    pub frames_budget: usize,
+    pub frame_encoded_bytes_limit: usize,
+}
+
+/// Scalar publication ownership observations, without cloning object payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicationMemorySnapshot {
+    /// Environment stream leases, including streams not polled yet. Excludes
+    /// Node/Route subscriptions and is not inferred from broadcast receivers.
+    pub active_subscribers: usize,
+    pub current_sources: usize,
+    pub current_environments: usize,
+    pub current_routes: usize,
+    pub environment_history: DirectoryHistoryMemorySnapshot,
+    /// Frames retained by the shared route broadcast channel, not the sum of
+    /// subscribers' private queues or transport buffers.
+    pub route_broadcast_frames: usize,
+    /// Not tracked: observing a frame count cannot establish its byte size.
+    pub route_broadcast_encoded_bytes: Option<usize>,
+}
+
+impl View {
+    fn publish_environment_history(
+        &mut self,
+        frame: pb::EnvironmentDirectoryFrame,
+    ) -> Option<directory_history::RetiredHistory> {
+        self.environment_history.publish(frame);
+        self.take_idle_environment_history()
+    }
+    fn take_idle_environment_history(&mut self) -> Option<directory_history::RetiredHistory> {
+        if self.environment_subscribers.load(Ordering::Acquire) == 0 {
+            Some(self.environment_history.take_retained())
+        } else {
+            None
+        }
+    }
+    // The caller holds the View mutex through full/cursor capture and lease
+    // registration. No publication can fit between those steps.
+    fn environment_subscription(
+        &self,
+        epoch: u64,
+    ) -> std::result::Result<
+        (
+            pb::EnvironmentDirectoryFrame,
+            u64,
+            directory_history::Subscription,
+        ),
+        Box<Status>,
+    > {
+        if self.state != PublicationState::Ready {
+            return Err(Box::new(Status::unavailable(
+                "environment publication not ready",
+            )));
+        }
+        let revision = self.revision.ok_or_else(|| {
+            Box::new(Status::unavailable(
+                "environment publication has no revision",
+            ))
+        })?;
+        let full = pb::EnvironmentDirectoryFrame {
+            epoch,
+            revision,
+            base_revision: 0,
+            reset: true,
+            upserts: self.environments.values().cloned().collect(),
+            deleted: Vec::new(),
+        };
+        if full.encoded_len() > directory_history::MAX_FRAME_BYTES {
+            return Err(Box::new(directory_history::frame_too_large()));
+        }
+        let cursor = self.environment_history.cursor();
+        let subscription =
+            directory_history::Subscription::register(self.environment_subscribers.clone())?;
+        Ok((full, cursor, subscription))
+    }
+    fn memory_snapshot(
+        &self,
+        changes: &broadcast::Sender<pb::RouteFrame>,
+    ) -> PublicationMemorySnapshot {
+        PublicationMemorySnapshot {
+            active_subscribers: self.environment_subscribers.load(Ordering::Acquire),
+            current_sources: self.sources.len(),
+            current_environments: self.environments.len(),
+            current_routes: self.routes.len(),
+            environment_history: self.environment_history.memory_snapshot(),
+            route_broadcast_frames: changes.len(),
+            route_broadcast_encoded_bytes: None,
+        }
+    }
+    fn remove_source(&mut self, id: &str) {
+        if let Some(previous) = self.sources.remove(id) {
+            let node = &previous.assignment.node_id;
+            if let Some(members) = self.node_members.get_mut(node) {
+                members.remove(id);
+                if members.is_empty() {
+                    self.node_members.remove(node);
+                }
+            }
+        }
+    }
+
+    fn replace_source(&mut self, id: String, environment: Arc<StoredEnvironment>) {
+        self.remove_source(&id);
+        self.node_members
+            .entry(environment.assignment.node_id.clone())
+            .or_default()
+            .insert(id.clone());
+        self.sources.insert(id, environment);
+    }
 }
 #[derive(Clone)]
 pub struct RoutePublisher {
@@ -70,9 +196,13 @@ impl RoutePublisher {
                 state: PublicationState::CatchingUp,
                 nodes: BTreeMap::new(),
                 sources: BTreeMap::new(),
+                node_members: BTreeMap::new(),
+                #[cfg(test)]
+                node_member_visits: 0,
                 routes: BTreeMap::new(),
                 environments: BTreeMap::new(),
                 environment_history: Default::default(),
+                environment_subscribers: Arc::new(AtomicUsize::new(0)),
             })),
             committed: Arc::new(Mutex::new(Some(committed))),
             refresh_lock: Arc::new(Mutex::new(())),
@@ -81,6 +211,14 @@ impl RoutePublisher {
             closing: watch::channel(false).0,
         }
     }
+    /// Read existing counters and map lengths under the publication-view lock.
+    /// This does not traverse or encode records, advance history cursors, or
+    /// consume broadcast frames. The independently synchronized broadcast
+    /// count is an observation, not an atomic snapshot with the view counters.
+    pub async fn memory_snapshot(&self) -> PublicationMemorySnapshot {
+        self.view.lock().await.memory_snapshot(&self.changes)
+    }
+
     /// End long-lived directory streams before the RPC server drains. Otherwise
     /// idle subscriptions can keep an old Coordinator alive until forced kill.
     pub fn close_subscriptions(&self) {
@@ -134,6 +272,13 @@ impl RoutePublisher {
                 .ok_or(Error::Conflict)?;
             next_environments.insert(id.clone(), published_environment(environment, node)?);
         }
+        let mut node_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (id, environment) in &snapshot.environments {
+            node_members
+                .entry(environment.assignment.node_id.clone())
+                .or_default()
+                .insert(id.clone());
+        }
         let mut view = self.view.lock().await;
         let frame = pb::RouteFrame {
             epoch: self.session.epoch(),
@@ -155,13 +300,16 @@ impl RoutePublisher {
         view.environments = next_environments;
         view.nodes = snapshot.nodes;
         view.sources = snapshot.environments;
+        view.node_members = node_members;
         view.revision = Some(snapshot.revision);
         view.state = PublicationState::Ready;
         self.session.publication_applied(snapshot.revision);
         *self.committed.lock().await = Some(receiver);
         let _ = self.changes.send(frame);
-        view.environment_history.publish(environment_frame);
+        let retired = view.publish_environment_history(environment_frame);
         self.environment_changed.notify_waiters();
+        drop(view);
+        drop(retired);
         Ok(())
     }
 
@@ -214,21 +362,16 @@ impl RoutePublisher {
         for (id, node) in nodes {
             let Some(node) = node else {
                 view.nodes.remove(&id);
-                let affected: Vec<_> = view
-                    .environments
-                    .iter()
-                    .filter(|(_, e)| {
-                        e.record
-                            .as_ref()
-                            .and_then(|r| r.assignment.as_ref())
-                            .is_some_and(|a| a.node_id == id)
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                let affected = view.node_members.remove(&id).unwrap_or_default();
+                #[cfg(test)]
+                {
+                    view.node_member_visits += affected.len();
+                }
                 for id in affected {
-                    view.environments.remove(&id);
-                    view.sources.remove(&id);
-                    environment_deleted.insert(id.clone());
+                    if view.environments.remove(&id).is_some() {
+                        environment_deleted.insert(id.clone());
+                    }
+                    view.remove_source(&id);
                     apply_route(&id, None, &mut view, &mut route_upserts, &mut route_deleted);
                 }
                 continue;
@@ -244,11 +387,20 @@ impl RoutePublisher {
                 continue;
             }
             let affected: Vec<_> = view
-                .sources
-                .iter()
-                .filter(|(_, environment)| environment.assignment.node_id == id)
-                .map(|(id, environment)| (id.clone(), environment.clone()))
+                .node_members
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| {
+                    view.sources
+                        .get(id)
+                        .map(|record| (id.clone(), Arc::clone(record)))
+                })
                 .collect();
+            #[cfg(test)]
+            {
+                view.node_member_visits += affected.len();
+            }
             for (environment_id, environment) in affected {
                 if environment.effective_record().state != adx_core::EnvironmentState::Deleted {
                     let published = published_environment(&environment, &node)?;
@@ -270,7 +422,7 @@ impl RoutePublisher {
 
         for (id, environment) in environments {
             let Some(environment) = environment else {
-                view.sources.remove(&id);
+                view.remove_source(&id);
                 environment_upserts.remove(&id);
                 if view.environments.remove(&id).is_some() {
                     environment_deleted.insert(id.clone());
@@ -278,7 +430,7 @@ impl RoutePublisher {
                 apply_route(&id, None, &mut view, &mut route_upserts, &mut route_deleted);
                 continue;
             };
-            view.sources.insert(id.clone(), environment.clone());
+            view.replace_source(id.clone(), environment.clone());
             let node = view
                 .nodes
                 .get(&environment.assignment.node_id)
@@ -325,8 +477,10 @@ impl RoutePublisher {
         view.state = PublicationState::Ready;
         self.session.publication_applied(revision);
         let _ = self.changes.send(frame);
-        view.environment_history.publish(environment_frame);
+        let retired = view.publish_environment_history(environment_frame);
         self.environment_changed.notify_waiters();
+        drop(view);
+        drop(retired);
         Ok(())
     }
 
@@ -341,6 +495,9 @@ impl RoutePublisher {
             .expect("route publisher may only run once");
         let mut warned = false;
         loop {
+            // Drop only detached history payloads outside the View mutex. This
+            // maintenance opportunity also handles quiet last-stream drops.
+            retire_idle_environment_history(&self.view).await;
             // A failed reset stays in CatchingUp. Never let an ordinary batch
             // turn the old view Ready while the missing history is unresolved.
             if self.view.lock().await.state == PublicationState::CatchingUp {
@@ -418,6 +575,16 @@ impl RoutePublisher {
             tokio::task::yield_now().await;
         }
     }
+}
+
+async fn retire_idle_environment_history(view: &Mutex<View>) {
+    let retired = {
+        let mut view = view.lock().await;
+        // Re-check while locked: a new stream may have registered since the
+        // last old stream dropped. Never act on a stale zero observation.
+        view.take_idle_environment_history()
+    };
+    drop(retired);
 }
 
 fn drain_changes(
@@ -572,24 +739,9 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
             return Err(Status::unavailable("Coordinator shutting down"));
         }
         let view = self.view.lock().await;
-        if view.state != PublicationState::Ready {
-            return Err(Status::unavailable("environment publication not ready"));
-        }
-        let revision = view
-            .revision
-            .ok_or_else(|| Status::unavailable("environment publication has no revision"))?;
-        let full = pb::EnvironmentDirectoryFrame {
-            epoch: self.session.epoch(),
-            revision,
-            base_revision: 0,
-            reset: true,
-            upserts: view.environments.values().cloned().collect(),
-            deleted: Vec::new(),
-        };
-        if full.encoded_len() > directory_history::MAX_FRAME_BYTES {
-            return Err(directory_history::frame_too_large());
-        }
-        let cursor = view.environment_history.cursor();
+        let (full, cursor, subscription) = view
+            .environment_subscription(self.session.epoch())
+            .map_err(|error| *error)?;
         drop(view);
         Ok(Response::new(directory_history::subscriber(
             self.view.clone(),
@@ -597,6 +749,7 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
             full,
             cursor,
             closing,
+            subscription,
         )))
     }
 }
@@ -676,6 +829,70 @@ impl pb::route_service_server::RouteService for RoutePublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn memory_snapshot_is_scalar_and_preserves_deleted_history_and_queue() {
+        let environment: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "creation_generation": 1,
+            "spec": {
+                "id": "observed", "tenant_id": "tenant", "image": "image",
+                "runtime_class": "runtime", "priority": 0,
+                "resources": {"cpu_millis": 1000, "memory_bytes": 1024, "disk_bytes": 0}
+            },
+            "assignment": {"environment_id": "observed", "node_id": "node",
+                "shard_id": 0, "generation": 1, "devices": []},
+            "result": null
+        }))
+        .unwrap();
+        let published = pb::PublishedEnvironment::default();
+        let frame = pb::EnvironmentDirectoryFrame {
+            upserts: vec![published.clone()],
+            ..Default::default()
+        };
+        let encoded_bytes = frame.encoded_len();
+        let mut history = directory_history::History::default();
+        history.publish(frame);
+        let mut view = View {
+            revision: Some(7),
+            state: PublicationState::Ready,
+            nodes: BTreeMap::new(),
+            sources: BTreeMap::from([("observed".into(), Arc::new(environment))]),
+            node_members: BTreeMap::from([("node".into(), BTreeSet::from(["observed".into()]))]),
+            node_member_visits: 0,
+            routes: BTreeMap::from([("observed".into(), pb::PublishedRoute::default())]),
+            environments: BTreeMap::from([("observed".into(), published)]),
+            environment_history: history,
+            environment_subscribers: Arc::new(AtomicUsize::new(0)),
+        };
+        let (changes, mut receiver) = broadcast::channel(64);
+        changes.send(pb::RouteFrame::default()).unwrap();
+        let cursor = view.environment_history.cursor();
+        let before = view.memory_snapshot(&changes);
+        assert_eq!(before.current_sources, 1);
+        assert_eq!(before.current_environments, 1);
+        assert_eq!(before.current_routes, 1);
+        assert_eq!(
+            before.environment_history.retained_encoded_bytes,
+            encoded_bytes
+        );
+        assert_eq!(before.route_broadcast_frames, 1);
+        assert_eq!(before.route_broadcast_encoded_bytes, None);
+        view.sources.remove("observed");
+        view.routes.remove("observed");
+        view.environments.remove("observed");
+        let after = view.memory_snapshot(&changes);
+        assert_eq!(after.current_sources, 0);
+        assert_eq!(after.current_environments, 0);
+        assert_eq!(after.current_routes, 0);
+        assert_eq!(after.environment_history, before.environment_history);
+        assert_eq!(after.route_broadcast_frames, 1);
+        assert_eq!(after.route_broadcast_encoded_bytes, None);
+        assert_eq!(view.memory_snapshot(&changes), after);
+        assert_eq!(view.revision, Some(7));
+        assert_eq!(view.environment_history.cursor(), cursor);
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn overflow_between_first_receive_and_batch_drain_requires_reset() {
         let (sender, mut receiver) = broadcast::channel(1024);
@@ -747,5 +964,159 @@ mod tests {
         assert!(compatibility.envd_signing_key.is_empty());
         environment.spec.envd = None;
         assert!(!route_compatibility(&environment).unwrap().envd_gateway_auth);
+    }
+}
+
+#[cfg(test)]
+mod node_index_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn node_changes_visit_only_members_and_preserve_moves_and_revocations() {
+        let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let publisher = RoutePublisher::new(session, Peers::network());
+        let mut changes = publisher.changes.subscribe();
+        let seed: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "spec": {"id": "", "tenant_id": "tenant", "image": "image",
+                "runtime_class": "runsc", "priority": 0,
+                "resources": {"cpu_millis": 100, "memory_bytes": 128, "disk_bytes": 0}},
+            "assignment": {"environment_id": "", "node_id": "",
+                "shard_id": 0, "generation": 1, "devices": []},
+            "creation_generation": 1, "result": null
+        }))
+        .unwrap();
+        let node: StoredNode = serde_json::from_value(serde_json::json!({
+            "node": {"id": "", "capacity": seed.spec.resources, "available": true,
+                "labels": {}, "devices": [], "runtime_classes": ["runsc"]},
+            "shard_id": 0, "address": "127.0.0.1:1", "proxy_address": "127.0.0.1:2",
+            "session": {"id": "boot", "sequence": 1, "routable": true}
+        }))
+        .unwrap();
+        {
+            let mut view = publisher.view.lock().await;
+            view.revision = Some(0);
+            view.state = PublicationState::Ready;
+            for n in 0..1000 {
+                let mut node = node.clone();
+                node.node.id = format!("node-{n:04}");
+                for i in 0..100 {
+                    let mut stored = seed.clone();
+                    let id = format!("env-{n:04}-{i:03}");
+                    stored.spec.id = id.clone();
+                    stored.assignment.environment_id = id.clone();
+                    stored.assignment.node_id = node.node.id.clone();
+                    let mut result = stored.effective_record();
+                    result.state = adx_core::EnvironmentState::Running;
+                    result.runtime.ip = Some("127.0.0.3".parse().unwrap());
+                    stored.result = Some(result);
+                    view.routes.insert(
+                        id.clone(),
+                        published_route(&stored, &node).unwrap().unwrap(),
+                    );
+                    view.environments
+                        .insert(id.clone(), published_environment(&stored, &node).unwrap());
+                    view.replace_source(id, Arc::new(stored));
+                }
+                view.nodes.insert(node.node.id.clone(), Arc::new(node));
+            }
+        }
+        {
+            let view = publisher.view.lock().await;
+            let bytes: usize = view
+                .node_members
+                .iter()
+                .map(|(node, ids)| {
+                    std::mem::size_of::<String>()
+                        + node.capacity()
+                        + std::mem::size_of::<BTreeSet<String>>()
+                        + ids
+                            .iter()
+                            .map(|id| std::mem::size_of::<String>() + id.capacity())
+                            .sum::<usize>()
+                })
+                .sum();
+            println!(
+                "route-index member_payload_bytes={bytes} (excludes BTree allocator overhead)"
+            );
+        }
+        let mut node = (*publisher.view.lock().await.nodes["node-0000"]).clone();
+        node.proxy_address = "127.0.0.1:3".into();
+        let change = |revision, values| ControlChange {
+            revision,
+            values,
+            dirty: false,
+            fields: vec![],
+            epoch: 1,
+        };
+        let started = std::time::Instant::now();
+        publisher
+            .refresh_incremental(vec![change(
+                1,
+                vec![PublicationValue::Node(
+                    "node-0000".into(),
+                    Some(Arc::new(node.clone())),
+                )],
+            )])
+            .await
+            .unwrap();
+        let frame = changes.recv().await.unwrap();
+        assert_eq!(frame.upserts.len(), 100);
+        assert!(frame.deleted.is_empty());
+        assert_eq!(publisher.view.lock().await.node_member_visits, 100);
+        println!(
+            "route-index total=100000 nodes=1000 changed_nodes=1 member_visits=100 refresh_us={}",
+            started.elapsed().as_micros()
+        );
+        node.session.as_mut().unwrap().routable = false;
+        publisher
+            .refresh_incremental(vec![change(
+                2,
+                vec![PublicationValue::Node(
+                    "node-0000".into(),
+                    Some(Arc::new(node)),
+                )],
+            )])
+            .await
+            .unwrap();
+        let frame = changes.recv().await.unwrap();
+        assert_eq!(frame.deleted.len(), 100);
+        assert!(frame.upserts.is_empty());
+        let mut moved = (*publisher.view.lock().await.sources["env-0001-000"]).clone();
+        moved.assignment.node_id = "node-0002".into();
+        moved.assignment.generation += 1;
+        moved.result.as_mut().unwrap().assignment = moved.assignment.clone();
+        publisher
+            .refresh_incremental(vec![change(
+                3,
+                vec![PublicationValue::Environment(
+                    moved.spec.id.clone(),
+                    Some(Arc::new(moved)),
+                )],
+            )])
+            .await
+            .unwrap();
+        let frame = changes.recv().await.unwrap();
+        assert_eq!(frame.upserts.len(), 1);
+        {
+            let view = publisher.view.lock().await;
+            assert_eq!(view.node_members["node-0001"].len(), 99);
+            assert_eq!(view.node_members["node-0002"].len(), 101);
+        }
+        publisher
+            .refresh_incremental(vec![change(
+                4,
+                vec![PublicationValue::Node("node-0001".into(), None)],
+            )])
+            .await
+            .unwrap();
+        let frame = changes.recv().await.unwrap();
+        assert_eq!(frame.deleted.len(), 99);
+        let view = publisher.view.lock().await;
+        assert!(view.sources.contains_key("env-0001-000"));
+        assert!(view.routes.contains_key("env-0001-000"));
+        assert!(!view.node_members.contains_key("node-0001"));
+        assert_eq!(view.node_member_visits, 299);
     }
 }

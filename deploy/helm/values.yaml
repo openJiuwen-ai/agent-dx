@@ -124,6 +124,8 @@ sfs:
 
 sandbox_network:
   enabled: false
+  # When omitted, the Node Pod egress policies follow enabled.
+  # pod_egress_policy_enabled: false
   public_egress: false
   sandbox_cidrs:
   - 10.233.16.0/20

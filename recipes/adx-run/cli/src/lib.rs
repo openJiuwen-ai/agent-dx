@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::{path::PathBuf, time::Duration};
 use url::Url;
 
+const ADX_AUTH_HEADER: &str = "x-adx-auth";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("参数或配置错误：{0}")]
@@ -176,6 +178,15 @@ impl Configuration {
     }
     pub fn token(&self) -> &str {
         &self.token
+    }
+    fn with_tenant_key(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+        if self.token.is_empty() {
+            return Ok(request);
+        }
+        let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {}", self.token))
+            .map_err(|_| Error::Invalid("无效的 AgentDX 租户凭据".into()))?;
+        value.set_sensitive(true);
+        Ok(request.header(ADX_AUTH_HEADER, value))
     }
     pub fn load(cli: &Cli) -> Result<Self> {
         Self::load_with_env(cli, |name| std::env::var(name).ok())
@@ -370,10 +381,7 @@ pub async fn execute(command: &Command, config: &Configuration) -> Result<Comman
         }
     };
     let writes = method != reqwest::Method::GET;
-    let mut request = config.client()?.request(method, url);
-    if !config.token().is_empty() {
-        request = request.bearer_auth(config.token());
-    }
+    let mut request = config.with_tenant_key(config.client()?.request(method, url))?;
     if let Some(body) = body {
         request = request.json(&body);
     }

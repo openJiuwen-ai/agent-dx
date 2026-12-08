@@ -175,7 +175,8 @@ async fn publication_race(action: &str) {
         {
             let mut state = rpc.0.state.lock().await;
             state.set_recovery(true);
-            state.recover_authoritative_state().await.unwrap();
+            drop(state);
+            let state = rpc.0.recovered_state().await.unwrap();
             assert!(!state.lifecycle.environments.contains_key(&spec.id));
             assert!(!state
                 .scheduler
@@ -198,7 +199,8 @@ async fn publication_race(action: &str) {
                     .insert(spec.id.clone(), (assignment.clone(), deadline));
             }
             state.set_recovery(true);
-            state.recover_authoritative_state().await.unwrap();
+            drop(state);
+            let state = rpc.0.recovered_state().await.unwrap();
             assert_eq!(
                 state
                     .lifecycle

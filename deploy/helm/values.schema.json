@@ -144,6 +144,9 @@
         "enabled": {
           "type": "boolean"
         },
+        "pod_egress_policy_enabled": {
+          "type": "boolean"
+        },
         "public_egress": {
           "type": "boolean"
         },

@@ -1,7 +1,7 @@
 //! Single-Coordinator Redis persistence. Lua only compares opaque bytes and performs
 //! atomic hash writes; JSON and u64 counters are validated in Rust, never Lua doubles.
 mod catalog;
-pub(crate) use catalog::{NodeOwners, PublicationReset, PublicationValue};
+pub(crate) use catalog::{PublicationReset, PublicationValue};
 mod checkpoint_cleanup;
 mod claims;
 mod publication;

@@ -58,7 +58,13 @@ pub(super) async fn run(owner: std::sync::Weak<Inner>, mut input: mpsc::Receiver
         // Declare retirement before the guard so unwinding also unlocks State
         // before destroying any detached generation.
         let mut retired = RetiredApply::default();
-        let mut state = owner.state.lock().await;
+        let mut state = match owner.recovered_state().await {
+            Ok(state) => state,
+            Err(error) => {
+                let _ = first.reply.send(Err(error));
+                continue;
+            }
+        };
         let mut batch = Vec::with_capacity(MAX_BATCH);
         batch.push(first);
         while batch.len() < MAX_BATCH {
@@ -130,7 +136,7 @@ async fn apply(
     {
         // Recovery may have rebuilt the catalog while Redis was publishing.
         // Reinstall the authoritative result before acknowledging success.
-        state.recover_authoritative_state().await?;
+        state.healthy()?;
         // A successful deletion has already retired the durable record. Its
         // receipt was validated by commit_with_state; finish cache cleanup.
         if accepted.state != EnvironmentState::Deleted {

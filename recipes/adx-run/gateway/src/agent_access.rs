@@ -55,20 +55,24 @@ impl AccessRequest {
         let mut target = None;
         let mut port = None;
         let mut seen = std::collections::BTreeSet::new();
-        let pairs: Vec<_> =
-            url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes()).collect();
-        for (name, value) in &pairs {
-            if matches!(name.as_ref(), "instance" | "target" | "port")
-                && !seen.insert(name.as_ref())
-            {
+        let mut business_fields = Vec::new();
+        for field in request
+            .uri()
+            .query()
+            .into_iter()
+            .flat_map(|query| query.split('&'))
+        {
+            let Some((name, value)) = url::form_urlencoded::parse(field.as_bytes())
+                .next()
+                .filter(|(name, _)| matches!(name.as_ref(), "target" | "port"))
+            else {
+                business_fields.push(field);
+                continue;
+            };
+            if !seen.insert(name.clone()) {
                 return Err(Error::Invalid("duplicate target or port parameter".into()));
             }
             match name.as_ref() {
-                "instance" => {
-                    return Err(Error::Invalid(
-                        "managed access requires a template target".into(),
-                    ))
-                }
                 "target" => target = Some(value.parse::<Target>().map_err(Error::Invalid)?),
                 "port" if !value.trim().is_empty() => {
                     port = Some(
@@ -115,19 +119,11 @@ impl AccessRequest {
             ));
         }
         let backend_uri = {
-            let mut query = url::form_urlencoded::Serializer::new(String::new());
-            for (name, value) in pairs {
-                if matches!(name.as_ref(), "instance" | "target" | "port") {
-                    continue;
-                }
-                query.append_pair(&name, &value);
-            }
-            let query = query.finish();
             let tail = if tail.is_empty() { "/" } else { tail };
-            if query.is_empty() {
+            if business_fields.is_empty() {
                 tail.to_owned()
             } else {
-                format!("{tail}?{query}")
+                format!("{tail}?{}", business_fields.join("&"))
             }
         }
         .parse()
@@ -145,6 +141,33 @@ impl AccessRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_consumes_only_decoded_route_selectors() {
+        let request = Request::builder()
+            .uri("/agent/http/chat?instance=desk&%74arget=urn:adx:template:demo:production&token=a%2fb&%70ort=18092&room=A%20B&room&flag=&q=a+b&&q=%2F")
+            .body(())
+            .unwrap();
+        let access = AccessRequest::parse(&request).unwrap().unwrap();
+        assert_eq!(access.port, Some(18092));
+        assert_eq!(
+            access.backend_uri.to_string(),
+            "/chat?instance=desk&token=a%2fb&room=A%20B&room&flag=&q=a+b&&q=%2F"
+        );
+
+        for duplicate in ["%74arget=urn:adx:template:demo:2", "%70ort=1234"] {
+            let request = Request::builder()
+                .uri(format!(
+                    "/agent/http?target=urn:adx:template:demo:1&port=8080&{duplicate}"
+                ))
+                .body(())
+                .unwrap();
+            assert!(matches!(
+                AccessRequest::parse(&request),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
 
     #[test]
     fn binding_header_rejects_ambiguous_or_invalid_identity() {

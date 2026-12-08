@@ -5,6 +5,9 @@ use std::{
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
+mod node_index;
+pub(super) use node_index::EnvironmentCatalog;
+
 const SHARDS: usize = 16;
 
 /// One bounded round over all shards. Inserts before a shard's cursor are
@@ -39,7 +42,7 @@ pub(super) struct Catalog<T> {
     #[cfg(test)]
     successor_visits: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
-    pub(super) snapshot_calls: std::sync::atomic::AtomicUsize,
+    snapshot_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl<T> Default for Catalog<T> {
@@ -58,6 +61,16 @@ impl<T> Default for Catalog<T> {
 impl<T> Catalog<T> {
     fn shard(&self, id: &str) -> &Shard<T> {
         &self.shards[(self.hash.hash_one(id) % SHARDS as u64) as usize]
+    }
+
+    /// Fixed-shard scalar count. A busy or poisoned shard is unknown, never zero.
+    /// Independent lifecycle writers mean this is an observation, not a transaction.
+    pub(super) fn try_len(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for shard in &self.shards {
+            total = total.checked_add(shard.try_read().ok()?.len())?;
+        }
+        Some(total)
     }
 
     pub(super) fn get(&self, id: &str) -> Option<Arc<T>> {
@@ -97,6 +110,7 @@ impl<T> Catalog<T> {
         write(self.shard(id)).remove(id)
     }
 
+    #[cfg(test)]
     pub(super) fn update<R>(&self, id: &str, f: impl FnOnce(Option<&mut Arc<T>>) -> R) -> R {
         f(write(self.shard(id)).get_mut(id))
     }
@@ -128,6 +142,7 @@ impl<T> Catalog<T> {
     }
 
     /// Ordered full view sharing record payloads. Bounded readers use `scan`.
+    #[cfg(test)]
     pub(super) fn values(&self) -> impl Iterator<Item = Arc<T>> {
         self.snapshot().into_values()
     }
@@ -170,6 +185,7 @@ impl<T> Catalog<T> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn replace(&self, values: BTreeMap<String, T>) {
         for shard in &self.shards {
             write(shard).clear();
@@ -182,74 +198,6 @@ impl<T> Catalog<T> {
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.shards.iter().all(|shard| read(shard).is_empty())
-    }
-}
-
-#[derive(Default)]
-pub(super) struct EnvironmentCatalog {
-    records: Catalog<StoredEnvironment>,
-    by_node: RwLock<crate::storage::NodeOwners>,
-}
-
-impl EnvironmentCatalog {
-    pub(super) fn insert(&self, id: String, value: StoredEnvironment) {
-        let mut by_node = write(&self.by_node);
-        let node = value.assignment.node_id.clone();
-        let previous = self.records.insert_retired(id.clone(), value);
-        by_node.update(
-            &id,
-            previous.as_deref().map(|e| e.assignment.node_id.as_str()),
-            Some(&node),
-        );
-        drop(by_node);
-        drop(previous);
-    }
-
-    pub(super) fn remove(&self, id: &str) {
-        drop(self.remove_retired(id));
-    }
-
-    pub(super) fn remove_retired(&self, id: &str) -> Option<Arc<StoredEnvironment>> {
-        let mut by_node = write(&self.by_node);
-        let previous = self.records.remove_retired(id);
-        by_node.update(
-            id,
-            previous.as_deref().map(|e| e.assignment.node_id.as_str()),
-            None,
-        );
-        previous
-    }
-
-    pub(super) fn replace(&self, values: BTreeMap<String, StoredEnvironment>) {
-        let mut by_node = crate::storage::NodeOwners::default();
-        for (id, record) in &values {
-            by_node.update(id, None, Some(&record.assignment.node_id));
-        }
-        let mut membership = write(&self.by_node);
-        self.records.replace(values);
-        *membership = by_node;
-    }
-
-    pub(super) fn on_node(&self, node: &str) -> Result<Vec<Arc<StoredEnvironment>>> {
-        read(&self.by_node)
-            .ids(node)
-            .map(|id| {
-                self.records
-                    .get(id)
-                    .filter(|record| record.assignment.node_id == node)
-                    .ok_or_else(|| Error::Unavailable("lifecycle ownership is reconciling".into()))
-            })
-            .collect()
-    }
-}
-
-// The sharded read helpers and the same-assignment Running refresh do not
-// change membership. Ownership mutations use the methods above.
-impl std::ops::Deref for EnvironmentCatalog {
-    type Target = Catalog<StoredEnvironment>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.records
     }
 }
 
@@ -955,5 +903,26 @@ mod tests {
         assert_eq!(lifecycle.version(), before + 1);
         lifecycle.set_recovering(false);
         assert_eq!(lifecycle.version(), before + 2);
+    }
+}
+
+#[cfg(test)]
+mod memory_count_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_count_does_not_clone_payloads_and_busy_shards_are_unknown() {
+        struct NotClone;
+        let catalog = Catalog::default();
+        assert_eq!(catalog.try_len(), Some(0));
+        catalog.insert("first".into(), NotClone);
+        catalog.insert("second".into(), NotClone);
+        assert_eq!(catalog.try_len(), Some(2));
+        assert_eq!(catalog.try_len(), Some(2));
+        let held = write(catalog.shard("first"));
+        assert_eq!(catalog.try_len(), None);
+        drop(held);
+        assert_eq!(catalog.try_len(), Some(2));
+        assert!(catalog.contains_key("first") && catalog.contains_key("second"));
     }
 }

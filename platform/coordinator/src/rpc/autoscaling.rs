@@ -6,13 +6,15 @@ impl CoordinatorRpc {
     pub(crate) async fn scaling_instances(&self, query: InstanceQuery) -> Result<InstancePage> {
         let state = self.0.state.lock().await;
         state.healthy()?;
-        let mut local_owners = Vec::new();
-        let mut snapshot = match query.node_id.as_deref() {
+        let (mut snapshot, local_owners) = match query.node_id.as_deref() {
             Some(node) => {
-                local_owners = state.lifecycle.environments.on_node(node)?;
-                state.session.node_publication(node, &local_owners)?
+                let local = state.lifecycle.environments.node_records(node);
+                (
+                    state.session.node_publication(node, &local.records)?,
+                    Some(local),
+                )
             }
-            None => state.session.publication_snapshot()?.0,
+            None => (state.session.publication_snapshot()?.0, None),
         };
         if query
             .node_id
@@ -38,7 +40,11 @@ impl CoordinatorRpc {
                             && live.last_seen.elapsed() < self.0.heartbeat_timeout
                     }),
             });
-        if let Some(paused) = node.as_ref().filter(|node| node.scheduling_paused) {
+        if let Some((paused, local)) = node
+            .as_ref()
+            .filter(|node| node.scheduling_paused)
+            .zip(local_owners)
+        {
             // A claim may have committed before its publication/response has
             // reached this Coordinator. Refuse to certify an empty worker then.
             if state.claims_by_node.contains_key(&paused.node_id) {
@@ -48,7 +54,7 @@ impl CoordinatorRpc {
             }
             // Both local reservations and central placements can own a node
             // in memory before publishing their first durable result.
-            for env in local_owners {
+            for env in local.records {
                 if env.invalidated
                     || env.result.as_ref().is_some_and(|r| {
                         r.state == EnvironmentState::Deleted && !env.resources_held()
@@ -74,6 +80,15 @@ impl CoordinatorRpc {
                         ))
                     }
                 }
+            }
+            if !state
+                .lifecycle
+                .environments
+                .node_is_current(&paused.node_id, &local.version)
+            {
+                return Err(Error::Unavailable(
+                    "paused node ownership is reconciling".into(),
+                ));
             }
         }
         let epoch = state.session.epoch();
@@ -187,11 +202,11 @@ mod tests {
     async fn paused_inventory_skips_the_full_lifecycle_catalog() {
         let (_redis, _session, rpc) = fixture().await;
         let directory = &rpc.0.lifecycle.environments;
-        let prior = directory.snapshot_calls.load(Ordering::Relaxed);
+        let prior = directory.snapshot_calls();
         let page = rpc.scaling_instances(paused_query()).await.unwrap();
         assert_eq!(page.count, 0);
         assert!(page.node.unwrap().scheduling_paused);
-        assert_eq!(directory.snapshot_calls.load(Ordering::Relaxed), prior);
+        assert_eq!(directory.snapshot_calls(), prior);
     }
 
     fn pending_record() -> StoredEnvironment {
@@ -244,7 +259,7 @@ mod tests {
             0
         );
         directory.remove(&id);
-        assert!(directory.on_node("peer").unwrap().is_empty());
+        assert!(directory.node_records("peer").records.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -308,7 +323,7 @@ mod tests {
         directory.replace(saved.environments.clone());
         session.seed_inventory_fixture(saved);
 
-        let prior = directory.snapshot_calls.load(Ordering::Relaxed);
+        let prior = directory.snapshot_calls();
         let ready = Arc::new(tokio::sync::Barrier::new(2));
         let polling = tokio::spawn({
             let ready = ready.clone();
@@ -358,7 +373,7 @@ mod tests {
             scheduler.push(scheduler_elapsed);
         }
         let inventory = polling.await.unwrap();
-        assert_eq!(directory.snapshot_calls.load(Ordering::Relaxed), prior);
+        assert_eq!(directory.snapshot_calls(), prior);
         for (label, mut values) in [
             ("inventory (upper bound on State hold)", inventory),
             ("unrelated heartbeat", heartbeat),

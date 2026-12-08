@@ -1,9 +1,10 @@
-use super::auth::IngressAuthenticator;
+use super::auth::{IngressAuthenticator, ADX_AUTH_HEADER};
 use super::connector::{DataPlaneL4Connector, H2ConnectStream};
 use super::e2b_route::{
     is_management_path as is_e2b_management_path, parse_target as parse_e2b_target,
     E2bAuthorizationError, E2bTarget,
 };
+use super::extension::PreserveApplicationData;
 use super::http_pool::{
     BackendHttpPool, BackendHttpPoolConfig, BackendHttpPoolError, BackendHttpPoolKey,
 };
@@ -270,6 +271,7 @@ data_plane_ingress_http_responses_total{{class=\"other\"}} {}\n",
             self.responses_other.load(Ordering::Relaxed),
         );
         let (received, sent) = self.traffic.snapshot();
+        let _ = writeln!(output, "data_plane_ingress_traffic_sampled_at_seconds {:.3}\ndata_plane_ingress_frontend_active_connections {}", self.traffic.sampled_at_ms() as f64 / 1000.0, self.traffic.active_connections());
         let _ = writeln!(
             output,
             "data_plane_ingress_http_responses_total{{class=\"1xx\"}} {}",
@@ -586,7 +588,6 @@ impl Ingress {
     /// | agent-api (embedded Activator) | `LocalControl::connect` completed at construction | startup fails otherwise |
     /// | agent-api (independent Activator) | first membership discovery read | latch; later refresh failures keep last snapshot |
     /// | environment-files (ExecdAccess) | none — no startup I/O | api-server is a per-request runtime dependency |
-    /// | DigitalMateGateway | `AccountService::connect` completed at bind | bind fails otherwise |
     /// | reverse/control-plane proxy | static configuration | upstreams are runtime dependencies |
     ///
     /// Every criterion is a one-way startup signal. Runtime failures never
@@ -1555,14 +1556,16 @@ impl Ingress {
         };
         let response = if let Some(response) = extension_error {
             response
+        } else if agent_forward {
+            // The extension has already selected the Environment. Go directly to
+            // its data plane without considering another public route selector.
+            self.proxy_direct(request, ingress_security).await
         } else if let Some(target) = match self.e2b_target(&request) {
             Ok(target) => target,
             Err(_) => return Ok(plain(StatusCode::BAD_REQUEST, "invalid E2B sandbox target")),
         } {
             self.proxy_e2b(request, ingress_security, target).await
-        } else if host_route || agent_forward {
-            // A selected Environment is already a data-plane target. Its ID must never
-            // be interpreted again as a public management or configured proxy path.
+        } else if host_route {
             self.proxy_direct(request, ingress_security).await
         } else {
             match request.uri().path() {
@@ -2414,19 +2417,24 @@ impl Ingress {
                 Err(error) => return Ok(plain(error.status(), &error.to_string())),
             }
         };
-        let query = request
-            .uri()
-            .query()
-            .map(strip_token_query)
-            .unwrap_or_default();
-        let query = if query.is_empty() {
-            String::new()
+        let preserve_application_data = request
+            .extensions()
+            .get::<PreserveApplicationData>()
+            .is_some();
+        let query = request.uri().query();
+        let query = if preserve_application_data {
+            query.map(|query| format!("?{query}")).unwrap_or_default()
         } else {
-            format!("?{query}")
+            let query = query.map(strip_token_query).unwrap_or_default();
+            if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            }
         };
-        let uri = format!("{}{query}", parsed.stripped_path)
-            .parse()
-            .expect("stripped route path is a valid origin-form URI");
+        let Ok(uri) = format!("{}{query}", parsed.stripped_path).parse() else {
+            return Ok(plain(StatusCode::BAD_REQUEST, "invalid backend URI"));
+        };
         *request.uri_mut() = uri;
         {
             request.headers_mut().remove(H_INSTANCE_ID);
@@ -2434,7 +2442,10 @@ impl Ingress {
             request.headers_mut().remove(H_TARGET_IP);
             request.headers_mut().remove(H_TARGET_PORT);
             request.headers_mut().remove("x-auth");
-            request.headers_mut().remove(header::AUTHORIZATION);
+            request.headers_mut().remove(ADX_AUTH_HEADER);
+            if !preserve_application_data {
+                request.headers_mut().remove(header::AUTHORIZATION);
+            }
         }
         if route.e2b.is_some() {
             strip_service_credentials(&mut request, route.target.target_port);
@@ -2750,6 +2761,7 @@ fn strip_service_credentials<B>(request: &mut Request<B>, port: u16) {
         "e2b-sandbox-id",
         "e2b-sandbox-port",
         "e2b-traffic-access-token",
+        ADX_AUTH_HEADER,
     ] {
         request.headers_mut().remove(name);
     }
@@ -3482,6 +3494,7 @@ fn effective_auth_required(access_kind: AccessKind, route: &RouteHandle) -> bool
 fn request_has_credentials<B>(request: &Request<B>) -> bool {
     request.headers().contains_key(header::AUTHORIZATION)
         || request.headers().contains_key("x-auth")
+        || request.headers().contains_key(ADX_AUTH_HEADER)
         || request.uri().query().is_some_and(|query| {
             query.split('&').any(|field| {
                 field
@@ -3743,7 +3756,7 @@ async fn accept_ingress_tls(
     None
 }
 
-pub fn strip_token_query(query: &str) -> String {
+fn strip_token_query(query: &str) -> String {
     url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(
             url::form_urlencoded::parse(query.as_bytes())

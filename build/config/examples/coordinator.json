@@ -35,5 +35,8 @@
   "readiness_listen": "0.0.0.0:19091",
   "metrics_listen": "127.0.0.1:19090",
   "autoscaling_listen": "127.0.0.1:19092",
-  "checkpoint_reclaimers": []
+  "checkpoint_reclaimers": [],
+  "memory": {
+    "reclaim_interval_seconds": 0
+  }
 }

@@ -3,6 +3,11 @@ use super::server::{Ingress, IngressSecurity, ProxyBody};
 use http::{header::HeaderName, HeaderMap, Request, Response};
 use hyper::body::Incoming;
 
+/// Set by extensions after consuming platform credentials and routing selectors.
+/// The shared proxy then forwards the application's Authorization and raw query.
+#[derive(Clone, Copy, Debug)]
+pub struct PreserveApplicationData;
+
 #[derive(Debug, Default)]
 pub struct ResponseHeaderMutations {
     pub set: HeaderMap,
@@ -23,6 +28,7 @@ impl ResponseHeaderMutations {
 #[derive(Debug)]
 pub enum PrepareOutcome {
     PassThrough,
+    /// The extension selected the data-plane target and owns further routing.
     ForwardDirect {
         direct_override: Option<ParsedDirectPath>,
         retryable: bool,

@@ -423,7 +423,9 @@ enum LostScopedWorker {
 
 async fn replace_lost_scoped_worker(loss: LostScopedWorker) {
     let mut rig = Rig::new(Duration::from_secs(2)).await;
-    let heartbeat = Duration::from_secs(1);
+    // Live workers report explicitly in this fixture. Leave room for the
+    // management RPCs to finish under parallel test load before expiring them.
+    let heartbeat = Duration::from_secs(5);
     rig.restart_coordinator_with(false, heartbeat, 1, Duration::from_secs(60))
         .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
