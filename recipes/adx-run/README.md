@@ -176,7 +176,9 @@ Activator 在相同 Redis namespace 注册实例 ID 和可直达地址。Gateway
 
 Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 `X-ADX-AUTH` 发送裸租户 API Key 或 `Bearer <key>`。缺失、无效或过期的凭据返回 401，重复头或合并的多值返回 400。可信单租户部署可为 Run Ingress 和 Core API Server 配置相同的 `unauthenticated_tenant`，此时管理、HTTP 和 WebSocket 请求都使用该租户，无需发送 `X-ADX-AUTH`。
 
-Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, expected_revision?}`，返回 `{alias:{config,revision}}`；tenant 由 Gateway 鉴权确定，与模板发布使用同一租户 API Key。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
+启用固定租户时，所有能访问 Run Ingress 的客户端都可以以该租户身份调用管理端点，包括发布模板、更新 Alias 和删除 Binding。将 Run Ingress 和 Core API Server 的入口与不可信客户端及沙箱网络隔离。
+
+Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, expected_revision?}`，返回 `{alias:{config,revision}}`；tenant 由 Gateway 按与模板发布相同的规则确定。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
 
 SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文件入口从 Activator 的只读 Binding/模板联合结果读取实际版本配置与 EnvID，不重新根据 Alias 选择模板，也不因查询元数据创建 Env。业务会话鉴权、下载令牌与文件范围检查仍由 Ingress 负责。
 
