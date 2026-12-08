@@ -80,6 +80,12 @@ pub(crate) struct NodeAdmission {
     pub node_id: String,
     pub scheduling_paused: bool,
     pub accepting_allocations: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub admission_blockers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admission_heartbeat_age_millis: Option<u64>,
 }
 
 fn text(query: &HashMap<String, String>, key: &str) -> DomainResult<Option<String>> {

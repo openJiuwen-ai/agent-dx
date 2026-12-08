@@ -544,6 +544,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         checkpoint_scopes,
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![pb::NodeAdmissionBlocker::Reconciling as i32],
     };
     // Bind before registration so dispatch cannot race an unbound address.
     let node_rpc = NodeRpc::new(manager.clone(), peers, session_id.clone())

@@ -95,6 +95,34 @@ struct LiveNode {
 }
 
 impl LiveNode {
+    fn fresh_heartbeat_age(&self, timeout: Duration) -> Option<Duration> {
+        let age = self.last_seen.elapsed();
+        (!self.expired && age < timeout).then_some(age)
+    }
+
+    fn matches_registration(&self, node: &StoredNode) -> bool {
+        node.session.as_ref().is_some_and(|session| {
+            session.id == self.session
+                && session.sequence == self.sequence
+                && self.report.node_id == node.node.id
+                && self.report.session_id == self.session
+                && self.report.heartbeat_sequence == self.sequence
+        })
+    }
+
+    fn reports_accepting(&self) -> bool {
+        self.inspected && !self.report.reconciling && self.report.accepting_allocations
+    }
+
+    fn confirms_admission(&self, node: &StoredNode, timeout: Duration) -> bool {
+        node.session
+            .as_ref()
+            .is_some_and(|session| session.routable)
+            && self.matches_registration(node)
+            && self.fresh_heartbeat_age(timeout).is_some()
+            && self.reports_accepting()
+    }
+
     fn channel_for_registration(&self, report: &pb::RegisterNodeRequest) -> Arc<OnceCell<Channel>> {
         if !self.expired
             && self.session == report.session_id
@@ -2298,8 +2326,8 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         let locally_accepting = state
             .live
             .get(&r.node_id)
-            .filter(|live| !live.expired && live.last_seen.elapsed() < self.0.heartbeat_timeout)
-            .is_some_and(|live| live.report.accepting_allocations && !live.report.reconciling);
+            .zip(state.nodes.get(&r.node_id))
+            .is_some_and(|(live, node)| live.confirms_admission(node, self.0.heartbeat_timeout));
         let saved = state
             .session
             .set_node_scheduling(

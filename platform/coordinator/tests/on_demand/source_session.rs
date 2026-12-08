@@ -159,6 +159,13 @@ async fn scoped_validation_enrolls_and_rebinds_verified_workers_without_fencing_
         String::new(),
     )
     .await;
+    first.manager.set_sandboxd_healthy(false).unwrap();
+    report(&mut first, &rig.address, period).await.unwrap();
+    assert!(!first.report.accepting_allocations);
+    assert!(first
+        .report
+        .admission_blockers
+        .contains(&(pb::NodeAdmissionBlocker::SandboxdUnhealthy as i32)));
     for action in [&binding, &other] {
         let permit = post_upgrade(address, "tasks/group/quiesce", action.clone()).await;
         assert_eq!(permit["strict_empty"], true);
@@ -166,8 +173,22 @@ async fn scoped_validation_enrolls_and_rebinds_verified_workers_without_fencing_
         verify["permit_id"] = permit["permit_id"].clone();
         post_upgrade(address, "tasks/group/verify-node", verify).await;
     }
-    // A heartbeat publishes the reopened execution gate to the management API.
+    let snapshot = rig.session.snapshot().await.unwrap();
+    let verified = &snapshot.nodes["c"];
+    let session = verified.session.as_ref().unwrap();
+    assert_eq!(session.id, first.report.session_id);
+    assert_eq!(session.sequence, first.report.heartbeat_sequence);
+    assert!(verified.upgrade_pause.is_none());
+    assert!(!verified.scheduling_paused);
+    assert!(!verified.node.available);
+
+    first.manager.set_sandboxd_healthy(true).unwrap();
     report(&mut first, &rig.address, period).await.unwrap();
+    assert!(
+        rig.session.snapshot().await.unwrap().nodes["c"]
+            .node
+            .available
+    );
     let admission = "/instance-manager/query-tenant-instances?node_id=c";
     let page = upgrade_request(address, "GET", admission, String::new()).await;
     assert_eq!(page["node"]["scheduling_paused"], false);

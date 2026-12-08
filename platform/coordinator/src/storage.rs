@@ -2108,15 +2108,16 @@ impl Session {
     }
 
     /// Add/remove only this task's pause. Restore uses the latest administrator
-    /// intent, including after a lost restore response or concurrent manual pause.
+    /// intent and availability from the current node session.
     pub async fn set_upgrade_node_scheduling(
         &self,
         task_id: &str,
         epoch: u64,
         id: &str,
         closed: bool,
+        available: bool,
     ) -> Result<StoredNode> {
-        self.update_node_scheduling(id, closed, !closed, Some((task_id, epoch)))
+        self.update_node_scheduling(id, closed, available, Some((task_id, epoch)))
             .await
     }
 
@@ -2173,7 +2174,7 @@ impl Session {
                     original_paused,
                 });
                 record.scheduling_paused = paused || original_paused;
-                record.node.available = !record.scheduling_paused;
+                record.node.available = available && !record.scheduling_paused;
             } else if let Some(marker) = &mut record.upgrade_pause {
                 let task = upgrade.as_ref().ok_or(Error::Conflict)?;
                 task.fence(&marker.task_id, marker.epoch)?;
