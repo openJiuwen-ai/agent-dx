@@ -30,6 +30,9 @@ pub struct Authority {
     pub report_release: Arc<tokio::sync::Notify>,
     pub requires_handshake: Arc<AtomicBool>,
     pub block_inspect: Arc<AtomicBool>,
+    pub block_inspection_continuation: Arc<AtomicBool>,
+    pub inspection_pages: Arc<Mutex<Vec<pb::InspectNodeResponse>>>,
+    pub inspections: Arc<Mutex<Vec<pb::InspectNodeRequest>>>,
     pub reject_inspect: Arc<AtomicBool>,
     pub epoch: Arc<AtomicU64>,
     pub upgrade_control: Arc<Mutex<Option<pb::NodeUpgradeControl>>>,
@@ -85,7 +88,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
     }
     async fn inspect_node(
         &self,
-        _: Request<pb::InspectNodeRequest>,
+        request: Request<pb::InspectNodeRequest>,
     ) -> Result<Response<pb::InspectNodeResponse>, Status> {
         {
             let reports = self.reports.lock().unwrap();
@@ -100,14 +103,30 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(Status::unavailable("authority unavailable"));
         }
+        let query = request.into_inner();
+        self.inspections.lock().unwrap().push(query.clone());
         let coordinator_epoch = self.epoch.load(Ordering::SeqCst);
-        if self.block_inspect.load(Ordering::SeqCst) {
+        if self.block_inspect.load(Ordering::SeqCst)
+            || (query.page > 0 && self.block_inspection_continuation.load(Ordering::SeqCst))
+        {
             self.inspect_entered.notify_one();
             self.inspect_release.notified().await;
+        }
+        if let Some(page) = self
+            .inspection_pages
+            .lock()
+            .unwrap()
+            .get(query.page as usize)
+        {
+            return Ok(Response::new(page.clone()));
         }
         Ok(Response::new(pb::InspectNodeResponse {
             records: self.records.lock().unwrap().clone(),
             coordinator_epoch,
+            transfer_id: "test-inspection".into(),
+            references_version: format!("{coordinator_epoch}/1/1"),
+            references_reset: query.references_version != format!("{coordinator_epoch}/1/1"),
+            complete: true,
             ..Default::default()
         }))
     }

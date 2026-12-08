@@ -333,6 +333,7 @@ async fn inspection_reports_latest_authorized_volume_execution() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot".into(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -659,6 +660,7 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
     node.inspect_node(pb::InspectNodeRequest {
         node_id: "node".into(),
         session_id: "boot".into(),
+        ..Default::default()
     })
     .await
     .unwrap();

@@ -1,6 +1,21 @@
 //! Validate the complete catalog before any cleanup, including its global references.
 use super::*;
 
+pub(crate) enum ReferenceInput {
+    Artifacts(Vec<adx_core::CheckpointArtifact>),
+    Published(Arc<crate::node_reconciliation::references::Published>),
+}
+impl From<Vec<adx_core::CheckpointArtifact>> for ReferenceInput {
+    fn from(value: Vec<adx_core::CheckpointArtifact>) -> Self {
+        Self::Artifacts(value)
+    }
+}
+impl From<Arc<crate::node_reconciliation::references::Published>> for ReferenceInput {
+    fn from(value: Arc<crate::node_reconciliation::references::Published>) -> Self {
+        Self::Published(value)
+    }
+}
+
 pub(super) struct Catalog {
     pub records: BTreeMap<String, EnvironmentRecord>,
     pub retained: Vec<adx_core::CheckpointArtifact>,
@@ -11,11 +26,17 @@ impl Catalog {
         node_id: &str,
         records: Vec<EnvironmentRecord>,
         snapshots: Vec<Snapshot>,
-        retained_artifacts: Option<Vec<adx_core::CheckpointArtifact>>,
+        retained_artifacts: Option<ReferenceInput>,
     ) -> Result<Self> {
         let mut snapshot_ids = BTreeSet::new();
         let complete_references = retained_artifacts.is_some();
-        let mut retained = retained_artifacts.unwrap_or_default();
+        let (mut retained, mut keys) = match retained_artifacts {
+            Some(ReferenceInput::Artifacts(artifacts)) => {
+                (artifacts, controller::CheckpointReferences::new())
+            }
+            Some(ReferenceInput::Published(view)) => (vec![], view.keys.clone()),
+            None => (vec![], controller::CheckpointReferences::new()),
+        };
         for snapshot in snapshots {
             snapshot.validate()?;
             if snapshot.source_node_id != node_id
@@ -56,20 +77,17 @@ impl Catalog {
         // Only a complete global reference catalog proves that a shared point
         // is no longer needed by a different node or a recovery in progress.
         let references = complete_references.then(|| {
-            Arc::new(
-                retained
+            for artifact in retained.iter().chain(catalog.values().flat_map(|record| {
+                record
+                    .checkpoint
                     .iter()
-                    .chain(catalog.values().flat_map(|record| {
-                        record
-                            .checkpoint
-                            .iter()
-                            .chain(record.snapshot_source.iter())
-                            .map(|cp| &cp.artifact)
-                            .chain(record.execution_artifacts.iter())
-                    }))
-                    .map(|artifact| (artifact.storage.clone(), artifact.location.clone()))
-                    .collect(),
-            )
+                    .chain(record.snapshot_source.iter())
+                    .map(|cp| &cp.artifact)
+                    .chain(record.execution_artifacts.iter())
+            })) {
+                keys.insert((artifact.storage.clone(), artifact.location.clone()));
+            }
+            Arc::new(keys)
         });
         Ok(Self {
             records: catalog,

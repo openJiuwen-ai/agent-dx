@@ -709,7 +709,10 @@ async fn primary_change_during_inspection_preserves_live_admission() {
     assert_eq!(node.observed_coordinator_epoch(), 8);
     // Release the earlier epoch's inspection after a newer heartbeat succeeded.
     control.inspect_release.notify_one();
-    cycle.await.unwrap().unwrap();
+    assert_eq!(
+        cycle.await.unwrap().unwrap_err().code(),
+        tonic::Code::FailedPrecondition
+    );
     assert_eq!(node.observed_coordinator_epoch(), 8);
     assert!(node.accepting_allocations());
     assert!(control.reports.lock().unwrap()[before..]
@@ -745,4 +748,121 @@ async fn startup_handshake_accepts_new_coordinator_epoch() {
     assert_eq!(node.observed_coordinator_epoch(), 8);
     assert!(fixture.authority.reports.lock().unwrap()[0].reconciling);
     assert!(node.accepting_allocations());
+}
+
+fn inspection_pages(epoch: u64) -> Vec<adx_protocol::control::InspectNodeResponse> {
+    use adx_protocol::control as pb;
+    use prost::Message;
+    let bytes = pb::ArtifactReferenceDelta {
+        upsert: (0..10_000)
+            .map(|i| pb::CheckpointArtifact {
+                storage: "shared".into(),
+                location: format!("artifact-{i}"),
+                size_bytes: 1,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let split = bytes.len() / 2;
+    [bytes[..split].to_vec(), bytes[split..].to_vec()]
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| pb::InspectNodeResponse {
+            coordinator_epoch: epoch,
+            transfer_id: "chunked-test".into(),
+            page: i as u32,
+            reference_chunk: chunk,
+            references_version: format!("{epoch}/10/11"),
+            references_reset: true,
+            complete: i == 1,
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn slow_reference_continuation_keeps_heartbeats_and_does_not_apply_a_partial_catalog() {
+    let runtime = Arc::new(Runtime::default());
+    runtime
+        .actual
+        .lock()
+        .unwrap()
+        .push(orphan("retained-until-complete"));
+    let node = authority::manager(runtime.clone());
+    let mut fixture = authority::Fixture::new().await;
+    *fixture.authority.inspection_pages.lock().unwrap() = inspection_pages(0);
+    fixture
+        .authority
+        .block_inspection_continuation
+        .store(true, Ordering::SeqCst);
+    let control = fixture.authority.clone();
+    let other = node.clone();
+    let cycle = tokio::spawn(async move {
+        let result = fixture.cycle(&other).await;
+        (fixture, result)
+    });
+    control.inspect_entered.notified().await;
+    let before = control.reports.lock().unwrap().len();
+    reports_while_blocked(&control, before).await;
+    assert_eq!(
+        runtime.actual.lock().unwrap().len(),
+        1,
+        "partial references cannot authorize orphan cleanup"
+    );
+    control
+        .block_inspection_continuation
+        .store(false, Ordering::SeqCst);
+    control.inspect_release.notify_one();
+    let (mut fixture, result) = cycle.await.unwrap();
+    result.unwrap();
+    assert!(runtime.actual.lock().unwrap().is_empty());
+    // A complete reference generation is sent back on the next inspection.
+    fixture.authority.inspection_pages.lock().unwrap().clear();
+    fixture.cycle(&node).await.unwrap();
+    let inspections = control.inspections.lock().unwrap();
+    assert_eq!(inspections.last().unwrap().references_version, "0/10/11");
+}
+
+#[tokio::test]
+async fn interrupted_or_changed_epoch_reference_chunks_never_authorize_cleanup() {
+    for epoch_change in [false, true] {
+        let runtime = Arc::new(Runtime::default());
+        runtime
+            .actual
+            .lock()
+            .unwrap()
+            .push(orphan("still-protected"));
+        let node = authority::manager(runtime.clone());
+        let mut fixture = authority::Fixture::new().await;
+        let mut pages = inspection_pages(0);
+        if epoch_change {
+            pages[1].coordinator_epoch = 1;
+        } else {
+            pages[1].page = 2;
+        }
+        *fixture.authority.inspection_pages.lock().unwrap() = pages;
+        assert!(fixture.cycle(&node).await.is_err());
+        assert_eq!(runtime.actual.lock().unwrap().len(), 1);
+        assert!(!node.accepting_allocations());
+        fixture.authority.inspection_pages.lock().unwrap().clear();
+        fixture
+            .authority
+            .epoch
+            .store(u64::from(epoch_change), Ordering::SeqCst);
+        fixture.cycle(&node).await.unwrap();
+        assert!(
+            fixture
+                .authority
+                .inspections
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .references_version
+                .is_empty(),
+            "partial version escaped into a subsequent request"
+        );
+    }
 }

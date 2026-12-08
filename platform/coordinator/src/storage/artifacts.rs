@@ -1,6 +1,5 @@
 //! Durable inventory and execution holds; deletion uses scoped in-memory exclusion.
 use super::*;
-use adx_core::snapshots::Snapshot;
 use adx_core::CheckpointArtifact;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +72,60 @@ impl RedisStore {
     }
 }
 
+/// A complete committed reference answer. Err(Unavailable) means unknown;
+/// candidates still require claim_artifact_deletion before physical deletion.
+#[derive(Debug)]
+pub struct ArtifactReferenceStatus {
+    pub version: String,
+    pub referenced: bool,
+}
+
 impl Session {
+    /// Query a complete committed view under the existing artifact exclusion.
+    /// Unavailable means recovery is required; Conflict means a writer owns the
+    /// artifact or this Coordinator session is obsolete. Neither means zero.
+    pub async fn artifact_reference_status(
+        &self,
+        artifact: &CheckpointArtifact,
+        deleting_snapshot: Option<&str>,
+    ) -> Result<ArtifactReferenceStatus> {
+        let _guard = self
+            .store
+            .lock_artifact_deletions(std::slice::from_ref(artifact))?;
+        self.artifact_reference_status_locked(artifact, deleting_snapshot)
+            .await
+    }
+
+    async fn artifact_reference_status_locked(
+        &self,
+        artifact: &CheckpointArtifact,
+        deleting_snapshot: Option<&str>,
+    ) -> Result<ArtifactReferenceStatus> {
+        let (env_version, environments) = self.environment_reference_count(artifact)?;
+        let guard = self.inspection.lock().await;
+        let inventory = guard
+            .as_ref()
+            .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
+        let ignored = deleting_snapshot
+            .and_then(|id| inventory.snapshots.get(id))
+            .filter(|s| {
+                s.collectable()
+                    && s.state != adx_core::snapshots::SnapshotState::Deleted
+                    && same_artifact(&s.artifact, artifact)
+            })
+            .map_or(0, |_| 1);
+        let retained = inventory.references.count(artifact);
+        Ok(ArtifactReferenceStatus {
+            version: format!(
+                "{}/{}/{}",
+                self.epoch,
+                env_version,
+                inventory.references.view().version
+            ),
+            referenced: environments > 0 || retained > ignored,
+        })
+    }
+
     pub async fn execution_holds(&self) -> Result<Vec<ExecutionHold>> {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
@@ -90,10 +142,10 @@ impl Session {
             .await
             .as_ref()
             .is_some_and(|inventory| {
-                !inventory
-                    .holds
-                    .values()
-                    .any(|hold| hold.assignment.node_id == node)
+                inventory
+                    .holds_by_node
+                    .get(node)
+                    .is_none_or(BTreeSet::is_empty)
             })
         {
             return Ok(());
@@ -122,26 +174,20 @@ impl Session {
         "#).arg(2).arg(&self.store.key).arg(format!("{}:input-holds",self.store.key))
             .arg(self.epoch.to_string()).arg(format!("node:{node}"))
             .arg(raw_node.as_deref().ok_or(Error::Conflict)?).arg(node);
-        let mut inventory = self.inspection.lock().await;
-        let mut committed = inventory.take();
+        let mut inventory_write = self.inspection.begin(format!("holds:{node}")).await;
+        inventory_write.begin_write();
         match self.store.query::<u64>(cmd).await {
             Ok(1) => {
-                if let Some(inventory) = committed.as_mut() {
-                    inventory
-                        .holds
-                        .retain(|_, hold| hold.assignment.node_id != node);
-                }
-                *inventory = committed;
+                inventory_write
+                    .finish(true, |inventory| inventory.release_holds(node))
+                    .await;
                 Ok(())
             }
             Ok(_) => {
-                *inventory = committed;
+                inventory_write.finish(false, |_| {}).await;
                 Err(Error::Conflict)
             }
-            Err(error) => {
-                *inventory = None;
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
     }
     pub async fn shared_artifacts(&self) -> Result<Vec<CheckpointArtifact>> {
@@ -173,47 +219,26 @@ impl Session {
         if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
             return Err(Error::Conflict);
         }
-        let (publication, _) = self.publication_snapshot()?;
-        if publication.environments.values().any(|environment| {
-            environment.result.as_ref().is_some_and(|record| {
-                record
-                    .checkpoint
+        let referenced = if self.inspection_ready().await {
+            self.artifact_reference_status_locked(artifact, deleting_snapshot)
+                .await?
+                .referenced
+        } else {
+            // A storage-only session may not have initialized the inspection cache.
+            // Its authoritative durable reads retain all deletion fences.
+            let (publication, _) = self.publication_snapshot()?;
+            publication.environments.values().any(|environment| {
+                record_references_from_stored(environment)
                     .iter()
-                    .chain(record.snapshot_source.iter())
-                    .map(|point| &point.artifact)
-                    .chain(&record.execution_artifacts)
-                    .any(|reference| same_artifact(reference, artifact))
-            })
-        }) {
-            return Err(Error::Conflict);
-        }
-        let snapshot_references = |snapshot: &Snapshot| {
-            same_artifact(&snapshot.artifact, artifact)
-                && snapshot.state != adx_core::snapshots::SnapshotState::Deleted
-                && !(deleting_snapshot == Some(snapshot.id.as_str()) && snapshot.collectable())
-        };
-        let hold_references = |hold: &ExecutionHold| {
-            hold.artifacts
+                    .any(|a| same_artifact(a, artifact))
+            }) || self.retained_snapshots().await?.iter().any(|snapshot| {
+                same_artifact(&snapshot.artifact, artifact)
+                    && !(deleting_snapshot == Some(snapshot.id.as_str()) && snapshot.collectable())
+            }) || self
+                .execution_holds()
+                .await?
                 .iter()
-                .any(|reference| same_artifact(reference, artifact))
-        };
-        let cached = {
-            let inventory = self.inspection.lock().await;
-            inventory.as_ref().map(|inventory| {
-                inventory.snapshots.values().any(snapshot_references)
-                    || inventory.holds.values().any(hold_references)
-            })
-        };
-        let referenced = match cached {
-            Some(referenced) => referenced,
-            // Storage-only sessions can run without the Coordinator's inspection cache.
-            None => {
-                self.retained_snapshots()
-                    .await?
-                    .iter()
-                    .any(snapshot_references)
-                    || self.execution_holds().await?.iter().any(hold_references)
-            }
+                .any(|hold| hold.artifacts.iter().any(|a| same_artifact(a, artifact)))
         };
         if referenced {
             return Err(Error::Conflict);
@@ -269,4 +294,8 @@ pub(super) fn hold_key(a: &Assignment) -> String {
 
 pub(crate) fn same_artifact(a: &CheckpointArtifact, b: &CheckpointArtifact) -> bool {
     a.storage == b.storage && a.location == b.location
+}
+
+pub(super) fn record_references_from_stored(r: &StoredEnvironment) -> Vec<CheckpointArtifact> {
+    r.result.as_ref().map(record_references).unwrap_or_default()
 }

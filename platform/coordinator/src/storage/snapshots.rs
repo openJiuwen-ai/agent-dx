@@ -42,7 +42,7 @@ impl Session {
         };
         // Serialize committed inventory updates, including recovery after a
         // cancelled or ambiguous write. Do not expose a speculative cache value.
-        let mut inventory = self.inspection.lock().await;
+        let mut inventory_write = self.inspection.begin(format!("snapshot:{id}")).await;
         // Volume writes must be derived from the same fresh catalog as their
         // compared header. Replacing only the header of a queued catalog could
         // overwrite snapshot holds committed by an earlier writer.
@@ -116,7 +116,6 @@ impl Session {
         } else {
             command.arg(0);
         }
-        let mut committed = inventory.take();
         let header_write = if header.is_some() {
             Some(
                 self.store
@@ -126,6 +125,7 @@ impl Session {
         } else {
             None
         };
+        inventory_write.begin_write();
         let outcome = self.store.query::<u64>(command).await;
         if outcome.is_ok() {
             if let Some(write) = header_write {
@@ -134,10 +134,10 @@ impl Session {
         }
         match outcome {
             Ok(1) => {
-                if let Some(inventory) = committed.as_mut() {
-                    inventory.snapshots.insert(id.into(), next.clone());
-                }
-                *inventory = committed;
+                let next_snapshot = next.clone();
+                inventory_write
+                    .finish(true, |inventory| inventory.put_snapshot(next_snapshot))
+                    .await;
                 if let (Some(header), Some(catalog)) = (header, catalog) {
                     self.store.notify_committed_change(
                         header.revision,
@@ -147,13 +147,10 @@ impl Session {
                 Ok(true)
             }
             Ok(_) => {
-                *inventory = committed;
+                inventory_write.finish(false, |_| {}).await;
                 Ok(false)
             }
-            Err(error) => {
-                *inventory = None;
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
     }
     pub async fn publish_snapshot(&self, record: Snapshot) -> Result<Snapshot> {
@@ -269,6 +266,16 @@ impl Session {
     }
     /// Complete artifact ownership for node recovery, including deferred deletion.
     pub async fn node_snapshots(&self, node: &str) -> Result<Vec<Snapshot>> {
+        let [header] = self.store.fields([HEADER.into()]).await?;
+        self.header(&header)?;
+        if self.inspection_ready().await {
+            return Ok(self
+                .node_inspection_inventory(node)
+                .await?
+                .into_iter()
+                .map(|s| s.as_ref().clone())
+                .collect());
+        }
         self.filtered_snapshots(|s| s.source_node_id == node && s.state != SnapshotState::Deleted)
             .await
     }
@@ -287,15 +294,18 @@ impl Session {
         // neither transferred from Redis nor copied for each catalog query.
         // Standalone storage sessions without an initialized view retain their
         // authoritative durable read, including validation of stored records.
-        if let Some(inventory) = self.inspection.lock().await.as_ref() {
-            let mut result: Vec<_> = inventory
-                .snapshots
-                .values()
-                .filter(|snapshot| include(snapshot))
-                .cloned()
-                .collect();
-            result.sort_by(|a, b| a.id.cmp(&b.id));
-            return Ok(result);
+        let cached = {
+            let guard = self.inspection.lock().await;
+            guard
+                .as_ref()
+                .map(|inventory| inventory.snapshots.values().cloned().collect::<Vec<_>>())
+        };
+        if let Some(snapshots) = cached {
+            return Ok(snapshots
+                .into_iter()
+                .filter(|s| include(s))
+                .map(|s| s.as_ref().clone())
+                .collect());
         }
         let mut command = redis::cmd("HVALS");
         command.arg(self.snapshots_key());

@@ -325,9 +325,37 @@ message CollectCheckpointCleanupResponse {
 
 message CommitEnvironmentResponse { EnvironmentRecord record = 1; }
 
-message InspectNodeRequest { string node_id = 1; string session_id = 2; }
+// A continuation is bound to the captured epoch, node session and directory.
+message InspectNodeRequest {
+  string node_id = 1;
+  string session_id = 2;
+  string references_version = 3;
+  string transfer_id = 4;
+  uint32 page = 5;
+}
 
-message InspectNodeResponse { repeated EnvironmentRecord records = 1; uint64 coordinator_epoch = 2; repeated ReusableSnapshot snapshots = 3; repeated CheckpointArtifact retained_artifacts = 4; }
+message InspectNodeResponse {
+  repeated EnvironmentRecord records = 1;
+  uint64 coordinator_epoch = 2;
+  repeated ReusableSnapshot snapshots = 3;
+  // Concatenate each byte stream, then decode only after complete=true.
+  bytes reference_chunk = 4;
+  bytes catalog_chunk = 5;
+  string transfer_id = 6;
+  uint32 page = 7;
+  bool complete = 8;
+  string references_version = 9;
+  bool references_reset = 10;
+}
+message ArtifactIdentity { string storage = 1; string location = 2; }
+message ArtifactReferenceDelta {
+  repeated CheckpointArtifact upsert = 1;
+  repeated ArtifactIdentity removed = 2;
+}
+message NodeInspectionRecords {
+  repeated EnvironmentRecord records = 1;
+  repeated ReusableSnapshot snapshots = 2;
+}
 
 message PauseEnvironmentRequest { Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; reserved 5; uint64 timeout_seconds = 6; RetentionPolicy retention = 7; reserved 8; string node_session_id = 9; }
 

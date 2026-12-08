@@ -23,6 +23,7 @@ mod environment_control;
 mod host_path_policy;
 #[cfg(test)]
 mod inspect_node_tests;
+mod inspection_sync;
 mod lifecycle;
 mod maintenance;
 mod metrics;
@@ -626,6 +627,7 @@ struct Inner {
     maintenance_cursors: maintenance::Cursors,
     create_locks: std::sync::Mutex<CreateLocks>,
     create_inspections: create_inspection::Inspections,
+    inspection_sync: inspection_sync::SyncCache,
     claim_sender: mpsc::Sender<PendingClaim>,
     central_admissions: mpsc::Sender<central_batch::Pending>,
     commit_preflights: mpsc::Sender<commit_preflight::Pending>,
@@ -982,6 +984,7 @@ impl CoordinatorRpc {
             created: Default::default(),
             create_locks: Default::default(),
             create_inspections: create_inspection::Inspections::start(session.clone()),
+            inspection_sync: Default::default(),
             reclaimers: Default::default(),
             resume_admission: Arc::new(tokio::sync::Semaphore::new(1024)),
             resume_locks: std::sync::Mutex::new(BTreeMap::new()),
@@ -2474,10 +2477,14 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             let channel = live.create_channel.clone();
             let transport_generation = session.transport_generation();
             drop(state);
-            let (cached_snapshots, holds) = session
-                .node_inspection_inventory(&r.node_id)
-                .await
-                .map_err(status)?;
+            let cached_snapshots = if r.transfer_id.is_empty() {
+                session
+                    .node_inspection_inventory(&r.node_id)
+                    .await
+                    .map_err(status)?
+            } else {
+                Vec::new()
+            };
             let state = self.0.state.lock().await;
             state.healthy().map_err(status)?;
             let live = state.live.get(&r.node_id).ok_or_else(|| {
@@ -2496,55 +2503,51 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     "node session changed during inspection",
                 ));
             }
-            // Capture only this node's shared records under the identity fence.
-            // The change token is checked again before authorizing inspection.
-            let node_records = state.lifecycle.environments.node_records(&r.node_id);
-            let node_version = node_records.version;
-            let captured_owners = node_records.records.clone();
-            let artifact_catalog = Arc::clone(&lifecycle);
             let coordinator_epoch = session.epoch();
             drop(state);
-            // Periodic Worker reconciliation fixes its controller/runtime basis
-            // before InspectNode; post-snapshot creates are not orphan candidates.
-            let response =
-                tokio::task::spawn_blocking(move || -> Result<pb::InspectNodeResponse> {
-                    let mut retained = BTreeMap::new();
-                    let mut retain = |artifact: &adx_core::CheckpointArtifact| {
-                        if artifact.storage == "local" {
-                            return;
-                        }
-                        let key = (artifact.storage.clone(), artifact.location.clone());
-                        let entry = retained.entry(key).or_insert_with(|| artifact.clone());
-                        if artifact.size_bytes > entry.size_bytes {
-                            *entry = artifact.clone();
-                        }
-                    };
-                    // Shared artifact retention still needs the global view.
-                    // Task 03 replaces this scan; it must not run under State.
-                    for environment in artifact_catalog
-                        .environments
-                        .values()
-                        .chain(node_records.records.iter().cloned())
-                    {
-                        if let Some(record) = &environment.result {
-                            for point in record
-                                .checkpoint
-                                .iter()
-                                .chain(record.snapshot_source.iter())
-                            {
-                                retain(&point.artifact);
-                            }
-                            for artifact in &record.execution_artifacts {
-                                retain(artifact);
-                            }
-                        }
-                    }
-                    for hold in holds {
-                        for artifact in hold.artifacts {
-                            retain(&artifact);
-                        }
-                    }
-                    let retained_artifacts = retained.into_values().map(Into::into).collect();
+            let node_records = if r.transfer_id.is_empty() {
+                Some(lifecycle.environments.node_records(&r.node_id))
+            } else {
+                None
+            };
+            let transfer = if let Some(node_records) = node_records {
+                if r.page != 0 {
+                    return Err(Status::invalid_argument(
+                        "first inspection page must be zero",
+                    ));
+                }
+                let since =
+                    inspection_sync::parse_version(&r.references_version, coordinator_epoch);
+                let shared = session
+                    .inspection_reference_views(since)
+                    .await
+                    .map_err(status)?;
+                let env_refs = shared.environments;
+                let inventory_refs = shared.inventory;
+                let changes = shared.changes;
+                let references_version = inspection_sync::version(
+                    coordinator_epoch,
+                    env_refs.version,
+                    inventory_refs.version,
+                );
+                let reset = changes.is_none();
+                let key = (
+                    references_version.clone(),
+                    if reset {
+                        String::new()
+                    } else {
+                        r.references_version.clone()
+                    },
+                );
+                let inner = self.0.clone();
+                let session_id = r.session_id.clone();
+                let lifecycle = lifecycle.clone();
+                let channel = channel.clone();
+                tokio::task::spawn_blocking(move || -> Result<Arc<inspection_sync::Transfer>> {
+                    use prost::Message;
+                    let references = inner.inspection_sync.references(key, || {
+                        inspection_sync::encode_references(&env_refs, &inventory_refs, changes)
+                    });
                     let records = node_records
                         .records
                         .iter()
@@ -2553,18 +2556,55 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         .collect::<Result<Vec<_>>>()?;
                     let snapshots = cached_snapshots
                         .into_iter()
-                        .map(TryInto::try_into)
+                        .map(|s| s.as_ref().clone().try_into())
                         .collect::<Result<Vec<_>>>()?;
-                    Ok(pb::InspectNodeResponse {
-                        records,
-                        snapshots,
-                        retained_artifacts,
-                        coordinator_epoch,
-                    })
+                    let catalog = pb::NodeInspectionRecords { records, snapshots };
+                    let encoded_catalog = if catalog.encoded_len() > inspection_sync::CHUNK_BYTES {
+                        catalog.encode_to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(Arc::new(inspection_sync::Transfer {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        epoch: coordinator_epoch,
+                        session_id,
+                        recovery: recovery_generation,
+                        transport: transport_generation,
+                        channel,
+                        lifecycle,
+                        owners: node_records.records,
+                        node_version: node_records.version,
+                        references_version,
+                        reset,
+                        references,
+                        catalog,
+                        encoded_catalog,
+                    }))
                 })
                 .await
                 .map_err(|_| Status::internal("node inspection response task failed"))?
-                .map_err(status)?;
+                .map_err(status)?
+            } else {
+                self.0
+                    .inspection_sync
+                    .transfer(&r.node_id, &r.transfer_id)
+                    .ok_or_else(|| Status::aborted("inspection transfer expired; restart"))?
+            };
+            let response = transfer.response(r.page).map_err(status)?;
+            let validate = transfer.clone();
+            let node_id = r.node_id.clone();
+            let validated_version = tokio::task::spawn_blocking(move || {
+                validate.lifecycle.environments.revalidated_node_version(
+                    &node_id,
+                    &validate.node_version,
+                    &validate.owners,
+                )
+            })
+            .await
+            .map_err(|_| Status::internal("inspection ownership validation failed"))?
+            .ok_or_else(|| {
+                Status::failed_precondition("node environments changed during inspection")
+            })?;
             let mut state = self.0.state.lock().await;
             state.healthy().map_err(status)?;
             let live = state.live.get(&r.node_id).ok_or_else(|| {
@@ -2583,21 +2623,49 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     "node session changed during inspection",
                 ));
             }
-            if !lifecycle.environments.node_owners_current(
-                &r.node_id,
-                &node_version,
-                &captured_owners,
-            ) {
+            if transfer.epoch != session.epoch()
+                || transfer.session_id != r.session_id
+                || transfer.recovery != recovery_generation
+                || transfer.transport != transport_generation
+                || !Arc::ptr_eq(&transfer.lifecycle, &lifecycle)
+                || !Arc::ptr_eq(&transfer.channel, &channel)
+                || !lifecycle
+                    .environments
+                    .node_is_current(&r.node_id, &validated_version)
+                || !session.publication_ready()
+                || !session.inspection_ready().await
+            {
                 return Err(Status::failed_precondition(
                     "node environments changed during inspection",
                 ));
             }
-            state
-                .live
-                .get_mut(&r.node_id)
-                .ok_or_else(|| Status::unavailable("node heartbeat state disappeared"))?
-                .inspected = true;
-            state.observe_live(&r.node_id);
+            if response.complete {
+                state
+                    .live
+                    .get_mut(&r.node_id)
+                    .ok_or_else(|| Status::unavailable("node heartbeat state disappeared"))?
+                    .inspected = true;
+                state.observe_live(&r.node_id);
+            }
+            drop(state);
+            if !response.complete {
+                self.0.inspection_sync.publish(r.node_id.clone(), transfer);
+                if r.page == 0 {
+                    let owner = Arc::downgrade(&self.0);
+                    let node = r.node_id;
+                    let id = response.transfer_id.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        if let Some(owner) = owner.upgrade() {
+                            owner.inspection_sync.forget(&node, &id);
+                        }
+                    });
+                }
+            } else {
+                self.0
+                    .inspection_sync
+                    .forget(&r.node_id, &response.transfer_id);
+            }
             Ok(Response::new(response))
         };
         if let Some(trace) = trace {

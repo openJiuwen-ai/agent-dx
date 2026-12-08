@@ -12,12 +12,16 @@ use std::{
 pub(super) struct InspectionCache {
     value: Mutex<Option<InspectionInventory>>,
     ready: AtomicBool,
+    invalidations: AtomicU64,
     generation: AtomicU64,
     transport_generation: Arc<AtomicU64>,
+    recovery: tokio::sync::RwLock<()>,
+    writers: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
 }
 
 pub(super) struct InspectionGuard<'a> {
-    value: tokio::sync::MutexGuard<'a, Option<InspectionInventory>>,
+    value: Option<tokio::sync::MutexGuard<'a, Option<InspectionInventory>>>,
+    invalidation: u64,
     cache: &'a InspectionCache,
     generation: u64,
 }
@@ -34,14 +38,47 @@ impl InspectionCache {
     pub(super) async fn lock(&self) -> InspectionGuard<'_> {
         let mut value = self.value.lock().await;
         let generation = self.transport_generation.load(Ordering::Acquire);
-        if self.generation.load(Ordering::Acquire) != generation {
-            *value = None;
+        if self.generation.load(Ordering::Acquire) != generation
+            || !self.ready.load(Ordering::Acquire)
+        {
+            let retired = value.take();
             self.ready.store(false, Ordering::Release);
+            drop(value);
+            drop(retired);
+            value = self.value.lock().await;
         }
         InspectionGuard {
-            value,
+            value: Some(value),
+            invalidation: self.invalidations.load(Ordering::Acquire),
             cache: self,
             generation,
+        }
+    }
+
+    pub(super) async fn begin(&self, key: String) -> InspectionWrite<'_> {
+        let recovery = self.recovery.read().await;
+        let lock = {
+            let mut writers = self
+                .writers
+                .lock()
+                .expect("inspection writer registry poisoned");
+            writers.retain(|_, lock| lock.strong_count() != 0);
+            writers
+                .get(&key)
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let lock = Arc::new(Mutex::new(()));
+                    writers.insert(key, Arc::downgrade(&lock));
+                    lock
+                })
+        };
+        let object = lock.lock_owned().await;
+        InspectionWrite {
+            cache: self,
+            generation: self.transport_generation.load(Ordering::Acquire),
+            completed: true,
+            _object: object,
+            _recovery: recovery,
         }
     }
 
@@ -55,57 +92,185 @@ impl InspectionCache {
 impl Deref for InspectionGuard<'_> {
     type Target = Option<InspectionInventory>;
     fn deref(&self) -> &Self::Target {
-        &self.value
+        self.value.as_deref().expect("inspection guard live")
     }
 }
 
 impl DerefMut for InspectionGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.value
+        self.value.as_deref_mut().expect("inspection guard live")
     }
 }
 
 impl Drop for InspectionGuard<'_> {
     fn drop(&mut self) {
-        // A successful writer restores its committed value before releasing
-        // the guard. Failed/cancelled writes leave None and require recovery.
-        if self.generation != self.cache.transport_generation.load(Ordering::Acquire) {
-            *self.value = None;
-        }
+        let mut value = self.value.take().expect("inspection guard live");
+        let retired = if self.generation != self.cache.transport_generation.load(Ordering::Acquire)
+            || self.invalidation != self.cache.invalidations.load(Ordering::Acquire)
+        {
+            value.take()
+        } else {
+            None
+        };
         self.cache
             .generation
             .store(self.generation, Ordering::Release);
-        self.cache
-            .ready
-            .store(self.value.is_some(), Ordering::Release);
+        self.cache.ready.store(value.is_some(), Ordering::Release);
+        drop(value);
+        drop(retired);
+    }
+}
+
+/// A durable write waits only on its own Snapshot or node-hold bucket. Reads
+/// keep the last committed view; cancellation marks it unavailable for recovery.
+pub(super) struct InspectionWrite<'a> {
+    cache: &'a InspectionCache,
+    generation: u64,
+    completed: bool,
+    _object: tokio::sync::OwnedMutexGuard<()>,
+    _recovery: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+impl InspectionWrite<'_> {
+    pub(super) fn begin_write(&mut self) {
+        self.completed = false;
+    }
+
+    pub(super) async fn finish<R>(
+        mut self,
+        applied: bool,
+        update: impl FnOnce(&mut InspectionInventory) -> R,
+    ) {
+        if applied {
+            let mut guard = self.cache.lock().await;
+            if self.generation == self.cache.transport_generation.load(Ordering::Acquire) {
+                if let Some(inventory) = guard.as_mut() {
+                    let retired = update(inventory);
+                    drop(guard);
+                    drop(retired);
+                }
+            }
+        }
+        self.completed = true;
+    }
+}
+impl Drop for InspectionWrite<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.cache.invalidations.fetch_add(1, Ordering::AcqRel);
+            self.cache.ready.store(false, Ordering::Release);
+        }
     }
 }
 
 #[derive(Default)]
 pub(super) struct InspectionInventory {
-    pub snapshots: BTreeMap<String, Snapshot>,
-    pub holds: BTreeMap<String, artifacts::ExecutionHold>,
+    pub snapshots: BTreeMap<String, Arc<Snapshot>>,
+    pub(super) snapshot_owners: BTreeMap<references::Identity, BTreeSet<String>>,
+    pub(super) by_source: BTreeMap<String, BTreeSet<String>>,
+    pub(super) holds_by_node: BTreeMap<String, BTreeSet<String>>,
+    pub(super) references: references::References,
+    pub holds: BTreeMap<String, Arc<artifacts::ExecutionHold>>,
 }
 
 impl InspectionInventory {
-    fn node_snapshots(&self, node_id: &str) -> Vec<Snapshot> {
-        self.snapshots
-            .values()
-            .filter(|snapshot| {
-                snapshot.source_node_id == node_id
-                    && snapshot.state != adx_core::snapshots::SnapshotState::Deleted
-            })
+    fn node_snapshots(&self, node_id: &str) -> Vec<Arc<Snapshot>> {
+        self.by_source
+            .get(node_id)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.snapshots.get(id))
             .cloned()
             .collect()
     }
+    pub(super) fn put_snapshot(&mut self, next: Snapshot) -> Option<Arc<Snapshot>> {
+        let old = self.snapshots.remove(&next.id);
+        if let Some(old) = &old {
+            if let Some(ids) = self.by_source.get_mut(&old.source_node_id) {
+                ids.remove(&old.id);
+                if ids.is_empty() {
+                    self.by_source.remove(&old.source_node_id);
+                }
+            }
+            if let Some(ids) = self
+                .snapshot_owners
+                .get_mut(&references::identity(&old.artifact))
+            {
+                ids.remove(&old.id);
+                if ids.is_empty() {
+                    self.snapshot_owners
+                        .remove(&references::identity(&old.artifact));
+                }
+            }
+        }
+        let retained = |s: &Snapshot| {
+            (s.state != adx_core::snapshots::SnapshotState::Deleted).then(|| s.artifact.clone())
+        };
+        self.references
+            .replace(old.as_deref().and_then(retained), retained(&next));
+        if next.state != adx_core::snapshots::SnapshotState::Deleted {
+            self.by_source
+                .entry(next.source_node_id.clone())
+                .or_default()
+                .insert(next.id.clone());
+        }
+        if next.state != adx_core::snapshots::SnapshotState::Deleted {
+            self.snapshot_owners
+                .entry(references::identity(&next.artifact))
+                .or_default()
+                .insert(next.id.clone());
+        }
+        self.snapshots.insert(next.id.clone(), Arc::new(next));
+        old
+    }
+    pub(super) fn put_hold(
+        &mut self,
+        id: String,
+        hold: artifacts::ExecutionHold,
+    ) -> Option<Arc<artifacts::ExecutionHold>> {
+        let hold = Arc::new(hold);
+        let old = self.holds.insert(id.clone(), hold.clone());
+        if let Some(old) = &old {
+            if old.assignment.node_id != hold.assignment.node_id {
+                if let Some(ids) = self.holds_by_node.get_mut(&old.assignment.node_id) {
+                    ids.remove(&id);
+                }
+            }
+        }
+        self.references.replace(
+            old.iter().flat_map(|h| h.artifacts.clone()),
+            hold.artifacts.clone(),
+        );
+        self.holds_by_node
+            .entry(hold.assignment.node_id.clone())
+            .or_default()
+            .insert(id);
+        old
+    }
+    pub(super) fn release_holds(&mut self, node: &str) -> Vec<Arc<artifacts::ExecutionHold>> {
+        let mut retired = Vec::new();
+        for id in self.holds_by_node.remove(node).into_iter().flatten() {
+            if let Some(hold) = self.holds.remove(&id) {
+                self.references.replace(hold.artifacts.clone(), []);
+                retired.push(hold);
+            }
+        }
+        retired
+    }
+}
+
+pub(crate) struct SharedReferences {
+    pub(crate) environments: Arc<references::ReferenceView>,
+    pub(crate) inventory: Arc<references::ReferenceView>,
+    pub(crate) changes: Option<Vec<references::Identity>>,
 }
 
 impl Session {
     /// Run at startup or after an ambiguous write, before serving cached catalogs.
     pub async fn refresh_inspection_inventory(&self) -> Result<()> {
-        let mut inventory = self.inspection.lock().await;
+        let _recovery = self.inspection.recovery.write().await;
+        let generation = self.transport_generation();
+        self.inspection.invalidations.fetch_add(1, Ordering::AcqRel);
         self.inspection.ready.store(false, Ordering::Release);
-        *inventory = None;
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
         let mut command = redis::cmd("HGETALL");
@@ -114,7 +279,7 @@ impl Session {
         let mut command = redis::cmd("HGETALL");
         command.arg(format!("{}:input-holds", self.store.key));
         let holds: BTreeMap<String, String> = self.store.query(command).await?;
-        let snapshots = snapshots
+        let snapshots: BTreeMap<String, Snapshot> = snapshots
             .into_iter()
             .map(|(id, raw)| {
                 let snapshot: Snapshot = decode(&raw)?;
@@ -122,29 +287,51 @@ impl Session {
                 Ok((id, snapshot))
             })
             .collect::<Result<_>>()?;
-        let holds = holds
+        let holds: BTreeMap<String, artifacts::ExecutionHold> = holds
             .into_iter()
             .map(|(id, raw)| Ok((id, decode(&raw)?)))
             .collect::<Result<_>>()?;
-        if inventory.generation != self.inspection.transport_generation.load(Ordering::Acquire) {
+        let mut rebuilt = InspectionInventory::default();
+        for (_, snapshot) in snapshots {
+            drop(rebuilt.put_snapshot(snapshot));
+        }
+        for (id, hold) in holds {
+            drop(rebuilt.put_hold(id, hold));
+        }
+        if generation != self.inspection.transport_generation.load(Ordering::Acquire) {
             return Err(Error::Unavailable(
                 "inspection transport changed during recovery".into(),
             ));
         }
-        *inventory = Some(InspectionInventory { snapshots, holds });
+        let retired = {
+            let mut inventory = self.inspection.lock().await;
+            if inventory.generation != generation || generation != self.transport_generation() {
+                return Err(Error::Unavailable(
+                    "inspection transport changed before publication".into(),
+                ));
+            }
+            inventory.replace(rebuilt)
+        };
+        drop(retired);
         Ok(())
     }
 
     pub async fn inspection_inventory(
         &self,
     ) -> Result<(Vec<Snapshot>, Vec<artifacts::ExecutionHold>)> {
-        let inventory = self.inspection.lock().await;
-        let inventory = inventory
-            .as_ref()
-            .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
+        let (snapshots, holds) = {
+            let guard = self.inspection.lock().await;
+            let inventory = guard.as_ref().ok_or_else(|| {
+                Error::Unavailable("inspection inventory requires recovery".into())
+            })?;
+            (
+                inventory.snapshots.values().cloned().collect::<Vec<_>>(),
+                inventory.holds.values().cloned().collect::<Vec<_>>(),
+            )
+        };
         Ok((
-            inventory.snapshots.values().cloned().collect(),
-            inventory.holds.values().cloned().collect(),
+            snapshots.iter().map(|s| s.as_ref().clone()).collect(),
+            holds.iter().map(|h| h.as_ref().clone()).collect(),
         ))
     }
 
@@ -164,25 +351,45 @@ impl Session {
         let inventory = inventory
             .as_ref()
             .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
-        Ok(inventory.snapshots.values().any(|snapshot| {
-            snapshot.state != adx_core::snapshots::SnapshotState::Deleted
-                && snapshot.artifact.storage == artifact.storage
-                && snapshot.artifact.location == artifact.location
-        }))
+        Ok(inventory
+            .snapshot_owners
+            .get(&references::identity(artifact))
+            .is_some_and(|ids| !ids.is_empty()))
+    }
+
+    /// Capture both sources while the inventory publication is stable. Lock
+    /// order is inventory -> publication; no writer holds these across I/O.
+    pub(crate) async fn inspection_reference_views(
+        &self,
+        since: Option<(u64, u64)>,
+    ) -> Result<SharedReferences> {
+        let guard = self.inspection.lock().await;
+        let inventory = guard
+            .as_ref()
+            .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
+        let (environments, env_changes) = self.environment_references(since.map(|s| s.0))?;
+        let changes = env_changes
+            .zip(since.and_then(|s| inventory.references.changes_since(s.1)))
+            .map(|(mut a, b)| {
+                a.extend(b);
+                a
+            });
+        Ok(SharedReferences {
+            environments,
+            inventory: inventory.references.view(),
+            changes,
+        })
     }
 
     pub(crate) async fn node_inspection_inventory(
         &self,
         node_id: &str,
-    ) -> Result<(Vec<Snapshot>, Vec<artifacts::ExecutionHold>)> {
+    ) -> Result<Vec<Arc<Snapshot>>> {
         let inventory = self.inspection.lock().await;
         let inventory = inventory
             .as_ref()
             .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
-        Ok((
-            inventory.node_snapshots(node_id),
-            inventory.holds.values().cloned().collect(),
-        ))
+        Ok(inventory.node_snapshots(node_id))
     }
 }
 
@@ -326,7 +533,7 @@ mod tests {
             } else {
                 adx_core::snapshots::SnapshotState::Ready
             };
-            inventory.snapshots.insert(snapshot.id.clone(), snapshot);
+            inventory.put_snapshot(snapshot);
         }
         fn peak_kib() -> u64 {
             std::fs::read_to_string("/proc/self/status")
@@ -384,3 +591,7 @@ mod tests {
         assert!(cache.is_ready());
     }
 }
+
+#[cfg(test)]
+mod reference_tests;
+pub(crate) mod references;

@@ -398,3 +398,114 @@ async fn pending_cleanup_excludes_aliases_until_retirement_or_cancellation() {
         ));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn committed_reference_index_preserves_cross_node_snapshots_and_excludes_new_references() {
+    let rig = transport_test_redis::Redis::new().await;
+    let store = rig.store().await;
+    let session = store.begin(1).await.unwrap();
+    register(&session).await;
+    session.refresh_inspection_inventory().await.unwrap();
+    let mut consumer = running(&session, "indexed-consumer").await;
+    let point = artifact("cross-node-reference");
+    let guard = session.claim_artifact_deletion(&point, None).await.unwrap();
+    consumer.execution_artifacts.push(point.clone());
+    consumer.revision += 1;
+    assert!(matches!(
+        session.commit(consumer.clone()).await,
+        Err(Error::Conflict)
+    ));
+    // A held deletion guard must not serialize an unrelated object's metadata.
+    let independent = running(&session, "independent-consumer").await;
+    assert!(independent.execution_artifacts.is_empty());
+    drop(guard);
+    session.commit(consumer.clone()).await.unwrap();
+    assert!(
+        session
+            .artifact_reference_status(&point, None)
+            .await
+            .unwrap()
+            .referenced
+    );
+    let saved = Snapshot::new(
+        "foreign-source-snapshot".into(),
+        vec![],
+        spec("foreign-source"),
+        "other-node".into(),
+        "foreign-source-1".into(),
+        point.clone(),
+    )
+    .unwrap();
+    session.publish_snapshot(saved).await.unwrap();
+    consumer.execution_artifacts.clear();
+    consumer.revision += 1;
+    session.commit(consumer).await.unwrap();
+    assert!(session
+        .node_inspection_inventory("node")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        session
+            .node_inspection_inventory("other-node")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    let status = session
+        .artifact_reference_status(&point, None)
+        .await
+        .unwrap();
+    assert!(
+        status.referenced,
+        "source_node_id is not the set of consumers"
+    );
+    assert!(matches!(
+        session.claim_artifact_deletion(&point, None).await,
+        Err(Error::Conflict)
+    ));
+    let deleting = session
+        .delete_snapshot("foreign-source-snapshot", "tenant")
+        .await
+        .unwrap();
+    assert!(
+        session
+            .artifact_reference_status(&point, None)
+            .await
+            .unwrap()
+            .referenced
+    );
+    assert!(
+        !session
+            .artifact_reference_status(&point, Some(&deleting.id))
+            .await
+            .unwrap()
+            .referenced
+    );
+    session
+        .finish_snapshot_deletion(&deleting.id, deleting.revision)
+        .await
+        .unwrap();
+    assert!(
+        !session
+            .artifact_reference_status(&point, None)
+            .await
+            .unwrap()
+            .referenced
+    );
+    *session.inspection.lock().await = None;
+    assert!(matches!(
+        session.artifact_reference_status(&point, None).await,
+        Err(Error::Unavailable(_))
+    ));
+    session.refresh_inspection_inventory().await.unwrap();
+    assert!(
+        !session
+            .artifact_reference_status(&point, None)
+            .await
+            .unwrap()
+            .referenced
+    );
+}

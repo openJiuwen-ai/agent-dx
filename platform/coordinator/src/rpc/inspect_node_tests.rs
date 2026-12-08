@@ -1,6 +1,7 @@
 //! Inspection must not keep State while a response builder is queued or running.
 use super::*;
 use pb::coordinator_service_server::CoordinatorService;
+use prost::Message;
 use std::{
     future::{poll_fn, Future},
     sync::mpsc as std_mpsc,
@@ -48,6 +49,7 @@ fn request() -> Request<pb::InspectNodeRequest> {
     let mut request = Request::new(pb::InspectNodeRequest {
         node_id: "node".into(),
         session_id: "boot".into(),
+        ..Default::default()
     });
     request
         .metadata_mut()
@@ -149,7 +151,25 @@ pub(super) async fn fixture(invalid: bool) -> (cancellation_test_redis::Redis, C
             environment("foreign", "other-node", 2, false),
         );
     }
+    seed_reference_fixture(&rpc).await;
     (redis, rpc)
+}
+async fn seed_reference_fixture(rpc: &CoordinatorRpc) {
+    let state = rpc.0.state.lock().await;
+    let mut saved = crate::storage::StoredSnapshot {
+        shard_count: 1,
+        generation: 1,
+        revision: 0,
+        nodes: state.nodes.clone(),
+        environments: BTreeMap::new(),
+    };
+    saved.environments = state
+        .lifecycle
+        .environments
+        .values()
+        .map(|s| (s.spec.id.clone(), s.as_ref().clone()))
+        .collect();
+    state.session.seed_inventory_fixture(saved);
 }
 
 async fn assert_builder_pending<F: Future>(future: std::pin::Pin<&mut F>) {
@@ -192,8 +212,20 @@ fn inspect_node_build_releases_state_and_preserves_inventory_semantics() {
         assert_eq!(response.records.len(), 1);
         assert_eq!(response.records[0].spec.as_ref().unwrap().id, "own");
         assert!(response.snapshots.is_empty());
-        assert_eq!(response.retained_artifacts.len(), 1);
-        assert_eq!(response.retained_artifacts[0].size_bytes, 2);
+        assert_eq!(
+            pb::ArtifactReferenceDelta::decode(response.reference_chunk.as_slice())
+                .unwrap()
+                .upsert
+                .len(),
+            1
+        );
+        assert_eq!(
+            pb::ArtifactReferenceDelta::decode(response.reference_chunk.as_slice())
+                .unwrap()
+                .upsert[0]
+                .size_bytes,
+            2
+        );
         assert!(rpc.0.state.lock().await.live["node"].inspected);
     });
 }
@@ -308,6 +340,7 @@ fn inspect_node_retains_artifacts_from_captured_records_after_newer_result() {
             .lifecycle
             .environments
             .insert("own".into(), environment("own", "node", 10, false));
+        seed_reference_fixture(&rpc).await;
         let mut gate = PoolGate::closed().await;
         let mut inspecting = Box::pin(rpc.inspect_node(request()));
         assert_builder_pending(inspecting.as_mut()).await;
@@ -319,7 +352,86 @@ fn inspect_node_retains_artifacts_from_captured_records_after_newer_result() {
         gate.open();
         let response = inspecting.await.unwrap().into_inner();
         assert_eq!(response.records.len(), 1);
-        assert_eq!(response.retained_artifacts.len(), 1);
-        assert_eq!(response.retained_artifacts[0].size_bytes, 10);
+        assert_eq!(
+            pb::ArtifactReferenceDelta::decode(response.reference_chunk.as_slice())
+                .unwrap()
+                .upsert
+                .len(),
+            1
+        );
+        assert_eq!(
+            pb::ArtifactReferenceDelta::decode(response.reference_chunk.as_slice())
+                .unwrap()
+                .upsert[0]
+                .size_bytes,
+            10
+        );
     });
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn inspection_same_reference_version_sends_no_global_set() {
+    let (_redis, rpc) = fixture(false).await;
+    let first = rpc.inspect_node(request()).await.unwrap().into_inner();
+    assert!(first.complete && first.references_reset);
+    assert!(!first.reference_chunk.is_empty());
+    let mut next = request();
+    next.get_mut().references_version = first.references_version.clone();
+    let unchanged = rpc.inspect_node(next).await.unwrap().into_inner();
+    assert_eq!(unchanged.references_version, first.references_version);
+    assert!(!unchanged.references_reset);
+    assert!(unchanged.reference_chunk.is_empty());
+    assert_eq!(unchanged.records.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn large_node_record_is_paged_and_recovery_fences_an_unfinished_transfer() {
+    for recovery_change in [false, true] {
+        let (_redis, rpc) = fixture(false).await;
+        let mut own = environment("own", "node", 1, false);
+        own.spec
+            .env
+            .insert("LARGE_RECORD".into(), "x".repeat(1024 * 1024));
+        own.result.as_mut().unwrap().spec = own.spec.clone();
+        rpc.0.lifecycle.environments.insert("own".into(), own);
+        let first = rpc.inspect_node(request()).await.unwrap().into_inner();
+        assert!(!first.complete);
+        assert!(first.records.is_empty());
+        assert!(!rpc.0.state.lock().await.live["node"].inspected);
+        let id = first.transfer_id.clone();
+        let mut assembly = adx_protocol::inspection::Assembly::default();
+        assert!(assembly.push(first).unwrap().is_none());
+        if recovery_change {
+            let mut state = rpc.0.state.lock().await;
+            state.set_recovery(true);
+            state.set_recovery(false);
+        }
+        let mut index = 1;
+        loop {
+            let mut next = request();
+            next.get_mut().transfer_id = id.clone();
+            next.get_mut().page = index;
+            let response = rpc.inspect_node(next).await;
+            if recovery_change {
+                assert_eq!(
+                    response.unwrap_err().code(),
+                    tonic::Code::FailedPrecondition
+                );
+                assert!(!rpc.0.state.lock().await.live["node"].inspected);
+                break;
+            }
+            if let Some(complete) = assembly.push(response.unwrap().into_inner()).unwrap() {
+                assert_eq!(complete.catalog.records.len(), 1);
+                assert_eq!(
+                    complete.catalog.records[0].spec.as_ref().unwrap().env["LARGE_RECORD"].len(),
+                    1024 * 1024
+                );
+                assert!(rpc.0.state.lock().await.live["node"].inspected);
+                break;
+            }
+            index += 1;
+        }
+    }
 }

@@ -12,6 +12,7 @@ async fn live_inspection_accepts_open_admission_but_requires_a_current_session()
     let inspection = pb::InspectNodeRequest {
         node_id: "a".into(),
         session_id: "boot-a".into(),
+        ..Default::default()
     };
     // Rig's registration handshake has completed and allocation is open.
     rig.claimants[0]
@@ -417,6 +418,7 @@ impl Rig {
             .inspect_node(pb::InspectNodeRequest {
                 node_id: id.into(),
                 session_id: format!("boot-{id}"),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1905,6 +1907,7 @@ async fn central_assignment_waits_for_unconfirmed_local_capacity_without_reassig
                 .inspect_node(pb::InspectNodeRequest {
                     node_id: "a".into(),
                     session_id: "boot-a".into(),
+                    ..Default::default()
                 })
                 .await
                 .unwrap()
@@ -2936,6 +2939,7 @@ async fn memory_local_reservation_expires_and_late_result_is_fenced() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "a".into(),
             session_id: "boot-a".into(),
+            ..Default::default()
         })
         .await
         .unwrap()

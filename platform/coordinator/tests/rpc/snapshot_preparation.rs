@@ -76,6 +76,7 @@ async fn terminal_seed_create_failure_scenario() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "golden-boot".into(),
+            ..Default::default()
         })
         .await
         .unwrap();

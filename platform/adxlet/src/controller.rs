@@ -3,7 +3,7 @@ use adx_core::{
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Event, LifecycleKind,
     Result,
 };
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -20,7 +20,7 @@ use submission::{RestoreKey, Submissions};
 mod workload_checkpoint;
 use super::checkpoint::{PauseRequest, ResumeRequest};
 
-pub(super) type CheckpointReferences = BTreeSet<(String, String)>;
+pub(super) type CheckpointReferences = im::OrdSet<(String, String)>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthorityComparison {

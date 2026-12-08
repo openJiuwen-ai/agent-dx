@@ -260,29 +260,32 @@ impl Session {
             }
             command.arg(format!("node-session:{id}"));
             let write = self.store.publication_write(self.epoch, fields).await;
-            let mut inventory = self.inspection.lock().await;
-            let mut committed = inventory.take();
+            let mut inventory_write = self.inspection.begin(format!("holds:{id}")).await;
+            inventory_write.begin_write();
             let applied = match self.store.query::<u8>(command).await {
                 Ok(applied) => applied,
                 Err(error) => {
-                    *inventory = None;
                     return Err(error);
                 }
             };
-            write.finish_with_fields(
-                applied == 1,
-                values,
-                catalog
-                    .iter()
-                    .flat_map(volumes::Catalog::change_fields)
-                    .collect(),
-            );
             if applied == 1 {
-                if let Some(inventory) = committed.as_mut() {
-                    inventory.holds.extend(cached_holds);
-                }
-                *inventory = committed;
+                inventory_write
+                    .finish(true, |inventory| {
+                        cached_holds
+                            .into_iter()
+                            .filter_map(|(id, hold)| inventory.put_hold(id, hold))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
 
+                write.finish_with_fields(
+                    applied == 1,
+                    values,
+                    catalog
+                        .iter()
+                        .flat_map(volumes::Catalog::change_fields)
+                        .collect(),
+                );
                 saved.revision = self
                     .store
                     .connection
@@ -300,7 +303,8 @@ impl Session {
                 }
                 return Ok(saved);
             }
-            *inventory = committed;
+            write.finish_with_fields(false, values, vec![]);
+            inventory_write.finish(false, |_| {}).await;
         }
         Err(Error::Unavailable(
             "concurrent node invalidation; retry request".into(),

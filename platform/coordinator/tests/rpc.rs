@@ -1,3 +1,4 @@
+use prost::Message;
 mod common;
 #[path = "rpc/environment_control.rs"]
 mod environment_control;
@@ -549,6 +550,7 @@ async fn lifecycle_rpc_scenario() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot-1".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1403,7 +1405,8 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
     assert!(node
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
-            session_id: "wrong".into()
+            session_id: "wrong".into(),
+            ..Default::default()
         })
         .await
         .is_err());
@@ -1411,6 +1414,7 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: report.session_id.clone(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1464,6 +1468,7 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: report.session_id.clone(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1476,6 +1481,7 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: report.session_id.clone(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1520,6 +1526,7 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: report.session_id.clone(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1723,6 +1730,7 @@ async fn node_restart_before_expiry_requires_new_session_at_registered_endpoint(
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot-1".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1822,6 +1830,7 @@ async fn node_restart_before_expiry_requires_new_session_at_registered_endpoint(
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot-2".into(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1982,6 +1991,7 @@ async fn coordinator_restart_retains_silent_nodes_until_a_probe_declares_them_lo
             .inspect_node(pb::InspectNodeRequest {
                 node_id: "node".into(),
                 session_id: "boot".into(),
+                ..Default::default()
             })
             .await
             .unwrap()
@@ -2494,6 +2504,7 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot-1".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3179,6 +3190,7 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "gc-boot".into(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -4097,6 +4109,7 @@ async fn shared_checkpoint_recovery(
             .inspect_node(pb::InspectNodeRequest {
                 node_id: report.node_id.clone(),
                 session_id: report.session_id.clone(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4175,6 +4188,7 @@ async fn shared_checkpoint_recovery(
         .inspect_node(pb::InspectNodeRequest {
             node_id: "target".into(),
             session_id: "target-boot".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4296,12 +4310,19 @@ async fn shared_checkpoint_recovery(
         .inspect_node(pb::InspectNodeRequest {
             node_id: "source".into(),
             session_id: "source-boot".into(),
+            ..Default::default()
         })
         .await
         .unwrap()
         .into_inner();
     assert!(catalog.records.is_empty());
-    assert_eq!(catalog.retained_artifacts.len(), 1);
+    assert_eq!(
+        pb::ArtifactReferenceDelta::decode(catalog.reference_chunk.as_slice())
+            .unwrap()
+            .upsert
+            .len(),
+        1
+    );
     let returned_dir = tempfile::tempdir().unwrap();
     let returned_store = Arc::new(
         ObjectCheckpointStore::new_scoped(
@@ -4336,8 +4357,9 @@ async fn shared_checkpoint_recovery(
     )
     .with_checkpointing(returned_store.clone(), Arc::new(LocalChecks))
     .unwrap();
-    let retained = catalog
-        .retained_artifacts
+    let retained = pb::ArtifactReferenceDelta::decode(catalog.reference_chunk.as_slice())
+        .unwrap()
+        .upsert
         .into_iter()
         .map(|cp| adx_core::CheckpointArtifact::try_from(cp).unwrap())
         .collect();
@@ -4404,6 +4426,7 @@ async fn inspect_node_uses_committed_cache_when_redis_is_unavailable() {
     let request = pb::InspectNodeRequest {
         node_id: "node".into(),
         session_id: "cache-session".into(),
+        ..Default::default()
     };
     let before = node
         .inspect_node(request.clone())
@@ -4682,6 +4705,7 @@ async fn a_real_two_step_registration_survives_a_primary_change_without_reconcil
     node.inspect_node(pb::InspectNodeRequest {
         node_id: "node".into(),
         session_id: "boot".into(),
+        ..Default::default()
     })
     .await
     .unwrap();

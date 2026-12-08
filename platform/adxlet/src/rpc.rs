@@ -1146,17 +1146,30 @@ impl StateSink for CoordinatorStateSink {
             .read()
             .expect("shared state lock poisoned")
             .clone();
-        let mut request = Request::new(pb::InspectNodeRequest {
+        let mut query = pb::InspectNodeRequest {
             node_id: record.assignment.node_id.clone(),
             session_id: self.session_id.clone(),
-        });
-        adx_observability::trace::inject_metadata(request.metadata_mut());
-        request.set_timeout(self.timeout);
-        let catalog = tokio::time::timeout(self.timeout, client.inspect_node(request))
-            .await
-            .map_err(|_| Error::Unavailable("assignment lookup RPC timed out".into()))?
-            .map_err(dependency_status)?
-            .into_inner();
+            ..Default::default()
+        };
+        let mut assembly = adx_protocol::inspection::Assembly::default();
+        let catalog = loop {
+            let mut request = Request::new(query.clone());
+            adx_observability::trace::inject_metadata(request.metadata_mut());
+            request.set_timeout(self.timeout);
+            let page = tokio::time::timeout(self.timeout, client.inspect_node(request))
+                .await
+                .map_err(|_| Error::Unavailable("assignment lookup RPC timed out".into()))?
+                .map_err(dependency_status)?
+                .into_inner();
+            query.transfer_id = page.transfer_id.clone();
+            query.page = page
+                .page
+                .checked_add(1)
+                .ok_or_else(|| Error::Unavailable("inspection page overflow".into()))?;
+            if let Some(complete) = assembly.push(page)? {
+                break complete.catalog;
+            }
+        };
         for current in catalog.records {
             let current: EnvironmentRecord = current.try_into()?;
             if current.assignment == record.assignment {

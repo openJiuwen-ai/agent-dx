@@ -3,6 +3,7 @@ use crate::{journal::JournalSink, reconciliation::ReconciliationOutcome, Adxlet}
 use adx_protocol::{control as pb, status};
 use adx_transport::rpc::RpcChannel;
 use std::{future::Future, sync::atomic::Ordering, time::Duration};
+pub(crate) mod references;
 mod reporting;
 pub use reporting::{NodeReporter, NodeReporting, ReportState};
 use tonic::{Request, Status};
@@ -80,17 +81,8 @@ async fn inspect(
     coordinator: &mut Coordinator,
     registration: &pb::RegisterNodeRequest,
     timeout: Duration,
-) -> Result<pb::InspectNodeResponse, Status> {
-    let mut request = Request::new(pb::InspectNodeRequest {
-        node_id: registration.node_id.clone(),
-        session_id: registration.session_id.clone(),
-    });
-    request.set_timeout(timeout);
-    let catalog = bounded_rpc(timeout, coordinator.inspect_node(request))
-        .await?
-        .into_inner();
-    manager.observe_coordinator_epoch(catalog.coordinator_epoch);
-    Ok(catalog)
+) -> Result<references::Catalog, Status> {
+    references::inspect(manager, coordinator, registration, timeout).await
 }
 
 /// Compare a complete current catalog without closing healthy live admission.
@@ -164,12 +156,7 @@ pub async fn reconcile_node(
             .map(TryInto::try_into)
             .collect::<adx_core::Result<Vec<_>>>()
             .map_err(&mut invalid_catalog)?;
-        let retained = catalog
-            .retained_artifacts
-            .into_iter()
-            .map(adx_core::CheckpointArtifact::try_from)
-            .collect::<adx_core::Result<Vec<_>>>()
-            .map_err(&mut invalid_catalog)?;
+        let retained = catalog.retained;
         reporting.begin_recovery(generation, true).await?;
         let recovery = async {
             if let Some(basis) = basis {
@@ -191,7 +178,12 @@ pub async fn reconcile_node(
                 Ok(())
             } else {
                 let result = manager
-                    .reconcile_recovery(records, snapshots, retained, journal)
+                    .reconcile_recovery(
+                        records,
+                        snapshots,
+                        retained.artifacts.values().cloned().collect(),
+                        journal,
+                    )
                     .await
                     .map_err(status);
                 // Complete authority/inventory and the resource ledger are

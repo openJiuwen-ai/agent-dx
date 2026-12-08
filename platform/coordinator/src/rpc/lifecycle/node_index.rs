@@ -275,29 +275,37 @@ impl EnvironmentCatalog {
 
     /// New assignments after capture are not orphan candidates. Revalidate
     /// captured ownership only; ordinary newer results keep the same owner.
-    pub(in super::super) fn node_owners_current(
+    /// Validate captured owners outside State, then compare this short token
+    /// under State before publishing inspection authority.
+    pub(in super::super) fn revalidated_node_version(
         &self,
         node: &str,
         version: &NodeVersion,
         records: &[Arc<StoredEnvironment>],
-    ) -> bool {
-        if self.node_is_current(node, version) {
-            return true;
-        }
+    ) -> Option<NodeVersion> {
         let directory = read(&self.directory);
         if !Arc::ptr_eq(&directory, &version.directory) {
-            return false;
+            return None;
         }
         let nodes = read(&directory.nodes[directory.node_shard(node)]);
         let members = nodes.members.get(node);
-        records.iter().all(|previous| {
-            members
-                .and_then(|members| members.records.get(&previous.spec.id))
-                .is_some_and(|current| {
-                    current.creation_generation == previous.creation_generation
-                        && current.assignment == previous.assignment
-                        && current.invalidated == previous.invalidated
-                })
+        let revision = members.map_or(0, |m| m.revision);
+        if revision != version.revision
+            && !records.iter().all(|previous| {
+                members
+                    .and_then(|members| members.records.get(&previous.spec.id))
+                    .is_some_and(|current| {
+                        current.creation_generation == previous.creation_generation
+                            && current.assignment == previous.assignment
+                            && current.invalidated == previous.invalidated
+                    })
+            })
+        {
+            return None;
+        }
+        Some(NodeVersion {
+            directory: Arc::clone(&directory),
+            revision,
         })
     }
 

@@ -118,6 +118,7 @@ async fn network_create_preserves_tenant_session_and_api_key_checks() {
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot-1".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -289,6 +290,7 @@ async fn create_retries_ready_delivery_and_lost_response_within_original_deadlin
         .inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot-1".into(),
+            ..Default::default()
         })
         .await
         .unwrap();

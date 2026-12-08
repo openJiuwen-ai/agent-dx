@@ -65,6 +65,7 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
     rpc.inspect_node(node_request(pb::InspectNodeRequest {
         node_id: "node".into(),
         session_id: "boot".into(),
+        ..Default::default()
     }))
     .await
     .unwrap();
@@ -72,6 +73,7 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
         rpc.inspect_node(node_request(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot".into(),
+            ..Default::default()
         }))
         .await
         .unwrap();
@@ -84,13 +86,15 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
     assert!(rpc
         .inspect_node(node_request(pb::InspectNodeRequest {
             node_id: "node".into(),
-            session_id: "stale".into()
+            session_id: "stale".into(),
+            ..Default::default()
         }))
         .await
         .is_err());
     let mut diagnostic = node_request(pb::InspectNodeRequest {
         node_id: "node".into(),
         session_id: "boot".into(),
+        ..Default::default()
     });
     diagnostic.metadata_mut().insert(
         "traceparent",

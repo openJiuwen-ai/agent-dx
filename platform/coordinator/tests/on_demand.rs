@@ -1,4 +1,5 @@
 //! Real Redis and gRPC; runtime memory and object storage are controlled fixtures.
+use prost::Message;
 mod common;
 #[path = "common/mounts.rs"]
 mod mounts;
@@ -493,6 +494,7 @@ async fn register(address: &str, worker: &mut Worker) {
         .inspect_node(pb::InspectNodeRequest {
             node_id: worker.report.node_id.clone(),
             session_id: worker.report.session_id.clone(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1427,6 +1429,7 @@ async fn definite_local_capacity_rejection_restores_same_state_on_another_node()
         .inspect_node(pb::InspectNodeRequest {
             node_id: "a".into(),
             session_id: rig.source.report.session_id.clone(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1446,8 +1449,9 @@ async fn definite_local_capacity_rejection_restores_same_state_on_another_node()
                 .map(TryInto::try_into)
                 .collect::<Result<Vec<_>>>()
                 .unwrap(),
-            catalog
-                .retained_artifacts
+            pb::ArtifactReferenceDelta::decode(catalog.reference_chunk.as_slice())
+                .unwrap()
+                .upsert
                 .into_iter()
                 .map(adx_core::CheckpointArtifact::try_from)
                 .collect::<Result<Vec<_>>>()

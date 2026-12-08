@@ -201,7 +201,12 @@ impl Adxlet {
             records: catalog,
             mut retained,
             references,
-        } = Catalog::new(&self.node_id, records, snapshots, retained_artifacts)?;
+        } = Catalog::new(
+            &self.node_id,
+            records,
+            snapshots,
+            retained_artifacts.map(Into::into),
+        )?;
         let pending = match journal {
             Some(journal) => {
                 journal

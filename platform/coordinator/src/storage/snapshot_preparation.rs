@@ -78,8 +78,13 @@ impl Session {
             && previous
                 .as_ref()
                 .is_none_or(|previous| previous.preparation.state != PreparationState::Ready);
-        let mut inventory = if first_ready {
-            Some(self.inspection.lock().await)
+        let mut inventory_write = if first_ready {
+            let id = next
+                .preparation
+                .snapshot_id
+                .as_ref()
+                .ok_or(Error::Conflict)?;
+            Some(self.inspection.begin(format!("snapshot:{id}")).await)
         } else {
             None
         };
@@ -171,18 +176,18 @@ impl Session {
             .arg(binding.as_ref().map(|(_, snapshot)| encode(snapshot)).transpose()?.unwrap_or_default())
             .arg(next.registration_deadline_unix_ms.map(|value|value.to_string()).unwrap_or_default())
             .arg(capture.as_deref().unwrap_or(""));
-        // Taking the committed view also invalidates it if this future is
-        // cancelled while Redis may already have accepted the write.
-        let mut committed = inventory.as_mut().and_then(|inventory| inventory.take());
+        if let Some(write) = &mut inventory_write {
+            write.begin_write();
+        }
         let result = self.store.query::<i64>(command).await;
-        if let Some(inventory) = &mut inventory {
-            if result.is_ok() {
-                if let (Ok(1), Some(committed), Some((_, snapshot))) =
-                    (&result, committed.as_mut(), binding)
-                {
-                    committed.snapshots.insert(snapshot.id.clone(), snapshot);
-                }
-                **inventory = committed;
+        if let Some(write) = inventory_write {
+            if let Ok(applied) = &result {
+                let snapshot = binding.map(|(_, snapshot)| snapshot);
+                write
+                    .finish(*applied == 1, |inventory| {
+                        snapshot.and_then(|snapshot| inventory.put_snapshot(snapshot))
+                    })
+                    .await;
             }
         }
         match result? {

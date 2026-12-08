@@ -192,6 +192,7 @@ async fn ready(rpc: &CoordinatorRpc, boot: &str) {
         pb::InspectNodeRequest {
             node_id: "old".into(),
             session_id: boot.into(),
+            ..Default::default()
         },
         "old",
     ))
