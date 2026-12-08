@@ -14,7 +14,6 @@ use base64::{
     Engine,
 };
 use bytes::Bytes;
-use futures_util::TryStreamExt;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
 use hyper::{
     body::{Frame, Incoming},
@@ -40,7 +39,6 @@ pub type Body = UnsyncBoxBody<Bytes, Error>;
 pub struct Api {
     pub clients: Arc<Clients>,
     pub environment_service: Arc<EnvironmentService>,
-    proxy: reqwest::Client,
     /// Background tasks for SSE create streams (and other detached work) so
     /// shutdown can drain them within the shutdown budget instead of leaving
     /// them to be killed at runtime exit. Aborting a create task surfaces as
@@ -63,10 +61,6 @@ impl Api {
         Ok(Arc::new(Self {
             environment_service,
             clients,
-            proxy: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .build()?,
             background: Arc::new(Mutex::new(JoinSet::new())),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             embedded_readiness: std::sync::OnceLock::new(),
@@ -332,9 +326,6 @@ impl Api {
             }
         };
         let method = request.method().as_str().to_string();
-        if agent_route(&method, &path) {
-            return Box::pin(self.agent(request, &caller)).await;
-        }
         let query: HashMap<String, String> =
             url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
                 .into_owned()
@@ -1160,57 +1151,6 @@ impl Api {
             _ => Err(Status::not_found("unknown host path denylist endpoint")),
         }
     }
-    async fn agent(
-        &self,
-        request: Request<Incoming>,
-        caller: &pb::CallerContext,
-    ) -> Response<Body> {
-        if self.clients.config.agent_address.is_empty() {
-            return plain(503, json!({"error":"Agent service unavailable"}));
-        }
-        let (parts, body) = request.into_parts();
-        let target = format!(
-            "{}{}",
-            self.clients.config.agent_address.trim_end_matches('/'),
-            parts.uri.path_and_query().map_or("", |p| p.as_str())
-        );
-        let mut headers = parts.headers;
-        strip_hop_headers(&mut headers);
-        headers.remove("host");
-        headers.remove("tenantid");
-        headers.remove("x-tenant-id");
-        headers.remove("x-adx-role");
-        if let Ok(value) = caller.tenant_id.parse() {
-            headers.insert("x-tenant-id", value);
-        } else {
-            return plain(502, json!({"error":"invalid identity"}));
-        }
-        trace::inject_headers(&mut headers);
-        let response = self
-            .proxy
-            .request(parts.method, target)
-            .headers(headers)
-            .body(reqwest::Body::wrap_stream(body.into_data_stream()))
-            .send()
-            .await;
-        match response {
-            Err(_) => plain(502, json!({"error":"Agent service unavailable"})),
-            Ok(response) => {
-                let output = Response::builder().status(response.status());
-                let mut headers = response.headers().clone();
-                strip_hop_headers(&mut headers);
-                let stream = response
-                    .bytes_stream()
-                    .map_ok(Frame::data)
-                    .map_err(|e| -> Error { Box::new(e) });
-                let mut output = output
-                    .body(StreamBody::new(stream).boxed_unsync())
-                    .expect("upstream status forms a valid HTTP response");
-                *output.headers_mut() = headers;
-                output
-            }
-        }
-    }
 }
 
 fn trace_identifiers(context: &str) -> (&str, &str) {
@@ -1221,29 +1161,6 @@ fn trace_identifiers(context: &str) -> (&str, &str) {
     (trace_id, span_id)
 }
 
-fn strip_hop_headers(headers: &mut hyper::HeaderMap) {
-    if let Some(connection) = headers
-        .get("connection")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-    {
-        for name in connection.split(',') {
-            headers.remove(name.trim());
-        }
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-    ] {
-        headers.remove(name);
-    }
-}
 fn key_value(key: &pb::TenantKey) -> Value {
     json!({
         "id": key.id,
@@ -1651,30 +1568,11 @@ fn operation_id(value: &str, prefix: &str) -> bool {
                     .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         })
 }
-fn agent_route(method: &str, path: &str) -> bool {
-    if path == "/api/agent" {
-        return matches!(method, "GET" | "POST");
-    }
-    let Some(rest) = path.strip_prefix("/api/agent/") else {
-        return false;
-    };
-    let Some((id, action)) = rest.split_once('/') else {
-        return !rest.is_empty() && matches!(method, "GET" | "DELETE");
-    };
-    !id.is_empty()
-        && matches!(
-            (method, action),
-            ("POST", "invoke" | "files/upload" | "files/mkdir")
-                | ("GET", "files/download" | "files/list")
-        )
-}
 fn route_name(path: &str) -> &'static str {
     if path.starts_with("/global-scheduler/") {
         "/global-scheduler/*"
     } else if path.starts_with("/api/admin/") {
         "/api/admin/*"
-    } else if path.starts_with("/api/agent") {
-        "/api/agent/*"
     } else if path.contains("/snapshots") {
         "/api/environment/v1/snapshots/*"
     } else if path.starts_with("/api/environment") {

@@ -609,7 +609,6 @@ pub fn http_route(path: &str) -> &'static str {
         "/api/environment/v1/snapshots" => return "/api/environment/v1/snapshots",
         "/api/instances" => return "/api/instances",
         "/api/admin/v1/keys" => return "/api/admin/v1/keys",
-        "/api/agent" => return "/api/agent",
         "/global-scheduler/resources" => return "/global-scheduler/resources",
         "/global-scheduler/scheduling_queue" => return "/global-scheduler/scheduling_queue",
         "/global-scheduler/node/localschedulingstatus" => {
@@ -658,18 +657,6 @@ pub fn http_route(path: &str) -> &'static str {
             "exec/upload/status" => "/api/environment/{id}/exec/upload/status",
             "exec/upload/commit" => "/api/environment/{id}/exec/upload/commit",
             "exec/download" => "/api/environment/{id}/exec/download",
-            _ => "/unmatched",
-        };
-    }
-    if let Some(rest) = path.strip_prefix("/api/agent/") {
-        let (_, action) = rest.split_once('/').unwrap_or((rest, ""));
-        return match action {
-            "" => "/api/agent/{id}",
-            "invoke" => "/api/agent/{id}/invoke",
-            "files/upload" => "/api/agent/{id}/files/upload",
-            "files/download" => "/api/agent/{id}/files/download",
-            "files/list" => "/api/agent/{id}/files/list",
-            "files/mkdir" => "/api/agent/{id}/files/mkdir",
             _ => "/unmatched",
         };
     }
