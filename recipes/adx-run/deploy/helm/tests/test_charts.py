@@ -68,6 +68,21 @@ def _by_kind_name(docs):
 
 
 class AdxRunHelmChartTests(unittest.TestCase):
+    def test_run_ingress_mounts_configured_certificate_keys(self):
+        objects = _render_run(extra=[
+            "secrets.ingress_cert_key=run-ingress.pem",
+            "secrets.ingress_private_key=run-ingress.key",
+        ])
+        ingress = _by_kind_name(objects)[("Deployment", "run-ingress")]
+        volumes = ingress["spec"]["template"]["spec"]["volumes"]
+        credentials = next(volume for volume in volumes if volume["name"] == "credentials")
+        self.assertIn(
+            {"key": "run-ingress.pem", "path": "ingress.pem"}, credentials["secret"]["items"]
+        )
+        self.assertIn(
+            {"key": "run-ingress.key", "path": "ingress.key"}, credentials["secret"]["items"]
+        )
+
     def test_helm_show_values_and_strict_lint_pass(self):
         result = _helm(["show", "values", str(RUN_CHART)])
         self.assertEqual(result.returncode, 0, result.stderr)

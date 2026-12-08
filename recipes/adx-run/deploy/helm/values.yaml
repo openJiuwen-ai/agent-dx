@@ -21,6 +21,8 @@ run:
 
 secrets:
   core: runtime-credentials
+  ingress_cert_key: ingress.pem
+  ingress_private_key: ingress.key
   registry: adx-registry-credentials
 
 bootstrap:

@@ -80,7 +80,7 @@ spec:
             path: coordinator.key
           - key: apiserver.der
             path: apiserver.der
-          - key: ingress.der
+          - key: {{ .Values.secrets.ingress_der_key | quote }}
             path: ingress.der
           - key: node.der
             path: node.der

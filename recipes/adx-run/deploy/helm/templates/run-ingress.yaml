@@ -100,9 +100,9 @@ spec:
           items:
           - key: ca.pem
             path: ca.pem
-          - key: ingress.pem
+          - key: {{ .Values.secrets.ingress_cert_key | quote }}
             path: ingress.pem
-          - key: ingress.key
+          - key: {{ .Values.secrets.ingress_private_key | quote }}
             path: ingress.key
           - key: coordinator.der
             path: coordinator.der
