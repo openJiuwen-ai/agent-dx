@@ -2,6 +2,13 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
+  "definitions": {
+    "absolutePath": {
+      "type": "string",
+      "pattern": "^/[^/]+(/[^/]+)*$",
+      "not": {"pattern": "(^|/)\\.{1,2}(/|$)"}
+    }
+  },
   "properties": {
     "bootstrap": {
       "type": "object",
@@ -128,10 +135,7 @@
         "checkpoint_runtime_binaries": {
           "type": "object",
           "properties": {
-            "runsc": {
-              "type": "string",
-              "pattern": "^/.+"
-            }
+            "runsc": {"$ref": "#/definitions/absolutePath"}
           },
           "additionalProperties": false
         },
@@ -146,11 +150,7 @@
     },
     "allowed_host_paths": {
       "type": "array",
-      "items": {
-        "type": "string",
-        "pattern": "^/[^/]+(/[^/]+)*$",
-        "not": {"pattern": "(^|/)\\.{1,2}(/|$)"}
-      }
+      "items": {"$ref": "#/definitions/absolutePath"}
     },
     "sandbox_network": {
       "type": "object",

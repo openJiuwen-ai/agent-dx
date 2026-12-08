@@ -26,7 +26,7 @@ platform = "systrap"
 [plugin.runtime.basic_spec]
 runsc = "/etc/adx-iac/runsc-base-spec.json"
 [plugin.runtime.runtime_binary]
-runsc = "/opt/adx/backend/runsc"
+runsc = {{ dig "checkpoint_runtime_binaries" "runsc" "/opt/adx/backend/runsc" .node | toJson }}
 [plugin.image]
 root = "/work/sandboxd/image_manager/data"
 oss_template = "/work/sandboxd/oss.json"
