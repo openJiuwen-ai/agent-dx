@@ -202,9 +202,9 @@ class Environment:
     ) -> "Environment":
         """Create a new environment by restoring a READY reusable Snapshot.
 
-        Resource fields omitted from ``kwargs`` are inherited from the
-        Snapshot. Explicit resource fields must be compatible with its runtime;
-        the current Firecracker backend requires the original resource geometry.
+        Source defaults and explicit resource fields use the server's current
+        creation policy, including enabled oversubscription. Explicit runtime
+        limits must be compatible with restoring the saved execution.
         """
         value = snapshot_id.snapshot_id if isinstance(snapshot_id, SnapshotInfo) else snapshot_id
         explicit_resource_fields = frozenset(kwargs).intersection(_SNAPSHOT_RESOURCE_FIELDS)

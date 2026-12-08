@@ -3363,9 +3363,26 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
     raw.image.clear();
     raw.runtime_class.clear();
     raw.resources = None;
+    raw.snapshot_oversubscription = Some(pb::ResourceOversubscription {
+        cpu: 2.0,
+        memory: 2.0,
+        disk: 1.0,
+    });
     let mut denied = request.clone();
-    denied.spec.as_mut().unwrap().resources = Some(pb::Resources {
+    denied.spec.as_mut().unwrap().snapshot_oversubscription = None;
+    denied
+        .spec
+        .as_mut()
+        .unwrap()
+        .execution
+        .as_mut()
+        .unwrap()
+        .limits = Some(pb::ResourceLimits {
         cpu_millis: 1,
+        ..Default::default()
+    });
+    denied.spec.as_mut().unwrap().resources = Some(pb::Resources {
+        cpu_millis: 2,
         memory_bytes: 1,
         disk_bytes: 1,
     });
@@ -3407,10 +3424,15 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         restored_execution.healthcheck_probe,
         captured_execution.healthcheck_probe
     );
+    let created_spec = created.spec.as_ref().unwrap();
+    assert_eq!(created_spec.resources.as_ref().unwrap().cpu_millis, 50);
+    assert_eq!(created_spec.resources.as_ref().unwrap().memory_bytes, 64);
+    assert_eq!(restored_execution.limits.as_ref().unwrap().cpu_millis, 100);
     assert_eq!(
-        created.spec.as_ref().unwrap().resources,
-        source.spec.as_ref().unwrap().resources
+        restored_execution.limits.as_ref().unwrap().memory_bytes,
+        128
     );
+    assert!(created_spec.snapshot_oversubscription.is_none());
     let clone_artifact = created
         .snapshot_source
         .as_ref()
@@ -3426,6 +3448,14 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         .await
         .is_err());
     // Repeating create uses the assigned Sandbox and its retained Snapshot reference.
+    request
+        .spec
+        .as_mut()
+        .unwrap()
+        .snapshot_oversubscription
+        .as_mut()
+        .unwrap()
+        .cpu = 4.0;
     assert_eq!(
         frontend
             .create_local_environment(pb::LocalEnvironmentCreateRequest {

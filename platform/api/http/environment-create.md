@@ -113,10 +113,13 @@ result and the caller uses a new request ID to create again. After expiry, the
 same request ID may create a new Environment. Receipt expiry does not
 delete an Environment or release its resources.
 
-Reusable snapshot restores inherit scheduling reservations and execution limits
-independently. An omitted or zero CPU, memory or writable-storage limit inherits
-the saved limit; it must not become the smaller scheduling request. Explicit
-positive limits remain subject to runtime compatibility and request validation.
+Snapshot-based creation resolves source defaults before applying the same
+resource policy as image-based creation. With oversubscription enabled, each
+resource uses the explicit limit, then the explicit request, then the saved
+effective limit; its new scheduling request is `ceil(limit / ratio)`. Without
+oversubscription, omitted/zero requests and limits inherit their respective
+saved values, and explicit values remain independent. All results must satisfy
+request/limit validation and runtime restore compatibility.
 Fresh creation uses the deployment-owned API Server `oversubscription` policy.
 When this section is omitted or `null`, requests and execution limits remain
 independent. CPU/memory requests default to 1000 millicores / 2048 MiB, disk
@@ -143,9 +146,17 @@ For example, limits of 2000 millicores, 1024 MiB and 80 MiB with ratios 4, 2 and
 reserve 500 millicores, 512 MiB and 10 MiB. This conversion applies before both
 central and local-first scheduling, including native snapshot preparation.
 
-Snapshot restores (including E2B sandbox creation) retain their captured
-reservations and limits. Changing the cluster ratios affects new requests;
-it does not rewrite existing Environments, snapshot geometry or resumes.
+This also applies to new Environments created from snapshots, including E2B
+sandbox creation. For example, a saved 8000m CPU limit with a 4000m reservation
+creates a new 2000m reservation under ratio 4. Existing Environments, retries of
+an admitted create and resumes keep their persisted resources. Snapshot image,
+runtime and checkpoint compatibility constraints still apply.
+
+The API Server passes its deployment-owned ratios to Coordinator for snapshot
+creation. Coordinator resolves the source defaults and consumes the policy before
+scheduling or persisting the specification. Deploy these components together;
+older Coordinators do not implement this resource-policy field. No SDK argument
+or public HTTP field is required.
 
 `inheritEntrypoint=true` is a fresh-create option, not a snapshot override.
 Combining it with `snapshotId` is rejected with HTTP 400, matching the native

@@ -30,6 +30,7 @@ struct State {
     deadlines: Mutex<Vec<u64>>,
     timeout_phase: Mutex<Option<String>>,
     snapshot: Mutex<Option<pb::ReusableSnapshot>>,
+    snapshot_resource_policies: Mutex<Vec<Option<pb::ResourceOversubscription>>>,
     snapshot_calls: AtomicUsize,
     snapshot_error: AtomicUsize,
     snapshot_requests: Mutex<Vec<(String, String)>>,
@@ -142,7 +143,10 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
         self.0.deadlines.lock().unwrap().push(request.get_ref().create_deadline_unix_millis);
         self.0.create_calls.fetch_add(1, Ordering::SeqCst);
         let request = request.into_inner();
-        let spec = request.spec.unwrap();
+        let mut spec = request.spec.unwrap();
+        // Observe the create-only handoff; resource normalization itself is
+        // covered by Coordinator tests, not this transport fixture.
+        self.0.snapshot_resource_policies.lock().unwrap().push(spec.snapshot_oversubscription.take());
         // The coordinator validates and canonicalizes E2B Environment specs
         // through the core model before publishing them.
         let mut spec = if spec.compatibility.is_some() {

@@ -2038,6 +2038,14 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     let mut spec = spec;
     spec.id = "clone".into();
     spec.snapshot_id = Some(snapshot.id.clone());
+    // A new clone may reserve less scheduling capacity without changing the
+    // runtime limits saved in the source. Resume must retain the new reservation.
+    spec.execution.limits.cpu_millis = spec.resources.cpu_millis;
+    spec.execution.limits.memory_bytes = spec.resources.memory_bytes;
+    spec.resources.cpu_millis /= 2;
+    spec.resources.memory_bytes /= 2;
+    let clone_resources = spec.resources;
+    let clone_limits = spec.execution.limits.clone();
     let mut assignment = assignment;
     assignment.environment_id = spec.id.clone();
     let clone = node.environment(spec, assignment).unwrap();
@@ -2052,6 +2060,8 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     assert!(clone.create().await.is_err());
     let created = clone.create_from_snapshot(snapshot.clone()).await.unwrap();
     assert_eq!(created.record.spec.id, "clone");
+    assert_eq!(created.record.spec.resources, clone_resources);
+    assert_eq!(created.record.spec.execution.limits, clone_limits);
     assert!(created.record.checkpoint.is_none());
     let cp = created.record.snapshot_source.as_ref().unwrap();
     assert_eq!(cp.artifact, snapshot.artifact);
@@ -2073,7 +2083,9 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     assert!(Path::new(&snapshot.artifact.location).exists());
     let paused = clone.pause(pause(created.record.revision)).await.unwrap();
     assert!(paused.record.checkpoint.as_ref().unwrap().origin.is_none());
-    clone.resume(resume(paused.record.revision)).await.unwrap();
+    let resumed = clone.resume(resume(paused.record.revision)).await.unwrap();
+    assert_eq!(resumed.record.spec.resources, clone_resources);
+    assert_eq!(resumed.record.spec.execution.limits, clone_limits);
     clone.delete().await.unwrap();
     snapshot
         .release(&Reference::Restore {

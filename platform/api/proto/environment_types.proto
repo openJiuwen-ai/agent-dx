@@ -26,6 +26,15 @@ message EnvironmentSpec {
   reserved "template_identity";
   RunPolicy run_policy = 15;
   EnvdServiceConfig envd = 16;
+  // Create-only policy from the API Server. Consumed after snapshot defaults
+  // are resolved, before admission; absent from persisted/normalized specs.
+  ResourceOversubscription snapshot_oversubscription = 17;
+}
+
+message ResourceOversubscription {
+  double cpu = 1;
+  double memory = 2;
+  double disk = 3;
 }
 
 // Optional deployment-owned guest service, independent of compatibility routing.

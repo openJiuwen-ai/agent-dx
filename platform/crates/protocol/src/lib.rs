@@ -33,9 +33,39 @@ impl From<adx_core::Resources> for control::Resources {
     }
 }
 
+impl From<adx_core::oversubscription::Oversubscription> for control::ResourceOversubscription {
+    fn from(value: adx_core::oversubscription::Oversubscription) -> Self {
+        Self {
+            cpu: value.cpu,
+            memory: value.memory,
+            disk: value.disk,
+        }
+    }
+}
+
+impl TryFrom<control::ResourceOversubscription> for adx_core::oversubscription::Oversubscription {
+    type Error = Error;
+    fn try_from(value: control::ResourceOversubscription) -> Result<Self> {
+        let policy = Self {
+            cpu: value.cpu,
+            memory: value.memory,
+            disk: value.disk,
+        };
+        policy
+            .validate()
+            .map_err(|message| Error::Invalid(message.into()))?;
+        Ok(policy)
+    }
+}
+
 impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
     type Error = Error;
     fn try_from(value: control::EnvironmentSpec) -> Result<Self> {
+        if value.snapshot_oversubscription.is_some() {
+            return Err(Error::Invalid(
+                "snapshot resources must be normalized before admission".into(),
+            ));
+        }
         let resources = value
             .resources
             .ok_or_else(|| Error::Invalid("resources are required".into()))?;
@@ -80,6 +110,7 @@ impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
 impl From<adx_core::EnvironmentSpec> for control::EnvironmentSpec {
     fn from(value: adx_core::EnvironmentSpec) -> Self {
         Self {
+            snapshot_oversubscription: None,
             run_policy: value.run_policy.map(Into::into),
             envd: value.envd.map(Into::into),
             compatibility: value.compatibility.map(Into::into),
