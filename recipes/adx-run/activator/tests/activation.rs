@@ -1185,3 +1185,228 @@ async fn checkpoint_is_skipped_when_the_step_deadline_already_expired() {
     );
     let _ = candidate; // candidate identity is the saved secondary; nothing to assert here
 }
+
+#[tokio::test]
+async fn prewarming_and_cross_entry_admission_use_the_real_activator_http_contract() {
+    use adx_agent_core::{
+        alias::{AliasConfig, VersionWeight},
+        service_pool::*,
+    };
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let mut draft = TemplateDraft::from(&template());
+    draft.service = vec![Service {
+        protocol: Protocol::Http,
+        port: 8080,
+    }];
+    draft.readiness_probe =
+        Some(serde_json::from_value(serde_json::json!({"tcp_socket":{"port":8080}})).unwrap());
+    draft.service_pool = Some(ServicePoolPolicy {
+        reserved_replicas: 1,
+        min_replicas: 1,
+        max_replicas: 3,
+        target_cpu_percent: 60,
+        target_memory_percent: 70,
+        target_concurrency: 2,
+        max_concurrency_per_replica: 3,
+        admission_wait_timeout_seconds: 8,
+        sample_period_seconds: 1,
+        scale_out_window_seconds: 2,
+        scale_in_window_seconds: 10,
+        scale_out_cooldown_seconds: 0,
+        scale_in_cooldown_seconds: 5,
+        drain_alert_seconds: 10,
+    });
+    let one = state.publish("tenant", &draft).await.unwrap().version;
+    let two = state.publish("tenant", &draft).await.unwrap().version;
+    let pool_scope = PoolScope {
+        tenant: "tenant".into(),
+        template: draft.name.clone(),
+        alias: "prod".into(),
+    };
+    let config = AliasConfig {
+        tenant: "tenant".into(),
+        template: draft.name.clone(),
+        alias: "prod".into(),
+        seed: "test".into(),
+        versions: vec![VersionWeight {
+            version: two.clone(),
+            weight: 100,
+        }],
+    };
+    state.put_alias(&config, None).await.unwrap();
+    let platform = Arc::new(Platform::default());
+    let activator = Arc::new(Activator::new(state.clone(), platform));
+    let stop = Arc::new(AtomicBool::new(false));
+    activator.start_pool_reconciliation(stop.clone());
+    let token = "pool-http-contract-test-secret-long-enough";
+    let app = adx_activator::server::router(activator, token, Duration::from_secs(15)).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let endpoint = |path: &str| format!("{origin}/internal/adx/v1/{path}");
+    let update = PoolUpdate {
+        scope: pool_scope.clone(),
+        spec: PoolSpec {
+            default_version: one.clone(),
+            versions: [one.clone(), two.clone()].into(),
+            operation_id: "warm".into(),
+            expected_revision: None,
+        },
+    };
+    client
+        .post(endpoint("pools/configure"))
+        .bearer_auth(token)
+        .json(&update)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if state
+                .pool_members(&pool_scope)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.version == one && m.state == adx_agent_store::MemberState::Ready)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state.pool_members(&pool_scope).await.unwrap().len(), 1);
+    let request = |reference: TemplateRef, sid: &str, id: &str| PoolRoute {
+        scope: Scope {
+            tenant: "tenant".into(),
+            template: draft.name.clone(),
+            template_ref: reference,
+            binding_id: "selector".into(),
+        },
+        has_explicit_binding: false,
+        session_parameter: Some(sid.into()),
+        duplicate_session: false,
+        ttl_header: Some("600".into()),
+        duplicate_ttl: false,
+        request_id: Some(id.into()),
+        service: adx_agent_core::activator::ServiceSelector {
+            protocol: Protocol::Http,
+            port: None,
+        },
+    };
+    let first = request(TemplateRef::Version(one.clone()), "S1", "first");
+    let post = |r: &PoolRoute| {
+        client
+            .post(endpoint("pools/admit"))
+            .bearer_auth(token)
+            .json(r)
+            .send()
+    };
+    let a: PoolTarget = post(&first)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alias = request(TemplateRef::Alias("prod".into()), "S1", "second");
+    let b: PoolTarget = post(&alias)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a.grant.binding_id, b.grant.binding_id);
+    assert_eq!(a.grant.version, one);
+    let last_slot = request(TemplateRef::Version(one.clone()), "S1", "last-slot");
+    let _: PoolTarget = post(&last_slot)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let overflow = request(TemplateRef::Version(one.clone()), "S1", "overflow");
+    let start = std::time::Instant::now();
+    let response = client
+        .post(endpoint("pools/admit"))
+        .bearer_auth(token)
+        .header(
+            adx_agent_core::activator::DEADLINE_HEADER,
+            adx_agent_core::unix_time_millis() + 1000,
+        )
+        .json(&overflow)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(start.elapsed() >= Duration::from_millis(800));
+    let mismatch = request(TemplateRef::Version(two.clone()), "S1", "wrong");
+    assert_eq!(post(&mismatch).await.unwrap().status(), 409);
+    let c: PoolTarget = post(&request(TemplateRef::Alias("prod".into()), "S2", "third"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(c.grant.version, two);
+    assert_ne!(b.grant.binding_id, c.grant.binding_id);
+    let identity = adx_agent_core::harness::AdmissionIdentity::new(
+        "tenant",
+        &a.grant.runtime_id,
+        &a.grant.admission_id,
+    );
+    for (intent, expected) in [("receive", "running"), ("complete", "completed")] {
+        let body: serde_json::Value = client
+            .post(endpoint(&format!("harness/admissions/{intent}")))
+            .bearer_auth(&a.capability)
+            .json(&identity)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["recorded"], expected);
+    }
+    let lease = ForwardLease {
+        scope: pool_scope.clone(),
+        admission_id: a.grant.admission_id,
+        runtime_id: a.grant.runtime_id,
+        closed: true,
+    };
+    client
+        .post(endpoint("pools/lease"))
+        .bearer_auth(token)
+        .json(&lease)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        state
+            .pool_session(&pool_scope, "S1")
+            .await
+            .unwrap()
+            .unwrap()
+            .in_flight,
+        2
+    );
+    stop.store(true, Ordering::Release);
+    server.abort();
+}

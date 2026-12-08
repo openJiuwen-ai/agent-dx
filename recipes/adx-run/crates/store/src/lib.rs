@@ -9,6 +9,15 @@ mod redis_store;
 pub use redis_store::RedisRepository;
 mod notifications;
 pub use notifications::{MetadataChange, RedisChanges};
+mod harness;
+mod members;
+mod pool_management;
+mod pools;
+mod sessions;
+mod waiting;
+pub use waiting::Waiting;
+mod scaling;
+pub use members::{MemberState, PoolMember};
 mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
@@ -70,6 +79,23 @@ impl Key {
         if !matches!(
             kind,
             "template"
+                | "harness-admission"
+                | "retired-runtime"
+                | "pool-counter"
+                | "queue-request"
+                | "assignment"
+                | "waiter"
+                | "pool-session"
+                | "admission"
+                | "request-id"
+                | "pool-member"
+                | "binding-pool"
+                | "pool-roster"
+                | "scale-window"
+                | "service-pool"
+                | "pool-operation"
+                | "management-operation"
+                | "version-owner"
                 | "template-sequence"
                 | "binding"
                 | "binding-launch"
@@ -85,6 +111,36 @@ impl Key {
             return Err(Error::Invalid("invalid record key".into()));
         }
         let mut indexes = Vec::new();
+        if kind == "waiter" {
+            let [tenant, template, alias, _] = parts else {
+                return Err(Error::Invalid("invalid waiter key".into()));
+            };
+            indexes.push(waiting::queue_index(
+                &adx_agent_core::service_pool::PoolScope {
+                    tenant: (*tenant).into(),
+                    template: (*template).into(),
+                    alias: (*alias).into(),
+                },
+            ));
+        }
+        if kind == "queue-request" {
+            indexes.push(Index("queue-requests".into()));
+        }
+        if kind == "pool-session" {
+            indexes.push(Index("pool-sessions".into()));
+        }
+        if kind == "admission" {
+            indexes.push(Index("admissions".into()));
+        }
+        if kind == "harness-admission" {
+            let [tenant, runtime, _] = parts else {
+                return Err(Error::Invalid("invalid Harness admission key".into()));
+            };
+            indexes.push(harness::runtime_entries(tenant, runtime));
+        }
+        if kind == "service-pool" {
+            indexes.push(Index("service-pools".into()));
+        }
         if kind == "snapshot-preparation" {
             indexes.push(Index::snapshot_preparations());
         }

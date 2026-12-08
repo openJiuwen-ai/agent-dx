@@ -31,6 +31,7 @@ pub struct AgentConfig {
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
     pub activator: Option<ActivatorClientConfig>,
+    pub pool_operator_token_env: Option<String>,
 }
 pub struct AgentApi {
     pub managed: Arc<ManagedService>,
@@ -81,7 +82,19 @@ impl AgentApi {
             )?,
         });
         Ok(Self {
-            managed: Arc::new(ManagedService::new(control)),
+            managed: Arc::new(
+                ManagedService::new(control).with_pool_operator(
+                    config
+                        .pool_operator_token_env
+                        .as_ref()
+                        .map(|name| {
+                            std::env::var(name)
+                                .map_err(|_| Error::Invalid("pool operator token missing".into()))
+                        })
+                        .transpose()?
+                        .as_deref(),
+                )?,
+            ),
             request_timeout,
         })
     }
@@ -157,6 +170,7 @@ impl AgentApi {
             && matches!(
                 path.as_slice(),
                 ["templates", _, "versions" | "aliases", _, "bindings"]
+                    | ["templates", _, "aliases", _, "service-pool", "members"]
             );
         if !listing && parts.uri.query().is_some() {
             return Err(Error::Invalid(
@@ -192,6 +206,149 @@ impl AgentApi {
             _ => return Err(Error::NotFound),
         };
         template_ref.validate().map_err(Error::Invalid)?;
+        if let ["service-pool", suffix @ ..] = rest {
+            if matches!(suffix, [] | ["members"] | ["retire"] | ["scale"])
+                && !managed.pool_operator_authorized(
+                    parts
+                        .headers
+                        .get("x-adx-pool-operator")
+                        .and_then(|v| v.to_str().ok()),
+                )
+            {
+                return Err(Error::Forbidden("pool operator credential required".into()));
+            }
+            if !suffix.is_empty() {
+                use adx_agent_core::service_pool::*;
+                if matches!(template_ref, adx_agent_core::TemplateRef::Version(_))
+                    && !matches!(suffix, ["sessions", ..])
+                {
+                    return Err(Error::NotFound);
+                }
+                let action = match (&parts.method, suffix) {
+                    (&http::Method::GET, ["members"]) => {
+                        let mut after = None;
+                        let mut limit = None;
+                        for (k, v) in url::form_urlencoded::parse(
+                            parts.uri.query().unwrap_or_default().as_bytes(),
+                        ) {
+                            match k.as_ref() {
+                                "page_size" if limit.is_none() => {
+                                    limit =
+                                        Some(v.parse().map_err(|_| {
+                                            Error::Invalid("invalid page size".into())
+                                        })?)
+                                }
+                                "page_token" if after.is_none() => after = Some(v.into_owned()),
+                                _ => {
+                                    return Err(Error::Invalid(
+                                        "unexpected pagination parameter".into(),
+                                    ))
+                                }
+                            }
+                        }
+                        PoolAction::Members {
+                            after,
+                            limit: limit.unwrap_or(50),
+                        }
+                    }
+                    (&http::Method::GET, ["sessions", sid]) => PoolAction::Session {
+                        session_id: segment(sid)?,
+                    },
+                    (&http::Method::GET, ["operations", id]) => PoolAction::Operation {
+                        operation_id: segment(id)?,
+                    },
+                    (&http::Method::GET, ["sessions", sid, "requests", id]) => {
+                        PoolAction::Request {
+                            template_ref: template_ref.clone(),
+                            session_id: segment(sid)?,
+                            request_id: segment(id)?,
+                        }
+                    }
+                    (&http::Method::PUT, ["scale"]) => PoolAction::Scale {
+                        command: decode_body(body).await?,
+                    },
+                    (&http::Method::POST, ["retire"]) => {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Retire {
+                            operation_id: String,
+                            expected_revision: String,
+                        }
+                        let cmd: Retire = decode_body(body).await?;
+                        PoolAction::Scale {
+                            command: ScaleCommand {
+                                mode: PoolMode::Retiring,
+                                desired: None,
+                                expected_revision: cmd.expected_revision,
+                                operation_id: cmd.operation_id,
+                            },
+                        }
+                    }
+                    (&http::Method::POST, ["sessions", sid, operation]) => {
+                        let kind = match *operation {
+                            "close" => SessionChange::Close,
+                            "recover" => SessionChange::Recover,
+                            "rebuild" => SessionChange::Rebuild,
+                            _ => return Err(Error::NotFound),
+                        };
+                        PoolAction::SessionChange {
+                            session_id: segment(sid)?,
+                            kind,
+                            command: decode_body(body).await?,
+                        }
+                    }
+                    _ => return Err(Error::NotFound),
+                };
+                return managed
+                    .manage_pool(
+                        ctx,
+                        &PoolManagement {
+                            tenant: tenant.into(),
+                            template: name,
+                            target: template_ref,
+                            action,
+                        },
+                    )
+                    .await;
+            }
+        }
+        if rest == ["service-pool"] {
+            use adx_agent_core::service_pool::{PoolScope, PoolUpdate};
+            let adx_agent_core::TemplateRef::Alias(alias) = template_ref else {
+                return Err(Error::NotFound);
+            };
+            let scope = PoolScope {
+                tenant: tenant.into(),
+                template: name,
+                alias,
+            };
+            let view = match parts.method {
+                http::Method::GET => {
+                    let request = adx_agent_core::service_pool::PoolManagement {
+                        tenant: scope.tenant,
+                        template: scope.template,
+                        target: adx_agent_core::TemplateRef::Alias(scope.alias),
+                        action: adx_agent_core::service_pool::PoolAction::Summary,
+                    };
+                    return Ok(
+                        serde_json::json!({"service_pool":managed.manage_pool(ctx,&request).await?}),
+                    );
+                }
+                http::Method::PUT => {
+                    managed
+                        .configure_pool(
+                            ctx,
+                            &PoolUpdate {
+                                scope,
+                                spec: decode_body(body).await?,
+                            },
+                        )
+                        .await?
+                }
+                _ => return Err(Error::NotFound),
+            };
+            return Ok(serde_json::json!({"service_pool":view}));
+        }
         if rest == ["bindings"] && parts.method == http::Method::GET {
             let mut query = adx_agent_core::activator::BindingList {
                 tenant: tenant.into(),
@@ -224,6 +381,23 @@ impl AgentApi {
             let adx_agent_core::TemplateRef::Alias(alias) = &template_ref else {
                 return Err(Error::NotFound);
             };
+            let pool_scope = adx_agent_core::service_pool::PoolScope {
+                tenant: tenant.into(),
+                template: name.clone(),
+                alias: alias.clone(),
+            };
+            let pool_operator_authorized = managed.pool_operator_authorized(
+                parts
+                    .headers
+                    .get("x-adx-pool-operator")
+                    .and_then(|v| v.to_str().ok()),
+            );
+            if !pool_operator_authorized && managed.service_pool(ctx, &pool_scope).await?.is_some()
+            {
+                return Err(Error::Forbidden(
+                    "pool operator credential required to change shared weights".into(),
+                ));
+            }
             let input: AliasInput = decode_body(body).await?;
             let request = adx_agent_core::activator::AliasUpdate {
                 config: adx_agent_core::alias::AliasConfig {
@@ -234,6 +408,7 @@ impl AgentApi {
                     versions: input.versions,
                 },
                 expected_revision: input.expected_revision,
+                pool_operator_authorized,
             };
             return Ok(serde_json::json!({"alias":managed.update_alias(ctx, &request).await?}));
         }
@@ -336,9 +511,156 @@ impl AgentApi {
             .remove(adx_agent_core::target::BINDING_ID_HEADER);
         let scope =
             ManagedService::binding_scope(tenant, &access.target, access.binding_id.as_deref())?;
+        let context = Arc::new(RequestContext::new(self.request_timeout));
+        let query = access.backend_uri.query().unwrap_or_default();
+        let mut business = Vec::new();
+        let mut session = None;
+        let mut duplicate_session = false;
+        for field in query.split('&') {
+            let (key, value) = field.split_once('=').unwrap_or((field, ""));
+            if percent_encoding::percent_decode_str(key)
+                .decode_utf8()
+                .ok()
+                .as_deref()
+                == Some("sessionId")
+            {
+                duplicate_session |= session.is_some();
+                let form = value.replace('+', " ");
+                // An invalid escape is rejected only when the Activator selects shared admission.
+                let bytes = form.as_bytes();
+                let valid = !bytes.iter().enumerate().any(|(i, b)| {
+                    *b == b'%'
+                        && !bytes
+                            .get(i + 1..i + 3)
+                            .is_some_and(|v| v.iter().all(u8::is_ascii_hexdigit))
+                });
+                session = Some(if valid {
+                    percent_encoding::percent_decode_str(&form)
+                        .decode_utf8()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                });
+            } else {
+                business.push(field);
+            }
+        }
+        if session.is_some()
+            || access.binding_id.is_some()
+            || matches!(&scope.template_ref, adx_agent_core::TemplateRef::Alias(_))
+        {
+            let mut ttl = request
+                .headers()
+                .get_all("x-adx-session-idle-timeout-seconds")
+                .iter();
+            let ttl_header = ttl
+                .next()
+                .map(|v| v.to_str().unwrap_or_default().to_owned());
+            let mut request_ids = request.headers().get_all("x-request-id").iter();
+            let request_id = match (request_ids.next(), request_ids.next()) {
+                (None, _) => uuid::Uuid::new_v4().to_string(),
+                (Some(value), None) => value.to_str().unwrap_or_default().to_owned(),
+                _ => String::new(),
+            };
+            let route = adx_agent_core::service_pool::PoolRoute {
+                scope: scope.clone(),
+                has_explicit_binding: access.binding_id.is_some(),
+                duplicate_session,
+                session_parameter: session,
+                ttl_header,
+                duplicate_ttl: ttl.next().is_some(),
+                request_id: Some(request_id.clone()),
+                service: adx_agent_core::activator::ServiceSelector {
+                    protocol: access.protocol,
+                    port: access.port,
+                },
+            };
+            let entered = self.managed.pool_route(&context, &route).await;
+            if !matches!(entered, Ok(None)) && !request_id.is_empty() {
+                if let Ok(value) = http::HeaderValue::from_str(&request_id) {
+                    request
+                        .extensions_mut()
+                        .insert(crate::agent_access::PoolRequestId(value.clone()));
+                    request.headers_mut().insert("x-request-id", value);
+                }
+            }
+            if let Some(target) = entered? {
+                let g = target.grant;
+                request
+                    .headers_mut()
+                    .remove("x-adx-session-idle-timeout-seconds");
+                for (key, value) in [
+                    ("x-adx-tenant", &g.scope.tenant),
+                    ("x-adx-template", &g.scope.template),
+                    ("x-adx-pool", &g.scope.alias),
+                    ("x-adx-session-id", &g.session_id),
+                    ("x-adx-runtime-id", &g.runtime_id),
+                    ("x-adx-admission-id", &g.admission_id),
+                    ("x-adx-version", &g.version),
+                    ("x-adx-admission-capability", &target.capability),
+                ] {
+                    let encoded =
+                        adx_agent_core::target::encode_binding_id(value).map_err(Error::Invalid)?;
+                    request.headers_mut().insert(
+                        key,
+                        encoded
+                            .parse()
+                            .map_err(|_| Error::Invalid("invalid internal metadata".into()))?,
+                    );
+                }
+                let managed = self.managed.clone();
+                let mut lease = adx_agent_core::service_pool::ForwardLease {
+                    scope: g.scope.clone(),
+                    runtime_id: g.runtime_id.clone(),
+                    admission_id: g.admission_id.clone(),
+                    closed: false,
+                };
+                let (keep_alive, mut released) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _=&mut released=>lease.closed=true,
+                            _=tokio::time::sleep(Duration::from_secs(8))=>{},
+                        }
+                        let ctx = RequestContext::new(Duration::from_secs(3));
+                        let result = managed.forward_lease(&ctx, &lease).await;
+                        if lease.closed || matches!(result, Err(Error::Conflict(_))) {
+                            break;
+                        }
+                    }
+                });
+                request
+                    .extensions_mut()
+                    .insert(data_plane_gateway::ingress::ForwardLifetime::new(
+                        keep_alive,
+                    ));
+                let selected = Scope {
+                    binding_id: g.binding_id,
+                    ..scope
+                };
+                request
+                    .extensions_mut()
+                    .insert(crate::agent_access::BindingNotice::new(&selected)?);
+                let suffix = if business.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", business.join("&"))
+                };
+                *request.uri_mut() = format!(
+                    "/{}/{}{}{}",
+                    g.environment_id,
+                    target.port,
+                    access.backend_uri.path(),
+                    suffix
+                )
+                .parse()
+                .map_err(|_| Error::Unavailable("invalid pool forwarding path".into()))?;
+                return Ok(());
+            }
+        }
         let notice = crate::agent_access::BindingNotice::new(&scope)?;
         request.extensions_mut().insert(notice);
-        let context = Arc::new(RequestContext::new(self.request_timeout));
         let selection = self
             .service_access()
             .select_with_parameters(

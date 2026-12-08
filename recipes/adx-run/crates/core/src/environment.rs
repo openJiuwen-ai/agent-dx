@@ -79,6 +79,7 @@ impl ExecutionSpec {
             auto_prepare_snapshot: false,
             prefer_golden_snapshot_source: true,
             snapshot_preparation: None,
+            service_pool: None,
             env: self.env.clone(),
             resources: self.resources.clone(),
             lifecycle: self.lifecycle.clone(),

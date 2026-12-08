@@ -83,6 +83,30 @@ class AdxRunHelmChartTests(unittest.TestCase):
             {"key": "run-ingress.key", "path": "ingress.key"}, credentials["secret"]["items"]
         )
 
+    def test_pool_configuration_and_operator_secret_render_separately(self):
+        run_id = "a" * 40
+        docs = _render_run([
+            "run.service_pool_redis_run_id=" + run_id,
+            "run.service_pool_redis_replid=" + "b" * 40,
+            "run.service_pool_metrics.origin=https://monitor.example",
+            "run.service_pool_metrics.token_env=PROMETHEUS_BEARER",
+            "run.pool_operator_token_env=POOL_OPERATOR",
+        ])
+        configs = [doc["data"] for doc in docs if doc["kind"] == "ConfigMap"]
+        activator = json.loads(next(cfg["activator.json"] for cfg in configs if "activator.json" in cfg))
+        ingress = json.loads(next(cfg["agent.json"] for cfg in configs if "agent.json" in cfg))
+        self.assertEqual(activator["service_pool_redis_run_id"], run_id)
+        self.assertEqual(activator["service_pool_metrics"]["token_env"], "PROMETHEUS_BEARER")
+        self.assertEqual(ingress["pool_operator_token_env"], "POOL_OPERATOR")
+        for role, variable, secret_key in [
+            ("activator", "PROMETHEUS_BEARER", "prometheus-token"),
+            ("run-ingress", "POOL_OPERATOR", "pool-operator-token"),
+        ]:
+            deploy = _by_kind_name(docs)[("Deployment", role)]
+            env = deploy["spec"]["template"]["spec"]["containers"][0]["env"]
+            source = next(item["valueFrom"] for item in env if item["name"] == variable)
+            self.assertEqual(source["secretKeyRef"]["key"], secret_key)
+
     def test_helm_show_values_and_strict_lint_pass(self):
         result = _helm(["show", "values", str(RUN_CHART)])
         self.assertEqual(result.returncode, 0, result.stderr)

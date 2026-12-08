@@ -2,7 +2,13 @@
 pub mod config;
 mod creation;
 pub mod environment_request;
+mod harness_api;
 mod image_resolution;
+mod pool_admission;
+mod pool_controller;
+mod pool_metrics;
+mod pool_telemetry;
+mod pool_wake;
 pub mod reconciliation;
 pub mod server;
 pub mod snapshot_preparation;
@@ -63,6 +69,11 @@ const CANDIDATE_PAUSE_TIMEOUT_SECONDS: u64 = 60;
 
 pub struct Activator {
     state: AgentState,
+    pool_metrics: Option<pool_metrics::MetricsClient>,
+    pool_bus: Option<adx_agent_store::RedisRepository>,
+    incarnation: String,
+    telemetry: pool_telemetry::PoolTelemetry,
+    wait_signals: pool_wake::WaitSignals,
     image_resolver: Option<image_resolution::ImageResolver>,
     environment: Arc<dyn Environment>,
     bindings: Mutex<LinkedHashMap<BindingCacheKey, Binding>>,
@@ -107,6 +118,11 @@ impl Activator {
         Self {
             state,
             image_resolver: None,
+            pool_metrics: None,
+            pool_bus: None,
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            telemetry: Default::default(),
+            wait_signals: Default::default(),
             environment,
             bindings: Mutex::new(LinkedHashMap::new()),
             cache: CacheSettings::default(),
@@ -654,7 +670,11 @@ impl Activator {
             .transpose()?;
         let revision = self
             .state
-            .put_alias(&request.config, expected.as_ref())
+            .put_alias_with_authorization(
+                &request.config,
+                expected.as_ref(),
+                request.pool_operator_authorized,
+            )
             .await?;
         Ok(adx_agent_core::activator::AliasSnapshot {
             config: request.config.clone(),

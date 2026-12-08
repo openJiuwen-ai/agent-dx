@@ -1671,6 +1671,7 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
     assert_eq!(first.version, "1");
     assert_eq!(second.version, "2");
     let alias = |version: &str| AliasUpdate {
+        pool_operator_authorized: false,
         config: AliasConfig {
             tenant: "tenant".into(),
             template: "versions".into(),
@@ -1848,6 +1849,93 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
 }
 
 #[tokio::test]
+async fn shared_ingress_carries_only_the_admitted_session_and_keeps_business_query_bytes() {
+    use adx_agent_core::service_pool::{PoolScope, PoolSpec, PoolUpdate};
+    let (ingress, backend) = fixture().await;
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let draft = serde_json::from_value(serde_json::json!({
+        "name":"chat","image":"app:1","isolation_runtime":"runsc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "service":[{"protocol":"http","port":8080},{"protocol":"ws","port":8080}],
+        "readiness_probe":{"tcp_socket":{"port":8080}},
+        "service_pool":{"reserved_replicas":1,"min_replicas":1,"max_replicas":3,
+        "target_cpu_percent":65,"target_memory_percent":70,"target_concurrency":2,
+        "max_concurrency_per_replica":4,"sample_period_seconds":1,"scale_out_window_seconds":2,
+        "scale_in_window_seconds":10,"scale_out_cooldown_seconds":0,"scale_in_cooldown_seconds":1,
+        "drain_alert_seconds":10}
+    }))
+    .unwrap();
+    let version = state.publish("tenant", &draft).await.unwrap().version;
+    let scope = PoolScope {
+        tenant: "tenant".into(),
+        template: "chat".into(),
+        alias: "prod".into(),
+    };
+    state.put_alias(&serde_json::from_value(serde_json::json!({
+        "tenant":"tenant","template":"chat","alias":"prod","seed":"seed","versions":[{"version":version,"weight":1}]
+    })).unwrap(), None).await.unwrap();
+    let pool = state
+        .configure_pool(&PoolUpdate {
+            scope: scope.clone(),
+            spec: PoolSpec {
+                default_version: version.clone(),
+                versions: [version.clone()].into(),
+                expected_revision: None,
+                operation_id: "create".into(),
+            },
+        })
+        .await
+        .unwrap();
+    let member = state
+        .reserve_pool_member(&pool, &version, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .observe_member(&member, "g1", "adx-sp-member", "rt1")
+        .await
+        .unwrap();
+    let ext = AgentExtension::new(Arc::new(AgentApi {
+        managed: Arc::new(adx_agent_api::managed::ManagedService::new(Arc::new(
+            remote_control(adx_activator::Activator::new(state.clone(), backend)).await,
+        ))),
+        request_timeout: std::time::Duration::from_secs(5),
+    }));
+    for (protocol, target) in [("http", "prod"), ("ws", version.as_str())] {
+        let mut builder=Request::builder().uri(format!("/agent/{protocol}/chat?target=urn:adx:template:chat:{target}&q=%2f&sessionId=S%31&flag&x=a+b"))
+            .header("x-adx-auth","Bearer tenant")
+            .header("x-adx-session-idle-timeout-seconds","450")
+            .header("x-adx-admission-capability","forged")
+            .header("x-adx-session-id","S2");
+        if protocol == "ws" {
+            builder = builder.header("upgrade", "websocket");
+        }
+        let mut request = builder.body(()).unwrap();
+        prepare_agent_data(&ext, &ingress, &mut request, IngressSecurity::Tls)
+            .await
+            .unwrap();
+        assert_eq!(
+            request.uri().to_string(),
+            "/adx-sp-member/8080/chat?q=%2f&flag&x=a+b"
+        );
+        assert_eq!(request.headers()["x-adx-session-id"], "S1");
+        assert_eq!(request.headers()["x-adx-runtime-id"], "rt1");
+        assert_ne!(request.headers()["x-adx-admission-capability"], "forged");
+        assert!(!request
+            .headers()
+            .contains_key("x-adx-session-idle-timeout-seconds"));
+        assert!(!request.headers().contains_key("x-adx-auth"));
+        assert!(request
+            .extensions()
+            .get::<data_plane_gateway::ingress::ForwardLifetime>()
+            .is_some());
+    }
+    let mapping = state.pool_session(&scope, "S1").await.unwrap().unwrap();
+    assert_eq!(mapping.binding_id, member.binding_id);
+    assert_eq!(mapping.session_idle_timeout_seconds, 450);
+}
+
+#[tokio::test]
 async fn alias_writes_use_ingress_authentication_and_revision() {
     use adx_agent_api::managed::ManagedService;
     let (gateway, backend) = fixture().await;
@@ -1858,12 +1946,24 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
         .ok()
         .unwrap()
         .with_extension(Arc::new(AgentExtension::new(Arc::new(AgentApi {
-            managed: Arc::new(ManagedService::new(control)),
+            managed: Arc::new(
+                ManagedService::new(control)
+                    .with_pool_operator(Some("test-alias-operator-token-for-weights"))
+                    .unwrap(),
+            ),
             request_timeout: std::time::Duration::from_secs(5),
         }))));
     let (mut client, serving, connection) =
         connection(Arc::new(gateway), IngressSecurity::Tls).await;
-    let draft = serde_json::json!({"name":"agent","image":"app:1","isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":512}});
+    let draft = serde_json::json!({
+        "name":"agent","image":"app:1","isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":512},
+        "service":[{"protocol":"http","port":8080}],"readiness_probe":{"tcp_socket":{"port":8080}},
+        "service_pool":{"reserved_replicas":1,"min_replicas":1,"max_replicas":3,
+        "target_cpu_percent":65,"target_memory_percent":70,"target_concurrency":2,
+        "max_concurrency_per_replica":4,"sample_period_seconds":1,"scale_out_window_seconds":2,
+        "scale_in_window_seconds":10,"scale_out_cooldown_seconds":0,"scale_in_cooldown_seconds":1,
+        "drain_alert_seconds":10}
+    });
     let response = client
         .send_request(request(
             "POST",
@@ -1906,11 +2006,11 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
     update["expected_revision"] = created["alias"]["revision"].clone();
     update["versions"][0]["weight"] = serde_json::json!(3);
     let response = client
-        .send_request(request("PUT", path, "tenant", "trace", update))
+        .send_request(request("PUT", path, "tenant", "trace", update.clone()))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    json(response).await;
+    update["expected_revision"] = json(response).await["alias"]["revision"].clone();
     let response = client
         .send_request(request("PUT", path, "other", "trace", body))
         .await
@@ -1932,6 +2032,36 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
             .versions[0]
             .weight,
         3
+    );
+    state
+        .configure_pool(
+            &serde_json::from_value(serde_json::json!({
+                "scope":{"tenant":"tenant","template":"agent","alias":"production"},
+                "spec":{"default_version":"1","versions":["1"],"operation_id":"enable"}
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    update["versions"][0]["weight"] = serde_json::json!(4);
+    let response = client
+        .send_request(request("PUT", path, "tenant", "trace", update.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    response.collect().await.unwrap();
+    let mut authorized = request("PUT", path, "tenant", "trace", update);
+    authorized.headers_mut().insert(
+        "x-adx-pool-operator",
+        "Bearer test-alias-operator-token-for-weights"
+            .parse()
+            .unwrap(),
+    );
+    let response = client.send_request(authorized).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json(response).await["alias"]["config"]["versions"][0]["weight"],
+        4
     );
     serving.abort();
     connection.abort();

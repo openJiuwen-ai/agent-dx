@@ -17,14 +17,63 @@ struct ActivationInput<'a> {
 
 pub struct ManagedService {
     control: Arc<dyn Control>,
+    pool_operator: Option<adx_agent_core::transport::ServiceAuth>,
     templates: Mutex<BoundedCache<TemplateKey, Arc<OnceCell<TemplateVersion>>>>,
 }
 impl ManagedService {
     pub fn new(control: Arc<dyn Control>) -> Self {
         Self {
             control,
+            pool_operator: None,
             templates: Mutex::new(BoundedCache::new(1024)),
         }
+    }
+    pub fn with_pool_operator(mut self, token: Option<&str>) -> Result<Self> {
+        self.pool_operator = token
+            .map(adx_agent_core::transport::ServiceAuth::new)
+            .transpose()
+            .map_err(Error::Invalid)?;
+        Ok(self)
+    }
+    pub fn pool_operator_authorized(&self, header: Option<&str>) -> bool {
+        self.pool_operator
+            .as_ref()
+            .is_some_and(|auth| auth.accepts(header))
+    }
+    pub async fn pool_route(
+        &self,
+        ctx: &RequestContext,
+        route: &service_pool::PoolRoute,
+    ) -> Result<Option<service_pool::PoolTarget>> {
+        self.control.pool_route(ctx, route).await
+    }
+    pub async fn forward_lease(
+        &self,
+        ctx: &RequestContext,
+        request: &service_pool::ForwardLease,
+    ) -> Result<()> {
+        self.control.forward_lease(ctx, request).await
+    }
+    pub async fn manage_pool(
+        &self,
+        ctx: &RequestContext,
+        request: &service_pool::PoolManagement,
+    ) -> Result<serde_json::Value> {
+        self.control.manage_pool(ctx, request).await
+    }
+    pub async fn configure_pool(
+        &self,
+        ctx: &RequestContext,
+        update: &service_pool::PoolUpdate,
+    ) -> Result<service_pool::PoolView> {
+        self.control.configure_pool(ctx, update).await
+    }
+    pub async fn service_pool(
+        &self,
+        ctx: &RequestContext,
+        scope: &service_pool::PoolScope,
+    ) -> Result<Option<service_pool::PoolView>> {
+        self.control.service_pool(ctx, scope).await
     }
     pub async fn retire_golden(
         &self,

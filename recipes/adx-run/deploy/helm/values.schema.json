@@ -5,7 +5,11 @@
   "properties": {
     "deployment_component": {
       "type": "string",
-      "enum": ["all", "activator", "run-ingress"]
+      "enum": [
+        "all",
+        "activator",
+        "run-ingress"
+      ]
     },
     "images": {
       "type": "object",
@@ -64,6 +68,44 @@
         "timeout_seconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "service_pool_redis_run_id": {
+          "type": "string",
+          "pattern": "^$|^[a-fA-F0-9]{40}$"
+        },
+        "pool_operator_token_env": {
+          "type": "string",
+          "pattern": "^$|^[A-Za-z_][A-Za-z_0-9]*$"
+        },
+        "service_pool_metrics": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "origin": {
+              "type": "string"
+            },
+            "token_env": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z_0-9]*$"
+            },
+            "allow_plaintext": {
+              "type": "boolean"
+            }
+          },
+          "anyOf": [
+            {
+              "maxProperties": 0
+            },
+            {
+              "required": [
+                "origin"
+              ]
+            }
+          ]
+        },
+        "service_pool_redis_replid": {
+          "type": "string",
+          "pattern": "^$|^[a-fA-F0-9]{40}$"
         }
       }
     },
@@ -113,11 +155,15 @@
         },
         "sandbox_cidrs": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": {
+            "type": "string"
+          }
         },
         "internal_cidrs": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": {
+            "type": "string"
+          }
         },
         "public_egress": {
           "type": "boolean"

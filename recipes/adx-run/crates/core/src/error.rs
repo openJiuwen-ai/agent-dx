@@ -4,10 +4,13 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub enum Error {
     Invalid(String),
+    Forbidden(String),
+    CapacityTimeout(String),
     Unsupported(String),
     NotFound,
     NotReady(String),
     Conflict(String),
+    DuplicateRequest { location: String },
     Unavailable(String),
     OutcomeUnknown(String),
     SchedulingCancelled(Box<adx_core::scheduling::SchedulingFailure>),

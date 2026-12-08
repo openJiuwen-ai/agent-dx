@@ -482,8 +482,13 @@ impl AgentState {
         template.render_mounts(parameters).map_err(Error::Invalid)?;
         template.render_env(parameters).map_err(Error::Invalid)?;
         let generation = uuid::Uuid::new_v4().to_string();
+        let prefix = if scope.binding_id.starts_with("sp-") && self.is_pool_binding(&scope).await? {
+            adx_agent_core::service_pool::MEMBER_ENV_PREFIX
+        } else {
+            "adx-"
+        };
         let mut current =
-            adx_agent_core::EnvironmentRef::new(version.clone(), format!("adx-{generation}"));
+            adx_agent_core::EnvironmentRef::new(version.clone(), format!("{prefix}{generation}"));
         let mut extra_checks = Vec::new();
         let mut extra_puts = Vec::new();
         let template_golden = adx_agent_core::prewarm::template_golden(&template);

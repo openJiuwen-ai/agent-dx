@@ -126,10 +126,40 @@ pub struct RedisRepository {
     pub(crate) client: redis::Client,
     connection: std::sync::Arc<tokio::sync::Mutex<ConnectionState>>,
     budget: std::sync::Arc<tokio::sync::Semaphore>,
+    pool_authority: Option<(String, String)>,
     pub(crate) prefix: String,
     pub(crate) timeout: Duration,
 }
 impl RedisRepository {
+    /// Pool writes are valid only on the externally pinned Redis primary.
+    /// Pin rotation is an operator action after the old runtimes are fenced.
+    pub async fn pin_pool_authority(&mut self, id: &str, replid: &str) -> Result<()> {
+        if [id, replid]
+            .iter()
+            .any(|v| v.len() != 40 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(Error::Invalid(
+                "invalid Redis process or replication identity".into(),
+            ));
+        }
+        for (name, expected) in [
+            ("appendonly", "yes"),
+            ("appendfsync", "always"),
+            ("no-appendfsync-on-rewrite", "no"),
+            ("maxmemory-policy", "noeviction"),
+        ] {
+            let mut cmd = redis::cmd("CONFIG");
+            cmd.arg("GET").arg(name);
+            let config: Vec<String> = self.execute(cmd, false).await?;
+            if config.get(1).map(String::as_str) != Some(expected) {
+                return Err(Error::Invalid(format!(
+                    "shared admission requires Redis {name} {expected}"
+                )));
+            }
+        }
+        self.pool_authority = Some((id.to_ascii_lowercase(), replid.to_ascii_lowercase()));
+        Ok(())
+    }
     pub async fn connect(url: &str, namespace: &str, timeout: Duration) -> Result<Self> {
         Self::connect_with_budget(url, namespace, timeout, 64).await
     }
@@ -165,6 +195,7 @@ impl RedisRepository {
         let client = redis_client(url)
             .map_err(|error| Error::Invalid(format!("invalid Redis URL: {error}")))?;
         Ok(Self {
+            pool_authority: None,
             client,
             connection: std::sync::Arc::new(tokio::sync::Mutex::new(ConnectionState {
                 generation: 0,
@@ -276,7 +307,30 @@ impl Repository for RedisRepository {
             .into_iter()
             .collect();
         let mut command = redis::cmd("EVAL");
-        command.arg(CAS).arg(tx.checks.len() + indexes.len());
+        // A weight edit writes only the alias. Its assertion on the existing
+        // pool revision ties that write to the pinned Redis authority.
+        let guarded = tx.puts.iter().any(|put| pool_record(&put.key))
+            || tx.deletes.iter().any(pool_record)
+            || tx.checks.iter().any(|check| {
+                check.expected.is_some() && check.key.as_str().starts_with("service-pool:")
+            });
+        let script = if guarded {
+            let (id, replid) = self.pool_authority.as_ref().ok_or_else(|| {
+                Error::Unavailable("shared pool Redis authority is not configured".into())
+            })?;
+            // The expected run_id is validated as hex when the configuration is loaded.
+            format!(
+                r#"local s=redis.call('INFO','server')
+local r=redis.call('INFO','replication')
+if not string.find(s,'run_id:{id}\r\n',1,true) or not string.find(r,'role:master\r\n',1,true) or not string.find(r,'master_replid:{replid}\r\n',1,true) then
+    return redis.error_reply('pool authority changed')
+end
+{CAS}"#
+            )
+        } else {
+            CAS.to_owned()
+        };
+        command.arg(script).arg(tx.checks.len() + indexes.len());
         for check in &tx.checks {
             command.arg(self.key(&check.key));
         }
@@ -349,4 +403,29 @@ impl Repository for RedisRepository {
             })
             .collect()
     }
+}
+
+fn pool_record(key: &Key) -> bool {
+    matches!(
+        key.as_str().split_once(':').map(|(kind, _)| kind),
+        Some(
+            "service-pool"
+                | "version-owner"
+                | "pool-operation"
+                | "management-operation"
+                | "pool-counter"
+                | "queue-request"
+                | "assignment"
+                | "waiter"
+                | "pool-session"
+                | "admission"
+                | "request-id"
+                | "pool-member"
+                | "binding-pool"
+                | "pool-roster"
+                | "scale-window"
+                | "harness-admission"
+                | "retired-runtime"
+        )
+    )
 }

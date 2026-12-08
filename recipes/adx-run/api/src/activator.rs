@@ -4,6 +4,7 @@ use crate::request::RequestContext;
 use crate::{Error, Result};
 use adx_agent_core::discovery::{ranked_endpoints, ActivatorEndpoint};
 use adx_agent_core::prewarm::GoldenRetirement;
+use adx_agent_core::service_pool::{PoolRoute, PoolScope, PoolTarget, PoolUpdate, PoolView};
 use adx_agent_core::{activator::*, transport, AgentBinding, Scope, TemplateVersion};
 use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
@@ -18,6 +19,43 @@ use std::{
 /// Product operations exposed by the Activator service client.
 #[async_trait]
 pub trait Control: Send + Sync {
+    async fn manage_pool(
+        &self,
+        _ctx: &RequestContext,
+        _request: &adx_agent_core::service_pool::PoolManagement,
+    ) -> Result<serde_json::Value> {
+        Err(Error::Unsupported("pool management unavailable".into()))
+    }
+    async fn forward_lease(
+        &self,
+        _ctx: &RequestContext,
+        _request: &adx_agent_core::service_pool::ForwardLease,
+    ) -> Result<()> {
+        Err(Error::Unsupported("pool forward lease unavailable".into()))
+    }
+    async fn pool_route(
+        &self,
+        _ctx: &RequestContext,
+        _route: &PoolRoute,
+    ) -> Result<Option<PoolTarget>> {
+        Ok(None)
+    }
+    async fn configure_pool(
+        &self,
+        _ctx: &RequestContext,
+        _update: &PoolUpdate,
+    ) -> Result<PoolView> {
+        Err(Error::Unsupported(
+            "service pool configuration unavailable".into(),
+        ))
+    }
+    async fn service_pool(
+        &self,
+        _ctx: &RequestContext,
+        _scope: &PoolScope,
+    ) -> Result<Option<PoolView>> {
+        Ok(None)
+    }
     async fn retire_golden(
         &self,
         _ctx: &RequestContext,
@@ -305,6 +343,45 @@ impl ActivatorClient {
 
 #[async_trait]
 impl Control for ActivatorClient {
+    async fn manage_pool(
+        &self,
+        ctx: &RequestContext,
+        request: &adx_agent_core::service_pool::PoolManagement,
+    ) -> Result<serde_json::Value> {
+        use adx_agent_core::service_pool::PoolAction;
+        let write = matches!(
+            request.action,
+            PoolAction::Scale { .. } | PoolAction::SessionChange { .. }
+        );
+        self.request(ctx, "pools/manage", request, write, None)
+            .await
+    }
+    async fn forward_lease(
+        &self,
+        ctx: &RequestContext,
+        request: &adx_agent_core::service_pool::ForwardLease,
+    ) -> Result<()> {
+        self.request(ctx, "pools/lease", request, true, None).await
+    }
+    async fn pool_route(
+        &self,
+        ctx: &RequestContext,
+        route: &PoolRoute,
+    ) -> Result<Option<PoolTarget>> {
+        self.request(ctx, "pools/admit", route, true, Some(&route.scope))
+            .await
+    }
+    async fn configure_pool(&self, ctx: &RequestContext, update: &PoolUpdate) -> Result<PoolView> {
+        self.request(ctx, "pools/configure", update, true, None)
+            .await
+    }
+    async fn service_pool(
+        &self,
+        ctx: &RequestContext,
+        scope: &PoolScope,
+    ) -> Result<Option<PoolView>> {
+        self.request(ctx, "pools/get", scope, false, None).await
+    }
     async fn retire_golden(&self, ctx: &RequestContext, request: &GoldenRetirement) -> Result<()> {
         self.request(ctx, "prewarm/retire", request, true, None)
             .await

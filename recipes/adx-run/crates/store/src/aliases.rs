@@ -8,7 +8,7 @@ use adx_agent_core::{
     SecondaryIntent, TemplateRef,
 };
 
-fn alias_key(tenant: &str, template: &str, alias: &str) -> Result<Key> {
+pub(crate) fn alias_key(tenant: &str, template: &str, alias: &str) -> Result<Key> {
     for value in [tenant, template, alias] {
         adx_agent_core::identifier(value, "alias scope").map_err(Error::Invalid)?;
     }
@@ -192,6 +192,17 @@ impl AgentState {
         config: &AliasConfig,
         expected: Option<&Revision>,
     ) -> Result<Revision> {
+        self.put_alias_with_authorization(config, expected, false)
+            .await
+    }
+
+    /// Ordinary callers may commit only while this alias has no enabled pool.
+    pub async fn put_alias_with_authorization(
+        &self,
+        config: &AliasConfig,
+        expected: Option<&Revision>,
+        pool_operator_authorized: bool,
+    ) -> Result<Revision> {
         config.validate().map_err(Error::Invalid)?;
         let key = alias_key(&config.tenant, &config.template, &config.alias)?;
         if let Some(record) = self.store.get(&key).await? {
@@ -211,20 +222,52 @@ impl AgentState {
                 ));
             }
         }
+        let scope = adx_agent_core::service_pool::PoolScope {
+            tenant: config.tenant.clone(),
+            template: config.template.clone(),
+            alias: config.alias.clone(),
+        };
+        let pool_key = super::pools::pool_key(&scope)?;
+        // None becomes an absence assertion in the same CAS as the alias write.
+        let pool_record = if pool_operator_authorized {
+            self.store.get(&pool_key).await?
+        } else {
+            None
+        };
+        if let Some(record) = &pool_record {
+            let pool: adx_agent_core::service_pool::PoolView = record.decode()?;
+            if !config
+                .versions
+                .iter()
+                .all(|v| pool.versions.contains(&v.version))
+            {
+                return Err(Error::Conflict(
+                    "register version ownership before changing pool weights".into(),
+                ));
+            }
+        }
         let value = put(&key, config)?;
         let revision = value.record.revision.clone();
         if !self
             .store
             .commit(&Transaction::new(
-                vec![Check {
-                    key,
-                    expected: expected.cloned(),
-                }],
+                vec![
+                    Check {
+                        key,
+                        expected: expected.cloned(),
+                    },
+                    Check {
+                        key: pool_key,
+                        expected: pool_record.map(|r| r.revision),
+                    },
+                ],
                 vec![value],
             )?)
             .await?
         {
-            return Err(Error::Conflict("alias revision changed".into()));
+            return Err(Error::Conflict(
+                "alias revision or pool state changed".into(),
+            ));
         }
         Ok(revision)
     }

@@ -24,7 +24,8 @@ pub mod service;
 pub use auth::{AuthError, IngressAuthenticator};
 pub use connector::DataPlaneL4Connector;
 pub use extension::{
-    IngressExtension, PrepareOutcome, PreserveApplicationData, ResponseHeaderMutations,
+    ForwardLifetime, IngressExtension, PrepareOutcome, PreserveApplicationData,
+    ResponseHeaderMutations,
 };
 pub use http_pool::{BackendHttpPool, BackendHttpPoolConfig, BackendHttpPoolKey};
 pub use listener::{ListenerConfig, ListenerRoute};

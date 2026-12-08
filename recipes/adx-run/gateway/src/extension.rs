@@ -65,6 +65,15 @@ impl AgentExtension {
             H_TARGET_PORT,
             H_ACCESS_KIND,
             "x-adx-binding-urn",
+            "x-adx-pool-operator",
+            "x-adx-tenant",
+            "x-adx-template",
+            "x-adx-pool",
+            "x-adx-session-id",
+            "x-adx-runtime-id",
+            "x-adx-admission-id",
+            "x-adx-version",
+            "x-adx-admission-capability",
         ] {
             request.headers_mut().remove(name);
         }
@@ -96,10 +105,19 @@ impl AgentExtension {
                 None,
             ));
         };
-        api.prepare_data(request, &tenant, access)
-            .await
-            .map_err(|error| agent_response::error_response(error, None))?;
+        let result = api.prepare_data(request, &tenant, access).await;
         let mut response_headers = ResponseHeaderMutations::default();
+        if let Some(id) = request
+            .extensions()
+            .get::<crate::agent_access::PoolRequestId>()
+        {
+            response_headers.set.insert("x-request-id", id.0.clone());
+        }
+        if let Err(error) = result {
+            let mut response = agent_response::error_response(error, None);
+            response.headers_mut().extend(response_headers.set);
+            return Err(response);
+        }
         if let Some(notice) = request.extensions().get::<BindingNotice>() {
             notice.apply(&mut response_headers.set);
             response_headers
@@ -116,6 +134,10 @@ impl AgentExtension {
 
 #[async_trait::async_trait]
 impl IngressExtension for AgentExtension {
+    fn allows_native_environment(&self, id: &str) -> bool {
+        !id.starts_with(adx_agent_core::service_pool::MEMBER_ENV_PREFIX)
+    }
+
     fn ready(&self) -> bool {
         self.api.as_ref().is_none_or(|api| api.ready())
     }

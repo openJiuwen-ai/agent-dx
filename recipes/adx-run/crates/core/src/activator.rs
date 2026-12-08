@@ -111,6 +111,9 @@ pub struct AliasRequest {
 pub struct AliasUpdate {
     pub config: crate::alias::AliasConfig,
     pub expected_revision: Option<String>,
+    /// Set by the trusted ingress after validating the operator header.
+    #[serde(default)]
+    pub pool_operator_authorized: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

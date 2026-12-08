@@ -10,9 +10,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+adx-observability = { path = "../../../crates/observability" }
 adx-error = { path = "../../../crates/error" }
 adx-core = { path = "../../../platform/crates/core" }
 base64 = "0.22"
+hmac = "0.12"
 sha2 = "0.10"
 hashlink = "0.12.2"
 uuid = { version = "1", features = ["v4"] }
