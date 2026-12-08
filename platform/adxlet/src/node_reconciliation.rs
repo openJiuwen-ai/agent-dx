@@ -161,7 +161,13 @@ pub async fn reconcile_node(
         let recovery = async {
             if let Some(basis) = basis {
                 match manager
-                    .compare_retained(basis, records, snapshots, retained, report_interval)
+                    .compare_retained(
+                        basis,
+                        records,
+                        snapshots,
+                        retained.artifacts.clone(),
+                        report_interval,
+                    )
                     .await
                     .map_err(status)?
                 {

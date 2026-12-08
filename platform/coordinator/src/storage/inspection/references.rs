@@ -92,6 +92,8 @@ impl References {
         let mut changed = Vec::new();
         for (key, (delta, candidate)) in changes {
             let previous = self.counts.get(&key).copied().unwrap_or_default();
+            // `old` comes from the entry replaced/removed in the same committed
+            // map, not the incoming event. Repeated publication stays balanced.
             let count = previous
                 .checked_add_signed(delta)
                 .expect("committed reference count balanced");

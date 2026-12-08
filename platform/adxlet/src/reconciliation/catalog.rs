@@ -1,24 +1,9 @@
 //! Validate the complete catalog before any cleanup, including its global references.
 use super::*;
 
-pub(crate) enum ReferenceInput {
-    Artifacts(Vec<adx_core::CheckpointArtifact>),
-    Published(Arc<crate::node_reconciliation::references::Published>),
-}
-impl From<Vec<adx_core::CheckpointArtifact>> for ReferenceInput {
-    fn from(value: Vec<adx_core::CheckpointArtifact>) -> Self {
-        Self::Artifacts(value)
-    }
-}
-impl From<Arc<crate::node_reconciliation::references::Published>> for ReferenceInput {
-    fn from(value: Arc<crate::node_reconciliation::references::Published>) -> Self {
-        Self::Published(value)
-    }
-}
-
 pub(super) struct Catalog {
     pub records: BTreeMap<String, EnvironmentRecord>,
-    pub retained: Vec<adx_core::CheckpointArtifact>,
+    pub retained: Arc<controller::CheckpointReferences>,
     pub references: Option<Arc<controller::CheckpointReferences>>,
 }
 impl Catalog {
@@ -26,17 +11,11 @@ impl Catalog {
         node_id: &str,
         records: Vec<EnvironmentRecord>,
         snapshots: Vec<Snapshot>,
-        retained_artifacts: Option<ReferenceInput>,
+        retained_artifacts: Option<controller::CheckpointReferences>,
     ) -> Result<Self> {
         let mut snapshot_ids = BTreeSet::new();
         let complete_references = retained_artifacts.is_some();
-        let (mut retained, mut keys) = match retained_artifacts {
-            Some(ReferenceInput::Artifacts(artifacts)) => {
-                (artifacts, controller::CheckpointReferences::new())
-            }
-            Some(ReferenceInput::Published(view)) => (vec![], view.keys.clone()),
-            None => (vec![], controller::CheckpointReferences::new()),
-        };
+        let mut retained = retained_artifacts.unwrap_or_default();
         for snapshot in snapshots {
             snapshot.validate()?;
             if snapshot.source_node_id != node_id
@@ -45,7 +24,13 @@ impl Catalog {
             {
                 return Err(Error::Conflict);
             }
-            retained.push(snapshot.artifact);
+            retained.insert(
+                (
+                    snapshot.artifact.storage.clone(),
+                    snapshot.artifact.location.clone(),
+                ),
+                snapshot.artifact,
+            );
         }
         let mut catalog = BTreeMap::new();
         let mut scalar = ResourceLedger::new(Resources::default());
@@ -64,9 +49,17 @@ impl Catalog {
             {
                 return Err(Error::Conflict);
             }
-            retained.extend(r.execution_artifacts.iter().cloned());
-            if let Some(source) = &r.snapshot_source {
-                retained.push(source.artifact.clone());
+            for artifact in r
+                .checkpoint
+                .iter()
+                .chain(r.snapshot_source.iter())
+                .map(|p| &p.artifact)
+                .chain(r.execution_artifacts.iter())
+            {
+                retained.insert(
+                    (artifact.storage.clone(), artifact.location.clone()),
+                    artifact.clone(),
+                );
             }
             if r.resources_held {
                 scalar.restore(&r.runtime.id, r.spec.resources)?;
@@ -76,19 +69,8 @@ impl Catalog {
         }
         // Only a complete global reference catalog proves that a shared point
         // is no longer needed by a different node or a recovery in progress.
-        let references = complete_references.then(|| {
-            for artifact in retained.iter().chain(catalog.values().flat_map(|record| {
-                record
-                    .checkpoint
-                    .iter()
-                    .chain(record.snapshot_source.iter())
-                    .map(|cp| &cp.artifact)
-                    .chain(record.execution_artifacts.iter())
-            })) {
-                keys.insert((artifact.storage.clone(), artifact.location.clone()));
-            }
-            Arc::new(keys)
-        });
+        let retained = Arc::new(retained);
+        let references = complete_references.then(|| retained.clone());
         Ok(Self {
             records: catalog,
             retained,
@@ -122,4 +104,36 @@ pub(super) fn validate_inventory(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_references_are_retained_even_without_local_records() {
+        let artifact = adx_core::CheckpointArtifact {
+            storage: "shared".into(),
+            scope: String::new(),
+            location: "other-node-checkpoint".into(),
+            size_bytes: 1,
+        };
+        let key = (artifact.storage.clone(), artifact.location.clone());
+        let catalog = Catalog::new(
+            "node",
+            vec![],
+            vec![],
+            Some([(key.clone(), artifact.clone())].into_iter().collect()),
+        )
+        .unwrap();
+        assert_eq!(catalog.retained.get(&key), Some(&artifact));
+        assert!(Arc::ptr_eq(
+            &catalog.retained,
+            catalog.references.as_ref().unwrap()
+        ));
+        assert!(Catalog::new("node", vec![], vec![], None)
+            .unwrap()
+            .references
+            .is_none());
+    }
 }

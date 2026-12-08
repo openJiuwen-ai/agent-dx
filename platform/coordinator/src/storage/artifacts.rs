@@ -102,28 +102,28 @@ impl Session {
         deleting_snapshot: Option<&str>,
     ) -> Result<ArtifactReferenceStatus> {
         let (env_version, environments) = self.environment_reference_count(artifact)?;
-        let guard = self.inspection.lock().await;
-        let inventory = guard
-            .as_ref()
-            .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
-        let ignored = deleting_snapshot
-            .and_then(|id| inventory.snapshots.get(id))
-            .filter(|s| {
-                s.collectable()
-                    && s.state != adx_core::snapshots::SnapshotState::Deleted
-                    && same_artifact(&s.artifact, artifact)
+        self.inspection
+            .read(|inventory| {
+                let ignored = deleting_snapshot
+                    .and_then(|id| inventory.snapshots.get(id))
+                    .filter(|s| {
+                        s.collectable()
+                            && s.state != adx_core::snapshots::SnapshotState::Deleted
+                            && same_artifact(&s.artifact, artifact)
+                    })
+                    .map_or(0, |_| 1);
+                let retained = inventory.references.count(artifact);
+                Ok(ArtifactReferenceStatus {
+                    version: format!(
+                        "{}/{}/{}",
+                        self.epoch,
+                        env_version,
+                        inventory.references.view().version
+                    ),
+                    referenced: environments > 0 || retained > ignored,
+                })
             })
-            .map_or(0, |_| 1);
-        let retained = inventory.references.count(artifact);
-        Ok(ArtifactReferenceStatus {
-            version: format!(
-                "{}/{}/{}",
-                self.epoch,
-                env_version,
-                inventory.references.view().version
-            ),
-            referenced: environments > 0 || retained > ignored,
-        })
+            .await
     }
 
     pub async fn execution_holds(&self) -> Result<Vec<ExecutionHold>> {
@@ -138,15 +138,14 @@ impl Session {
     pub async fn release_execution_holds(&self, node: &str, session: &str) -> Result<()> {
         if self
             .inspection
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|inventory| {
-                inventory
+            .read(|inventory| {
+                Ok(inventory
                     .holds_by_node
                     .get(node)
-                    .is_none_or(BTreeSet::is_empty)
+                    .is_none_or(BTreeSet::is_empty))
             })
+            .await
+            .unwrap_or(false)
         {
             return Ok(());
         }

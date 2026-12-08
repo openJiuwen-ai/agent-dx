@@ -1,10 +1,7 @@
 //! The active Coordinator's committed artifact inventory, fenced by transport identity.
 use super::*;
 use adx_core::snapshots::Snapshot;
-use std::{
-    ops::{Deref, DerefMut},
-    sync::atomic::AtomicBool,
-};
+use std::sync::atomic::AtomicBool;
 
 /// Readiness is independent of a writer waiting for Redis. The committed view
 /// itself remains protected by the original mutex and must never be read early.
@@ -12,18 +9,10 @@ use std::{
 pub(super) struct InspectionCache {
     value: Mutex<Option<InspectionInventory>>,
     ready: AtomicBool,
-    invalidations: AtomicU64,
     generation: AtomicU64,
     transport_generation: Arc<AtomicU64>,
     recovery: tokio::sync::RwLock<()>,
     writers: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
-}
-
-pub(super) struct InspectionGuard<'a> {
-    value: Option<tokio::sync::MutexGuard<'a, Option<InspectionInventory>>>,
-    invalidation: u64,
-    cache: &'a InspectionCache,
-    generation: u64,
 }
 
 impl InspectionCache {
@@ -35,24 +24,52 @@ impl InspectionCache {
         }
     }
 
-    pub(super) async fn lock(&self) -> InspectionGuard<'_> {
+    pub(super) fn invalidate(&self) {
+        self.ready.store(false, Ordering::Release);
+    }
+
+    pub(super) async fn read<T>(
+        &self,
+        read: impl FnOnce(&InspectionInventory) -> Result<T>,
+    ) -> Result<T> {
         let mut value = self.value.lock().await;
-        let generation = self.transport_generation.load(Ordering::Acquire);
-        if self.generation.load(Ordering::Acquire) != generation
-            || !self.ready.load(Ordering::Acquire)
-        {
+        if !self.is_ready() {
             let retired = value.take();
-            self.ready.store(false, Ordering::Release);
             drop(value);
             drop(retired);
-            value = self.value.lock().await;
+            return Err(Error::Unavailable(
+                "inspection inventory requires recovery".into(),
+            ));
         }
-        InspectionGuard {
-            value: Some(value),
-            invalidation: self.invalidations.load(Ordering::Acquire),
-            cache: self,
-            generation,
+        let result =
+            read(value.as_ref().ok_or_else(|| {
+                Error::Unavailable("inspection inventory requires recovery".into())
+            })?);
+        let ready = self.is_ready();
+        drop(value);
+        if ready {
+            result
+        } else {
+            Err(Error::Unavailable(
+                "inspection invalidated during read".into(),
+            ))
         }
+    }
+
+    async fn publish(&self, rebuilt: InspectionInventory, generation: u64) -> Result<()> {
+        let mut value = self.value.lock().await;
+        if generation != self.transport_generation.load(Ordering::Acquire) {
+            self.invalidate();
+            return Err(Error::Unavailable(
+                "inspection transport changed before publication".into(),
+            ));
+        }
+        let retired = value.replace(rebuilt);
+        self.generation.store(generation, Ordering::Release);
+        self.ready.store(true, Ordering::Release);
+        drop(value);
+        drop(retired);
+        Ok(())
     }
 
     pub(super) async fn begin(&self, key: String) -> InspectionWrite<'_> {
@@ -89,38 +106,6 @@ impl InspectionCache {
     }
 }
 
-impl Deref for InspectionGuard<'_> {
-    type Target = Option<InspectionInventory>;
-    fn deref(&self) -> &Self::Target {
-        self.value.as_deref().expect("inspection guard live")
-    }
-}
-
-impl DerefMut for InspectionGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.value.as_deref_mut().expect("inspection guard live")
-    }
-}
-
-impl Drop for InspectionGuard<'_> {
-    fn drop(&mut self) {
-        let mut value = self.value.take().expect("inspection guard live");
-        let retired = if self.generation != self.cache.transport_generation.load(Ordering::Acquire)
-            || self.invalidation != self.cache.invalidations.load(Ordering::Acquire)
-        {
-            value.take()
-        } else {
-            None
-        };
-        self.cache
-            .generation
-            .store(self.generation, Ordering::Release);
-        self.cache.ready.store(value.is_some(), Ordering::Release);
-        drop(value);
-        drop(retired);
-    }
-}
-
 /// A durable write waits only on its own Snapshot or node-hold bucket. Reads
 /// keep the last committed view; cancellation marks it unavailable for recovery.
 pub(super) struct InspectionWrite<'a> {
@@ -141,13 +126,19 @@ impl InspectionWrite<'_> {
         update: impl FnOnce(&mut InspectionInventory) -> R,
     ) {
         if applied {
-            let mut guard = self.cache.lock().await;
-            if self.generation == self.cache.transport_generation.load(Ordering::Acquire) {
-                if let Some(inventory) = guard.as_mut() {
+            let mut value = self.cache.value.lock().await;
+            if self.cache.is_ready()
+                && self.generation == self.cache.transport_generation.load(Ordering::Acquire)
+            {
+                if let Some(inventory) = value.as_mut() {
                     let retired = update(inventory);
-                    drop(guard);
+                    drop(value);
                     drop(retired);
+                } else {
+                    self.cache.invalidate();
                 }
+            } else {
+                self.cache.invalidate();
             }
         }
         self.completed = true;
@@ -156,8 +147,7 @@ impl InspectionWrite<'_> {
 impl Drop for InspectionWrite<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            self.cache.invalidations.fetch_add(1, Ordering::AcqRel);
-            self.cache.ready.store(false, Ordering::Release);
+            self.cache.invalidate();
         }
     }
 }
@@ -281,8 +271,7 @@ impl Session {
     pub async fn refresh_inspection_inventory(&self) -> Result<()> {
         let _recovery = self.inspection.recovery.write().await;
         let generation = self.transport_generation();
-        self.inspection.invalidations.fetch_add(1, Ordering::AcqRel);
-        self.inspection.ready.store(false, Ordering::Release);
+        self.inspection.invalidate();
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
         let mut command = redis::cmd("HGETALL");
@@ -310,37 +299,21 @@ impl Session {
         for (id, hold) in holds {
             drop(rebuilt.put_hold(id, hold));
         }
-        if generation != self.inspection.transport_generation.load(Ordering::Acquire) {
-            return Err(Error::Unavailable(
-                "inspection transport changed during recovery".into(),
-            ));
-        }
-        let retired = {
-            let mut inventory = self.inspection.lock().await;
-            if inventory.generation != generation || generation != self.transport_generation() {
-                return Err(Error::Unavailable(
-                    "inspection transport changed before publication".into(),
-                ));
-            }
-            inventory.replace(rebuilt)
-        };
-        drop(retired);
-        Ok(())
+        self.inspection.publish(rebuilt, generation).await
     }
 
     pub async fn inspection_inventory(
         &self,
     ) -> Result<(Vec<Snapshot>, Vec<artifacts::ExecutionHold>)> {
-        let (snapshots, holds) = {
-            let guard = self.inspection.lock().await;
-            let inventory = guard.as_ref().ok_or_else(|| {
-                Error::Unavailable("inspection inventory requires recovery".into())
-            })?;
-            (
-                inventory.snapshots.values().cloned().collect::<Vec<_>>(),
-                inventory.holds.values().cloned().collect::<Vec<_>>(),
-            )
-        };
+        let (snapshots, holds) = self
+            .inspection
+            .read(|inventory| {
+                Ok((
+                    inventory.snapshots.values().cloned().collect::<Vec<_>>(),
+                    inventory.holds.values().cloned().collect::<Vec<_>>(),
+                ))
+            })
+            .await?;
         Ok((
             snapshots.iter().map(|s| s.as_ref().clone()).collect(),
             holds.iter().map(|h| h.as_ref().clone()).collect(),
@@ -359,14 +332,14 @@ impl Session {
     ) -> Result<bool> {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
-        let inventory = self.inspection.lock().await;
-        let inventory = inventory
-            .as_ref()
-            .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
-        Ok(inventory
-            .snapshot_owners
-            .get(&references::identity(artifact))
-            .is_some_and(|ids| !ids.is_empty()))
+        self.inspection
+            .read(|inventory| {
+                Ok(inventory
+                    .snapshot_owners
+                    .get(&references::identity(artifact))
+                    .is_some_and(|ids| !ids.is_empty()))
+            })
+            .await
     }
 
     /// Capture both sources while the inventory publication is stable. Lock
@@ -375,47 +348,41 @@ impl Session {
         &self,
         since: Option<(u64, u64)>,
     ) -> Result<SharedReferences> {
-        let guard = self.inspection.lock().await;
-        let inventory = guard
-            .as_ref()
-            .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
-        let (environments, env_changes) = self.environment_references(since.map(|s| s.0))?;
-        let changes = env_changes
-            .zip(since.and_then(|s| inventory.references.changes_since(s.1)))
-            .map(|(mut a, b)| {
-                a.extend(b);
-                a
-            });
-        Ok(SharedReferences {
-            environments,
-            inventory: inventory.references.view(),
-            changes,
-        })
-    }
-
-    pub(crate) async fn node_inspection_inventory(
-        &self,
-        node_id: &str,
-    ) -> Result<Vec<Arc<Snapshot>>> {
-        Ok(self.node_snapshot_view(node_id).await?.0)
+        self.inspection
+            .read(|inventory| {
+                let (environments, env_changes) =
+                    self.environment_references(since.map(|s| s.0))?;
+                let changes = env_changes
+                    .zip(since.and_then(|s| inventory.references.changes_since(s.1)))
+                    .map(|(mut a, b)| {
+                        a.extend(b);
+                        a
+                    });
+                Ok(SharedReferences {
+                    environments,
+                    inventory: inventory.references.view(),
+                    changes,
+                })
+            })
+            .await
     }
 
     pub(crate) async fn node_snapshot_view(
         &self,
         node_id: &str,
     ) -> Result<(Vec<Arc<Snapshot>>, u64)> {
-        let inventory = self.inspection.lock().await;
-        let inventory = inventory
-            .as_ref()
-            .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
-        Ok((
-            inventory.node_snapshots(node_id),
-            inventory
-                .source_versions
-                .get(node_id)
-                .copied()
-                .unwrap_or_default(),
-        ))
+        self.inspection
+            .read(|inventory| {
+                Ok((
+                    inventory.node_snapshots(node_id),
+                    inventory
+                        .source_versions
+                        .get(node_id)
+                        .copied()
+                        .unwrap_or_default(),
+                ))
+            })
+            .await
     }
 }
 
@@ -426,20 +393,28 @@ mod tests {
     #[tokio::test]
     async fn transport_replacement_fences_an_in_flight_inventory_writer() {
         let cache = InspectionCache::default();
-        *cache.lock().await = Some(InspectionInventory::default());
-        assert!(cache.is_ready());
-        let mut writer = cache.lock().await;
-        let committed = writer.take();
+        cache
+            .publish(InspectionInventory::default(), 0)
+            .await
+            .unwrap();
+        let mut writer = cache.begin("snapshot:old".into()).await;
+        writer.begin_write();
         cache.transport_generation.fetch_add(1, Ordering::AcqRel);
-        assert!(!cache.is_ready(), "readiness must not wait for the writer");
-        *writer = committed;
-        drop(writer);
         assert!(!cache.is_ready());
-        assert!(
-            cache.lock().await.is_none(),
-            "old writer restored a stale view"
-        );
-        *cache.lock().await = Some(InspectionInventory::default());
+        // Even a freshly published view cannot accept a previous transport's result.
+        cache
+            .publish(InspectionInventory::default(), 1)
+            .await
+            .unwrap();
+        writer
+            .finish(true, |_| panic!("old writer applied to a replacement view"))
+            .await;
+        assert!(!cache.is_ready());
+        assert!(cache.read(|_| Ok(())).await.is_err());
+        cache
+            .publish(InspectionInventory::default(), 1)
+            .await
+            .unwrap();
         assert!(cache.is_ready());
     }
 
@@ -489,7 +464,7 @@ mod tests {
         ));
         session.refresh_inspection_inventory().await.unwrap();
         assert!(!session.snapshot_artifact_owned(&artifact).await.unwrap());
-        *session.inspection.lock().await = None;
+        session.inspection.invalidate();
         assert!(matches!(
             session.snapshot_artifact_owned(&artifact).await,
             Err(Error::Unavailable(_))
@@ -590,14 +565,17 @@ mod tests {
     async fn readiness_does_not_wait_for_a_writer_and_cancelled_writes_require_recovery() {
         let cache = Arc::new(InspectionCache::default());
         assert!(!cache.is_ready());
-        *cache.lock().await = Some(InspectionInventory::default());
+        cache
+            .publish(InspectionInventory::default(), 0)
+            .await
+            .unwrap();
         assert!(cache.is_ready());
         let (entered, waiting) = tokio::sync::oneshot::channel();
         let writer = tokio::spawn({
             let cache = cache.clone();
             async move {
-                let mut guard = cache.lock().await;
-                let _committed = guard.take();
+                let mut write = cache.begin("snapshot:pending".into()).await;
+                write.begin_write();
                 entered.send(()).unwrap();
                 std::future::pending::<()>().await;
             }
@@ -613,7 +591,10 @@ mod tests {
             !cache.is_ready(),
             "a cancelled write must force authoritative recovery"
         );
-        *cache.lock().await = Some(InspectionInventory::default());
+        cache
+            .publish(InspectionInventory::default(), 0)
+            .await
+            .unwrap();
         assert!(cache.is_ready());
     }
 }

@@ -1,3 +1,6 @@
+#[path = "common/inspection.rs"]
+mod inspection;
+use inspection::inspect as receive_inspection;
 mod common;
 
 use adx_coordinator::{rpc::CoordinatorRpc, Placement};
@@ -62,19 +65,25 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
     rpc.register_node(node_request(report.clone()))
         .await
         .unwrap();
-    rpc.inspect_node(node_request(pb::InspectNodeRequest {
-        node_id: "node".into(),
-        session_id: "boot".into(),
-        ..Default::default()
-    }))
-    .await
-    .unwrap();
-    for _ in 0..3 {
+    receive_inspection(
         rpc.inspect_node(node_request(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "boot".into(),
             ..Default::default()
         }))
+        .await,
+    )
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        receive_inspection(
+            rpc.inspect_node(node_request(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot".into(),
+                ..Default::default()
+            }))
+            .await,
+        )
         .await
         .unwrap();
     }
@@ -83,14 +92,16 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
         exporter.get_finished_spans().unwrap().is_empty(),
         "normal node inspection must stay silent"
     );
-    assert!(rpc
-        .inspect_node(node_request(pb::InspectNodeRequest {
+    assert!(receive_inspection(
+        rpc.inspect_node(node_request(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: "stale".into(),
             ..Default::default()
         }))
         .await
-        .is_err());
+    )
+    .await
+    .is_err());
     let mut diagnostic = node_request(pb::InspectNodeRequest {
         node_id: "node".into(),
         session_id: "boot".into(),
@@ -102,7 +113,9 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
             .parse()
             .unwrap(),
     );
-    rpc.inspect_node(diagnostic).await.unwrap();
+    receive_inspection(rpc.inspect_node(diagnostic).await)
+        .await
+        .unwrap();
     report.reconciling = false;
     report.accepting_allocations = true;
     for sequence in 2..=4 {

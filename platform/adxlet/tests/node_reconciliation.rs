@@ -771,8 +771,7 @@ fn inspection_pages(epoch: u64) -> Vec<adx_protocol::control::InspectNodeRespons
         .enumerate()
         .map(|(i, chunk)| pb::InspectNodeResponse {
             coordinator_epoch: epoch,
-            transfer_id: "chunked-test".into(),
-            page: i as u32,
+            chunk_index: i as u32,
             reference_chunk: chunk,
             references_version: format!("{epoch}/10/11"),
             references_reset: true,
@@ -827,7 +826,7 @@ async fn slow_reference_continuation_keeps_heartbeats_and_does_not_apply_a_parti
 
 #[tokio::test]
 async fn interrupted_or_changed_epoch_reference_chunks_never_authorize_cleanup() {
-    for epoch_change in [false, true] {
+    for failure in ["order", "epoch", "eof"] {
         let runtime = Arc::new(Runtime::default());
         runtime
             .actual
@@ -837,10 +836,10 @@ async fn interrupted_or_changed_epoch_reference_chunks_never_authorize_cleanup()
         let node = authority::manager(runtime.clone());
         let mut fixture = authority::Fixture::new().await;
         let mut pages = inspection_pages(0);
-        if epoch_change {
-            pages[1].coordinator_epoch = 1;
-        } else {
-            pages[1].page = 2;
+        match failure {
+            "epoch" => pages[1].coordinator_epoch = 1,
+            "order" => pages[1].chunk_index = 2,
+            _ => pages.truncate(1),
         }
         *fixture.authority.inspection_pages.lock().unwrap() = pages;
         assert!(fixture.cycle(&node).await.is_err());
@@ -850,7 +849,7 @@ async fn interrupted_or_changed_epoch_reference_chunks_never_authorize_cleanup()
         fixture
             .authority
             .epoch
-            .store(u64::from(epoch_change), Ordering::SeqCst);
+            .store(u64::from(failure == "epoch"), Ordering::SeqCst);
         fixture.cycle(&node).await.unwrap();
         assert!(
             fixture
@@ -890,4 +889,70 @@ async fn journal_assignment_queries_reuse_the_completed_global_reference_version
     let queries = fixture.authority.inspections.lock().unwrap();
     assert!(queries[0].references_version.is_empty());
     assert_eq!(queries[1].references_version, "0/1/1");
+}
+
+#[tokio::test]
+async fn journal_assignment_deadline_bounds_a_stream_that_keeps_making_progress() {
+    use adxlet::StateSink;
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    let sink = adxlet::rpc::CoordinatorStateSink::with_rpc_channel(
+        fixture.channel.clone(),
+        Duration::from_millis(500),
+    )
+    .unwrap()
+    .with_session("test-session".into());
+    let record: adx_core::EnvironmentRecord = serde_json::from_value(serde_json::json!({
+        "spec":creating_spec(), "assignment":{"environment_id":"creating","node_id":"n","shard_id":0,"generation":1,"devices":[]},
+        "runtime":{"id":"creating-1","ip":"10.0.0.2"}, "state":"Running", "revision":1, "resources_held":true,
+        "restart_attempts":0,"restart_pending":false,"execution_artifacts":[]
+    })).unwrap();
+    *fixture.authority.inspection_pages.lock().unwrap() = (0..40)
+        .map(|index| adx_protocol::control::InspectNodeResponse {
+            chunk_index: index,
+            references_version: "0/2/2".into(),
+            references_reset: true,
+            complete: index == 39,
+            ..Default::default()
+        })
+        .collect();
+    fixture
+        .authority
+        .inspection_delay_ms
+        .store(50, Ordering::SeqCst);
+    fixture
+        .authority
+        .inspection_chunks_sent
+        .store(0, Ordering::SeqCst);
+    let result = tokio::time::timeout(Duration::from_secs(2), sink.has_current_assignment(&record))
+        .await
+        .expect("the lookup must keep its total deadline");
+    assert!(matches!(result, Err(Error::Unavailable(_))));
+    assert!(
+        fixture
+            .authority
+            .inspection_chunks_sent
+            .load(Ordering::SeqCst)
+            >= 2,
+        "the timeout must cover a progressing stream, rather than a stalled first message"
+    );
+    fixture
+        .authority
+        .inspection_delay_ms
+        .store(0, Ordering::SeqCst);
+    fixture.authority.inspection_pages.lock().unwrap().clear();
+    assert!(!sink.has_current_assignment(&record).await.unwrap());
+    assert!(
+        fixture
+            .authority
+            .inspections
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .references_version
+            .is_empty(),
+        "a timed-out stream must not publish its reference version"
+    );
 }

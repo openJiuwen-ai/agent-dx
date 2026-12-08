@@ -199,14 +199,20 @@ impl Adxlet {
         }
         let Catalog {
             records: catalog,
-            mut retained,
+            retained: artifacts,
             references,
         } = Catalog::new(
             &self.node_id,
             records,
             snapshots,
-            retained_artifacts.map(Into::into),
+            retained_artifacts.map(|items| {
+                items
+                    .into_iter()
+                    .map(|a| ((a.storage.clone(), a.location.clone()), a))
+                    .collect()
+            }),
         )?;
+        let mut retained: Vec<_> = artifacts.values().cloned().collect();
         let pending = match journal {
             Some(journal) => {
                 journal

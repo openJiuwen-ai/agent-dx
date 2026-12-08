@@ -2444,10 +2444,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         .map_err(|_| Status::internal("forwarded creation task failed"))?
     }
 
+    type InspectNodeStream = inspection_sync::Stream;
+
     async fn inspect_node(
         &self,
         request: Request<pb::InspectNodeRequest>,
-    ) -> std::result::Result<Response<pb::InspectNodeResponse>, Status> {
+    ) -> std::result::Result<Response<Self::InspectNodeStream>, Status> {
         let trace = request
             .metadata()
             .contains_key("traceparent")
@@ -2472,210 +2474,102 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 ));
             }
             let session = state.session.clone();
-            let recovery_generation = state.recovery_generation;
+            let recovery = state.recovery_generation;
             let lifecycle = state.lifecycle.clone();
             let channel = live.create_channel.clone();
-            let transport_generation = session.transport_generation();
+            let transport = session.transport_generation();
             drop(state);
-            let (cached_snapshots, snapshot_version) = if r.transfer_id.is_empty() {
-                session
-                    .node_snapshot_view(&r.node_id)
-                    .await
-                    .map_err(status)?
-            } else {
-                (Vec::new(), 0)
-            };
-            let state = self.0.state.lock().await;
-            state.healthy().map_err(status)?;
-            let live = state.live.get(&r.node_id).ok_or_else(|| {
-                Status::failed_precondition("node session changed during inspection")
-            })?;
-            if state.session.epoch() != session.epoch()
-                || state.recovery_generation != recovery_generation
-                || !Arc::ptr_eq(&state.lifecycle, &lifecycle)
-                || !Arc::ptr_eq(&live.create_channel, &channel)
-                || session.transport_generation() != transport_generation
-                || live.session != r.session_id
-                || live.expired
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-            {
-                return Err(Status::failed_precondition(
-                    "node session changed during inspection",
-                ));
-            }
-            let coordinator_epoch = session.epoch();
-            drop(state);
-            let node_records = if r.transfer_id.is_empty() {
-                Some(lifecycle.environments.node_records(&r.node_id))
-            } else {
-                None
-            };
-            let transfer = if let Some(node_records) = node_records {
-                if r.page != 0 {
-                    return Err(Status::invalid_argument(
-                        "first inspection page must be zero",
-                    ));
-                }
-                let since =
-                    inspection_sync::parse_version(&r.references_version, coordinator_epoch);
-                let shared = session
-                    .inspection_reference_views(since)
-                    .await
-                    .map_err(status)?;
-                let env_refs = shared.environments;
-                let inventory_refs = shared.inventory;
-                let changes = shared.changes;
-                let references_version = inspection_sync::version(
-                    coordinator_epoch,
-                    env_refs.version,
-                    inventory_refs.version,
-                );
-                let reset = changes.is_none();
-                let key = (
-                    references_version.clone(),
-                    if reset {
-                        String::new()
-                    } else {
-                        r.references_version.clone()
-                    },
-                );
-                let inner = self.0.clone();
-                let session_id = r.session_id.clone();
-                let lifecycle = lifecycle.clone();
-                let channel = channel.clone();
-                tokio::task::spawn_blocking(move || -> Result<Arc<inspection_sync::Transfer>> {
-                    use prost::Message;
-                    let references = inner.inspection_sync.references(key, || {
-                        inspection_sync::encode_references(&env_refs, &inventory_refs, changes)
-                    });
-                    let records = node_records
-                        .records
-                        .iter()
-                        .filter(|i| requires_node_reconciliation(i))
-                        .map(|stored| stored.as_ref().try_into())
-                        .collect::<Result<Vec<_>>>()?;
-                    let snapshots = cached_snapshots
-                        .into_iter()
-                        .map(|s| s.as_ref().clone().try_into())
-                        .collect::<Result<Vec<_>>>()?;
-                    let catalog = pb::NodeInspectionRecords { records, snapshots };
-                    let encoded_catalog = if catalog.encoded_len() > inspection_sync::CHUNK_BYTES {
-                        catalog.encode_to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    Ok(Arc::new(inspection_sync::Transfer {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        last_access: std::sync::Mutex::new(tokio::time::Instant::now()),
-                        epoch: coordinator_epoch,
-                        session_id,
-                        recovery: recovery_generation,
-                        transport: transport_generation,
-                        channel,
-                        lifecycle,
-                        owners: node_records.records,
-                        node_version: node_records.version,
-                        snapshot_version,
-                        references_version,
-                        reset,
-                        references,
-                        catalog,
-                        encoded_catalog,
-                    }))
-                })
+            let (snapshots, snapshot_version) = session
+                .node_snapshot_view(&r.node_id)
                 .await
-                .map_err(|_| Status::internal("node inspection response task failed"))?
-                .map_err(status)?
-            } else {
-                self.0
-                    .inspection_sync
-                    .transfer(&r.node_id, &r.transfer_id)
-                    .ok_or_else(|| Status::aborted("inspection transfer expired; restart"))?
-            };
-            let response = transfer.response(r.page).map_err(status)?;
-            let validate = transfer.clone();
-            let node_id = r.node_id.clone();
-            let validated_version = tokio::task::spawn_blocking(move || {
-                validate.lifecycle.environments.revalidated_node_version(
-                    &node_id,
-                    &validate.node_version,
-                    &validate.owners,
-                )
+                .map_err(status)?;
+            let node = lifecycle.environments.node_records(&r.node_id);
+            let shared = session
+                .inspection_reference_views(inspection_sync::parse_version(
+                    &r.references_version,
+                    session.epoch(),
+                ))
+                .await
+                .map_err(status)?;
+            let references_version = inspection_sync::version(
+                session.epoch(),
+                shared.environments.version,
+                shared.inventory.version,
+            );
+            let reset = shared.changes.is_none();
+            let key = (
+                references_version.clone(),
+                if reset {
+                    String::new()
+                } else {
+                    r.references_version.clone()
+                },
+            );
+            let inner = self.0.clone();
+            let view = tokio::task::spawn_blocking(move || -> Result<_> {
+                use prost::Message;
+                let references = inner.inspection_sync.references(key, || {
+                    inspection_sync::encode_references(
+                        &shared.environments,
+                        &shared.inventory,
+                        shared.changes,
+                    )
+                });
+                let records = node
+                    .records
+                    .iter()
+                    .filter(|i| requires_node_reconciliation(i))
+                    .map(|s| s.as_ref().try_into())
+                    .collect::<Result<Vec<_>>>()?;
+                let snapshots = snapshots
+                    .into_iter()
+                    .map(|s| s.as_ref().clone().try_into())
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(inspection_sync::View {
+                    epoch: session.epoch(),
+                    recovery,
+                    transport,
+                    channel,
+                    lifecycle,
+                    owners: node.records,
+                    node_version: node.version,
+                    snapshot_version,
+                    references_version,
+                    reset,
+                    references,
+                    catalog: pb::NodeInspectionRecords { records, snapshots }.encode_to_vec(),
+                }))
             })
             .await
-            .map_err(|_| Status::internal("inspection ownership validation failed"))?
-            .ok_or_else(|| {
-                Status::failed_precondition("node environments changed during inspection")
-            })?;
-            let mut state = self.0.state.lock().await;
-            state.healthy().map_err(status)?;
-            let live = state.live.get(&r.node_id).ok_or_else(|| {
-                Status::failed_precondition("node session changed during inspection")
-            })?;
-            if state.session.epoch() != session.epoch()
-                || state.recovery_generation != recovery_generation
-                || !Arc::ptr_eq(&state.lifecycle, &lifecycle)
-                || !Arc::ptr_eq(&live.create_channel, &channel)
-                || session.transport_generation() != transport_generation
-                || live.session != r.session_id
-                || live.expired
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-            {
-                return Err(Status::failed_precondition(
-                    "node session changed during inspection",
-                ));
-            }
-            if transfer.epoch != session.epoch()
-                || transfer.session_id != r.session_id
-                || transfer.recovery != recovery_generation
-                || transfer.transport != transport_generation
-                || !Arc::ptr_eq(&transfer.lifecycle, &lifecycle)
-                || !Arc::ptr_eq(&transfer.channel, &channel)
-                || !lifecycle
-                    .environments
-                    .node_is_current(&r.node_id, &validated_version)
-                || !session.publication_ready()
-                || !session.inspection_ready().await
-            {
-                return Err(Status::failed_precondition(
-                    "node environments changed during inspection",
-                ));
-            }
-            if response.complete {
-                state
-                    .live
-                    .get_mut(&r.node_id)
-                    .ok_or_else(|| Status::unavailable("node heartbeat state disappeared"))?
-                    .inspected = true;
-                state.observe_live(&r.node_id);
-            }
-            drop(state);
-            if !response.complete {
-                self.0.inspection_sync.publish(r.node_id.clone(), transfer);
-                if r.page == 0 {
-                    let owner = Arc::downgrade(&self.0);
-                    let node = r.node_id;
-                    let id = response.transfer_id.clone();
-                    tokio::spawn(async move {
-                        let mut remaining = Duration::from_secs(60);
-                        loop {
-                            tokio::time::sleep(remaining).await;
-                            let Some(owner) = owner.upgrade() else {
-                                break;
-                            };
-                            let Some(next) = owner.inspection_sync.expire_idle(&node, &id) else {
-                                break;
-                            };
-                            remaining = next;
-                        }
-                    });
-                }
-            } else {
-                self.0
-                    .inspection_sync
-                    .forget(&r.node_id, &response.transfer_id);
-            }
-            Ok(Response::new(response))
+            .map_err(|_| Status::internal("node inspection response task failed"))?
+            .map_err(status)?;
+            let first = view.response(0).map_err(status)?;
+            self.authorize_inspection(&r, &view, first.complete).await?;
+            let next = (!first.complete).then_some(1_u32);
+            let rest = futures_util::stream::try_unfold(
+                (self.clone(), r, view, next),
+                |(service, r, view, next)| async move {
+                    let Some(index) = next else {
+                        return Ok(None);
+                    };
+                    let frame = view.response(index).map_err(status)?;
+                    service
+                        .authorize_inspection(&r, &view, frame.complete)
+                        .await?;
+                    let next = if frame.complete {
+                        None
+                    } else {
+                        Some(index.checked_add(1).ok_or_else(|| {
+                            Status::resource_exhausted("inspection chunk index exhausted")
+                        })?)
+                    };
+                    Ok(Some((frame, (service, r, view, next))))
+                },
+            );
+            use futures_util::StreamExt;
+            let stream: Self::InspectNodeStream =
+                Box::pin(futures_util::stream::once(async { Ok(first) }).chain(rest));
+            Ok(Response::new(stream))
         };
         if let Some(trace) = trace {
             trace.run_result(observation).await

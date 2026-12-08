@@ -1,5 +1,7 @@
 //! Real Redis and gRPC; runtime memory and object storage are controlled fixtures.
-use prost::Message;
+#[path = "common/inspection.rs"]
+mod inspection;
+use inspection::inspect as receive_inspection;
 mod common;
 #[path = "common/mounts.rs"]
 mod mounts;
@@ -500,15 +502,18 @@ async fn register(address: &str, worker: &mut Worker) {
         channel(address, Principal::Node(worker.report.node_id.clone())).await,
     );
     client.register_node(worker.report.clone()).await.unwrap();
-    let catalog = client
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: worker.report.node_id.clone(),
-            session_id: worker.report.session_id.clone(),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let catalog = receive_inspection(
+        client
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: worker.report.node_id.clone(),
+                session_id: worker.report.session_id.clone(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     worker
         .manager
         .reconcile(
@@ -1435,15 +1440,18 @@ async fn definite_local_capacity_rejection_restores_same_state_on_another_node()
         .register_node(rig.source.report.clone())
         .await
         .unwrap();
-    let catalog = client
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "a".into(),
-            session_id: rig.source.report.session_id.clone(),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let catalog = receive_inspection(
+        client
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "a".into(),
+                session_id: rig.source.report.session_id.clone(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     rig.source
         .manager
         .reconcile_retained(
@@ -1459,8 +1467,8 @@ async fn definite_local_capacity_rejection_restores_same_state_on_another_node()
                 .map(TryInto::try_into)
                 .collect::<Result<Vec<_>>>()
                 .unwrap(),
-            pb::ArtifactReferenceDelta::decode(catalog.reference_chunk.as_slice())
-                .unwrap()
+            catalog
+                .delta
                 .upsert
                 .into_iter()
                 .map(adx_core::CheckpointArtifact::try_from)

@@ -1170,7 +1170,7 @@ impl StateSink for CoordinatorStateSink {
             .read()
             .expect("shared state lock poisoned")
             .clone();
-        let mut query = pb::InspectNodeRequest {
+        let query = pb::InspectNodeRequest {
             node_id: record.assignment.node_id.clone(),
             session_id: self.session_id.clone(),
             references_version: self
@@ -1178,35 +1178,21 @@ impl StateSink for CoordinatorStateSink {
                 .lock()
                 .map_err(|_| Error::Unavailable("inspection version poisoned".into()))?
                 .clone(),
-            ..Default::default()
         };
-        let mut assembly = adx_protocol::inspection::Assembly::default();
-        let catalog = loop {
-            let mut request = Request::new(query.clone());
-            adx_observability::trace::inject_metadata(request.metadata_mut());
-            request.set_timeout(self.timeout);
-            let page = tokio::time::timeout(self.timeout, client.inspect_node(request))
-                .await
-                .map_err(|_| Error::Unavailable("assignment lookup RPC timed out".into()))?
-                .map_err(dependency_status)?
-                .into_inner();
-            query.transfer_id = page.transfer_id.clone();
-            query.page = page
-                .page
-                .checked_add(1)
-                .ok_or_else(|| Error::Unavailable("inspection page overflow".into()))?;
-            if let Some(complete) = assembly.push(page)? {
-                // Assignment checks consume only the node directory, but retain
-                // the fully received global version to avoid replaying it for
-                // every journal entry. Partial transfers never update this token.
-                *self
-                    .inspection_version
-                    .lock()
-                    .map_err(|_| Error::Unavailable("inspection version poisoned".into()))? =
-                    complete.version;
-                break complete.catalog;
-            }
-        };
+        let mut request = Request::new(query);
+        adx_observability::trace::inject_metadata(request.metadata_mut());
+        let catalog = tokio::time::timeout(
+            self.timeout,
+            crate::node_reconciliation::references::fetch(&mut client, request, self.timeout),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("assignment lookup RPC timed out".into()))?
+        .map_err(dependency_status)?;
+        *self
+            .inspection_version
+            .lock()
+            .map_err(|_| Error::Unavailable("inspection version poisoned".into()))? =
+            catalog.references_version;
         for current in catalog.records {
             let current: EnvironmentRecord = current.try_into()?;
             if current.assignment == record.assignment {

@@ -47,6 +47,64 @@ fn cross_node_and_hold_references_never_produce_a_false_zero() {
 }
 
 #[test]
+fn local_references_protect_deletion_without_entering_the_global_wire_view() {
+    let mut index = References::default();
+    let mut local = artifact(1);
+    local.storage = "local".into();
+    let before = index.view();
+    index.replace([], [local.clone()]);
+    assert_eq!(index.count(&local), 1);
+    assert!(std::sync::Arc::ptr_eq(&before, &index.view()));
+    assert!(!index.view().artifacts.contains_key(&identity(&local)));
+    index.replace([local.clone()], []);
+    assert_eq!(index.count(&local), 0);
+}
+
+#[test]
+fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
+    use super::*;
+    let spec = serde_json::from_value(serde_json::json!({
+        "id":"source", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
+        "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+    }))
+    .unwrap();
+    let mut inventory = InspectionInventory::default();
+    let mut snapshot = Snapshot::new(
+        "snapshot".into(),
+        vec![],
+        spec,
+        "node".into(),
+        "source-1".into(),
+        artifact(1),
+    )
+    .unwrap();
+    drop(inventory.put_snapshot(snapshot.clone()));
+    drop(inventory.put_snapshot(snapshot.clone()));
+    assert_eq!(inventory.references.count(&artifact(1)), 1);
+    snapshot.state = adx_core::snapshots::SnapshotState::Deleted;
+    snapshot.revision += 1;
+    drop(inventory.put_snapshot(snapshot.clone()));
+    drop(inventory.put_snapshot(snapshot));
+    assert_eq!(inventory.references.count(&artifact(1)), 0);
+    let hold = artifacts::ExecutionHold {
+        assignment: Assignment {
+            node_id: "node".into(),
+            environment_id: "source".into(),
+            generation: 1,
+            shard_id: 0,
+            devices: vec![],
+        },
+        artifacts: vec![artifact(1), artifact(1)],
+    };
+    drop(inventory.put_hold("hold".into(), hold.clone()));
+    drop(inventory.put_hold("hold".into(), hold));
+    assert_eq!(inventory.references.count(&artifact(1)), 2);
+    drop(inventory.release_holds("node"));
+    drop(inventory.release_holds("node"));
+    assert_eq!(inventory.references.count(&artifact(1)), 0);
+}
+
+#[test]
 fn history_gap_requires_full_sync_and_aliases_keep_existing_identity() {
     let mut index = References::default();
     let a = artifact(1);
@@ -188,17 +246,20 @@ fn hundred_thousand_snapshots_and_holds_read_only_the_source_node() {
 async fn independent_writes_and_reads_do_not_wait_for_a_slow_snapshot_transaction() {
     use super::*;
     let cache = InspectionCache::default();
-    *cache.lock().await = Some(InspectionInventory::default());
+    cache
+        .publish(InspectionInventory::default(), 0)
+        .await
+        .unwrap();
     let mut slow = cache.begin("snapshot:slow".into()).await;
     slow.begin_write();
     let other = cache.begin("snapshot:other".into()).await;
     other.finish(true, |_| {}).await;
-    assert!(cache.lock().await.is_some());
+    assert!(cache.read(|_| Ok(())).await.is_ok());
     assert!(cache.is_ready());
     drop(slow); // cancelled after an ambiguous durable write
     assert!(!cache.is_ready());
     assert!(
-        cache.lock().await.is_none(),
+        cache.read(|_| Ok(())).await.is_err(),
         "unknown is never zero references"
     );
 }

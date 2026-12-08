@@ -414,14 +414,17 @@ impl Rig {
             reconciling: true,
         };
         coordinator.register_node(register.clone()).await.unwrap();
-        coordinator
-            .inspect_node(pb::InspectNodeRequest {
-                node_id: id.into(),
-                session_id: format!("boot-{id}"),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+        receive_inspection(
+            coordinator
+                .inspect_node(pb::InspectNodeRequest {
+                    node_id: id.into(),
+                    session_id: format!("boot-{id}"),
+                    ..Default::default()
+                })
+                .await,
+        )
+        .await
+        .unwrap();
         register.heartbeat_sequence = 2;
         register.reconciling = false;
         register.accepting_allocations = true;
@@ -1903,15 +1906,18 @@ async fn central_assignment_waits_for_unconfirmed_local_capacity_without_reassig
     let task = tokio::spawn(async move { coordinator.create_environment(request).await });
     let assignment = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let catalog = rig.claimants[0]
-                .inspect_node(pb::InspectNodeRequest {
-                    node_id: "a".into(),
-                    session_id: "boot-a".into(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap()
-                .into_inner();
+            let catalog = receive_inspection(
+                rig.claimants[0]
+                    .inspect_node(pb::InspectNodeRequest {
+                        node_id: "a".into(),
+                        session_id: "boot-a".into(),
+                        ..Default::default()
+                    })
+                    .await,
+            )
+            .await
+            .unwrap()
+            .into_inner();
             if let Some(record) = catalog
                 .records
                 .into_iter()
@@ -2935,15 +2941,18 @@ async fn memory_local_reservation_expires_and_late_result_is_fenced() {
     );
     tokio::time::sleep_until(deadline.instant() + Duration::from_millis(30)).await;
     rig.rpc.expire_nodes().await.unwrap();
-    let catalog = rig.claimants[0]
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "a".into(),
-            session_id: "boot-a".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let catalog = receive_inspection(
+        rig.claimants[0]
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "a".into(),
+                session_id: "boot-a".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert!(!catalog
         .records
         .iter()

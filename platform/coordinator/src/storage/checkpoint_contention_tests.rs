@@ -442,15 +442,17 @@ async fn committed_reference_index_preserves_cross_node_snapshots_and_excludes_n
     consumer.revision += 1;
     session.commit(consumer).await.unwrap();
     assert!(session
-        .node_inspection_inventory("node")
+        .node_snapshot_view("node")
         .await
         .unwrap()
+        .0
         .is_empty());
     assert_eq!(
         session
-            .node_inspection_inventory("other-node")
+            .node_snapshot_view("other-node")
             .await
             .unwrap()
+            .0
             .len(),
         1
     );
@@ -495,7 +497,7 @@ async fn committed_reference_index_preserves_cross_node_snapshots_and_excludes_n
             .unwrap()
             .referenced
     );
-    *session.inspection.lock().await = None;
+    session.inspection.invalidate();
     assert!(matches!(
         session.artifact_reference_status(&point, None).await,
         Err(Error::Unavailable(_))

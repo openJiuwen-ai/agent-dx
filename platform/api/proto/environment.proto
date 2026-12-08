@@ -30,7 +30,7 @@ service CoordinatorService {
   rpc ForwardCreate(LocalEnvironmentCreateRequest) returns (EnvironmentResult);
   rpc UnregisterNode(UnregisterNodeRequest) returns (UnregisterNodeResponse);
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
-  rpc InspectNode(InspectNodeRequest) returns (InspectNodeResponse);
+  rpc InspectNode(InspectNodeRequest) returns (stream InspectNodeResponse);
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (EnvironmentResult);
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
   rpc EnsureRunning(EnsureRunningRequest) returns (GetEnvironmentResponse);
@@ -327,24 +327,21 @@ message CollectCheckpointCleanupResponse {
 
 message CommitEnvironmentResponse { EnvironmentRecord record = 1; }
 
-// A continuation is bound to the captured epoch, node session and directory.
+// One stream carries a fixed view bound to the current node session.
 message InspectNodeRequest {
   string node_id = 1;
   string session_id = 2;
   string references_version = 3;
-  string transfer_id = 4;
-  uint32 page = 5;
+  reserved 4, 5;
 }
 
 message InspectNodeResponse {
-  repeated EnvironmentRecord records = 1;
+  reserved 1, 3, 4, 5, 6;
   uint64 coordinator_epoch = 2;
-  repeated ReusableSnapshot snapshots = 3;
   // Concatenate each byte stream, then decode only after complete=true.
-  bytes reference_chunk = 4;
-  bytes catalog_chunk = 5;
-  string transfer_id = 6;
-  uint32 page = 7;
+  bytes reference_chunk = 14;
+  bytes catalog_chunk = 15;
+  uint32 chunk_index = 7;
   bool complete = 8;
   string references_version = 9;
   bool references_reset = 10;

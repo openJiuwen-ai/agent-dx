@@ -3,6 +3,7 @@ use adx_core::{EnvironmentRecord, Resources};
 use adx_protocol::control as pb;
 use adxlet::{Adxlet, Durability, Readiness, Routes, RuntimeDriver, RuntimeObservation, StateSink};
 use async_trait::async_trait;
+use prost::Message;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,6 +32,8 @@ pub struct Authority {
     pub requires_handshake: Arc<AtomicBool>,
     pub block_inspect: Arc<AtomicBool>,
     pub block_inspection_continuation: Arc<AtomicBool>,
+    pub inspection_delay_ms: Arc<AtomicU64>,
+    pub inspection_chunks_sent: Arc<AtomicU64>,
     pub inspection_pages: Arc<Mutex<Vec<pb::InspectNodeResponse>>>,
     pub inspections: Arc<Mutex<Vec<pb::InspectNodeRequest>>>,
     pub reject_inspect: Arc<AtomicBool>,
@@ -86,10 +89,14 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             ..Default::default()
         }))
     }
+    type InspectNodeStream = std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<pb::InspectNodeResponse, Status>> + Send>,
+    >;
     async fn inspect_node(
         &self,
         request: Request<pb::InspectNodeRequest>,
-    ) -> Result<Response<pb::InspectNodeResponse>, Status> {
+    ) -> Result<Response<Self::InspectNodeStream>, Status> {
+        use futures_util::StreamExt;
         {
             let reports = self.reports.lock().unwrap();
             let latest = reports.last().unwrap();
@@ -106,29 +113,49 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         let query = request.into_inner();
         self.inspections.lock().unwrap().push(query.clone());
         let coordinator_epoch = self.epoch.load(Ordering::SeqCst);
-        if self.block_inspect.load(Ordering::SeqCst)
-            || (query.page > 0 && self.block_inspection_continuation.load(Ordering::SeqCst))
-        {
+        if self.block_inspect.load(Ordering::SeqCst) {
             self.inspect_entered.notify_one();
             self.inspect_release.notified().await;
         }
-        if let Some(page) = self
-            .inspection_pages
-            .lock()
-            .unwrap()
-            .get(query.page as usize)
-        {
-            return Ok(Response::new(page.clone()));
+        let mut pages = self.inspection_pages.lock().unwrap().clone();
+        if pages.is_empty() {
+            pages.push(pb::InspectNodeResponse {
+                catalog_chunk: pb::NodeInspectionRecords {
+                    records: self.records.lock().unwrap().clone(),
+                    snapshots: vec![],
+                }
+                .encode_to_vec(),
+                coordinator_epoch,
+                references_version: format!("{coordinator_epoch}/1/1"),
+                references_reset: query.references_version != format!("{coordinator_epoch}/1/1"),
+                complete: true,
+                ..Default::default()
+            });
         }
-        Ok(Response::new(pb::InspectNodeResponse {
-            records: self.records.lock().unwrap().clone(),
-            coordinator_epoch,
-            transfer_id: "test-inspection".into(),
-            references_version: format!("{coordinator_epoch}/1/1"),
-            references_reset: query.references_version != format!("{coordinator_epoch}/1/1"),
-            complete: true,
-            ..Default::default()
-        }))
+        let authority = self.clone();
+        let stream =
+            futures_util::stream::iter(pages.into_iter().enumerate()).then(move |(index, page)| {
+                let authority = authority.clone();
+                async move {
+                    if index > 0
+                        && authority
+                            .block_inspection_continuation
+                            .load(Ordering::SeqCst)
+                    {
+                        authority.inspect_entered.notify_one();
+                        authority.inspect_release.notified().await;
+                    }
+                    let delay = authority.inspection_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    authority
+                        .inspection_chunks_sent
+                        .fetch_add(1, Ordering::SeqCst);
+                    Ok(page)
+                }
+            });
+        Ok(Response::new(Box::pin(stream)))
     }
     type WatchNodesStream = tokio_stream::Empty<Result<pb::NodeDirectory, Status>>;
     async fn watch_nodes(

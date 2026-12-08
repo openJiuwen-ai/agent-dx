@@ -175,11 +175,11 @@ impl Adxlet {
         basis: ComparisonBasis,
         records: Vec<EnvironmentRecord>,
         snapshots: Vec<Snapshot>,
-        retained: impl Into<super::catalog::ReferenceInput>,
+        retained: controller::CheckpointReferences,
         wait: std::time::Duration,
     ) -> Result<ReconciliationOutcome> {
         let _recovery = self.recovery.lock().await;
-        let catalog = match Catalog::new(&self.node_id, records, snapshots, Some(retained.into())) {
+        let catalog = match Catalog::new(&self.node_id, records, snapshots, Some(retained)) {
             Ok(catalog) => catalog,
             Err(error) => {
                 self.authority_reconciling.store(true, Ordering::Release);

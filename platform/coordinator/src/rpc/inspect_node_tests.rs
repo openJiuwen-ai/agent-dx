@@ -1,7 +1,15 @@
 //! Inspection must not keep State while a response builder is queued or running.
+#[path = "../../tests/common/inspection.rs"]
+mod inspection;
+use inspection::inspect as receive_inspection;
+async fn inspect(
+    rpc: &CoordinatorRpc,
+    request: Request<pb::InspectNodeRequest>,
+) -> std::result::Result<Response<adx_protocol::inspection::Complete>, Status> {
+    receive_inspection(rpc.inspect_node(request).await).await
+}
 use super::*;
 use pb::coordinator_service_server::CoordinatorService;
-use prost::Message;
 use std::{
     future::{poll_fn, Future},
     sync::mpsc as std_mpsc,
@@ -193,7 +201,7 @@ fn inspect_node_build_releases_state_and_preserves_inventory_semantics() {
     runtime().block_on(async {
         let (_redis, rpc) = fixture(false).await;
         let mut gate = PoolGate::closed().await;
-        let mut inspecting = Box::pin(rpc.inspect_node(request()));
+        let mut inspecting = Box::pin(inspect(&rpc, request()));
         assert_builder_pending(inspecting.as_mut()).await;
         {
             let mut state = rpc
@@ -212,20 +220,8 @@ fn inspect_node_build_releases_state_and_preserves_inventory_semantics() {
         assert_eq!(response.records.len(), 1);
         assert_eq!(response.records[0].spec.as_ref().unwrap().id, "own");
         assert!(response.snapshots.is_empty());
-        assert_eq!(
-            pb::ArtifactReferenceDelta::decode(response.reference_chunk.as_slice())
-                .unwrap()
-                .upsert
-                .len(),
-            1
-        );
-        assert_eq!(
-            pb::ArtifactReferenceDelta::decode(response.reference_chunk.as_slice())
-                .unwrap()
-                .upsert[0]
-                .size_bytes,
-            2
-        );
+        assert_eq!(response.delta.upsert.len(), 1);
+        assert_eq!(response.delta.upsert[0].size_bytes, 2);
         assert!(rpc.0.state.lock().await.live["node"].inspected);
     });
 }
@@ -237,7 +233,7 @@ fn inspect_node_build_rechecks_recovery_and_same_session_aba() {
         for recovery in [false, true] {
             let (_redis, rpc) = fixture(false).await;
             let mut gate = PoolGate::closed().await;
-            let mut inspecting = Box::pin(rpc.inspect_node(request()));
+            let mut inspecting = Box::pin(inspect(&rpc, request()));
             assert_builder_pending(inspecting.as_mut()).await;
             {
                 let mut state = rpc.0.state.try_lock().unwrap();
@@ -270,7 +266,7 @@ fn inspect_node_cancel_or_conversion_failure_never_marks_inspected() {
         for cancel in [false, true] {
             let (_redis, rpc) = fixture(!cancel).await;
             let mut gate = PoolGate::closed().await;
-            let mut inspecting = Box::pin(rpc.inspect_node(request()));
+            let mut inspecting = Box::pin(inspect(&rpc, request()));
             assert_builder_pending(inspecting.as_mut()).await;
             assert!(!rpc.0.state.try_lock().unwrap().live["node"].inspected);
             if cancel {
@@ -295,7 +291,7 @@ fn inspect_node_rejects_membership_change_during_response_build() {
     runtime().block_on(async {
         let (_redis, rpc) = fixture(false).await;
         let mut gate = PoolGate::closed().await;
-        let mut inspecting = Box::pin(rpc.inspect_node(request()));
+        let mut inspecting = Box::pin(inspect(&rpc, request()));
         assert_builder_pending(inspecting.as_mut()).await;
         {
             let state = rpc.0.state.try_lock().unwrap();
@@ -318,7 +314,7 @@ fn inspect_node_allows_new_assignments_after_capture() {
     runtime().block_on(async {
         let (_redis, rpc) = fixture(false).await;
         let mut gate = PoolGate::closed().await;
-        let mut inspecting = Box::pin(rpc.inspect_node(request()));
+        let mut inspecting = Box::pin(inspect(&rpc, request()));
         assert_builder_pending(inspecting.as_mut()).await;
         rpc.0
             .lifecycle
@@ -342,7 +338,7 @@ fn inspect_node_retains_artifacts_from_captured_records_after_newer_result() {
             .insert("own".into(), environment("own", "node", 10, false));
         seed_reference_fixture(&rpc).await;
         let mut gate = PoolGate::closed().await;
-        let mut inspecting = Box::pin(rpc.inspect_node(request()));
+        let mut inspecting = Box::pin(inspect(&rpc, request()));
         assert_builder_pending(inspecting.as_mut()).await;
         rpc.0.lifecycle.environments.update("own", |stored| {
             let record = Arc::make_mut(stored.unwrap()).result.as_mut().unwrap();
@@ -352,20 +348,8 @@ fn inspect_node_retains_artifacts_from_captured_records_after_newer_result() {
         gate.open();
         let response = inspecting.await.unwrap().into_inner();
         assert_eq!(response.records.len(), 1);
-        assert_eq!(
-            pb::ArtifactReferenceDelta::decode(response.reference_chunk.as_slice())
-                .unwrap()
-                .upsert
-                .len(),
-            1
-        );
-        assert_eq!(
-            pb::ArtifactReferenceDelta::decode(response.reference_chunk.as_slice())
-                .unwrap()
-                .upsert[0]
-                .size_bytes,
-            10
-        );
+        assert_eq!(response.delta.upsert.len(), 1);
+        assert_eq!(response.delta.upsert[0].size_bytes, 10);
     });
 }
 
@@ -373,21 +357,22 @@ fn inspect_node_retains_artifacts_from_captured_records_after_newer_result() {
 #[ignore = "requires isolated Redis; run control-rpc suite"]
 async fn inspection_same_reference_version_sends_no_global_set() {
     let (_redis, rpc) = fixture(false).await;
-    let first = rpc.inspect_node(request()).await.unwrap().into_inner();
-    assert!(first.complete && first.references_reset);
-    assert!(!first.reference_chunk.is_empty());
+    let first = inspect(&rpc, request()).await.unwrap().into_inner();
+    assert!(first.references_reset);
+    assert!(!first.delta.upsert.is_empty());
     let mut next = request();
     next.get_mut().references_version = first.references_version.clone();
-    let unchanged = rpc.inspect_node(next).await.unwrap().into_inner();
+    let unchanged = inspect(&rpc, next).await.unwrap().into_inner();
     assert_eq!(unchanged.references_version, first.references_version);
     assert!(!unchanged.references_reset);
-    assert!(unchanged.reference_chunk.is_empty());
+    assert!(unchanged.delta.upsert.is_empty() && unchanged.delta.removed.is_empty());
     assert_eq!(unchanged.records.len(), 1);
 }
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; run control-rpc suite"]
-async fn large_node_record_is_paged_and_recovery_fences_an_unfinished_transfer() {
+async fn large_node_stream_fences_recovery_and_publishes_only_its_complete_view() {
+    use futures_util::StreamExt;
     for recovery_change in [false, true] {
         let (_redis, rpc) = fixture(false).await;
         let mut own = environment("own", "node", 1, false);
@@ -396,42 +381,63 @@ async fn large_node_record_is_paged_and_recovery_fences_an_unfinished_transfer()
             .insert("LARGE_RECORD".into(), "x".repeat(1024 * 1024));
         own.result.as_mut().unwrap().spec = own.spec.clone();
         rpc.0.lifecycle.environments.insert("own".into(), own);
-        let first = rpc.inspect_node(request()).await.unwrap().into_inner();
+        let mut stream = rpc.inspect_node(request()).await.unwrap().into_inner();
+        let first = stream.next().await.unwrap().unwrap();
         assert!(!first.complete);
-        assert!(first.records.is_empty());
         assert!(!rpc.0.state.lock().await.live["node"].inspected);
-        let id = first.transfer_id.clone();
         let mut assembly = adx_protocol::inspection::Assembly::default();
         assert!(assembly.push(first).unwrap().is_none());
         if recovery_change {
             let mut state = rpc.0.state.lock().await;
             state.set_recovery(true);
             state.set_recovery(false);
-        }
-        let mut index = 1;
-        loop {
-            let mut next = request();
-            next.get_mut().transfer_id = id.clone();
-            next.get_mut().page = index;
-            let response = rpc.inspect_node(next).await;
-            if recovery_change {
-                assert_eq!(
-                    response.unwrap_err().code(),
-                    tonic::Code::FailedPrecondition
-                );
-                assert!(!rpc.0.state.lock().await.live["node"].inspected);
-                break;
+            drop(state);
+            assert_eq!(
+                stream.next().await.unwrap().unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
+            assert!(!rpc.0.state.lock().await.live["node"].inspected);
+        } else {
+            let mut complete = None;
+            while let Some(frame) = stream.next().await {
+                if let Some(view) = assembly.push(frame.unwrap()).unwrap() {
+                    complete = Some(view);
+                }
             }
-            if let Some(complete) = assembly.push(response.unwrap().into_inner()).unwrap() {
-                assert_eq!(complete.catalog.records.len(), 1);
-                assert_eq!(
-                    complete.catalog.records[0].spec.as_ref().unwrap().env["LARGE_RECORD"].len(),
-                    1024 * 1024
-                );
-                assert!(rpc.0.state.lock().await.live["node"].inspected);
-                break;
-            }
-            index += 1;
+            let complete = complete.unwrap();
+            assert_eq!(complete.records.len(), 1);
+            assert_eq!(
+                complete.records[0].spec.as_ref().unwrap().env["LARGE_RECORD"].len(),
+                1024 * 1024
+            );
+            assert!(rpc.0.state.lock().await.live["node"].inspected);
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn cancelled_stream_releases_its_captured_directory() {
+    use futures_util::StreamExt;
+    let (_redis, rpc) = fixture(false).await;
+    let mut own = environment("own", "node", 1, false);
+    own.spec
+        .env
+        .insert("LARGE_RECORD".into(), "x".repeat(1024 * 1024));
+    own.result.as_mut().unwrap().spec = own.spec.clone();
+    rpc.0.lifecycle.environments.insert("own".into(), own);
+    let owner = Arc::downgrade(&rpc.0.lifecycle.environments.get("own").unwrap());
+    let mut stream = rpc.inspect_node(request()).await.unwrap().into_inner();
+    assert!(!stream.next().await.unwrap().unwrap().complete);
+    rpc.0.lifecycle.environments.remove("own");
+    assert!(
+        owner.upgrade().is_some(),
+        "in-progress stream must pin its fixed view"
+    );
+    drop(stream);
+    assert!(
+        owner.upgrade().is_none(),
+        "cancelled stream retained its directory"
+    );
+    assert!(!rpc.0.state.lock().await.live["node"].inspected);
 }

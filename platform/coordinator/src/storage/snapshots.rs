@@ -268,13 +268,8 @@ impl Session {
     pub async fn node_snapshots(&self, node: &str) -> Result<Vec<Snapshot>> {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
-        if self.inspection_ready().await {
-            return Ok(self
-                .node_inspection_inventory(node)
-                .await?
-                .into_iter()
-                .map(|s| s.as_ref().clone())
-                .collect());
+        if let Ok((snapshots, _)) = self.node_snapshot_view(node).await {
+            return Ok(snapshots.into_iter().map(|s| s.as_ref().clone()).collect());
         }
         self.filtered_snapshots(|s| s.source_node_id == node && s.state != SnapshotState::Deleted)
             .await
@@ -294,12 +289,11 @@ impl Session {
         // neither transferred from Redis nor copied for each catalog query.
         // Standalone storage sessions without an initialized view retain their
         // authoritative durable read, including validation of stored records.
-        let cached = {
-            let guard = self.inspection.lock().await;
-            guard
-                .as_ref()
-                .map(|inventory| inventory.snapshots.values().cloned().collect::<Vec<_>>())
-        };
+        let cached = self
+            .inspection
+            .read(|inventory| Ok(inventory.snapshots.values().cloned().collect::<Vec<_>>()))
+            .await
+            .ok();
         if let Some(snapshots) = cached {
             return Ok(snapshots
                 .into_iter()

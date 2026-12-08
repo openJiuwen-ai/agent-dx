@@ -1,4 +1,4 @@
-//! Assemble bounded inspection pages without exposing partial authority.
+//! Assemble bounded inspection stream without exposing partial authority.
 use crate::control as pb;
 use adx_core::{Error, Result};
 use prost::Message;
@@ -10,37 +10,35 @@ pub struct Assembly {
     references: Vec<u8>,
     catalog: Vec<u8>,
 }
+#[derive(Debug, PartialEq)]
 pub struct Complete {
-    pub catalog: pb::NodeInspectionRecords,
+    pub records: Vec<pb::EnvironmentRecord>,
+    pub snapshots: Vec<pb::ReusableSnapshot>,
     pub delta: pb::ArtifactReferenceDelta,
-    pub epoch: u64,
-    pub version: String,
-    pub reset: bool,
+    pub coordinator_epoch: u64,
+    pub references_version: String,
+    pub references_reset: bool,
     pub node_directory_version: u64,
     pub snapshot_directory_version: u64,
     pub recovery_generation: u64,
 }
 impl Assembly {
     /// Reject reordered or mixed transfers; incomplete buffers never become authority.
-    pub fn push(&mut self, mut page: pb::InspectNodeResponse) -> Result<Option<Complete>> {
-        if page.transfer_id.is_empty()
-            || page.references_version.is_empty()
-            || page.page != self.next
+    pub fn push(&mut self, page: pb::InspectNodeResponse) -> Result<Option<Complete>> {
+        if page.references_version.is_empty()
+            || page.chunk_index != self.next
             || page.reference_chunk.len() > 256 * 1024
             || page.catalog_chunk.len() > 256 * 1024
         {
             return Err(Error::Invalid("invalid inspection page".into()));
         }
         if let Some(first) = &self.first {
-            if page.transfer_id != first.transfer_id
-                || page.coordinator_epoch != first.coordinator_epoch
+            if page.coordinator_epoch != first.coordinator_epoch
                 || page.references_version != first.references_version
                 || page.references_reset != first.references_reset
                 || page.node_directory_version != first.node_directory_version
                 || page.snapshot_directory_version != first.snapshot_directory_version
                 || page.recovery_generation != first.recovery_generation
-                || !page.records.is_empty()
-                || !page.snapshots.is_empty()
             {
                 return Err(Error::Invalid(
                     "inspection transfer identity changed".into(),
@@ -48,10 +46,7 @@ impl Assembly {
             }
         } else {
             self.first = Some(pb::InspectNodeResponse {
-                records: std::mem::take(&mut page.records),
-                snapshots: std::mem::take(&mut page.snapshots),
                 coordinator_epoch: page.coordinator_epoch,
-                transfer_id: page.transfer_id.clone(),
                 references_version: page.references_version.clone(),
                 references_reset: page.references_reset,
                 node_directory_version: page.node_directory_version,
@@ -69,30 +64,17 @@ impl Assembly {
         if !page.complete {
             return Ok(None);
         }
-        let first = self
-            .first
-            .take()
-            .ok_or_else(|| Error::Invalid("missing inspection metadata".into()))?;
-        let catalog = if self.catalog.is_empty() {
-            pb::NodeInspectionRecords {
-                records: first.records,
-                snapshots: first.snapshots,
-            }
-        } else {
-            if !first.records.is_empty() || !first.snapshots.is_empty() {
-                return Err(Error::Invalid("mixed inspection catalog encodings".into()));
-            }
-            pb::NodeInspectionRecords::decode(self.catalog.as_slice())
-                .map_err(|_| Error::Invalid("invalid inspection catalog".into()))?
-        };
+        let catalog = pb::NodeInspectionRecords::decode(self.catalog.as_slice())
+            .map_err(|_| Error::Invalid("invalid inspection catalog".into()))?;
         let delta = pb::ArtifactReferenceDelta::decode(self.references.as_slice())
             .map_err(|_| Error::Invalid("invalid artifact references".into()))?;
         Ok(Some(Complete {
-            catalog,
+            records: catalog.records,
+            snapshots: catalog.snapshots,
             delta,
-            epoch: page.coordinator_epoch,
-            version: page.references_version,
-            reset: page.references_reset,
+            coordinator_epoch: page.coordinator_epoch,
+            references_version: page.references_version,
+            references_reset: page.references_reset,
             node_directory_version: page.node_directory_version,
             snapshot_directory_version: page.snapshot_directory_version,
             recovery_generation: page.recovery_generation,
@@ -105,14 +87,25 @@ mod tests {
     use super::*;
     fn page(index: u32, complete: bool) -> pb::InspectNodeResponse {
         pb::InspectNodeResponse {
-            transfer_id: "transfer".into(),
             references_version: "1/2/3".into(),
             coordinator_epoch: 1,
-            page: index,
+            chunk_index: index,
             complete,
             ..Default::default()
         }
     }
+    #[test]
+    fn stream_boundary_identifies_a_complete_view() {
+        let frame = pb::InspectNodeResponse {
+            coordinator_epoch: 1,
+            references_version: "1/2/3".into(),
+            references_reset: true,
+            complete: true,
+            ..Default::default()
+        };
+        assert!(Assembly::default().push(frame).unwrap().is_some());
+    }
+
     #[test]
     fn interrupted_and_changed_epoch_never_publish() {
         let mut assembly = Assembly::default();
@@ -180,17 +173,16 @@ mod skew_tests {
             let result = assembly
                 .push(pb::InspectNodeResponse {
                     coordinator_epoch: 1,
-                    transfer_id: "skew".into(),
                     references_version: "1/2/3".into(),
                     references_reset: true,
-                    page: i as u32,
+                    chunk_index: i as u32,
                     catalog_chunk: chunk.to_vec(),
                     complete: i + 1 == chunks.len(),
                     ..Default::default()
                 })
                 .unwrap();
             if i + 1 == chunks.len() {
-                assert_eq!(result.unwrap().catalog.records.len(), 100_000);
+                assert_eq!(result.unwrap().records.len(), 100_000);
             } else {
                 assert!(result.is_none());
             }

@@ -1,4 +1,4 @@
-//! Publish a persistent reference view only after every inspection page arrives.
+//! Publish a persistent reference view only after the inspection stream completes.
 use super::*;
 use adx_core::CheckpointArtifact;
 use std::collections::BTreeSet;
@@ -8,8 +8,7 @@ pub(crate) struct Published {
     session: String,
     epoch: u64,
     version: String,
-    pub(crate) artifacts: im::OrdMap<(String, String), CheckpointArtifact>,
-    pub(crate) keys: crate::controller::CheckpointReferences,
+    pub(crate) artifacts: crate::controller::CheckpointReferences,
 }
 pub(super) struct Catalog {
     pub(super) records: Vec<pb::EnvironmentRecord>,
@@ -28,58 +27,36 @@ pub(super) async fn inspect(
         .lock()
         .expect("inspection references poisoned")
         .clone();
-    let (base_version, mut artifacts, mut keys) = {
+    let (base_version, mut artifacts) = {
         let view = &base;
 
         if view.session == registration.session_id
             && view.epoch == manager.observed_coordinator_epoch()
         {
-            (
-                view.version.clone(),
-                view.artifacts.clone(),
-                view.keys.clone(),
-            )
+            (view.version.clone(), view.artifacts.clone())
         } else {
-            (String::new(), im::OrdMap::new(), im::OrdSet::new())
+            (String::new(), im::OrdMap::new())
         }
     };
-    let mut request = pb::InspectNodeRequest {
+    let request = Request::new(pb::InspectNodeRequest {
         node_id: registration.node_id.clone(),
         session_id: registration.session_id.clone(),
         references_version: base_version.clone(),
-        ..Default::default()
-    };
-    let mut assembly = adx_protocol::inspection::Assembly::default();
-    let complete = loop {
-        let mut rpc = Request::new(request.clone());
-        rpc.set_timeout(timeout);
-        let page = bounded_rpc(timeout, coordinator.inspect_node(rpc))
-            .await?
-            .into_inner();
-        manager.observe_coordinator_epoch(page.coordinator_epoch);
-        request.transfer_id = page.transfer_id.clone();
-        request.page = page
-            .page
-            .checked_add(1)
-            .ok_or_else(|| Status::data_loss("inspection page overflow"))?;
-        if let Some(complete) = assembly.push(page).map_err(status)? {
-            break complete;
-        }
-    };
-    if complete.epoch != manager.observed_coordinator_epoch() {
+    });
+    let complete = fetch(coordinator, request, timeout).await?;
+    if complete.coordinator_epoch != manager.observed_coordinator_epoch() {
         return Err(Status::failed_precondition("inspection epoch changed"));
     }
-    if !complete.reset
-        && complete.version == base.version
+    if !complete.references_reset
+        && complete.references_version == base.version
         && (!complete.delta.upsert.is_empty() || !complete.delta.removed.is_empty())
     {
         return Err(Status::data_loss(
             "unchanged reference version carried changes",
         ));
     }
-    if complete.reset {
+    if complete.references_reset {
         artifacts.clear();
-        keys.clear();
     } else if base_version.is_empty() {
         return Err(Status::data_loss(
             "initial references require full synchronization",
@@ -88,11 +65,10 @@ pub(super) async fn inspect(
     let mut touched = BTreeSet::new();
     for identity in complete.delta.removed {
         let key = (identity.storage, identity.location);
-        if !touched.insert(key.clone()) || complete.reset {
+        if !touched.insert(key.clone()) || complete.references_reset {
             return Err(Status::data_loss("invalid reference removal"));
         }
         artifacts.remove(&key);
-        keys.remove(&key);
     }
     for raw in complete.delta.upsert {
         let artifact: CheckpointArtifact = raw.try_into().map_err(status)?;
@@ -100,21 +76,19 @@ pub(super) async fn inspect(
         if !touched.insert(key.clone()) {
             return Err(Status::data_loss("duplicate artifact reference"));
         }
-        keys.insert(key.clone());
         artifacts.insert(key, artifact);
     }
-    let records = complete.catalog.records;
-    let snapshots = complete.catalog.snapshots;
-    let unchanged = complete.version == base.version && !complete.reset;
+    let records = complete.records;
+    let snapshots = complete.snapshots;
+    let unchanged = complete.references_version == base.version && !complete.references_reset;
     let retained = if unchanged {
         base.clone()
     } else {
         std::sync::Arc::new(Published {
             session: registration.session_id.clone(),
-            epoch: complete.epoch,
-            version: complete.version,
+            epoch: complete.coordinator_epoch,
+            version: complete.references_version,
             artifacts,
-            keys,
         })
     };
     {
@@ -134,4 +108,24 @@ pub(super) async fn inspect(
         snapshots,
         retained,
     })
+}
+
+/// Receive one fixed view; a stalled chunk or premature stream end cannot publish it.
+pub(crate) async fn fetch(
+    coordinator: &mut Coordinator,
+    request: Request<pb::InspectNodeRequest>,
+    timeout: Duration,
+) -> Result<adx_protocol::inspection::Complete, Status> {
+    let mut stream = bounded_rpc(timeout, coordinator.inspect_node(request))
+        .await?
+        .into_inner();
+    let mut assembly = adx_protocol::inspection::Assembly::default();
+    while let Some(frame) = bounded_rpc(timeout, stream.message()).await? {
+        if let Some(complete) = assembly.push(frame).map_err(status)? {
+            return Ok(complete);
+        }
+    }
+    Err(Status::data_loss(
+        "inspection stream ended before completing its view",
+    ))
 }

@@ -1,4 +1,4 @@
-//! Bounded, fixed-view inspection pages. Encoding never holds State or inventory.
+//! Fixed inspection views owned by their gRPC streams; encoding stays outside State.
 use super::*;
 use crate::storage::inspection::references::{Identity, ReferenceView};
 use prost::Message;
@@ -8,16 +8,18 @@ pub(super) const CHUNK_BYTES: usize = 256 * 1024;
 const REFERENCE_VIEWS: usize = 4;
 type ReferenceKey = (String, String);
 type EncodedReferences = Arc<OnceLock<Arc<Vec<u8>>>>;
+pub(super) type Stream = std::pin::Pin<
+    Box<
+        dyn futures_util::Stream<Item = std::result::Result<pb::InspectNodeResponse, Status>>
+            + Send,
+    >,
+>;
+
 #[derive(Default)]
-pub(super) struct SyncCache {
-    references: std::sync::Mutex<BTreeMap<ReferenceKey, EncodedReferences>>,
-    transfers: std::sync::Mutex<BTreeMap<String, Arc<Transfer>>>,
-}
-pub(super) struct Transfer {
-    pub(super) id: String,
-    pub(super) last_access: std::sync::Mutex<tokio::time::Instant>,
+pub(super) struct SyncCache(std::sync::Mutex<BTreeMap<ReferenceKey, EncodedReferences>>);
+
+pub(super) struct View {
     pub(super) epoch: u64,
-    pub(super) session_id: String,
     pub(super) recovery: u64,
     pub(super) transport: u64,
     pub(super) channel: Arc<OnceCell<Channel>>,
@@ -28,8 +30,7 @@ pub(super) struct Transfer {
     pub(super) references_version: String,
     pub(super) reset: bool,
     pub(super) references: Arc<Vec<u8>>,
-    pub(super) catalog: pb::NodeInspectionRecords,
-    pub(super) encoded_catalog: Vec<u8>,
+    pub(super) catalog: Vec<u8>,
 }
 
 impl SyncCache {
@@ -39,14 +40,10 @@ impl SyncCache {
         build: impl FnOnce() -> Vec<u8>,
     ) -> Arc<Vec<u8>> {
         let cell = {
-            let mut cache = self
-                .references
-                .lock()
-                .expect("reference encoding cache poisoned");
+            let mut cache = self.0.lock().expect("reference encoding cache poisoned");
             if let Some(cell) = cache.get(&key) {
                 cell.clone()
             } else {
-                // Retire outside this mutex; each transfer pins its own bytes.
                 let retired = if cache.len() >= REFERENCE_VIEWS {
                     std::mem::take(&mut *cache)
                 } else {
@@ -60,61 +57,6 @@ impl SyncCache {
             }
         };
         cell.get_or_init(|| Arc::new(build())).clone()
-    }
-    pub(super) fn publish(&self, node: String, transfer: Arc<Transfer>) {
-        let retired = self
-            .transfers
-            .lock()
-            .expect("inspection transfer cache poisoned")
-            .insert(node, transfer);
-        drop(retired);
-    }
-    pub(super) fn forget(&self, node: &str, id: &str) {
-        let retired = {
-            let mut transfers = self
-                .transfers
-                .lock()
-                .expect("inspection transfer cache poisoned");
-            if transfers.get(node).is_some_and(|t| t.id == id) {
-                transfers.remove(node)
-            } else {
-                None
-            }
-        };
-        drop(retired);
-    }
-    pub(super) fn transfer(&self, node: &str, id: &str) -> Option<Arc<Transfer>> {
-        let transfers = self
-            .transfers
-            .lock()
-            .expect("inspection transfer cache poisoned");
-        let transfer = transfers.get(node).filter(|t| t.id == id).cloned()?;
-        *transfer
-            .last_access
-            .lock()
-            .expect("inspection access clock poisoned") = tokio::time::Instant::now();
-        Some(transfer)
-    }
-    pub(super) fn expire_idle(&self, node: &str, id: &str) -> Option<Duration> {
-        let mut transfers = self
-            .transfers
-            .lock()
-            .expect("inspection transfer cache poisoned");
-        let transfer = transfers.get(node).filter(|t| t.id == id)?;
-        let remaining = (Duration::from_secs(60)).saturating_sub(
-            transfer
-                .last_access
-                .lock()
-                .expect("inspection access clock poisoned")
-                .elapsed(),
-        );
-        if !remaining.is_zero() {
-            return Some(remaining);
-        }
-        let retired = transfers.remove(node);
-        drop(transfers);
-        drop(retired);
-        None
     }
 }
 
@@ -160,16 +102,15 @@ pub(super) fn encode_references(
     }
     delta.encode_to_vec()
 }
-impl Transfer {
-    pub(super) fn response(&self, page: u32) -> Result<pb::InspectNodeResponse> {
-        let index =
-            usize::try_from(page).map_err(|_| Error::Invalid("invalid inspection page".into()))?;
-        let offset = index
-            .checked_mul(CHUNK_BYTES)
-            .ok_or_else(|| Error::Invalid("invalid inspection page".into()))?;
-        let size = self.references.len().max(self.encoded_catalog.len());
-        if index > 0 && offset >= size {
-            return Err(Error::Invalid("inspection page outside transfer".into()));
+impl View {
+    pub(super) fn response(&self, chunk_index: u32) -> Result<pb::InspectNodeResponse> {
+        let offset = usize::try_from(chunk_index)
+            .ok()
+            .and_then(|i| i.checked_mul(CHUNK_BYTES))
+            .ok_or_else(|| Error::Invalid("invalid inspection chunk index".into()))?;
+        let size = self.references.len().max(self.catalog.len());
+        if chunk_index > 0 && offset >= size {
+            return Err(Error::Invalid("inspection chunk outside view".into()));
         }
         let part = |bytes: &[u8]| {
             bytes
@@ -179,8 +120,7 @@ impl Transfer {
         };
         Ok(pb::InspectNodeResponse {
             coordinator_epoch: self.epoch,
-            transfer_id: self.id.clone(),
-            page,
+            chunk_index,
             references_version: self.references_version.clone(),
             references_reset: self.reset,
             node_directory_version: self.node_version.revision(),
@@ -188,18 +128,66 @@ impl Transfer {
             recovery_generation: self.recovery,
             complete: offset + CHUNK_BYTES >= size,
             reference_chunk: part(&self.references),
-            catalog_chunk: part(&self.encoded_catalog),
-            records: if page == 0 && self.encoded_catalog.is_empty() {
-                self.catalog.records.clone()
-            } else {
-                vec![]
-            },
-            snapshots: if page == 0 && self.encoded_catalog.is_empty() {
-                self.catalog.snapshots.clone()
-            } else {
-                vec![]
-            },
+            catalog_chunk: part(&self.catalog),
         })
+    }
+}
+
+impl CoordinatorRpc {
+    pub(super) async fn authorize_inspection(
+        &self,
+        request: &pb::InspectNodeRequest,
+        view: &Arc<View>,
+        complete: bool,
+    ) -> std::result::Result<(), Status> {
+        let captured = view.clone();
+        let node_id = request.node_id.clone();
+        let version = tokio::task::spawn_blocking(move || {
+            captured.lifecycle.environments.revalidated_node_version(
+                &node_id,
+                &captured.node_version,
+                &captured.owners,
+            )
+        })
+        .await
+        .map_err(|_| Status::internal("inspection ownership validation failed"))?
+        .ok_or_else(|| {
+            Status::failed_precondition("node environments changed during inspection")
+        })?;
+        let mut state = self.0.state.lock().await;
+        state.healthy().map_err(status)?;
+        let live = state
+            .live
+            .get(&request.node_id)
+            .ok_or_else(|| Status::failed_precondition("node session changed during inspection"))?;
+        if state.session.epoch() != view.epoch
+            || state.recovery_generation != view.recovery
+            || state.session.transport_generation() != view.transport
+            || !Arc::ptr_eq(&state.lifecycle, &view.lifecycle)
+            || !Arc::ptr_eq(&live.create_channel, &view.channel)
+            || live.session != request.session_id
+            || live.expired
+            || live.last_seen.elapsed() >= self.0.heartbeat_timeout
+            || !view
+                .lifecycle
+                .environments
+                .node_is_current(&request.node_id, &version)
+            || !state.session.publication_ready()
+            || !state.session.inspection_ready().await
+        {
+            return Err(Status::failed_precondition(
+                "node authority changed during inspection",
+            ));
+        }
+        if complete {
+            state
+                .live
+                .get_mut(&request.node_id)
+                .ok_or_else(|| Status::unavailable("node heartbeat state disappeared"))?
+                .inspected = true;
+            state.observe_live(&request.node_id);
+        }
+        Ok(())
     }
 }
 
@@ -247,42 +235,5 @@ mod tests {
         );
         assert_eq!(decoded.upsert.len(), 2);
         eprintln!("reference sync: references=100000 full_bytes={} full_us={} same_version_bytes=0 delta_bytes={} delta_us={}", full.len(), full_us, delta.len(), delta_us);
-    }
-    #[tokio::test(start_paused = true)]
-    async fn slow_active_transfer_renews_idle_expiry() {
-        let cache = SyncCache::default();
-        let lifecycle = Arc::new(lifecycle::Lifecycle::default());
-        let node = lifecycle.environments.node_records("node");
-        cache.publish(
-            "node".into(),
-            Arc::new(Transfer {
-                id: "slow".into(),
-                last_access: std::sync::Mutex::new(tokio::time::Instant::now()),
-                epoch: 1,
-                session_id: "boot".into(),
-                recovery: 1,
-                transport: 0,
-                channel: Default::default(),
-                lifecycle,
-                owners: node.records,
-                node_version: node.version,
-                snapshot_version: 0,
-                references_version: "1/1/1".into(),
-                reset: true,
-                references: Arc::new(vec![]),
-                catalog: Default::default(),
-                encoded_catalog: vec![],
-            }),
-        );
-        tokio::time::advance(Duration::from_secs(59)).await;
-        assert!(cache.transfer("node", "slow").is_some());
-        tokio::time::advance(Duration::from_secs(2)).await;
-        assert!(
-            cache.expire_idle("node", "slow").is_some(),
-            "active transfer expired at its original creation deadline"
-        );
-        tokio::time::advance(Duration::from_secs(60)).await;
-        assert!(cache.expire_idle("node", "slow").is_none());
-        assert!(cache.transfer("node", "slow").is_none());
     }
 }
