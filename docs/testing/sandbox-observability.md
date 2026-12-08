@@ -68,6 +68,10 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 | `adx_node_pressure_last_transition_unix_seconds` | gauge/Unix 秒 | 新增 resource=memory、disk；从未观测时为 0 | adxlet 当前板值 |
 | `adx_node_pressure_observed_at_unix_seconds` | gauge/Unix 秒 | 新增；从未成功采样时为 0，该组 gauge 仅在至少启用一种压力采样资源的节点存在 | adxlet 当前板值 |
 | `adx_node_pressure_consecutive_failures` | gauge/轮数 | 新增；连续采样失败轮数，成功采样归零；等级冻结仍可见 | adxlet 当前板值 |
+| `adx_observability_directory_updated_timestamp_seconds` | gauge/Unix 秒 | 最近一次 Environment 观测发布的时间；随已提交 old/new 更新 | Coordinator 分片观测目录 |
+| `adx_environment_create_wait_clock_skew` | gauge/布尔 | state=queued、starting；存在未来时间时为 1，并省略该状态的未知年龄数量和最老等待时间 | Coordinator |
+| `adx_node_environment_resource_sample_available` | gauge/布尔 | runtime_class 固定维度；当前执行全部有 45 秒内样本时为 1 | adxlet |
+| `adx_node_environment_missing_samples` | gauge/env | 当前执行缺失样本数，与 stale_samples 分开 | adxlet |
 | `adx_observability_snapshot_age_seconds` | gauge/秒 | 新增；距成功读取持久化累计数的本地时间 | Coordinator，约每秒刷新 |
 | `adx_observability_history_known` | gauge/布尔 | 新增；是否具有可信统计覆盖起点，尚未确认起点时为 0 | Coordinator |
 | `adx_observability_started_timestamp_seconds` | gauge/Unix 秒 | 新增；可信统计覆盖起点，未知时不导出 | Coordinator |
@@ -93,6 +97,18 @@ Coordinator 业务累计数与权威状态原子写入 Redis，重连、普通�
 源数据建立前的历史不补计。人工清库或重建 namespace 后计数重新开始；普通 Coordinator epoch
 变化只隔离旧写入。旧 exporter 被新 epoch 隔离后 `/metrics` 返回 503。
 Redis 读取失败时保留旧累计快照并增加 snapshot_age，不能将陈旧值视为恢复。
+普通 `/metrics` 从提交时维护的分片汇总读取状态、创建中、恢复中和未知操作数量，
+队列数量及最早时间也按变更维护；每次抓取不扫描 Environment 或队列全集。
+累计计数在现有对象 CAS 中同时应用固定维度摘要增量，每秒只读摘要。
+对象原始计数及历史 7 列原因解码继续作为权威核对来源；退役归并只搬移事实，不增加累计值。
+pending retirement 使用单独 hash，并随创建/完成原子维护。启动及每 300 秒分批 HSCAN 核对，
+通过 epoch、header 和摘要 revision 比较后安装；并发变化时延后重试，保留旧快照及年龄。
+不支持与写入旧存储格式的 Coordinator 混跑。
+
+adxlet 采样独立于抓取，最多并发 32 个 runtime stats 请求；单次请求由 operation_timeout 限时。
+每实例明细继续导出原样本及年龄；汇总样本缺失、过期或不完整时省略内存用量与限额，
+通过 resource_sample_available、missing_samples 和 stale_samples 表达状态，不能补零。
+尚无 CPU 样本的类别也不导出累计 CPU 零值。
 旧 Header 的覆盖起点缺失或为 0 时，Coordinator 在当前 epoch 完整读取并校验统计后，
 通过 Header CAS 持久化当前时间 T0；仅从 T0 向后声明可信覆盖，不补齐此前历史，也不清空已有计数。
 已有非零起点保持不变。初始化暂时失败沿用统计刷新重试，不将未知历史宣称为已知，也不阻断业务启动。
@@ -209,10 +225,23 @@ curl --fail 'http://127.0.0.1:19090/observability/environments?operation_unknown
 include_resolved、cursor、limit（默认 100，最大 1000）。operation_unknown 模式仅支持 worker_id
 和分页，用于定位正常操作期间失联的对象。过滤值非法返回 400；目录不可用返回 503。
 
-返回 snapshot_at_unix_millis、coordinator_epoch、coverage、pagination、total_environments、
-total_workers、next_cursor、items。总数在分页前按当前过滤结果去重；items 含 env ID、当前 worker、
-当前状态、最近摘要和操作意图。按 env ID 游标分页是 live_current_snapshot，跨页期间状态可变，
-不承诺历史一致性快照。接口位于私有监控网，包含业务定位信息，部署方限制访问。
+返回 snapshot_at_unix_millis（响应时间）、directory_updated_at_unix_millis（最近发布）、
+coordinator_epoch、coverage、pagination、totals_exact、total_environments、total_workers、
+scanned_candidates、scan_limit、next_cursor、items。items 含 env ID、当前 worker、当前状态、最近摘要和操作意图。
+查询读独立观测视图，复制每页最多 64 个候选后在锁外过滤和构造 JSON，不占 State。
+每次至多复制/检查 1024 个候选，返回至多 limit 条。reason、worker_id、recovery_state、incident_id
+和默认未解决集合有索引，选择最小的候选集合；时间范围和复合过滤在有界候选上检查。
+
+默认集合、include_resolved=true 的全集、operation_unknown 集合，以及不含额外筛选条件的单索引查询，
+总数从索引聚合读取，totals_exact=true。复合条件或时间范围无法直接从单个索引取得总数时，
+totals_exact=false，两个 total 字段为 null；调用方必须保留未知状态。
+全局 worker 去重需要读取索引的 worker 汇总，成本随节点数增长，不扫描 Environment。
+
+pagination=live_sharded_cursor；cursor 是不透明字符串，续页必须保留过滤条件并 URL 编码，
+例如 `curl --get --data-urlencode "cursor=$cursor" --data-urlencode 'limit=100' <endpoint>`。
+空 items 仍可能有 next_cursor，需继续读取；next_cursor=null 才表示本轮完成。
+跨页期间状态可变，不承诺历史一致性快照或全局 env ID 排序。
+接口位于私有监控网，包含业务定位信息，部署方限制访问。
 
 事件累计和当前影响范围必须分开展示：同 env 两次中断是 2 次事件，当前查询最多 1 个 env；
 一个 worker 故障影响 20 个运行 env 是 1 次 worker 事故、20 次执行中断和当前最多 20 个关联 env。

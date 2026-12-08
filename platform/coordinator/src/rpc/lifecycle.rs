@@ -6,7 +6,7 @@ use std::{
 };
 
 mod node_index;
-pub(super) use node_index::EnvironmentCatalog;
+pub(super) use node_index::{EnvironmentCatalog, ObservationSummary};
 
 const SHARDS: usize = 16;
 

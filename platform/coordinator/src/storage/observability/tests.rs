@@ -49,3 +49,70 @@ fn malformed_interruption_rows_remain_errors() {
         );
     }
 }
+
+#[test]
+fn deltas_preserve_u64_and_retirement_does_not_recount() {
+    let mut update = CounterUpdate::new("environment:test".into(), None).unwrap();
+    update.value.creations[0] = u64::MAX;
+    let facts: serde_json::Value = serde_json::from_str(&update.argument().unwrap()).unwrap();
+    assert_eq!(facts[6][0], json!(["0", u64::MAX.to_string()]));
+    let encoded = encode(&update.value).unwrap();
+    let mut retired = CounterUpdate::new("environment:test".into(), Some(encoded)).unwrap();
+    retired.defer_retirement(7);
+    let facts: serde_json::Value = serde_json::from_str(&retired.argument().unwrap()).unwrap();
+    assert_eq!(facts[6], json!([]));
+    assert_eq!(facts[3], "retired-pending:7:environment:test");
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn scale08_atomic_summary_handles_unsigned_precision_and_overflow() {
+    let rig = crate::storage::transport_test_redis::Redis::new().await;
+    let store = rig.store().await;
+    let key = format!("{}:business", store.key);
+    let script = format!("{} local facts=cjson.decode(ARGV[1]); business_apply(KEYS[1],facts); redis.call('HSET',KEYS[1],facts[1],facts[3]); return 1",crate::storage::business_summary::APPLY);
+    let mut update = CounterUpdate::new("environment:unsigned".into(), None).unwrap();
+    update.value.creations[0] = u64::MAX - 1;
+    let mut command = redis::cmd("EVAL");
+    command
+        .arg(&script)
+        .arg(1)
+        .arg(&key)
+        .arg(update.argument().unwrap());
+    assert_eq!(store.query::<u8>(command).await.unwrap(), 1);
+    let old = encode(&update.value).unwrap();
+    let mut update = CounterUpdate::new("environment:unsigned".into(), Some(old)).unwrap();
+    update.value.creations[0] = u64::MAX;
+    let mut command = redis::cmd("EVAL");
+    command
+        .arg(&script)
+        .arg(1)
+        .arg(&key)
+        .arg(update.argument().unwrap());
+    assert_eq!(store.query::<u8>(command).await.unwrap(), 1);
+    let mut read = redis::cmd("HGET");
+    read.arg(format!("{key}:summary")).arg("0");
+    assert_eq!(
+        store.query::<String>(read).await.unwrap(),
+        u64::MAX.to_string()
+    );
+    let mut overflow = CounterUpdate::new("environment:overflow".into(), None).unwrap();
+    overflow.value.creations[0] = 1;
+    let mut command = redis::cmd("EVAL");
+    command
+        .arg(&script)
+        .arg(1)
+        .arg(&key)
+        .arg(overflow.argument().unwrap());
+    assert_eq!(store.query::<u8>(command).await.unwrap(), 1);
+    let mut read = redis::cmd("HEXISTS");
+    read.arg(&key).arg("environment:overflow");
+    assert_eq!(
+        store.query::<u8>(read).await.unwrap(),
+        1,
+        "summary overflow must not reject an otherwise valid lifecycle commit"
+    );
+    let mut read = redis::cmd("HGET");
+    read.arg(format!("{key}:summary")).arg("ready");
+    assert_eq!(store.query::<String>(read).await.unwrap(), "0");
+}

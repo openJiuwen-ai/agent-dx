@@ -32,6 +32,9 @@ struct Backend {
     execution_admission_error: Mutex<Option<Error>>,
     execution_admission_delay: Mutex<Duration>,
     sampled_runtimes: Mutex<BTreeSet<String>>,
+    stats_delays: Mutex<BTreeMap<String, Duration>>,
+    stats_active: std::sync::atomic::AtomicUsize,
+    stats_peak: std::sync::atomic::AtomicUsize,
     checkpoint_commit_failures: Mutex<usize>,
     workload_ack_failures: Mutex<usize>,
     prepare_ids: Mutex<Vec<String>>,
@@ -102,6 +105,20 @@ impl RuntimeDriver for Backend {
             .unwrap_or_else(|| BTreeMap::from([("runtime".into(), "test".into())])))
     }
     async fn stats(&self, id: &str) -> Result<adxlet::metrics::RuntimeUsage> {
+        use std::sync::atomic::Ordering;
+        let active = self.stats_active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.stats_peak.fetch_max(active, Ordering::SeqCst);
+        let delay = self
+            .stats_delays
+            .lock()
+            .unwrap()
+            .get(id)
+            .copied()
+            .unwrap_or_default();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        self.stats_active.fetch_sub(1, Ordering::SeqCst);
         self.sampled_runtimes.lock().unwrap().insert(id.into());
         Ok(adxlet::metrics::RuntimeUsage {
             cpu_usage_ns: 1_000_000,
@@ -3825,6 +3842,7 @@ async fn busy_controllers_do_not_starve_other_runtime_samples() {
     .await
     .unwrap();
     let manager = node.clone();
+    let sampling_started = std::time::Instant::now();
     let sampling = tokio::spawn(async move { manager.sample_metrics().await });
     tokio::time::sleep(Duration::from_secs(1)).await;
     let sampled_healthy = backend
@@ -3845,6 +3863,10 @@ async fn busy_controllers_do_not_starve_other_runtime_samples() {
         .unwrap()
         .unwrap()
         .unwrap();
+    eprintln!(
+        "scale08 adxlet_busy_controllers=32 runtime_samples={sample_count} sampling_elapsed_ms={}",
+        sampling_started.elapsed().as_millis()
+    );
     assert!(
         sampled_healthy,
         "healthy runtime must be sampled even while other controllers execute checkpoints"
@@ -4721,4 +4743,50 @@ async fn a_paused_record_without_a_restorable_checkpoint_fails_individually() {
         "the environment itself must fail: {:?}",
         *backend.events.lock().unwrap()
     );
+}
+
+#[tokio::test]
+async fn scale08_skewed_stats_are_bounded_and_missing_samples_remain_unknown() {
+    use std::sync::atomic::Ordering;
+    let (_temp, backend, node, mut spec, assignment) = fixture();
+    let node = Arc::new(node);
+    spec.resources = Resources {
+        cpu_millis: 1,
+        memory_bytes: 1,
+        disk_bytes: 0,
+    };
+    for i in 0..64 {
+        let mut spec = spec.clone();
+        spec.id = format!("skew-{i:02}");
+        let mut assignment = assignment.clone();
+        assignment.environment_id = spec.id.clone();
+        let result = node
+            .environment(spec, assignment)
+            .unwrap()
+            .create()
+            .await
+            .unwrap();
+        if i < 32 {
+            backend
+                .stats_delays
+                .lock()
+                .unwrap()
+                .insert(result.record.runtime.id, Duration::from_millis(200));
+        }
+    }
+    let before = node.metrics();
+    assert!(
+        before.contains("adx_node_environment_missing_samples{runtime_class=\"firecracker\"} 64\n")
+    );
+    assert!(!before.contains("adx_node_environment_memory_usage_bytes{"));
+    let start = std::time::Instant::now();
+    node.sample_metrics().await.unwrap();
+    let peak = backend.stats_peak.load(Ordering::SeqCst);
+    assert!(peak > 1 && peak <= 32);
+    assert_eq!(backend.sampled_runtimes.lock().unwrap().len(), 64);
+    let after = node.metrics();
+    assert!(after.contains(
+        "adx_node_environment_resource_sample_available{runtime_class=\"firecracker\"} 1\n"
+    ));
+    eprintln!("scale08 skewed_node_samples=64 slow_samples=32 injected_delay_ms=200 peak_concurrency={peak} elapsed_ms={}",start.elapsed().as_millis());
 }

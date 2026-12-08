@@ -145,6 +145,21 @@ impl PublishedSchedulerMetrics {
         }
     }
 
+    pub(crate) fn pending_summary(&self) -> (usize, Option<u64>, Option<u64>, usize) {
+        self.shards
+            .iter()
+            .map(|s| s.pending_summary())
+            .fold((0, None, None, 0), |a, b| {
+                (
+                    a.0 + b.0,
+                    a.1.into_iter().chain(b.1).min(),
+                    a.2.into_iter().chain(b.2).max(),
+                    a.3 + b.3,
+                )
+            })
+    }
+
+    #[cfg(test)]
     pub(crate) fn pending_times(&self) -> Vec<(String, u64)> {
         self.shards
             .iter()
@@ -357,7 +372,7 @@ impl Coordinator {
             }
         }
         let id = spec.id.clone();
-        let shard = self.submit(spec)?;
+        let shard = self.submit_kind(spec, true)?;
         self.recovery_requests.insert(id);
         Ok(shard)
     }
@@ -403,16 +418,22 @@ impl Coordinator {
     }
 
     pub fn submit(&mut self, spec: EnvironmentSpec) -> Result<usize> {
+        self.submit_kind(spec, false)
+    }
+    fn submit_kind(&mut self, spec: EnvironmentSpec, recovery: bool) -> Result<usize> {
         spec.validate()?;
         if self.retired.contains(&spec.id) {
             return Err(Error::Conflict);
         }
         if let Some((shard, existing)) = self.requests.get(&spec.id) {
-            return if *existing == spec {
-                Ok(*shard)
-            } else {
-                Err(Error::Conflict)
-            };
+            let shard = *shard;
+            if *existing != spec {
+                return Err(Error::Conflict);
+            }
+            if recovery {
+                self.shards[shard].mark_recovery(&spec.id);
+            }
+            return Ok(shard);
         }
         let preferred = if spec.snapshot_id.is_some() {
             self.candidate_shard(&spec, &BTreeSet::new(), None)?
@@ -426,7 +447,7 @@ impl Coordinator {
             shard
         });
         self.requests.insert(spec.id.clone(), (shard, spec.clone()));
-        self.shards[shard].enqueue(spec);
+        self.shards[shard].enqueue(spec, recovery);
         self.wake(shard);
         Ok(shard)
     }
@@ -835,7 +856,11 @@ impl Coordinator {
         self.shards
             .get_mut(assignment.shard_id)
             .ok_or(Error::NotFound)?
-            .retry(assignment, spec)?;
+            .retry(
+                assignment,
+                spec,
+                self.recovery_requests.contains(&assignment.environment_id),
+            )?;
         Arc::make_mut(&mut self.snapshot).remove(&assignment.environment_id);
         self.journal.record(&assignment.node_id);
         self.wake_pending(None);

@@ -31,6 +31,8 @@ mod node_retirement;
 mod observation;
 mod recovery;
 mod resume;
+#[cfg(test)]
+mod scale08_tests;
 mod scheduling;
 mod snapshot_preparation;
 mod snapshots;
@@ -945,7 +947,7 @@ impl CoordinatorRpc {
         tokio::spawn(run_claim_batches(session.clone(), claim_requests));
         let volume_changes = session.committed_changes();
         let monitoring = session.clone();
-        let business = match monitoring.business_counters().await {
+        let business = match monitoring.reconcile_business_counters().await {
             Ok(counters) => Some(observation::BusinessSnapshot {
                 counters,
                 refreshed: std::time::Instant::now(),
@@ -1093,12 +1095,19 @@ impl CoordinatorRpc {
             }
         });
         tokio::spawn(async move {
+            let mut reconciled = std::time::Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(cache) = weak.upgrade() else {
                     break;
                 };
-                match monitoring.business_counters().await {
+                let result = if reconciled.elapsed() >= Duration::from_secs(300) {
+                    reconciled = std::time::Instant::now();
+                    monitoring.reconcile_business_counters().await
+                } else {
+                    monitoring.business_counters().await
+                };
+                match result {
                     Ok(counters) => {
                         if let Ok(mut cache) = cache.write() {
                             *cache = Some(observation::BusinessSnapshot {

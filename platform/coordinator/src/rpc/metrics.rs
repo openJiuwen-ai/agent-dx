@@ -99,7 +99,11 @@ impl Published {
     }
 }
 
-fn verify_recovery(lifecycle: &lifecycle::Lifecycle, epoch: u64, generation: u64) -> Result<()> {
+pub(super) fn verify_recovery(
+    lifecycle: &lifecycle::Lifecycle,
+    epoch: u64,
+    generation: u64,
+) -> Result<()> {
     let view = lifecycle.recovery_view()?;
     if !view.healthy || view.epoch != epoch || view.generation != generation {
         return Err(Error::Unavailable(
@@ -162,7 +166,8 @@ impl CoordinatorRpc {
         tokio::task::spawn_blocking(move || {
             let published = service.0.metrics.scheduler()?;
             let scheduler = published.snapshot();
-            let queued = published.pending_times();
+            let queued = published.pending_summary();
+            let summary = lifecycle.environments.observation_summary();
             let nodes = service.0.metrics.nodes(service.0.heartbeat_timeout);
             let unavailable = nodes
                 .iter()
@@ -203,24 +208,8 @@ impl CoordinatorRpc {
                     out.gauge("adx_coordinator_node_heartbeat_age_seconds", &labels, *age);
                 }
             }
-            for environment in lifecycle.environments.values() {
-                let name = if environment.invalidated {
-                    "Invalidated".into()
-                } else if environment.recovery.as_ref().is_some_and(|r| r.pending) {
-                    "Recovering".into()
-                } else {
-                    environment
-                        .result
-                        .as_ref()
-                        .map_or("Reserved".into(), |r| format!("{:?}", r.state))
-                };
-                *counts
-                    .entry((
-                        environment.assignment.shard_id,
-                        environment.assignment.node_id.clone(),
-                        name,
-                    ))
-                    .or_default() += 1;
+            for (key, count) in &summary.states {
+                *counts.entry(key.clone()).or_default() += count;
             }
             for ((shard, node, state), count) in counts {
                 out.gauge(
@@ -238,7 +227,7 @@ impl CoordinatorRpc {
                 "# TYPE adx_environment_created_total counter\nadx_environment_created_total {}\n",
                 service.0.created.load(std::sync::atomic::Ordering::Relaxed)
             ));
-            output.push_str(&service.business_metrics(&queued, &lifecycle)?);
+            output.push_str(&service.business_metrics(queued, &summary)?);
             output.push_str(&session.publication_metrics()?);
             verify_recovery(&lifecycle, recovery.epoch, recovery.generation)?;
             Ok(output)
@@ -284,7 +273,7 @@ mod tests {
                 .unwrap();
             Arc::clone(&state.lifecycle)
         };
-        for inventory in [true, false] {
+        {
             let directory = Arc::clone(&lifecycle);
             let (locked, ready) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
@@ -297,14 +286,16 @@ mod tests {
                 });
             });
             ready.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), rpc.metrics())
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), rpc.interruption_details(""))
+                .await
+                .unwrap()
+                .unwrap();
             let service = rpc.clone();
-            let mut scrape = tokio::spawn(async move {
-                if inventory {
-                    service.environment_metrics().await
-                } else {
-                    service.metrics().await
-                }
-            });
+            let mut scrape = tokio::spawn(async move { service.environment_metrics().await });
             tokio::select! {
                 biased;
                 result = &mut scrape => panic!("formatting passed the locked catalog: {result:?}"),
@@ -397,7 +388,7 @@ mod tests {
         )
         .await
         .unwrap();
-        for inventory in [true, false] {
+        {
             let lifecycle = rpc.0.lifecycle.clone();
             let (locked, ready) = oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
@@ -411,13 +402,7 @@ mod tests {
             });
             ready.await.unwrap();
             let service = rpc.clone();
-            let mut scrape = tokio::spawn(async move {
-                if inventory {
-                    service.environment_metrics().await
-                } else {
-                    service.metrics().await
-                }
-            });
+            let mut scrape = tokio::spawn(async move { service.environment_metrics().await });
             tokio::select! {
                 biased;
                 result = &mut scrape => panic!("scrape passed a held inventory shard: {result:?}"),
@@ -449,5 +434,135 @@ mod tests {
             Err(Error::Unavailable(_))
         ));
         assert!(matches!(published.scheduler(), Err(Error::Unavailable(_))));
+    }
+    fn scale_environment(index: usize) -> StoredEnvironment {
+        let id = format!("scale-{index:06}");
+        let mut value: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "spec": {"id": id, "tenant_id":"tenant","image":"image","runtime_class":"runsc","priority":0,
+                "resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0}},
+            "assignment":{"environment_id":id,"node_id":format!("node-{}",index%1000),"shard_id":0,"generation":1,"devices":[]},
+            "creation_generation":1,"result":null
+        })).unwrap();
+        // All entries participate in the broad index; only one has reason oom.
+        value.last_interruption = Some(serde_json::from_value(serde_json::json!({
+            "event_id":format!("event-{index}"),"detected_at_unix_millis":1000,"assignment_generation":1,
+            "runtime_id":"runtime","worker_id":value.assignment.node_id,"reason":if index==99999 {"oom"} else {"unknown"},
+            "evidence_source":"coordinator","exit_code":null,"detail":"scale",
+            "incident_id":null,"occurred_at_unix_millis":null,"recovery_state":"waiting","recovery_kind":"none",
+            "recovery_worker_id":null,"recovery_runtime_id":null,"resolved_at_unix_millis":null
+        })).unwrap());
+        value
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn scale08_hundred_thousand_shared_observations_and_sparse_pages() {
+        let redis = super::super::cancellation_test_redis::Redis::new().await;
+        let rpc = CoordinatorRpc::new(
+            redis.store().await.begin(1).await.unwrap(),
+            Placement::Spread,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let catalog = &rpc.0.lifecycle.environments;
+        let rss_before = super::super::scale08_tests::rss_kib();
+        let build = std::time::Instant::now();
+        for i in 0..100_000 {
+            catalog.insert(format!("scale-{i:06}"), scale_environment(i));
+        }
+        eprintln!(
+            "scale08 populate_100k_ms={} rss_before_kib={rss_before:?} rss_after_kib={:?}",
+            build.elapsed().as_millis(),
+            super::super::scale08_tests::rss_kib()
+        );
+        let calls = catalog.snapshot_calls();
+        let state = rpc.0.state.lock().await;
+        for readers in [1, 8] {
+            let start = std::time::Instant::now();
+            let mut tasks = Vec::new();
+            for _ in 0..readers {
+                let rpc = rpc.clone();
+                tasks.push(tokio::spawn(async move {
+                    for _ in 0..5 {
+                        let text = rpc.metrics().await.unwrap();
+                        assert!(
+                            text.contains("adx_environment_creating{state=\"starting\"} 100000")
+                        );
+                    }
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+            eprintln!(
+                "scale08 readers={readers} scrapes={} elapsed_us={}",
+                readers * 5,
+                start.elapsed().as_micros()
+            );
+        }
+        let sparse = rpc
+            .interruption_details("reason=oom&include_resolved=true")
+            .await
+            .unwrap();
+        assert_eq!(sparse["items"].as_array().unwrap().len(), 1);
+        assert_eq!(sparse["scanned_candidates"], 1);
+        assert_eq!(sparse["total_environments"], 1);
+        let first = rpc
+            .interruption_details("worker_id=node-999&include_resolved=true&limit=9")
+            .await
+            .unwrap();
+        let mut ids = BTreeSet::new();
+        let mut next = first;
+        loop {
+            for item in next["items"].as_array().unwrap() {
+                assert!(ids.insert(item["environment_id"].as_str().unwrap().to_owned()));
+            }
+            let Some(cursor) = next["next_cursor"].as_str() else {
+                break;
+            };
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("worker_id", "node-999")
+                .append_pair("include_resolved", "true")
+                .append_pair("limit", "9")
+                .append_pair("cursor", cursor)
+                .finish();
+            next = rpc.interruption_details(&query).await.unwrap();
+        }
+        assert_eq!(ids.len(), 100);
+
+        let empty = rpc.interruption_details("since=999999").await.unwrap();
+        assert_eq!(empty["items"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["scanned_candidates"], 1024);
+        assert!(empty["next_cursor"].is_string());
+        assert!(empty["total_environments"].is_null());
+        assert_eq!(
+            catalog.snapshot_calls(),
+            calls,
+            "scrapers must not snapshot the catalog"
+        );
+        let summary = catalog.observation_summary();
+        assert_eq!(summary.starting, 100000);
+        let start = std::time::Instant::now();
+        for i in 0..1000 {
+            catalog.insert(format!("scale-{i:06}"), scale_environment(i));
+        }
+        eprintln!("scale08 duplicate_1000_us={}", start.elapsed().as_micros());
+        assert_eq!(catalog.observation_summary().starting, 100000);
+        drop(state);
+        // A prepared authoritative rebuild replaces summaries with the directory.
+        catalog.replace(BTreeMap::from([(
+            "scale-000001".into(),
+            scale_environment(1),
+        )]));
+        assert_eq!(catalog.observation_summary().starting, 1);
+        assert_eq!(
+            catalog
+                .observation_totals(&("unresolved".into(), "".into()))
+                .0,
+            1
+        );
     }
 }
