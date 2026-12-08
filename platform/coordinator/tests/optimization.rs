@@ -154,13 +154,20 @@ fn journal_overflow_rebuilds_candidates_instead_of_using_stale_capacity() {
 #[test]
 fn optimization_matches_uncached_selection_under_mixed_mutations() {
     for policy in [Placement::Pack, Placement::Spread] {
-        let mut fast = Coordinator::new(2, policy).unwrap();
+        // Compare selection semantics under identical attempt budgets. Wall-clock
+        // yields can advance the two queues differently when the host is busy;
+        // time-budget behavior is covered separately in optimization_safety.rs.
+        let config = SchedulerConfig {
+            max_duration: Duration::MAX,
+            ..Default::default()
+        };
+        let mut fast = Coordinator::with_config(2, policy, config.clone()).unwrap();
         let mut slow = Coordinator::with_config(
             2,
             policy,
             SchedulerConfig {
                 candidate_cache_entries: 0,
-                ..Default::default()
+                ..config
             },
         )
         .unwrap();

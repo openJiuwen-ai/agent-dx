@@ -66,3 +66,32 @@ make rust-check JOBS=2
 
 The certificate command requires a new output directory. Use another directory
 when rerunning certificate generation and adjust `ADX_TEST_TLS_DIR` accordingly.
+
+## CI follow-up: scheduling comparison under host pauses
+
+Remote UT for `e2d8e8b54143ec5037eb9d707c81dc2aff7609fc` failed only in the
+Platform component, at
+`optimization_matches_uncached_selection_under_mixed_mutations`. Execd,
+Gateway, AFS and source-gate passed. The failing comparison and scheduler were
+unchanged by the snapshot resource work.
+
+The comparison used the production 10 ms round budget for both cached and
+uncached schedulers. A host pause can make only one round yield, advancing the
+queues differently before their assignments are compared. The baseline passed
+50 normal runs, but failed its first run with repeated 20 ms pauses of the
+test process. The test now disables wall-clock expiry for both schedulers while
+retaining identical attempt budgets and exact assignment assertions. Production
+budgets are unchanged; `optimization_safety.rs` separately tests timed yields.
+
+Evidence is retained under `out/pr549-ci/`: the remote report and complete
+Platform log, `baseline-normal.log`, and `baseline-paused.log`.
+
+After the fix, all 100 runs with the same pause injection passed. The complete
+`optimization`, `optimization_safety` and `fairness` suites also passed,
+including the independent timed-yield test. See `fixed-paused.log` and
+`scheduling-tests.log`. These are local scheduler checks, not cluster acceptance.
+
+```bash
+cargo test --locked -j 2 -p adx-coordinator \
+  --test optimization --test optimization_safety --test fairness -- --test-threads=2
+```
