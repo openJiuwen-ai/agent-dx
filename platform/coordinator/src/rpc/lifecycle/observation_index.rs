@@ -204,13 +204,14 @@ impl Observations {
     pub(in crate::rpc) fn summary(&self) -> Summary {
         let mut total = Summary::default();
         for shard in &self.shards {
-            let view = read(shard);
-            let s = &view.summary;
-            for (key, value) in &s.states {
-                *total.states.entry(key.clone()).or_default() += value;
+            // Copy only this shard's maintained aggregate. Merge and destroy
+            // temporary keys after releasing the publication lock.
+            let s = read(shard).summary.clone();
+            for (key, value) in s.states {
+                *total.states.entry(key).or_default() += value;
             }
-            for (key, value) in &s.unrecovered {
-                *total.unrecovered.entry(key.clone()).or_default() += value;
+            for (key, value) in s.unrecovered {
+                *total.unrecovered.entry(key).or_default() += value;
             }
             total.starting += s.starting;
             total.unknown_ages += s.unknown_ages;
