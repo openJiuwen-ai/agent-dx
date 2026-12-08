@@ -249,6 +249,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
 }
 
 pub struct Fixture {
+    pub channel: adx_transport::rpc::RpcChannel,
     pub authority: Authority,
     pub client:
         pb::coordinator_service_client::CoordinatorServiceClient<adx_transport::rpc::RpcChannel>,
@@ -280,11 +281,11 @@ impl Fixture {
             .connect()
             .await
             .unwrap();
+        let channel = transport.wrap(channel);
         Self {
+            channel: channel.clone(),
             authority,
-            client: pb::coordinator_service_client::CoordinatorServiceClient::new(
-                transport.wrap(channel),
-            ),
+            client: pb::coordinator_service_client::CoordinatorServiceClient::new(channel),
             registration: pb::RegisterNodeRequest {
                 node_id: "n".into(),
                 session_id: "test-session".into(),
@@ -304,7 +305,7 @@ impl Fixture {
         }
         let (reporting, task) = adxlet::node_reconciliation::NodeReporting::new(
             manager.clone(),
-            self.client.clone(),
+            pb::coordinator_service_client::CoordinatorServiceClient::new(self.channel.clone()),
             self.registration.clone(),
             timeout,
             interval,

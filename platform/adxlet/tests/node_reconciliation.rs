@@ -866,3 +866,28 @@ async fn interrupted_or_changed_epoch_reference_chunks_never_authorize_cleanup()
         );
     }
 }
+
+#[tokio::test]
+async fn journal_assignment_queries_reuse_the_completed_global_reference_version() {
+    use adxlet::StateSink;
+    let node = authority::manager(Arc::new(Runtime::default()));
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    fixture.authority.inspections.lock().unwrap().clear();
+    let sink = adxlet::rpc::CoordinatorStateSink::with_rpc_channel(
+        fixture.channel.clone(),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_session("test-session".into());
+    let record: adx_core::EnvironmentRecord = serde_json::from_value(serde_json::json!({
+        "spec":creating_spec(), "assignment":{"environment_id":"creating","node_id":"n","shard_id":0,"generation":1,"devices":[]},
+        "runtime":{"id":"creating-1","ip":"10.0.0.2"}, "state":"Running", "revision":1, "resources_held":true,
+        "restart_attempts":0,"restart_pending":false,"execution_artifacts":[]
+    })).unwrap();
+    assert!(!sink.has_current_assignment(&record).await.unwrap());
+    assert!(!sink.has_current_assignment(&record).await.unwrap());
+    let queries = fixture.authority.inspections.lock().unwrap();
+    assert!(queries[0].references_version.is_empty());
+    assert_eq!(queries[1].references_version, "0/1/1");
+}

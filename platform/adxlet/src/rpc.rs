@@ -1087,6 +1087,7 @@ pub struct CoordinatorStateSink {
     client: Arc<
         std::sync::RwLock<pb::coordinator_service_client::CoordinatorServiceClient<RpcChannel>>,
     >,
+    inspection_version: Arc<std::sync::Mutex<String>>,
     session_id: String,
     timeout: Duration,
 }
@@ -1111,6 +1112,7 @@ impl CoordinatorStateSink {
             client: Arc::new(std::sync::RwLock::new(
                 pb::coordinator_service_client::CoordinatorServiceClient::new(channel),
             )),
+            inspection_version: Arc::default(),
             session_id: String::new(),
             timeout,
         })
@@ -1149,6 +1151,11 @@ impl StateSink for CoordinatorStateSink {
         let mut query = pb::InspectNodeRequest {
             node_id: record.assignment.node_id.clone(),
             session_id: self.session_id.clone(),
+            references_version: self
+                .inspection_version
+                .lock()
+                .map_err(|_| Error::Unavailable("inspection version poisoned".into()))?
+                .clone(),
             ..Default::default()
         };
         let mut assembly = adx_protocol::inspection::Assembly::default();
@@ -1167,6 +1174,14 @@ impl StateSink for CoordinatorStateSink {
                 .checked_add(1)
                 .ok_or_else(|| Error::Unavailable("inspection page overflow".into()))?;
             if let Some(complete) = assembly.push(page)? {
+                // Assignment checks consume only the node directory, but retain
+                // the fully received global version to avoid replaying it for
+                // every journal entry. Partial transfers never update this token.
+                *self
+                    .inspection_version
+                    .lock()
+                    .map_err(|_| Error::Unavailable("inspection version poisoned".into()))? =
+                    complete.version;
                 break complete.catalog;
             }
         };
