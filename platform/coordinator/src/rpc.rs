@@ -32,6 +32,8 @@ mod observation;
 mod recovery;
 mod resume;
 #[cfg(test)]
+mod scale08_latency_tests;
+#[cfg(test)]
 mod scale08_tests;
 mod scheduling;
 mod snapshot_preparation;

@@ -308,6 +308,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn future_creation_times_expose_clock_skew_without_inventing_age_counts() {
+        let redis = super::super::cancellation_test_redis::Redis::new().await;
+        let rpc = CoordinatorRpc::new(
+            redis.store().await.begin(1).await.unwrap(),
+            Placement::Spread,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let mut value = serde_json::to_value(super::super::scale08_tests::environment(0)).unwrap();
+        value["creation"] = serde_json::json!({
+            "request_id":"request", "result":"unsettled", "reason":null,
+            "settled_at_unix_millis":null, "started_at_unix_millis":u64::MAX
+        });
+        rpc.0.lifecycle.environments.insert(
+            "bench-000000".into(),
+            serde_json::from_value(value).unwrap(),
+        );
+        let snapshots = rpc.0.lifecycle.environments.snapshot_calls();
+        let state = rpc.0.state.lock().await;
+        let text = rpc.metrics().await.unwrap();
+        assert!(text.contains("adx_environment_create_wait_clock_skew{state=\"starting\"} 1"));
+        assert!(!text.contains("adx_environment_create_wait_age_unknown{state=\"starting\"}"));
+        assert!(!text.contains("adx_environment_create_oldest_wait_seconds{state=\"starting\"}"));
+        assert_eq!(rpc.0.lifecycle.environments.snapshot_calls(), snapshots);
+        drop(state);
+        rpc.0.lifecycle.environments.remove("bench-000000");
+        let text = rpc.metrics().await.unwrap();
+        assert!(text.contains("adx_environment_create_wait_clock_skew{state=\"starting\"} 0"));
+        assert!(text.contains("adx_environment_create_wait_age_unknown{state=\"starting\"} 0"));
+    }
+
     fn queued_spec(id: &str) -> EnvironmentSpec {
         serde_json::from_value(serde_json::json!({
             "id": id, "tenant_id": "tenant", "image": "image", "runtime_class": "runsc",

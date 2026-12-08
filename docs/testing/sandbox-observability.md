@@ -76,6 +76,8 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 | `adx_observability_history_known` | gauge/布尔 | 新增；是否具有可信统计覆盖起点，尚未确认起点时为 0 | Coordinator |
 | `adx_observability_started_timestamp_seconds` | gauge/Unix 秒 | 新增；可信统计覆盖起点，未知时不导出 | Coordinator |
 
+Grafana 的 Wait Age Validity 面板同时显示未知年龄计数与时钟偏移标志。存在未来创建时间时，计数不可用；使用 `clock_skew=1` 判断原因，不能把缺失样本补成 0。
+
 `pressure.memory_enabled` 和 `pressure.disk_enabled` 默认均为 `true`。
 `resource="memory"` 的 pressure 百分比来自 `/proc/meminfo` 的整节点
 `(MemTotal - MemAvailable) / MemTotal`，与 cgroup 限额和 Environment 资源预留独立。

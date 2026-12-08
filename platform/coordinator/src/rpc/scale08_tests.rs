@@ -1,7 +1,9 @@
-//! Reproducible component workload, also run unchanged at the recorded base.
+//! Reproducible saturation workload, also run unchanged at the recorded base.
+//! Readers wait after each response, so their offered rate varies with cost.
+//! Use `scale08_latency_tests` for fixed-cadence lifecycle latency comparisons.
 use super::*;
 
-fn environment(index: usize) -> StoredEnvironment {
+pub(super) fn environment(index: usize) -> StoredEnvironment {
     let id = format!("bench-{index:06}");
     serde_json::from_value(serde_json::json!({
         "spec":{"id":id,"tenant_id":"tenant","image":"image","runtime_class":"runsc","priority":0,

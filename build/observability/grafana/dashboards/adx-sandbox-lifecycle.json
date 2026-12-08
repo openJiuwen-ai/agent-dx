@@ -259,9 +259,9 @@
     },
     {
       "id": 7,
-      "title": "Unknown Wait Age",
+      "title": "Wait Age Validity",
       "type": "timeseries",
-      "description": "",
+      "description": "Unknown-age count is unavailable while a future creation timestamp exists. Clock skew is a separate 0/1 signal; absent counts must not be treated as zero.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -284,7 +284,13 @@
           "refId": "A",
           "expr": "adx_environment_create_wait_age_unknown{cluster=~\"$cluster\",adx_env=~\"$adx_env\"}",
           "instant": false,
-          "legendFormat": "{{cluster}} / {{adx_env}} {{outcome}} {{state}} {{stage}} {{reason}} {{result}}"
+          "legendFormat": "{{cluster}} / {{adx_env}} unknown / {{state}}"
+        },
+        {
+          "refId": "B",
+          "expr": "adx_environment_create_wait_clock_skew{cluster=~\"$cluster\",adx_env=~\"$adx_env\"}",
+          "instant": false,
+          "legendFormat": "{{cluster}} / {{adx_env}} clock skew / {{state}}"
         }
       ],
       "options": {
