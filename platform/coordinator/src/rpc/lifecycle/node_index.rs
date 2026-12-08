@@ -200,6 +200,14 @@ impl EnvironmentCatalog {
         read(&self.directory).records.snapshot()
     }
 
+    #[cfg(test)]
+    pub(in super::super) fn snapshot_calls(&self) -> usize {
+        read(&self.directory)
+            .records
+            .snapshot_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(in super::super) fn values(&self) -> impl Iterator<Item = Arc<StoredEnvironment>> {
         self.snapshot().into_values()
     }

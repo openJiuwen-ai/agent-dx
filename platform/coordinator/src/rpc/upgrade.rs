@@ -1,6 +1,6 @@
 //! Operator-only upgrade orchestration; execution remains owned by adxlet.
 use super::*;
-use crate::storage::{UpgradeNode, UpgradeOperation, UpgradeTask};
+use crate::storage::{ScopedRetirement, UpgradeNode, UpgradeOperation, UpgradeTask};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -11,6 +11,8 @@ struct Begin {
     namespace: String,
     daemonset_uid: String,
     target_image: String,
+    #[serde(default)]
+    scoped_registration: bool,
     nodes: Vec<UpgradeNode>,
 }
 #[derive(Clone, Default, Deserialize)]
@@ -42,8 +44,42 @@ struct Action {
     checkpoint_storage_alias: String,
 }
 
+impl Action {
+    fn retirement(&self) -> ScopedRetirement {
+        ScopedRetirement {
+            operation_id: self.operation_id.clone(),
+            pod_uid: self.pod_uid.clone(),
+            node_session_id: self.node_session_id.clone(),
+            target_node_id: self.target_node_id.clone(),
+        }
+    }
+}
+
 fn parse<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|_| Error::Invalid("invalid upgrade request".into()))
+}
+
+fn require_bootstrap_session(
+    view: &pb::NodeUpgradeInspection,
+    expected_session: &str,
+) -> Result<()> {
+    if view.node_session_id != expected_session
+        || view.protocol_version != 3
+        || !view.guarded_resume
+        || view.phase != "isolated"
+        || !view.task_id.is_empty()
+        || view.epoch != 0
+        || view.unknown
+        || view.may_have_executed
+        || !view.grants.is_empty()
+        || view.controllers != 0
+        || view.holds != 0
+        || view.backends != 0
+        || view.authority_tasks != 0
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }
 
 fn replacement_binding(
@@ -91,6 +127,95 @@ fn replacement_binding(
         return Err(Error::Conflict);
     }
     Ok(true)
+}
+
+// Return false for an acknowledged current-session gate. Return true for a
+// fresh isolated session or a crash after persisting its control intent.
+fn session_rebind_needed(
+    task: &UpgradeTask,
+    request: &Action,
+    current: &StoredNode,
+    view: &pb::NodeUpgradeInspection,
+) -> Result<bool> {
+    let id = &request.node_id;
+    let binding = task.nodes.get(id).ok_or(Error::Conflict)?;
+    let session = current.session.as_ref().ok_or(Error::Conflict)?;
+    let verified = binding.phase == "verified"
+        && (task.scoped_registration || binding.pod_uid != binding.original_pod_uid);
+    let source = matches!(binding.phase.as_str(), "evacuating" | "draining")
+        && binding.pod_uid == binding.original_pod_uid;
+    let owned_pause = current.scheduling_paused
+        && current
+            .upgrade_pause
+            .as_ref()
+            .is_some_and(|owner| owner.task_id == task.task_id && owner.epoch == task.epoch);
+    if !matches!(task.phase.as_str(), "Active" | "Aborting")
+        || (!verified && !source)
+        || request.pod_uid.is_empty()
+        || request.pod_uid != binding.pod_uid
+        || request.node_session_id != session.id
+        || !session.routable
+        || binding.permit_id.is_some()
+        || binding.delete_resource_version.is_some()
+        || view.protocol_version != 3
+        || !view.guarded_resume
+        || view.node_session_id != session.id
+        || view.task_id != task.task_id
+        || view.epoch != task.epoch
+        || view.unknown
+        || task.operations.values().any(|op| {
+            (source
+                && op.source_node_id == *id
+                && op.phase != "Completed"
+                && !(task.phase == "Aborting" && op.phase == "Cancelled"))
+                || (!op.settled() && (op.source_node_id == *id || op.target_node_id == *id))
+        })
+    {
+        return Err(Error::Conflict);
+    }
+    let same_session = session.id == binding.node_session_id;
+    if same_session
+        && view.revision == binding.control_revision
+        && ((view.phase == binding.phase && (verified || owned_pause))
+            || (verified && view.phase == "released"))
+    {
+        return Ok(false);
+    }
+    if !owned_pause
+        || view.phase != "isolated"
+        || !view.grants.is_empty()
+        || (if same_session {
+            view.revision >= binding.control_revision
+        } else {
+            view.revision <= binding.control_revision
+        })
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(true)
+}
+
+fn require_verified_node(node: &StoredNode, inspection: &pb::NodeUpgradeInspection) -> Result<()> {
+    let scope = node.node.labels.get("ADX_CHECKPOINT_SCOPE");
+    if inspection.unknown
+        || node
+            .session
+            .as_ref()
+            .is_none_or(|session| !session.routable)
+        || node.checkpoint_gc_fenced
+        || scope.is_none_or(|scope| scope.is_empty() || !node.checkpoint_scopes.contains(scope))
+        || node.node.labels.get("ADX_RECOVERY_ROOTFS_SHA256")
+            != Some(&inspection.runtime_rootfs_sha256)
+        || node.node.labels.get("ADX_RECOVERY_ROOTFS_PATH") != Some(&inspection.runtime_rootfs_path)
+        || !node.node.runtime_classes.iter().any(|runtime| {
+            crate::storage::recovery_profile_requirements(runtime, &node.node.labels).is_ok()
+        })
+    {
+        return Err(Error::Invalid(
+            "node recovery capabilities are unavailable or unverified".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn evidence(i: &pb::NodeUpgradeInspection, node: Option<&UpgradeNode>, id: &str) -> Value {
@@ -223,13 +348,15 @@ impl CoordinatorRpc {
             return Err(Error::Conflict);
         }
         // Persist revocation/authorization intent before it can affect execution.
-        entry.control_revision = entry
-            .control_revision
-            .checked_add(1)
-            .ok_or(Error::Conflict)?;
-        entry.phase = workflow_phase.into();
-        entry.permit_id = None;
-        *task = self.save_task(task.clone()).await?;
+        if workflow_phase != "verifying" || entry.phase != "verifying" {
+            entry.control_revision = entry
+                .control_revision
+                .checked_add(1)
+                .ok_or(Error::Conflict)?;
+            entry.phase = workflow_phase.into();
+            entry.permit_id = None;
+            *task = self.save_task(task.clone()).await?;
+        }
         let entry = task.nodes.get(id).ok_or(Error::Conflict)?;
         let control = pb::NodeUpgradeControl {
             task_id: task.task_id.clone(),
@@ -249,7 +376,8 @@ impl CoordinatorRpc {
             || response.node_session_id != control.node_session_id
             || response.revision != control.revision
             || response.phase != control.phase
-            || (workflow_phase == "RestoredOriginal" && response.unknown)
+            || (response.unknown
+                && (task.scoped_registration || workflow_phase == "RestoredOriginal"))
         {
             return Err(Error::Conflict);
         }
@@ -303,7 +431,7 @@ impl CoordinatorRpc {
                 return Ok(
                     json!({"version":2,"node_protocol_version":3,"planned_migration":true,"paused_transfer":true,
                 "quiesce":true,"drain":true,"guarded_resume":true,"migrate_deferral":true,
-                "session_isolation":true,"recovery_compatibility":true,"runtime_rootfs_identity":true}),
+                "session_isolation":true,"session_rebind":true,"scoped_registration":true,"scoped_retirement":true,"recovery_compatibility":true,"runtime_rootfs_identity":true}),
                 );
             }
             if method == hyper::Method::GET {
@@ -356,6 +484,18 @@ impl CoordinatorRpc {
                 .await?
                 .ok_or(Error::NotFound)?;
             task.require_protocol()?;
+            if action == "retire-node"
+                && task.scoped_registration
+                && task.task_id == id
+                && task.epoch == request.epoch
+            {
+                if let Some(receipt) = task.retired_nodes.get(&request.node_id) {
+                    if *receipt != request.retirement() {
+                        return Err(Error::Conflict);
+                    }
+                    return serde_json::to_value(task).map_err(|_| Error::Conflict);
+                }
+            }
             if !task.active()
                 && task.task_id == id
                 && task.epoch == request.epoch
@@ -367,6 +507,22 @@ impl CoordinatorRpc {
                 return serde_json::to_value(task).map_err(|_| Error::Conflict);
             }
             task.fence(id, request.epoch)?;
+            if task.scoped_registration
+                && (request.delete_intent
+                    || !matches!(
+                        action,
+                        "complete"
+                            | "enroll-node"
+                            | "retire-node"
+                            | "quiesce"
+                            | "verify-node"
+                            | "rebind-session"
+                    )
+                    || (!matches!(action, "complete" | "enroll-node")
+                        && !task.nodes.contains_key(&request.node_id)))
+            {
+                return Err(Error::Conflict);
+            }
             self.observe_upgrade_operations(&mut task).await?;
             if task.phase == "Aborting"
                 && !matches!(action, "abort" | "revoke-delete")
@@ -391,6 +547,9 @@ impl CoordinatorRpc {
         }
         Box::pin(async move {
             match action {
+                "retire-node" => self.retire_scoped_node(&mut task, &request).await?,
+                "enroll-node" => self.enroll_scoped_node(&mut task, &request).await?,
+                "rebind-session" => self.rebind_node_session(&mut task, &request).await?,
                 "prepare-node" | "drain-node" => {
                     let drain = action == "drain-node";
                     let phase = if drain { "draining" } else { "evacuating" };
@@ -437,7 +596,12 @@ impl CoordinatorRpc {
                         .await?;
                 }
                 "quiesce" => {
-                    if request.rollback && task.phase != "Aborting" {
+                    if (task.scoped_registration
+                        && task.nodes.get(&request.node_id).is_some_and(|node| {
+                            matches!(node.phase.as_str(), "verifying" | "verified")
+                        }))
+                        || (request.rollback && task.phase != "Aborting")
+                    {
                         return Err(Error::Conflict);
                     }
                     if request.delete_intent {
@@ -451,7 +615,7 @@ impl CoordinatorRpc {
                     let current = self.upgrade_node(&request.node_id).await?;
                     let observation = self.node_view(&current, "").await?;
                     if !self
-                        .rebind_restarted_source(&mut task, &request, &current, &observation)
+                        .rebind_restarted_source(&mut task, &request, &current, &observation, false)
                         .await?
                     {
                         let replacement =
@@ -521,34 +685,29 @@ impl CoordinatorRpc {
                     self.bind_node(&mut task, &request, false).await?;
                     let target = self.upgrade_node(&request.node_id).await?;
                     let inspection = self.node_view(&target, "").await?;
-                    let scope = target.node.labels.get("ADX_CHECKPOINT_SCOPE");
-                    if inspection.unknown
-                        || target
-                            .session
-                            .as_ref()
-                            .is_none_or(|session| !session.routable)
-                        || target.checkpoint_gc_fenced
-                        || scope.is_none_or(|scope| {
-                            scope.is_empty() || !target.checkpoint_scopes.contains(scope)
-                        })
-                        || target.node.labels.get("ADX_RECOVERY_ROOTFS_SHA256")
-                            != Some(&inspection.runtime_rootfs_sha256)
-                        || target.node.labels.get("ADX_RECOVERY_ROOTFS_PATH")
-                            != Some(&inspection.runtime_rootfs_path)
-                        || !target.node.runtime_classes.iter().any(|runtime| {
-                            crate::storage::recovery_profile_requirements(
-                                runtime,
-                                &target.node.labels,
-                            )
-                            .is_ok()
-                        })
-                    {
-                        return Err(Error::Invalid(
-                            "node recovery capabilities are unavailable or unverified".into(),
-                        ));
-                    }
+                    require_verified_node(&target, &inspection)?;
                     let node = task.nodes.get(&request.node_id).ok_or(Error::Conflict)?;
-                    if node.phase != "verified" {
+                    let scoped_verification = task.scoped_registration && node.phase != "verified";
+                    if scoped_verification && !task.owns_upgrade_pause(&target) {
+                        return Err(Error::Conflict);
+                    }
+                    if scoped_verification && node.phase == "verifying" {
+                        // The first attempt consumed the permit before sending its control.
+                        // Replay exactly that revision, whether it reached this session or not.
+                        if inspection.task_id != task.task_id
+                            || inspection.epoch != task.epoch
+                            || !inspection.guarded_resume
+                            || !inspection.grants.is_empty()
+                            || !((inspection.phase == "verified"
+                                && inspection.revision == node.control_revision)
+                                || (inspection.phase == "quiescing"
+                                    && inspection.strict_empty
+                                    && inspection.revision.checked_add(1)
+                                        == Some(node.control_revision)))
+                        {
+                            return Err(Error::Conflict);
+                        }
+                    } else if node.phase != "verified" {
                         if node.permit_id.as_deref() != Some(&request.permit_id)
                             || node.phase != "quiescing"
                         {
@@ -559,10 +718,75 @@ impl CoordinatorRpc {
                             return Err(Error::Conflict);
                         }
                     }
-                    self.control(&mut task, &request.node_id, "verified", vec![])
+                    if scoped_verification {
+                        self.control_with_phase(
+                            &mut task,
+                            &request.node_id,
+                            "verified",
+                            "verifying",
+                            vec![],
+                        )
                         .await?;
-                    self.set_upgrade_scheduling(&task, &request.node_id, false)
-                        .await?;
+                        let session = self.upgrade_session().await;
+                        let transport = session.transport_generation();
+                        let result = session
+                            .confirm_scoped_verification(&task, &request.node_id)
+                            .await;
+                        let mut state = self.0.state.lock().await;
+                        let (confirmed, _) = result.inspect_err(|error| {
+                            if matches!(error, Error::Unavailable(_)) {
+                                state.set_recovery(true);
+                            }
+                        })?;
+                        if state.session.epoch() != session.epoch()
+                            || session.transport_generation() != transport
+                        {
+                            state.set_recovery(true);
+                            return Err(Error::Unavailable(
+                                "verification publication changed; retry".into(),
+                            ));
+                        }
+                        state.healthy()?;
+                        let id = &request.node_id;
+                        let expected = &confirmed.nodes[id].node_session_id;
+                        let current = state.nodes.get(id).ok_or(Error::Conflict)?;
+                        let mut node = session.observed_node(id).ok_or(Error::Conflict)?;
+                        let same_session = |node: &StoredNode| {
+                            node.session
+                                .as_ref()
+                                .is_some_and(|s| s.routable && &s.id == expected)
+                        };
+                        if !same_session(current) || !same_session(&node) {
+                            return Err(Error::Conflict);
+                        }
+                        // A heartbeat can refresh this session while the CAS is
+                        // in flight. Keep its current resources and the durable pause.
+                        if current.session.as_ref().map(|s| s.sequence)
+                            > node.session.as_ref().map(|s| s.sequence)
+                        {
+                            let mut refreshed = current.clone();
+                            refreshed.upgrade_pause = node.upgrade_pause;
+                            refreshed.scheduling_paused = node.scheduling_paused;
+                            refreshed.node.available = !refreshed.scheduling_paused
+                                && state.live.get(id).is_some_and(|live| {
+                                    &live.session == expected
+                                        && live.inspected
+                                        && !live.expired
+                                        && !live.report.reconciling
+                                        && live.report.accepting_allocations
+                                        && live.last_seen.elapsed() < self.0.heartbeat_timeout
+                                });
+                            state.session.observe_node(refreshed.clone());
+                            node = refreshed;
+                        }
+                        self.publish_upgrade_scheduling(&mut state, id, node)?;
+                        task = confirmed;
+                    } else {
+                        self.control(&mut task, &request.node_id, "verified", vec![])
+                            .await?;
+                        self.set_upgrade_scheduling(&task, &request.node_id, false)
+                            .await?;
+                    }
                 }
                 "complete" => {
                     if task.phase != "Active"
@@ -613,6 +837,112 @@ impl CoordinatorRpc {
             }
             serde_json::to_value(task).map_err(|_| Error::Conflict)
         })
+    }
+
+    async fn rebind_node_session(&self, task: &mut UpgradeTask, request: &Action) -> Result<()> {
+        let id = &request.node_id;
+        let current = self.upgrade_node(id).await?;
+        let (mut client, view) = self.checked_node(&current, "").await?;
+        let needs_control = session_rebind_needed(task, request, &current, &view)?;
+        let phase = task.nodes.get(id).ok_or(Error::Conflict)?.phase.clone();
+        let verified = phase == "verified";
+        if verified {
+            // The Pod may already own new workloads. Revalidate recovery and
+            // admission on its known UID without requiring it to appear empty.
+            require_verified_node(&current, &view)?;
+        }
+        if needs_control {
+            let grants = if verified {
+                Vec::new()
+            } else {
+                let session = self.upgrade_session().await;
+                let snapshot = session.snapshot().await?;
+                // Freeze cancels a Prepared migration only on its original owner.
+                // Reopen that generation only after confirming it still owns the record.
+                for op in task
+                    .operations
+                    .values()
+                    .filter(|op| op.source_node_id == *id && op.phase == "Cancelled")
+                {
+                    match snapshot.environments.get(&op.environment_id) {
+                        Some(stored)
+                            if stored.result.as_ref().is_some_and(|record| {
+                                (record.state == EnvironmentState::Deleted
+                                    && !record.resources_held
+                                    && stored.assignment.generation >= op.source_generation)
+                                    || (record.state != EnvironmentState::Deleted
+                                        && !stored.invalidated
+                                        && record.assignment == stored.assignment
+                                        && stored.assignment.node_id == *id
+                                        && stored.assignment.generation == op.source_generation)
+                            }) => {}
+                        None if session
+                            .confirmed_deletion(&op.environment_id, op.source_generation)
+                            .await? => {}
+                        _ => return Err(Error::Conflict),
+                    }
+                }
+                // A completed transfer fences the old generation. Never reopen
+                // it if the durable receipt and the ownership snapshot disagree.
+                if task.operations.values().any(|op| {
+                    op.phase == "Completed"
+                        && op.source_node_id == *id
+                        && snapshot
+                            .environments
+                            .get(&op.environment_id)
+                            .is_some_and(|stored| {
+                                stored.assignment.generation <= op.source_generation
+                                    && stored.result.as_ref().is_none_or(|r| {
+                                        r.state != EnvironmentState::Deleted || r.resources_held
+                                    })
+                            })
+                }) {
+                    return Err(Error::Conflict);
+                }
+                snapshot
+                    .environments
+                    .values()
+                    .filter(|stored| {
+                        stored.assignment.node_id == *id
+                            && !stored.invalidated
+                            && stored
+                                .result
+                                .as_ref()
+                                .is_some_and(|record| record.state != EnvironmentState::Deleted)
+                    })
+                    .map(|stored| {
+                        let mut actions = vec!["route".into(), "adopt".into()];
+                        if task.phase == "Active" {
+                            actions.extend(["pause".into(), "resume".into()]);
+                        }
+                        pb::NodeUpgradeGrant {
+                            environment_id: stored.spec.id.clone(),
+                            assignment_generation: stored.assignment.generation,
+                            actions,
+                        }
+                    })
+                    .collect()
+            };
+            let binding = task.nodes.get_mut(id).ok_or(Error::Conflict)?;
+            binding.node_session_id.clone_from(&view.node_session_id);
+            binding.control_revision = binding.control_revision.max(view.revision);
+            if self.control(task, id, &phase, grants).await?.unknown {
+                return Err(Error::Unavailable(
+                    "rebound node admission is not yet confirmed".into(),
+                ));
+            }
+        }
+        if verified {
+            self.set_upgrade_scheduling(task, id, false).await?;
+        }
+        wake_reconciliation(
+            &mut client,
+            &request.node_session_id,
+            false,
+            tokio::time::Instant::now() + self.0.timeout.min(Duration::from_millis(250)),
+        )
+        .await;
+        Ok(())
     }
 
     async fn observe_upgrade_operations(&self, task: &mut UpgradeTask) -> Result<()> {
@@ -682,7 +1012,7 @@ impl CoordinatorRpc {
         }
         let current = self.upgrade_node(id).await?;
         let session = current.session.as_ref().ok_or(Error::Conflict)?;
-        let rebound = task.has_deferral_rebind(id);
+        let rebound = task.has_rebound_source(id);
         let node = task.nodes.get_mut(id).ok_or(Error::Conflict)?;
         let release_recorded = matches!(node.phase.as_str(), "verified" | "RestoredOriginal");
         if node.pod_uid != request.pod_uid
@@ -767,7 +1097,7 @@ impl CoordinatorRpc {
             .collect();
         for id in &sources {
             let node = &task.nodes[id];
-            let rebound = task.has_deferral_rebind(id);
+            let rebound = task.has_rebound_source(id);
             if node.pod_uid != node.original_pod_uid
                 || (node.node_session_id != node.original_session_id && !rebound)
             {
@@ -941,6 +1271,7 @@ impl CoordinatorRpc {
                 || old.epoch != request.epoch
                 || old.daemonset_uid != request.daemonset_uid
                 || old.target_image != request.target_image
+                || old.scoped_registration != request.scoped_registration
                 || old.namespace != request.namespace
             {
                 return Err(Error::Conflict);
@@ -958,7 +1289,14 @@ impl CoordinatorRpc {
             {
                 return Err(Error::Conflict);
             }
-            self.inspect_upgrade(&item.node_id).await?;
+            if request.scoped_registration {
+                require_bootstrap_session(
+                    &self.node_view(&node, "").await?,
+                    &item.node_session_id,
+                )?;
+            } else {
+                self.inspect_upgrade(&item.node_id).await?;
+            }
             item.original_pod_uid = item.pod_uid.clone();
             item.original_session_id = item.node_session_id.clone();
             item.original_paused = node.scheduling_paused;
@@ -979,10 +1317,147 @@ impl CoordinatorRpc {
             target_image: request.target_image,
             revision: 0,
             phase: "Active".into(),
+            scoped_registration: request.scoped_registration,
             nodes,
+            retired_nodes: BTreeMap::new(),
             operations: BTreeMap::new(),
         };
         serde_json::to_value(session.save_upgrade(task, None).await?).map_err(|_| Error::Conflict)
+    }
+    async fn retire_scoped_node(&self, task: &mut UpgradeTask, r: &Action) -> Result<()> {
+        let id = &r.node_id;
+        let target = task.nodes.get(&r.target_node_id).ok_or(Error::Conflict)?;
+        if !task.may_retire_scoped_member(id, &r.node_session_id)
+            || task
+                .nodes
+                .get(id)
+                .is_none_or(|binding| binding.pod_uid != r.pod_uid)
+            || !task.operations.is_empty()
+            || r.target_node_id == *id
+            || target.phase != "verified"
+            || task.retired_nodes.values().any(|receipt| {
+                receipt.target_node_id == r.target_node_id || receipt.operation_id == r.operation_id
+            })
+        {
+            return Err(Error::Conflict);
+        }
+        let current = self.upgrade_node(&r.target_node_id).await?;
+        let view = self.node_view(&current, "").await?;
+        if view.task_id != task.task_id
+            || view.epoch != task.epoch
+            || view.phase != "verified"
+            || view.unknown
+            || view.revision != target.control_revision
+            || view.node_session_id != target.node_session_id
+        {
+            return Err(Error::Conflict);
+        }
+        let eligible = |state: &State| {
+            state.live.get(&r.target_node_id).is_some_and(|live| {
+                live.session == target.node_session_id
+                    && !live.expired
+                    && live.inspected
+                    && !live.report.reconciling
+                    && live.report.accepting_allocations
+                    && live.last_seen.elapsed() < self.0.heartbeat_timeout
+            }) && !state.nodes.contains_key(id)
+                && !state.claims_by_node.contains_key(id)
+        };
+        let session = {
+            let state = self.0.state.lock().await;
+            state.healthy()?;
+            if !eligible(&state) {
+                return Err(Error::Conflict);
+            }
+            state.session.clone()
+        };
+        let transport = session.transport_generation();
+        if !session.inspection_ready().await {
+            return Err(Error::Unavailable(
+                "retirement inventory requires recovery".into(),
+            ));
+        }
+        let result = session
+            .withdraw_retired_worker(task, id, r.retirement())
+            .await;
+        let mut state = self.0.state.lock().await;
+        let (confirmed, offline_session) = result.inspect_err(|error| {
+            if matches!(error, Error::Unavailable(_)) {
+                state.set_recovery(true);
+            }
+        })?;
+        if state.session.epoch() != session.epoch() {
+            return Err(Error::Conflict);
+        }
+        state
+            .retired_sessions
+            .insert((id.clone(), r.node_session_id.clone()));
+        state.retired_sessions.insert((id.clone(), offline_session));
+        if session.transport_generation() != transport || !eligible(&state) {
+            // Storage may already have committed the receipt. Reconcile before
+            // acknowledging or accepting a claim on a changed binding.
+            state.set_recovery(true);
+            return Err(Error::Unavailable(
+                "retirement publication changed; retry".into(),
+            ));
+        }
+        state.healthy()?;
+        *task = confirmed;
+        Ok(())
+    }
+    /// The operator has checked the Kubernetes/ACK identity. Only bind its
+    /// current isolated adxlet; a rebuilt worker must prove it is empty.
+    async fn enroll_scoped_node(&self, task: &mut UpgradeTask, r: &Action) -> Result<()> {
+        if task.retired_nodes.contains_key(&r.node_id)
+            || !task.scoped_registration
+            || task.phase != "Active"
+            || r.pod_uid.is_empty()
+            || r.node_session_id.is_empty()
+        {
+            return Err(Error::Conflict);
+        }
+        let current = self.upgrade_node(&r.node_id).await?;
+        let session = current.session.as_ref().ok_or(Error::Conflict)?;
+        if session.id != r.node_session_id || !session.routable {
+            return Err(Error::Conflict);
+        }
+        if let Some(entry) = task.nodes.get(&r.node_id) {
+            if entry.node_session_id == session.id {
+                return if entry.pod_uid == r.pod_uid {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict)
+                };
+            }
+            let observation = self.node_view(&current, "").await?;
+            if !self
+                .rebind_restarted_source(task, r, &current, &observation, true)
+                .await?
+            {
+                return Err(Error::Conflict);
+            }
+            return Ok(());
+        }
+        if current.upgrade_pause.is_some() {
+            return Err(Error::Conflict);
+        }
+        let view = self.node_view(&current, "").await?;
+        require_bootstrap_session(&view, &session.id)?;
+        task.nodes.insert(
+            r.node_id.clone(),
+            UpgradeNode {
+                node_id: r.node_id.clone(),
+                pod_uid: r.pod_uid.clone(),
+                original_pod_uid: r.pod_uid.clone(),
+                node_session_id: session.id.clone(),
+                original_session_id: session.id.clone(),
+                original_paused: current.scheduling_paused,
+                phase: "pending".into(),
+                ..UpgradeNode::default()
+            },
+        );
+        *task = self.save_task(task.clone()).await?;
+        Ok(())
     }
     async fn bind_node(&self, task: &mut UpgradeTask, r: &Action, replacement: bool) -> Result<()> {
         let current = self.upgrade_node(&r.node_id).await?;
@@ -996,7 +1471,11 @@ impl CoordinatorRpc {
         }
         if let Some(entry) = task.nodes.get_mut(&r.node_id) {
             if entry.pod_uid != r.pod_uid || entry.node_session_id != session {
-                if !replacement || entry.phase != "quiescing" || entry.permit_id.is_none() {
+                if task.scoped_registration
+                    || !replacement
+                    || entry.phase != "quiescing"
+                    || entry.permit_id.is_none()
+                {
                     return Err(Error::Conflict);
                 }
                 if entry.pod_uid == r.pod_uid {
@@ -1041,12 +1520,22 @@ impl CoordinatorRpc {
         request: &Action,
         current: &StoredNode,
         observation: &pb::NodeUpgradeInspection,
+        scoped_enrollment: bool,
     ) -> Result<bool> {
         let Some(previous) = task.nodes.get(&request.node_id) else {
             return Ok(false);
         };
         let session = current.session.as_ref().ok_or(Error::Conflict)?;
-        if request.pod_uid != previous.pod_uid || session.id == previous.node_session_id {
+        let new_pod = request.pod_uid != previous.pod_uid;
+        if session.id == previous.node_session_id
+            || (new_pod
+                && !(scoped_enrollment
+                    && task.scoped_registration
+                    && matches!(
+                        previous.phase.as_str(),
+                        "pending" | "quiescing" | "verifying" | "verified"
+                    )))
+        {
             return Ok(false);
         }
         let original_pod = previous.pod_uid == previous.original_pod_uid;
@@ -1054,9 +1543,11 @@ impl CoordinatorRpc {
         // A late original source can be registered before its first release.
         // If it restarts in that window, require the same strict-empty proof.
         let eligible = match previous.phase.as_str() {
-            "pending" => rollback && original_pod,
+            "pending" => (rollback || task.scoped_registration) && original_pod,
             "evacuating" | "draining" => original_pod,
             "quiescing" => original_pod || rollback,
+            "verifying" => task.scoped_registration && scoped_enrollment && original_pod,
+            "verified" => task.scoped_registration && scoped_enrollment && new_pod,
             _ => false,
         };
         if !eligible
@@ -1085,6 +1576,25 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
+        if new_pod || previous.phase == "verifying" {
+            // Local strict-empty evidence cannot see an unpublished Coordinator claim.
+            let inventory = self
+                .scaling_instances(crate::autoscaling::InstanceQuery {
+                    node_id: Some(request.node_id.clone()),
+                    tenant_id: None,
+                    instance_id: None,
+                    offset: 0,
+                    page_size: 1,
+                })
+                .await?;
+            if !observation.guarded_resume
+                || observation.may_have_executed
+                || inventory.count != 0
+                || inventory.node.is_none_or(|node| !node.scheduling_paused)
+            {
+                return Err(Error::Conflict);
+            }
+        }
         let snapshot = self.upgrade_session().await.snapshot().await?;
         if snapshot.environments.values().any(|stored| {
             stored.assignment.node_id == request.node_id
@@ -1098,6 +1608,11 @@ impl CoordinatorRpc {
             .nodes
             .get_mut(&request.node_id)
             .ok_or(Error::Conflict)?;
+        if new_pod {
+            entry.pod_uid.clone_from(&request.pod_uid);
+            entry.original_pod_uid.clone_from(&request.pod_uid);
+            entry.original_session_id.clone_from(&session.id);
+        }
         entry.node_session_id.clone_from(&session.id);
         entry.control_revision = observation.revision;
         entry.phase = "quiescing".into();
@@ -1211,6 +1726,14 @@ impl CoordinatorRpc {
         if closed {
             state.session.claim_barrier().await?;
         }
+        self.publish_upgrade_scheduling(&mut state, id, node)
+    }
+    fn publish_upgrade_scheduling(
+        &self,
+        state: &mut State,
+        id: &str,
+        node: StoredNode,
+    ) -> Result<()> {
         state.scheduler.register(node.node.clone())?;
         state.nodes.insert(id.into(), node);
         state.observe_metric_node(id);
@@ -1295,6 +1818,54 @@ impl CoordinatorRpc {
             return Err(Error::Conflict);
         }
         Ok(source)
+    }
+
+    async fn require_rebound_source_adoption(
+        &self,
+        task: &UpgradeTask,
+        source: &StoredNode,
+        stored: &StoredEnvironment,
+    ) -> Result<()> {
+        let binding = task.nodes.get(&source.node.id).ok_or(Error::Conflict)?;
+        let expected = stored.result.as_ref().ok_or(Error::Conflict)?;
+        let (mut client, mut view) = self.checked_node(source, &stored.spec.id).await?;
+        let reconciled = |view: &pb::NodeUpgradeInspection| -> Result<bool> {
+            if view.unknown
+                || view.task_id != task.task_id
+                || view.epoch != task.epoch
+                || view.node_session_id != binding.node_session_id
+                || view.phase != binding.phase
+                || view.revision != binding.control_revision
+                || view.backends != u64::from(expected.resources_held)
+            {
+                return Ok(false);
+            }
+            let Some(record) = view
+                .environment
+                .as_ref()
+                .filter(|result| result.durability == pb::Durability::Published as i32)
+                .and_then(|result| result.record.clone())
+            else {
+                return Ok(false);
+            };
+            let local: EnvironmentRecord = record.try_into()?;
+            Ok(&local == expected)
+        };
+        if reconciled(&view)? {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + self.0.timeout.min(Duration::from_secs(3));
+        wake_reconciliation(&mut client, &binding.node_session_id, false, deadline).await;
+        while tokio::time::Instant::now() < deadline {
+            (_, view) = self.checked_node(source, &stored.spec.id).await?;
+            if reconciled(&view)? {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err(Error::Unavailable(
+            "rebound migration source controller adoption pending".into(),
+        ))
     }
 
     async fn require_matching_rootfs(
@@ -1468,13 +2039,13 @@ impl CoordinatorRpc {
         let (mut client, mut view) = self.checked_node(&node, &op.environment_id).await?;
         let operation_id = format!("task:{}:{id}", task.task_id);
         if source.id != binding.node_session_id
-            || (view.phase == "isolated" && task.has_deferral_rebind(&op.source_node_id))
+            || (view.phase == "isolated" && task.has_rebound_source(&op.source_node_id))
         {
             self.rebind_deferral_source(task, op, &node, &stored, &view, &operation_id)
                 .await?;
             (client, view) = self.checked_node(&node, &op.environment_id).await?;
         }
-        let rebound = task.has_deferral_rebind(&op.source_node_id);
+        let rebound = task.has_rebound_source(&op.source_node_id);
         let ready = |view: &pb::NodeUpgradeInspection| {
             !view.unknown
                 && view
@@ -1854,6 +2425,10 @@ impl CoordinatorRpc {
                 }
                 if r.defer_on_capacity && task.nodes[&r.node_id].phase == "evacuating" {
                     self.require_evacuation_deferral(&source_node, &stored.assignment)
+                        .await?;
+                }
+                if task.has_rebound_source(&r.node_id) {
+                    self.require_rebound_source_adoption(&task, &source_node, &stored)
                         .await?;
                 }
                 let requested_target =
@@ -2508,7 +3083,7 @@ pub(super) fn registration_control(
     task: Option<&UpgradeTask>,
     request: &pb::RegisterNodeRequest,
 ) -> Result<Option<pb::NodeUpgradeControl>> {
-    let Some(task) = task.filter(|task| task.active()) else {
+    let Some(task) = task.filter(|task| task.isolates_registration(&request.node_id)) else {
         return Ok(None);
     };
     let previous = task.nodes.get(&request.node_id);
@@ -2603,7 +3178,7 @@ mod tests {
             ..request.clone()
         };
         assert_eq!(
-            rpc.rebind_restarted_source(&mut task, &delete_request, &current, &observation)
+            rpc.rebind_restarted_source(&mut task, &delete_request, &current, &observation, false)
                 .await,
             Err(Error::Conflict)
         );
@@ -2614,12 +3189,12 @@ mod tests {
             .unwrap()
             .delete_resource_version = Some("rv".into());
         assert_eq!(
-            rpc.rebind_restarted_source(&mut confirmed, &request, &current, &observation)
+            rpc.rebind_restarted_source(&mut confirmed, &request, &current, &observation, false)
                 .await,
             Err(Error::Conflict)
         );
         assert!(rpc
-            .rebind_restarted_source(&mut task, &request, &current, &observation)
+            .rebind_restarted_source(&mut task, &request, &current, &observation, false)
             .await
             .unwrap());
 
@@ -2638,6 +3213,159 @@ mod tests {
         assert_eq!(node.phase, "quiescing");
         assert!(node.permit_id.is_none());
         assert!(node.delete_resource_version.is_none());
+    }
+
+    #[test]
+    fn requests_session_rebind_only_for_known_sources_and_verified_replacements() {
+        let mut task = UpgradeTask {
+            protocol_version: 3,
+            task_id: "task".into(),
+            epoch: 1,
+            phase: "Active".into(),
+            nodes: [(
+                "n".into(),
+                UpgradeNode {
+                    node_id: "n".into(),
+                    pod_uid: "pod".into(),
+                    original_pod_uid: "pod".into(),
+                    node_session_id: "old-session".into(),
+                    original_session_id: "old-session".into(),
+                    phase: "draining".into(),
+                    control_revision: 1,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let current: StoredNode = serde_json::from_value(json!({
+            "node":{"id":"n","capacity":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0},"available":false,
+                "labels":{},"devices":[],"runtime_classes":["runsc"]},"shard_id":0,"address":"n:1","proxy_address":"n:2",
+            "session":{"id":"new-session","sequence":1,"routable":true},"scheduling_paused":true,
+            "upgrade_pause":{"task_id":"task","epoch":1,"original_paused":false}
+        })).unwrap();
+        let request = Action {
+            node_id: "n".into(),
+            pod_uid: "pod".into(),
+            node_session_id: "new-session".into(),
+            ..Default::default()
+        };
+        let isolated = pb::NodeUpgradeInspection {
+            protocol_version: 3,
+            guarded_resume: true,
+            task_id: "task".into(),
+            epoch: 1,
+            node_session_id: "new-session".into(),
+            revision: 2,
+            phase: "isolated".into(),
+            backends: 1,
+            strict_empty: false,
+            ..Default::default()
+        };
+        for phase in ["Active", "Aborting"] {
+            task.phase = phase.into();
+            for workflow in ["draining", "evacuating", "verified"] {
+                let binding = task.nodes.get_mut("n").unwrap();
+                binding.phase = workflow.into();
+                binding.original_pod_uid = if workflow == "verified" {
+                    "original"
+                } else {
+                    "pod"
+                }
+                .into();
+                binding.node_session_id = "old-session".into();
+                binding.control_revision = 1;
+                assert!(session_rebind_needed(&task, &request, &current, &isolated).unwrap());
+
+                // A save before the activation RPC must remain retryable.
+                let binding = task.nodes.get_mut("n").unwrap();
+                binding.node_session_id = "new-session".into();
+                binding.control_revision = 3;
+                assert!(session_rebind_needed(&task, &request, &current, &isolated).unwrap());
+                let acknowledged = pb::NodeUpgradeInspection {
+                    phase: workflow.into(),
+                    revision: 3,
+                    ..isolated.clone()
+                };
+                assert!(!session_rebind_needed(&task, &request, &current, &acknowledged).unwrap());
+                if workflow == "verified" {
+                    let mut released = acknowledged.clone();
+                    released.phase = "released".into();
+                    let mut open = current.clone();
+                    open.upgrade_pause = None;
+                    open.scheduling_paused = false;
+                    assert!(!session_rebind_needed(&task, &request, &open, &released).unwrap());
+                }
+            }
+        }
+
+        let denied = [
+            Action {
+                pod_uid: "stale-pod".into(),
+                ..request.clone()
+            },
+            Action {
+                node_session_id: "old-session".into(),
+                ..request.clone()
+            },
+        ];
+        for request in denied {
+            assert_eq!(
+                session_rebind_needed(&task, &request, &current, &isolated),
+                Err(Error::Conflict)
+            );
+        }
+        let mut unknown = isolated.clone();
+        unknown.unknown = true;
+        assert_eq!(
+            session_rebind_needed(&task, &request, &current, &unknown),
+            Err(Error::Conflict)
+        );
+        task.nodes.get_mut("n").unwrap().delete_resource_version = Some("rv".into());
+        assert_eq!(
+            session_rebind_needed(&task, &request, &current, &isolated),
+            Err(Error::Conflict)
+        );
+        task.nodes.get_mut("n").unwrap().delete_resource_version = None;
+        let operation = UpgradeOperation {
+            environment_id: "env".into(),
+            source_node_id: "peer".into(),
+            target_node_id: "n".into(),
+            automatic_target: false,
+            source_generation: 1,
+            source_revision: 1,
+            source_stopped_revision: None,
+            source_session_id: "peer-session".into(),
+            target_session_id: "old-session".into(),
+            was_running: true,
+            phase: "Assigned".into(),
+        };
+        task.operations.insert("op".into(), operation);
+        assert_eq!(
+            session_rebind_needed(&task, &request, &current, &isolated),
+            Err(Error::Conflict)
+        );
+        let op = task.operations.get_mut("op").unwrap();
+        op.phase = "Completed".into();
+        assert!(session_rebind_needed(&task, &request, &current, &isolated).unwrap());
+        let binding = task.nodes.get_mut("n").unwrap();
+        binding.phase = "draining".into();
+        binding.original_pod_uid = "pod".into();
+        let op = task.operations.get_mut("op").unwrap();
+        op.source_node_id = "n".into();
+        op.target_node_id = "peer".into();
+        for task_phase in ["Active", "Aborting"] {
+            task.phase = task_phase.into();
+            task.operations.get_mut("op").unwrap().phase = "Completed".into();
+            assert!(session_rebind_needed(&task, &request, &current, &isolated).unwrap());
+            for pending in ["Prepared", "Assigned", "Deferring", "Deferred"] {
+                task.operations.get_mut("op").unwrap().phase = pending.into();
+                assert_eq!(
+                    session_rebind_needed(&task, &request, &current, &isolated),
+                    Err(Error::Conflict)
+                );
+            }
+        }
     }
 
     #[test]
