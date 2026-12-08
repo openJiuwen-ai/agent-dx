@@ -273,6 +273,7 @@ def test_native_search_does_not_hide_runtime_errors():
     with pytest.raises(EnvironmentHTTPError, match="max_results"):
         Filesystem(client, "env").search("/tree")
 
+
 def _single_member_tar(info):
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
