@@ -94,9 +94,12 @@ agent-dx/
 │       ├── ingress/               # 环境路由订阅、认证、连接池、IngressExtension、反向代理与文件接入
 │       ├── node/                  # RelayService、绑定、活动、转发
 │       └── bin/                   # Ingress、Relay、forwarder
+├── plugins/                      # 可选扩展；各插件说明实际调用方与构建方式
+│   └── ascend-oci-adapter/        # sandboxd 调用的 Ascend 设备发现与 OCI 配置插件
 ├── tools/
 │   └── admin/                     # adxadmin Python wheel；经公开 HTTPS 管理租户 API Key
 ├── third_party/sandboxd/          # 锁定后端协议、来源与许可证
+├── third_party/mind-cluster/      # Ascend 适配器的固定版本上游子模块
 ├── build/
 │   ├── ci/ / images/              # 本地检查、镜像配方
 │   ├── config/examples/           # 统一部署 YAML 和按角色示例

@@ -8,7 +8,7 @@ for legacy_flag in ADX_WITH_DFS ADX_DFS_ALL_FEATURES; do
   fi
 done
 
-for flag in ADX_WITH_AFS ADX_ARM_TESTS ADX_OBS_UPLOAD ADX_ARM_OBS_UPLOAD ADX_ADMIN_PYPI_UPLOAD ADX_SDK_PYPI_UPLOAD; do
+for flag in ADX_PLUGINS_ONLY ADX_WITH_AFS ADX_ARM_TESTS ADX_OBS_UPLOAD ADX_ARM_OBS_UPLOAD ADX_ADMIN_PYPI_UPLOAD ADX_SDK_PYPI_UPLOAD; do
   value=${!flag:-0}
   [[ $value == 0 || $value == 1 ]] || { echo "$flag must be 0 or 1" >&2; exit 2; }
 done
@@ -32,7 +32,13 @@ if [[ ${ADX_OBS_UPLOAD_CHANNEL:-daily} == nightly ]]; then
   }
 fi
 
-if [[ ${ADX_PYTHON_IMAGE_SYNC_ONLY:-0} == 1 || ${ADX_COLLECTOR_SYNC_ONLY:-0} == 1 || ${ADX_K8S_NODE_PREPARE_ONLY:-0} == 1 || ${ADX_BUILD_IMAGE_SYNC_ONLY:-0} == 1 ]]; then
+if [[ ${ADX_PLUGINS_ONLY:-0} == 1 ]]; then
+  [[ ${BUILDKITE_PIPELINE_SLUG:-agent-dx} == agent-dx ]] || {
+    echo 'ADX_PLUGINS_ONLY requires the agent-dx pipeline' >&2
+    exit 2
+  }
+  file=.buildkite/pipeline-plugins.yml
+elif [[ ${ADX_PYTHON_IMAGE_SYNC_ONLY:-0} == 1 || ${ADX_COLLECTOR_SYNC_ONLY:-0} == 1 || ${ADX_K8S_NODE_PREPARE_ONLY:-0} == 1 || ${ADX_BUILD_IMAGE_SYNC_ONLY:-0} == 1 ]]; then
   file=.buildkite/pipeline-maintenance.yml
 else
   case "${BUILDKITE_PIPELINE_SLUG:-agent-dx}" in

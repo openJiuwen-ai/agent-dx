@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,74 @@ BASH = shutil.which("bash")
 
 
 class IndependentPipelineTests(unittest.TestCase):
+    def test_plugin_packages_are_selected_without_core_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            agent = root / "buildkite-agent"
+            agent.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$UPLOAD_ARGUMENTS"\n')
+            agent.chmod(0o755)
+            arguments = root / "arguments"
+            environment = {key: value for key, value in os.environ.items()
+                           if not key.startswith(("ADX_", "BUILDKITE_"))}
+            environment.update(BUILDKITE_PIPELINE_SLUG="agent-dx", UPLOAD_ARGUMENTS=str(arguments),
+                               PATH=str(root) + os.pathsep + os.environ["PATH"])
+            for flag, expected, status in [
+                (None, ["pipeline upload .buildkite/pipeline-package.yml"], 0),
+                ("0", ["pipeline upload .buildkite/pipeline-package.yml"], 0),
+                ("1", ["pipeline upload .buildkite/pipeline-plugins.yml"], 0),
+                ("invalid", [], 2),
+            ]:
+                with self.subTest(flag=flag):
+                    arguments.unlink(missing_ok=True)
+                    env = dict(environment)
+                    if flag is not None:
+                        env["ADX_PLUGINS_ONLY"] = flag
+                    result = subprocess.run([BASH, str(ROOT / ".buildkite/select-pipeline.sh")],
+                                            cwd=ROOT, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    actual = arguments.read_text().splitlines() if arguments.exists() else []
+                    self.assertEqual(actual, expected)
+
+    def test_optional_plugin_dependency_skips_default_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dependency, checkout = root / "dependency", root / "checkout"
+            dependency.mkdir()
+            checkout.mkdir()
+
+            def git(repo, *arguments):
+                return subprocess.check_output(["git", "-c", "protocol.file.allow=always",
+                                                "-c", "user.name=CI", "-c", "user.email=ci@example.invalid",
+                                                *arguments], cwd=repo, text=True, stderr=subprocess.STDOUT)
+
+            git(dependency, "init")
+            (dependency / "source").write_text("pinned dependency")
+            git(dependency, "add", ".")
+            git(dependency, "commit", "-m", "fixture")
+            revision = git(dependency, "rev-parse", "HEAD").strip()
+            git(checkout, "init")
+            modules = (ROOT / ".gitmodules").read_text()
+            modules = re.sub(r"(?m)^(\s*url = ).+$", lambda m: m[1] + str(dependency), modules)
+            (checkout / ".gitmodules").write_text(modules)
+            git(checkout, "add", ".gitmodules")
+            git(checkout, "update-index", "--add", "--cacheinfo",
+                f"160000,{revision},third_party/mind-cluster")
+            git(checkout, "commit", "-m", "fixture")
+            git(checkout, "submodule", "update", "--init")
+            source = checkout / "third_party/mind-cluster/source"
+            self.assertFalse(source.exists(), "core checkouts must not fetch the optional plugin dependency")
+            git(checkout, "submodule", "update", "--init", "--checkout", "--depth=1", "third_party/mind-cluster")
+            self.assertEqual(source.read_text(), "pinned dependency")
+
+    def test_plugin_release_is_available_as_buildkite_artifacts(self):
+        pipeline = yaml.safe_load((ROOT / ".buildkite/pipeline-plugins.yml").read_text())
+        job = next(step for step in pipeline["steps"] if step["key"] == "ascend-adapter-package")
+        self.assertEqual(job["agents"]["arch"], "amd64")
+        self.assertIn("out/ascend-oci-adapter/dist/*.tar.gz", job["artifact_paths"])
+        self.assertIn("out/ascend-oci-adapter/dist/*.sha256", job["artifact_paths"])
+        image = json.loads((ROOT / "build/images/build-environment.json").read_text())["ci_image"]
+        self.assertEqual(job["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]["image"], image)
+
     def test_master_nightly_schedule_rejects_other_branches_and_obs_staging(self):
         schedule = json.loads((ROOT / ".buildkite/master-nightly.json").read_text())
         self.assertEqual(schedule["branch"], "master")
@@ -23,7 +92,7 @@ class IndependentPipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             agent = root / "buildkite-agent"
-            agent.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$UPLOAD_ARGUMENTS"\n')
+            agent.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$UPLOAD_ARGUMENTS"\n')
             agent.chmod(0o755)
             arguments = root / "arguments"
             env = {key: value for key, value in os.environ.items() if not key.startswith(("ADX_", "BUILDKITE_"))}

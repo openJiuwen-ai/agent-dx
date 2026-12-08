@@ -66,6 +66,8 @@ sudo ./adx-release/install.sh
 
 The installer verifies the manifest, file digests, and host architecture. It installs the release under `/opt/adx/releases/<commit>`, atomically switches `/opt/adx/current`, preserves `/opt/adx/config`, `/opt/adx/data`, and `/opt/adx/run` across upgrades, and exposes `adxctl` through `/usr/local/bin`.
 
+The optional [Ascend OCI adapter](plugins/ascend-oci-adapter/README.md) is maintained under `plugins/` and built separately for sandboxd NPU integration. It preserves the standalone CLI and requires the compatible sandboxd XPU provider and host driver.
+
 ## 🔧 Quick start
 
 The default `standalone` profile starts managed Redis, Coordinator, adxlet with embedded Relay, and API Server with embedded Ingress on one host. Prepare sandboxd, networking, certificates, and the initial administrator key first.

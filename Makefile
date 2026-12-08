@@ -202,3 +202,12 @@ platform-e2e:
 .PHONY: platform-k8s-e2e
 platform-k8s-e2e:
 	$(PYTHON) build/e2e/kubernetes/run.py --bundle "$(BUNDLE_DIR)/bundle.json" --registry-images "$(BUNDLE_DIR)/registry-images.json" --kubeconfig "$(KUBECONFIG)" --output "$(EVIDENCE_DIR)" --profile "$(K8S_E2E_PROFILE)"
+
+# Optional Linux/CGO Ascend plugin; not linked into the Rust workspace.
+.PHONY: ascend-adapter-build ascend-adapter-check ascend-adapter-release
+ascend-adapter-build:
+	$(MAKE) -C plugins/ascend-oci-adapter build
+ascend-adapter-check:
+	$(MAKE) -C plugins/ascend-oci-adapter fmt test vet build
+ascend-adapter-release:
+	$(MAKE) -C plugins/ascend-oci-adapter release

@@ -62,6 +62,8 @@ sudo ./adx-release/install.sh
 
 安装器校验清单、文件摘要和主机架构，将版本写入 `/opt/adx/releases/<commit>` 并原子切换 `/opt/adx/current`。升级会保留 `/opt/adx/config`、`/opt/adx/data` 和 `/opt/adx/run`，同时通过 `/usr/local/bin` 提供 `adxctl` 命令。
 
+可选的 [Ascend OCI 适配器](plugins/ascend-oci-adapter/README.md) 位于 `plugins/`，独立构建供 sandboxd 对接 NPU。它保留原有 CLI 和协议，需要配套的 sandboxd XPU provider 与宿主驱动。
+
 ## 🔧 快速开始
 
 默认 `standalone` profile 在一台主机启动托管 Redis、Coordinator、内嵌 Relay 的 adxlet，以及内嵌 Ingress 的 API Server。开始前先准备 sandboxd、网络、证书和初始管理员密钥。
