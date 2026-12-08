@@ -293,11 +293,11 @@ entrypoint; snapshots without one report an `EnvironmentError` from Execd.
 clone = Environment.create(
     snapshot,
     name="worker-2",
-    # Omitted resources inherit the snapshot; explicit values must match it.
+    # Source defaults and explicit resources use the current server creation policy.
 )
 ```
 
-The Coordinator inherits omitted image/runtime/scalar resources and validates explicit values against the source geometry. It does not resize a restored VM. Environment overrides and placement constraints are carried into the new Environment; local-only snapshots require the source node.
+The Coordinator inherits the source image/runtime and resolves resource overrides before scheduling. With server oversubscription enabled, explicit limit, explicit request, then saved effective limit determine each new limit; requests are recalculated with the current ratios. Without that policy, omitted requests and limits inherit independently. Explicit limits remain subject to runtime restore compatibility. Environment overrides and placement constraints are carried into the new Environment; local-only snapshots require the source node.
 
 For S3, AFS and JuiceFS snapshots, omitting placement constraints automatically adds a soft preference for the snapshot's source node, including selection of its scheduling shard. This can reuse a node-local cache, but does not guarantee a cache hit. If the source is unavailable, lacks resources or fails a hard constraint, another eligible node can restore from shared storage without waiting for the source. Explicit placement policies take precedence over this default. Snapshot-based creates use Coordinator scheduling even when the API Server enables `local_first`; no extra SDK argument is required. Concurrent creates retain independent identities and reservations, while retries of one identity reuse its assignment.
 

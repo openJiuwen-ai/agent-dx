@@ -222,13 +222,15 @@ fn ratios_must_be_finite_and_at_least_one() {
 }
 
 #[tokio::test]
-async fn snapshot_geometry_is_neither_defaulted_nor_scaled_again() {
+async fn snapshot_defers_resource_policy_until_source_defaults_are_resolved() {
     let service = service(json!({"cpu":4,"memory":2,"disk":8}));
     let spec = service
         .prepare_create(json!({"snapshotId":"saved"}), &caller())
         .unwrap();
     let requests = spec.resources.unwrap();
     let limits = spec.execution.unwrap().limits.unwrap();
+    let policy = spec.snapshot_oversubscription.unwrap();
+    assert_eq!((policy.cpu, policy.memory, policy.disk), (4.0, 2.0, 8.0));
     assert_eq!(
         (
             requests.cpu_millis,
@@ -257,7 +259,7 @@ async fn snapshot_geometry_is_neither_defaulted_nor_scaled_again() {
             requests.memory_bytes,
             requests.disk_bytes
         ),
-        (500, 512 << 20, 10 << 20)
+        (2000, 1024 << 20, 80 << 20)
     );
     assert_eq!(
         (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),

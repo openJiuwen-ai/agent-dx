@@ -815,7 +815,6 @@ pub fn create_spec_with_oversubscription(
         root.r#type = "image".into();
     }
     let snapshot = (!r.snapshot_id.trim().is_empty()).then(|| r.snapshot_id.trim().to_string());
-    let oversubscription = oversubscription.filter(|_| snapshot.is_none());
     if r.tunnel.http_timeout_seconds.is_some() {
         if !r.tunnel.enabled {
             return Err(invalid(
@@ -959,17 +958,18 @@ pub fn create_spec_with_oversubscription(
     {
         return Err(invalid("resource limits cannot be below requests"));
     }
-    let (cpu, memory, disk) = if let Some(oversubscription) = oversubscription {
-        use crate::config::Oversubscription;
-        (
-            Oversubscription::request(cpu_limit, oversubscription.cpu),
-            Oversubscription::request(memory_limit, oversubscription.memory),
-            Oversubscription::request(disk_limit, oversubscription.disk),
-        )
-    } else {
-        // Unconfigured creates and snapshot restores preserve their request geometry.
-        (cpu, memory, disk)
-    };
+    let (cpu, memory, disk) =
+        if let Some(oversubscription) = oversubscription.filter(|_| snapshot.is_none()) {
+            use crate::config::Oversubscription;
+            (
+                Oversubscription::request(cpu_limit, oversubscription.cpu),
+                Oversubscription::request(memory_limit, oversubscription.memory),
+                Oversubscription::request(disk_limit, oversubscription.disk),
+            )
+        } else {
+            // Snapshot defaults are resolved by Coordinator before applying the policy.
+            (cpu, memory, disk)
+        };
     let readonly = if explicit_local_rootfs {
         let runsc = root.runtime == "runsc";
         let readonly = root.readonly.unwrap_or(!runsc);
@@ -1184,6 +1184,10 @@ pub fn create_spec_with_oversubscription(
         None
     };
     Ok(pb::EnvironmentSpec {
+        snapshot_oversubscription: oversubscription
+            .filter(|_| snapshot.is_some())
+            .copied()
+            .map(Into::into),
         envd: None,
         run_policy: None,
         compatibility: None,

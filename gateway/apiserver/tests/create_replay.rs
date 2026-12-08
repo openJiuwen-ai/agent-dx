@@ -28,6 +28,46 @@ use tonic::{Request, Response, Status};
 include!("support/create_fixture.rs");
 
 #[tokio::test]
+async fn native_and_e2b_snapshot_creates_forward_deployment_resource_policy() {
+    for local_first in [false, true] {
+        let fixture =
+            Fixture::with_resources(600, local_first, None, json!({"cpu":4,"memory":2,"disk":8}))
+                .await;
+        let headers = [
+            ("Authorization", format!("Bearer {}", "k".repeat(32))),
+            ("Content-Type", "application/json".into()),
+            ("X-API-Key", "k".repeat(32)),
+        ];
+        for (path, body) in [
+            (
+                "/api/environment/v1/environments",
+                json!({"name":"resource-clone","snapshotId":"base-snapshot"}),
+            ),
+            (
+                "/sandboxes",
+                json!({"templateID":"base-snapshot","timeout":60}),
+            ),
+        ] {
+            let response = http::request(
+                fixture.api.clone(),
+                "POST",
+                path,
+                &headers,
+                &body.to_string(),
+            )
+            .await;
+            assert!(response.status().is_success(), "{:?}", response.body());
+        }
+        let policies = fixture.state.snapshot_resource_policies.lock().unwrap();
+        assert_eq!(policies.len(), 2);
+        for policy in policies.iter() {
+            let policy = policy.as_ref().unwrap();
+            assert_eq!((policy.cpu, policy.memory, policy.disk), (4.0, 2.0, 8.0));
+        }
+    }
+}
+
+#[tokio::test]
 async fn unsupported_runtime_create_options_return_not_started_without_submission() {
     let fixture = Fixture::new().await;
     let headers = [

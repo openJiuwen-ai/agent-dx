@@ -367,7 +367,6 @@ impl super::Controller {
             || spec.tenant_id != snapshot.template.tenant_id
             || spec.image != snapshot.template.image
             || spec.runtime_class != snapshot.template.runtime_class
-            || spec.resources != snapshot.template.resources
             || snapshot.state == SnapshotState::Deleted
             || !snapshot.references.contains(&Reference::Restore {
                 environment_id: spec.id.clone(),
