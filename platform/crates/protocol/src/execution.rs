@@ -402,6 +402,7 @@ impl From<core::ExecutionOptions> for pb::ExecutionOptions {
             cwd: value.cwd,
             tunnel_http_port: value.tunnel_http_port.map(u32::from),
             tunnel_http_timeout_seconds: value.tunnel_http_timeout_seconds,
+            tunnel_max_inflight: value.tunnel_max_inflight,
             rootfs: value.rootfs.map(Into::into),
             mounts: value.mounts.into_iter().map(Into::into).collect(),
             network: value.network.map(Into::into),
@@ -447,6 +448,7 @@ impl TryFrom<pb::ExecutionOptions> for core::ExecutionOptions {
             process: value.process.map(TryInto::try_into).transpose()?,
             cwd: value.cwd,
             tunnel_http_timeout_seconds: value.tunnel_http_timeout_seconds,
+            tunnel_max_inflight: value.tunnel_max_inflight,
             tunnel_http_port: value
                 .tunnel_http_port
                 .map(|port| u16::try_from(port).map_err(|_| invalid("tunnel port")))
