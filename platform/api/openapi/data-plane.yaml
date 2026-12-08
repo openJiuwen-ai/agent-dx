@@ -885,7 +885,8 @@ components:
       type: object
       description: >-
         Immutable raw output bytes. Download using the existing authenticated file
-        download endpoint. Retained for 30 minutes after capture; expires_at_ms is
+        download endpoint. Published when the process and both output streams finish,
+        and retained for 30 minutes afterward; expires_at_ms is
         Unix time in milliseconds. Runtime/storage loss can invalidate a reference.
       properties:
         path:
@@ -1000,7 +1001,8 @@ components:
         running/done/error. Spawn failure is FAILED/SPAWN_FAILED with null
         exit_code and an error_message. Terminal output may be truncated; byte
         counters describe the captured bytes and retained inline prefix. Output
-        beyond the inline limit is stored in stdout_file/stderr_file for 30 minutes,
+        beyond the inline limit is stored in stdout_file/stderr_file for 30 minutes
+        after the process and both streams finish,
         with at most 64KiB retained in the inline preview.
         Capture/read/storage failures return COMMAND_OUTPUT_CAPTURE_FAILED (HTTP 500),
         independently of the process exit code. COMMAND_STATE_UNAVAILABLE is an

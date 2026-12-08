@@ -339,7 +339,8 @@ incomplete-output metadata instead of this error.
 
 Large results return a bounded inline preview and `stdout_file` / `stderr_file`
 references (`path`, raw-byte `size`, `expires_at_ms`). They use existing authenticated
-file downloads and are retained for 30 minutes after capture. An expired or missing
+file downloads and are retained for 30 minutes after the process and both output
+streams finish. File references are published with the terminal result. An expired or missing
 file follows the normal file-not-found response. The SDK automatically downloads
 references for `commands.run()` / command waits unless `download_output=False`;
 transfer failures and length mismatches raise `COMMAND_OUTPUT_DOWNLOAD_FAILED`

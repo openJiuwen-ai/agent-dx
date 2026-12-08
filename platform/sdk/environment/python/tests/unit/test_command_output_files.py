@@ -1,11 +1,13 @@
 """Large command results are hydrated without replaying command execution."""
 import asyncio
+import threading
 from contextlib import contextmanager
 from unittest.mock import Mock
 
 import pytest
 from adx_environment.commands import CommandHandle, Commands
 from adx_environment._transport import EnvironmentError
+from adx_environment._file_stream import FileStream
 
 
 def response():
@@ -79,3 +81,50 @@ def test_capture_error_is_not_a_successful_empty_result():
                                   "error_message": "No space left on device"}
     with pytest.raises(EnvironmentError, match="No space left"):
         Commands(client, "env").run("command", timeout=10)
+
+
+@pytest.mark.parametrize("cancel_before_registration", [False, True])
+@pytest.mark.parametrize("connection", [None, object()], ids=["rest", "watch"])
+def test_async_cancellation_closes_download_and_stops_consumption(monkeypatch, cancel_before_registration, connection):
+    started = threading.Event()
+    release = threading.Event()
+    consumed = []
+    client = Mock(_connection=connection)
+    client.invoke.return_value = response()
+
+    def source(_stream):
+        started.set()
+        assert release.wait(2)
+        yield b"a"
+        consumed.append("continued")
+        yield b"bcde"
+
+    stream = FileStream(source)
+
+    def open_stream(_self, _path):
+        if cancel_before_registration:
+            started.set()
+            assert release.wait(2)
+        return stream
+
+    monkeypatch.setattr("adx_environment.filesystem.Filesystem.stream_file", open_stream)
+
+    async def cancel_download():
+        async def wait_started():
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+
+        task = asyncio.create_task(CommandHandle("cmd-files", client, "env").wait_async())
+        try:
+            await asyncio.wait_for(wait_started(), timeout=2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            if not cancel_before_registration:
+                assert stream.closed
+        finally:
+            release.set()
+
+    asyncio.run(cancel_download())
+    assert stream.closed
+    assert consumed == []

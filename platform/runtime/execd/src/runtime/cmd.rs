@@ -54,6 +54,7 @@ fn complete_component(exit: &ExitState) {
     // One process and two output streams produce one terminal watch update,
     // regardless of which finishes last. Collectors never take exit locks.
     if exit.pending_completion.fetch_sub(1, Ordering::AcqRel) == 1 {
+        exit.output_retention.start();
         exit.state_version.fetch_add(1, Ordering::AcqRel);
         exit.finish_result();
         notify_state_change(exit);
@@ -68,6 +69,7 @@ struct ExitState {
     signal: Mutex<Option<i32>>,
     finished_at_ms: Mutex<Option<u64>>,
     output_deadline: Arc<OnceLock<Instant>>,
+    output_retention: Arc<super::command_output::Retention>,
     killed: AtomicBool,
     timed_out: AtomicBool,
     spawn_error: Mutex<Option<String>>,
@@ -438,6 +440,7 @@ fn make_exit_state() -> Arc<ExitState> {
         signal: Mutex::new(None),
         finished_at_ms: Mutex::new(None),
         output_deadline: Arc::new(OnceLock::new()),
+        output_retention: Arc::new(super::command_output::Retention::default()),
         killed: AtomicBool::new(false),
         timed_out: AtomicBool::new(false),
         spawn_error: Mutex::new(None),
@@ -642,6 +645,11 @@ fn record_value_observed(
         record.stdout.is_complete() && record.stderr.is_complete(),
     );
     let terminal = !matches!(status, "PENDING" | "RUNNING");
+    if terminal {
+        // A query can observe both completed streams just before the final
+        // complete_component callback starts retention. Use the same OnceLock.
+        record.exit.output_retention.start();
+    }
     let spawn_error = exit.spawn_error.clone();
     let raw_code = exit.code;
     let code = if !terminal || spawn_error.is_some() || exit.killed || exit.timed_out {

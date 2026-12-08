@@ -986,7 +986,9 @@ the same. Downloads use `files.stream_file()`, validate the referenced byte coun
 and decode UTF-8 incrementally; the returned `stdout`/`stderr` remain complete
 strings. Those strings consume memory in the SDK caller. A failed download raises
 `COMMAND_OUTPUT_DOWNLOAD_FAILED`; capture/storage errors raise
-`COMMAND_OUTPUT_CAPTURE_FAILED`. Neither error reruns the command.
+`COMMAND_OUTPUT_CAPTURE_FAILED`. Neither error reruns the command. Cancelling `wait_async()` closes the active
+download stream and stops consuming further output. An in-progress network operation
+can still take until its transport timeout to return.
 
 For bounded memory in the caller, request references and stream them explicitly:
 
@@ -1005,8 +1007,9 @@ submission set it on the subsequent wait. The result exposes `stdout_file` and
 `stderr_file` as `CommandOutputFile(path, size, expires_at_ms)`. Each stream has a
 4MiB default inline limit on the server; larger results keep at most 64KiB of
 preview alongside the file reference. Complete raw output files are retained
-for 30 minutes after capture and use the existing authenticated file download
-endpoint. Runtime/storage loss can invalidate a reference earlier. A successful
+for 30 minutes after the process and both output streams finish, and use the
+existing authenticated file download endpoint. Early EOF does not start expiry
+while the command is still running. Runtime/storage loss can invalidate a reference earlier. A successful
 automatic download clears inline truncation flags; capture-deadline flags remain.
 The download has its own file-transfer budget (300 seconds by default), separate
 from execution/wait timeout. This requires an Execd version supporting output

@@ -7,10 +7,11 @@ and is never required to recover a handle after the SDK process restarts.
 import asyncio
 import codecs
 import io
-from dataclasses import replace
+from dataclasses import asdict, replace
 import logging
 import random
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ from typing import Callable, Dict, List, Optional, TypeVar, Union
 import httpx
 
 from ._command_metrics import increment, observe_wait
+from ._file_stream import FileStream
 from ._http_pool import EnvironmentClientClosedError
 from ._transport import EnvironmentClient, EnvironmentError, EnvironmentHTTPError
 from .types import CommandInfo, CommandOutputFile, CommandResult, CommandStatus
@@ -253,8 +255,39 @@ def _result(snapshot: dict) -> CommandResult:
     )
 
 
+class _OutputDownload:
+    """Connect async cancellation to the current synchronous file stream."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._stream: Optional[FileStream] = None
+
+    def attach(self, stream: FileStream) -> None:
+        with self._lock:
+            cancelled = self.cancelled.is_set()
+            if not cancelled:
+                self._stream = stream
+        if cancelled:
+            stream.close()
+            raise asyncio.CancelledError()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled.set()
+            stream = self._stream
+        # Closing a response may perform I/O; never hold the registration lock.
+        if stream is not None:
+            stream.close()
+
+    def check(self) -> None:
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError()
+
+
 def _complete_result(
     snapshot: dict, client: EnvironmentClient, environment_id: str, download_output: bool,
+    download: Optional[_OutputDownload] = None,
 ) -> CommandResult:
     _raise_observation_error(snapshot, environment_id, str(snapshot.get("command_id", "")))
     result = _result(snapshot)
@@ -262,8 +295,10 @@ def _complete_result(
         return result
     from .filesystem import Filesystem
 
+    download = download or _OutputDownload()
     changes = {}
     for name in ("stdout", "stderr"):
+        download.check()
         reference = getattr(result, f"{name}_file")
         if reference is None:
             continue
@@ -272,16 +307,20 @@ def _complete_result(
             count = 0
             with io.StringIO() as text:
                 with Filesystem(client, environment_id).stream_file(reference.path) as chunks:
+                    download.attach(chunks)
                     for chunk in chunks:
+                        download.check()
                         count += len(chunk)
                         if count > reference.size:
                             raise ValueError(f"{name} exceeded expected {reference.size} bytes")
                         text.write(decoder.decode(chunk))
+                download.check()
                 if count != reference.size:
                     raise ValueError(f"{name} download ended at {count} bytes, expected {reference.size}")
                 text.write(decoder.decode(b"", final=True))
                 changes[name] = text.getvalue()
         except Exception as error:
+            download.check()
             raise EnvironmentError(
                 f"failed to download command {name} from {reference.path}: {error}",
                 code="COMMAND_OUTPUT_DOWNLOAD_FAILED", retry="never", outcome="terminal",
@@ -296,6 +335,19 @@ def _complete_result(
         )
         result = replace(result, **changes)
     return result
+
+
+async def _complete_result_async(
+    snapshot: dict, client: EnvironmentClient, environment_id: str, download_output: bool,
+) -> CommandResult:
+    download = _OutputDownload()
+    try:
+        return await asyncio.to_thread(_complete_result, snapshot, client, environment_id, download_output, download)
+    except asyncio.CancelledError as error:
+        try:
+            download.cancel()
+        finally:
+            raise error
 
 
 def _wait_timeout_result(snapshot: dict) -> CommandResult:
@@ -590,7 +642,12 @@ class CommandHandle:
         read_deadline = started + _POLL_INTERVAL if deadline == started else deadline
         connection = getattr(self._client, "_connection", None)
         if connection is None:
-            return await self._wait_in_worker(partial(self.wait, timeout), read_deadline)
+            result = await self._wait_in_worker(partial(self.wait, timeout, download_output=False), read_deadline)
+            if not download_output or result.error_code == "WAIT_TIMEOUT":
+                return result
+            # This fallback is used by clients without a watch connection.
+            snapshot = {**asdict(result), "status": result.status.value, "command_id": self.command_id}
+            return await _complete_result_async(snapshot, self._client, self._sid, download_output)
 
         increment("command_wait_total")
         try:
@@ -624,7 +681,7 @@ class CommandHandle:
                         if not _wait_read_reached_deadline(error, deadline):
                             raise
                         return _wait_timeout_result(snapshot)
-            return await asyncio.to_thread(_complete_result, snapshot, self._client, self._sid, download_output)
+            return await _complete_result_async(snapshot, self._client, self._sid, download_output)
         finally:
             observe_wait(time.monotonic() - started)
 

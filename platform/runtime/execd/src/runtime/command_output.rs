@@ -1,52 +1,90 @@
 //! File-backed command output. Only bounded previews enter JSON responses.
 
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 pub(super) const FILE_PREVIEW_LIMIT: usize = 64 * 1024;
 
 const RETENTION: Duration = Duration::from_secs(30 * 60);
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct Retention {
+    expiry: OnceLock<(Instant, u64)>,
+}
+
+impl Retention {
+    pub fn start(&self) {
+        self.expiry.get_or_init(|| {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            (
+                Instant::now() + RETENTION,
+                now_ms + RETENTION.as_millis() as u64,
+            )
+        });
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct OutputFile {
     pub path: String,
     pub size: u64,
-    pub expires_at_ms: u64,
+    retention: Arc<Retention>,
+    _owner: Arc<()>,
 }
 
 impl OutputFile {
     pub fn value(&self) -> rmpv::Value {
+        let Some((_, expires_at_ms)) = self.retention.expiry.get() else {
+            // References are published only once the whole result is ready.
+            return rmpv::Value::Nil;
+        };
         super::codec::map_value(vec![
             ("path", self.path.clone().into()),
             ("size", self.size.into()),
-            ("expires_at_ms", self.expires_at_ms.into()),
+            ("expires_at_ms", (*expires_at_ms).into()),
         ])
     }
 }
 
-type RetainedFile = (Instant, TempPath);
+struct RetainedFile {
+    retention: Arc<Retention>,
+    owner: Weak<()>,
+    _path: TempPath,
+}
+
+fn remove_expired(files: &mut Vec<RetainedFile>, now: Instant) {
+    files.retain(|file| match file.retention.expiry.get() {
+        Some((expiry, _)) => now < *expiry,
+        // An evicted, unfinished result has no owner left to publish it.
+        None => file.owner.strong_count() > 0,
+    });
+}
 
 fn cleanup(receiver: mpsc::Receiver<RetainedFile>) {
-    let mut files: VecDeque<RetainedFile> = VecDeque::new();
+    let mut files = Vec::new();
+    let mut next_sweep = Instant::now() + CLEANUP_INTERVAL;
     loop {
-        while files
-            .front()
-            .is_some_and(|(expiry, _)| Instant::now() >= *expiry)
-        {
-            // Dropping TempPath unlinks the file; no command/registry lock is held.
-            files.pop_front();
+        let now = Instant::now();
+        if now >= next_sweep {
+            // One periodic scan, not a scan for every newly retained file.
+            // Unlink runs only here, outside command/registry locks.
+            remove_expired(&mut files, now);
+            next_sweep = now + CLEANUP_INTERVAL;
         }
-        let wait = files
-            .front()
-            .map_or(Duration::from_secs(60), |(expiry, _)| {
-                expiry.saturating_duration_since(Instant::now())
-            });
-        match receiver.recv_timeout(wait) {
-            Ok(file) => files.push_back(file),
+        match receiver.recv_timeout(next_sweep.saturating_duration_since(Instant::now())) {
+            Ok(file) => {
+                if let Some((expiry, _)) = file.retention.expiry.get() {
+                    next_sweep = next_sweep.min(*expiry);
+                }
+                files.push(file);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
@@ -60,6 +98,16 @@ pub(super) fn temporary() -> io::Result<NamedTempFile> {
 }
 
 pub(super) fn retain(file: NamedTempFile, size: u64) -> io::Result<OutputFile> {
+    let retention = Arc::new(Retention::default());
+    retention.start();
+    retain_pending(file, size, retention)
+}
+
+pub(super) fn retain_pending(
+    file: NamedTempFile,
+    size: u64,
+    retention: Arc<Retention>,
+) -> io::Result<OutputFile> {
     static CLEANUP: OnceLock<io::Result<mpsc::Sender<RetainedFile>>> = OnceLock::new();
     let sender = CLEANUP.get_or_init(|| {
         let (sender, receiver) = mpsc::channel();
@@ -74,13 +122,15 @@ pub(super) fn retain(file: NamedTempFile, size: u64) -> io::Result<OutputFile> {
     let output = OutputFile {
         path: file.path().to_string_lossy().into_owned(),
         size,
-        expires_at_ms: (SystemTime::now() + RETENTION)
-            .duration_since(UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_millis() as u64,
+        retention: Arc::clone(&retention),
+        _owner: Arc::new(()),
     };
     sender
-        .send((Instant::now() + RETENTION, file.into_temp_path()))
+        .send(RetainedFile {
+            retention,
+            owner: Arc::downgrade(&output._owner),
+            _path: file.into_temp_path(),
+        })
         .map_err(|_| io::Error::other("command output cleanup is unavailable"))?;
     Ok(output)
 }
@@ -172,8 +222,14 @@ mod tests {
         let file = temporary().unwrap();
         let path = file.path().to_owned();
         let (sender, receiver) = mpsc::channel();
+        let retention = Arc::new(Retention::default());
+        retention.expiry.set((Instant::now(), 0)).unwrap();
         sender
-            .send((Instant::now(), file.into_temp_path()))
+            .send(RetainedFile {
+                retention,
+                owner: Weak::new(),
+                _path: file.into_temp_path(),
+            })
             .unwrap();
         let worker = std::thread::spawn(move || cleanup(receiver));
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -184,5 +240,40 @@ mod tests {
         assert!(!path.exists());
         drop(sender);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn cleanup_keeps_early_output_until_completion_then_expires_it() {
+        let file = temporary().unwrap();
+        let path = file.path().to_owned();
+        let retention = Arc::new(Retention::default());
+        let owner = Arc::new(());
+        let mut files = vec![RetainedFile {
+            retention: Arc::clone(&retention),
+            owner: Arc::downgrade(&owner),
+            _path: file.into_temp_path(),
+        }];
+        let finished = Instant::now() + RETENTION * 2;
+        remove_expired(&mut files, finished);
+        assert!(path.exists(), "a still-running command owns its output");
+        retention.expiry.set((finished + RETENTION, 0)).unwrap();
+        remove_expired(&mut files, finished + RETENTION - Duration::from_secs(1));
+        assert!(path.exists());
+        remove_expired(&mut files, finished + RETENTION);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cleanup_reclaims_unpublished_output_after_its_owner_is_gone() {
+        let file = temporary().unwrap();
+        let path = file.path().to_owned();
+        let retention = Arc::new(Retention::default());
+        let mut files = vec![RetainedFile {
+            retention: Arc::clone(&retention),
+            owner: Weak::new(),
+            _path: file.into_temp_path(),
+        }];
+        remove_expired(&mut files, Instant::now());
+        assert!(!path.exists());
     }
 }

@@ -3,6 +3,31 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 
 #[test]
+fn early_eof_defers_file_expiry_until_the_whole_command_finishes() {
+    let collector = Collector::new(0).unwrap();
+    let exit = super::super::make_exit_state();
+    let completion = Completion {
+        exit: Arc::downgrade(&exit),
+        _activity: Arc::new(crate::runtime::activity::enter_command()),
+    };
+    let (reader, mut writer) = collector
+        .capture_pipe(4, Arc::clone(&exit.output_deadline), Some(completion))
+        .unwrap();
+    writer.write_all(b"abcdefgh").unwrap();
+    drop(writer);
+    let file = reader.snapshot(true, true).unwrap().file.unwrap();
+    assert!(
+        file.value().is_nil(),
+        "a running command must not publish an expiring file"
+    );
+    complete_component(&exit); // The process exits; stderr is still pending.
+    assert!(file.value().is_nil());
+    complete_component(&exit); // Both streams and the process are now complete.
+    assert!(file.value().is_map());
+    assert_eq!(std::fs::read(&file.path).unwrap(), b"abcdefgh");
+}
+
+#[test]
 fn eof_and_size_truncation_are_independent() {
     let collector = Collector::new(0).unwrap();
     let (reader, mut writer) = collector

@@ -317,6 +317,9 @@ impl PendingPipe {
             return;
         };
         let completion = self.completion.take();
+        let exit = completion
+            .as_ref()
+            .and_then(|completion| completion.exit.upgrade());
         let Some(state) = self.state.upgrade() else {
             return;
         };
@@ -335,7 +338,16 @@ impl PendingPipe {
         }
         if let Some(file) = buffer.spill.take() {
             if buffer.error.is_none() {
-                match super::super::command_output::retain(file, buffer.total_bytes) {
+                let retained = if let Some(exit) = &exit {
+                    super::super::command_output::retain_pending(
+                        file,
+                        buffer.total_bytes,
+                        Arc::clone(&exit.output_retention),
+                    )
+                } else {
+                    super::super::command_output::retain(file, buffer.total_bytes)
+                };
+                match retained {
                     Ok(file) => buffer.file = Some(file),
                     Err(error) => {
                         buffer.error = Some(format!("command output retention failed: {error}"))
@@ -355,9 +367,6 @@ impl PendingPipe {
             buffer.error = Some("command output read failed".into());
         }
         state.publish_progress(&buffer);
-        let exit = completion
-            .as_ref()
-            .and_then(|completion| completion.exit.upgrade());
         // Move the buffer without copying. Readers take this mutex only to
         // enter the completion wait; completed queries never acquire it.
         {

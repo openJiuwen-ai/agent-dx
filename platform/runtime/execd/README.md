@@ -84,7 +84,9 @@ Download through the existing authenticated `/download?path=...` file endpoint.
 File-backed results keep at most 64KiB of inline preview per stream to avoid
 copying megabytes through repeated result queries and response caches.
 Files use private temporary-file permissions and are retained for 30 minutes after
-capture, independently of command-record eviction. A cleanup worker owns their
+the process and both output streams finish, independently of command-record eviction.
+An early EOF does not start expiry while the command is still running; file references
+are published with the terminal result. Expired files are unlinked within 60 seconds. A cleanup worker owns their
 paths without holding command/registry locks; expiry unlinks files. Runtime or
 storage loss can invalidate them earlier; they are temporary results, not durable
 artifacts. File downloads already in progress can finish using their open handle.

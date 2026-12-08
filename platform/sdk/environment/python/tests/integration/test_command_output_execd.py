@@ -392,3 +392,23 @@ def test_synchronous_timeout_preserves_diagnostic_with_large_stderr(runtime):
     assert result.exit_code == -1
     assert result.stderr == "Command timed out after 1 seconds"
     assert result.stderr_file is None
+
+
+@pytest.mark.parametrize("runtime", [{"EXECD_COMMAND_OUTPUT_LIMIT_BYTES": "1024"}], indirect=True)
+def test_file_retention_starts_after_command_completion_not_early_eof(runtime):
+    handle = runtime.start(
+        "exec python3 -c 'import os,time; os.write(1,b\"x\"*8192); os.close(1); time.sleep(1)'",
+        timeout=5,
+    )
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        snapshot = handle._raw_snapshot()
+        if snapshot["stdout_end_reason"] == "eof":
+            break
+        time.sleep(0.01)
+    assert snapshot["status"] == "RUNNING"
+    assert snapshot["stdout_file"] is None
+    result = handle.wait(5)
+    assert result.stdout == "x" * 8192
+    finished = handle._raw_snapshot()["finished_at_ms"]
+    assert result.stdout_file.expires_at_ms >= finished + 30 * 60 * 1000
