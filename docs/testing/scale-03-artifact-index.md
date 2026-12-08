@@ -2,9 +2,15 @@
 
 Date: 2026-12-08 (Asia/Shanghai).
 
-- Actual base: `4375594d7d09aa484957f72506d1a667876dff9b`, fetched from official
+- Development base: `4375594d7d09aa484957f72506d1a667876dff9b`, fetched from official
   `openJiuwen-ai/agent-dx` master, rather than the plan's historical `cf857592`.
-- Tested implementation: `9a36e739114861a8f1e86c12d70d4c61f1c6c628`.
+- Integration master: `1dd081bc7f849d7c71e3f9b9acce40403d814c02` (scoped V1 migration, merged without conflicts).
+- Tested combined implementation: `700f74ae139fb00c98e9d128f0cb1978326495b3`.
+  The initial task-only implementation `9a36e739114861a8f1e86c12d70d4c61f1c6c628`
+  passed 793 functional tests before integration. The combined run below adds the
+  two inherited upstream unit cases. Snapshot source versions use the committed
+  Snapshot revision, so publication does not compare large template/reference
+  payloads under the inventory lock.
 - Included dependencies: task 01 `f8956530` / `8b1aefe3` and task 02
   `67902e4295c01925651ef6f8dade8be633b2e699`; ancestry checks passed.
 - Branch: `perf/scale-03-artifact-index`.
@@ -28,23 +34,23 @@ retained and monitored every 60–180 seconds. Workers did not edit source.
 
 All paths below are relative to that worktree. Exact orchestration commands and
 exit codes are retained in `out/scale-plan/03/linux-run.sh` and
-`out/scale-plan/03/linux-09/exit-codes.txt`.
+`out/scale-plan/03/linux-11/exit-codes.txt`.
 
 | Command | Result | Log |
 | --- | --- | --- |
-| `cargo check --locked -p adx-protocol -j 2` | exit 0 | `out/scale-plan/03/linux-09/protocol.log` |
-| `cargo test --locked -p adx-protocol -p adx-coordinator --lib -j 2 -- --test-threads=2 --nocapture` | exit 0; 22 + 179 passed, 120 ignored here and executed by control-rpc below | `out/scale-plan/03/linux-09/unit.log` |
-| `cargo test --locked -p adxlet --lib --test node_reconciliation --test reconciliation -j 2 -- --test-threads=2 --nocapture` | exit 0; 124 + 29 + 81 passed | `out/scale-plan/03/linux-09/adxlet.log` |
-| `python3 build/ci/run.py storage --jobs 2 --output out/scale-plan/03/storage-linux-09` | exit 0; 165 passed, 3 filtered by the runner's `--ignored` selection | `out/scale-plan/03/storage-linux-09/02.log`, `result.json` |
-| `python3 build/ci/run.py control-rpc --jobs 2 --output out/scale-plan/03/control-rpc-linux-09` | exit 0; 120 + 1 + 72 passed | `out/scale-plan/03/control-rpc-linux-09/03.log`, `result.json` |
-| `cargo fmt --all -- --check` | exit 0 | `out/scale-plan/03/linux-09/fmt.log` |
-| `make rust-check JOBS=2` | exit 0; default workspace Clippy and production unwrap checks passed | `out/scale-plan/03/linux-09/rust-check.log` |
-| `cargo clippy --locked --workspace --all-targets --all-features -j 2 -- -D warnings` | exit 101; only the same four libublk/Serde errors as clean base | `out/scale-plan/03/linux-09/full-clippy.log` |
-| `cargo clippy --locked -p adx-protocol -p adx-coordinator -p adxlet --all-targets -j 2 -- -D warnings` | exit 0, native macOS | `out/scale-plan/03/assignment-version-clippy-final.log` |
-| `make docs-check PYTHON=out/scale-plan/03/docs-venv/bin/python` | exit 0; 14 tests, strict YAML duplicate-key validation, 210 documents / 1,473 links / 66 JSON examples / 5 SVGs; zero errors | `out/scale-plan/03/docs-check-final.log` |
+| `cargo check --locked -p adx-protocol -j 2` | exit 0 | `out/scale-plan/03/linux-11/protocol.log` |
+| `cargo test --locked -p adx-protocol -p adx-coordinator --lib -j 2 -- --test-threads=2 --nocapture` | exit 0; 22 + 181 passed, 120 ignored here and executed by control-rpc below | `out/scale-plan/03/linux-11/unit.log` |
+| `cargo test --locked -p adxlet --lib --test node_reconciliation --test reconciliation -j 2 -- --test-threads=2 --nocapture` | exit 0; 124 + 29 + 81 passed | `out/scale-plan/03/linux-11/adxlet.log` |
+| `python3 build/ci/run.py storage --jobs 2 --output out/scale-plan/03/storage-linux-11` | exit 0; 165 passed, 3 filtered by the runner's `--ignored` selection | `out/scale-plan/03/storage-linux-11/02.log`, `result.json` |
+| `python3 build/ci/run.py control-rpc --jobs 2 --output out/scale-plan/03/control-rpc-linux-11` | exit 0; 120 + 1 + 72 passed | `out/scale-plan/03/control-rpc-linux-11/03.log`, `result.json` |
+| `cargo fmt --all -- --check` | exit 0 | `out/scale-plan/03/linux-11/fmt.log` |
+| `make rust-check JOBS=2` | exit 0; default workspace Clippy and production unwrap checks passed | `out/scale-plan/03/linux-11/rust-check.log` |
+| `cargo clippy --locked --workspace --all-targets --all-features -j 2 -- -D warnings` | exit 101; only the same four libublk/Serde errors as clean base | `out/scale-plan/03/linux-11/full-clippy.log` |
+| `cargo clippy --locked -p adx-protocol -p adx-coordinator -p adxlet --all-targets -j 2 -- -D warnings` | exit 0, native macOS on task-only `9a36e739`; combined Linux workspace gate above covers the integrated source | `out/scale-plan/03/assignment-version-clippy-final.log` |
+| `make docs-check PYTHON=out/scale-plan/03/docs-venv/bin/python` | exit 0; 14 tests, strict YAML duplicate-key validation, 210 documents / 1,473 links / 66 JSON examples / 5 SVGs; zero errors | `out/scale-plan/03/docs-check-integrated.log` |
 | `git diff --check` and staged diff check | exit 0 | recorded with the delivery |
 
-The functional run totals **793 passed, zero failed**. This counts the 120 ignored
+The functional run totals **795 passed, zero failed**. This counts the 120 ignored
 Coordinator cases when they run in control-rpc. The runner still explicitly skips
 `local_first::existing_terminal_claim_reconciles_a_late_commit_into_scheduler_accounting`
 because its fixture assumes a 300 ms Redis budget. This task does not claim to
@@ -77,16 +83,16 @@ requires the existing per-artifact guard and a current reference check.
 
 ## Simulated performance sample
 
-Linux debug-profile sample from `linux-09/unit.log`, on a shared local host with
+Linux debug-profile sample from `linux-11/unit.log`, on a shared local host with
 two test threads. These are measurements of the fixtures, not production SLOs.
 The old-algorithm comparison runs a reproduction of the previous scan/clone
 operations against the same in-memory data; it is not a separate deployed base.
 
 | Work | Sample |
 | --- | --- |
-| Old Snapshot/hold query operations | 100,000 Snapshot visits, 100,000 hold copies, 51,363 µs |
-| Indexed query | 100 Snapshot handles, zero Snapshot payload copies, zero hold copies, 1,564 µs |
-| First 100,000-reference encoding | 2,788,890 B; 105,354 µs |
+| Old Snapshot/hold query operations | 100,000 Snapshot visits, 100,000 hold copies, 50,599 µs |
+| Indexed query | 100 Snapshot handles, zero Snapshot payload copies, zero hold copies, 1,561 µs |
+| First 100,000-reference encoding | 2,788,890 B; 106,814 µs |
 | Same-version reference payload | 0 B; completed views and encoded artifacts reused |
 | Two changed identities with a cross-source retained reference | 53 B; 43 µs |
 | Removed per-query hold-clone logical payload | 22,866,780 B |
@@ -116,7 +122,7 @@ reference payload; task 06 owns change-triggered reconciliation policy.
   run 07 hit the unchanged lease-supervision timing fixture; isolated retry and
   the complete Storage retry passed (`linux-08/lease.log`, `storage-linux-08`).
 - Intermediate validation mounted different worktrees at the same container path
-  and reused old generated protocol bindings. Final run 09 uses the worktree's
+  and reused old generated protocol bindings. Final runs 09–11 use the worktree's
   real path. Earlier failed logs remain available under their original run IDs.
 - No real 1,000-node/100,000-Environment cluster load, production traffic, or task
   05 combined GC deployment was run. Local metadata and deletion-exclusion
