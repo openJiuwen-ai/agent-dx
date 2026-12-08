@@ -6,7 +6,7 @@
 {{- $unauth := dig "auth" "unauthenticated_tenant" "" $v -}}
 {{- $credentials := list (dict "key_file" "/secrets/admin-key" "tenant_id" "admin" "administrator" true "expires_at_unix_seconds" 0) -}}
 {{- if ne $unauth "" }}{{ $credentials = list }}{{ end -}}
-{{- $config := dict "listen" "0.0.0.0:17000" "advertised_address" "https://coordinator:17000" "scheduler_shards" 1 "placement" $v.scheduling.placement "rpc_timeout_seconds" 60 "tls" $tls "bootstrap_credentials" $credentials "metrics_listen" "0.0.0.0:17090" -}}
+{{- $config := dict "listen" "0.0.0.0:17000" "readiness_listen" "0.0.0.0:17091" "advertised_address" "auto" "scheduler_shards" 1 "placement" $v.scheduling.placement "rpc_timeout_seconds" 60 "tls" $tls "bootstrap_credentials" $credentials "metrics_listen" "0.0.0.0:17090" -}}
 {{- if ne $unauth "" }}{{ $_ := set $config "unauthenticated_tenant" $unauth }}{{ end -}}
 {{- range $key := list "storage_domains" "checkpoint_reclaimers" }}{{ if hasKey $v $key }}{{ $_ := set $config $key (index $v $key) }}{{ end }}{{ end -}}
 {{- $service := dict "id" "coordinator" "role" "coordinator" "config" $config "env" (dict) -}}

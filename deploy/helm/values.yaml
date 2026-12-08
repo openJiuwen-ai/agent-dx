@@ -11,11 +11,14 @@ components:
   coordinator:
     replicas: 1
     resources:
+      # Requests are the only CPU floor under node contention: the lease
+      # holder must keep renewing even on a busy node, so requests carry the
+      # same headroom rationale as the limit.
       requests:
-        cpu: 50m
+        cpu: 500m
         memory: 64Mi
       limits:
-        cpu: 250m
+        cpu: '2'
         memory: 256Mi
   apiserver:
     replicas: 1

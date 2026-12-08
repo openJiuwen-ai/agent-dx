@@ -39,8 +39,8 @@ spec:
       app: ingress
   strategy:
     rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+      maxSurge: 1
+      maxUnavailable: 0
     type: RollingUpdate
   template:
     metadata:
@@ -66,6 +66,8 @@ spec:
         - containerPort: 8080
           protocol: TCP
         - containerPort: 8443
+          protocol: TCP
+        - containerPort: 18080
           protocol: TCP
         readinessProbe:
           failureThreshold: 3
