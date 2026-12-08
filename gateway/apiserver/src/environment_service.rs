@@ -195,10 +195,11 @@ impl EnvironmentService {
         input: Value,
         caller: &pb::CallerContext,
     ) -> Result<pb::EnvironmentSpec, Status> {
-        let spec = contract::create_spec_with_environment(
+        let spec = contract::create_spec_with_oversubscription(
             input,
             caller,
             self.clients.config.runtime_profile.as_ref(),
+            self.clients.config.oversubscription.as_ref(),
         )?;
         let source = spec
             .execution

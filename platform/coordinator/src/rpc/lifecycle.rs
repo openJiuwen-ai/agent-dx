@@ -41,6 +41,8 @@ pub(super) struct Catalog<T> {
     shards: Box<[Shard<T>]>,
     #[cfg(test)]
     successor_visits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    snapshot_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl<T> Default for Catalog<T> {
@@ -50,6 +52,8 @@ impl<T> Default for Catalog<T> {
             shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
             #[cfg(test)]
             successor_visits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -123,6 +127,9 @@ impl<T> Catalog<T> {
     /// Explicit ordered view of shared records; callers fence global repairs.
     /// This clones keys and Arc handles, never the record payloads.
     pub(super) fn snapshot(&self) -> BTreeMap<String, Arc<T>> {
+        #[cfg(test)]
+        self.snapshot_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut snapshot = BTreeMap::new();
         for shard in &self.shards {
             snapshot.extend(

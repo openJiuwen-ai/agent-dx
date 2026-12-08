@@ -26,7 +26,7 @@ def _helm(args):
     )
 
 
-def _render_core(mode="standalone", extra=None):
+def _render_core(mode="standalone", extra=None, extra_json=None):
     args = [
         "template",
         "adx",
@@ -44,6 +44,8 @@ def _render_core(mode="standalone", extra=None):
     ]
     for item in extra or []:
         args.extend(["--set", item])
+    for item in extra_json or []:
+        args.extend(["--set-json", item])
     result = _helm(args)
     if result.returncode != 0:
         raise AssertionError(result.stderr or result.stdout)
@@ -52,6 +54,18 @@ def _render_core(mode="standalone", extra=None):
 
 def _by_kind_name(docs):
     return {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+
+
+def _apiserver_configs(docs):
+    configs = []
+    for doc in docs:
+        if doc["kind"] != "ConfigMap" or "deployment.yaml" not in doc.get("data", {}):
+            continue
+        deployment = json.loads(doc["data"]["deployment.yaml"])
+        for service in deployment["services"]:
+            if service["role"] == "apiserver":
+                configs.append(service["config"])
+    return configs
 
 
 class CoreHelmChartTests(unittest.TestCase):
@@ -63,6 +77,36 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertIn("cpu", defaults["components"]["apiserver"]["resources"]["requests"])
         self.assertNotIn("tenant", defaults)
         self.assertEqual(defaults["managed_dependencies"]["redis"]["image"], "redis:7.2.5-alpine")
+
+    def test_cluster_oversubscription_reaches_each_apiserver_mode(self):
+        for mode in ["standalone", "embedded", "disabled"]:
+            docs = _render_core(mode=mode, extra=[
+                "components.apiserver.replicas=2",
+            ], extra_json=['oversubscription={"cpu":4,"memory":2.5,"disk":8}'])
+            apis = _apiserver_configs(docs)
+            self.assertEqual(len(apis), 1)
+            self.assertEqual(apis[0]["oversubscription"],
+                             {"cpu": 4, "memory": 2.5, "disk": 8})
+        for field in ["cpu", "memory", "disk"]:
+            with self.assertRaisesRegex(AssertionError, "oversubscription"):
+                _render_core(extra_json=[f"oversubscription.{field}=0.5"])
+
+    def test_oversubscription_policy_is_opt_in(self):
+        for mode in ["standalone", "embedded", "disabled"]:
+            for override, expected in [
+                (None, None), ("null", None), ("{}", {}),
+                ('{"cpu":1,"memory":1,"disk":1}', {"cpu": 1, "memory": 1, "disk": 1}),
+            ]:
+                with self.subTest(mode=mode, override=override):
+                    docs = _render_core(mode=mode, extra_json=(
+                        [] if override is None else [f"oversubscription={override}"]))
+                    apis = _apiserver_configs(docs)
+                    self.assertEqual(len(apis), 1)
+                    api = apis[0]
+                    if expected is None:
+                        self.assertNotIn("oversubscription", api)
+                    else:
+                        self.assertEqual(api["oversubscription"], expected)
 
     def test_partial_values_override_preserves_component_defaults(self):
         core = _by_kind_name(_render_core(extra=["components.apiserver.replicas=2"]))
@@ -124,6 +168,30 @@ class CoreHelmChartTests(unittest.TestCase):
                 {"ipBlock": {"cidr": "10.0.0.53/32"}},
             ],
         )
+
+    def test_node_pod_egress_policies_can_be_set_independently_of_sandbox_acl(self):
+        cases = (
+            (False, None, False),
+            (True, None, True),
+            (True, False, False),
+            (False, True, True),
+        )
+        for sandbox_acl, policy_override, expected_policy in cases:
+            with self.subTest(sandbox_acl=sandbox_acl, policy_override=policy_override):
+                values = [f"sandbox_network.enabled={str(sandbox_acl).lower()}"]
+                if policy_override is not None:
+                    values.append(
+                        f"sandbox_network.pod_egress_policy_enabled={str(policy_override).lower()}"
+                    )
+                docs = _render_core(extra=values)
+                index = _by_kind_name(docs)
+                for name in ("adx-node-control-egress", "adx-node-public-egress"):
+                    self.assertIs(("NetworkPolicy", name) in index, expected_policy)
+                sandboxd = next(
+                    d["data"]["config.toml"] for d in docs if "config.toml" in d.get("data", {})
+                )
+                network = tomllib.loads(sandboxd)["plugin"]["network"]
+                self.assertIs(network["enable_network_acl"], sandbox_acl)
 
     def test_core_standalone_mode_is_clean_and_has_no_static_tenant(self):
         docs = _render_core("standalone")

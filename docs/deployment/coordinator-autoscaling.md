@@ -112,6 +112,9 @@ wake wait while the original node is administratively paused; removing the pause
 allows the existing pending demand to proceed. Existing Running Environments
 continue serving traffic.
 
+The durable pause also advances the ownership claim fence atomically. A delayed
+claim prepared while the node was open must recheck admission before assigning it.
+
 Pause does not cancel allocations or lifecycle operations already accepted before
 the pause. These may finish afterward. It does not migrate or delete existing
 Environments and does not report drain completion. An autoscaler must inspect
@@ -125,6 +128,12 @@ Ownership queries use the committed in-memory publication snapshot. The last
 committed view can be served during a Redis outage while the scheduler and
 catalog still consider it authoritative. The query returns 503 while either
 requires recovery.
+When querying a specific paused node, the response also includes accepted local
+and central assignments in memory awaiting their first published result.
+An unconfirmed ownership write or conflicting assignment for that node returns
+HTTP 503. Keep the worker and repeat the query. Read `count` from a fresh
+unfiltered node response when checking for zero Sandboxes. Its `revision` tracks
+the committed catalog and does not version memory-only reservations.
 
 | Query parameter | Contract |
 | --- | --- |

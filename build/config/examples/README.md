@@ -28,6 +28,17 @@ list of absolute source paths to restrict admission, or `[]` to deny all inline
 Local mounts. A raw API Server configuration that omits this field also denies
 inline Local mounts. In YAML, quote the `"*"` entry.
 
+Set `oversubscription: {cpu: 4, memory: 2, disk: 8}` in the API Server service
+config to derive fresh Environment scheduling requests from execution limits.
+For profiles, use `service_overrides.apiserver.config.oversubscription`. Apply
+the same values to every API Server in the cluster and restart the processes.
+Omitting the section or setting it to `null` preserves caller requests and
+limits. An explicit object enables the policy, including `{}` or all ratios
+set to 1. Within that object, omitted ratios default to 1; each must be finite
+and at least 1. Existing
+Environments and snapshot restores keep their saved resource values. See the
+[API Server configuration](../../../gateway/apiserver/README.md#cluster-resource-oversubscription).
+
 String values in deployment YAML may use `${VAR}` or `${VAR:-default}`. Expansion happens after YAML parsing, so environment values remain scalar strings and cannot inject mappings or lists. Missing variables without defaults fail configuration loading. Numeric and boolean fields remain native YAML values rather than implicitly converting environment strings.
 
 Compact `service_overrides` keys are local role names. The default Node profile has one `adxlet` service that embeds Relay, so Proxy environment overrides also belong under `adxlet`. Each worker has its own deployment YAML; its cluster-wide identity is the `adxlet` configuration's `node_id`, not the supervisor service ID.
