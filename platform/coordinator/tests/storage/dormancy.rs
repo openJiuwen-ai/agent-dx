@@ -729,6 +729,7 @@ async fn maintenance_transfer_requires_stopped_owner_and_exact_sessions() {
                 automatic_target: false,
                 source_generation: record.assignment.generation,
                 source_stopped_revision: None,
+                retry_target_admission: false,
                 source_revision: active.revision,
                 source_session_id: "source-session".into(),
                 target_session_id: "target-session".into(),

@@ -326,13 +326,17 @@ impl CoordinatorRpc {
         task: &UpgradeTask,
         operation: &UpgradeOperation,
         spec: &EnvironmentSpec,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let binding = task
             .nodes
             .get(&operation.target_node_id)
             .ok_or(Error::Conflict)?;
         tokio::time::timeout(self.0.timeout, async {
-            let mut client = self.upgrade_node_client(target).await?;
+            let mut client = match self.upgrade_node_client(target).await {
+                Ok(client) => client,
+                Err(Error::Unavailable(_)) => return Ok(false),
+                Err(error) => return Err(error),
+            };
             let request = pb::NodeRecoveryAdmissionRequest {
                 task_id: task.task_id.clone(),
                 epoch: task.epoch,
@@ -342,7 +346,7 @@ impl CoordinatorRpc {
                 resources: Some(spec.resources.into()),
             };
             match client.check_node_recovery_admission(request).await {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(true),
                 // An older adxlet or changed receiver cannot confirm this
                 // transfer. The source still owns the stopped checkpoint.
                 Err(error)
@@ -353,11 +357,16 @@ impl CoordinatorRpc {
                 {
                     Err(Error::NoCapacity)
                 }
-                Err(error) => Err(adx_protocol::dependency_status(error)),
+                Err(error) => match adx_protocol::dependency_status(error) {
+                    Error::NoCapacity | Error::Unavailable(_) | Error::DeadlineExceeded(_) => {
+                        Ok(false)
+                    }
+                    error => Err(error),
+                },
             }
         })
         .await
-        .map_err(|_| Error::Unavailable("migration recovery admission check timed out".into()))?
+        .unwrap_or(Ok(false))
     }
 
     async fn node_view(
@@ -2337,10 +2346,13 @@ impl CoordinatorRpc {
         &'a self,
         task: &'a mut UpgradeTask,
         id: &'a str,
+        retry_target_admission: bool,
         unchanged_running: Option<&'a EnvironmentRecord>,
     ) -> RpcFuture<'a, ()> {
         Box::pin(async move {
-            task.operations.get_mut(id).ok_or(Error::Conflict)?.phase = "Deferring".into();
+            let operation = task.operations.get_mut(id).ok_or(Error::Conflict)?;
+            operation.phase = "Deferring".into();
+            operation.retry_target_admission = retry_target_admission;
             *task = self
                 .upgrade_session()
                 .await
@@ -2377,7 +2389,7 @@ impl CoordinatorRpc {
             }
             self.require_rebound_source_adoption(task, source, &current)
                 .await?;
-            self.begin_migration_deferral(task, operation_id, Some(running))
+            self.begin_migration_deferral(task, operation_id, false, Some(running))
                 .await?;
             Box::pin(self.finish_migration_deferral(task, operation_id, op, None)).await
         })
@@ -2570,7 +2582,9 @@ impl CoordinatorRpc {
         *task = session
             .save_upgrade_with_result(task.clone(), Some(task.revision), Some(&confirmed))
             .await?;
-        Ok(deferred_receipt(op))
+        Ok(deferred_receipt(
+            task.operations.get(id).ok_or(Error::Conflict)?,
+        ))
     }
 
     async fn rebind_deferral_source(
@@ -2853,6 +2867,7 @@ impl CoordinatorRpc {
                         source_generation: stored.assignment.generation,
                         source_revision: source.revision,
                         source_stopped_revision: None,
+                        retry_target_admission: false,
                         source_session_id: source_node.session.ok_or(Error::Conflict)?.id,
                         target_session_id: target_node.session.ok_or(Error::Conflict)?.id,
                         was_running: source.state == EnvironmentState::Running,
@@ -3042,6 +3057,7 @@ impl CoordinatorRpc {
                     .ok_or(Error::Conflict)?
                     .clone();
                 let mut defer = user_paused;
+                let mut retry_target_admission = false;
                 let candidate = if scoped {
                     None
                 } else if op.automatic_target {
@@ -3152,7 +3168,8 @@ impl CoordinatorRpc {
                                     .reserve_scoped_migration(state, &task, &op, &stored, &spec)
                                     .await
                                 {
-                                    Ok(assigned) => stored = assigned,
+                                    Ok(Some(assigned)) => stored = assigned,
+                                    Ok(None) => retry_target_admission = true,
                                     Err(Error::NoCapacity) => {}
                                     Err(error) => return Err(error),
                                 }
@@ -3215,8 +3232,13 @@ impl CoordinatorRpc {
                     if !defer_on_capacity {
                         return Err(Error::NoCapacity);
                     }
-                    self.begin_migration_deferral(&mut task, &r.operation_id, None)
-                        .await?;
+                    self.begin_migration_deferral(
+                        &mut task,
+                        &r.operation_id,
+                        retry_target_admission,
+                        None,
+                    )
+                    .await?;
                     drop(publication);
                     return self
                         .finish_migration_deferral(&mut task, &r.operation_id, &op, None)
@@ -3514,8 +3536,12 @@ fn checkpoint_pause(record: &EnvironmentRecord) -> Option<&adx_core::CompletedOp
 }
 
 fn deferred_receipt(op: &UpgradeOperation) -> Value {
-    json!({"environment_id":op.environment_id,"node_id":op.source_node_id,
-        "generation":op.source_generation,"outcome":"deferred","completed":false})
+    let mut receipt = json!({"environment_id":op.environment_id,"node_id":op.source_node_id,
+        "generation":op.source_generation,"outcome":"deferred","completed":false});
+    if op.retry_target_admission {
+        receipt["retry_target_admission"] = true.into();
+    }
+    receipt
 }
 
 fn user_pause_matches(record: &EnvironmentRecord, revision: u64) -> bool {
@@ -3831,6 +3857,7 @@ mod tests {
             source_generation: 1,
             source_revision: 1,
             source_stopped_revision: None,
+            retry_target_admission: false,
             source_session_id: "peer-session".into(),
             target_session_id: "old-session".into(),
             was_running: true,

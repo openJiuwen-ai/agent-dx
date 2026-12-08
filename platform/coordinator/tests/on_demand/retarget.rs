@@ -220,9 +220,23 @@ async fn scoped_v1_local_admission_loss_after_pause_resumes_source_and_allows_re
     scoped_v1_capacity_loss(ScopedV1CapacityLoss::LocalAdmission).await;
 }
 
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_admission_connect_failure_after_pause_resumes_source() {
+    scoped_v1_capacity_loss(ScopedV1CapacityLoss::ProbeUnavailable).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_admission_timeout_after_pause_resumes_source() {
+    scoped_v1_capacity_loss(ScopedV1CapacityLoss::ProbeTimeout).await;
+}
+
 enum ScopedV1CapacityLoss {
     Reported,
     LocalAdmission,
+    ProbeUnavailable,
+    ProbeTimeout,
 }
 
 async fn scoped_v1_capacity_loss(loss: ScopedV1CapacityLoss) {
@@ -259,9 +273,11 @@ async fn scoped_v1_capacity_loss(loss: ScopedV1CapacityLoss) {
         ScopedV1CapacityLoss::LocalAdmission => {
             rig.target.manager.set_sandboxd_healthy(false).unwrap();
         }
+        ScopedV1CapacityLoss::ProbeUnavailable | ScopedV1CapacityLoss::ProbeTimeout => {}
     }
     report(&mut rig.target, &rig.address, period).await.unwrap();
-    if matches!(loss, ScopedV1CapacityLoss::LocalAdmission) {
+    let retry_target_admission = !matches!(loss, ScopedV1CapacityLoss::Reported);
+    if retry_target_admission {
         assert_eq!(
             rig.session.snapshot().await.unwrap().nodes["b"]
                 .node
@@ -269,10 +285,28 @@ async fn scoped_v1_capacity_loss(loss: ScopedV1CapacityLoss) {
             advertised
         );
     }
+    let _silent_listener = match loss {
+        ScopedV1CapacityLoss::ProbeUnavailable | ScopedV1CapacityLoss::ProbeTimeout => {
+            // Break only the node RPC endpoint. The latest registration and
+            // advertised capacity still describe an eligible receiver.
+            rig.target.task.abort();
+            assert!((&mut rig.target.task).await.unwrap_err().is_cancelled());
+            if matches!(loss, ScopedV1CapacityLoss::ProbeTimeout) {
+                Some(
+                    TcpListener::bind(&rig.target.report.node_address)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     *rig.source.backend.checkpoint_gate.lock().unwrap() = None;
     gate.notify_one();
 
-    let (status, deferred) = timeout(Duration::from_secs(6), transfer)
+    let (status, deferred) = timeout(Duration::from_secs(10), transfer)
         .await
         .unwrap()
         .unwrap();
@@ -283,6 +317,18 @@ async fn scoped_v1_capacity_loss(loss: ScopedV1CapacityLoss) {
     );
     assert_eq!(status, 200, "{deferred}");
     assert_eq!(deferred["outcome"], "deferred");
+    assert_eq!(
+        deferred["retry_target_admission"]
+            .as_bool()
+            .unwrap_or(false),
+        retry_target_admission
+    );
+    let task = rig.session.upgrade_task().await.unwrap().unwrap();
+    assert_eq!(task.operations["move"].phase, "Deferred");
+    assert_eq!(
+        task.operations["move"].retry_target_admission,
+        retry_target_admission
+    );
     assert_eq!(
         post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
         deferred
@@ -300,6 +346,10 @@ async fn scoped_v1_capacity_loss(loss: ScopedV1CapacityLoss) {
         ScopedV1CapacityLoss::LocalAdmission => {
             rig.target.manager.set_sandboxd_healthy(true).unwrap();
             finish_capacity_retry(&mut rig, address, migrate, period).await;
+        }
+        ScopedV1CapacityLoss::ProbeUnavailable | ScopedV1CapacityLoss::ProbeTimeout => {
+            server.abort();
+            return;
         }
     }
     let final_record = rig.session.get("sleep").await.unwrap();
@@ -482,6 +532,7 @@ async fn save_prepared_v1_move(rig: &Rig, generation: u64, source_revision: u64)
             source_generation: generation,
             source_revision,
             source_stopped_revision: None,
+            retry_target_admission: false,
             source_session_id: rig.source.report.session_id.clone(),
             target_session_id: rig.target.report.session_id.clone(),
             was_running: true,
@@ -634,6 +685,7 @@ async fn migration_acceptance_rejects_source_version_changed_by_resume() {
             source_generation: paused.assignment.generation,
             source_revision,
             source_stopped_revision: None,
+            retry_target_admission: false,
             source_session_id: rig.source.report.session_id.clone(),
             target_session_id: rig.target.report.session_id.clone(),
             was_running: false,
@@ -676,6 +728,7 @@ async fn migration_acceptance_rejects_replaced_node_sessions() {
                 source_generation: generation,
                 source_revision,
                 source_stopped_revision: None,
+                retry_target_admission: false,
                 source_session_id: if stale_source {
                     "replaced-source".into()
                 } else {
@@ -1617,6 +1670,7 @@ async fn deferral_preserves_user_pause(drain: bool) {
             source_generation: before.assignment.generation,
             source_revision: checkpoint.revision,
             source_stopped_revision: None,
+            retry_target_admission: false,
             source_session_id: source_session.clone(),
             target_session_id: target_session.clone(),
             was_running: false,
@@ -1784,6 +1838,7 @@ async fn abort_preserves_user_pause_after_migration_acceptance() {
             source_generation: assignment.generation,
             source_revision: running.revision,
             source_stopped_revision: None,
+            retry_target_admission: false,
             source_session_id: source_session.clone(),
             target_session_id: target_session,
             was_running: true,

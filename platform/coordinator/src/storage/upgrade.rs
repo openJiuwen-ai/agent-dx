@@ -44,6 +44,8 @@ pub struct UpgradeOperation {
     pub source_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_stopped_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_target_admission: bool,
     pub source_session_id: String,
     pub target_session_id: String,
     pub was_running: bool,
@@ -1047,6 +1049,7 @@ mod drain_tests {
                     source_generation: 1,
                     source_revision: 1,
                     source_stopped_revision: Some(2),
+                    retry_target_admission: false,
                     source_session_id: "source".into(),
                     target_session_id: "target".into(),
                     was_running: true,

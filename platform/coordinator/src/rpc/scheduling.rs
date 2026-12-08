@@ -341,6 +341,7 @@ impl CoordinatorRpc {
 
     /// Reserve the selected V1 receiver via the same ledger and publication
     /// path as ordinary scheduling, without exposing it to the public queue.
+    /// `Ok(None)` means the receiver's local admission needs to be retried.
     pub(super) fn reserve_scoped_migration<'a>(
         &'a self,
         mut state: tokio::sync::MutexGuard<'a, State>,
@@ -348,7 +349,7 @@ impl CoordinatorRpc {
         operation: &'a UpgradeOperation,
         stored: &'a StoredEnvironment,
         spec: &'a EnvironmentSpec,
-    ) -> RpcFuture<'a, StoredEnvironment> {
+    ) -> RpcFuture<'a, Option<StoredEnvironment>> {
         Box::pin(async move {
             let mut target = self
                 .scoped_migration_target(&state, task, operation, spec)?
@@ -356,8 +357,12 @@ impl CoordinatorRpc {
             if operation.was_running {
                 let authority = (state.session.epoch(), state.recovery_generation);
                 drop(state);
-                self.check_migration_admission(&target, task, operation, spec)
-                    .await?;
+                if !self
+                    .check_migration_admission(&target, task, operation, spec)
+                    .await?
+                {
+                    return Ok(None);
+                }
                 state = self.0.state.lock().await;
                 if authority != (state.session.epoch(), state.recovery_generation) {
                     return Err(Error::Conflict);
@@ -405,7 +410,7 @@ impl CoordinatorRpc {
                     .ok_or(Error::Conflict)
             });
             match publish.await {
-                Ok(result) => result,
+                Ok(result) => result.map(Some),
                 Err(_) => {
                     self.0.state.lock().await.set_recovery(true);
                     self.0.changed.notify_waiters();

@@ -177,10 +177,14 @@ receive migrations with `migration_target:true`. Both roles stop accepting new
 Sandbox placements. Start a migration from a source with an explicit compatible
 receiver, expected source generation and expected source revision. Before moving
 a running Sandbox, the Coordinator checks the receiver's local restore admission
-for that runtime and resource request. If the receiver **rejects admission** or
-its adxlet lacks the check, the attempt is deferred and the Sandbox resumes on
-the source with its original generation. Capacity loss or missing cross-node
-checkpoint evidence also settles on the source before ownership transfers.
+for that runtime and resource request. If the receiver rejects admission or
+the read-only check is unreachable or times out, the attempt is deferred and
+the Sandbox resumes on the source with its original generation. The persisted
+operation and its Deferred receipt include `retry_target_admission: true`,
+so the executor can retry after a delay even when advertised resources and
+sessions stay unchanged. Capacity loss, an older adxlet that lacks the check,
+or missing cross-node checkpoint evidence also settles on the source before
+ownership transfers.
 A user Pause that wins the race stays paused. If an old checkpoint
 expires or a completed user operation supersedes the Pause revision, or the
 runtime rejects checkpoint capture as unsupported, the Coordinator defers
