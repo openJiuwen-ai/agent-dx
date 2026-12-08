@@ -194,6 +194,10 @@ the attempt after confirming the source is still Running. Use the task's
 Deferred receipt to resume draining.
 If adxlet restarts in the same Pod, use `rebind-session` with the current
 isolated session, then wait for reconciliation before retrying the same move.
+Reuse the operation ID and the `source_session_id` recorded in the operation
+for `Prepared` or `Assigned`. A source rebind can update a `Prepared` receipt.
+An `Assigned` receipt keeps the original source session as its replay identity.
+For `Deferring`, use the acknowledged current source session for local recovery.
 The new session can adopt only the generations it owns in the durable catalog.
 
 Before asking the scaling controller to remove an old worker, call

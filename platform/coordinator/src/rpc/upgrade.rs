@@ -1679,29 +1679,60 @@ impl CoordinatorRpc {
             return Err(Error::Conflict);
         }
         self.require_empty_upgrade_node(task, id).await?;
-        let mut state = self.0.recovered_state().await?;
-        state.healthy()?;
-        if state.nodes.get(id).is_some_and(|node| {
-            node.session
-                .as_ref()
-                .is_some_and(|session| session.routable)
-        }) || state.live.get(id).is_some_and(|live| {
-            !live.expired && live.last_seen.elapsed() < self.0.heartbeat_timeout
-        }) {
+        let offline = |state: &State| {
+            state.nodes.get(id).is_none_or(|node| {
+                node.session
+                    .as_ref()
+                    .is_none_or(|session| !session.routable)
+            }) && state.live.get(id).is_none_or(|live| {
+                live.expired || live.last_seen.elapsed() >= self.0.heartbeat_timeout
+            })
+        };
+        let (session, transport, recovery_generation) = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            if !offline(&state) {
+                return Err(Error::Unavailable(
+                    "V1 worker session has not gone offline; retry retirement confirmation".into(),
+                ));
+            }
+            (
+                state.session.clone(),
+                state.session.transport_generation(),
+                state.recovery_generation,
+            )
+        };
+        let result = session
+            .confirm_scoped_node(task, id, Some(&r.operation_id))
+            .await;
+        let mut state = self.0.state.lock().await;
+        if state.session.epoch() != session.epoch() {
+            return Err(Error::Conflict);
+        }
+        let (confirmed, node) = result.inspect_err(|error| {
+            if matches!(error, Error::Unavailable(_)) {
+                state.set_recovery(true);
+            }
+        })?;
+        let current_session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
+        if state.recovery_generation != recovery_generation
+            || session.transport_generation() != transport
+            || !offline(&state)
+            || state
+                .nodes
+                .get(id)
+                .and_then(|current| current.session.as_ref())
+                .is_none_or(|current| &current.id != current_session)
+            || session.observed_node(id).as_ref() != Some(&node)
+        {
+            // The receipt may have committed even if the local view changed.
+            // Rebuild instead of publishing a stale or already collected node.
+            state.set_recovery(true);
             return Err(Error::Unavailable(
-                "V1 worker session has not gone offline; retry retirement confirmation".into(),
+                "V1 retirement publication changed; retry".into(),
             ));
         }
-        let (confirmed, node) = state
-            .session
-            .confirm_scoped_node(task, id, Some(&r.operation_id))
-            .await
-            .inspect_err(|error| {
-                if matches!(error, Error::Unavailable(_)) {
-                    state.set_recovery(true);
-                }
-            })?;
-        let current_session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
+        state.healthy()?;
         state
             .retired_sessions
             .insert((id.clone(), current_session.clone()));

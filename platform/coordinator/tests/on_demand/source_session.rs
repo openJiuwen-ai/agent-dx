@@ -5,7 +5,14 @@ use tokio::time::{interval_at, timeout, Instant};
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn scoped_v1_migration_rebinds_receiver_and_retires_old_workers() {
-    let mut rig = Rig::new(Duration::from_secs(2)).await;
+    let redis = common::Redis::new().await;
+    let proxy = crate::redis_proxy::Proxy::new(&redis.url).await;
+    let store =
+        adx_coordinator::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(2))
+            .await
+            .unwrap();
+    let session = store.begin(1).await.unwrap();
+    let mut rig = Rig::with_session(Duration::from_secs(2), 3600, spec(), redis, session).await;
     let period = Duration::from_secs(60);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -182,7 +189,32 @@ async fn scoped_v1_migration_rebinds_receiver_and_retires_old_workers() {
         })
         .await
         .unwrap();
-    let confirmed = post_upgrade(address, "tasks/phase2/confirm-retire-v1", source.clone()).await;
+    let mut observer = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    // Hold only the retirement reply after Redis executes its durable CAS.
+    proxy.hold_matching_response(br#""phase":"retired""#);
+    let body = source.to_string();
+    let confirming = tokio::spawn(async move {
+        upgrade_response(address, "POST", "tasks/phase2/confirm-retire-v1", body).await
+    });
+    timeout(Duration::from_secs(5), proxy.gate.reached.notified())
+        .await
+        .unwrap();
+    let queue = timeout(
+        Duration::from_secs(1),
+        observer.get_scheduling_queue(pb::GetSchedulingQueueRequest {}),
+    )
+    .await;
+    proxy.release();
+    assert!(queue
+        .expect("unrelated queue read must respond while retirement CAS reply is held")
+        .unwrap()
+        .into_inner()
+        .environments
+        .is_empty());
+    let (status, confirmed) = confirming.await.unwrap();
+    assert_eq!(status, 200, "{confirmed}");
     assert_eq!(confirmed["nodes"]["a"]["phase"], "retired");
     assert_eq!(
         post_upgrade(address, "tasks/phase2/confirm-retire-v1", source.clone()).await,
