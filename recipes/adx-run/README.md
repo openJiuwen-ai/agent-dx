@@ -174,7 +174,7 @@ Activator 在相同 Redis namespace 注册实例 ID 和可直达地址。Gateway
 
 `adx-activator` 的请求亲和使用 Redis 注册发现；配置 `registration` 后自动启动注册续租、变更监听与后台收敛，无需单独配置 `reconciliation`；省略 registration 时只按请求处理。配置组合见 [Activator 收敛配置](activator/README.md#别名收敛配置)。成员分工不构成排他锁，仍由 CAS 与 Platform 幂等保护副作用。注册发现不改变 Platform 的发现机制。普通 HTTP/WS/SSH 的 scope 解析、别名选版及服务协议/端口校验统一由 Activator 完成，Gateway 不读取 Alias 权重或自行选版；数字版本和 Alias 全热 resolve 均为 **1 次 Gateway→Activator、0 次 Agent Redis、0 次 Environment API**；后台成员刷新与实例续租单独计费，不属于单次解析访问。
 
-Agent v2 管理端点要求 TLS，唯一的租户鉴权头是 `X-ADX-AUTH`，接受裸租户 API Key 或 `Bearer <key>`。缺失、无效或过期的凭据返回 401，重复头或合并的多值返回 400。
+Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 `X-ADX-AUTH` 发送裸租户 API Key 或 `Bearer <key>`。缺失、无效或过期的凭据返回 401，重复头或合并的多值返回 400。可信单租户部署可为 Run Ingress 和 Core API Server 配置相同的 `unauthenticated_tenant`，此时管理、HTTP 和 WebSocket 请求都使用该租户，无需发送 `X-ADX-AUTH`。
 
 Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, expected_revision?}`，返回 `{alias:{config,revision}}`；tenant 由 Gateway 鉴权确定，与模板发布使用同一租户 API Key。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
 
@@ -228,7 +228,7 @@ curl --get 'https://gateway.example/agent/http/chat' \
 
 受管 HTTP/SSE、WS 101 和选定身份后的失败响应都带 `X-ADX-Binding-Id`；Gateway 覆盖后端同名 Header，并移除后端的 `X-ADX-Binding-Urn`。ID 通知不代表创建成功。独立的不带 Binding Header 请求生成新 ID，同一请求的内部重试复用 ID 和 generation；后续访问使用相同 template target，并原样回传响应中的 Binding Header。
 
-HTTP/WS 入口使用与 Agent v2 管理端点相同的 TLS 和 `X-ADX-AUTH` 鉴权。Ingress 消费 `target`、`port` 及平台 Header，向 Harness 转发业务路径、原样的 `Authorization` 和剩余 query。其余 query 键均可用于业务，包括 `instance` 与 `token`，保留重复键、裸键、空值、顺序和原始编码。响应体按流转发，WS 升级后使用现有双向字节通道，不增加业务 envelope。Relay 连接和路由由共享 Gateway 数据面管理。直接按 Environment ID 的数据访问使用原有 `/direct`、CONNECT 等入口。
+HTTP/WS 入口与 Agent v2 管理端点使用相同的监听器和租户鉴权。Ingress 消费 `target`、`port` 及平台 Header，向 Harness 转发业务路径、原样的 `Authorization` 和剩余 query。其余 query 键均可用于业务，包括 `instance` 与 `token`，保留重复键、裸键、空值、顺序和原始编码。响应体按流转发，WS 升级后使用现有双向字节通道，不增加业务 envelope。Relay 连接和路由由共享 Gateway 数据面管理。直接按 Environment ID 的数据访问使用原有 `/direct`、CONNECT 等入口。
 
 ## SSH 交互终端
 

@@ -5,7 +5,7 @@
 ## 接口契约
 
 - `cloud-gateway` 通过 TLS 调用 `adx-run-ingress` 的 `/agent/http` 与 `/agent/ws`。Agent v2 管理面也使用同一个平台凭据头。
-- 平台凭据仅由 `X-ADX-AUTH` 提供，接受裸租户 Key 或 `Bearer <key>`。缺失、无效或过期返回 401，重复头或合并的多值返回 400。该入口需要部署实际的租户 Key 校验。
+- 启用租户 Key 校验时，平台凭据通过 `X-ADX-AUTH` 提供，接受裸租户 Key 或 `Bearer <key>`。缺失、无效或过期返回 401，重复头或合并的多值返回 400。可信单租户部署可在 Run Ingress 和 Core API Server 配置相同的 `unauthenticated_tenant`，调用方可以省略租户 Key。
 - `Authorization` 由 Harness 解释。HTTP 和 WS 握手将它作为业务 Header 透传。入口消费平台 Key、内部路由 Header、Binding ID 和初始化参数。
 - `target` 选择模板版本、模板别名或显式 Environment，后者还要求 `port`。Ingress 以解码后的字段名识别 `target` 和 `port`，拒绝重复选择器。其余 query 原样转发，包括 `instance`、`token`、原百分号编码、空字段和重复键。
 - 模板请求继续使用稳定的 `X-ADX-Binding-Id`。首次建绑可通过 `X-ADX-Parameters` 提供工作区参数。
