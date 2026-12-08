@@ -213,6 +213,35 @@ class Environment:
             **kwargs,
         )
 
+    @classmethod
+    def list(
+        cls,
+        *,
+        page_token: Optional[str] = None,
+        page_size: Optional[int] = None,
+        timeout: float = 60,
+        connection: Optional[ConnectionConfig] = None,
+    ) -> Tuple[List[EnvironmentInfo], str]:
+        """List one directory page with bounded retries for transient read failures."""
+        if page_token is not None and not isinstance(page_token, str):
+            raise TypeError("page_token must be a string or None")
+        if page_size is not None and (type(page_size) is not int or not 1 <= page_size <= 1000):
+            raise ValueError("page_size must be between 1 and 1000")
+        client = EnvironmentClient(connection=connection) if connection is not None else EnvironmentClient()
+        try:
+            page = client.list_environments(page_token=page_token, page_size=page_size, timeout=timeout)
+            try:
+                items = [EnvironmentInfo(
+                    id=str(info["id"]), state=str(info["status"]), cpu=info.get("required_cpu"),
+                    memory=info.get("required_mem"), image=info.get("image"),
+                    failure=EnvironmentFailure(**info["failure"]) if info.get("failure") else None,
+                ) for info in page["items"]]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise EnvironmentError("environment list returned an invalid record") from exc
+            return items, str(page.get("nextPageToken") or "")
+        finally:
+            client.close()
+
     @staticmethod
     def _volume_info(payload: Mapping[str, Any]) -> VolumeInfo:
         try:

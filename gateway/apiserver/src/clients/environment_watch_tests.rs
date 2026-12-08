@@ -256,7 +256,7 @@ fn decoder_size_failure_is_terminal_but_history_gap_keeps_its_code() {
     );
 }
 
-fn entry(id: &str, tenant: &str) -> pb::PublishedEnvironment {
+pub(super) fn entry(id: &str, tenant: &str) -> pb::PublishedEnvironment {
     pb::PublishedEnvironment {
         record: Some(pb::EnvironmentRecord {
             spec: Some(pb::EnvironmentSpec {
@@ -878,5 +878,121 @@ async fn benchmark_large_single_frames_with_concurrent_single_environment_querie
         watcher.abort();
         assert!(watcher.await.unwrap_err().is_cancelled());
         wait_for(|| metrics.queue_usage().frames == 0 && metrics.pending_count() == 0).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multipart_snapshot_delta_disconnect_and_epoch_replacement_are_atomic() {
+    for synchronous in [false, true] {
+        let directory = Arc::new(DirectoryLock::new(synchronous));
+        let metrics = Arc::new(DirectoryMetrics::default());
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let task = tokio::spawn({
+            let directory = directory.clone();
+            let metrics = metrics.clone();
+            async move { run(directory, ReceiverStream::new(rx), metrics, false, false).await }
+        });
+        let mut full = frame(1, 0, true);
+        full.upserts = (0..3)
+            .map(|id| {
+                let mut entry = entry(&format!("env-{id}"), "tenant");
+                entry.node_address = "x".repeat(adx_protocol::directory::TARGET_BYTES);
+                entry
+            })
+            .collect();
+        let frames = adx_protocol::directory::split(full).unwrap();
+        for part in &frames[..frames.len() - 1] {
+            tx.send(Ok(part.clone())).await.unwrap();
+        }
+        wait_for(|| {
+            metrics.pending_count() == 0
+                && metrics.received_frames.load(Ordering::Relaxed) == (frames.len() - 1) as u64
+        })
+        .await;
+        assert!(!metrics.initial_sync_complete());
+        assert_eq!(directory.read().await.unwrap().cursor(), None);
+        tx.send(Ok(frames.last().unwrap().clone())).await.unwrap();
+        wait_for(|| metrics.initial_sync_complete()).await;
+        assert_eq!(directory.read().await.unwrap().cursor(), Some((7, 1)));
+
+        let mut delta = frame(2, 1, false);
+        let mut updated = entry("env-0", "tenant");
+        updated.node_address = "new".repeat(adx_protocol::directory::TARGET_BYTES);
+        updated.record.as_mut().unwrap().revision = 2;
+        delta.upserts.push(updated);
+        delta.deleted.push("env-1".into());
+        let parts = adx_protocol::directory::split(delta).unwrap();
+        for part in &parts[..parts.len() - 1] {
+            tx.send(Ok(part.clone())).await.unwrap();
+        }
+        wait_for(|| {
+            metrics.pending_count() == 0
+                && metrics.received_frames.load(Ordering::Relaxed)
+                    == (frames.len() + parts.len() - 1) as u64
+        })
+        .await;
+        {
+            let guard = directory.read().await.unwrap();
+            assert_eq!(guard.cursor(), Some((7, 1)));
+            assert!(guard.get_shared("env-1").is_ok());
+            assert_eq!(
+                guard
+                    .get_shared("env-0")
+                    .unwrap()
+                    .record
+                    .as_ref()
+                    .unwrap()
+                    .revision,
+                1
+            );
+        }
+        tx.send(Ok(parts.last().unwrap().clone())).await.unwrap();
+        wait_for(|| metrics.applied_frames.load(Ordering::Relaxed) == 2).await;
+        assert_eq!(directory.read().await.unwrap().cursor(), Some((7, 2)));
+        assert_eq!(
+            directory
+                .read()
+                .await
+                .unwrap()
+                .get_shared("env-1")
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        let mut delete = frame(3, 2, false);
+        delete.deleted.push("env-0".into());
+        tx.send(Ok(delete)).await.unwrap();
+        wait_for(|| metrics.applied_frames.load(Ordering::Relaxed) == 3).await;
+        assert_eq!(
+            directory
+                .read()
+                .await
+                .unwrap()
+                .get_shared("env-0")
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+
+        // An unfinished reset must not replace a previously committed directory.
+        tx.send(Ok(frames[0].clone())).await.unwrap();
+        tx.send(Ok(frames[1].clone())).await.unwrap();
+        let mut replacement = frame(10, 0, true);
+        replacement.epoch = 8;
+        for part in adx_protocol::directory::split(replacement).unwrap() {
+            tx.send(Ok(part)).await.unwrap();
+        }
+        wait_for(|| metrics.applied_frames.load(Ordering::Relaxed) == 4).await;
+        assert_eq!(directory.read().await.unwrap().cursor(), Some((8, 10)));
+        tx.send(Err(Status::unavailable("disconnect")))
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap().0.unwrap_err().code(), Code::Unavailable);
+        assert_eq!(directory.read().await.unwrap().cursor(), None);
+        assert!(
+            metrics.initial_sync_complete(),
+            "readiness keeps its existing first-sync latch"
+        );
+        assert_eq!(metrics.pending_count(), 0);
     }
 }

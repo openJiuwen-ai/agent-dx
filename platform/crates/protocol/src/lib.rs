@@ -1,6 +1,7 @@
 //! Generated transport contracts and validated conversions, without services.
 mod admission;
 mod checkpoint_cleanup;
+pub mod directory;
 mod envd;
 mod environment_control;
 pub use admission::{scheduling_deadline, scheduling_failure};

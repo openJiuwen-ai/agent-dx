@@ -58,10 +58,22 @@ message PublishedEnvironment {
 }
 
 message EnvironmentDirectoryFrame {
+  DirectoryBatch batch = 7;
   uint64 epoch = 1;
   uint64 revision = 2;
   uint64 base_revision = 3;
   bool reset = 4;
   repeated PublishedEnvironment upserts = 5;
   repeated string deleted = 6;
+}
+
+// One snapshot or large delta is committed only after END. All frames carry
+// identical version fields and totals. index is 0 at BEGIN and contiguous.
+message DirectoryBatch {
+  enum Phase { BEGIN = 0; CHUNK = 1; END = 2; }
+  uint64 id = 1;
+  uint64 index = 2;
+  Phase phase = 3;
+  uint64 updates = 4;
+  uint64 payload_bytes = 5;
 }
