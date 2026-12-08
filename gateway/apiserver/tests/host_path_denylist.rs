@@ -290,6 +290,14 @@ macro_rules! coordinator_stub {
     ($($name:ident($request:ident) -> $response:ident),* $(,)?) => {
         #[tonic::async_trait]
         impl pb::coordinator_service_server::CoordinatorService for AdminService {
+            type InspectNodeStream =
+                futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
+            async fn inspect_node(
+                &self,
+                _: Request<pb::InspectNodeRequest>,
+            ) -> Result<Response<Self::InspectNodeStream>, Status> {
+                Err(Status::unimplemented("not exercised by this fixture"))
+            }
             type WatchHostPathPolicyStream =
                 futures_util::stream::Empty<Result<pb::HostPathPolicyFrame, Status>>;
             async fn watch_host_path_policy(
@@ -390,7 +398,6 @@ coordinator_stub![
     forward_create(LocalEnvironmentCreateRequest) -> EnvironmentResult,
     unregister_node(UnregisterNodeRequest) -> UnregisterNodeResponse,
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
-    inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     get_environment(GetEnvironmentRequest) -> GetEnvironmentResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
