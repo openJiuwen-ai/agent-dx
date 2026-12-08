@@ -210,6 +210,24 @@ fn native_wait_uploads(fs: &DistributedFs, completed: u64) {
     }
 }
 
+#[track_caller]
+fn assert_native_upload_body_released(budget: &DirtyBudget) {
+    // Result harvesting can precede the upload worker dropping its last Arc.
+    // Wait for that allocation to retire before reading the final budget.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut snapshot = budget.snapshot();
+    while snapshot.live_bytes != 0 && Instant::now() < deadline {
+        snapshot = budget.wait_for_change(
+            snapshot.epoch,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
+    assert_eq!(
+        snapshot.live_bytes, 0,
+        "published upload body was not released: {snapshot:?}"
+    );
+}
+
 #[test]
 fn native_stalled_upload_keeps_ordinary_write_off_the_fuse_receiver() {
     let (_temp, _meta, fs, _runtime, store) = native_pipeline_fixture(true, 4 * 1024 * 1024, 8);
@@ -424,19 +442,7 @@ fn p2_w2_nonrequired_upload_keeps_body_until_publication_and_pressure_progresses
     fs.fsync(&context(), file.handle, SyncMode::Full).unwrap();
     assert_eq!(meta.commits.lock().unwrap().len(), 2);
     let pipeline = fs.write_resources.pipeline.as_ref().unwrap();
-    // The worker can still own the upload body briefly after handing its result to fsync.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut budget = pipeline.budget.snapshot();
-    while budget.live_bytes != 0 && Instant::now() < deadline {
-        budget = pipeline.budget.wait_for_change(
-            budget.epoch,
-            deadline.saturating_duration_since(Instant::now()),
-        );
-    }
-    assert_eq!(
-        budget.live_bytes, 0,
-        "published upload body was not released"
-    );
+    assert_native_upload_body_released(&pipeline.budget);
     assert!(pipeline.metadata.state.lock().unwrap().pressure_live > 0);
     fs.release(&context(), file.handle).unwrap();
 }
@@ -576,22 +582,8 @@ fn p2_w2_unknown_request_keeps_original_identity_and_body_until_exact_retry() {
         "a real frozen read holder must keep its allocation live after publish"
     );
     drop(owner);
-    // The pipeline can release the last frozen-body allocation on a worker
-    // thread. Wait for the budget change before asserting the final state;
-    // a direct snapshot races with that release under CI load.
     let pipeline = fs.write_resources.pipeline.as_ref().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut budget = pipeline.budget.snapshot();
-    while budget.live_bytes != 0 && Instant::now() < deadline {
-        budget = pipeline.budget.wait_for_change(
-            budget.epoch,
-            deadline.saturating_duration_since(Instant::now()),
-        );
-    }
-    assert_eq!(
-        budget.live_bytes, 0,
-        "dropped frozen read holder did not release its allocation"
-    );
+    assert_native_upload_body_released(&pipeline.budget);
     fs.release(&context(), file.handle).unwrap();
 }
 
@@ -1053,20 +1045,7 @@ fn p2_w2_upload_error_is_owned_by_its_inode_while_drain_still_aggregates() {
         assert_eq!(commits[0].chunk_receipts[0].chunk, chunk);
     }
     drop(upload);
-    // The worker can still hold its last upload Arc after handing its result
-    // to fsync. Wait for allocation retirement before asserting the final budget.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut budget = pipeline.budget.snapshot();
-    while budget.live_bytes != 0 && Instant::now() < deadline {
-        budget = pipeline.budget.wait_for_change(
-            budget.epoch,
-            deadline.saturating_duration_since(Instant::now()),
-        );
-    }
-    assert_eq!(
-        budget.live_bytes, 0,
-        "published upload body was not released"
-    );
+    assert_native_upload_body_released(&pipeline.budget);
     assert!(pipeline.budget.snapshot().live_peak_bytes <= 16 * 1024 * 1024);
     // B has its own unpublished tail. Drain must publish B successfully,
     // but retain A's error even if B's preparation would harvest that task.
