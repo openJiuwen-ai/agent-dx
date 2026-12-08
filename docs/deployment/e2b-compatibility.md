@@ -19,6 +19,10 @@ ADX 在原生 Environment 生命周期上提供 E2B SDK 兼容入口。控制面
 
 E2B 错误使用原始 JSON `{code, message, error_code?}`，不使用 ADX data envelope。不支持能力返回明确错误；例如检查点后端不支持时为 400 / `capability_not_supported`，不按错误文本推断。
 
+沙箱列表和详情中的 `cpuCount`、`memoryMB`、`diskSizeMB` 描述有效运行限额，
+与 adxlet 下发给后端的资源值保持一致。开启超卖后，调度预留可以降低，查询仍
+返回原运行规格。旧记录缺少执行限额或某项限额为 0 时，该项沿用已记录的请求值。
+
 两个创建入口按 snapshot ID 创建时，缺失或已进入删除流程（Deleting/Deleted）的快照返回 404，不创建实例；仍存在的其他非 Ready 状态返回 409 / `snapshot is not ready`。模板解析和快照读取沿用租户权限校验，不通过快照状态暴露其他租户的源。已注册模板暂时没有可用 Ready build 仍返回 409。
 
 模板准备仅接入 fromImage；RUN/COPY/fromTemplate/startCmd/readyCmd、私有镜像凭据、完整日志和缓存优化暂不支持，启动前明确返回 capability_not_supported。Code Interpreter、完整 Desktop/computer-use、IAM/卷/MCP、自动恢复、磁盘暂停及高级网络未接入。实验版不声明完整 E2B API/生态兼容。
