@@ -3622,7 +3622,7 @@ mod tests {
 
     #[test]
     fn tunnel_concurrency_configuration_is_bounded() {
-        assert_eq!(max_inflight_from_raw(None).unwrap(), 16);
+        assert_eq!(max_inflight_from_raw(None).unwrap(), 32);
         for limit in [1, 16, 32, 64] {
             assert_eq!(
                 max_inflight_from_raw(Some(&limit.to_string())).unwrap(),
@@ -4049,7 +4049,7 @@ mod tests {
         assert_eq!(value["type"], "hello");
         assert_eq!(value["protocol_version"], 2);
         assert_eq!(value["max_stream_chunk"], 65536);
-        assert_eq!(value["max_inflight"], 16);
+        assert_eq!(value["max_inflight"], 32);
         assert_eq!(value["stream_window_frames"], 16);
         assert_eq!(value["max_body_size"], 536870912);
         assert_eq!(value["max_ws_message_size"], 8388608);
@@ -4385,7 +4385,8 @@ mod tests {
                 ..
             } => {
                 assert_eq!(window_id, id);
-                assert_eq!(credits, DEFAULT_STREAM_WINDOW_FRAMES);
+                // 32 streams share 480 data-frame slots after the control reserve.
+                assert_eq!(credits, 15);
             }
             other => panic!("expected response window, got {other:?}"),
         }
@@ -4678,7 +4679,8 @@ mod tests {
                 ..
             } => {
                 assert_eq!(window_id, id);
-                assert_eq!(credits, DEFAULT_STREAM_WINDOW_FRAMES);
+                // 32 streams share 480 data-frame slots after the control reserve.
+                assert_eq!(credits, 15);
             }
             other => panic!("expected response window, got {other:?}"),
         }

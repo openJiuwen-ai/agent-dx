@@ -102,7 +102,7 @@ async def run_case(binary, output, name, server_limit, client_limit, duration):
     ws_port, http_port = reserve_port(), reserve_port()
     while ws_port == http_port:
         http_port = reserve_port()
-    expected = min(server_limit or 16, client_limit or 16)
+    expected = min(server_limit or 32, client_limit or 32)
     environment = {**os.environ, "EXECD_TUNNEL_ONLY": "1",
                    "EXECD_TUNNEL_WS_PORT": str(ws_port), "EXECD_TUNNEL_HTTP_PORT": str(http_port)}
     environment.pop("ADX_TUNNEL_MAX_INFLIGHT", None)
@@ -194,10 +194,12 @@ async def main():
     binary = Path(os.environ["EXECD_RUNTIME"]).resolve(strict=True)
     await reject_invalid_runtime_config(binary, args.output)
     for limit in (16, 32, 64):
-        configured = None if limit == 16 else limit
+        configured = None if limit == 32 else limit
         await run_case(binary, args.output, f"limit-{limit}", configured, configured, args.duration)
     await run_case(binary, args.output, "peer-lower", 64, 16, 1)
     await run_case(binary, args.output, "server-lower", 16, 64, 1)
+    await run_case(binary, args.output, "default-server-peer-16", None, 16, 1)
+    await run_case(binary, args.output, "default-client-server-16", 16, None, 1)
     await asyncio.gather(*(
         run_case(binary, args.output, f"multi-{index}", 32, 32, args.duration) for index in range(3)
     ))

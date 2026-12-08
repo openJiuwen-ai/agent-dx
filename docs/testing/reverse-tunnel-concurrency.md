@@ -1,7 +1,7 @@
 # Reverse-tunnel concurrency validation
 
 The creation option `tunnel.maxInflight` (Python `tunnel_max_inflight`) accepts
-integers from 1 through 64 and defaults to 16. The server persists it, adxlet
+integers from 1 through 64 and defaults to 32. The server persists it, adxlet
 passes it to Execd, and the SDK uses the confirmed value for protocol admission
 and its upstream HTTP connection pool. The peers negotiate the smaller limit.
 Configuration is immutable for an existing Environment; snapshot restores
@@ -41,11 +41,16 @@ uv run --python 3.12 --with httpx --with websockets \
   > out/tunnel-concurrency/acceptance.log 2>&1
 ```
 
-The script covers 16/32/64 streams, asymmetric peer limits in both directions,
+The script covers explicitly configured 16/64 streams and unconfigured default
+32 streams, asymmetric peer limits in both directions (including default 32
+against a 16-request peer),
 three concurrent Execd processes with 32 streams each, and rejection of invalid
 runtime configuration. Full Execd logs are retained per case.
 
 ## Validation record: 2026-12-07
+
+These initial runs used a default of 16. The current default of 32 is covered
+by the 2026-12-08 validation below.
 
 Base commit: `2d5e605fcfddef08c2dea9508939c44db95d269b`.
 Host: macOS ARM64; Rust 1.95.0; Python 3.12.
@@ -189,3 +194,34 @@ strict YAML passed (`python-precheck2.log`, `rust-format.log`, `docs-check.log`)
 PyPI contained both wheel and sdist for `adx-environment==0.1.0rc20` when checked
 on 2026-12-07; `0.1.0rc21` was not published. The SDK package version is therefore
 updated to `0.1.0rc21`. This PR does not publish the package.
+
+## Default-32 validation: 2026-12-08
+
+The Environment API, Python SDK (including older-server fallback), upstream
+HTTP pool and Execd now default to 32 concurrent requests. The upper bound
+remains 64. Persisted Environment limits are reused; an existing value of 16
+stays 16. A peer advertising 16 still negotiates 16 with a default-32 peer.
+The existing outbound queue budget limits the per-stream window to 15 frames
+when 32 requests are negotiated; the response-window assertions cover that
+wire behavior. Fixtures exercising a 16-frame window explicitly advertise
+a 16-request peer.
+
+The protocol and omitted-create-option tests failed against the previous
+default-16 implementation, then passed with the new default. Evidence directory:
+`out/tunnel-default32/`. Tested Execd SHA-256:
+`97282162720eea876ee2ecb7ac2bfbac93f71919e821bd779845c85c6904c963`.
+
+| Check | Result | Evidence |
+| --- | --- | --- |
+| Complete SDK suite | 650 passed, 12 skipped, 240 subtests passed | `python-tests.log` |
+| Focused Rust tunnel tests | 53 passed | `rust-tunnel2.log` |
+| Repository standard Rust gate | Passed | `rust-check2.log` |
+| Unconfigured default 32, explicit 16 and 64 SSE streams | Each held for 60 seconds; passed | `acceptance.log` |
+| Three Execd processes with 32 streams each | 96 streams held for 60 seconds; passed | `acceptance.log` |
+| Default-32 peer paired with a 16-request peer | Both directions negotiated 16; passed | `acceptance.log` |
+| Excess requests, cancellation and invalid configuration | 429, slot reuse and bounded validation passed | `acceptance.log` |
+| Updated SDK / baseline Execd, baseline SDK / updated Execd, updated / updated | 11 interoperability checks passed in each pairing | `*-sdk-*-execd.log` |
+
+The compatibility baseline remains `f76215c1fcde1357efced313c5ae0aa9df4451cc`.
+PyPI still had no `0.1.0rc21` release when checked on 2026-12-08, so this update
+retains that package version.

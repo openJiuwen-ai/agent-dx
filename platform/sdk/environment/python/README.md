@@ -587,7 +587,7 @@ cannot cut the control route. User priorities must be in `1..UINT32_MAX-1`.
 Enforcement is provided by sandboxd's network policy implementation.
 
 To configure concurrent reverse-tunnel requests, pass `tunnel_max_inflight=32`
-with `upstream=` when creating an Environment. The default is 16; the supported
+with `upstream=` when creating an Environment. The default is 32; the supported
 range is 1–64. The server must advertise `tunnel-concurrency-v1` and confirm the
 requested setting. The SDK uses that value for its upstream HTTP connection
 pool as well as tunnel admission. Streaming LLM responses hold their slot until
@@ -608,9 +608,11 @@ The limit is fixed at creation. Snapshot restores inherit the saved setting;
 passing `tunnel_max_inflight` with `snapshot_id` is rejected. Reusing a named
 Environment returns the existing setting; explicitly requesting a different
 value raises an error without deleting the existing Environment. When omitted,
-the SDK adopts the server-confirmed value, or 16 on an older server.
+the SDK adopts the server-confirmed value, or 32 on an older server.
+An existing Environment with a persisted limit of 16 keeps that limit. An older
+peer advertising 16 still negotiates 16 with the updated default-32 client.
 Standalone `TunnelClient(max_inflight=32)` applies the same range; if omitted,
-`ADX_TUNNEL_MAX_INFLIGHT` configures that client process, defaulting to 16.
+`ADX_TUNNEL_MAX_INFLIGHT` configures that client process, defaulting to 32.
 Standalone Execd accepts the same startup environment variable and rejects
 invalid values. Managed Environments use the persisted creation option.
 The two peers negotiate their smaller limit. This per-environment bound does

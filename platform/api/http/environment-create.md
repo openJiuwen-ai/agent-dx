@@ -25,7 +25,7 @@ compatibility checks.
 
 For a fresh Environment, `"tunnel": {"enabled": true, "maxInflight": 32}`
 sets the reverse-tunnel concurrency. It accepts integers from 1 through 64,
-defaults to 16, and is stored as an execution option. Out-of-range values are
+defaults to 32, and is stored as an execution option. Out-of-range values are
 rejected; the reserved `ADX_TUNNEL_MAX_INFLIGHT` key cannot be supplied through
 public `env`. The create response confirms the persisted value in
 `tunnel.maxInflight`. A named create that reuses an Environment returns its

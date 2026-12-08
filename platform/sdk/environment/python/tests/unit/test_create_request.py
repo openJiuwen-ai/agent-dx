@@ -206,7 +206,7 @@ class CreateRequestTests(unittest.TestCase):
                     client.return_value.start.return_value = True
                     with Environment(image="image", upstream="localhost:9000", detached=True,
                                      connection=self.connection):
-                        self.assertEqual(client.call_args.kwargs["max_inflight"], confirmed or 16)
+                        self.assertEqual(client.call_args.kwargs["max_inflight"], confirmed or 32)
 
     def test_invalid_tunnel_concurrency_never_opens_transport(self):
         for value in (0, -1, 65, 1024, True, 1.5, "32"):

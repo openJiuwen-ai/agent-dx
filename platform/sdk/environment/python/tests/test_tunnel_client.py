@@ -229,7 +229,7 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
         request_id = "00112233-4455-6677-8899-aabbccddeeff"
         payload = b"a" * 100_000
         websocket = _FrameWebSocket()
-        websocket.feed(hello_frame())
+        websocket.feed(hello_frame(max_inflight=16))
         websocket.feed(
             {
                 "type": "http_req_begin",

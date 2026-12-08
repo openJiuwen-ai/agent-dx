@@ -537,7 +537,7 @@ pub struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
-    pub const DEFAULT_TUNNEL_MAX_INFLIGHT: u32 = 16;
+    pub const DEFAULT_TUNNEL_MAX_INFLIGHT: u32 = 32;
     pub const MAX_TUNNEL_MAX_INFLIGHT: u32 = 64;
 
     const MAX_TUNNEL_HTTP_TIMEOUT_SECONDS: u32 = 86_400;

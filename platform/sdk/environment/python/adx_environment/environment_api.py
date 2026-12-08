@@ -459,7 +459,7 @@ class Environment:
                 frontend derives the WebSocket tunnel port as
                 ``proxy_port - 1``. Defaults to 8766.
             tunnel_connect_timeout: Seconds to wait for the tunnel WebSocket.
-            tunnel_max_inflight: Maximum concurrent tunnel requests (1–64, default 16).
+            tunnel_max_inflight: Maximum concurrent tunnel requests (1–64, default 32).
                 Requires upstream; fixed at creation and inherited on snapshot restore.
             tunnel_http_timeout_seconds: HTTP wait for this new environment's
                 Execd and TunnelClient, from 1 through 86400 seconds. Requires

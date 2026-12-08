@@ -655,7 +655,7 @@ fn tunnel_max_inflight_is_a_bounded_execution_option() {
         &caller(),
     )
     .unwrap();
-    assert_eq!(defaults.execution.unwrap().tunnel_max_inflight, Some(16));
+    assert_eq!(defaults.execution.unwrap().tunnel_max_inflight, Some(32));
 
     for limit in [1, 16, 32, 64] {
         let spec = create_spec(

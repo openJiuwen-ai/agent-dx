@@ -67,7 +67,7 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
     async def asyncSetUp(self):
         TunnelClient.__init__(self, "127.0.0.1:1", ping_interval=0.05, ping_timeout=0.1)
         self.peer = Peer()
-        self.peer.feed(hello_frame())
+        self.peer.feed(hello_frame(max_inflight=16))
         self.task = asyncio.create_task(self._proxy_loop(self.peer))
         await asyncio.sleep(0)
 
@@ -126,7 +126,7 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
         self.assertFalse(state["ready"].is_set())
         self.assertIsNone(state["resume_task"])
         self.peer = Peer()
-        self.peer.feed(hello_frame())
+        self.peer.feed(hello_frame(max_inflight=16))
         self._resume_state["ws_ready"].set()
         self.task = asyncio.create_task(self._proxy_loop(self.peer))
         self.peer.feed({"type": "window", "id": request_id, "credits": 1, "ack_offset": 1})
@@ -169,7 +169,7 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                 self._http_client = httpx.AsyncClient(transport=transport)
                 self.peer = Peer()
                 self._ws = self.peer
-                self.peer.feed(hello_frame())
+                self.peer.feed(hello_frame(max_inflight=16))
                 self._resume_state["ws_ready"].set()
                 self.task = asyncio.create_task(self._proxy_loop(self.peer))
                 request_id = str(uuid.uuid4())
@@ -195,7 +195,7 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
                     self.assertTrue(self.task.done())
                 self.peer = Peer()
                 self._ws = self.peer
-                self.peer.feed(hello_frame())
+                self.peer.feed(hello_frame(max_inflight=16))
                 self._resume_state["ws_ready"].set()
                 self.task = asyncio.create_task(self._proxy_loop(self.peer))
                 self.peer.feed(begin)
@@ -220,7 +220,7 @@ class TunnelRecoveryTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
         await self.peer.close()
         await asyncio.wait_for(self.task, 1)
         self.peer = Peer()
-        self.peer.feed(hello_frame())
+        self.peer.feed(hello_frame(max_inflight=16))
         self._http_client = httpx.AsyncClient(
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, stream=BrokenStream())),
         )

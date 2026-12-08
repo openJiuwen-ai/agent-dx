@@ -1646,7 +1646,7 @@ components:
           type: integer
           minimum: 1
           maximum: 64
-          default: 16
+          default: 32
           description: Maximum unfinished reverse-tunnel HTTP requests. Requires an enabled tunnel. Fixed at creation; snapshot restore inherits the source and rejects an explicit override.
     CreateEnvironmentResult:
       type: object
