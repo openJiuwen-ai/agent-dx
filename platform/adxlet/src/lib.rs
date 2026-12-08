@@ -1,5 +1,8 @@
 //! Node-local admission and serial Environment lifecycle ownership.
 
+#[cfg(test)]
+extern crate self as adxlet;
+
 pub mod activity;
 pub mod admin;
 pub mod checkpoint;
@@ -972,7 +975,7 @@ impl Adxlet {
     }
 
     pub fn accepting_allocations(&self) -> bool {
-        self.node_allocation_blockers().next().is_none()
+        self.node_allocation_blocker().is_none()
             && self
                 .services
                 .admission
@@ -983,33 +986,38 @@ impl Adxlet {
                 .is_none()
     }
 
-    fn node_allocation_blockers(&self) -> impl Iterator<Item = NodeAdmissionBlocker> + '_ {
+    fn node_allocation_blocker(&self) -> Option<NodeAdmissionBlocker> {
         use NodeAdmissionBlocker as Blocker;
 
-        [
-            (
-                Blocker::Reconciling,
-                Self::authority_pending as fn(&Self) -> bool,
-            ),
-            (Blocker::Stopping, Self::is_stopping),
-            (Blocker::Upgrading, |node| {
-                !node.services.upgrade.accepting_allocations()
-            }),
-            (Blocker::NodeNotReady, |node| {
-                !node.lifecycle_ready.try_read().is_ok_and(|ready| *ready)
-            }),
-        ]
-        .into_iter()
-        .filter_map(|(blocker, blocked)| blocked(self).then_some(blocker))
+        if self.authority_pending() {
+            Some(Blocker::Reconciling)
+        } else if self.is_stopping() {
+            Some(Blocker::Stopping)
+        } else if !self.services.upgrade.accepting_allocations() {
+            Some(Blocker::Upgrading)
+        } else if !self.lifecycle_ready.try_read().is_ok_and(|ready| *ready) {
+            Some(Blocker::NodeNotReady)
+        } else {
+            None
+        }
     }
 
     fn allocation_blockers(&self) -> Vec<i32> {
-        let mut blockers: Vec<_> = self.node_allocation_blockers().map(i32::from).collect();
-        let admission = self
-            .services
-            .admission
-            .lock()
-            .expect("shared state lock poisoned");
+        let mut blockers = Vec::new();
+        let admission = if let Some(blocker) = self.node_allocation_blocker() {
+            blockers.push(i32::from(blocker));
+            // Admission is already closed. Include current resource reasons
+            // only if the ledger can be sampled without delaying the heartbeat.
+            let Ok(admission) = self.services.admission.try_lock() else {
+                return blockers;
+            };
+            admission
+        } else {
+            self.services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned")
+        };
         blockers.extend(admission.allocation_blockers().map(i32::from));
         blockers
     }

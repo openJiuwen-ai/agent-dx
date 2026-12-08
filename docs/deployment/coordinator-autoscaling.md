@@ -199,9 +199,11 @@ registered session, the live heartbeat, and reconciliation state. For rejecting 
 the decision. For example, `disk_pressure` and `memory_pressure` come from
 the worker's pressure gate, and `disk_overcommit` is a separate capacity
 check. During reconciliation, the worker reports the reconciliation gate and
-skips sampling other admission gates that require locks. A worker blocker is
-included only when the heartbeat is fresh and matches the registered session
-and sequence.
+skips sampling other admission gates that require locks. Outside reconciliation,
+a stopping worker reports `stopping` before inspecting upgrade state. When a
+lifecycle gate already blocks admission, the worker includes resource blockers
+only if it can read the ledger immediately. A worker blocker is included only
+when the heartbeat is fresh and matches the registered session and sequence.
 `admission_session_id` and `admission_heartbeat_age_millis` identify that
 heartbeat when available. A refusal without a known cause includes
 `unknown`, for example when an older worker omits its blocker list.
