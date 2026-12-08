@@ -40,7 +40,9 @@ View lock, together with the revision and history cursor. This constant-size
 capture pins a fixed directory version even while writes continue. Traversal,
 value copying, size accounting and chunk construction run outside the View lock.
 A dedicated snapshot-build mutex shares the finished snapshot among watchers of
-the same version; publishers and control RPCs do not acquire this mutex. Replacing
+the same version and history cursor; publishers and control RPCs do not acquire
+this mutex. Republishing a revision advances its replay cursor, so it cannot reuse
+a snapshot captured before that publication. Replacing
 the cached snapshot releases that mutex before releasing the old cache reference.
 Raw history frames and shared frame batches own their payload through a final-drop
 wrapper: when the last reference disappears, it moves the payload to the originating

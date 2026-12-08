@@ -249,7 +249,7 @@ pub(super) async fn snapshot(
         let view = view.lock().await;
         let captured = view.environment_subscription().map_err(|error| *error)?;
         if let Some(snapshot) = &*cached {
-            if snapshot.revision == captured.revision {
+            if snapshot.revision == captured.revision && snapshot.cursor == captured.cursor {
                 return Ok((snapshot.clone(), captured.lease));
             }
         }
@@ -780,6 +780,45 @@ mod idle_tests {
                 .retained_frames
         }
     }
+    #[tokio::test]
+    async fn cached_snapshot_reconnects_after_same_revision_republication() {
+        let context = Context::new();
+        let cache = Mutex::new(None);
+        let publication = Mutex::new(());
+        let first = snapshot(&context.view, &cache, 1, &publication)
+            .await
+            .unwrap();
+        drop(first);
+        let retired = {
+            let mut view = context.view.lock().await;
+            publish(
+                &mut view,
+                pb::EnvironmentDirectoryFrame {
+                    epoch: 1,
+                    revision: 1,
+                    reset: true,
+                    ..Default::default()
+                },
+            )
+        };
+        drop(retired);
+        let (full, lease) = snapshot(&context.view, &cache, 1, &publication)
+            .await
+            .unwrap();
+        let mut stream = subscriber(
+            context.view.clone(),
+            context.changed.clone(),
+            full,
+            context.closing.subscribe(),
+            lease,
+        );
+        assert_eq!(next_frame(&mut stream).await.unwrap().unwrap().revision, 1);
+        context.publish(2).await;
+        let delta = next_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(delta.revision, 2);
+        assert_eq!(delta.deleted, ["deleted-2"]);
+    }
+
     #[tokio::test]
     async fn production_publish_without_subscribers_discards_history_but_keeps_cursor() {
         let context = Context::new();
