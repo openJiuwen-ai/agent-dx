@@ -125,6 +125,11 @@ impl Directory {
 }
 
 impl EnvironmentCatalog {
+    /// Nonblocking scalar count; a busy directory or record shard stays unknown.
+    pub(in super::super) fn try_len(&self) -> Option<usize> {
+        self.directory.try_read().ok()?.records.try_len()
+    }
+
     pub(in super::super) fn get(&self, id: &str) -> Option<Arc<StoredEnvironment>> {
         read(&self.directory).records.get(id)
     }
@@ -308,6 +313,31 @@ mod tests {
             "creation_generation": 1, "result": null
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn scalar_count_preserves_owners_and_busy_directory_or_shards_are_unknown() {
+        let catalog = EnvironmentCatalog::default();
+        assert_eq!(catalog.try_len(), Some(0));
+        catalog.insert("one".into(), environment("one", "a"));
+        let owner = Arc::downgrade(&catalog.get("one").unwrap());
+        let retained = owner.strong_count();
+        assert_eq!(catalog.try_len(), Some(1));
+        assert_eq!(owner.strong_count(), retained);
+
+        let directory_writer = write(&catalog.directory);
+        assert_eq!(catalog.try_len(), None);
+        drop(directory_writer);
+        let directory = read(&catalog.directory);
+        let record_writer = write(directory.records.shard("one"));
+        assert_eq!(catalog.try_len(), None);
+        drop(record_writer);
+        drop(directory);
+        assert_eq!(catalog.try_len(), Some(1));
+        assert_eq!(owner.strong_count(), retained);
+        assert_eq!(catalog.node_records("a").records.len(), 1);
+        catalog.remove("one");
+        assert_eq!(catalog.try_len(), Some(0));
     }
 
     #[test]

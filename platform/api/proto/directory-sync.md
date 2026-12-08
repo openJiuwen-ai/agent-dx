@@ -61,6 +61,12 @@ and publication locks before retiring history references. A slow subscriber hold
 one emitted frame; it does not own a private history. If its cursor was evicted,
 OutOfRange ends the stream and the client starts a fresh snapshot. Snapshot
 capture records the history cursor under the same lock as the captured version.
+The stream lease is registered in that same capture, before building chunks, so
+idle maintenance cannot reclaim history needed by a pending snapshot. With no
+subscribers, publication and periodic maintenance detach history while keeping
+its cursor monotonic. Payload destruction remains on the blocking pool. History
+memory gauges count logical batches and their raw encoded bytes; the 64 MiB
+limit applies to wire frames, not the retained singleton logical batch.
 
 The API Server receives through the existing bounded queue. Each multipart wire
 frame is exclusive in that queue, and its reservation is released after assembly;

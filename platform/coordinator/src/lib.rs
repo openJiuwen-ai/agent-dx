@@ -12,6 +12,7 @@ mod central_round_tests;
 mod host_path_policy;
 mod journal;
 pub mod lease;
+pub mod memory;
 pub mod metrics;
 mod published_metrics;
 mod queue;

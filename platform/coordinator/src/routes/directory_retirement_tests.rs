@@ -54,6 +54,9 @@ fn large_frame() -> pb::EnvironmentDirectoryFrame {
 async fn evict_history(keep_reader: bool) {
     let mut history = History::default();
     history.publish(large_frame());
+    let memory = history.memory_snapshot();
+    assert_eq!(memory.retained_frames, 1);
+    assert!(memory.retained_encoded_bytes > memory.frame_encoded_bytes_limit);
     let entry = Arc::get_mut(history.entries.back_mut().unwrap()).unwrap();
     let raw_released = observe(&mut entry.frame);
     let mut chunks = Payload::shared(directory::split((**entry.frame).clone()).unwrap());
@@ -106,17 +109,17 @@ async fn finish_slow_snapshot(finish: Finish) {
     let view = super::snapshot_tests::view(100_000);
     let cache = Mutex::new(None);
     let publication = Mutex::new(());
-    let mut old = snapshot(&view, &cache, 7, &publication).await.unwrap();
+    let (mut old, lease) = snapshot(&view, &cache, 7, &publication).await.unwrap();
     drop(cache.lock().await.take());
     let mut released = observe(&mut Arc::get_mut(&mut old).unwrap().frames);
     *cache.lock().await = Some(old.clone());
     let count = old.frames.len();
     let old_snapshot = Arc::downgrade(&old);
     let closing = watch::channel(false);
-    let mut stream = subscriber(view.clone(), Arc::new(Notify::new()), old, closing.1);
+    let mut stream = subscriber(view.clone(), Arc::new(Notify::new()), old, closing.1, lease);
     assert!(stream.next().await.unwrap().unwrap().reset); // BEGIN only.
     view.lock().await.revision = Some(2);
-    let new = snapshot(&view, &cache, 7, &publication).await.unwrap();
+    let (new, _lease) = snapshot(&view, &cache, 7, &publication).await.unwrap();
     assert_eq!(new.revision, 2);
     tokio::time::timeout(Duration::from_secs(10), async {
         while old_snapshot.upgrade().is_some() {

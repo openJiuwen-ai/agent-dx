@@ -81,9 +81,10 @@ async fn image_process_inherits_nonroot_identity_and_workdir() {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let marker = directory.path().join("identity");
         let config = directory.path().join("process.json");
+        // Running confirms process startup, so publish the marker only after all probe output.
         let mut process = serde_json::json!({
             "version": 1,
-            "args": ["/bin/sh", "-c", "id -u > identity; id -g >> identity; pwd -P >> identity; exec sleep 60"]
+            "args": ["/bin/sh", "-c", "id -u > identity.pending && id -g >> identity.pending && pwd -P >> identity.pending && mv identity.pending identity && exec sleep 60"]
         });
         if explicit_empty {
             process["user"] = serde_json::json!("");

@@ -9,7 +9,10 @@ use adx_protocol::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::sync::{broadcast, mpsc, watch, Mutex, Notify};
@@ -48,8 +51,103 @@ struct View {
     routes: BTreeMap<String, pb::PublishedRoute>,
     environments: im::OrdMap<String, Arc<pb::PublishedEnvironment>>,
     environment_history: directory_history::History,
+    environment_subscribers: Arc<AtomicUsize>,
 }
+/// Cached directory-history accounting. Encoded bytes are a protocol-size
+/// estimate, not allocated heap capacity or resident process memory. History
+/// entries are logical batches; a retained singleton can exceed the wire-frame limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectoryHistoryMemorySnapshot {
+    pub retained_encoded_bytes: usize,
+    pub retained_frames: usize,
+    pub retained_updates: usize,
+    pub encoded_bytes_budget: usize,
+    pub updates_budget: usize,
+    pub frames_budget: usize,
+    pub frame_encoded_bytes_limit: usize,
+}
+
+/// Scalar publication ownership observations, without cloning object payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicationMemorySnapshot {
+    /// Environment leases, including pending snapshot builds and unpolled streams. Excludes
+    /// Node/Route subscriptions and is not inferred from broadcast receivers.
+    pub active_subscribers: usize,
+    pub current_sources: usize,
+    pub current_environments: usize,
+    pub current_routes: usize,
+    pub environment_history: DirectoryHistoryMemorySnapshot,
+    /// Frames retained by the shared route broadcast channel, not the sum of
+    /// subscribers' private queues or transport buffers.
+    pub route_broadcast_frames: usize,
+    /// Not tracked: observing a frame count cannot establish its byte size.
+    pub route_broadcast_encoded_bytes: Option<usize>,
+}
+
+struct EnvironmentSubscription {
+    revision: u64,
+    cursor: u64,
+    records: im::OrdMap<String, Arc<pb::PublishedEnvironment>>,
+    lease: directory_history::Subscription,
+}
+
 impl View {
+    fn publish_environment_history(
+        &mut self,
+        frame: pb::EnvironmentDirectoryFrame,
+        bytes: usize,
+    ) -> directory_history::RetiredHistory {
+        let mut retired = self.environment_history.publish_prepared(frame, bytes);
+        if let Some(mut idle) = self.take_idle_environment_history() {
+            retired.append(&mut idle);
+        }
+        retired
+    }
+    fn take_idle_environment_history(&mut self) -> Option<directory_history::RetiredHistory> {
+        if self.environment_subscribers.load(Ordering::Acquire) == 0 {
+            Some(self.environment_history.take_retained())
+        } else {
+            None
+        }
+    }
+    // Root/cursor capture and lease registration share the View lock. No
+    // publisher or idle reclamation can fit between those steps.
+    fn environment_subscription(
+        &self,
+    ) -> std::result::Result<EnvironmentSubscription, Box<Status>> {
+        if self.state != PublicationState::Ready {
+            return Err(Box::new(Status::unavailable(
+                "environment publication not ready",
+            )));
+        }
+        let revision = self.revision.ok_or_else(|| {
+            Box::new(Status::unavailable(
+                "environment publication has no revision",
+            ))
+        })?;
+        let lease =
+            directory_history::Subscription::register(self.environment_subscribers.clone())?;
+        Ok(EnvironmentSubscription {
+            revision,
+            cursor: self.environment_history.cursor(),
+            records: self.environments.clone(),
+            lease,
+        })
+    }
+    fn memory_snapshot(
+        &self,
+        changes: &broadcast::Sender<pb::RouteFrame>,
+    ) -> PublicationMemorySnapshot {
+        PublicationMemorySnapshot {
+            active_subscribers: self.environment_subscribers.load(Ordering::Acquire),
+            current_sources: self.sources.len(),
+            current_environments: self.environments.len(),
+            current_routes: self.routes.len(),
+            environment_history: self.environment_history.memory_snapshot(),
+            route_broadcast_frames: changes.len(),
+            route_broadcast_encoded_bytes: None,
+        }
+    }
     fn remove_source(&mut self, id: &str) {
         if let Some(previous) = self.sources.remove(id) {
             let node = &previous.assignment.node_id;
@@ -101,6 +199,7 @@ impl RoutePublisher {
                 routes: BTreeMap::new(),
                 environments: im::OrdMap::new(),
                 environment_history: Default::default(),
+                environment_subscribers: Arc::new(AtomicUsize::new(0)),
             })),
             committed: Arc::new(Mutex::new(Some(committed))),
             refresh_lock: Arc::new(Mutex::new(())),
@@ -110,6 +209,14 @@ impl RoutePublisher {
             directory_snapshot: Default::default(),
         }
     }
+    /// Read existing counters and map lengths under the publication-view lock.
+    /// This does not traverse or encode records, advance history cursors, or
+    /// consume broadcast frames. The independently synchronized broadcast
+    /// count is an observation, not an atomic snapshot with the view counters.
+    pub async fn memory_snapshot(&self) -> PublicationMemorySnapshot {
+        self.view.lock().await.memory_snapshot(&self.changes)
+    }
+
     /// End long-lived directory streams before the RPC server drains. Otherwise
     /// idle subscriptions can keep an old Coordinator alive until forced kill.
     pub fn close_subscriptions(&self) {
@@ -143,7 +250,7 @@ impl RoutePublisher {
         }
         self.refresh().await
     }
-    async fn refresh_inner(&self) -> Result<Vec<Arc<directory_history::Entry>>> {
+    async fn refresh_inner(&self) -> Result<directory_history::RetiredHistory> {
         self.session.repair_publication().await?;
         let (snapshot, receiver) = self.session.publication_snapshot()?;
         let mut next = BTreeMap::new();
@@ -210,9 +317,7 @@ impl RoutePublisher {
         self.session.publication_applied(snapshot.revision);
         *self.committed.lock().await = Some(receiver);
         let _ = self.changes.send(frame);
-        let retired = view
-            .environment_history
-            .publish_prepared(environment_frame, environment_bytes);
+        let retired = view.publish_environment_history(environment_frame, environment_bytes);
         drop(view);
         Ok(retired)
     }
@@ -390,9 +495,7 @@ impl RoutePublisher {
         view.state = PublicationState::Ready;
         self.session.publication_applied(revision);
         let _ = self.changes.send(frame);
-        let retired = view
-            .environment_history
-            .publish_prepared(environment_frame, environment_bytes);
+        let retired = view.publish_environment_history(environment_frame, environment_bytes);
         drop(view);
         drop(_refresh);
         drop(retired);
@@ -411,6 +514,9 @@ impl RoutePublisher {
             .expect("route publisher may only run once");
         let mut warned = false;
         loop {
+            // Drop only detached history payloads outside the View mutex. This
+            // maintenance opportunity also handles quiet last-stream drops.
+            retire_idle_environment_history(&self.view).await;
             // A failed reset stays in CatchingUp. Never let an ordinary batch
             // turn the old view Ready while the missing history is unresolved.
             if self.view.lock().await.state == PublicationState::CatchingUp {
@@ -488,6 +594,16 @@ impl RoutePublisher {
             tokio::task::yield_now().await;
         }
     }
+}
+
+async fn retire_idle_environment_history(view: &Mutex<View>) {
+    let retired = {
+        let mut view = view.lock().await;
+        // Re-check while locked: a new stream may have registered since the
+        // last old stream dropped. Never act on a stale zero observation.
+        view.take_idle_environment_history()
+    };
+    drop(retired);
 }
 
 fn drain_changes(
@@ -641,7 +757,7 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
         if *closing.borrow() {
             return Err(Status::unavailable("Coordinator shutting down"));
         }
-        let snapshot = directory_history::snapshot(
+        let (snapshot, subscription) = directory_history::snapshot(
             &self.view,
             &self.directory_snapshot,
             self.session.epoch(),
@@ -653,6 +769,7 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
             self.environment_changed.clone(),
             snapshot,
             closing,
+            subscription,
         )))
     }
 }
@@ -733,6 +850,73 @@ impl pb::route_service_server::RouteService for RoutePublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message;
+    #[tokio::test]
+    async fn memory_snapshot_is_scalar_and_preserves_deleted_history_and_queue() {
+        let environment: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "creation_generation": 1,
+            "spec": {
+                "id": "observed", "tenant_id": "tenant", "image": "image",
+                "runtime_class": "runtime", "priority": 0,
+                "resources": {"cpu_millis": 1000, "memory_bytes": 1024, "disk_bytes": 0}
+            },
+            "assignment": {"environment_id": "observed", "node_id": "node",
+                "shard_id": 0, "generation": 1, "devices": []},
+            "result": null
+        }))
+        .unwrap();
+        let published = pb::PublishedEnvironment::default();
+        let frame = pb::EnvironmentDirectoryFrame {
+            upserts: vec![published.clone()],
+            ..Default::default()
+        };
+        let encoded_bytes = frame.encoded_len();
+        let mut history = directory_history::History::default();
+        history.publish(frame);
+        let mut view = View {
+            revision: Some(7),
+            state: PublicationState::Ready,
+            nodes: BTreeMap::new(),
+            sources: BTreeMap::from([("observed".into(), Arc::new(environment))]),
+            node_members: BTreeMap::from([("node".into(), BTreeSet::from(["observed".into()]))]),
+            node_member_visits: 0,
+            routes: BTreeMap::from([("observed".into(), pb::PublishedRoute::default())]),
+            environments: [("observed".to_owned(), Arc::new(published))]
+                .into_iter()
+                .collect(),
+            environment_history: history,
+            environment_subscribers: Arc::new(AtomicUsize::new(0)),
+        };
+        let (changes, mut receiver) = broadcast::channel(64);
+        changes.send(pb::RouteFrame::default()).unwrap();
+        let cursor = view.environment_history.cursor();
+        let before = view.memory_snapshot(&changes);
+        assert_eq!(before.current_sources, 1);
+        assert_eq!(before.current_environments, 1);
+        assert_eq!(before.current_routes, 1);
+        assert_eq!(
+            before.environment_history.retained_encoded_bytes,
+            encoded_bytes
+        );
+        assert_eq!(before.route_broadcast_frames, 1);
+        assert_eq!(before.route_broadcast_encoded_bytes, None);
+        view.sources.remove("observed");
+        view.routes.remove("observed");
+        view.environments.remove("observed");
+        let after = view.memory_snapshot(&changes);
+        assert_eq!(after.current_sources, 0);
+        assert_eq!(after.current_environments, 0);
+        assert_eq!(after.current_routes, 0);
+        assert_eq!(after.environment_history, before.environment_history);
+        assert_eq!(after.route_broadcast_frames, 1);
+        assert_eq!(after.route_broadcast_encoded_bytes, None);
+        assert_eq!(view.memory_snapshot(&changes), after);
+        assert_eq!(view.revision, Some(7));
+        assert_eq!(view.environment_history.cursor(), cursor);
+        assert!(receiver.try_recv().is_ok());
+        assert!(receiver.try_recv().is_err());
+    }
+
     #[tokio::test]
     async fn overflow_between_first_receive_and_batch_drain_requires_reset() {
         let (sender, mut receiver) = broadcast::channel(1024);

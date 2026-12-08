@@ -19,6 +19,8 @@ services:
     config:
       listen: 127.0.0.1:19000
       scheduler_shards: 1
+      memory:
+        reclaim_interval_seconds: 0
       placement: pack
       rpc_timeout_seconds: 30
       tls:
