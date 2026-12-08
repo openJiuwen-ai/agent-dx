@@ -82,6 +82,8 @@ pub(super) struct Snapshot {
     pub(super) retained_bytes: u64,
     pub(super) truncated: bool,
     pub(super) end: EndReason,
+    pub(super) file: Option<super::super::command_output::OutputFile>,
+    pub(super) error: Option<String>,
 }
 
 impl Reader {
@@ -142,6 +144,8 @@ impl Reader {
                 retained_bytes: completed.buffer.data.len() as u64,
                 truncated: completed.buffer.truncated,
                 end: completed.end,
+                file: completed.buffer.file.clone(),
+                error: completed.buffer.error.clone(),
             });
         }
         // Running-command APIs return progress metadata, not partial output.
@@ -151,6 +155,8 @@ impl Reader {
             total_bytes: self.state.total_bytes.load(Ordering::Relaxed),
             truncated: self.state.truncated.load(Ordering::Relaxed),
             end: EndReason::Reading,
+            file: None,
+            error: None,
         })
     }
 }
@@ -161,6 +167,9 @@ fn new_buffer(limit: usize) -> BoundedBuffer {
         total_bytes: 0,
         truncated: false,
         limit,
+        spill: None,
+        file: None,
+        error: None,
     }
 }
 
@@ -324,6 +333,27 @@ impl PendingPipe {
             buffer.truncated = true;
             COMMAND_RESULT_TRUNCATED.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(file) = buffer.spill.take() {
+            if buffer.error.is_none() {
+                match super::super::command_output::retain(file, buffer.total_bytes) {
+                    Ok(file) => buffer.file = Some(file),
+                    Err(error) => {
+                        buffer.error = Some(format!("command output retention failed: {error}"))
+                    }
+                }
+            }
+        }
+        if buffer.file.is_some() {
+            let previous = buffer.data.len();
+            buffer
+                .data
+                .truncate(super::super::command_output::FILE_PREVIEW_LIMIT);
+            super::RETAINED_OUTPUT_BYTES.fetch_sub(previous - buffer.data.len(), Ordering::AcqRel);
+            buffer.data.shrink_to_fit();
+        }
+        if reason == EndReason::ReadError && buffer.error.is_none() {
+            buffer.error = Some("command output read failed".into());
+        }
         state.publish_progress(&buffer);
         let exit = completion
             .as_ref()
@@ -381,7 +411,10 @@ impl PendingPipe {
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
+                Err(error) => {
+                    if let Some(buffer) = &mut self.buffer {
+                        buffer.error = Some(format!("command output read failed: {error}"));
+                    }
                     self.finish(EndReason::ReadError);
                     return false;
                 }

@@ -15,6 +15,9 @@ fn eof_and_size_truncation_are_independent() {
     assert_eq!(result.total_bytes, 8);
     assert_eq!(result.end.as_str(), "eof");
     assert!(result.truncated);
+    let reference = result.file.unwrap();
+    assert_eq!(reference.size, 8);
+    assert_eq!(std::fs::read(reference.path).unwrap(), b"abcdefgh");
 }
 
 #[test]
@@ -77,6 +80,7 @@ fn read_error_is_not_reported_as_eof() {
     let result = reader.snapshot(false, true).unwrap();
     assert_eq!(result.end.as_str(), "read_error");
     assert!(result.truncated);
+    assert!(result.error.as_deref().unwrap().contains("read failed"));
 }
 
 #[test]
@@ -134,4 +138,20 @@ fn registration_makes_the_collector_wakeup_readable() {
         receiver.try_recv().unwrap(),
         Registration::Pipe(_)
     ));
+}
+
+#[test]
+fn spill_write_failure_is_recorded_without_stopping_pipe_drain() {
+    let temporary = tempfile::NamedTempFile::new().unwrap();
+    let read_only = std::fs::File::open(temporary.path()).unwrap();
+    let mut buffer = new_buffer(4);
+    buffer.spill = Some(tempfile::NamedTempFile::from_parts(
+        read_only,
+        temporary.into_temp_path(),
+    ));
+    buffer.append(b"abcdefgh");
+    buffer.append(b"ijkl");
+    assert_eq!(buffer.total_bytes, 12);
+    assert!(buffer.error.as_deref().unwrap().contains("write failed"));
+    assert!(buffer.spill.is_none());
 }

@@ -2,6 +2,7 @@ from .probes import ReadinessProbe, HealthcheckProbe
 from .types import (
     CommandInfo,
     CommandResult,
+    CommandOutputFile,
     CommandStatus,
     ConnectionConfig,
     DataPlaneSecurityPolicy,
@@ -72,6 +73,7 @@ __all__ = [
     "ConnectionConfig",
     "EntryInfo",
     "CommandResult",
+    "CommandOutputFile",
     "CommandStatus",
     "CommandInfo",
     "DataPlaneSecurityPolicy",

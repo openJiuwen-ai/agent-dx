@@ -998,6 +998,7 @@ async fn execute_invoke(
                 200
             } else {
                 match error_code {
+                    "COMMAND_OUTPUT_CAPTURE_FAILED" => 500,
                     "COMMAND_NOT_FOUND" => 404,
                     "COMMAND_EXPIRED" => 410,
                     "COMMAND_CONFLICT" => 409,

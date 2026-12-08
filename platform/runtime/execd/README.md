@@ -53,7 +53,9 @@ so an idle policy does not suspend a command while its result is pending.
 
 Each stream's retained prefix, byte counts and completion reason are frozen when
 capture ends, even if descendants continue writing. The process exit code and
-signal remain authoritative: incomplete capture does not create a command error.
+signal remain authoritative. A capture deadline reports incomplete output;
+read/storage failures additionally report `COMMAND_OUTPUT_CAPTURE_FAILED` with
+the diagnostic error, independently of the child's exit code.
 Existing result TTL and capacity eviction can still release the record and its
 capture buffers before the output deadline. Eviction wakes pending wait/poll
 requests so they can report the missing or expired record. These waits retain
@@ -67,6 +69,31 @@ prefix. `stdout_end_reason` and `stderr_end_reason` are `reading`, `eof`,
 also become true when a stream ends capture without EOF, so older clients can
 recognize possibly incomplete output without changing their wait calls. Byte
 counts describe capture up to its end, not later discarded descendant output.
+
+Small output is returned inline. Each stream defaults to a 4MiB inline prefix,
+configured by `EXECD_COMMAND_OUTPUT_LIMIT_BYTES` or the per-stream
+`EXECD_COMMAND_STDOUT_LIMIT_BYTES` / `EXECD_COMMAND_STDERR_LIMIT_BYTES` override.
+When an inline limit (including the registry's aggregate memory budget) is reached,
+recoverable commands spill the complete captured bytes to a private temporary file.
+Synchronous `process.exec` copies only the observed file length into an immutable
+snapshot, so a descendant cannot change a published output file. Reads and copies
+are bounded in memory; the full large output is never assembled into JSON.
+
+`stdout_file` / `stderr_file` contain `path`, raw-byte `size` and `expires_at_ms`.
+Download through the existing authenticated `/download?path=...` file endpoint.
+File-backed results keep at most 64KiB of inline preview per stream to avoid
+copying megabytes through repeated result queries and response caches.
+Files use private temporary-file permissions and are retained for 30 minutes after
+capture, independently of command-record eviction. A cleanup worker owns their
+paths without holding command/registry locks; expiry unlinks files. Runtime or
+storage loss can invalidate them earlier; they are temporary results, not durable
+artifacts. File downloads already in progress can finish using their open handle.
+Disk use includes the retained output files; provision sandbox temporary storage
+for the expected command rate and output volume.
+
+Capture, read, spill and retention failures return `COMMAND_OUTPUT_CAPTURE_FAILED`
+with an explicit diagnostic (`process.exec/get/wait`: HTTP 500). The original
+process exit status is preserved. Such a failure must not trigger command replay.
 
 A fixed pool of two to eight nonblocking collectors (sized from available CPUs)
 owns the capture buffers. Commands are distributed across collectors, and new
