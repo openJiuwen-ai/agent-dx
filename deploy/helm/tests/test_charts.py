@@ -56,6 +56,18 @@ def _by_kind_name(docs):
     return {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
 
 
+def _apiserver_configs(docs):
+    configs = []
+    for doc in docs:
+        if doc["kind"] != "ConfigMap" or "deployment.yaml" not in doc.get("data", {}):
+            continue
+        deployment = json.loads(doc["data"]["deployment.yaml"])
+        for service in deployment["services"]:
+            if service["role"] == "apiserver":
+                configs.append(service["config"])
+    return configs
+
+
 class CoreHelmChartTests(unittest.TestCase):
     def test_helm_show_values_includes_workload_defaults_and_public_redis_image(self):
         result = _helm(["show", "values", str(CORE_CHART)])
@@ -71,13 +83,9 @@ class CoreHelmChartTests(unittest.TestCase):
             docs = _render_core(mode=mode, extra=[
                 "components.apiserver.replicas=2",
             ], extra_json=['oversubscription={"cpu":4,"memory":2.5,"disk":8}'])
-            configs = [json.loads(doc["data"]["deployment.yaml"])
-                       for doc in docs if doc["kind"] == "ConfigMap"
-                       and "deployment.yaml" in doc.get("data", {})]
-            apis = [service for config in configs for service in config["services"]
-                    if service["role"] == "apiserver"]
+            apis = _apiserver_configs(docs)
             self.assertEqual(len(apis), 1)
-            self.assertEqual(apis[0]["config"]["oversubscription"],
+            self.assertEqual(apis[0]["oversubscription"],
                              {"cpu": 4, "memory": 2.5, "disk": 8})
         for field in ["cpu", "memory", "disk"]:
             with self.assertRaisesRegex(AssertionError, "oversubscription"):
@@ -92,11 +100,9 @@ class CoreHelmChartTests(unittest.TestCase):
                 with self.subTest(mode=mode, override=override):
                     docs = _render_core(mode=mode, extra_json=(
                         [] if override is None else [f"oversubscription={override}"]))
-                    configs = [json.loads(doc["data"]["deployment.yaml"])
-                               for doc in docs if doc["kind"] == "ConfigMap"
-                               and "deployment.yaml" in doc.get("data", {})]
-                    api = next(service["config"] for config in configs
-                               for service in config["services"] if service["role"] == "apiserver")
+                    apis = _apiserver_configs(docs)
+                    self.assertEqual(len(apis), 1)
+                    api = apis[0]
                     if expected is None:
                         self.assertNotIn("oversubscription", api)
                     else:
