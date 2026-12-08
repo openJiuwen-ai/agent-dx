@@ -23,7 +23,7 @@ release 安装器默认创建 `/usr/local/bin/adxctl -> /opt/adx/current/bin/adx
 | `afs-meta` | `afs-meta` | 显式 Agent FS（AFS） 主机 | AFS 命名空间、版本、布局和副本目录；仅 `with_afs: true` 可用 |
 | `afs-node` | `afs-node` | 显式 Agent FS（AFS） 节点 | AFS OwnerFs/DFS 挂载、缓存、复制和节点间传输；仅 `with_afs: true` 可用 |
 
-当前没有 `adx-frontend` 二进制。原控制面 Frontend 已重写并命名为 `adx-apiserver`。API Server 默认在同一进程中托管 Ingress，两个模块仍保持独立监听，默认使用各自的 TLS 身份；显式设置 `ingress_mode: standalone` 时才启动 `adx-ingress`。API Server 默认监听回环地址，由 Ingress 对外提供 HTTPS。[无 TLS 部署](no-tls.md)支持显式 HTTP 入口和内部 network 模式；独立 Ingress 可通过 `allow_http_credentials` 连接非回环的 HTTP API Server。
+当前没有 `adx-frontend` 二进制。原控制面 Frontend 已重写并命名为 `adx-apiserver`。API Server 默认在同一进程中托管 Ingress，两个模块仍保持独立监听，默认使用各自的 TLS 身份；显式设置 `ingress_mode: standalone` 时才启动 `adx-ingress`。API Server 默认监听回环地址，由 Ingress 提供 HTTPS 入口；Ingress 代码级默认值仍是回环，内置 standalone/standalone-external-redis/ingress-api profile 显式使用 `0.0.0.0:8443` 以兼容容器端口映射。[无 TLS 部署](no-tls.md)支持显式 HTTP 入口和内部 network 模式；独立 Ingress 可通过 `allow_http_credentials` 连接非回环的 HTTP API Server。
 
 sandboxd 不属于上述角色，始终由部署环境独立启动。Execd 位于发布包 `runtime/`，进入 Environment 环境运行，也不是宿主机服务。
 
@@ -303,12 +303,12 @@ sandboxd 仍由节点部署环境单独管理。`adxctl stop` 只停止 ADX 进�
 ```sh
 sudo adxctl config init --profile ingress-api
 sudo vi /opt/adx/config/deployment.yaml
-# 设置共享 Redis、Ingress 公网证书、允许的客户端 CIDR 和对外监听地址
+# 设置共享 Redis、Ingress 公网证书与客户端 CIDR；内置模板显式使用 0.0.0.0:8443 TLS 监听以兼容 AKernel 容器端口映射
 sudo adxctl validate
 sudo adxctl run
 ```
 
-API Frontend 对应 `role: "apiserver"` 和 `adx-apiserver`。示例将 API 监听绑定到 `127.0.0.1:8888` 并启用 `loopback_http`。`role: "ingress"` 提供 Ingress 的控制配置和 `ADX_DATA_PLANE_*` 环境；默认由 `adxctl render` 合并进 API Server 进程。Ingress 对外监听 `0.0.0.0:8443`，将 Environment 控制请求转发到同进程的 API 回环监听，并按 Coordinator 路由把实例数据请求转发到目标 Relay。
+API Frontend 对应 `role: "apiserver"` 和 `adx-apiserver`。示例将 API 监听绑定到 `127.0.0.1:8888` 并启用 `loopback_http`。`role: "ingress"` 提供 Ingress 的控制配置和 `ADX_DATA_PLANE_*` 环境；默认由 `adxctl render` 合并进 API Server 进程。**代码级默认值**：未设置 `ADX_DATA_PLANE_INGRESS_TLS_BIND` 时，gateway 的 `DEFAULT_INGRESS_TLS_BIND` 是 `127.0.0.1:8443`；未设置 `ADX_DATA_PLANE_INGRESS_LISTENERS` 时会在该回环地址启动 TLS 能力监听并强制加载证书。**内置 standalone/standalone-external-redis/ingress-api profile 模板**显式设置 `ADX_DATA_PLANE_INGRESS_TLS_BIND=0.0.0.0:8443`，用于兼容 AKernel 等使用 `profile: standalone` 且只覆盖 `ADX_DATA_PLANE_INGRESS_PLAIN_BIND` 的下游，使 Docker bridge 的 `-p host:8443:8443` 端口映射能够访问容器内监听；使用这些模板即等同显式对外监听，需按部署报告或 `up` 输出登记并评估防火墙与安全组。`ADX_DATA_PLANE_INGRESS_PLAIN_BIND` 默认收敛到 `127.0.0.1:8080`。Ingress 将 Environment 控制请求转发到同进程的 API 回环监听，按 Coordinator 路由把实例数据请求转发到目标 Relay。
 
 需要独立故障域、日志或资源限制时，在 `apiserver.config` 中设置 `ingress_mode: standalone`。此时渲染结果包含 `adx-apiserver` 与 `adx-ingress` 两个进程，但继续使用相同的 Ingress 服务实现、端口和证书配置。默认模式下不要手工启动 `adx-ingress`，否则会争用 Ingress 监听端口。
 

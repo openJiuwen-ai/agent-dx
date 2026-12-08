@@ -21,7 +21,7 @@
 sudo adxctl config init
 ```
 
-检查配置中的包目录、状态目录、监听地址、Redis 地址和 namespace。示例采用单机回环地址发布内部服务；分节点部署时必须改为对端能访问的地址，并调整防火墙与 CIDR。对外 Ingress 默认监听 8443，仅允许本机客户端；远程客户端需要配置 `ADX_DATA_PLANE_INGRESS_ALLOWED_CLIENT_CIDRS`，证书 SAN 也需包含实际入口域名或 IP。
+检查配置中的包目录、状态目录、监听地址、Redis 地址和 namespace。示例采用单机回环地址发布内部服务；分节点部署时必须改为对端能访问的地址，并调整防火墙与 CIDR。Ingress 的代码级默认 TLS 监听只绑定 `127.0.0.1:8443`；但内置 standalone/standalone-external-redis/ingress-api profile 模板显式设置 `ADX_DATA_PLANE_INGRESS_TLS_BIND=0.0.0.0:8443`，以兼容 AKernel 等容器默认 bridge 端口映射。使用内置模板即等同显式对外监听，需要按部署报告或 `up` 输出登记并评估防火墙与安全组；远程客户端还需配置 `ADX_DATA_PLANE_INGRESS_ALLOWED_CLIENT_CIDRS`，证书 SAN 需包含实际入口域名或 IP。
 
 示例使用 `resource_source.kind=auto` 从实际主机或 cgroup 限制探测 CPU、内存和磁盘上限。`disk_path` 必须存在。需要 external collector 时，替换为 `kind=sandboxd` 与对应的资源 HTTP UDS；该 UDS 与 sandboxd 生命周期 gRPC socket 不同。不要同时配置 `capacity_file` 与 `resource_source`。资源观测过期后继续沿用最近有效容量，新鲜度用于诊断，详细字段见 [节点生命周期](../testing/node-lifecycle.md)。
 
@@ -118,7 +118,9 @@ Environment 目录的增量历史只在有活跃目录流时保留。订阅的�
 
 以上文件相对 `/opt/adx/config`。私钥和 API Key 权限设为 0600，目录设为 0700，并允许对应服务用户读取。部署环境可用 `openssl x509 -in component.pem -outform DER -out component.der` 从叶证书生成 DER；`peers` 映射检查叶证书字节，因此只更新 PEM 不足以完成内部身份轮换。`node:node-1` 必须与 adxlet 的 `node_id` 一致。
 
-**节点级身份与升级影响**：本期 mTLS 的 `peers` 只证明调用方持有某个节点证书，不区分节点内的组件；任一 `Node(_)` 身份都会通过组件角色检查，服务端随后按请求上下文授权。这是“节点级身份、不做按组件授权”的设计取舍；从按组件证书升级到共享节点证书时，信任边界会相应变化，需在升级评审中确认。
+> 多节点部署时，`peers` 映射必须由 Manager/Platform 为每个节点生成全量 `node:<id>` → DER，并随证书轮换一起更新；ADX 只消费该映射，不会在运行时推断缺失节点。启动前应确认映射覆盖所有节点，否则跨节点调用会在 `Peers::authenticate` 返回 `permission_denied`。
+
+**节点级身份与升级影响**：本期 mTLS 的 `peers` 只证明调用方持有某个节点证书，不区分节点内的组件；任一 `Node(_)` 身份都会通过组件角色检查，服务端随后按请求上下文授权。这是“节点级身份、不做按组件授权”的设计取舍；从按组件证书升级到共享节点证书时，信任边界会相应变化，需在升级评审中确认。节点失陷不在本期威胁模型内；若需要进程级隔离，必须为 Coordinator-only RPC 保留独立身份或给 session 加签名，不能把节点级证书当作组件授权。
 
 
 用密码学随机数生成初始管理员 API Key 并写入受保护文件。配置只引用路径。Coordinator 保存摘要；用管理员接口创建租户密钥，见 [API Key 管理](../testing/api-key-management.md)。正常业务客户端使用租户密钥。
@@ -194,7 +196,7 @@ SDK 中的 runtime 及资源数值应与已准备的 sandboxd 后端匹配。例
 
 ## 更新与停止
 
-配置和证书在进程启动时读取。更新证书时，同步更新引用它的 `peers` DER 文件和必要的 CA，再按部署维护流程重启相关组件。本期没有 `adxctl restart` 子命令，也不提供证书热重载或无中断轮换保证。
+配置和证书在进程启动时读取。更新证书时，同步更新引用它的 `peers` DER 文件和必要的 CA，再按部署维护流程重启相关组件。本期没有 `adxctl restart` 子命令，也不提供证书热重载或无中断轮换保证。`ADX_DATA_PLANE_INGRESS_PLAIN_BIND` 默认收敛到 `127.0.0.1:8080`；`ADX_DATA_PLANE_INGRESS_TLS_BIND` 的**代码级默认值**是 `127.0.0.1:8443`，未设置 `ADX_DATA_PLANE_INGRESS_LISTENERS` 时 Ingress 会在该回环地址启动 TLS 能力监听并强制加载证书。**内置 standalone/standalone-external-redis/ingress-api 模板**显式配置 `ADX_DATA_PLANE_INGRESS_TLS_BIND=0.0.0.0:8443`，以兼容 AKernel 等容器的 bridge 端口映射；使用这些模板时监听在所有网卡，属于需在部署报告或 `up` 输出登记并评估防火墙/安全组的显式选择。升级评审必须确认 AKernel 等下游是否依赖该模板的 `0.0.0.0:8443` 取值；如不需要对外监听，应在下游显式覆盖为回环。
 
 `shutdown_mode` 默认为 `preserve`：无参数 `adxctl stop` 和 supervisor 的 SIGTERM/SIGINT 跳过 Env drain，正常停止受管进程。adxlet 收到停止信号后关闭新准入，在内嵌 Relay 排水期间继续心跳和运行时控制，排水完成后退出，不主动注销节点。需要删除本机实例时显式选择 `drain`，先清理本机资源并提交删除结果，再退出服务。资源已清理且提交返回 `NotFound` 时，按记录已不存在处理，继续清理其余实例；资源清理失败或其他提交错误仍会使 drain 失败。`stop --mode preserve|drain` 只覆盖单次停止；信号退出始终使用启动时加载的配置。仅重启 adxlet 的维护可使用 preserve，前提是后端执行仍存活、节点 ID 和 RPC/Relay 地址保持不变，并在心跳期限内经 Coordinator 的 GetSession 校验接续会话，随后等待权威对账和路由同步。证书变更仍须满足身份信任校验；preserve 不延长心跳期限，超时或后端停止后不能保证接续。Coordinator 不可用时，adxlet 重启只能观察实际实例，需等待 Coordinator 对账后恢复生命周期操作；preserve 本身不保证恢复结果。
 
