@@ -873,26 +873,20 @@ impl CoordinatorRpc {
                         if !same_session(current) || !same_session(&node) {
                             return Err(Error::Conflict);
                         }
-                        // A heartbeat can refresh this session while the CAS is
-                        // in flight. Keep its current resources and the durable pause.
+                        // Keep any newer heartbeat and the pause returned by the CAS.
                         if current.session.as_ref().map(|s| s.sequence)
                             > node.session.as_ref().map(|s| s.sequence)
                         {
                             let mut refreshed = current.clone();
                             refreshed.upgrade_pause = node.upgrade_pause;
                             refreshed.scheduling_paused = node.scheduling_paused;
-                            refreshed.node.available = !refreshed.scheduling_paused
-                                && state.live.get(id).is_some_and(|live| {
-                                    &live.session == expected
-                                        && live.inspected
-                                        && !live.expired
-                                        && !live.report.reconciling
-                                        && live.report.accepting_allocations
-                                        && live.last_seen.elapsed() < self.0.heartbeat_timeout
-                                });
-                            state.session.observe_node(refreshed.clone());
                             node = refreshed;
                         }
+                        node.node.available = !node.scheduling_paused
+                            && state.live.get(id).is_some_and(|live| {
+                                live.confirms_admission(&node, self.0.heartbeat_timeout)
+                            });
+                        state.session.observe_node(node.clone());
                         self.publish_upgrade_scheduling(&mut state, id, node)?;
                         task = confirmed;
                     } else {
@@ -2056,22 +2050,28 @@ impl CoordinatorRpc {
     ) -> Result<()> {
         let mut state = self.0.recovered_state().await?;
         state.healthy()?;
-        if !closed {
+        let available = if closed {
+            false
+        } else {
             let expected = &task.nodes.get(id).ok_or(Error::Conflict)?.node_session_id;
             // Registration also holds this state lock. Do not release a pause
             // acquired by a successor after the previous adxlet acknowledged.
-            if state
-                .nodes
-                .get(id)
-                .and_then(|node| node.session.as_ref())
+            let node = state.nodes.get(id).ok_or(Error::Conflict)?;
+            if node
+                .session
+                .as_ref()
                 .is_none_or(|session| &session.id != expected)
             {
                 return Err(Error::Conflict);
             }
-        }
+            state
+                .live
+                .get(id)
+                .is_some_and(|live| live.confirms_admission(node, self.0.heartbeat_timeout))
+        };
         let node = state
             .session
-            .set_upgrade_node_scheduling(&task.task_id, task.epoch, id, closed)
+            .set_upgrade_node_scheduling(&task.task_id, task.epoch, id, closed, available)
             .await?;
         // Discard optional ownership commands admitted before the durable node gate.
         // The current claim path compares this token in the same write as ownership.

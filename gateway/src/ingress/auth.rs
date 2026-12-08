@@ -125,12 +125,15 @@ impl IngressAuthenticator {
         self.authenticate_request_with_policy(request, true).await
     }
 
-    /// Verify a tenant key supplied in X-ADX-AUTH. Missing, invalid, or ambiguous
-    /// credentials are rejected, including on deployments without key authentication.
+    /// Use the configured fixed tenant or verify the tenant key in `X-ADX-AUTH`.
+    /// Key authentication rejects missing, invalid, or ambiguous credentials.
     pub async fn authenticate_adx_request<B>(
         &self,
         request: &Request<B>,
     ) -> Result<AuthenticatedIdentity, AuthError> {
+        if let Some(identity) = &self.fixed_identity {
+            return Ok(identity.clone());
+        }
         let value =
             unique_header(request, ADX_AUTH_HEADER, "X-ADX-AUTH")?.ok_or(AuthError::Missing)?;
         if value.contains(',') {
@@ -451,9 +454,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adx_auth_requires_verified_key_identity_even_with_fixed_tenant_configured() {
+    async fn adx_auth_uses_fixed_tenant_without_inspecting_credentials() {
+        let auth = IngressAuthenticator::for_unauthenticated_tenant("local".into()).unwrap();
+        let mut request = Request::new(());
+        let fixed = AuthenticatedIdentity {
+            tenant_id: "local".into(),
+            expires_at_unix: None,
+        };
+        assert_eq!(
+            auth.authenticate_adx_request(&request).await.unwrap(),
+            fixed
+        );
+        request
+            .headers_mut()
+            .insert(ADX_AUTH_HEADER, "invalid, ambiguous".parse().unwrap());
+        assert_eq!(
+            auth.authenticate_adx_request(&request).await.unwrap(),
+            fixed
+        );
+    }
+
+    #[tokio::test]
+    async fn adx_auth_requires_verified_key_identity_in_key_mode() {
         let valid = token(r#"{"sub":"tenant-a","exp":0}"#);
-        let fixed = IngressAuthenticator::for_unauthenticated_tenant("local".into()).unwrap();
         let auth = IngressAuthenticator::new(true, false, "", Duration::ZERO).unwrap();
         for value in [valid.clone(), format!("Bearer {valid}")] {
             let request = Request::builder()
@@ -467,14 +490,6 @@ mod tests {
                     .unwrap()
                     .tenant_id,
                 "tenant-a"
-            );
-            assert_eq!(
-                fixed
-                    .authenticate_adx_request(&request)
-                    .await
-                    .unwrap_err()
-                    .status(),
-                StatusCode::UNAUTHORIZED
             );
         }
         let request = Request::builder()

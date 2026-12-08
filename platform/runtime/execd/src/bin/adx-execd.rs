@@ -46,8 +46,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or(8766);
-        adx_execd::runtime::serve_tunnel_only(ws_port, http_port).await;
-        return Ok(());
+        return adx_execd::runtime::serve_tunnel_only(ws_port, http_port).await;
     }
     adx_execd::runtime::run().await
 }

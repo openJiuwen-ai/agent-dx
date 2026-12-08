@@ -830,6 +830,14 @@ async fn drain_abort_settles_an_accepted_resume_before_fencing_the_source() {
     ));
     let frozen = post_upgrade(address, "tasks/drain/abort", freeze).await;
     assert_eq!(frozen["nodes"]["a"]["phase"], "evacuating");
+    let mut reporting_node = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::Node(source.node_id.clone())).await,
+    );
+    let mut report = source.clone();
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = false;
+    report.admission_blockers = vec![pb::NodeAdmissionBlocker::DiskPressure as i32];
+    reporting_node.register_node(report.clone()).await.unwrap();
     post_upgrade(
         address,
         "tasks/drain/abort",
@@ -845,6 +853,21 @@ async fn drain_abort_settles_an_accepted_resume_before_fencing_the_source() {
     .await;
     assert_eq!(aborted["phase"], "Aborted");
     assert!(rig.source.manager.accepting_allocations());
+    let snapshot = rig.session.snapshot().await.unwrap();
+    let restored = &snapshot.nodes["a"];
+    assert!(!restored.scheduling_paused);
+    assert!(restored.upgrade_pause.is_none());
+    assert!(!restored.node.available);
+
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = true;
+    report.admission_blockers.clear();
+    reporting_node.register_node(report).await.unwrap();
+    assert!(
+        rig.session.snapshot().await.unwrap().nodes["a"]
+            .node
+            .available
+    );
     server.abort();
 }
 
@@ -1217,6 +1240,42 @@ async fn coordinator_autoscaling_http_queries_authoritative_node_ownership_witho
         .await
         .0,
         404
+    );
+    let mut reporting_node = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(
+            &rig.address,
+            Principal::Node(rig.target.report.node_id.clone()),
+        )
+        .await,
+    );
+    let mut report = rig.target.report.clone();
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = false;
+    report.admission_blockers = vec![
+        pb::NodeAdmissionBlocker::DiskPressure as i32,
+        pb::NodeAdmissionBlocker::MemoryPressure as i32,
+        pb::NodeAdmissionBlocker::DiskOvercommit as i32,
+    ];
+    reporting_node.register_node(report.clone()).await.unwrap();
+    let (code, page) = call(address, "GET", &format!("{base}?node_id=b")).await;
+    assert_eq!(code, 200);
+    assert_eq!(page["node"]["scheduling_paused"], false);
+    assert_eq!(page["node"]["accepting_allocations"], false);
+    assert_eq!(
+        page["node"]["admission_blockers"],
+        serde_json::json!(["disk_overcommit", "disk_pressure", "memory_pressure"])
+    );
+    assert_eq!(page["node"]["admission_session_id"], report.session_id);
+    assert!(page["node"]["admission_heartbeat_age_millis"].is_u64());
+    report.heartbeat_sequence += 1;
+    report.admission_blockers.clear();
+    reporting_node.register_node(report).await.unwrap();
+    let (code, page) = call(address, "GET", &format!("{base}?node_id=b")).await;
+    assert_eq!(code, 200);
+    assert_eq!(page["node"]["accepting_allocations"], false);
+    assert_eq!(
+        page["node"]["admission_blockers"],
+        serde_json::json!(["unknown"])
     );
     rig._redis.crash();
     let (code, page) = call(address, "GET", &format!("{base}?node_id=a")).await;

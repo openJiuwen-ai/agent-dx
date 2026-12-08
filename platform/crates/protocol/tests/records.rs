@@ -70,6 +70,7 @@ fn environment_options_roundtrip_preserves_backend_contract() {
         cwd: Some("/workspace/task".into()),
         tunnel_http_port: Some(18766),
         tunnel_http_timeout_seconds: Some(3600),
+        tunnel_max_inflight: Some(32),
         rootfs: Some(model::Rootfs {
             readonly: true,
             source: model::StorageSource::S3(model::S3Source {

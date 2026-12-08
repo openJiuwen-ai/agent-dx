@@ -185,7 +185,7 @@ async fn replacement_clears_old_administrative_pause_when_upgrade_releases_its_p
                 .unwrap();
             if !retired {
                 session
-                    .set_upgrade_node_scheduling("upgrade", 1, "reused-name", true)
+                    .set_upgrade_node_scheduling("upgrade", 1, "reused-name", true, false)
                     .await
                     .unwrap();
             }
@@ -197,7 +197,7 @@ async fn replacement_clears_old_administrative_pause_when_upgrade_releases_its_p
                 "retired={retired}, next_host={next_host:?}",
             );
             let released = session
-                .set_upgrade_node_scheduling("upgrade", 1, "reused-name", false)
+                .set_upgrade_node_scheduling("upgrade", 1, "reused-name", false, true)
                 .await
                 .unwrap();
             assert!(released.upgrade_pause.is_none());

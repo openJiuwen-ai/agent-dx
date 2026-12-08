@@ -1645,6 +1645,13 @@ components:
       properties:
         enabled: {type: boolean, default: false}
         proxyPort: {type: integer, minimum: 1, maximum: 65535}
+        httpTimeoutSeconds: {type: integer, minimum: 1, maximum: 86400}
+        maxInflight:
+          type: integer
+          minimum: 1
+          maximum: 64
+          default: 32
+          description: Maximum unfinished reverse-tunnel HTTP requests. Requires an enabled tunnel. Fixed at creation; snapshot restore inherits the source and rejects an explicit override.
     CreateEnvironmentResult:
       type: object
       required: [environmentId, status, requestId]

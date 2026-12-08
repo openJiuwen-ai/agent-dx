@@ -7,7 +7,6 @@ use adx_protocol::{
     auth::{Peers, Principal},
     control as pb,
 };
-use prost::Message;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -50,12 +49,13 @@ struct View {
     #[cfg(test)]
     node_member_visits: usize,
     routes: BTreeMap<String, pb::PublishedRoute>,
-    environments: BTreeMap<String, pb::PublishedEnvironment>,
+    environments: im::OrdMap<String, Arc<pb::PublishedEnvironment>>,
     environment_history: directory_history::History,
     environment_subscribers: Arc<AtomicUsize>,
 }
 /// Cached directory-history accounting. Encoded bytes are a protocol-size
-/// estimate, not allocated heap capacity or resident process memory.
+/// estimate, not allocated heap capacity or resident process memory. History
+/// entries are logical batches; a retained singleton can exceed the wire-frame limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectoryHistoryMemorySnapshot {
     pub retained_encoded_bytes: usize,
@@ -70,7 +70,7 @@ pub struct DirectoryHistoryMemorySnapshot {
 /// Scalar publication ownership observations, without cloning object payloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PublicationMemorySnapshot {
-    /// Environment stream leases, including streams not polled yet. Excludes
+    /// Environment leases, including pending snapshot builds and unpolled streams. Excludes
     /// Node/Route subscriptions and is not inferred from broadcast receivers.
     pub active_subscribers: usize,
     pub current_sources: usize,
@@ -84,13 +84,24 @@ pub struct PublicationMemorySnapshot {
     pub route_broadcast_encoded_bytes: Option<usize>,
 }
 
+struct EnvironmentSubscription {
+    revision: u64,
+    cursor: u64,
+    records: im::OrdMap<String, Arc<pb::PublishedEnvironment>>,
+    lease: directory_history::Subscription,
+}
+
 impl View {
     fn publish_environment_history(
         &mut self,
         frame: pb::EnvironmentDirectoryFrame,
-    ) -> Option<directory_history::RetiredHistory> {
-        self.environment_history.publish(frame);
-        self.take_idle_environment_history()
+        bytes: usize,
+    ) -> directory_history::RetiredHistory {
+        let mut retired = self.environment_history.publish_prepared(frame, bytes);
+        if let Some(mut idle) = self.take_idle_environment_history() {
+            retired.append(&mut idle);
+        }
+        retired
     }
     fn take_idle_environment_history(&mut self) -> Option<directory_history::RetiredHistory> {
         if self.environment_subscribers.load(Ordering::Acquire) == 0 {
@@ -99,19 +110,11 @@ impl View {
             None
         }
     }
-    // The caller holds the View mutex through full/cursor capture and lease
-    // registration. No publication can fit between those steps.
+    // Root/cursor capture and lease registration share the View lock. No
+    // publisher or idle reclamation can fit between those steps.
     fn environment_subscription(
         &self,
-        epoch: u64,
-    ) -> std::result::Result<
-        (
-            pb::EnvironmentDirectoryFrame,
-            u64,
-            directory_history::Subscription,
-        ),
-        Box<Status>,
-    > {
+    ) -> std::result::Result<EnvironmentSubscription, Box<Status>> {
         if self.state != PublicationState::Ready {
             return Err(Box::new(Status::unavailable(
                 "environment publication not ready",
@@ -122,21 +125,14 @@ impl View {
                 "environment publication has no revision",
             ))
         })?;
-        let full = pb::EnvironmentDirectoryFrame {
-            epoch,
-            revision,
-            base_revision: 0,
-            reset: true,
-            upserts: self.environments.values().cloned().collect(),
-            deleted: Vec::new(),
-        };
-        if full.encoded_len() > directory_history::MAX_FRAME_BYTES {
-            return Err(Box::new(directory_history::frame_too_large()));
-        }
-        let cursor = self.environment_history.cursor();
-        let subscription =
+        let lease =
             directory_history::Subscription::register(self.environment_subscribers.clone())?;
-        Ok((full, cursor, subscription))
+        Ok(EnvironmentSubscription {
+            revision,
+            cursor: self.environment_history.cursor(),
+            records: self.environments.clone(),
+            lease,
+        })
     }
     fn memory_snapshot(
         &self,
@@ -183,6 +179,7 @@ pub struct RoutePublisher {
     changes: broadcast::Sender<pb::RouteFrame>,
     environment_changed: Arc<Notify>,
     closing: watch::Sender<bool>,
+    directory_snapshot: Arc<Mutex<Option<Arc<directory_history::Snapshot>>>>,
 }
 impl RoutePublisher {
     pub fn new(session: Session, peers: Peers) -> Self {
@@ -200,7 +197,7 @@ impl RoutePublisher {
                 #[cfg(test)]
                 node_member_visits: 0,
                 routes: BTreeMap::new(),
-                environments: BTreeMap::new(),
+                environments: im::OrdMap::new(),
                 environment_history: Default::default(),
                 environment_subscribers: Arc::new(AtomicUsize::new(0)),
             })),
@@ -209,6 +206,7 @@ impl RoutePublisher {
             changes,
             environment_changed: Arc::new(Notify::new()),
             closing: watch::channel(false).0,
+            directory_snapshot: Default::default(),
         }
     }
     /// Read existing counters and map lengths under the publication-view lock.
@@ -233,7 +231,11 @@ impl RoutePublisher {
         if result.is_err() {
             self.view.lock().await.state = PublicationState::CatchingUp;
         }
-        result
+        drop(_refresh);
+        let retired = result?;
+        drop(retired);
+        self.environment_changed.notify_waiters();
+        Ok(())
     }
     /// Rebuild an unavailable publication view from committed storage.
     ///
@@ -248,7 +250,7 @@ impl RoutePublisher {
         }
         self.refresh().await
     }
-    async fn refresh_inner(&self) -> Result<()> {
+    async fn refresh_inner(&self) -> Result<directory_history::RetiredHistory> {
         self.session.repair_publication().await?;
         let (snapshot, receiver) = self.session.publication_snapshot()?;
         let mut next = BTreeMap::new();
@@ -261,7 +263,7 @@ impl RoutePublisher {
                 next.insert(id.clone(), route);
             }
         }
-        let mut next_environments = BTreeMap::new();
+        let mut next_environments = im::OrdMap::new();
         for (id, environment) in &snapshot.environments {
             if environment.effective_record().state == adx_core::EnvironmentState::Deleted {
                 continue;
@@ -270,8 +272,25 @@ impl RoutePublisher {
                 .nodes
                 .get(&environment.assignment.node_id)
                 .ok_or(Error::Conflict)?;
-            next_environments.insert(id.clone(), published_environment(environment, node)?);
+            next_environments.insert(
+                id.clone(),
+                Arc::new(published_environment(environment, node)?),
+            );
         }
+        let environment_frame = pb::EnvironmentDirectoryFrame {
+            batch: None,
+            epoch: self.session.epoch(),
+            revision: snapshot.revision,
+            base_revision: 0,
+            reset: true,
+            upserts: next_environments
+                .values()
+                .map(|value| value.as_ref().clone())
+                .collect(),
+            deleted: vec![],
+        };
+        let (environment_frame, environment_bytes) =
+            directory_history::measure(environment_frame).await?;
         let mut node_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (id, environment) in &snapshot.environments {
             node_members
@@ -288,14 +307,6 @@ impl RoutePublisher {
             upserts: next.values().cloned().collect(),
             deleted: vec![],
         };
-        let environment_frame = pb::EnvironmentDirectoryFrame {
-            epoch: self.session.epoch(),
-            revision: snapshot.revision,
-            base_revision: 0,
-            reset: true,
-            upserts: next_environments.values().cloned().collect(),
-            deleted: vec![],
-        };
         view.routes = next;
         view.environments = next_environments;
         view.nodes = snapshot.nodes;
@@ -306,11 +317,9 @@ impl RoutePublisher {
         self.session.publication_applied(snapshot.revision);
         *self.committed.lock().await = Some(receiver);
         let _ = self.changes.send(frame);
-        let retired = view.publish_environment_history(environment_frame);
-        self.environment_changed.notify_waiters();
+        let retired = view.publish_environment_history(environment_frame, environment_bytes);
         drop(view);
-        drop(retired);
-        Ok(())
+        Ok(retired)
     }
 
     async fn refresh_incremental(&self, changes: Vec<ControlChange>) -> Result<()> {
@@ -403,11 +412,12 @@ impl RoutePublisher {
             }
             for (environment_id, environment) in affected {
                 if environment.effective_record().state != adx_core::EnvironmentState::Deleted {
-                    let published = published_environment(&environment, &node)?;
+                    let published = Arc::new(published_environment(&environment, &node)?);
                     if view.environments.get(&environment_id) != Some(&published) {
                         view.environments
                             .insert(environment_id.clone(), published.clone());
-                        environment_upserts.insert(environment_id.clone(), published);
+                        environment_upserts
+                            .insert(environment_id.clone(), published.as_ref().clone());
                     }
                 }
                 apply_route(
@@ -442,10 +452,10 @@ impl RoutePublisher {
                     environment_deleted.insert(id.clone());
                 }
             } else {
-                let published = published_environment(&environment, &node)?;
+                let published = Arc::new(published_environment(&environment, &node)?);
                 if view.environments.get(&id) != Some(&published) {
                     view.environments.insert(id.clone(), published.clone());
-                    environment_upserts.insert(id.clone(), published);
+                    environment_upserts.insert(id.clone(), published.as_ref().clone());
                 }
             }
             apply_route(
@@ -466,6 +476,7 @@ impl RoutePublisher {
             deleted: route_deleted.into_iter().collect(),
         };
         let environment_frame = pb::EnvironmentDirectoryFrame {
+            batch: None,
             epoch: self.session.epoch(),
             revision,
             base_revision,
@@ -473,14 +484,22 @@ impl RoutePublisher {
             upserts: environment_upserts.into_values().collect(),
             deleted: environment_deleted.into_iter().collect(),
         };
+        // The refresh mutex serializes publishers. Hide the in-progress version
+        // while byte accounting runs outside the view lock.
+        view.state = PublicationState::CatchingUp;
+        drop(view);
+        let (environment_frame, environment_bytes) =
+            directory_history::measure(environment_frame).await?;
+        let mut view = self.view.lock().await;
         view.revision = Some(revision);
         view.state = PublicationState::Ready;
         self.session.publication_applied(revision);
         let _ = self.changes.send(frame);
-        let retired = view.publish_environment_history(environment_frame);
-        self.environment_changed.notify_waiters();
+        let retired = view.publish_environment_history(environment_frame, environment_bytes);
         drop(view);
+        drop(_refresh);
         drop(retired);
+        self.environment_changed.notify_waiters();
         Ok(())
     }
 
@@ -738,16 +757,17 @@ impl pb::environment_directory_service_server::EnvironmentDirectoryService for R
         if *closing.borrow() {
             return Err(Status::unavailable("Coordinator shutting down"));
         }
-        let view = self.view.lock().await;
-        let (full, cursor, subscription) = view
-            .environment_subscription(self.session.epoch())
-            .map_err(|error| *error)?;
-        drop(view);
+        let (snapshot, subscription) = directory_history::snapshot(
+            &self.view,
+            &self.directory_snapshot,
+            self.session.epoch(),
+            &self.refresh_lock,
+        )
+        .await?;
         Ok(Response::new(directory_history::subscriber(
             self.view.clone(),
             self.environment_changed.clone(),
-            full,
-            cursor,
+            snapshot,
             closing,
             subscription,
         )))
@@ -775,6 +795,7 @@ impl pb::route_service_server::RouteService for RoutePublisher {
         if *closing.borrow() {
             return Err(Status::unavailable("Coordinator shutting down"));
         }
+        let _publication = self.refresh_lock.lock().await;
         let view = self.view.lock().await;
         if view.state != PublicationState::Ready {
             return Err(Status::unavailable("route publication not ready"));
@@ -829,8 +850,9 @@ impl pb::route_service_server::RouteService for RoutePublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn memory_snapshot_is_scalar_and_preserves_deleted_history_and_queue() {
+    use prost::Message;
+    #[tokio::test]
+    async fn memory_snapshot_is_scalar_and_preserves_deleted_history_and_queue() {
         let environment: StoredEnvironment = serde_json::from_value(serde_json::json!({
             "creation_generation": 1,
             "spec": {
@@ -859,7 +881,9 @@ mod tests {
             node_members: BTreeMap::from([("node".into(), BTreeSet::from(["observed".into()]))]),
             node_member_visits: 0,
             routes: BTreeMap::from([("observed".into(), pb::PublishedRoute::default())]),
-            environments: BTreeMap::from([("observed".into(), published)]),
+            environments: [("observed".to_owned(), Arc::new(published))]
+                .into_iter()
+                .collect(),
             environment_history: history,
             environment_subscribers: Arc::new(AtomicUsize::new(0)),
         };
@@ -1015,8 +1039,10 @@ mod node_index_tests {
                         id.clone(),
                         published_route(&stored, &node).unwrap().unwrap(),
                     );
-                    view.environments
-                        .insert(id.clone(), published_environment(&stored, &node).unwrap());
+                    view.environments.insert(
+                        id.clone(),
+                        Arc::new(published_environment(&stored, &node).unwrap()),
+                    );
                     view.replace_source(id, Arc::new(stored));
                 }
                 view.nodes.insert(node.node.id.clone(), Arc::new(node));

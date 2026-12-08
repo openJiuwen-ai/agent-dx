@@ -15,6 +15,7 @@ default = []
 coordinator-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys"]
 
 [dependencies]
+im = { version = "15.1", default-features = false }
 adx-checkpoint-storage = { path = "../crates/checkpoint-storage" }
 adx-observability = { path = "../../crates/observability" }
 adx-transport = { path = "../../crates/transport" }

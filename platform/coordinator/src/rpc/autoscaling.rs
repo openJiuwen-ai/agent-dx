@@ -1,6 +1,100 @@
 //! Authoritative, bounded Environment queries for node scaling operations.
 use super::*;
 use crate::autoscaling::{InstancePage, InstanceQuery, InstanceView, NodeAdmission};
+use pb::NodeAdmissionBlocker as Blocker;
+
+// Bound diagnostic work per query independently of protobuf enum numbering.
+const MAX_REPORTED_ADMISSION_BLOCKERS: usize = 32;
+
+fn node_admission(
+    node: &StoredNode,
+    live: Option<&LiveNode>,
+    heartbeat_timeout: Duration,
+) -> NodeAdmission {
+    let live = live.and_then(|live| {
+        live.fresh_heartbeat_age(heartbeat_timeout)
+            .map(|age| (live, age))
+    });
+    let routable = node
+        .session
+        .as_ref()
+        .is_some_and(|session| session.routable);
+    // A replacement process or an older sequence cannot supply admission
+    // evidence about the node in this snapshot.
+    let matching_live = live.filter(|(live, _)| live.matches_registration(node));
+    let accepting_allocations = node.node.available
+        && !node.scheduling_paused
+        && routable
+        && matching_live.is_some_and(|(live, _)| live.reports_accepting());
+    let mut blockers = Vec::new();
+    if !accepting_allocations {
+        if let Some(pause) = &node.upgrade_pause {
+            blockers.push(Blocker::Upgrading);
+            if pause.original_paused {
+                blockers.push(Blocker::AdministrativePause);
+            }
+        } else if node.scheduling_paused {
+            blockers.push(Blocker::AdministrativePause);
+        }
+        if !routable {
+            blockers.push(Blocker::SessionUnroutable);
+        }
+        match matching_live {
+            Some((live, _)) => {
+                if !live.inspected {
+                    blockers.push(Blocker::InspectionPending);
+                }
+                if live.report.reconciling {
+                    blockers.push(Blocker::Reconciling);
+                }
+                if !live.report.accepting_allocations {
+                    let reported = &live.report.admission_blockers;
+                    if reported.is_empty() || reported.len() > MAX_REPORTED_ADMISSION_BLOCKERS {
+                        blockers.push(Blocker::Unknown);
+                    }
+                    for &value in reported.iter().take(MAX_REPORTED_ADMISSION_BLOCKERS) {
+                        blockers.push(match Blocker::try_from(value) {
+                            // Worker reports cannot set Coordinator-owned reasons.
+                            Ok(
+                                Blocker::AdministrativePause
+                                | Blocker::SessionUnroutable
+                                | Blocker::HeartbeatUnavailable
+                                | Blocker::InspectionPending,
+                            )
+                            | Err(_) => Blocker::Unknown,
+                            Ok(blocker) => blocker,
+                        });
+                    }
+                }
+            }
+            None if live.is_none() => blockers.push(Blocker::HeartbeatUnavailable),
+            None => blockers.push(Blocker::Unknown),
+        }
+        if blockers.is_empty() {
+            blockers.push(Blocker::Unknown);
+        }
+    }
+    let mut admission_blockers: Vec<_> = blockers
+        .into_iter()
+        .map(|blocker| {
+            blocker
+                .as_str_name()
+                .trim_start_matches("NODE_ADMISSION_BLOCKER_")
+                .to_ascii_lowercase()
+        })
+        .collect();
+    admission_blockers.sort_unstable();
+    admission_blockers.dedup();
+    NodeAdmission {
+        node_id: node.node.id.clone(),
+        scheduling_paused: node.scheduling_paused,
+        accepting_allocations,
+        admission_blockers,
+        admission_session_id: matching_live.map(|(live, _)| live.session.clone()),
+        admission_heartbeat_age_millis: matching_live
+            .map(|(_, age)| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+    }
+}
 
 impl CoordinatorRpc {
     pub(crate) async fn scaling_instances(&self, query: InstanceQuery) -> Result<InstancePage> {
@@ -27,18 +121,12 @@ impl CoordinatorRpc {
             .node_id
             .as_ref()
             .and_then(|id| snapshot.nodes.get(id))
-            .map(|node| NodeAdmission {
-                node_id: node.node.id.clone(),
-                scheduling_paused: node.scheduling_paused,
-                accepting_allocations: node.node.available
-                    && !node.scheduling_paused
-                    && node.session.as_ref().is_some_and(|s| s.routable)
-                    && state.live.get(&node.node.id).is_some_and(|live| {
-                        !live.expired
-                            && live.inspected
-                            && !live.report.reconciling
-                            && live.last_seen.elapsed() < self.0.heartbeat_timeout
-                    }),
+            .map(|node| {
+                node_admission(
+                    node,
+                    state.live.get(&node.node.id),
+                    self.0.heartbeat_timeout,
+                )
             });
         if let Some((paused, local)) = node
             .as_ref()
@@ -145,6 +233,7 @@ mod tests {
     use super::*;
     use adx_core::{Assignment, Resources};
     use pb::coordinator_service_server::CoordinatorService;
+    use serde_json::json;
 
     fn paused_query() -> InstanceQuery {
         InstanceQuery {
@@ -383,5 +472,202 @@ mod tests {
             let percentile = |p: usize| values[(values.len() * p).div_ceil(100) - 1];
             println!("{label}: p50={:?} p95={:?}", percentile(50), percentile(95));
         }
+    }
+    const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn node() -> StoredNode {
+        StoredNode {
+            retirement: None,
+            last_incident_id: None,
+            node: Node {
+                id: "node".into(),
+                capacity: Default::default(),
+                available: false,
+                labels: Default::default(),
+                devices: vec![],
+                runtime_classes: vec!["runsc".into()],
+            },
+            shard_id: 0,
+            address: "127.0.0.1:1".into(),
+            proxy_address: "127.0.0.1:2".into(),
+            session: Some(NodeSession {
+                id: "boot".into(),
+                sequence: 7,
+                routable: true,
+            }),
+            scheduling_paused: false,
+            checkpoint_scopes: Default::default(),
+            checkpoint_gc_fenced: false,
+            upgrade_pause: None,
+        }
+    }
+
+    fn heartbeat(blockers: &[Blocker]) -> LiveNode {
+        LiveNode {
+            expired: false,
+            session: "boot".into(),
+            sequence: 7,
+            last_seen: tokio::time::Instant::now(),
+            inspected: true,
+            report: pb::RegisterNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot".into(),
+                heartbeat_sequence: 7,
+                admission_blockers: blockers.iter().map(|blocker| *blocker as i32).collect(),
+                ..Default::default()
+            },
+            create_channel: Default::default(),
+        }
+    }
+
+    #[test]
+    fn node_admission_reports_concurrent_worker_and_coordinator_blockers() {
+        let mut node = node();
+        node.scheduling_paused = true;
+        let live = heartbeat(&[
+            Blocker::DiskPressure,
+            Blocker::MemoryPressure,
+            Blocker::DiskOvercommit,
+            Blocker::DiskPressure,
+        ]);
+
+        let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert!(response.scheduling_paused);
+        assert!(!response.accepting_allocations);
+        assert_eq!(response.admission_session_id.as_deref(), Some("boot"));
+        assert!(response.admission_heartbeat_age_millis.is_some());
+        let serialized = serde_json::to_value(response).unwrap();
+        assert_eq!(
+            serialized["admission_blockers"],
+            json!([
+                "administrative_pause",
+                "disk_overcommit",
+                "disk_pressure",
+                "memory_pressure"
+            ])
+        );
+    }
+
+    #[test]
+    fn node_admission_distinguishes_upgrade_and_administrator_pauses() {
+        let mut node = node();
+        node.scheduling_paused = true;
+        for (original_paused, expected) in [
+            (false, vec!["upgrading"]),
+            (true, vec!["administrative_pause", "upgrading"]),
+        ] {
+            node.upgrade_pause = Some(crate::storage::UpgradePause {
+                task_id: "upgrade".into(),
+                epoch: 1,
+                original_paused,
+            });
+            // The Coordinator may pause the node before the worker observes the upgrade.
+            for worker_accepting in [true, false] {
+                let mut live = heartbeat(&[]);
+                live.report.accepting_allocations = worker_accepting;
+                if !worker_accepting {
+                    live.report
+                        .admission_blockers
+                        .push(Blocker::Upgrading as i32);
+                }
+                let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+                assert!(response.scheduling_paused);
+                assert!(!response.accepting_allocations);
+                assert_eq!(response.admission_blockers, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn node_admission_reports_unknown_for_old_worker_and_unrecognized_blockers() {
+        let node = node();
+        let mut live = heartbeat(&[]);
+        // An older adxlet reports a refusal and omits the reason list.
+        let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert_eq!(response.admission_blockers, ["unknown"]);
+
+        // A newer adxlet may report a reason code this Coordinator cannot read.
+        // Coordinator-owned reasons cannot come from a worker heartbeat.
+        live.report.admission_blockers = vec![i32::MAX, Blocker::AdministrativePause as i32];
+        let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert!(!response.scheduling_paused);
+        assert_eq!(response.admission_blockers, ["unknown"]);
+    }
+
+    #[test]
+    fn node_admission_keeps_known_reasons_in_oversized_reports() {
+        let live = heartbeat(&[Blocker::MemoryPressure; 64]);
+        let response = node_admission(&node(), Some(&live), HEARTBEAT_TIMEOUT);
+        assert_eq!(response.admission_blockers, ["memory_pressure", "unknown"]);
+    }
+
+    #[test]
+    fn node_admission_ignores_stale_heartbeat_and_replaced_session() {
+        let node = node();
+        let mut live = heartbeat(&[Blocker::DiskPressure]);
+        live.last_seen -= HEARTBEAT_TIMEOUT;
+        let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert_eq!(response.admission_blockers, ["heartbeat_unavailable"]);
+        assert!(response.admission_session_id.is_none());
+        assert!(response.admission_heartbeat_age_millis.is_none());
+
+        let mut live = heartbeat(&[Blocker::DiskPressure]);
+        live.session = "previous-boot".into();
+        live.report.session_id = live.session.clone();
+        let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert_eq!(response.admission_blockers, ["unknown"]);
+        assert!(response.admission_session_id.is_none());
+        assert!(response.admission_heartbeat_age_millis.is_none());
+    }
+
+    #[test]
+    fn node_admission_rejects_accepting_heartbeat_from_earlier_sequence() {
+        let mut node = node();
+        node.node.available = true;
+        let mut live = heartbeat(&[]);
+        live.sequence -= 1;
+        live.report.heartbeat_sequence = live.sequence;
+        live.report.accepting_allocations = true;
+        let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert!(!response.accepting_allocations);
+        assert_eq!(response.admission_blockers, ["unknown"]);
+        assert!(response.admission_session_id.is_none());
+    }
+
+    #[test]
+    fn unpause_requires_an_inspected_routable_session() {
+        let mut node = node();
+        let mut live = heartbeat(&[]);
+        live.report.accepting_allocations = true;
+        assert!(live.confirms_admission(&node, HEARTBEAT_TIMEOUT));
+        live.inspected = false;
+        assert!(!live.confirms_admission(&node, HEARTBEAT_TIMEOUT));
+        live.inspected = true;
+        node.session.as_mut().unwrap().routable = false;
+        assert!(!live.confirms_admission(&node, HEARTBEAT_TIMEOUT));
+    }
+
+    #[test]
+    fn node_admission_preserves_worker_blocker_after_unpause() {
+        let mut node = node();
+        node.node.available = true;
+        let live = heartbeat(&[Blocker::DiskPressure]);
+        let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+        assert!(!response.scheduling_paused);
+        assert!(!response.accepting_allocations);
+        assert_eq!(response.admission_blockers, ["disk_pressure"]);
+        assert_eq!(response.admission_session_id.as_deref(), Some("boot"));
+    }
+
+    #[test]
+    fn node_admission_omits_blockers_while_accepting_allocations() {
+        let mut node = node();
+        node.node.available = true;
+        let mut live = heartbeat(&[]);
+        live.report.accepting_allocations = true;
+        let serialized =
+            serde_json::to_value(node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT)).unwrap();
+        assert_eq!(serialized["accepting_allocations"], true);
+        assert!(serialized.get("admission_blockers").is_none());
     }
 }

@@ -3,6 +3,32 @@ use adx_protocol::control as wire;
 use prost::Message;
 
 #[test]
+fn node_heartbeat_preserves_admission_blockers_and_accepts_legacy_reports() {
+    let legacy = wire::RegisterNodeRequest {
+        node_id: "n".into(),
+        session_id: "session".into(),
+        heartbeat_sequence: 1,
+        ..Default::default()
+    };
+    let decoded = wire::RegisterNodeRequest::decode(legacy.encode_to_vec().as_slice()).unwrap();
+    assert!(!decoded.accepting_allocations);
+    assert!(decoded.admission_blockers.is_empty());
+
+    let report = wire::RegisterNodeRequest {
+        admission_blockers: vec![
+            wire::NodeAdmissionBlocker::MemoryPressure.into(),
+            wire::NodeAdmissionBlocker::DiskOvercommit.into(),
+        ],
+        ..legacy
+    };
+    let decoded = wire::RegisterNodeRequest::decode(report.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.admission_blockers, report.admission_blockers);
+    assert_eq!(decoded.session_id, "session");
+    assert_eq!(decoded.heartbeat_sequence, 1);
+    assert!(!decoded.accepting_allocations);
+}
+
+#[test]
 fn node_reports_preserve_zero_capacity_without_weakening_resource_requests() {
     for (cpu_millis, memory_bytes) in [(0, 1024), (1000, 0), (0, 0)] {
         let report = wire::RegisterNodeRequest {
@@ -172,6 +198,7 @@ fn registration_preserves_inventory_and_labels() {
     let node = Node::try_from(wire::RegisterNodeRequest {
         checkpoint_scopes: vec![],
         pressure: None,
+        admission_blockers: vec![],
         storage_mounts: Default::default(),
         runtime_classes: vec![
             "runsc".into(),

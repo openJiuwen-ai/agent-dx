@@ -451,6 +451,13 @@ async fn scoped_validation_enrolls_and_rebinds_verified_workers_without_fencing_
         String::new(),
     )
     .await;
+    first.manager.set_sandboxd_healthy(false).unwrap();
+    report(&mut first, &rig.address, period).await.unwrap();
+    assert!(!first.report.accepting_allocations);
+    assert!(first
+        .report
+        .admission_blockers
+        .contains(&(pb::NodeAdmissionBlocker::SandboxdUnhealthy as i32)));
     for action in [&binding, &other] {
         let permit = post_upgrade(address, "tasks/group/quiesce", action.clone()).await;
         assert_eq!(permit["strict_empty"], true);
@@ -458,8 +465,22 @@ async fn scoped_validation_enrolls_and_rebinds_verified_workers_without_fencing_
         verify["permit_id"] = permit["permit_id"].clone();
         post_upgrade(address, "tasks/group/verify-node", verify).await;
     }
-    // A heartbeat publishes the reopened execution gate to the management API.
+    let snapshot = rig.session.snapshot().await.unwrap();
+    let verified = &snapshot.nodes["c"];
+    let session = verified.session.as_ref().unwrap();
+    assert_eq!(session.id, first.report.session_id);
+    assert_eq!(session.sequence, first.report.heartbeat_sequence);
+    assert!(verified.upgrade_pause.is_none());
+    assert!(!verified.scheduling_paused);
+    assert!(!verified.node.available);
+
+    first.manager.set_sandboxd_healthy(true).unwrap();
     report(&mut first, &rig.address, period).await.unwrap();
+    assert!(
+        rig.session.snapshot().await.unwrap().nodes["c"]
+            .node
+            .available
+    );
     let admission = "/instance-manager/query-tenant-instances?node_id=c";
     let page = upgrade_request(address, "GET", admission, String::new()).await;
     assert_eq!(page["node"]["scheduling_paused"], false);
@@ -1249,6 +1270,14 @@ async fn abort_rebinds_late_original(restart_after_verify: bool) {
     let finalize = json!({"task_id": "planned-migration", "epoch": 1, "operation_id": "finalize",
         "stage": "finalize", "template_restored": true});
     if restart_after_verify {
+        // The release clears the task pause. New placements still rely on a
+        // heartbeat confirming admission from this session after release.
+        let snapshot = rig.session.snapshot().await.unwrap();
+        assert!(!snapshot.nodes["c"].scheduling_paused);
+        assert!(!snapshot.nodes["c"].node.available);
+        report(&mut replacement, &rig.address, period)
+            .await
+            .unwrap();
         let verified_session = replacement.report.session_id.clone();
         let (assignment, mut coordinator) =
             create_paused_on_late_original(&rig, &replacement).await;

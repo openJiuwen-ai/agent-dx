@@ -86,7 +86,8 @@ impl Fixture {
     }
 
     async fn wait_for_cursor(&self, cursor: Option<(u64, u64)>) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // This also waits for a complete 100k-record directory on CI hosts.
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if self.clients.environments.read().await.unwrap().cursor() == cursor
                     && (cursor.is_none() || self.clients.ready())
@@ -169,4 +170,66 @@ async fn oversized_initial_snapshot_recovers_with_a_smaller_snapshot() {
 #[tokio::test]
 async fn oversized_frame_after_sync_recovers_without_restarting_clients() {
     recover_after_oversized_subscription(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_100k_grpc_startup_and_reconnect_wait_for_end() {
+    let mut fixture = Fixture::new().await;
+    let frames = tokio::task::spawn_blocking(|| {
+        adx_protocol::directory::split(environment_watch::receive_tests::large_frame()).unwrap()
+    })
+    .await
+    .unwrap();
+    for round in 0..2 {
+        let sender = fixture.subscription().await;
+        for frame in &frames[..frames.len() - 1] {
+            sender.send(Ok(frame.clone())).await.unwrap();
+        }
+        assert_eq!(
+            fixture.clients.environments.read().await.unwrap().cursor(),
+            None
+        );
+        assert_eq!(fixture.clients.ready(), round > 0);
+        sender
+            .send(Ok(frames.last().unwrap().clone()))
+            .await
+            .unwrap();
+        fixture.wait_for_cursor(Some((7, 1))).await;
+        assert!(fixture
+            .clients
+            .environments
+            .read()
+            .await
+            .unwrap()
+            .get_shared("env-99999")
+            .is_ok());
+        sender
+            .send(Ok(pb::EnvironmentDirectoryFrame {
+                epoch: 7,
+                base_revision: 1,
+                revision: 2,
+                deleted: vec!["env-0".into()],
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        fixture.wait_for_cursor(Some((7, 2))).await;
+        assert_eq!(
+            fixture
+                .clients
+                .environments
+                .read()
+                .await
+                .unwrap()
+                .get_shared("env-0")
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        sender
+            .send(Err(Status::out_of_range("history lost")))
+            .await
+            .unwrap();
+        fixture.wait_for_cursor(None).await;
+    }
 }

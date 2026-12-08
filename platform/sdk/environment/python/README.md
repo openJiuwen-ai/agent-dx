@@ -44,6 +44,42 @@ On sandboxd, a custom OCI image supplies its own `PATH`. Pass
 `env={"PATH": "/opt/tools/bin:/usr/bin:/bin"}` when creating an Environment to
 set the request's `PATH` explicitly.
 
+## Read-only control queries and retries
+
+Control-plane GET queries for Environment details, resource capacity, capabilities,
+Volumes and Snapshots retry transient connection/read/write failures and HTTP
+429/502/503/504. A response with `retry="never"` or `outcome="terminal"` stops
+immediately; other HTTP errors, including authentication and not-found errors,
+are not retried. Mutations, command execution and file streams keep their own
+existing retry policies.
+
+Reads allow at most **12 attempts** within a **10-second retry window**, shortened
+by a smaller caller timeout. Attempts and sleeps share the same monotonic budget;
+each HTTPX network phase receives the remaining time as its timeout. This is a
+retry budget, not a hard wall-clock cancellation of a blocking HTTP request.
+Backoff starts at 0.1–0.2 seconds, doubles to a maximum of 1–2 seconds, and uses
+random jitter. Numeric and HTTP-date `Retry-After` values are respected; if the
+requested delay cannot fit the remaining budget, the current error is returned
+without another attempt. Exhausted HTTP retries preserve the final status,
+request ID, retry/outcome fields and `first_error`; exhausted transport errors
+retain their original HTTPX exception type.
+
+`Environment.list()` reads one directory page through the same retry policy:
+
+```python
+items, token = Environment.list(page_size=100, timeout=10)
+while token:
+    next_items, token = Environment.list(page_size=100, page_token=token, timeout=10)
+    items.extend(next_items)
+```
+
+The result is `(list[EnvironmentInfo], next_page_token)`. `page_size` is 1–1000;
+pass `connection=ConnectionConfig(...)` for an explicit endpoint. Retries preserve
+the page cursor. Each page has its own budget; pagination is not a transaction
+across directory revisions. During Coordinator reconnect, a 503 for an invalid
+local directory can be retried until a complete snapshot is available. A lasting
+outage still surfaces as an error; successful retries increase end-to-end latency.
+
 ## OOM diagnostics
 
 Command results and background-command info preserve `exit_signal`, such as
@@ -593,6 +629,62 @@ passing `None` clears it. Adxlet reserves the EXECD control port and declared
 published ports with the highest rule priority so a user default-deny policy
 cannot cut the control route. User priorities must be in `1..UINT32_MAX-1`.
 Enforcement is provided by sandboxd's network policy implementation.
+
+To configure concurrent reverse-tunnel requests, pass `tunnel_max_inflight=32`
+with `upstream=` when creating an Environment. The default is 32; the supported
+range is 1–64. The server must advertise `tunnel-concurrency-v1` and confirm the
+requested setting. The SDK uses that value for its upstream HTTP connection
+pool as well as tunnel admission. Streaming LLM responses hold their slot until
+completion or cancellation; requests beyond the negotiated limit receive 429.
+
+```python
+with Environment(
+    image="your-image:latest",
+    upstream="http://127.0.0.1:9000",
+    tunnel_max_inflight=32,
+    connection=connection,
+) as env:
+    # All subagents in this environment use the same reverse-tunnel proxy.
+    print(env.get_tunnel_url())
+```
+
+The limit is fixed at creation. Snapshot restores inherit the saved setting;
+passing `tunnel_max_inflight` with `snapshot_id` is rejected. Reusing a named
+Environment returns the existing setting; explicitly requesting a different
+value raises an error without deleting the existing Environment. When omitted,
+the SDK adopts the server-confirmed value, or 32 on an older server.
+An existing Environment with a persisted limit of 16 keeps that limit. An older
+peer advertising 16 still negotiates 16 with the updated default-32 client.
+Standalone `TunnelClient(max_inflight=32)` applies the same range; if omitted,
+`ADX_TUNNEL_MAX_INFLIGHT` configures that client process, defaulting to 32.
+Standalone Execd accepts the same startup environment variable and rejects
+invalid values. Managed Environments use the persisted creation option.
+The two peers negotiate their smaller limit. This per-environment bound does
+not establish the total capacity of a shared SDK host or upstream LLM service.
+
+Tunnel recovery and upstream HTTP pooling run in the Python SDK. Deploy the
+updated SDK on the host that owns `TunnelClient` to receive these fixes; updating
+Execd alone does not repair an older client's recovery behavior. Existing
+Environment calls can omit the new option. Explicit concurrency configuration
+requires a supporting server, and values above 64 are rejected.
+
+**Upgrading standalone tunnels:** earlier versions accepted
+`ADX_TUNNEL_MAX_INFLIGHT` values up to 1024 and capped larger values. Standalone
+Execd also fell back to the default for malformed or non-positive values;
+the Python client already rejected those values. The supported range is now
+strictly 1–64: invalid values fail `TunnelClient` initialization or Execd
+startup. Before upgrading, check this
+variable on both the SDK host and the standalone Execd process. Set it to an
+integer from 1 through 64, or remove it to use the default of 32. For example,
+replace an old value of 128 with 64 on both peers; changing only one peer does
+not make the other peer's invalid configuration valid. Existing persisted
+Environment limits of 16 remain unchanged. Standalone Execd also exits with
+a nonzero status if either tunnel listener port is already occupied.
+
+During reconnection, each response replays its unacknowledged data in its own
+task while the receive loop continues processing window updates and heartbeats.
+Credits are renewed for the new connection. Failed upstream responses release
+their retained response state. These changes use the existing tunnel protocol.
 
 To set the HTTP wait for a fresh Environment and its SDK-side TunnelClient,
 pass `tunnel_http_timeout_seconds=3600` together with `upstream=` when creating

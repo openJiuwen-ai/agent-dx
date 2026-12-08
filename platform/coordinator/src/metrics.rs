@@ -347,12 +347,12 @@ fn format_memory_metrics(observed: MemoryObservation<'_>) -> String {
             ("current_environments", "Current protobuf Environment records in the publication view.", publication.current_environments),
             ("current_routes", "Current route records in the publication view.", publication.current_routes),
             ("environment_history_encoded_bytes", "Cached protocol encoded size; not allocated heap bytes or process RSS.", publication.environment_history.retained_encoded_bytes),
-            ("environment_history_frames", "Frames retained in shared Environment history.", publication.environment_history.retained_frames),
+            ("environment_history_frames", "Logical batches retained in shared Environment history.", publication.environment_history.retained_frames),
             ("environment_history_updates", "Upserts and deletions retained in shared Environment history.", publication.environment_history.retained_updates),
-            ("environment_history_encoded_bytes_budget", "Shared Environment history encoded-byte budget; an oversized singleton may exceed this budget up to the frame limit.", publication.environment_history.encoded_bytes_budget),
+            ("environment_history_encoded_bytes_budget", "Shared Environment history encoded-byte budget; one complete logical batch may exceed it.", publication.environment_history.encoded_bytes_budget),
             ("environment_history_frames_budget", "Shared Environment history frame-count budget.", publication.environment_history.frames_budget),
             ("environment_history_updates_budget", "Shared Environment history update-count budget; an oversized singleton may exceed this budget.", publication.environment_history.updates_budget),
-            ("environment_frame_encoded_bytes_limit", "Hard protocol encoded size limit for one Environment frame; not a heap limit.", publication.environment_history.frame_encoded_bytes_limit),
+            ("environment_frame_encoded_bytes_limit", "Hard protocol encoded size limit for one wire frame, not a logical batch or heap limit.", publication.environment_history.frame_encoded_bytes_limit),
             ("route_broadcast_frames", "Frames retained by shared route broadcast only; excludes subscriber queues and transport buffers.", publication.route_broadcast_frames),
         ] { gauge(&mut text, &format!("adx_coordinator_memory_publication_{name}"), help, value); }
         if let Some(value) = publication.route_broadcast_encoded_bytes {

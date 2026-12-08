@@ -625,3 +625,7 @@ fn scoped_count<K: Ord, V>(
             .count(),
     )
 }
+
+#[cfg(test)]
+#[path = "upgrade_heartbeat_tests.rs"]
+mod heartbeat_tests;

@@ -1,5 +1,8 @@
 //! Node-local admission and serial Environment lifecycle ownership.
 
+#[cfg(test)]
+extern crate self as adxlet;
+
 pub mod activity;
 pub mod admin;
 pub mod checkpoint;
@@ -32,6 +35,7 @@ use adx_core::{
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, ResourceLedger,
     Resources, Result,
 };
+use adx_protocol::control::NodeAdmissionBlocker;
 use async_trait::async_trait;
 pub use controller::EnvironmentHandle;
 use std::collections::BTreeMap;
@@ -488,18 +492,43 @@ pub(crate) struct Admission {
     devices_valid_until: Option<Instant>,
     valid_until: Option<Instant>,
     maintenance: bool,
-    pressure: bool,
+    pressure_blockers: [Option<NodeAdmissionBlocker>; 2],
     sandboxd_healthy: bool,
     runtime_classes: Option<std::collections::BTreeSet<String>>,
 }
 
 impl Admission {
+    fn allocation_blockers(&self) -> impl Iterator<Item = NodeAdmissionBlocker> {
+        use NodeAdmissionBlocker as Blocker;
+
+        let used = self.ledger.used();
+        let capacity = self.ledger.capacity();
+        [
+            self.maintenance.then_some(Blocker::Maintenance),
+            self.pressure_blockers[0],
+            self.pressure_blockers[1],
+            (!self.sandboxd_healthy).then_some(Blocker::SandboxdUnhealthy),
+            (used.cpu_millis > capacity.cpu_millis).then_some(Blocker::CpuOvercommit),
+            (used.memory_bytes > capacity.memory_bytes).then_some(Blocker::MemoryOvercommit),
+            (used.disk_bytes > capacity.disk_bytes).then_some(Blocker::DiskOvercommit),
+            self.runtime_classes
+                .as_ref()
+                .is_some_and(|classes| classes.is_empty())
+                .then_some(Blocker::RuntimeUnavailable),
+            self.valid_until
+                .is_none()
+                .then_some(Blocker::ResourceObservationMissing),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     fn check_runtime(&self, runtime_class: &str) -> Result<()> {
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Unavailable("node is stopping".into()));
         }
         if self.maintenance
-            || self.pressure
+            || self.pressure_blockers.iter().any(Option::is_some)
             || !self.sandboxd_healthy
             || self
                 .runtime_classes
@@ -664,7 +693,7 @@ impl Adxlet {
                     devices_valid_until: None,
                     valid_until: None,
                     maintenance: false,
-                    pressure: false,
+                    pressure_blockers: [None; 2],
                     sandboxd_healthy: true,
                     runtime_classes: None,
                 })),
@@ -897,11 +926,29 @@ impl Adxlet {
     /// written unconditionally so it always shows the present, and the
     /// payload-free signal rings only when either resource level is high.
     pub fn set_pressure_state(&self, update: &resources::PressureUpdate) {
+        use resources::PressureLevel;
+        use NodeAdmissionBlocker as Blocker;
+
+        let memory_high =
+            update.state.memory.enabled && update.state.memory.level == PressureLevel::High;
+        let disk_high = update.state.disk.enabled && update.state.disk.level == PressureLevel::High;
+        let blockers = if update.accepting {
+            // Failed observations can retain an old HIGH level while reopening the gate.
+            [None; 2]
+        } else if memory_high || disk_high {
+            [
+                memory_high.then_some(Blocker::MemoryPressure),
+                disk_high.then_some(Blocker::DiskPressure),
+            ]
+        } else {
+            // A closed gate waits for all enabled resources to reach low water.
+            [Some(Blocker::PressureRecovery), None]
+        };
         self.services
             .admission
             .lock()
             .expect("shared state lock poisoned")
-            .pressure = !update.accepting;
+            .pressure_blockers = blockers;
         *self
             .services
             .pressure
@@ -935,30 +982,51 @@ impl Adxlet {
     }
 
     pub fn accepting_allocations(&self) -> bool {
-        !self.authority_pending() && self.locally_accepting_allocations()
+        self.node_allocation_blocker().is_none()
+            && self
+                .services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned")
+                .allocation_blockers()
+                .next()
+                .is_none()
     }
 
-    fn locally_accepting_allocations(&self) -> bool {
-        if self.is_stopping()
-            || !self.services.upgrade.accepting_allocations()
-            || !self.lifecycle_ready.try_read().is_ok_and(|ready| *ready)
-        {
-            return false;
+    fn node_allocation_blocker(&self) -> Option<NodeAdmissionBlocker> {
+        use NodeAdmissionBlocker as Blocker;
+
+        if self.authority_pending() {
+            Some(Blocker::Reconciling)
+        } else if self.is_stopping() {
+            Some(Blocker::Stopping)
+        } else if !self.services.upgrade.accepting_allocations() {
+            Some(Blocker::Upgrading)
+        } else if !self.lifecycle_ready.try_read().is_ok_and(|ready| *ready) {
+            Some(Blocker::NodeNotReady)
+        } else {
+            None
         }
-        let admission = self
-            .services
-            .admission
-            .lock()
-            .expect("shared state lock poisoned");
-        !admission.maintenance
-            && !admission.pressure
-            && admission.sandboxd_healthy
-            && admission.ledger.used().fits(&admission.ledger.capacity())
-            && admission
-                .runtime_classes
-                .as_ref()
-                .is_none_or(|classes| !classes.is_empty())
-            && admission.valid_until.is_some()
+    }
+
+    fn allocation_blockers(&self) -> Vec<i32> {
+        let mut blockers = Vec::new();
+        let admission = if let Some(blocker) = self.node_allocation_blocker() {
+            blockers.push(i32::from(blocker));
+            // Admission is already closed. Include current resource reasons
+            // only if the ledger can be sampled without delaying the heartbeat.
+            let Ok(admission) = self.services.admission.try_lock() else {
+                return blockers;
+            };
+            admission
+        } else {
+            self.services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned")
+        };
+        blockers.extend(admission.allocation_blockers().map(i32::from));
+        blockers
     }
 
     pub fn used(&self) -> Resources {

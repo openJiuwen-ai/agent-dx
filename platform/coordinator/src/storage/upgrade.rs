@@ -455,7 +455,8 @@ impl Session {
             node.scheduling_paused =
                 retiring || original_pause(&stored, &task.task_id, task.epoch)?;
             node.upgrade_pause = None;
-            node.node.available = !node.scheduling_paused;
+            // Releasing a task pause does not prove that the worker accepts allocations.
+            node.node.available = false;
             header.advance()?;
             let mut cmd = redis::cmd("EVAL");
             cmd.arg(

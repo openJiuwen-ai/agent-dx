@@ -104,8 +104,52 @@ components:
           required: [node_id, scheduling_paused, accepting_allocations]
           properties:
             node_id: {type: string}
-            scheduling_paused: {type: boolean}
+            scheduling_paused:
+              type: boolean
+              description: True when paused by the operator, an upgrade task, or both.
             accepting_allocations: {type: boolean}
+            admission_blockers:
+              description: >-
+                Effective known blockers on a rejecting node, omitted while accepting.
+                An upgrade-owned pause contributes upgrading; an independent operator
+                pause contributes administrative_pause. Multiple blockers can apply.
+                Unknown marks a refusal the current
+                Coordinator cannot fully attribute. Worker blockers require a fresh
+                heartbeat matching the registered session and sequence.
+              type: array
+              minItems: 1
+              uniqueItems: true
+              items:
+                type: string
+                enum:
+                  - unknown
+                  - disk_pressure
+                  - memory_pressure
+                  - disk_overcommit
+                  - memory_overcommit
+                  - cpu_overcommit
+                  - pressure_recovery
+                  - maintenance
+                  - sandboxd_unhealthy
+                  - node_not_ready
+                  - upgrading
+                  - reconciling
+                  - draining
+                  - stopping
+                  - runtime_unavailable
+                  - resource_observation_missing
+                  - administrative_pause
+                  - session_unroutable
+                  - heartbeat_unavailable
+                  - inspection_pending
+            admission_session_id:
+              type: string
+              minLength: 1
+              description: Session of the fresh matching heartbeat, omitted when unavailable.
+            admission_heartbeat_age_millis:
+              type: integer
+              minimum: 0
+              description: Age since the Coordinator received the matching heartbeat, omitted when unavailable.
     EnvironmentView:
       type: object
       required: [instanceID, tenant_id, node_id, generation, revision, status, resources_held, invalidated, restart_pending, resume_pending, recovery_pending]
