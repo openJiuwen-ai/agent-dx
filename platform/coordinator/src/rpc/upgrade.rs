@@ -1705,16 +1705,17 @@ impl CoordinatorRpc {
             // Registration also holds this state lock. Do not release a pause
             // acquired by a successor after the previous adxlet acknowledged.
             let node = state.nodes.get(id).ok_or(Error::Conflict)?;
-            let session = node
+            if node
                 .session
                 .as_ref()
-                .filter(|session| &session.id == expected)
-                .ok_or(Error::Conflict)?;
-            session.routable
-                && state
-                    .live
-                    .get(id)
-                    .is_some_and(|live| live.confirms_admission(node, self.0.heartbeat_timeout))
+                .is_none_or(|session| &session.id != expected)
+            {
+                return Err(Error::Conflict);
+            }
+            state
+                .live
+                .get(id)
+                .is_some_and(|live| live.confirms_admission(node, self.0.heartbeat_timeout))
         };
         let node = state
             .session

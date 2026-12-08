@@ -191,18 +191,22 @@ includes pending recovery reservations; `status` alone does not determine
 capacity release. The response excludes execution environment variables and
 checkpoint credentials.
 
-With `node_id`, `node` reports the persisted administrative flag and effective
-admission based on the recorded capacity admission, session, live heartbeat and
-reconciliation state. For rejecting nodes, `admission_blockers` describes
+With `node_id`, `node.scheduling_paused` includes both operator and upgrade-task
+pauses. `administrative_pause` identifies an operator pause; `upgrading` can
+come from the persisted task pause or the worker. Both reasons can apply.
+The node reports effective admission using recorded capacity admission, the
+registered session, the live heartbeat, and reconciliation state. For rejecting nodes, `admission_blockers` describes
 the decision. For example, `disk_pressure` and `memory_pressure` come from
 the worker's pressure gate, and `disk_overcommit` is a separate capacity
-check. Multiple blockers can apply. A worker blocker is included only when
-the heartbeat is fresh and matches the registered session and sequence.
+check. During reconciliation, the worker reports the reconciliation gate and
+skips sampling other admission gates that require locks. A worker blocker is
+included only when the heartbeat is fresh and matches the registered session
+and sequence.
 `admission_session_id` and `admission_heartbeat_age_millis` identify that
 heartbeat when available. A refusal without a known cause includes
 `unknown`, for example when an older worker omits its blocker list.
-Releasing an upgrade pause restores admission only with a fresh, matching
-heartbeat that confirms the worker accepts allocations. A worker still
+Releasing an operator or upgrade pause restores admission only with a fresh,
+matching heartbeat that confirms the worker accepts allocations. A worker still
 reporting a blocker stays unavailable until it reports recovery.
 
 Without a node filter, `node` is omitted. Use the Environment ownership

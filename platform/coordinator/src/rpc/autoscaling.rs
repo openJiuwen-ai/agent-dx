@@ -3,6 +3,9 @@ use super::*;
 use crate::autoscaling::{InstancePage, InstanceQuery, InstanceView, NodeAdmission};
 use pb::NodeAdmissionBlocker as Blocker;
 
+// Bound diagnostic work per query independently of protobuf enum numbering.
+const MAX_REPORTED_ADMISSION_BLOCKERS: usize = 32;
+
 fn node_admission(
     node: &StoredNode,
     live: Option<&LiveNode>,
@@ -25,7 +28,12 @@ fn node_admission(
         && matching_live.is_some_and(|(live, _)| live.reports_accepting());
     let mut blockers = Vec::new();
     if !accepting_allocations {
-        if node.scheduling_paused {
+        if let Some(pause) = &node.upgrade_pause {
+            blockers.push(Blocker::Upgrading);
+            if pause.original_paused {
+                blockers.push(Blocker::AdministrativePause);
+            }
+        } else if node.scheduling_paused {
             blockers.push(Blocker::AdministrativePause);
         }
         if !routable {
@@ -41,24 +49,21 @@ fn node_admission(
                 }
                 if !live.report.accepting_allocations {
                     let reported = &live.report.admission_blockers;
-                    if reported.is_empty()
-                        || reported.len() > Blocker::InspectionPending as usize + 1
-                    {
+                    if reported.is_empty() || reported.len() > MAX_REPORTED_ADMISSION_BLOCKERS {
                         blockers.push(Blocker::Unknown);
-                    } else {
-                        blockers.extend(reported.iter().map(|&value| {
-                            match Blocker::try_from(value) {
-                                // Worker reports cannot set Coordinator-owned reasons.
-                                Ok(
-                                    Blocker::AdministrativePause
-                                    | Blocker::SessionUnroutable
-                                    | Blocker::HeartbeatUnavailable
-                                    | Blocker::InspectionPending,
-                                )
-                                | Err(_) => Blocker::Unknown,
-                                Ok(blocker) => blocker,
-                            }
-                        }));
+                    }
+                    for &value in reported.iter().take(MAX_REPORTED_ADMISSION_BLOCKERS) {
+                        blockers.push(match Blocker::try_from(value) {
+                            // Worker reports cannot set Coordinator-owned reasons.
+                            Ok(
+                                Blocker::AdministrativePause
+                                | Blocker::SessionUnroutable
+                                | Blocker::HeartbeatUnavailable
+                                | Blocker::InspectionPending,
+                            )
+                            | Err(_) => Blocker::Unknown,
+                            Ok(blocker) => blocker,
+                        });
                     }
                 }
             }
@@ -544,6 +549,36 @@ mod tests {
     }
 
     #[test]
+    fn node_admission_distinguishes_upgrade_and_administrator_pauses() {
+        let mut node = node();
+        node.scheduling_paused = true;
+        for (original_paused, expected) in [
+            (false, vec!["upgrading"]),
+            (true, vec!["administrative_pause", "upgrading"]),
+        ] {
+            node.upgrade_pause = Some(crate::storage::UpgradePause {
+                task_id: "upgrade".into(),
+                epoch: 1,
+                original_paused,
+            });
+            // The Coordinator may pause the node before the worker observes the upgrade.
+            for worker_accepting in [true, false] {
+                let mut live = heartbeat(&[]);
+                live.report.accepting_allocations = worker_accepting;
+                if !worker_accepting {
+                    live.report
+                        .admission_blockers
+                        .push(Blocker::Upgrading as i32);
+                }
+                let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
+                assert!(response.scheduling_paused);
+                assert!(!response.accepting_allocations);
+                assert_eq!(response.admission_blockers, expected);
+            }
+        }
+    }
+
+    #[test]
     fn node_admission_reports_unknown_for_old_worker_and_unrecognized_blockers() {
         let node = node();
         let mut live = heartbeat(&[]);
@@ -557,6 +592,13 @@ mod tests {
         let response = node_admission(&node, Some(&live), HEARTBEAT_TIMEOUT);
         assert!(!response.scheduling_paused);
         assert_eq!(response.admission_blockers, ["unknown"]);
+    }
+
+    #[test]
+    fn node_admission_keeps_known_reasons_in_oversized_reports() {
+        let live = heartbeat(&[Blocker::MemoryPressure; 64]);
+        let response = node_admission(&node(), Some(&live), HEARTBEAT_TIMEOUT);
+        assert_eq!(response.admission_blockers, ["memory_pressure", "unknown"]);
     }
 
     #[test]
@@ -590,6 +632,19 @@ mod tests {
         assert!(!response.accepting_allocations);
         assert_eq!(response.admission_blockers, ["unknown"]);
         assert!(response.admission_session_id.is_none());
+    }
+
+    #[test]
+    fn unpause_requires_an_inspected_routable_session() {
+        let mut node = node();
+        let mut live = heartbeat(&[]);
+        live.report.accepting_allocations = true;
+        assert!(live.confirms_admission(&node, HEARTBEAT_TIMEOUT));
+        live.inspected = false;
+        assert!(!live.confirms_admission(&node, HEARTBEAT_TIMEOUT));
+        live.inspected = true;
+        node.session.as_mut().unwrap().routable = false;
+        assert!(!live.confirms_admission(&node, HEARTBEAT_TIMEOUT));
     }
 
     #[test]

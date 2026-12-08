@@ -467,11 +467,12 @@ async fn recovery_heartbeats_refresh_pressure_after_the_cycle_started() {
         fixture.cycle(&node).await.unwrap();
         let reports = reports.lock().unwrap();
         assert!(reports.first().unwrap().pressure.is_none());
-        assert!(reports
-            .first()
-            .unwrap()
-            .admission_blockers
-            .contains(&(NodeAdmissionBlocker::Reconciling as i32)));
+        for report in reports.iter().filter(|report| report.reconciling) {
+            assert_eq!(
+                report.admission_blockers,
+                [NodeAdmissionBlocker::Reconciling as i32]
+            );
+        }
         assert!(reports
             .iter()
             .any(|report| report.reconciling && report.pressure.is_some()));

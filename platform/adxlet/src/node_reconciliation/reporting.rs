@@ -31,10 +31,13 @@ fn observe_admission(
 ) {
     use pb::NodeAdmissionBlocker as Blocker;
 
-    let mut blockers = manager.allocation_blockers();
-    if registration.reconciling && !blockers.contains(&(Blocker::Reconciling as i32)) {
-        blockers.push(Blocker::Reconciling as i32);
-    }
+    // Recovery already closes admission. Keep its heartbeats independent of
+    // the locks used to restore reservations and persist upgrade state.
+    let mut blockers = if registration.reconciling || manager.authority_pending() {
+        vec![Blocker::Reconciling as i32]
+    } else {
+        manager.allocation_blockers()
+    };
     if check_drain && manager.is_draining() {
         blockers.push(Blocker::Draining as i32);
     }

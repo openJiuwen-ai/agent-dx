@@ -115,7 +115,10 @@ impl LiveNode {
     }
 
     fn confirms_admission(&self, node: &StoredNode, timeout: Duration) -> bool {
-        self.matches_registration(node)
+        node.session
+            .as_ref()
+            .is_some_and(|session| session.routable)
+            && self.matches_registration(node)
             && self.fresh_heartbeat_age(timeout).is_some()
             && self.reports_accepting()
     }
@@ -2323,8 +2326,8 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         let locally_accepting = state
             .live
             .get(&r.node_id)
-            .filter(|live| !live.expired && live.last_seen.elapsed() < self.0.heartbeat_timeout)
-            .is_some_and(|live| live.report.accepting_allocations && !live.report.reconciling);
+            .zip(state.nodes.get(&r.node_id))
+            .is_some_and(|(live, node)| live.confirms_admission(node, self.0.heartbeat_timeout));
         let saved = state
             .session
             .set_node_scheduling(
