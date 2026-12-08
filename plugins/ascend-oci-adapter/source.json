@@ -1,0 +1,24 @@
+{
+  "repository": "https://github.com/openYuanrong-mirror/ascend-oci-adapter.git",
+  "revision": "17781f119d438fef019af606c17b811affc55700",
+  "source_paths": [
+    "cmd/ascend-oci-adapter",
+    "scripts/build-release.sh",
+    "Makefile",
+    "README.md",
+    "LICENSE"
+  ],
+  "mindcluster": {
+    "repository": "https://gitcode.com/Ascend/mind-cluster.git",
+    "tag": "v26.2.0.beta.1",
+    "revision": "2bd0a6e86d3c37925d3c000b0ff1ae59e8989456",
+    "path": "third_party/mind-cluster",
+    "upstream_repository": "https://github.com/Ascend/mind-cluster.git"
+  },
+  "local_changes": [
+    "Use the monorepo MindCluster submodule path.",
+    "Write build and release outputs under the monorepo out directory.",
+    "Expose native checks through ADX Makefile and the dedicated Buildkite plugin packaging job; retain the standalone CLI and schema 1.",
+    "Fetch the same pinned MindCluster commit from the Ascend GitCode mirror; skip optional dependency checkout unless explicitly requested."
+  ]
+}
