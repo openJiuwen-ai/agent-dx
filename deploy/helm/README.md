@@ -25,6 +25,10 @@ The Node runtime uses `images.node` or its `images.adx-node` override. Helm rend
 
 To add the Agent recipe (`adx-activator` and `adx-run-ingress`), install [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml) as a separate release using the same namespace.
 
+## Node checkpoint recovery
+
+For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. adxlet uses that binary and the configured EROFS payload to publish recovery compatibility information. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints. The chart passes both fields to adxlet when configured.
+
 ## Sandbox ACL and Node Pod egress
 
 `sandbox_network.enabled` controls the sandboxd ACL. The optional `sandbox_network.pod_egress_policy_enabled` controls whether the Core Chart renders `adx-node-control-egress` and `adx-node-public-egress`. If omitted, it follows `sandbox_network.enabled`.

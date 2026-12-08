@@ -132,7 +132,21 @@ class CoreHelmChartTests(unittest.TestCase):
         deployment = json.loads(files["deployment.yaml"])
         self.assertEqual(deployment["redis_url"], "${ADX_NODE_REDIS_URL}")
         self.assertEqual(deployment["services"][0]["config"]["node_id"], "${POD_NAME}")
+        self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
+        self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
         self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
+
+    def test_node_renders_checkpoint_recovery_settings(self):
+        core = _by_kind_name(_render_core(extra=[
+            "node.checkpoint_runtime_binaries.runsc=/opt/adx/backend/runsc",
+            "node.max_concurrent_checkpoints=4",
+        ]))
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
+        deployment = json.loads(core[("ConfigMap", bootstrap)]["data"]["deployment.yaml"])
+        node_config = deployment["services"][0]["config"]
+        self.assertEqual(node_config["checkpoint_runtime_binaries"], {"runsc": "/opt/adx/backend/runsc"})
+        self.assertEqual(node_config["max_concurrent_checkpoints"], 4)
 
     def test_node_workload_is_independent_of_control_image_updates(self):
         original = _by_kind_name(_render_core())

@@ -124,6 +124,20 @@
               "type": "boolean"
             }
           }
+        },
+        "checkpoint_runtime_binaries": {
+          "type": "object",
+          "properties": {
+            "runsc": {
+              "type": "string",
+              "pattern": "^/.+"
+            }
+          },
+          "additionalProperties": false
+        },
+        "max_concurrent_checkpoints": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
