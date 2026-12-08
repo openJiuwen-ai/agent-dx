@@ -882,4 +882,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "environment_receive_tests.rs"]
-mod receive_tests;
+pub(super) mod receive_tests;

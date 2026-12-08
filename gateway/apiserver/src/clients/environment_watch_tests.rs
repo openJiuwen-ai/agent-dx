@@ -256,7 +256,7 @@ fn decoder_size_failure_is_terminal_but_history_gap_keeps_its_code() {
     );
 }
 
-fn entry(id: &str, tenant: &str) -> pb::PublishedEnvironment {
+pub(super) fn entry(id: &str, tenant: &str) -> pb::PublishedEnvironment {
     pb::PublishedEnvironment {
         record: Some(pb::EnvironmentRecord {
             spec: Some(pb::EnvironmentSpec {

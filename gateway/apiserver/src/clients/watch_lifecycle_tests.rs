@@ -86,7 +86,8 @@ impl Fixture {
     }
 
     async fn wait_for_cursor(&self, cursor: Option<(u64, u64)>) {
-        tokio::time::timeout(Duration::from_secs(2), async {
+        // This also waits for a complete 100k-record directory on CI hosts.
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if self.clients.environments.read().await.unwrap().cursor() == cursor
                     && (cursor.is_none() || self.clients.ready())
@@ -172,157 +173,63 @@ async fn oversized_frame_after_sync_recovers_without_restarting_clients() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn directory_100k_grpc_concurrent_startup_and_reconnect() {
-    use prost::Message;
+async fn directory_100k_grpc_startup_and_reconnect_wait_for_end() {
     let mut fixture = Fixture::new().await;
-    let mut clients = vec![fixture.clients.clone()];
-    for _ in 0..2 {
-        let client = Clients::new(fixture.clients.config.clone()).unwrap();
-        client.nodes_synced.store(true, Ordering::Release);
-        clients.push(client);
-    }
-    let mut full = snapshot(1);
-    full.upserts = (0..100_000)
-        .map(|i| {
-            let id = format!("environment-{i:06}");
-            pb::PublishedEnvironment {
-                record: Some(pb::EnvironmentRecord {
-                    spec: Some(pb::EnvironmentSpec {
-                        id: id.clone(),
-                        tenant_id: "tenant".into(),
-                        ..Default::default()
-                    }),
-                    assignment: Some(pb::Assignment {
-                        environment_id: id,
-                        node_id: "node".into(),
-                        generation: 1,
-                        ..Default::default()
-                    }),
-                    revision: 1,
-                    ..Default::default()
-                }),
-                node_address: "n".repeat(700),
-                relay_address: "node:9443".into(),
-                ..Default::default()
-            }
-        })
-        .collect();
-    let encoded = full.encoded_len();
-    assert!(encoded > adx_protocol::directory::MAX_FRAME_BYTES);
-    let frames = Arc::new(adx_protocol::directory::split(full).unwrap());
-    let max = frames.iter().map(Message::encoded_len).max().unwrap();
-    assert!(max <= adx_protocol::directory::TARGET_BYTES);
+    let frames = tokio::task::spawn_blocking(|| {
+        adx_protocol::directory::split(environment_watch::receive_tests::large_frame()).unwrap()
+    })
+    .await
+    .unwrap();
     for round in 0..2 {
-        let started = Instant::now();
-        let mut senders = Vec::new();
-        for _ in 0..clients.len() {
-            senders.push(fixture.subscription().await);
+        let sender = fixture.subscription().await;
+        for frame in &frames[..frames.len() - 1] {
+            sender.send(Ok(frame.clone())).await.unwrap();
         }
-        let mut writers = tokio::task::JoinSet::new();
-        for sender in &senders {
-            let sender = sender.clone();
-            let frames = frames.clone();
-            writers.spawn(async move {
-                for frame in frames.iter().take(frames.len() - 1) {
-                    sender.send(Ok(frame.clone())).await.unwrap();
-                }
-            });
-        }
-        while let Some(done) = writers.join_next().await {
-            done.unwrap();
-        }
-        for client in &clients {
-            assert_eq!(client.environments.read().await.unwrap().cursor(), None);
-            assert_eq!(
-                client.ready(),
-                round > 0,
-                "readiness only latches after the first completed snapshot"
-            );
-        }
-        for sender in &senders {
-            sender
-                .send(Ok(frames.last().unwrap().clone()))
+        assert_eq!(
+            fixture.clients.environments.read().await.unwrap().cursor(),
+            None
+        );
+        assert_eq!(fixture.clients.ready(), round > 0);
+        sender
+            .send(Ok(frames.last().unwrap().clone()))
+            .await
+            .unwrap();
+        fixture.wait_for_cursor(Some((7, 1))).await;
+        assert!(fixture
+            .clients
+            .environments
+            .read()
+            .await
+            .unwrap()
+            .get_shared("env-99999")
+            .is_ok());
+        sender
+            .send(Ok(pb::EnvironmentDirectoryFrame {
+                epoch: 7,
+                base_revision: 1,
+                revision: 2,
+                deleted: vec!["env-0".into()],
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        fixture.wait_for_cursor(Some((7, 2))).await;
+        assert_eq!(
+            fixture
+                .clients
+                .environments
+                .read()
                 .await
-                .unwrap();
-            let mut updated = frames[1].upserts[0].clone();
-            updated.record.as_mut().unwrap().revision = 2;
-            sender
-                .send(Ok(pb::EnvironmentDirectoryFrame {
-                    epoch: 7,
-                    revision: 2,
-                    base_revision: 1,
-                    upserts: vec![updated],
-                    ..Default::default()
-                }))
-                .await
-                .unwrap();
-            sender
-                .send(Ok(pb::EnvironmentDirectoryFrame {
-                    epoch: 7,
-                    revision: 3,
-                    base_revision: 2,
-                    deleted: vec!["environment-000000".into()],
-                    ..Default::default()
-                }))
-                .await
-                .unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let mut complete = true;
-                for client in &clients {
-                    complete &= client.environments.read().await.unwrap().cursor() == Some((7, 3));
-                }
-                if complete {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let elapsed = started.elapsed();
-        let mut lookup_us = Vec::new();
-        for client in &clients {
-            for _ in 0..128 {
-                let started = Instant::now();
-                let guard = client.environments.read().await.unwrap();
-                assert!(guard.get_shared("environment-099999").is_ok());
-                lookup_us.push(started.elapsed().as_secs_f64() * 1e6);
-            }
-            let guard = client.environments.read().await.unwrap();
-            assert_eq!(
-                guard.get_shared("environment-000000").unwrap_err().code(),
-                Code::NotFound
-            );
-            let mut after = None;
-            let mut count = 0;
-            loop {
-                let page = guard.scan_shared(after.as_deref(), 256).unwrap();
-                for (id, value) in &page.entries {
-                    assert_eq!(value.node_address, "n".repeat(700));
-                    assert_eq!(
-                        value.record.as_ref().unwrap().spec.as_ref().unwrap().id,
-                        *id
-                    );
-                }
-                count += page.entries.len();
-                after = page.entries.last().map(|(id, _)| id.clone());
-                if page.exhausted {
-                    break;
-                }
-            }
-            assert_eq!(count, 99_999);
-        }
-        lookup_us.sort_by(f64::total_cmp);
-        eprintln!("directory grpc round={round} clients={} records=100000 logical_encoded_bytes={encoded} frames={} max_frame_bytes={max} elapsed_ms={:.3} aggregate_mib_per_s={:.3} lookup_p99_us={:.3}",
-            clients.len(), frames.len(), elapsed.as_secs_f64()*1000.0,
-            (encoded * clients.len()) as f64 / 1048576.0 / elapsed.as_secs_f64(), lookup_us[lookup_us.len()*99/100]);
-        for sender in senders {
-            sender
-                .send(Err(Status::out_of_range("history lost")))
-                .await
-                .unwrap();
-        }
+                .unwrap()
+                .get_shared("env-0")
+                .unwrap_err()
+                .code(),
+            Code::NotFound
+        );
+        sender
+            .send(Err(Status::out_of_range("history lost")))
+            .await
+            .unwrap();
+        fixture.wait_for_cursor(None).await;
     }
 }

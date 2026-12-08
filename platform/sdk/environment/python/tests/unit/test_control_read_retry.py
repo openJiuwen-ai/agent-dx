@@ -1,4 +1,5 @@
 """Control-plane reads retry transient failures within one bounded budget."""
+from email.utils import formatdate
 from unittest.mock import Mock
 
 import httpx
@@ -141,18 +142,6 @@ def test_retry_after_and_transport_error_share_budget(status, make_client, clock
     assert clock.now == 0.2  # Never retry earlier than Retry-After, or sleep past the budget.
 
 
-def test_retry_after_minimum_is_honored(make_client, clock):
-    calls = []
-
-    def handle(request):
-        calls.append(request)
-        return unavailable(429, headers={"Retry-After": "2"}) if len(calls) == 1 else httpx.Response(
-            200, json=[{"id": "env-a"}])
-
-    assert make_client(handle).environment_info("env-a")["id"] == "env-a"
-    assert clock.sleeps == [2]
-
-
 def test_deadline_includes_attempt_time_and_preserves_last_error(make_client, clock):
     calls = []
 
@@ -200,30 +189,20 @@ def test_mutation_remains_a_single_request(make_client, clock):
     assert handle.call_count == 1 and clock.sleeps == []
 
 
-def test_http_date_retry_after(make_client, clock):
-    from email.utils import formatdate
-    calls = []
-
-    def handle(request):
-        calls.append(request)
-        return unavailable(headers={"Retry-After": formatdate(clock.time() + 3, usegmt=True)}) if len(
-            calls) == 1 else httpx.Response(200, json=[{"id": "env-a"}])
-
-    make_client(handle).environment_info("env-a")
-    assert clock.sleeps == [3]
-
-
-@pytest.mark.parametrize("value", ["bad-date", "NaN", "-20"])
-def test_invalid_retry_after_uses_bounded_backoff(value, make_client, clock):
-    calls = []
-
-    def handle(request):
-        calls.append(request)
-        return unavailable(headers={"Retry-After": value}) if len(calls) == 1 else httpx.Response(
-            200, json=[{"id": "env-a"}])
-
-    make_client(handle).environment_info("env-a")
-    assert clock.sleeps == [0.2]
+@pytest.mark.parametrize("status,value,delay", [
+    (429, "2", 2),
+    (503, formatdate(1_700_000_003, usegmt=True), 3),
+    (503, "bad-date", 0.2),
+    (503, "NaN", 0.2),
+    (503, "-20", 0.2),
+])
+def test_retry_after_uses_valid_minimum_or_bounded_backoff(status, value, delay, make_client, clock):
+    handle = Mock(side_effect=[
+        unavailable(status, headers={"Retry-After": value}),
+        httpx.Response(200, json=[{"id": "env-a"}]),
+    ])
+    assert make_client(handle).environment_info("env-a")["id"] == "env-a"
+    assert handle.call_count == 2 and clock.sleeps == [delay]
 
 
 def test_nontransient_transport_error_is_not_retried(make_client, clock):

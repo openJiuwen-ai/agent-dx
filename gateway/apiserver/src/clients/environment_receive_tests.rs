@@ -58,31 +58,16 @@ async fn released_on_pool(released: oneshot::Receiver<ThreadObservation>, label:
     );
 }
 
-fn large_frame() -> pb::EnvironmentDirectoryFrame {
+pub(in crate::clients) fn large_frame() -> pb::EnvironmentDirectoryFrame {
     let frame = pb::EnvironmentDirectoryFrame {
         epoch: 7,
         revision: 1,
         reset: true,
         upserts: (0..100_000)
-            .map(|id| pb::PublishedEnvironment {
-                record: Some(pb::EnvironmentRecord {
-                    spec: Some(pb::EnvironmentSpec {
-                        id: format!("env-{id}"),
-                        tenant_id: "tenant".into(),
-                        ..Default::default()
-                    }),
-                    assignment: Some(pb::Assignment {
-                        environment_id: format!("env-{id}"),
-                        node_id: "node".into(),
-                        generation: 1,
-                        ..Default::default()
-                    }),
-                    revision: 1,
-                    ..Default::default()
-                }),
-                node_address: "x".repeat(700),
-                relay_address: "node:9443".into(),
-                ..Default::default()
+            .map(|id| {
+                let mut entry = super::tests::entry(&format!("env-{id}"), "tenant");
+                entry.node_address = "x".repeat(700);
+                entry
             })
             .collect(),
         ..Default::default()

@@ -88,8 +88,8 @@ assembly is separately owned by the subscription and is not another queue.
 Protocol tests cover encoded sizes above 64 MiB, ordering, empty snapshots,
 replacement, missing parts and oversized records. Coordinator tests cover shared
 snapshot construction, updates during transfer, history loss and drain. API
-Server tests exercise actual gRPC decoding, three concurrent clients, 100,000
-records, reconnect, update-then-delete and atomic multipart publication. These
+Server tests exercise actual gRPC decoding with 100,000 records, reconnect,
+END-gated readiness and atomic multipart publication followed by updates/deletes. These
 component tests do not establish deployment-level capacity or control-API SLOs;
 run the combined scale acceptance with representative production records and
 concurrent control requests before claiming that capacity.
