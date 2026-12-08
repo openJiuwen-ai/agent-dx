@@ -211,6 +211,21 @@ async fn evacuation_defers_when_a_pinned_claim_cannot_dispatch() {
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn scoped_v1_capacity_loss_after_pause_resumes_source_and_allows_retry() {
+    scoped_v1_capacity_loss(ScopedV1CapacityLoss::Reported).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_local_admission_loss_after_pause_resumes_source_and_allows_retry() {
+    scoped_v1_capacity_loss(ScopedV1CapacityLoss::LocalAdmission).await;
+}
+
+enum ScopedV1CapacityLoss {
+    Reported,
+    LocalAdmission,
+}
+
+async fn scoped_v1_capacity_loss(loss: ScopedV1CapacityLoss) {
     let mut rig = Rig::new(Duration::from_secs(4)).await;
     let running = rig.resume(false).await.unwrap().record.unwrap();
     let original: adx_core::Assignment = running.assignment.unwrap().try_into().unwrap();
@@ -228,14 +243,32 @@ async fn scoped_v1_capacity_loss_after_pause_resumes_source_and_allows_retry() {
     )
     .await
     .unwrap();
-    let reduced = Resources {
-        cpu_millis: 50,
-        memory_bytes: 64,
-        disk_bytes: 0,
-    };
-    rig.target.manager.update_capacity(reduced, period).unwrap();
-    rig.target.report.capacity = Some(reduced.into());
+    let advertised = rig.session.snapshot().await.unwrap().nodes["b"]
+        .node
+        .capacity;
+    match loss {
+        ScopedV1CapacityLoss::Reported => {
+            let reduced = Resources {
+                cpu_millis: 50,
+                memory_bytes: 64,
+                disk_bytes: 0,
+            };
+            rig.target.manager.update_capacity(reduced, period).unwrap();
+            rig.target.report.capacity = Some(reduced.into());
+        }
+        ScopedV1CapacityLoss::LocalAdmission => {
+            rig.target.manager.set_sandboxd_healthy(false).unwrap();
+        }
+    }
     report(&mut rig.target, &rig.address, period).await.unwrap();
+    if matches!(loss, ScopedV1CapacityLoss::LocalAdmission) {
+        assert_eq!(
+            rig.session.snapshot().await.unwrap().nodes["b"]
+                .node
+                .capacity,
+            advertised
+        );
+    }
     *rig.source.backend.checkpoint_gate.lock().unwrap() = None;
     gate.notify_one();
 
@@ -243,21 +276,32 @@ async fn scoped_v1_capacity_loss_after_pause_resumes_source_and_allows_retry() {
         .await
         .unwrap()
         .unwrap();
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(
+        stored.assignment, original,
+        "migration returned {status}: {deferred}"
+    );
     assert_eq!(status, 200, "{deferred}");
     assert_eq!(deferred["outcome"], "deferred");
     assert_eq!(
         post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
         deferred
     );
-    let stored = rig.session.get("sleep").await.unwrap();
-    assert_eq!(stored.assignment, original);
     let restored = stored.result.unwrap();
     assert_eq!(restored.state, adx_core::EnvironmentState::Running);
     assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 2);
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
     migrate["operation_id"] = "move-after-capacity".into();
     migrate["expected_source_revision"] = restored.revision.into();
-    retry_after_capacity(&mut rig, address, migrate, period).await;
+    match loss {
+        ScopedV1CapacityLoss::Reported => {
+            retry_after_capacity(&mut rig, address, migrate, period).await;
+        }
+        ScopedV1CapacityLoss::LocalAdmission => {
+            rig.target.manager.set_sandboxd_healthy(true).unwrap();
+            finish_capacity_retry(&mut rig, address, migrate, period).await;
+        }
+    }
     let final_record = rig.session.get("sleep").await.unwrap();
     assert_eq!(
         final_record.result.unwrap().state,
@@ -954,6 +998,15 @@ async fn retry_after_capacity(
         .unwrap();
     rig.target.report.capacity = Some(capacity.into());
     report(&mut rig.target, &rig.address, period).await.unwrap();
+    finish_capacity_retry(rig, address, migrate, period).await;
+}
+
+async fn finish_capacity_retry(
+    rig: &mut Rig,
+    address: std::net::SocketAddr,
+    migrate: serde_json::Value,
+    period: Duration,
+) {
     let environment = migrate["environment_id"].as_str().unwrap();
     let body = migrate.to_string();
     let transfer =

@@ -308,6 +308,37 @@ impl State {
 }
 
 impl CoordinatorRpc {
+    fn scoped_migration_target<'a>(
+        &self,
+        state: &'a State,
+        task: &UpgradeTask,
+        operation: &UpgradeOperation,
+        spec: &EnvironmentSpec,
+    ) -> Result<&'a StoredNode> {
+        state.healthy()?;
+        let target = state
+            .nodes
+            .get(&operation.target_node_id)
+            .ok_or(Error::NoCapacity)?;
+        if !scoped_migration_receiver(task, target)
+            || target
+                .session
+                .as_ref()
+                .is_none_or(|s| s.id != operation.target_session_id)
+            || state.live.get(&target.node.id).is_none_or(|live| {
+                live.session != operation.target_session_id
+                    || !live.inspected
+                    || live.expired
+                    || live.report.reconciling
+                    || live.last_seen.elapsed() >= self.0.heartbeat_timeout
+            })
+            || !state.scheduler.migration_candidate(spec, &target.node.id)?
+        {
+            return Err(Error::NoCapacity);
+        }
+        Ok(target)
+    }
+
     /// Reserve the selected V1 receiver via the same ledger and publication
     /// path as ordinary scheduling, without exposing it to the public queue.
     pub(super) fn reserve_scoped_migration<'a>(
@@ -319,28 +350,23 @@ impl CoordinatorRpc {
         spec: &'a EnvironmentSpec,
     ) -> RpcFuture<'a, StoredEnvironment> {
         Box::pin(async move {
-            state.healthy()?;
-            let target = state
-                .nodes
-                .get(&operation.target_node_id)
-                .ok_or(Error::NoCapacity)?;
-            if !scoped_migration_receiver(task, target)
-                || target
-                    .session
-                    .as_ref()
-                    .is_none_or(|s| s.id != operation.target_session_id)
-                || state.live.get(&target.node.id).is_none_or(|live| {
-                    live.session != operation.target_session_id
-                        || !live.inspected
-                        || live.expired
-                        || live.report.reconciling
-                        || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-                })
-            {
-                return Err(Error::NoCapacity);
-            }
-            if !state.scheduler.migration_candidate(spec, &target.node.id)? {
-                return Err(Error::NoCapacity);
+            let mut target = self
+                .scoped_migration_target(&state, task, operation, spec)?
+                .clone();
+            if operation.was_running {
+                let authority = (state.session.epoch(), state.recovery_generation);
+                drop(state);
+                self.check_migration_admission(&target, task, operation, spec)
+                    .await?;
+                state = self.0.state.lock().await;
+                if authority != (state.session.epoch(), state.recovery_generation) {
+                    return Err(Error::Conflict);
+                }
+                let current = self.scoped_migration_target(&state, task, operation, spec)?;
+                if current.address != target.address {
+                    return Err(Error::NoCapacity);
+                }
+                target = current.clone();
             }
             let now = recovery::now()?;
             let assignment = adx_core::Assignment {

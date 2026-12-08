@@ -272,14 +272,10 @@ impl CoordinatorRpc {
         self.0.state.lock().await.session.clone()
     }
 
-    async fn checked_node(
+    async fn upgrade_node_client(
         &self,
         node: &StoredNode,
-        environment: &str,
-    ) -> Result<(
-        pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
-        pb::NodeUpgradeInspection,
-    )> {
+    ) -> Result<pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>> {
         let channel = self
             .0
             .node_tls
@@ -292,8 +288,20 @@ impl CoordinatorRpc {
             .map_err(|_| {
                 Error::Unavailable("upgrade node unavailable; query before retry".into())
             })?;
-        let mut client =
-            pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel));
+        Ok(pb::node_service_client::NodeServiceClient::new(
+            self.0.node_tls.wrap(channel),
+        ))
+    }
+
+    async fn checked_node(
+        &self,
+        node: &StoredNode,
+        environment: &str,
+    ) -> Result<(
+        pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
+        pb::NodeUpgradeInspection,
+    )> {
+        let mut client = self.upgrade_node_client(node).await?;
         let session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
         let view = client
             .inspect_node_upgrade(pb::NodeUpgradeInspectRequest {
@@ -310,6 +318,46 @@ impl CoordinatorRpc {
             ));
         }
         Ok((client, view))
+    }
+
+    pub(super) async fn check_migration_admission(
+        &self,
+        target: &StoredNode,
+        task: &UpgradeTask,
+        operation: &UpgradeOperation,
+        spec: &EnvironmentSpec,
+    ) -> Result<()> {
+        let binding = task
+            .nodes
+            .get(&operation.target_node_id)
+            .ok_or(Error::Conflict)?;
+        tokio::time::timeout(self.0.timeout, async {
+            let mut client = self.upgrade_node_client(target).await?;
+            let request = pb::NodeRecoveryAdmissionRequest {
+                task_id: task.task_id.clone(),
+                epoch: task.epoch,
+                node_session_id: operation.target_session_id.clone(),
+                control_revision: binding.control_revision,
+                runtime_class: spec.runtime_class.clone(),
+                resources: Some(spec.resources.into()),
+            };
+            match client.check_node_recovery_admission(request).await {
+                Ok(_) => Ok(()),
+                // An older adxlet or changed receiver cannot confirm this
+                // transfer. The source still owns the stopped checkpoint.
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        tonic::Code::Unimplemented | tonic::Code::FailedPrecondition
+                    ) =>
+                {
+                    Err(Error::NoCapacity)
+                }
+                Err(error) => Err(adx_protocol::dependency_status(error)),
+            }
+        })
+        .await
+        .map_err(|_| Error::Unavailable("migration recovery admission check timed out".into()))?
     }
 
     async fn node_view(

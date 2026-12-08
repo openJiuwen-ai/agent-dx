@@ -175,10 +175,13 @@ Enroll old workers with `drain-node`, `register_source:true`, the source
 DaemonSet UID and the current Pod and session. Mark the workers that will
 receive migrations with `migration_target:true`. Both roles stop accepting new
 Sandbox placements. Start a migration from a source with an explicit compatible
-receiver, expected source generation and expected source revision. If
-capacity is lost or the captured checkpoint lacks cross-node compatibility
-evidence, the Coordinator settles the attempt on the source before ownership
-transfers. A user Pause that wins the race stays paused. If an old checkpoint
+receiver, expected source generation and expected source revision. Before moving
+a running Sandbox, the Coordinator checks the receiver's local restore admission
+for that runtime and resource request. If the receiver **rejects admission** or
+its adxlet lacks the check, the attempt is deferred and the Sandbox resumes on
+the source with its original generation. Capacity loss or missing cross-node
+checkpoint evidence also settles on the source before ownership transfers.
+A user Pause that wins the race stays paused. If an old checkpoint
 expires or a completed user operation supersedes the Pause revision, or the
 runtime rejects checkpoint capture as unsupported, the Coordinator defers
 the attempt after confirming the source is still Running. Use the task's

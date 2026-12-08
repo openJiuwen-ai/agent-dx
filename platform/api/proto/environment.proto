@@ -57,6 +57,8 @@ service NodeService {
   // Coordinator-only maintenance fencing. Grants are scoped to one process session.
   rpc ApplyNodeUpgradeControl(NodeUpgradeControl) returns (NodeUpgradeInspection);
   rpc InspectNodeUpgrade(NodeUpgradeInspectRequest) returns (NodeUpgradeInspection);
+  // Read-only admission of an immediate restore on a bound upgrade receiver.
+  rpc CheckNodeRecoveryAdmission(NodeRecoveryAdmissionRequest) returns (NodeRecoveryAdmissionResponse);
   // Wake the ordinary authority comparison after a durable ownership transfer.
   // A reply acknowledges the wake only, not a change in Environment ownership.
   rpc WakeNodeReconciliation(WakeNodeReconciliationRequest) returns (WakeNodeReconciliationResponse);
@@ -441,6 +443,15 @@ message NodeUpgradeInspectRequest {
   string node_session_id = 3;
   string environment_id = 4;
 }
+message NodeRecoveryAdmissionRequest {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string node_session_id = 3;
+  uint64 control_revision = 4;
+  string runtime_class = 5;
+  Resources resources = 6;
+}
+message NodeRecoveryAdmissionResponse {}
 message WakeNodeReconciliationRequest { string node_session_id = 1; }
 message WakeNodeReconciliationResponse {}
 message NodeUpgradeInspection {
