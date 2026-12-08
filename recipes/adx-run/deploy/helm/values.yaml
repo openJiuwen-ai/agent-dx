@@ -10,7 +10,7 @@ core:
   apiserver_url: https://apiserver:8888
   platform_namespace: ''
   redis_host: redis:6379
-  # Leave empty when this run-ingress serves Agent v2.
+  # For trusted single-tenant deployments, match the Core chart's auth.unauthenticated_tenant.
   unauthenticated_tenant: ''
 
 run:

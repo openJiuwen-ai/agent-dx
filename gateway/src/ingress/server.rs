@@ -309,7 +309,7 @@ data_plane_ingress_http_responses_total{{class=\"other\"}} {}\n",
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngressSecurity {
     Plaintext,
-    /// Explicit listener opt-in; authentication remains mandatory on private APIs.
+    /// Explicit cleartext HTTP listener. Routes apply the configured authentication policy.
     AuthenticatedHttp,
     Tls,
 }
