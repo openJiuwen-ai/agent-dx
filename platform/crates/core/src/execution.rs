@@ -525,6 +525,9 @@ pub struct ExecutionOptions {
     /// Explicit per-environment timeout. Omitted leaves the deployment default in effect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_http_timeout_seconds: Option<u32>,
+    /// Per-environment reverse-tunnel concurrency, fixed at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_max_inflight: Option<u32>,
     pub failover: bool,
     pub inherit_entrypoint: bool,
     #[serde(default)]
@@ -534,6 +537,9 @@ pub struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
+    pub const DEFAULT_TUNNEL_MAX_INFLIGHT: u32 = 32;
+    pub const MAX_TUNNEL_MAX_INFLIGHT: u32 = 64;
+
     const MAX_TUNNEL_HTTP_TIMEOUT_SECONDS: u32 = 86_400;
 
     /// Resolve the validated initial-process identity for a numeric-only backend.
@@ -720,6 +726,15 @@ impl ExecutionOptions {
             return Err(Error::Invalid(format!(
                 "tunnel.httpTimeoutSeconds must be between 1 and {}",
                 Self::MAX_TUNNEL_HTTP_TIMEOUT_SECONDS
+            )));
+        }
+        if self
+            .tunnel_max_inflight
+            .is_some_and(|limit| !(1..=Self::MAX_TUNNEL_MAX_INFLIGHT).contains(&limit))
+        {
+            return Err(Error::Invalid(format!(
+                "tunnel.maxInflight must be between 1 and {}",
+                Self::MAX_TUNNEL_MAX_INFLIGHT
             )));
         }
         self.validate_tunnel_network(self.network.as_ref())?;

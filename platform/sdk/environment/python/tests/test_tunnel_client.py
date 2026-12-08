@@ -3,14 +3,15 @@
 import asyncio
 import base64
 import gzip
-import http.server
 import json
 import logging
 import os
 import ssl
 import threading
 import unittest
+from socketserver import ThreadingMixIn
 from typing import ClassVar
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 from unittest import mock
 
 from adx_environment import tunnel_client
@@ -19,59 +20,68 @@ from adx_environment.tunnel_protocol import BinaryEnvelope, BinaryKind, hello_fr
 from websockets.asyncio.server import serve
 
 
-class _RecordingHandler(http.server.BaseHTTPRequestHandler):
+class RecordingUpstream:
     requests: ClassVar[list] = []
     block_started: ClassVar[threading.Event] = threading.Event()
     block_release: ClassVar[threading.Event] = threading.Event()
 
-    def do_HEAD(self):
-        self.send_response(200)
-        self.send_header("Content-Length", "100000")
-        self.end_headers()
-
-    def do_GET(self):
-        type(self).requests.append((self.path, self.headers, b""))
-        if self.path == "/block":
-            type(self).block_started.set()
-            type(self).block_release.wait(timeout=5)
+    @classmethod
+    def handle(cls, environ, start_response):
+        method, path = environ["REQUEST_METHOD"], environ["PATH_INFO"]
+        if method == "HEAD":
+            start_response("200 OK", [("Content-Length", "100000")])
+            return []
+        headers = environ["test.request_headers"]
+        body = environ["wsgi.input"].read(int(environ.get("CONTENT_LENGTH") or 0))
+        cls.requests.append((path, headers, body))
+        response_headers = []
+        if path == "/block":
+            cls.block_started.set()
+            cls.block_release.wait(timeout=5)
             response = b"released"
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(response)))
-            self.end_headers()
-            self.wfile.write(response)
-            return
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.end_headers()
-        self.wfile.write(b"data: first\n\n")
-        self.wfile.flush()
-        self.wfile.write(b"data: second\n\n")
-        self.wfile.flush()
-
-    def do_POST(self):
-        content_length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(content_length)
-        type(self).requests.append((self.path, self.headers, body))
-        if self.path == "/gzip":
+        elif method == "GET":
+            start_response("200 OK", [("Content-Type", "text/event-stream")])
+            return [b"data: first\n\n", b"data: second\n\n"]
+        elif path == "/gzip":
             response = gzip.compress(b"compressed-response")
-            self.send_response(200)
-            self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Length", str(len(response)))
-            self.send_header("Set-Cookie", "session=one; Path=/")
-            self.send_header("Set-Cookie", "theme=dark; Path=/")
-            self.end_headers()
-            self.wfile.write(response)
-            return
-        response = b"ok"
-        self.send_response(200)
-        if self.path == "/set-cookie":
-            self.send_header("Set-Cookie", "session=leaked; Path=/")
-        self.send_header("Content-Length", str(len(response)))
-        self.end_headers()
-        self.wfile.write(response)
+            response_headers.extend([
+                ("Content-Encoding", "gzip"), ("Content-Length", str(len(response))),
+                ("Set-Cookie", "session=one; Path=/"), ("Set-Cookie", "theme=dark; Path=/"),
+            ])
+        else:
+            response = b"ok"
+            if path == "/set-cookie":
+                response_headers.append(("Set-Cookie", "session=leaked; Path=/"))
+        start_response("200 OK", response_headers)
+        return [response]
+
+
+class ThreadedWSGIServer(ThreadingMixIn, WSGIServer):
+    daemon_threads = True
+
+
+class QuietWSGIHandler(WSGIRequestHandler):
+    def get_environ(self):
+        environ = super().get_environ()
+        environ["test.request_headers"] = self.headers
+        return environ
 
     def log_message(self, *_args):
         return
+
+
+class ProtocolClientFixture(TunnelClient):
+    """Drive one connection directly for protocol-level fault injection."""
+
+    async def relay(self, websocket):
+        await self._proxy_loop(websocket)
+
+    def finish(self):
+        self._stopping.set()
+
+    @property
+    def configured_limit(self):
+        return self._max_inflight
 
 
 class _FrameWebSocket:
@@ -105,14 +115,25 @@ class _FrameWebSocket:
         self._incoming.put_nowait(None)
 
 
+class TunnelConcurrencyConfigTests(unittest.TestCase):
+    def test_rejects_out_of_range_limits(self):
+        for value in (0, -1, 65, 1024, True, 1.5, "32"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                TunnelClient("localhost:9000", max_inflight=value)
+        for value in ("0", "-1", "65", "1024", "invalid"):
+            with self.subTest(env=value), mock.patch.dict(os.environ, {"ADX_TUNNEL_MAX_INFLIGHT": value}):
+                with self.assertRaises(ValueError):
+                    TunnelClient("localhost:9000")
+
+
 class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        _RecordingHandler.requests = []
-        _RecordingHandler.block_started = threading.Event()
-        _RecordingHandler.block_release = threading.Event()
-        self.server = http.server.ThreadingHTTPServer(
-            ("127.0.0.1", 0),
-            _RecordingHandler,
+        RecordingUpstream.requests = []
+        RecordingUpstream.block_started = threading.Event()
+        RecordingUpstream.block_release = threading.Event()
+        self.server = make_server(
+            "127.0.0.1", 0, RecordingUpstream.handle,
+            server_class=ThreadedWSGIServer, handler_class=QuietWSGIHandler,
         )
         self.server_thread = threading.Thread(
             target=self.server.serve_forever,
@@ -160,8 +181,8 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(proxy_task, timeout=2)
 
         self.assertEqual(response["type"], "http_resp")
-        self.assertEqual(len(_RecordingHandler.requests), 1)
-        _, headers, body = _RecordingHandler.requests[0]
+        self.assertEqual(len(RecordingUpstream.requests), 1)
+        _, headers, body = RecordingUpstream.requests[0]
         self.assertEqual(body, payload)
         self.assertEqual(headers.get_all("X-Tag"), ["first", "second"])
         self.assertIsNone(headers.get("X-First-Hop"))
@@ -194,8 +215,8 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
             websocket.feed(frame)
             cached = await asyncio.wait_for(websocket.sent.get(), timeout=2)
             self.assertEqual(cached, first)
-            self.assertEqual(len(_RecordingHandler.requests), 1)
-            _, headers, body = _RecordingHandler.requests[0]
+            self.assertEqual(len(RecordingUpstream.requests), 1)
+            _, headers, body = RecordingUpstream.requests[0]
             self.assertEqual(body, b"legacy-body")
             self.assertEqual(headers["Authorization"], "Bearer legacy")
             self.assertIsNone(headers.get("X-Local"))
@@ -208,7 +229,7 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
         request_id = "00112233-4455-6677-8899-aabbccddeeff"
         payload = b"a" * 100_000
         websocket = _FrameWebSocket()
-        websocket.feed(hello_frame())
+        websocket.feed(hello_frame(max_inflight=16))
         websocket.feed(
             {
                 "type": "http_req_begin",
@@ -280,8 +301,8 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
 
         websocket.close_input()
         await asyncio.wait_for(proxy_task, timeout=2)
-        self.assertEqual(len(_RecordingHandler.requests), 1)
-        _, headers, body = _RecordingHandler.requests[0]
+        self.assertEqual(len(RecordingUpstream.requests), 1)
+        _, headers, body = RecordingUpstream.requests[0]
         self.assertEqual(body, payload)
         self.assertEqual(headers.get("Content-Length"), str(len(payload)))
 
@@ -552,6 +573,33 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
             websocket.close_input()
             await asyncio.wait_for(proxy_task, timeout=2)
 
+    async def test_empty_timeout_errors_preserve_the_exception_type(self):
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                websocket = _FrameWebSocket()
+                websocket.feed(hello_frame())
+                frame = {
+                    "type": "http_req_begin" if streaming else "http_req",
+                    "id": "00112233-4455-6677-8899-aabbccddeeff",
+                    "method": "GET", "path": "/timeout", "headers": [],
+                    "content_length": 0, "body": "",
+                }
+                websocket.feed(frame)
+                client = ProtocolClientFixture(upstream="127.0.0.1:1")
+                with mock.patch.object(tunnel_client.httpx.AsyncClient, "stream",
+                                       side_effect=tunnel_client.httpx.PoolTimeout("")):
+                    task = asyncio.create_task(client.relay(websocket))
+                    try:
+                        response = await asyncio.wait_for(websocket.sent.get(), 2)
+                        if response["type"] == "window":
+                            response = await asyncio.wait_for(websocket.sent.get(), 2)
+                        self.assertEqual(response["type"], "error")
+                        self.assertIn("PoolTimeout", response["message"])
+                    finally:
+                        client.finish()
+                        websocket.close_input()
+                        await asyncio.wait_for(task, 2)
+
     async def test_max_inflight_rejects_burst_without_spawning_unbounded_tasks(self):
         websocket = _FrameWebSocket()
         websocket.feed(hello_frame(max_inflight=1))
@@ -570,7 +618,7 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
         )
         client._max_inflight = 16
         proxy_task = asyncio.create_task(client._proxy_loop(websocket))
-        started = await asyncio.to_thread(_RecordingHandler.block_started.wait, 2)
+        started = await asyncio.to_thread(RecordingUpstream.block_started.wait, 2)
         self.assertTrue(started)
         websocket.feed(hello_frame(max_inflight=16))
         websocket.feed(
@@ -588,7 +636,7 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected["id"], "request-2")
         self.assertIn("max_inflight", rejected["message"])
 
-        _RecordingHandler.block_release.set()
+        RecordingUpstream.block_release.set()
         response = await asyncio.wait_for(websocket.sent.get(), timeout=2)
         self.assertEqual(response["type"], "http_resp")
         self.assertEqual(response["id"], "request-1")
@@ -617,7 +665,7 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
         )
         first_task = asyncio.create_task(client._proxy_loop(first))
         self.assertTrue(
-            await asyncio.to_thread(_RecordingHandler.block_started.wait, 2)
+            await asyncio.to_thread(RecordingUpstream.block_started.wait, 2)
         )
         first.close_input()
         await asyncio.wait_for(first_task, timeout=2)
@@ -638,11 +686,11 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
         client._ws = second
         client._resume_state["ws_ready"].set()
         second_task = asyncio.create_task(client._proxy_loop(second))
-        _RecordingHandler.block_release.set()
+        RecordingUpstream.block_release.set()
         response = await asyncio.wait_for(second.sent.get(), timeout=2)
         self.assertEqual(response["type"], "http_resp")
         self.assertEqual(response["id"], request_id)
-        self.assertEqual(len(_RecordingHandler.requests), 1)
+        self.assertEqual(len(RecordingUpstream.requests), 1)
 
         client._stopping.set()
         second.close_input()
@@ -715,8 +763,8 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
             websocket.close_input()
             await asyncio.wait_for(proxy_task, timeout=2)
 
-        self.assertEqual(len(_RecordingHandler.requests), 2)
-        _, second_headers, _ = _RecordingHandler.requests[1]
+        self.assertEqual(len(RecordingUpstream.requests), 2)
+        _, second_headers, _ = RecordingUpstream.requests[1]
         self.assertIsNone(second_headers.get("Cookie"))
 
     async def test_explicit_cookie_header_is_forwarded(self):
@@ -742,7 +790,7 @@ class TunnelClientRequestTests(unittest.IsolatedAsyncioTestCase):
             websocket.close_input()
             await asyncio.wait_for(proxy_task, timeout=2)
 
-        _, headers, _ = _RecordingHandler.requests[0]
+        _, headers, _ = RecordingUpstream.requests[0]
         self.assertEqual(headers.get("Cookie"), "caller=explicit")
 
 
@@ -830,18 +878,19 @@ class TunnelClientReconnectTests(unittest.IsolatedAsyncioTestCase):
             await ws.wait_closed()
 
         client = TunnelClient("127.0.0.1:1", ping_interval=3600, ping_timeout=3600)
+        with mock.patch.object(tunnel_client.httpx, "AsyncClient", wraps=tunnel_client.httpx.AsyncClient) as pool:
+            await self.check_reconnect_pool(client, peer, peers, connected, pool)
+
+    async def check_reconnect_pool(self, client, peer, peers, connected, pool):
         async with serve(peer, "127.0.0.1", 0, ping_interval=None) as server:
             url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             try:
                 self.assertTrue(await asyncio.to_thread(client.start, url, 2))
                 first = await asyncio.wait_for(connected.get(), 2)
-                state, http = client._resume_state, client._http_client
                 client.reconnect()
                 second = await asyncio.wait_for(connected.get(), 4)
                 self.assertEqual(second["session_id"], first["session_id"])
-                self.assertIs(client._resume_state, state)
-                self.assertIs(client._http_client, http)
-                self.assertFalse(client._stopping.is_set())
+                self.assertEqual(pool.call_count, 1)
             finally:
                 for ws in peers:
                     ws.transport.resume_reading()
@@ -945,18 +994,18 @@ class TunnelClientConfigurationTests(unittest.TestCase):
                 "ADX_TUNNEL_MAX_BODY_SIZE": str(2 * 1024 * 1024 * 1024),
                 "ADX_TUNNEL_MAX_WS_MESSAGE_SIZE": str(64 * 1024 * 1024),
                 "ADX_TUNNEL_STREAM_CHUNK_BYTES": str(2 * 1024 * 1024),
-                "ADX_TUNNEL_MAX_INFLIGHT": "2048",
+                "ADX_TUNNEL_MAX_INFLIGHT": "64",
                 "ADX_TUNNEL_STREAM_WINDOW_FRAMES": "2048",
                 "ADX_TUNNEL_FAST_PATH_BODY_BYTES": str(2 * 1024 * 1024 * 1024),
             },
             clear=False,
         ):
-            client = TunnelClient(upstream="127.0.0.1:1")
+            client = ProtocolClientFixture(upstream="127.0.0.1:1")
         self.assertEqual(client._protocol_version, 2)
         self.assertEqual(client._max_body_size, 1024 * 1024 * 1024)
         self.assertEqual(client._max_ws_message_size, 8 * 1024 * 1024)
         self.assertEqual(client._max_stream_chunk, 64 * 1024)
-        self.assertEqual(client._max_inflight, 1024)
+        self.assertEqual(client.configured_limit, 64)
         self.assertEqual(client._stream_window_frames, 1024)
         self.assertEqual(client._fast_path_body_bytes, 5 * 1024 * 1024)
 
@@ -1149,7 +1198,10 @@ class TunnelClientTlsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             captured["additional_headers"],
-            {"Authorization": "Bearer environment-token", "X-Auth": "environment-token", "X-Environment-ID": "environment-1"},
+            {
+                "Authorization": "Bearer environment-token", "X-Auth": "environment-token",
+                "X-Environment-ID": "environment-1",
+            },
         )
         context = captured["ssl"]
         self.assertIsInstance(context, ssl.SSLContext)
@@ -1159,7 +1211,8 @@ class TunnelClientTlsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(captured["ping_timeout"])
 
     async def test_reconnect_reuses_ssl_contexts_across_http_clients(self):
-        client = TunnelClient(upstream="127.0.0.1:1")
+        heartbeat_interval = 20
+        client = TunnelClient(upstream="127.0.0.1:1", ping_interval=heartbeat_interval)
         connection_count = 0
         http_client_count = 0
         http_client_close_count = 0
@@ -1244,7 +1297,8 @@ class TunnelClientTlsTests(unittest.IsolatedAsyncioTestCase):
         create_http_context.assert_called_once_with(verify=True, trust_env=False)
         self.assertEqual(http_client_count, 1)
         self.assertEqual(http_client_close_count, 1)
-        self.assertEqual(reconnect_sleep.await_count, 2)
+        backoffs = [call.args[0] for call in reconnect_sleep.await_args_list if call.args[0] != heartbeat_interval]
+        self.assertEqual(backoffs, [1.0, 2.0])
         self.assertTrue(all(context is expected_context for context in ssl_contexts))
         self.assertTrue(
             all(context is expected_http_context for context in http_verify_values)

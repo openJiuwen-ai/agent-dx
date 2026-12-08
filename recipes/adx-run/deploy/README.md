@@ -12,7 +12,7 @@
 
 From the same namespace, use `https://run-ingress:8443` with the configured CA and a serving certificate that covers `run-ingress`. Check the SAN in the actual runtime Secret before changing the origin of an existing deployment. The chart reuses existing credentials.
 
-Agent v2 management and data requests require a tenant key in `X-ADX-AUTH`. Use a deployment with tenant key validation enabled. For `/agent/http` and `/agent/ws`, pass any Harness credential in `Authorization`. The Ingress consumes the platform key and routing selectors and forwards `Authorization` and the remaining query to the Harness unchanged. Use a stable Binding ID for template requests. See the [Agent HTTP/WS contract](../README.md#统一-httpws-访问).
+With tenant key validation enabled, Agent v2 management and data requests use `X-ADX-AUTH`. For a trusted single-tenant deployment, set the same `unauthenticated_tenant` on Run Ingress and Core API Server. Agent v2 management, HTTP, and WebSocket requests then use that tenant without a key. For `/agent/http` and `/agent/ws`, pass any Harness credential in `Authorization`. The Ingress consumes the platform key and routing selectors and forwards `Authorization` and the remaining query to the Harness unchanged. Use a stable Binding ID for template requests. See the [Agent HTTP/WS contract](../README.md#统一-httpws-访问).
 
 ## Environment Variables for `adx-run-ingress`
 

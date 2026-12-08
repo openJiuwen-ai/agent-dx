@@ -71,6 +71,7 @@ async fn live_catalog_keeps_a_durable_claim_pending_until_the_create_rpc() {
     let mut registration = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
         checkpoint_scopes: vec![],
         storage_mounts: Default::default(),
         node_id: "a".into(),
@@ -390,6 +391,7 @@ impl Rig {
         let mut register = pb::RegisterNodeRequest {
             pressure: None,
             pressure_disposition: Default::default(),
+            admission_blockers: vec![],
             checkpoint_scopes: vec![],
             storage_mounts: Default::default(),
             runtime_classes: vec![
@@ -689,6 +691,7 @@ async fn heartbeat_expiry_wakes_only_the_volume_wait_and_allows_takeover_before_
         .register_node(pb::RegisterNodeRequest {
             pressure: None,
             pressure_disposition: Default::default(),
+            admission_blockers: vec![],
             checkpoint_scopes: vec![],
             storage_mounts: Default::default(),
             runtime_classes: b.node.runtime_classes.clone(),
@@ -1042,6 +1045,7 @@ async fn redis_restart_recovers_scheduler_after_failed_node_heartbeat() {
     let heartbeat = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
         checkpoint_scopes: vec![],
         storage_mounts: Default::default(),
         runtime_classes: vec!["runsc".into(), "runc".into()],
@@ -1441,6 +1445,7 @@ async fn environment_directory_increment_does_not_rescan_control_history() {
         .register_node(pb::RegisterNodeRequest {
             pressure: None,
             pressure_disposition: Default::default(),
+            admission_blockers: vec![],
             checkpoint_scopes: vec![],
             storage_mounts: Default::default(),
             runtime_classes: stored.node.runtime_classes,
@@ -1974,6 +1979,7 @@ async fn prepare_http(rig: &mut Rig) {
             .register_node(pb::RegisterNodeRequest {
                 pressure: None,
                 pressure_disposition: Default::default(),
+                admission_blockers: vec![],
                 checkpoint_scopes: vec![],
                 storage_mounts: Default::default(),
                 runtime_classes: vec![
@@ -2365,6 +2371,7 @@ async fn ordinary_heartbeats_do_not_write_redis() {
             .register_node(pb::RegisterNodeRequest {
                 pressure: None,
                 pressure_disposition: Default::default(),
+                admission_blockers: vec![],
                 checkpoint_scopes: vec![],
                 storage_mounts: Default::default(),
                 node_id: "a".into(),
@@ -2637,6 +2644,7 @@ async fn coordinator_restart_reclaims_unconfirmed_runtime_before_reassignment() 
         let mut report = pb::RegisterNodeRequest {
             pressure: None,
             pressure_disposition: Default::default(),
+            admission_blockers: vec![],
             checkpoint_scopes: vec![],
             storage_mounts: Default::default(),
             node_id: id.into(),

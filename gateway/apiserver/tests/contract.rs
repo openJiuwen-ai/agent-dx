@@ -642,6 +642,51 @@ fn tunnel_http_timeout_is_a_bounded_execution_option() {
 }
 
 #[test]
+fn tunnel_max_inflight_is_a_bounded_execution_option() {
+    let defaults = create_spec(
+        json!({"image":"image","tunnel":{"enabled":true}}),
+        &caller(),
+    )
+    .unwrap();
+    assert_eq!(defaults.execution.unwrap().tunnel_max_inflight, Some(32));
+
+    for limit in [1, 16, 32, 64] {
+        let spec = create_spec(
+            json!({"image":"image","tunnel":{"enabled":true,"maxInflight":limit}}),
+            &caller(),
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("ADX_TUNNEL_MAX_INFLIGHT"));
+        let options: adx_core::execution::ExecutionOptions =
+            spec.execution.unwrap().try_into().unwrap();
+        // Serialize the domain model and go through the internal wire format.
+        let saved = serde_json::to_value(&options).unwrap();
+        assert_eq!(saved["tunnel_max_inflight"], limit);
+        let captured: adx_core::execution::ExecutionOptions =
+            serde_json::from_value(saved).unwrap();
+        let roundtrip =
+            adx_core::execution::ExecutionOptions::try_from(pb::ExecutionOptions::from(captured))
+                .unwrap();
+        assert_eq!(roundtrip, options);
+    }
+    for request in [
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":0}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":-1}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":65}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":1.5}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":"32"}}),
+        json!({"image":"image","tunnel":{"maxInflight":32}}),
+        json!({"snapshotId":"snapshot","tunnel":{"enabled":true,"maxInflight":32}}),
+        json!({"image":"image","env":{"ADX_TUNNEL_MAX_INFLIGHT":"32"}}),
+    ] {
+        assert_eq!(
+            create_spec(request, &caller()).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+}
+
+#[test]
 fn tunnel_listeners_roundtrip_with_default_and_custom_ports() {
     for (input, expected) in [(0, 8766), (18766, 18766)] {
         let spec = create_spec(json!({"image":"image", "tunnel":{"enabled":true,"proxyPort":input},"network":{"blockNetwork":true}}), &caller()).unwrap();

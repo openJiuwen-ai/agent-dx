@@ -143,6 +143,15 @@ fn inherit_template(
         ));
     }
     execution.tunnel_http_timeout_seconds = captured.tunnel_http_timeout_seconds;
+    if execution
+        .tunnel_max_inflight
+        .is_some_and(|limit| Some(limit) != captured.tunnel_max_inflight)
+    {
+        return Err(Error::Invalid(
+            "snapshot tunnel concurrency must match its source".into(),
+        ));
+    }
+    execution.tunnel_max_inflight = captured.tunnel_max_inflight;
     execution.prefer_image_path = execution.prefer_image_path.or(captured.prefer_image_path);
     if execution.process_user.is_none() {
         execution.process_user =
@@ -526,6 +535,26 @@ mod tests {
             .as_mut()
             .unwrap()
             .tunnel_http_timeout_seconds = Some(600);
+        assert!(inherit_template(request, &snapshot, None).is_err());
+    }
+
+    #[test]
+    fn clone_inherits_tunnel_concurrency_and_rejects_overrides() {
+        let mut snapshot = source("local");
+        snapshot.template.execution.tunnel_http_port = Some(8766);
+        snapshot.template.execution.tunnel_max_inflight = Some(32);
+        let mut request = clone_request(&snapshot);
+        request.execution = Some(pb::ExecutionOptions {
+            tunnel_http_port: Some(8766),
+            ..Default::default()
+        });
+        let normalized = inherit_template(request.clone(), &snapshot, None).unwrap();
+        assert_eq!(normalized.execution.tunnel_max_inflight, Some(32));
+        assert_eq!(
+            inherit_template(normalized.clone().into(), &snapshot, Some(&normalized)).unwrap(),
+            normalized
+        );
+        request.execution.as_mut().unwrap().tunnel_max_inflight = Some(16);
         assert!(inherit_template(request, &snapshot, None).is_err());
     }
 

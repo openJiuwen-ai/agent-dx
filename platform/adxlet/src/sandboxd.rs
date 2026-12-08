@@ -890,6 +890,9 @@ pub(crate) fn build_start_request(
         envs.insert("EXECD_TUNNEL_HTTP_PORT".into(), port.to_string());
         envs.insert("EXECD_TUNNEL_WS_PORT".into(), (port - 1).to_string());
     }
+    if let Some(limit) = options.tunnel_max_inflight {
+        envs.insert("ADX_TUNNEL_MAX_INFLIGHT".into(), limit.to_string());
+    }
     if let Some(seconds) = options.tunnel_http_timeout_seconds {
         envs.insert("ADX_TUNNEL_HTTP_TIMEOUT".into(), seconds.to_string());
     }
@@ -2084,6 +2087,12 @@ mod tests {
         tunneled.execution.tunnel_http_timeout_seconds = Some(3600);
         let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
         assert_eq!(explicit.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "3600");
+        tunneled.execution.tunnel_max_inflight = Some(32);
+        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        assert_eq!(explicit.envs["ADX_TUNNEL_MAX_INFLIGHT"], "32");
+        tunneled.execution.tunnel_max_inflight = Some(65);
+        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
+        tunneled.execution.tunnel_max_inflight = Some(32);
         tunneled.execution.tunnel_http_timeout_seconds = Some(0);
         assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
         assert!(request.sandbox_id.is_empty());

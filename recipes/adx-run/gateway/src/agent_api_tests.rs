@@ -1068,39 +1068,78 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         ))),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
     });
-    let gateway = Arc::new(
-        Ingress::new(
-            Arc::new(IngressRouteResolver::new(routes.clone())),
-            DataPlaneL4Connector::new(H2PoolConfig::default()),
-            IngressAuthenticator::with_verifier(Arc::new(Identity)),
-            50090,
-            8765,
-            "127.0.0.1:1",
-            vec![StaticRoute::Prefix("/api".into())],
+    let build_gateway = |auth, extension| {
+        Arc::new(
+            Ingress::new(
+                Arc::new(IngressRouteResolver::new(routes.clone())),
+                DataPlaneL4Connector::new(H2PoolConfig::default()),
+                auth,
+                50090,
+                8765,
+                "127.0.0.1:1",
+                vec![StaticRoute::Prefix("/api".into())],
+            )
+            .with_port_host_domain(Some("sandbox.test".into()))
+            .with_e2b_enabled(true)
+            .with_extension(Arc::new(extension)),
         )
-        .with_port_host_domain(Some("sandbox.test".into()))
-        .with_e2b_enabled(true)
-        .with_extension(Arc::new(AgentExtension::new(api))),
+    };
+    let key_auth = IngressAuthenticator::with_verifier(Arc::new(Identity));
+    let gateway = build_gateway(key_auth.clone(), AgentExtension::new(api.clone()));
+    let instance_gateway = build_gateway(key_auth, AgentExtension::instance_only());
+    let fixed_tenant_gateway = build_gateway(
+        IngressAuthenticator::for_unauthenticated_tenant("tenant".into()).unwrap(),
+        AgentExtension::new(api),
     );
-    let fixed = Arc::new(
-        Ingress::new(
-            Arc::new(IngressRouteResolver::new(routes)),
-            DataPlaneL4Connector::new(H2PoolConfig::default()),
-            IngressAuthenticator::with_verifier(Arc::new(Identity)),
-            50090,
-            8765,
-            "127.0.0.1:1",
-            vec![StaticRoute::Prefix("/api".into())],
+
+    let (mut sender, server, client) = connection(
+        fixed_tenant_gateway.clone(),
+        IngressSecurity::AuthenticatedHttp,
+    )
+    .await;
+    let response = sender
+        .send_request(
+            Request::builder()
+                .uri("/api/agent/v2/templates/demo/aliases/production/bindings")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
         )
-        .with_port_host_domain(Some("sandbox.test".into()))
-        .with_e2b_enabled(true)
-        .with_extension(Arc::new(AgentExtension::instance_only())),
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json(response).await["bindings"],
+        serde_json::json!([binding])
     );
-    for (gateway, selector, binding_headers) in [
-        (gateway, "target=urn:adx:template:demo:production", true),
-        (fixed, "target=urn:adx:instance:api", false),
+    client.abort();
+    server.abort();
+
+    for (gateway, selector, binding_headers, tenant_key) in [
+        (
+            gateway,
+            "target=urn:adx:template:demo:production",
+            true,
+            Some("tenant"),
+        ),
+        (
+            instance_gateway,
+            "target=urn:adx:instance:api",
+            false,
+            Some("tenant"),
+        ),
+        (
+            fixed_tenant_gateway,
+            "target=urn:adx:template:demo:production",
+            true,
+            None,
+        ),
     ] {
-        let (mut sender, server, client) = connection(gateway.clone(), IngressSecurity::Tls).await;
+        let security = if tenant_key.is_some() {
+            IngressSecurity::Tls
+        } else {
+            IngressSecurity::AuthenticatedHttp
+        };
+        let (mut sender, server, client) = connection(gateway.clone(), security).await;
         let mut req = Request::builder()
             .method("POST")
             .uri(format!("/agent/http/chat?{selector}&port={port}&{QUERY}"))
@@ -1108,10 +1147,12 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             .header("e2b-sandbox-id", "unpublished-test-sandbox")
             .header("e2b-sandbox-port", "8080")
             .header("x-business", "keep")
-            .header("x-adx-auth", "tenant")
             .header("authorization", "Basic business-http")
             .header("x-auth", "not-the-platform-credential")
             .header("x-adx-parameters", "%malformed");
+        if let Some(key) = tenant_key {
+            req = req.header("x-adx-auth", key);
+        }
         if binding_headers {
             req = req.header("x-adx-binding-id", "user%3Aa%2F%E4%B8%AD%E6%96%87%252F");
         }
@@ -1144,7 +1185,7 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         client.abort();
         server.abort();
 
-        let (mut sender, server, client) = connection(gateway.clone(), IngressSecurity::Tls).await;
+        let (mut sender, server, client) = connection(gateway.clone(), security).await;
         let mut req = Request::builder()
             .uri(format!("/agent/ws/socket?{selector}&port={port}&{QUERY}"))
             .header("host", "public.example")
@@ -1153,9 +1194,11 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             .header("connection", "upgrade")
             .header("upgrade", "websocket")
             .header("sec-websocket-protocol", "chat")
-            .header("x-adx-auth", "Bearer tenant")
             .header("authorization", "Sandbox business-ws")
             .header("x-auth", "not-the-platform-credential");
+        if let Some(key) = tenant_key {
+            req = req.header("x-adx-auth", format!("Bearer {key}"));
+        }
         if binding_headers {
             req = req.header("x-adx-binding-id", "user%3Aa%2F%E4%B8%AD%E6%96%87%252F");
         }
@@ -1184,6 +1227,9 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         assert!(!headers.contains_key("x-adx-binding-id"));
         client.abort();
         server.abort();
+        if tenant_key.is_none() {
+            continue;
+        }
         // The alias is scoped to the tenant. An explicit Environment reaches
         // route authorization, while the other tenant has no matching alias.
         let other_tenant_status = if binding_headers {

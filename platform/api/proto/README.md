@@ -118,7 +118,12 @@ level, percent and last transition, plus the observation stamp and consecutive
 sampling failures); the field stays absent until the first successful sample and
 feeds in-memory coordinator state only, without persistence. Only enabled
 pressure resources populate their optional `memory` or `disk` message; disabled
-resources are omitted. InspectNode reads
+resources are omitted. A rejecting heartbeat can also carry
+`admission_blockers` from its current local admission decision. The list
+can contain several reasons and distinguishes pressure thresholds from
+resource-ledger overcommit. An empty list on a rejecting heartbeat provides no
+cause information. Coordinator can add its own admission gates when serving the
+node-scoped autoscaling management query. InspectNode reads
 the complete authoritative catalog only for the current registered session with
 allocation admission closed. Startup uses the reconciliation flag; a validated
 live session closes allocation admission for periodic inspection while preserving

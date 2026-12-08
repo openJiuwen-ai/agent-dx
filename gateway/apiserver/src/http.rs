@@ -503,6 +503,7 @@ impl Api {
                 json!({"capabilities": [
                     "workload-probes-v1",
                     "tunnel-http-timeout-v1",
+                    "tunnel-concurrency-v1",
                     "host-path-denylist-v1",
                     "host-path-lookup-v1",
                     "workspace-quota-termination-v1",

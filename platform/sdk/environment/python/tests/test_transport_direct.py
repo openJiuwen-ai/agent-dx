@@ -1760,10 +1760,11 @@ def test_reverse_tunnel_url_uses_gateway_tunnel_alias():
             return original_client._safe_id(environment_id)
 
     class FakeTunnelClient:
-        def __init__(self, upstream, token=None, *, environment_id=None):
+        def __init__(self, upstream, token=None, *, environment_id=None, max_inflight=None):
             seen["upstream"] = upstream
             seen["token"] = token
             seen["environment_id"] = environment_id
+            seen["max_inflight"] = max_inflight
 
         @staticmethod
         def start(url, timeout=60):
@@ -1856,9 +1857,10 @@ def test_reverse_tunnel_uses_frontend_returned_tunnel_metadata():
             return original_client._safe_id(environment_id)
 
     class FakeTunnelClient:
-        def __init__(self, upstream, token=None, *, environment_id=None):
+        def __init__(self, upstream, token=None, *, environment_id=None, max_inflight=None):
             seen["token"] = token
             seen["environment_id"] = environment_id
+            seen["max_inflight"] = max_inflight
 
         @staticmethod
         def start(url, timeout=60):

@@ -373,6 +373,10 @@ class EnvironmentClient:
         """Reject unsupported servers before accepting a probe-dependent create."""
         self._require_capability("workload-probes-v1", "workload probes")
 
+    def require_tunnel_concurrency(self) -> None:
+        """Reject unsupported servers before sending a concurrency-dependent create."""
+        self._require_capability("tunnel-concurrency-v1", "tunnel concurrency")
+
     def require_tunnel_http_timeout(self) -> None:
         """Reject unsupported servers before sending a timeout-dependent create."""
         self._require_capability("tunnel-http-timeout-v1", "tunnel HTTP timeouts")
