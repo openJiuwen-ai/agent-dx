@@ -44,6 +44,9 @@ components:
         cpu: '2'
         memory: 4Gi
 
+# Set an object to derive requests from limits; null preserves caller requests.
+oversubscription: null
+
 scheduling:
   placement: pack
 

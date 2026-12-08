@@ -429,6 +429,7 @@ service_impl!(
             assert_eq!(r.caller.unwrap().tenant_id, "tenant");
             let view = pb::SnapshotPreparationView {
                 name: r.name,
+                resources: r.resources,
                 template_id: id.clone(),
                 preparation_id: id,
                 phase: pb::SnapshotPreparationPhase::Registered as i32,
@@ -627,6 +628,9 @@ impl Fixture {
         Self::with_claim_mode(retention, local_first, None).await
     }
     async fn with_claim_mode(retention: u64, local_first: bool, persist: Option<bool>) -> Self {
+        Self::with_resources(retention, local_first, persist, Value::Null).await
+    }
+    async fn with_resources(retention: u64, local_first: bool, persist: Option<bool>, ratios: Value) -> Self {
         adx_transport::install_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -677,6 +681,9 @@ impl Fixture {
                 "env":{"ADX_ENVD_PATH":"/usr/local/bin/envd","ADX_ENVD_SHA256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ADX_ENVD_DEFAULT_USER":"user","ADX_ENVD_DEFAULT_WORKDIR":"/workspace"}
             }
         });
+        if !ratios.is_null() {
+            config["oversubscription"] = ratios;
+        }
         if let Some(persist) = persist {
             config["persist_local_claim"] = json!(persist);
         }

@@ -383,6 +383,7 @@ class CreateRequestTests(unittest.TestCase):
             ({"storage_mb": 8192}, (8192, 0)),
             ({"storage_mb": 8192, "storage_limit_mb": 12288}, (8192, 12288)),
             ({"storage_mb": 8192, "storage_limit_mb": 8192}, (8192, 8192)),
+            ({"storage_mb": 8192, "storage_limit_mb": 4096}, (8192, 4096)),
             ({"storage_limit_mb": 12288}, (None, 12288)),
         )
         for options, expected in cases:
@@ -401,7 +402,6 @@ class CreateRequestTests(unittest.TestCase):
             ({"storage_limit_mb": True}, TypeError),
             ({"storage_limit_mb": "8192"}, TypeError),
             ({"storage_limit_mb": -8192}, ValueError),
-            ({"storage_mb": 8192, "storage_limit_mb": 4096}, ValueError),
         )
         for options, error_type in cases:
             with self.subTest(options=options), self.assertRaises(error_type):

@@ -779,6 +779,19 @@ pub fn create_spec_with_environment(
     caller: &pb::CallerContext,
     runtime_profile: Option<&adx_core::runtime_profile::RuntimeProfile>,
 ) -> Result<pb::EnvironmentSpec, Status> {
+    create_spec_with_oversubscription(body, caller, runtime_profile, None)
+}
+
+/// Convert a public create using the deployment-owned resource ratios.
+pub fn create_spec_with_oversubscription(
+    body: Value,
+    caller: &pb::CallerContext,
+    runtime_profile: Option<&adx_core::runtime_profile::RuntimeProfile>,
+    oversubscription: Option<&crate::config::Oversubscription>,
+) -> Result<pb::EnvironmentSpec, Status> {
+    if let Some(oversubscription) = oversubscription {
+        oversubscription.validate().map_err(invalid)?;
+    }
     if let Some(e) = runtime_profile {
         e.validate().map_err(|e| invalid(&e.to_string()))?;
     }
@@ -802,6 +815,7 @@ pub fn create_spec_with_environment(
         root.r#type = "image".into();
     }
     let snapshot = (!r.snapshot_id.trim().is_empty()).then(|| r.snapshot_id.trim().to_string());
+    let oversubscription = oversubscription.filter(|_| snapshot.is_none());
     if r.tunnel.http_timeout_seconds.is_some() {
         if !r.tunnel.enabled {
             return Err(invalid(
@@ -865,7 +879,9 @@ pub fn create_spec_with_environment(
         return Err(invalid("storageMb must be positive"));
     }
     let cpu = positive(
-        if r.cpu == 0 && snapshot.is_none() {
+        if oversubscription.is_some() && r.cpu_limit > 0 {
+            r.cpu_limit
+        } else if r.cpu == 0 && snapshot.is_none() {
             1000
         } else {
             r.cpu
@@ -873,16 +889,25 @@ pub fn create_spec_with_environment(
         1,
     )?;
     let memory = positive(
-        if r.memory == 0 && snapshot.is_none() {
+        if oversubscription.is_some() && r.mem_limit > 0 {
+            r.mem_limit
+        } else if r.memory == 0 && snapshot.is_none() {
             2048
         } else {
             r.memory
         },
         1048576,
     )?;
-    let disk = positive(r.storage.unwrap_or(0), 1048576)?;
-    if r.cpu_limit < 0 || r.mem_limit < 0 {
-        return Err(invalid("limits cannot be negative"));
+    let disk = positive(
+        if oversubscription.is_some() && r.storage_limit_mb > 0 {
+            r.storage_limit_mb
+        } else {
+            r.storage.unwrap_or(0)
+        },
+        1048576,
+    )?;
+    if r.cpu < 0 || r.memory < 0 || r.cpu_limit < 0 || r.mem_limit < 0 {
+        return Err(invalid("resources cannot be negative"));
     }
     let policy = affinities(r.affinities, r.labels)?;
     if r.env.keys().any(|k| {
@@ -934,6 +959,17 @@ pub fn create_spec_with_environment(
     {
         return Err(invalid("resource limits cannot be below requests"));
     }
+    let (cpu, memory, disk) = if let Some(oversubscription) = oversubscription {
+        use crate::config::Oversubscription;
+        (
+            Oversubscription::request(cpu_limit, oversubscription.cpu),
+            Oversubscription::request(memory_limit, oversubscription.memory),
+            Oversubscription::request(disk_limit, oversubscription.disk),
+        )
+    } else {
+        // Unconfigured creates and snapshot restores preserve their request geometry.
+        (cpu, memory, disk)
+    };
     let readonly = if explicit_local_rootfs {
         let runsc = root.runtime == "runsc";
         let readonly = root.readonly.unwrap_or(!runsc);
