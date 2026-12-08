@@ -83,6 +83,10 @@
         "runtime": {
           "type": "string"
         },
+        "ingress_der_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
         "registry": {
           "type": "string"
         },

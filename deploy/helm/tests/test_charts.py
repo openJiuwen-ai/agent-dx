@@ -69,6 +69,17 @@ def _apiserver_configs(docs):
 
 
 class CoreHelmChartTests(unittest.TestCase):
+    def test_coordinator_mounts_configured_ingress_peer_key(self):
+        objects = _render_core(
+            mode="disabled", extra=["secrets.ingress_der_key=run-ingress.der"]
+        )
+        coordinator = _by_kind_name(objects)[("Deployment", "coordinator")]
+        volumes = coordinator["spec"]["template"]["spec"]["volumes"]
+        credentials = next(volume for volume in volumes if volume["name"] == "credentials")
+        self.assertIn(
+            {"key": "run-ingress.der", "path": "ingress.der"}, credentials["secret"]["items"]
+        )
+
     def test_helm_show_values_includes_workload_defaults_and_public_redis_image(self):
         result = _helm(["show", "values", str(CORE_CHART)])
         self.assertEqual(result.returncode, 0, result.stderr)

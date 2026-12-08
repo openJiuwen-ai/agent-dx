@@ -25,6 +25,12 @@ The Node runtime uses `images.node` or its `images.adx-node` override. Helm rend
 
 To add the Agent recipe (`adx-activator` and `adx-run-ingress`), install [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml) as a separate release using the same namespace.
 
+## Ingress identity
+
+Coordinator loads the Ingress peer certificate from `secrets.runtime`. Set
+`secrets.ingress_der_key` when the binary leaf certificate is stored under a
+different key. It must match the certificate presented by Ingress for mTLS.
+
 ## Node checkpoint recovery
 
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.

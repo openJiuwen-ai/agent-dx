@@ -75,6 +75,14 @@
           "type": "string",
           "minLength": 1
         },
+        "ingress_cert_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "ingress_private_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
         "activator": {
           "type": "string",
           "minLength": 1

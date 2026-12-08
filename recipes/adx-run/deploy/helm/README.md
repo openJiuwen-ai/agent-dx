@@ -10,7 +10,7 @@ Deploys the optional Agent recipe (`adx-activator` and `adx-run-ingress`) alongs
 - Provide container images carrying `/opt/adx/bin/adx-activator` and `/opt/adx/bin/adx-run-ingress`, or supply `images.activator` and `images.run-ingress` separately.
 - Reference Core's runtime Secret (`secrets.core`), Coordinator/API Server endpoints (`core.apiserver_url`, `core.platform_namespace`), and Redis host/DB (`core.redis_host`, `run.redis_db`). The Activator uses the `service-token` in that Secret (`ADX_ACTIVATOR_SERVICE_TOKEN`) for delegated tenant calls (`x-adx-agent-authorization` + `x-adx-tenant`) and snapshot reference updates; if `secrets.activator` refers to a separate Secret, ensure it matches Core's `service-token`.
 - For a trusted single-tenant deployment, set the Run Chart's `core.unauthenticated_tenant` to the same tenant ID as `auth.unauthenticated_tenant` in the Core Chart. Any reachable client can then use that tenant's Agent v2 management, HTTP, and WebSocket endpoints without a key. Restrict network access to Run Ingress and Core API Server to trusted clients. Leave both values empty to require a tenant key in `X-ADX-AUTH`.
-- The default `run-ingress` Service uses the Core Ingress certificate. For existing certificates, verify that the serving certificate covers the hostname clients will use.
+- The default `run-ingress` Service uses the Core Ingress certificate. To use a separate identity, set `secrets.ingress_cert_key` and `secrets.ingress_private_key` to the certificate and private-key entries in `secrets.core`. Set Core's `secrets.ingress_der_key` to the matching DER leaf certificate. Verify the certificate covers the Service hostname and supports server and client authentication.
 
 ## Usage
 
