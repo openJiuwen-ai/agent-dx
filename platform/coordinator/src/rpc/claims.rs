@@ -467,6 +467,30 @@ impl CoordinatorRpc {
                 ))),
             });
         }
+        // The publication guard and in-flight marker exclude deletion while
+        // this await is pending. Fence only this owner and its Workers: normal
+        // heartbeats and unrelated placements must not invalidate the result.
+        let previous = state.lifecycle.environments.get(&spec.id);
+        let authority = (state.session.epoch(), state.recovery_generation);
+        let workers: BTreeMap<_, _> = std::iter::once(node.as_str())
+            .chain(
+                previous
+                    .iter()
+                    .map(|record| record.assignment.node_id.as_str()),
+            )
+            .map(|id| {
+                (
+                    id.to_owned(),
+                    (
+                        create_recovery::WorkerEvidence::capture(&state, id),
+                        state
+                            .live
+                            .get(id)
+                            .map(|live| Arc::clone(&live.create_channel)),
+                    ),
+                )
+            })
+            .collect();
         *state.claims_in_flight.entry(spec.id.clone()).or_default() += 1;
         drop(state);
         let outcome = self.0.claim(spec.clone(), candidate.clone()).await;
@@ -497,6 +521,37 @@ impl CoordinatorRpc {
         drop(state);
         let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
+        let current = state.lifecycle.environments.get(&spec.id);
+        let same_owner = match (&previous, &current) {
+            (None, None) => true,
+            (Some(previous), Some(current)) => Arc::ptr_eq(previous, current),
+            _ => false,
+        };
+        let same_workers = workers.iter().all(|(id, (before, channel))| {
+            create_recovery::WorkerEvidence::capture(&state, id).as_ref() == before.as_ref()
+                && state
+                    .live
+                    .get(id)
+                    .zip(channel.as_ref())
+                    .is_some_and(|(live, channel)| Arc::ptr_eq(&live.create_channel, channel))
+        });
+        if authority != (state.session.epoch(), state.recovery_generation)
+            || !same_owner
+            || !same_workers
+            || !workers.contains_key(&outcome.record().assignment.node_id)
+            || state
+                .live_claimant(&node, &candidate.node_session_id, self.0.heartbeat_timeout)
+                .is_err()
+        {
+            // Reject obsolete responses without invalidating an ownership
+            // assignment already covered by the healthy catalog. A Claim may
+            // still finish its durable write after a recovery barrier, so a
+            // changed recovery generation alone does not establish coverage.
+            if current.is_none_or(|stored| stored.assignment != outcome.record().assignment) {
+                state.set_recovery(true);
+            }
+            return Err(Status::unavailable("environment or worker changed during ownership claim; retry the same Environment ID"));
+        }
         let record = outcome.record().clone();
         state.accept_stored_claim(record.clone()).map_err(status)?;
         if let Some(deadline) = deadline.filter(|_| matches!(outcome, ClaimOutcome::Owned(_))) {
@@ -505,9 +560,6 @@ impl CoordinatorRpc {
                 (record.assignment.clone(), deadline.instant()),
             );
         }
-        state
-            .live_claimant(&node, &candidate.node_session_id, self.0.heartbeat_timeout)
-            .map_err(status)?;
         if matches!(outcome, ClaimOutcome::Owned(_)) {
             adx_observability::info!(event="local_environment_claim", environment_id=%record.spec.id,
                 node_id=%record.assignment.node_id, generation=record.assignment.generation,

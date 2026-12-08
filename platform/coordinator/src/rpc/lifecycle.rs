@@ -59,6 +59,16 @@ impl<T> Catalog<T> {
         &self.shards[(self.hash.hash_one(id) % SHARDS as u64) as usize]
     }
 
+    /// Fixed-shard scalar count. A busy or poisoned shard is unknown, never zero.
+    /// Independent lifecycle writers mean this is an observation, not a transaction.
+    pub(super) fn try_len(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for shard in &self.shards {
+            total = total.checked_add(shard.try_read().ok()?.len())?;
+        }
+        Some(total)
+    }
+
     pub(super) fn get(&self, id: &str) -> Option<Arc<T>> {
         read(self.shard(id)).get(id).cloned()
     }
@@ -886,5 +896,26 @@ mod tests {
         assert_eq!(lifecycle.version(), before + 1);
         lifecycle.set_recovering(false);
         assert_eq!(lifecycle.version(), before + 2);
+    }
+}
+
+#[cfg(test)]
+mod memory_count_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_count_does_not_clone_payloads_and_busy_shards_are_unknown() {
+        struct NotClone;
+        let catalog = Catalog::default();
+        assert_eq!(catalog.try_len(), Some(0));
+        catalog.insert("first".into(), NotClone);
+        catalog.insert("second".into(), NotClone);
+        assert_eq!(catalog.try_len(), Some(2));
+        assert_eq!(catalog.try_len(), Some(2));
+        let held = write(catalog.shard("first"));
+        assert_eq!(catalog.try_len(), None);
+        drop(held);
+        assert_eq!(catalog.try_len(), Some(2));
+        assert!(catalog.contains_key("first") && catalog.contains_key("second"));
     }
 }

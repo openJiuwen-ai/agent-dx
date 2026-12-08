@@ -730,7 +730,45 @@ fn create_deadline(
 
 #[derive(Clone)]
 pub struct CoordinatorRpc(Arc<Inner>);
+/// Scalar ownership counts, not heap byte estimates. State maps are sampled
+/// under State; lifecycle catalogs use fixed-shard nonblocking observations and
+/// may change independently. None means a catalog lock was unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoordinatorMemorySnapshot {
+    /// Environment records retained by the lifecycle catalog.
+    pub lifecycle_environments: Option<usize>,
+    /// Environment keys with pending create request-ID sets, not request-ID count.
+    pub lifecycle_requests: Option<usize>,
+    /// Environment keys with local reservation deadlines.
+    pub lifecycle_deadlines: Option<usize>,
+    /// Specs retained for scheduling or current durable ownership.
+    pub specs: usize,
+    /// Environment IDs eligible for terminal-failure collection scans.
+    pub failed_environments: usize,
+    /// Environment keys with central scheduling deadlines.
+    pub scheduling_deadlines: usize,
+    /// LiveNode entries, including expired entries awaiting retirement.
+    pub live_nodes: usize,
+    /// Node records retained by State, including offline registrations.
+    pub nodes: usize,
+}
 impl CoordinatorRpc {
+    /// Observe scalar map lengths without record traversal, payload clones or IO.
+    /// Awaiting State can be cancelled by the caller's observation budget.
+    pub async fn memory_snapshot(&self) -> CoordinatorMemorySnapshot {
+        let state = self.0.state.lock().await;
+        CoordinatorMemorySnapshot {
+            lifecycle_environments: state.lifecycle.environments.try_len(),
+            lifecycle_requests: state.lifecycle.requests.try_len(),
+            lifecycle_deadlines: state.lifecycle.deadlines.try_len(),
+            specs: state.specs.len(),
+            failed_environments: state.failed_environments.len(),
+            scheduling_deadlines: state.scheduling_deadlines.len(),
+            live_nodes: state.live.len(),
+            nodes: state.nodes.len(),
+        }
+    }
+
     /// Session must be acquired once by process startup. Restored nodes start
     /// unavailable and must register again before receiving new assignments.
     pub async fn new(
@@ -3140,10 +3178,14 @@ mod cancellation_tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
-    async fn expiry_waits_for_local_claim_then_preserves_its_assignment() {
-        let mut redis = cancellation_test_redis::Redis::new().await;
+    async fn claim_fixture() -> (
+        cancellation_test_redis::Redis,
+        Session,
+        CoordinatorRpc,
+        EnvironmentSpec,
+        mpsc::Receiver<PendingClaim>,
+    ) {
+        let redis = cancellation_test_redis::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
         let mut rpc = CoordinatorRpc::new(
             session.clone(),
@@ -3156,7 +3198,7 @@ mod cancellation_tests {
         .unwrap();
         // Replace the batch consumer so persistence is released at an exact
         // boundary, without sleeps or a race against the real batch window.
-        let (sender, mut claims) = mpsc::channel(1);
+        let (sender, claims) = mpsc::channel(1);
         // Volume notifications retain a Weak reference. Rebuild the uniquely
         // owned fixture so replacing the consumer does not require zero Weak refs.
         let mut inner = Arc::try_unwrap(rpc.0).ok().expect("fixture has one owner");
@@ -3202,12 +3244,23 @@ mod cancellation_tests {
                     sequence: 1,
                     last_seen: tokio::time::Instant::now(),
                     inspected: true,
-                    report: pb::RegisterNodeRequest::default(),
+                    report: pb::RegisterNodeRequest {
+                        session_id: "boot".into(),
+                        node_address: "127.0.0.1:1".into(),
+                        ..Default::default()
+                    },
                     create_channel: Default::default(),
                 },
             );
         }
-        let claiming = tokio::spawn({
+        (redis, session, rpc, spec, claims)
+    }
+
+    fn start_claim(
+        rpc: &CoordinatorRpc,
+        spec: &EnvironmentSpec,
+    ) -> tokio::task::JoinHandle<std::result::Result<pb::ClaimEnvironmentResponse, Status>> {
+        tokio::spawn({
             let service = rpc.clone();
             let spec = spec.clone();
             async move {
@@ -3216,7 +3269,7 @@ mod cancellation_tests {
                         "node".into(),
                         pb::ClaimEnvironmentRequest {
                             create_deadline_unix_millis: 0,
-                            request_id: String::new(),
+                            request_id: "claim-request".into(),
                             spec: Some(spec.into()),
                             node_session_id: "boot".into(),
                             devices: vec![],
@@ -3229,7 +3282,14 @@ mod cancellation_tests {
                     )
                     .await
             }
-        });
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn expiry_waits_for_local_claim_then_preserves_its_assignment() {
+        let (mut redis, session, rpc, spec, mut claims) = claim_fixture().await;
+        let claiming = start_claim(&rpc, &spec);
         let pending = claims.recv().await.unwrap();
         let deadline = tokio::time::Instant::now();
         {
@@ -3279,6 +3339,273 @@ mod cancellation_tests {
         assert_eq!(rpc.0.state.lock().await.scheduler.pending(0).unwrap(), 0);
         redis.crash();
     }
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn failed_collection_waits_for_claim_and_does_not_resurrect_its_owner() {
+        let (_redis, session, rpc, spec, mut claims) = claim_fixture().await;
+        let claiming = start_claim(&rpc, &spec);
+        let pending = claims.recv().await.unwrap();
+        let outcome = session
+            .claim(pending.spec, &pending.candidate)
+            .await
+            .unwrap();
+        rpc.0
+            .state
+            .lock()
+            .await
+            .invalidate_node("node")
+            .await
+            .unwrap();
+        // The durable claim succeeded, but the RPC has not consumed its result.
+        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 0);
+        assert!(session.get(&spec.id).await.unwrap().invalidated);
+        pending.response.send(Ok(outcome)).unwrap();
+        assert_eq!(
+            claiming.await.unwrap().unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+        {
+            let state = rpc.0.state.lock().await;
+            let current = state.lifecycle.environments.get(&spec.id).unwrap();
+            assert!(current.invalidated);
+            assert_eq!(
+                current.result.as_ref().unwrap().state,
+                EnvironmentState::Failed
+            );
+            assert!(!state
+                .scheduler
+                .snapshot()
+                .environments()
+                .contains_key(&spec.id));
+            assert!(state.claims_in_flight.is_empty());
+        }
+        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 1);
+        assert!(matches!(session.get(&spec.id).await, Err(Error::NotFound)));
+        let state = rpc.0.state.lock().await;
+        assert!(!state.lifecycle.environments.contains_key(&spec.id));
+        assert!(!state.lifecycle.requests.contains_key(&spec.id));
+        assert!(!state.lifecycle.deadlines.contains_key(&spec.id));
+        assert!(!state.specs.contains_key(&spec.id));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn completed_recovery_covers_multiple_late_claims_without_rearming() {
+        let (_redis, session, rpc, spec, mut claims) = claim_fixture().await;
+        {
+            let mut state = rpc.0.state.lock().await;
+            let mut node = state.nodes["node"].node.clone();
+            node.capacity.cpu_millis *= 3;
+            node.capacity.memory_bytes *= 3;
+            let stored = session
+                .register_session(
+                    node.clone(),
+                    "127.0.0.1:1".into(),
+                    "127.0.0.1:2".into(),
+                    Some(NodeSession {
+                        id: "boot".into(),
+                        sequence: 1,
+                        routable: true,
+                    }),
+                )
+                .await
+                .unwrap();
+            state.scheduler.register(node).unwrap();
+            state.nodes.insert("node".into(), stored);
+        }
+        let mut delayed = Vec::new();
+        for index in 0..3 {
+            let mut spec = spec.clone();
+            spec.id = format!("recovered-claim-{index}");
+            let claiming = start_claim(&rpc, &spec);
+            let pending = claims.recv().await.unwrap();
+            let outcome = session
+                .claim(pending.spec, &pending.candidate)
+                .await
+                .unwrap();
+            delayed.push((spec.id, claiming, pending.response, outcome));
+        }
+        rpc.0.state.lock().await.set_recovery(true);
+        let generation = {
+            let state = rpc.0.recovered_state().await.unwrap();
+            assert!(!state.needs_recovery);
+            for (id, _, _, outcome) in &delayed {
+                assert_eq!(
+                    state.lifecycle.environments.get(id).unwrap().assignment,
+                    outcome.record().assignment
+                );
+            }
+            state.recovery_generation
+        };
+        for (id, claiming, response, outcome) in delayed {
+            let current = rpc
+                .0
+                .state
+                .lock()
+                .await
+                .lifecycle
+                .environments
+                .get(&id)
+                .unwrap();
+            response.send(Ok(outcome)).unwrap();
+            assert_eq!(
+                claiming.await.unwrap().unwrap_err().code(),
+                tonic::Code::Unavailable
+            );
+            let state = rpc.0.state.lock().await;
+            assert!(!state.needs_recovery);
+            assert_eq!(state.recovery_generation, generation);
+            assert!(Arc::ptr_eq(
+                &current,
+                &state.lifecycle.environments.get(&id).unwrap()
+            ));
+            // An unrelated subsequent request's recovery preflight is a no-op.
+            drop(state);
+            let state = rpc.0.recovered_state().await.unwrap();
+            assert_eq!(state.recovery_generation, generation);
+        }
+        assert!(rpc.0.state.lock().await.claims_in_flight.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn late_claim_missing_from_recovery_still_requires_repair() {
+        for full_recovery in [false, true] {
+            let (_redis, session, rpc, spec, mut claims) = claim_fixture().await;
+            let claiming = start_claim(&rpc, &spec);
+            let pending = claims.recv().await.unwrap();
+            {
+                let mut state = rpc.0.state.lock().await;
+                state.set_recovery(true);
+                if !full_recovery {
+                    state.set_recovery(false);
+                }
+            }
+            {
+                let state = if full_recovery {
+                    rpc.0.recovered_state().await.unwrap()
+                } else {
+                    rpc.0.state.lock().await
+                };
+                assert!(!state.lifecycle.environments.contains_key(&spec.id));
+            }
+            // A Claim can retry its durable write after a recovery barrier.
+            let outcome = session
+                .claim(pending.spec, &pending.candidate)
+                .await
+                .unwrap();
+            pending.response.send(Ok(outcome)).unwrap();
+            assert_eq!(
+                claiming.await.unwrap().unwrap_err().code(),
+                tonic::Code::Unavailable
+            );
+            assert!(rpc.0.state.lock().await.needs_recovery);
+            let state = rpc.0.recovered_state().await.unwrap();
+            assert!(!state.needs_recovery);
+            assert_eq!(
+                state
+                    .lifecycle
+                    .environments
+                    .get(&spec.id)
+                    .unwrap()
+                    .assignment,
+                session.get(&spec.id).await.unwrap().assignment
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn late_claim_revalidates_its_context_without_blocking_unrelated_progress() {
+        for change in ["unrelated", "running", "reconnected", "recovered"] {
+            let (_redis, session, rpc, spec, mut claims) = claim_fixture().await;
+            let claiming = start_claim(&rpc, &spec);
+            let pending = claims.recv().await.unwrap();
+            let outcome = session
+                .claim(pending.spec, &pending.candidate)
+                .await
+                .unwrap();
+            if change == "running" {
+                let mut running = outcome.record().effective_record();
+                running.state = EnvironmentState::Running;
+                running.revision = 1;
+                running.runtime.ip = Some(std::net::Ipv4Addr::new(10, 0, 0, 1).into());
+                session
+                    .publish_initial(running, &pending.candidate.request_id, "boot")
+                    .await
+                    .unwrap();
+                let current = session.get(&spec.id).await.unwrap();
+                rpc.0
+                    .state
+                    .lock()
+                    .await
+                    .accept_stored_claim(current)
+                    .unwrap();
+            } else {
+                let mut state = rpc.0.state.lock().await;
+                if change == "recovered" {
+                    state.set_recovery(true);
+                    state.set_recovery(false);
+                } else {
+                    let live = state.live.get_mut("node").unwrap();
+                    live.expired = change == "reconnected";
+                    let channel = live.channel_for_registration(&live.report);
+                    assert_eq!(
+                        Arc::ptr_eq(&live.create_channel, &channel),
+                        change == "unrelated"
+                    );
+                    live.create_channel = channel;
+                    live.expired = false;
+                    live.sequence += 1;
+                    live.last_seen = tokio::time::Instant::now();
+                    if change == "unrelated" {
+                        let mut other = spec.clone();
+                        other.id = "unrelated".into();
+                        state.scheduler.submit(other.clone()).unwrap();
+                        state.specs.insert(other.id.clone(), other);
+                        state.scheduler.generation = session.next_generation().unwrap();
+                    }
+                }
+            }
+            pending.response.send(Ok(outcome)).unwrap();
+            let result = claiming.await.unwrap();
+            let state = rpc.0.state.lock().await;
+            assert!(state.claims_in_flight.is_empty());
+            if change == "unrelated" {
+                assert!(matches!(
+                    result.unwrap().outcome,
+                    Some(pb::claim_environment_response::Outcome::Owned(_))
+                ));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    tonic::Code::Unavailable,
+                    "{change}"
+                );
+                if change == "running" {
+                    assert_eq!(
+                        state
+                            .lifecycle
+                            .environments
+                            .get(&spec.id)
+                            .unwrap()
+                            .result
+                            .as_ref()
+                            .unwrap()
+                            .state,
+                        EnvironmentState::Running
+                    );
+                } else {
+                    assert!(!state.lifecycle.environments.contains_key(&spec.id));
+                    assert!(!state
+                        .scheduler
+                        .snapshot()
+                        .environments()
+                        .contains_key(&spec.id));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3287,3 +3614,7 @@ mod checkpoint_gc_tests;
 mod publication_tests;
 #[cfg(test)]
 mod snapshot_publication_tests;
+
+#[cfg(test)]
+#[path = "rpc/memory_tests.rs"]
+mod memory_observation_tests;

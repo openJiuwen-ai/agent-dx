@@ -449,7 +449,7 @@ impl Session {
                         .map(|header| -> Result<_> {
                             Ok(catalog::LifecycleFacts {
                                 header: header.clone(),
-                                environment: Some(next_value.clone()),
+                                environment: None,
                                 counter: Some(encode(&counters.value)?),
                                 transport: self.transport_generation(),
                             })
@@ -504,7 +504,7 @@ impl Session {
                 .arg(self.snapshot_templates_key())
                 .arg(&request_keys)
                 .arg(self.epoch.to_string()).arg(&field).arg(old.as_deref().unwrap_or(""))
-                .arg(next_value).arg(CREATE_RECEIPT_TTL.as_secs())
+                .arg(&next_value).arg(CREATE_RECEIPT_TTL.as_secs())
                 .arg(if published { "published" } else if pending_conflict { "conflict" } else { "initial" }).arg(node_session)
                 .arg(format!("node-session:{}", record.assignment.node_id))
                 .arg(counters.argument()?)
@@ -529,9 +529,13 @@ impl Session {
                     .arg(artifacts::artifact_key(artifact))
                     .arg(encode(artifact)?);
             }
+            let facts = facts.map(|mut facts| {
+                facts.environment = Some(next_value);
+                facts
+            });
             let values = vec![PublicationValue::Environment(
                 record.spec.id.clone(),
-                Some(Arc::new(next.clone())),
+                Some(Arc::new(next)),
             )];
             if catalog.is_some() || attaches_artifacts {
                 write.begin_write();
