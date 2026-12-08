@@ -1094,20 +1094,39 @@ impl CoordinatorRpc {
                 }
             }
         });
+        // Reconciliation can span many bounded pages while writes continue.
+        // Keep it independent of the one-second scalar-cache reader, and let
+        // only that reader publish snapshots so an older audit result cannot
+        // overwrite a newer read.
+        let audit_owner = weak.clone();
+        let audit = monitoring.clone();
         tokio::spawn(async move {
             let mut reconciled = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if audit_owner.strong_count() == 0 {
+                    break;
+                }
+                if reconciled.elapsed() < Duration::from_secs(300) {
+                    continue;
+                }
+                reconciled = std::time::Instant::now();
+                match audit.reconcile_business_counters().await {
+                    Ok(_) => (),
+                    Err(Error::Conflict) => break,
+                    Err(error) => {
+                        adx_observability::warn!(%error, "business summary reconciliation deferred")
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(cache) = weak.upgrade() else {
                     break;
                 };
-                let result = if reconciled.elapsed() >= Duration::from_secs(300) {
-                    reconciled = std::time::Instant::now();
-                    monitoring.reconcile_business_counters().await
-                } else {
-                    monitoring.business_counters().await
-                };
-                match result {
+                match monitoring.business_counters().await {
                     Ok(counters) => {
                         if let Ok(mut cache) = cache.write() {
                             *cache = Some(observation::BusinessSnapshot {
