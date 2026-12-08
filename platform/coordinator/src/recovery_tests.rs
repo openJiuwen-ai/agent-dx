@@ -46,6 +46,20 @@ fn placed_recovery() -> (Coordinator, EnvironmentSpec, Assignment) {
 }
 
 #[test]
+fn exact_migration_candidate_can_fit_on_a_paused_worker_without_opening_it() {
+    let (mut coordinator, spec, assignment) = placed_recovery();
+    let mut node = coordinator.snapshot().node("target").unwrap().clone();
+    node.available = false;
+    coordinator.register(node).unwrap();
+    assert!(!coordinator.migration_candidate(&spec, "target").unwrap());
+    coordinator.release(&assignment).unwrap();
+    assert!(coordinator.migration_candidate(&spec, "target").unwrap());
+    assert!(!coordinator.migration_candidate(&spec, "missing").unwrap());
+    assert_eq!(coordinator.recovery_candidate(&spec).unwrap(), None);
+    assert!(!coordinator.local_candidate(&spec, "target", &[]).unwrap());
+}
+
+#[test]
 fn durable_recovery_spec_accepts_claim_without_changing_assignment_or_reservation() {
     let (mut coordinator, spec, assignment) = placed_recovery();
     let reserved = coordinator.node_resources("target").unwrap();

@@ -210,6 +210,532 @@ async fn evacuation_defers_when_a_pinned_claim_cannot_dispatch() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_capacity_loss_after_pause_resumes_source_and_allows_retry() {
+    scoped_v1_capacity_loss(ScopedV1CapacityLoss::Reported).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_repeated_admission_rejection_does_not_checkpoint_source() {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let original = rig.session.get("sleep").await.unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) = prepare_scoped_v1_migration(
+        &rig,
+        original.assignment.generation,
+        running.revision,
+        period,
+    )
+    .await;
+    let advertised = rig.session.snapshot().await.unwrap().nodes["b"]
+        .node
+        .capacity;
+    rig.target.manager.set_sandboxd_healthy(false).unwrap();
+    let checkpoint = Arc::new(Notify::new());
+    *rig.source.backend.checkpoint_gate.lock().unwrap() = Some(checkpoint.clone());
+
+    for operation_id in ["rejected-first", "rejected-retry"] {
+        // Keep the same healthy registration and advertised capacity while
+        // the target's local recovery admission remains closed.
+        report(&mut rig.target, &rig.address, period).await.unwrap();
+        assert_eq!(
+            rig.session.snapshot().await.unwrap().nodes["b"]
+                .node
+                .capacity,
+            advertised
+        );
+        migrate["operation_id"] = operation_id.into();
+        checkpoint.notify_one();
+        let deferred = post_upgrade(address, MIGRATE_PATH, migrate.clone()).await;
+        assert!(
+            timeout(
+                Duration::ZERO,
+                rig.source.backend.checkpoint_entered.notified()
+            )
+            .await
+            .is_err(),
+            "rejected admission must not checkpoint the source"
+        );
+        assert_eq!(deferred["outcome"], "deferred");
+        assert_eq!(deferred["retry_target_admission"], true);
+        assert_eq!(rig.session.get("sleep").await.unwrap(), original);
+        let task = rig.session.upgrade_task().await.unwrap().unwrap();
+        let operation = &task.operations[operation_id];
+        assert_eq!(operation.phase, "Deferred");
+        assert!(operation.retry_target_admission);
+        assert_eq!(operation.source_stopped_revision, None);
+        assert_eq!(
+            post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
+            deferred
+        );
+    }
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+
+    *rig.source.backend.checkpoint_gate.lock().unwrap() = None;
+    rig.target.manager.set_sandboxd_healthy(true).unwrap();
+    migrate["operation_id"] = "move-after-admission".into();
+    finish_capacity_retry(&mut rig, address, migrate, period).await;
+    let final_record = rig.session.get("sleep").await.unwrap();
+    assert_eq!(final_record.assignment.node_id, "b");
+    assert!(final_record.assignment.generation > original.assignment.generation);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_local_admission_loss_after_pause_resumes_source_and_allows_retry() {
+    scoped_v1_capacity_loss(ScopedV1CapacityLoss::LocalAdmission).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_admission_connect_failure_after_pause_resumes_source() {
+    scoped_v1_capacity_loss(ScopedV1CapacityLoss::ProbeUnavailable).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_admission_timeout_after_pause_resumes_source() {
+    scoped_v1_capacity_loss(ScopedV1CapacityLoss::ProbeTimeout).await;
+}
+
+enum ScopedV1CapacityLoss {
+    Reported,
+    LocalAdmission,
+    ProbeUnavailable,
+    ProbeTimeout,
+}
+
+async fn scoped_v1_capacity_loss(loss: ScopedV1CapacityLoss) {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let original: adx_core::Assignment = running.assignment.unwrap().try_into().unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) =
+        prepare_scoped_v1_migration(&rig, original.generation, running.revision, period).await;
+    let gate = Arc::new(Notify::new());
+    *rig.source.backend.checkpoint_gate.lock().unwrap() = Some(gate.clone());
+    let body = migrate.to_string();
+    let transfer =
+        tokio::spawn(async move { upgrade_response(address, "POST", MIGRATE_PATH, body).await });
+    timeout(
+        Duration::from_secs(3),
+        rig.source.backend.checkpoint_entered.notified(),
+    )
+    .await
+    .unwrap();
+    let advertised = rig.session.snapshot().await.unwrap().nodes["b"]
+        .node
+        .capacity;
+    match loss {
+        ScopedV1CapacityLoss::Reported => {
+            let reduced = Resources {
+                cpu_millis: 50,
+                memory_bytes: 64,
+                disk_bytes: 0,
+            };
+            rig.target.manager.update_capacity(reduced, period).unwrap();
+            rig.target.report.capacity = Some(reduced.into());
+        }
+        ScopedV1CapacityLoss::LocalAdmission => {
+            rig.target.manager.set_sandboxd_healthy(false).unwrap();
+        }
+        ScopedV1CapacityLoss::ProbeUnavailable | ScopedV1CapacityLoss::ProbeTimeout => {}
+    }
+    report(&mut rig.target, &rig.address, period).await.unwrap();
+    let retry_target_admission = !matches!(loss, ScopedV1CapacityLoss::Reported);
+    if retry_target_admission {
+        assert_eq!(
+            rig.session.snapshot().await.unwrap().nodes["b"]
+                .node
+                .capacity,
+            advertised
+        );
+    }
+    let _silent_listener = match loss {
+        ScopedV1CapacityLoss::ProbeUnavailable | ScopedV1CapacityLoss::ProbeTimeout => {
+            // Break only the node RPC endpoint. The latest registration and
+            // advertised capacity still describe an eligible receiver.
+            rig.target.task.abort();
+            assert!((&mut rig.target.task).await.unwrap_err().is_cancelled());
+            if matches!(loss, ScopedV1CapacityLoss::ProbeTimeout) {
+                Some(
+                    TcpListener::bind(&rig.target.report.node_address)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    *rig.source.backend.checkpoint_gate.lock().unwrap() = None;
+    gate.notify_one();
+
+    let (status, deferred) = timeout(Duration::from_secs(10), transfer)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(
+        stored.assignment, original,
+        "migration returned {status}: {deferred}"
+    );
+    assert_eq!(status, 200, "{deferred}");
+    assert_eq!(deferred["outcome"], "deferred");
+    assert_eq!(
+        deferred["retry_target_admission"]
+            .as_bool()
+            .unwrap_or(false),
+        retry_target_admission
+    );
+    let task = rig.session.upgrade_task().await.unwrap().unwrap();
+    assert_eq!(task.operations["move"].phase, "Deferred");
+    assert_eq!(
+        task.operations["move"].retry_target_admission,
+        retry_target_admission
+    );
+    assert_eq!(
+        post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
+        deferred
+    );
+    let restored = stored.result.unwrap();
+    assert_eq!(restored.state, adx_core::EnvironmentState::Running);
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+    migrate["operation_id"] = "move-after-capacity".into();
+    migrate["expected_source_revision"] = restored.revision.into();
+    match loss {
+        ScopedV1CapacityLoss::Reported => {
+            retry_after_capacity(&mut rig, address, migrate, period).await;
+        }
+        ScopedV1CapacityLoss::LocalAdmission => {
+            rig.target.manager.set_sandboxd_healthy(true).unwrap();
+            finish_capacity_retry(&mut rig, address, migrate, period).await;
+        }
+        ScopedV1CapacityLoss::ProbeUnavailable | ScopedV1CapacityLoss::ProbeTimeout => {
+            server.abort();
+            return;
+        }
+    }
+    let final_record = rig.session.get("sleep").await.unwrap();
+    assert_eq!(
+        final_record.result.unwrap().state,
+        adx_core::EnvironmentState::Running
+    );
+    assert!(final_record.assignment.generation > original.generation);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    assert!(!rig.target.manager.accepting_allocations());
+    server.abort();
+}
+
+async fn prepare_scoped_v1_migration(
+    rig: &Rig,
+    generation: u64,
+    revision: u64,
+    period: Duration,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+    serde_json::Value,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(adx_coordinator::autoscaling::serve(
+        listener,
+        rig.rpc.clone(),
+    ));
+    let mut v2 = worker("c", &rig.address, rig.remote.clone(), None).await;
+    v2.manager.isolate_upgrade_bootstrap().unwrap();
+    report(&mut v2, &rig.address, period).await.unwrap();
+    let mut next = json!({"node_id":"c","pod_uid":"c-pod","node_session_id":v2.report.session_id});
+    let task_id = "planned-migration";
+    post_upgrade(
+        address,
+        "tasks",
+        json!({"task_id":task_id,"epoch":1,"namespace":"test",
+        "daemonset_uid":"v2","source_daemonset_uid":"v1","scoped_registration":true,
+        "target_image":format!("image@sha256:{}", "d".repeat(64)),"nodes":[next]}),
+    )
+    .await;
+    next["task_id"] = task_id.into();
+    next["epoch"] = 1.into();
+    next["operation_id"] = "verify".into();
+    let permit = post_upgrade(address, "tasks/planned-migration/quiesce", next.clone()).await;
+    next["permit_id"] = permit["permit_id"].clone();
+    post_upgrade(address, "tasks/planned-migration/verify-node", next).await;
+    for (id, session, receiver) in [
+        ("a", &rig.source.report.session_id, false),
+        ("b", &rig.target.report.session_id, true),
+    ] {
+        post_upgrade(
+            address,
+            "tasks/planned-migration/drain-node",
+            json!({
+                "task_id":task_id,"epoch":1,"operation_id":format!("drain-{id}"),
+                "node_id":id,"pod_uid":format!("{id}-pod"),"node_session_id":session,
+                "register_source":true,"source_daemonset_uid":"v1","migration_target":receiver
+            }),
+        )
+        .await;
+    }
+    let migrate = json!({"task_id":task_id,"epoch":1,"operation_id":"move",
+        "node_id":"a","pod_uid":"a-pod","node_session_id":rig.source.report.session_id,
+        "environment_id":"sleep","target_node_id":"b", "expected_source_generation":generation,
+        "expected_source_revision":revision,"defer_on_capacity":true});
+    (address, server, migrate)
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_deferral_preserves_user_pause_and_unsupported_runtime() {
+    for user_pause in [true, false] {
+        let rig = Rig::new(Duration::from_secs(4)).await;
+        let running = rig.resume(false).await.unwrap().record.unwrap();
+        let assignment = running.assignment.clone().unwrap();
+        let (address, server, migrate) = prepare_scoped_v1_migration(
+            &rig,
+            assignment.generation,
+            running.revision,
+            Duration::from_secs(60),
+        )
+        .await;
+        if user_pause {
+            save_prepared_v1_move(&rig, assignment.generation, running.revision).await;
+            pb::node_service_client::NodeServiceClient::new(
+                channel(&rig.source.report.node_address, Principal::ApiServer).await,
+            )
+            .pause_environment(pb::PauseEnvironmentRequest {
+                assignment: Some(assignment.clone()),
+                caller: caller(),
+                operation_id: "user-pause".into(),
+                expected_revision: running.revision,
+                timeout_seconds: 10,
+                retention: Some(
+                    adx_core::lifecycle::RetentionPolicy::Ttl { ttl_seconds: 3600 }.into(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        } else {
+            rig.source
+                .backend
+                .unsupported_checkpoint
+                .store(true, Ordering::SeqCst);
+        }
+        let deferred = post_upgrade(address, MIGRATE_PATH, migrate.clone()).await;
+        assert_eq!(deferred["outcome"], "deferred");
+        assert_eq!(deferred["generation"], assignment.generation);
+        assert_eq!(post_upgrade(address, MIGRATE_PATH, migrate).await, deferred);
+        let current = rig.session.get("sleep").await.unwrap();
+        assert_eq!(current.assignment.node_id, "a");
+        let record = current.result.unwrap();
+        if user_pause {
+            assert_eq!(record.state, adx_core::EnvironmentState::Paused);
+            assert_eq!(record.checkpoint.unwrap().id, "user-pause");
+        } else {
+            assert_eq!(record.state, adx_core::EnvironmentState::Running);
+            assert_eq!(record.runtime.id, running.runtime.unwrap().id);
+        }
+        assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
+        assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_defers_running_workload_without_captured_compatibility() {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let original: adx_core::Assignment = running.assignment.unwrap().try_into().unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) =
+        prepare_scoped_v1_migration(&rig, original.generation, running.revision, period).await;
+    // The advertised worker evidence preflights successfully, but an explicit
+    // non-default runtime profile can omit cross-node evidence at capture.
+    rig.source
+        .backend
+        .missing_recovery_profile
+        .store(true, Ordering::SeqCst);
+    let deferred = post_upgrade(address, MIGRATE_PATH, migrate.clone()).await;
+    assert_eq!(deferred["outcome"], "deferred");
+    assert_eq!(
+        post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
+        deferred
+    );
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(stored.assignment, original);
+    let restored = stored.result.unwrap();
+    assert_eq!(restored.state, adx_core::EnvironmentState::Running);
+    assert!(restored.checkpoint.unwrap().recovery_profile.is_empty());
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+
+    rig.source
+        .backend
+        .missing_recovery_profile
+        .store(false, Ordering::SeqCst);
+    migrate["operation_id"] = "move-with-captured-compatibility".into();
+    migrate["expected_source_revision"] = restored.revision.into();
+    retry_after_capacity(&mut rig, address, migrate, period).await;
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+async fn save_prepared_v1_move(rig: &Rig, generation: u64, source_revision: u64) {
+    // Persist the intent before delivering the migration RPC to adxlet.
+    let mut task = rig.session.upgrade_task().await.unwrap().unwrap();
+    let revision = task.revision;
+    task.operations.insert(
+        "move".into(),
+        adx_coordinator::storage::UpgradeOperation {
+            environment_id: "sleep".into(),
+            source_node_id: "a".into(),
+            target_node_id: "b".into(),
+            automatic_target: false,
+            source_generation: generation,
+            source_revision,
+            source_stopped_revision: None,
+            retry_target_admission: false,
+            source_session_id: rig.source.report.session_id.clone(),
+            target_session_id: rig.target.report.session_id.clone(),
+            was_running: true,
+            phase: "Prepared".into(),
+        },
+    );
+    rig.session
+        .save_upgrade(task, Some(revision))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_defers_prepared_pause_superseded_by_user_network_policy() {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let assignment = running.assignment.unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) =
+        prepare_scoped_v1_migration(&rig, assignment.generation, running.revision, period).await;
+    save_prepared_v1_move(&rig, assignment.generation, running.revision).await;
+    pb::node_service_client::NodeServiceClient::new(
+        channel(&rig.source.report.node_address, Principal::ApiServer).await,
+    )
+    .update_network_policy(pb::UpdateNetworkPolicyRequest {
+        assignment: Some(assignment.clone()),
+        caller: caller(),
+        operation_id: "user-network-policy".into(),
+        expected_revision: running.revision,
+        network: Some(adx_core::execution::NetworkPolicy::default().into()),
+    })
+    .await
+    .unwrap();
+    let changed = rig.session.get("sleep").await.unwrap();
+    let record = changed.result.as_ref().unwrap();
+    assert!(record.revision > running.revision);
+    assert_eq!(record.state, adx_core::EnvironmentState::Running);
+
+    let deferred = post_upgrade(address, MIGRATE_PATH, migrate.clone()).await;
+    assert_eq!(deferred["outcome"], "deferred");
+    assert_eq!(
+        post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
+        deferred
+    );
+    assert_eq!(rig.session.get("sleep").await.unwrap(), changed);
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+
+    migrate["operation_id"] = "move-after-network-policy".into();
+    migrate["expected_source_revision"] = record.revision.into();
+    retry_after_capacity(&mut rig, address, migrate, period).await;
+    let transferred = rig.session.get("sleep").await.unwrap();
+    assert_eq!(
+        transferred.spec.execution.network,
+        changed.spec.execution.network
+    );
+    assert_eq!(
+        transferred.result.unwrap().state,
+        adx_core::EnvironmentState::Running
+    );
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_defers_prepared_pause_after_checkpoint_expiry() {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let stored = rig.session.get("sleep").await.unwrap();
+    let original = stored.assignment.clone();
+    let expiry = stored
+        .result
+        .as_ref()
+        .unwrap()
+        .checkpoint
+        .as_ref()
+        .unwrap()
+        .expires_at_unix_seconds
+        .unwrap();
+    let controller = rig
+        .source
+        .manager
+        .environment(stored.spec, original.clone())
+        .unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) =
+        prepare_scoped_v1_migration(&rig, original.generation, running.revision, period).await;
+    save_prepared_v1_move(&rig, original.generation, running.revision).await;
+    // Deliver the existing checkpoint's timer before sending the migration Pause.
+    assert!(controller
+        .expire_checkpoint(expiry)
+        .await
+        .unwrap()
+        .is_none());
+    let expired = rig.session.get("sleep").await.unwrap();
+    let record = expired.result.as_ref().unwrap();
+    assert_eq!(expired.assignment, original);
+    assert_eq!(record.state, adx_core::EnvironmentState::Running);
+    assert_eq!(record.runtime.id, running.runtime.unwrap().id);
+    assert_eq!(record.revision, running.revision + 1);
+    assert!(record.checkpoint.is_none() && record.last_operation.is_none());
+
+    let first = upgrade_response(address, "POST", MIGRATE_PATH, migrate.to_string()).await;
+    let replay = upgrade_response(address, "POST", MIGRATE_PATH, migrate.to_string()).await;
+    assert_eq!((first.0, replay.0), (200, 200), "{first:?}, {replay:?}");
+    assert_eq!(first.1["outcome"], "deferred");
+    assert_eq!(first.1, replay.1);
+    let task = rig.session.upgrade_task().await.unwrap().unwrap();
+    assert_eq!(task.operations["move"].phase, "Deferred");
+    assert_eq!(task.operations["move"].source_stopped_revision, None);
+    assert_eq!(rig.session.get("sleep").await.unwrap(), expired);
+    assert_eq!(rig.source.backend.running.lock().unwrap().len(), 1);
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+
+    migrate["operation_id"] = "move-after-checkpoint-expiry".into();
+    migrate["expected_source_revision"] = record.revision.into();
+    retry_after_capacity(&mut rig, address, migrate, period).await;
+    let moved = rig.session.get("sleep").await.unwrap();
+    assert_eq!(moved.assignment.node_id, "b");
+    assert!(moved.assignment.generation > original.generation);
+    assert_eq!(
+        moved.result.unwrap().state,
+        adx_core::EnvironmentState::Running
+    );
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn migration_acceptance_rejects_source_version_changed_by_resume() {
     let rig = Rig::new(Duration::from_secs(4)).await;
     let paused = rig.session.get("sleep").await.unwrap();
@@ -229,6 +755,7 @@ async fn migration_acceptance_rejects_source_version_changed_by_resume() {
             source_generation: paused.assignment.generation,
             source_revision,
             source_stopped_revision: None,
+            retry_target_admission: false,
             source_session_id: rig.source.report.session_id.clone(),
             target_session_id: rig.target.report.session_id.clone(),
             was_running: false,
@@ -271,6 +798,7 @@ async fn migration_acceptance_rejects_replaced_node_sessions() {
                 source_generation: generation,
                 source_revision,
                 source_stopped_revision: None,
+                retry_target_admission: false,
                 source_session_id: if stale_source {
                     "replaced-source".into()
                 } else {
@@ -593,6 +1121,15 @@ async fn retry_after_capacity(
         .unwrap();
     rig.target.report.capacity = Some(capacity.into());
     report(&mut rig.target, &rig.address, period).await.unwrap();
+    finish_capacity_retry(rig, address, migrate, period).await;
+}
+
+async fn finish_capacity_retry(
+    rig: &mut Rig,
+    address: std::net::SocketAddr,
+    migrate: serde_json::Value,
+    period: Duration,
+) {
     let environment = migrate["environment_id"].as_str().unwrap();
     let body = migrate.to_string();
     let transfer =
@@ -1203,6 +1740,7 @@ async fn deferral_preserves_user_pause(drain: bool) {
             source_generation: before.assignment.generation,
             source_revision: checkpoint.revision,
             source_stopped_revision: None,
+            retry_target_admission: false,
             source_session_id: source_session.clone(),
             target_session_id: target_session.clone(),
             was_running: false,
@@ -1370,6 +1908,7 @@ async fn abort_preserves_user_pause_after_migration_acceptance() {
             source_generation: assignment.generation,
             source_revision: running.revision,
             source_stopped_revision: None,
+            retry_target_admission: false,
             source_session_id: source_session.clone(),
             target_session_id: target_session,
             was_running: true,

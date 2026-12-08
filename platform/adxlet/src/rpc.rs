@@ -358,6 +358,28 @@ impl pb::node_service_server::NodeService for NodeRpc {
         Ok(Response::new(actual))
     }
 
+    async fn check_node_recovery_admission(
+        &self,
+        request: Request<pb::NodeRecoveryAdmissionRequest>,
+    ) -> std::result::Result<Response<pb::NodeRecoveryAdmissionResponse>, Status> {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
+            return Err(Status::permission_denied("Coordinator identity required"));
+        }
+        let request = request.into_inner();
+        if self.session_id.is_empty() || request.node_session_id != self.session_id {
+            return Err(Status::failed_precondition("node process session changed"));
+        }
+        self.manager
+            .check_node_recovery_admission(request)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(pb::NodeRecoveryAdmissionResponse {}))
+    }
+
     async fn wake_node_reconciliation(
         &self,
         request: Request<pb::WakeNodeReconciliationRequest>,

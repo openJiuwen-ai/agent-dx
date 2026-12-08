@@ -457,6 +457,7 @@ impl ShardScheduler {
         node: &str,
         devices: &[adx_core::scheduling::DeviceAllocation],
         snapshot: &Snapshot,
+        planned_migration: bool,
     ) -> Result<bool> {
         let Some(state) = self.nodes.get(node) else {
             return Ok(false);
@@ -470,10 +471,14 @@ impl ShardScheduler {
             )
         };
         let prepared = Prepared::new(spec, snapshot);
+        let migration_view = (planned_migration && !state.node.available).then(|| Node {
+            available: true,
+            ..state.node.clone()
+        });
         if !self.framework.allows(
             spec,
             &Candidate {
-                node: &state.node,
+                node: migration_view.as_ref().unwrap_or(&state.node),
                 available,
                 devices: &free_devices,
                 snapshot,

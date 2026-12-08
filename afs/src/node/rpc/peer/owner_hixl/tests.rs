@@ -2950,12 +2950,14 @@ async fn auto_writer_uses_write_size_before_prepare_or_reusing_a_window() {
     assert_eq!(threshold, 512 * 1024);
     let mut auto = policy(DataMode::Auto);
     auto.min_write_bytes = threshold;
-    let fixture = fixture_windows(
+    // Keep the successor parked while this test checks transfer routing.
+    let fixture = fixture_parking(
         auto,
         true,
         MemorySource::new(content(), threshold),
         threshold,
         threshold,
+        Duration::from_secs(30),
     )
     .await;
 

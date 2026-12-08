@@ -4,6 +4,298 @@ use tokio::time::{interval_at, timeout, Instant};
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_migration_rebinds_receiver_and_retires_old_workers() {
+    let redis = common::Redis::new().await;
+    let proxy = crate::redis_proxy::Proxy::new(&redis.url).await;
+    let store =
+        adx_coordinator::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(2))
+            .await
+            .unwrap();
+    let session = store.begin(1).await.unwrap();
+    let mut rig = Rig::with_session(Duration::from_secs(2), 3600, spec(), redis, session).await;
+    let period = Duration::from_secs(60);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(adx_coordinator::autoscaling::serve(
+        listener,
+        rig.rpc.clone(),
+    ));
+    let mut v2 = worker("c", &rig.address, rig.remote.clone(), None).await;
+    v2.manager.isolate_upgrade_bootstrap().unwrap();
+    report(&mut v2, &rig.address, period).await.unwrap();
+    let mut next = json!({"task_id":"phase2","epoch":1,"operation_id":"verify","node_id":"c",
+        "pod_uid":"c-pod","node_session_id":v2.report.session_id});
+    post_upgrade(
+        address,
+        "tasks",
+        json!({"task_id":"phase2","epoch":1,"namespace":"test",
+        "daemonset_uid":"v2","source_daemonset_uid":"v1","scoped_registration":true,
+        "target_image":format!("image@sha256:{}", "d".repeat(64)),
+        "nodes":[{"node_id":"c","pod_uid":"c-pod","node_session_id":v2.report.session_id}]}),
+    )
+    .await;
+    let permit = post_upgrade(address, "tasks/phase2/quiesce", next.clone()).await;
+    next["permit_id"] = permit["permit_id"].clone();
+    post_upgrade(address, "tasks/phase2/verify-node", next.clone()).await;
+    let call = |action: &'static str, body: serde_json::Value| async move {
+        upgrade_response(address, "POST", action, body.to_string())
+            .await
+            .0
+    };
+    let mut source = json!({"task_id":"phase2","epoch":1,"operation_id":"drain-a",
+        "node_id":"a","pod_uid":"a-pod","node_session_id":rig.source.report.session_id,
+        "register_source":true,"source_daemonset_uid":"v1"});
+    let mut target = json!({"task_id":"phase2","epoch":1,"operation_id":"drain-b",
+        "node_id":"b","pod_uid":"b-pod","node_session_id":rig.target.report.session_id,
+        "register_source":true,"source_daemonset_uid":"v1","migration_target":true});
+    for args in [&source, &target] {
+        post_upgrade(address, "tasks/phase2/drain-node", args.clone()).await;
+    }
+    assert_eq!(call("tasks/phase2/quiesce", target.clone()).await, 409);
+    assert_eq!(
+        call("tasks/phase2/prepare-retire-v1", source.clone()).await,
+        503
+    );
+    let original = rig.session.get("sleep").await.unwrap();
+    let mut migrate = source.clone();
+    migrate["operation_id"] = "move".into();
+    migrate["environment_id"] = "sleep".into();
+    migrate["expected_source_generation"] = original.assignment.generation.into();
+    migrate["expected_source_revision"] = original.result.unwrap().revision.into();
+    migrate["target_node_id"] = "c".into();
+    assert_eq!(call("tasks/phase2/migrate", migrate.clone()).await, 429);
+    migrate["target_node_id"] = "b".into();
+    let body = migrate.to_string();
+    let first = tokio::spawn(async move {
+        upgrade_response(address, "POST", "tasks/phase2/migrate", body).await
+    });
+    timeout(Duration::from_secs(3), async {
+        while rig.session.get("sleep").await.unwrap().assignment.node_id != "b" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(first.await.unwrap().0, 200, "delay target adoption");
+    rig.target.task.abort();
+    let _ = (&mut rig.target.task).await;
+    let mut replacement = worker(
+        "b",
+        &rig.address,
+        rig.remote.clone(),
+        Some(&rig.target.report.node_address),
+    )
+    .await;
+    assert_eq!(
+        report(&mut replacement, &rig.address, period)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable,
+        "isolated target requires durable rebind authority before adoption"
+    );
+    target["node_session_id"] = replacement.report.session_id.clone().into();
+    let rebound = post_upgrade(address, "tasks/phase2/rebind-session", target.clone()).await;
+    assert_eq!(
+        rebound["operations"]["move"]["target_session_id"],
+        target["node_session_id"]
+    );
+    let replay = migrate.clone();
+    let transfer =
+        tokio::spawn(async move { post_upgrade(address, "tasks/phase2/migrate", replay).await });
+    report(&mut rig.source, &rig.address, period).await.unwrap();
+    report(&mut replacement, &rig.address, period)
+        .await
+        .unwrap();
+    let receipt = transfer.await.unwrap();
+    assert_eq!(receipt["node_id"], "b");
+    assert_eq!(receipt["state"], "Paused");
+    assert_eq!(
+        post_upgrade(address, "tasks/phase2/migrate", migrate).await,
+        receipt
+    );
+    let catalog = rig.session.snapshot().await.unwrap();
+    for id in ["a", "b"] {
+        assert!(catalog.nodes[id].scheduling_paused);
+        assert!(!catalog.nodes[id].node.available);
+    }
+    source["operation_id"] = "retire-a".into();
+    let ready = post_upgrade(address, "tasks/phase2/prepare-retire-v1", source.clone()).await;
+    assert_eq!(ready["nodes"]["a"]["phase"], "retirement_ready");
+    assert_eq!(
+        call("tasks/phase2/confirm-retire-v1", source.clone()).await,
+        503
+    );
+    let source_session = rig.source.report.session_id.clone();
+    rig.source.task.abort();
+    let _ = (&mut rig.source.task).await;
+    let mut departed = worker(
+        "a",
+        &rig.address,
+        rig.remote.clone(),
+        Some(&rig.source.report.node_address),
+    )
+    .await;
+    report(&mut departed, &rig.address, period).await.unwrap();
+    assert_ne!(departed.report.session_id, source_session);
+    assert_eq!(
+        call("tasks/phase2/confirm-retire-v1", source.clone()).await,
+        503
+    );
+    // The scaler already received the first empty proof. The replacement
+    // session loses its re-ack just as the cloud removal takes effect.
+    source["node_session_id"] = departed.report.session_id.clone().into();
+    departed
+        .backend
+        .inventory_hold_ms
+        .store(300, Ordering::SeqCst);
+    let retry = source.to_string();
+    let reack = tokio::spawn(async move {
+        upgrade_response(address, "POST", "tasks/phase2/prepare-retire-v1", retry).await
+    });
+    timeout(Duration::from_secs(3), async {
+        while rig.session.upgrade_task().await.unwrap().unwrap().nodes["a"].node_session_id
+            != departed.report.session_id
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    departed.task.abort();
+    let _ = (&mut departed.task).await;
+    assert_ne!(reack.await.unwrap().0, 200);
+    // Another session can register before ACK finishes the original removal.
+    // Confirm must reject that live session and retain the already approved proof.
+    let mut latest = worker(
+        "a",
+        &rig.address,
+        rig.remote.clone(),
+        Some(&rig.source.report.node_address),
+    )
+    .await;
+    report(&mut latest, &rig.address, period).await.unwrap();
+    assert_eq!(
+        call("tasks/phase2/confirm-retire-v1", source.clone()).await,
+        503
+    );
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::Node("a".into())).await,
+    );
+    client
+        .unregister_node(pb::UnregisterNodeRequest {
+            node_id: "a".into(),
+            session_id: latest.report.session_id.clone(),
+        })
+        .await
+        .unwrap();
+    let mut observer = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    // Hold only the retirement reply after Redis executes its durable CAS.
+    proxy.hold_matching_response(br#""phase":"retired""#);
+    let body = source.to_string();
+    let confirming = tokio::spawn(async move {
+        upgrade_response(address, "POST", "tasks/phase2/confirm-retire-v1", body).await
+    });
+    timeout(Duration::from_secs(5), proxy.gate.reached.notified())
+        .await
+        .unwrap();
+    let queue = timeout(
+        Duration::from_secs(1),
+        observer.get_scheduling_queue(pb::GetSchedulingQueueRequest {}),
+    )
+    .await;
+    proxy.release();
+    assert!(queue
+        .expect("unrelated queue read must respond while retirement CAS reply is held")
+        .unwrap()
+        .into_inner()
+        .environments
+        .is_empty());
+    let (status, confirmed) = confirming.await.unwrap();
+    assert_eq!(status, 200, "{confirmed}");
+    assert_eq!(confirmed["nodes"]["a"]["phase"], "retired");
+    assert_eq!(
+        post_upgrade(address, "tasks/phase2/confirm-retire-v1", source.clone()).await,
+        confirmed
+    );
+    let mut wrong_receipt = source.clone();
+    wrong_receipt["operation_id"] = "wrong-receipt".into();
+    assert_eq!(
+        call("tasks/phase2/confirm-retire-v1", wrong_receipt).await,
+        409
+    );
+    assert_eq!(
+        report(&mut rig.source, &rig.address, period)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(call("tasks/phase2/complete", next.clone()).await, 409);
+    let catalog = rig.session.snapshot().await.unwrap();
+    assert!(catalog.nodes["a"].scheduling_paused);
+    assert!(catalog.nodes["a"].upgrade_pause.is_none());
+    assert_eq!(
+        call("tasks/phase2/prepare-retire-v1", target.clone()).await,
+        503
+    );
+    pb::node_service_client::NodeServiceClient::new(
+        channel(&replacement.report.node_address, Principal::ApiServer).await,
+    )
+    .delete_environment(pb::DeleteEnvironmentRequest {
+        assignment: Some(
+            rig.session
+                .get("sleep")
+                .await
+                .unwrap()
+                .assignment
+                .try_into()
+                .unwrap(),
+        ),
+        caller: caller(),
+        node_session_id: replacement.report.session_id.clone(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    report(&mut replacement, &rig.address, period)
+        .await
+        .unwrap();
+    target["operation_id"] = "retire-b".into();
+    post_upgrade(address, "tasks/phase2/prepare-retire-v1", target.clone()).await;
+    pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::Node("b".into())).await,
+    )
+    .unregister_node(pb::UnregisterNodeRequest {
+        node_id: "b".into(),
+        session_id: replacement.report.session_id.clone(),
+    })
+    .await
+    .unwrap();
+    post_upgrade(address, "tasks/phase2/confirm-retire-v1", target).await;
+    assert_eq!(
+        post_upgrade(address, "tasks/phase2/complete", next).await["phase"],
+        "Completed"
+    );
+    assert_eq!(
+        post_upgrade(address, "tasks/phase2/confirm-retire-v1", source).await["phase"],
+        "Completed"
+    );
+    let departures = rig.session.departed_node_sessions().await.unwrap();
+    for session in [
+        source_session,
+        departed.report.session_id.clone(),
+        latest.report.session_id.clone(),
+    ] {
+        assert!(departures.contains(&("a".into(), session)));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn paused_worker_inventory_counts_accepted_memory_only_reservation() {
     let rig = Rig::new(Duration::from_secs(2)).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -978,6 +1270,14 @@ async fn abort_rebinds_late_original(restart_after_verify: bool) {
     let finalize = json!({"task_id": "planned-migration", "epoch": 1, "operation_id": "finalize",
         "stage": "finalize", "template_restored": true});
     if restart_after_verify {
+        // The release clears the task pause. New placements still rely on a
+        // heartbeat confirming admission from this session after release.
+        let snapshot = rig.session.snapshot().await.unwrap();
+        assert!(!snapshot.nodes["c"].scheduling_paused);
+        assert!(!snapshot.nodes["c"].node.available);
+        report(&mut replacement, &rig.address, period)
+            .await
+            .unwrap();
         let verified_session = replacement.report.session_id.clone();
         let (assignment, mut coordinator) =
             create_paused_on_late_original(&rig, &replacement).await;

@@ -6,6 +6,17 @@ pub(super) fn departure_field(id: &str, session: &str) -> String {
     format!("node-departed:{digest:x}")
 }
 
+impl UpgradeTask {
+    pub(super) fn fences_retired_registration(&self, id: &str) -> bool {
+        self.active()
+            && (self.retired_nodes.contains_key(id)
+                || self
+                    .nodes
+                    .get(id)
+                    .is_some_and(|node| node.v1 && node.phase == "retired"))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct RetiredNode {
     shard_id: usize,
@@ -293,7 +304,7 @@ impl Session {
             .transpose()?;
         if upgrade
             .as_ref()
-            .is_some_and(|task| task.active() && task.retired_nodes.contains_key(&node.id))
+            .is_some_and(|task| task.fences_retired_registration(&node.id))
         {
             return Err(Error::Conflict);
         }
