@@ -78,8 +78,10 @@ logs under `out/scale-plan/08/`. Redis is the existing native 7.2.5 test binary.
 The target directory is selected by
 `eval "$(python3 build/cache/cargo_cache.py env --mode isolated)"`.
 
-Code revision: `c1a1689943794971c43db1c34cf93dc39ce7ca7d` (the delivery report is committed separately; code
-and test sources match this revision, with the performance-revision distinctions below).
+Original implementation/test revision: `c1a1689943794971c43db1c34cf93dc39ce7ca7d`.
+The follow-up below adds test instrumentation and a Grafana consumer correction;
+production Rust paths remain at this revision. The delivery report is committed
+separately, with the performance-revision distinctions below.
 
 | Command (from repository root) | Result | Log under `out/scale-plan/08/` |
 | --- | --- | --- |
@@ -187,11 +189,12 @@ one test. Medians of three per-run statistics, in milliseconds:
 | 8 | Resume admission P50 / P95 | 1.829 / 8.150 | 1.909 / 2.795 |
 
 Linux zero-reader P95 shows no observed additional commit-path latency in these
-runs; eight-reader creation/resume P95 improves substantially. One-reader
-lifecycle latency remains higher. Therefore **strict lifecycle latency
-non-regression remains an open acceptance item**, pending stable-host/target
-cluster measurements and an agreed threshold. No real-cluster SLO is inferred
-from either OS's data. Logs, binaries, revision and machine-readable results:
+runs; eight-reader creation/resume P95 improves substantially. The one-reader
+increase triggered the controlled follow-up below. This original saturation
+workload waits after each completed response, so its offered rate and host CPU
+load differ by implementation; it is not sufficient to establish lifecycle
+latency regression. The unfavorable original data is retained. No real-cluster
+SLO is inferred from either OS's data. Logs, binaries, revision and machine-readable results:
 `linux-benchmark/{base,head}-{1,2,3}.log`, `linux-benchmark/bin/`,
 `linux-benchmark/code-revision.txt`, `linux-benchmark/results.json`.
 
@@ -261,3 +264,143 @@ separate evidence requirements.
   SLO, public HTTP create latency or full runtime restore latency. The additional
   total RSS when every object retains a latest interruption is reported by the
   committed scale test; index-only allocation accounting is not isolated.
+
+
+## Single-reader latency diagnosis, 2026-12-08
+
+Follow-up test/consumer revision: `25e8858ad3720fbfbdc3def66f80ce202c67a0ef`.
+The production Coordinator/storage code is unchanged from `c1a16899`.
+The diagnosis corrects the benchmark comparison, rather than adding CPU work or
+changing durability in the lifecycle path.
+
+`rpc::scale08_latency_tests::scale08_fixed_cadence_latency_diagnosis` uses one
+collector configuration per process, 100 warm-up and 200 measured admissions,
+20 ms absolute admission cadence, and 1 Hz absolute scrape cadence. Each single-collector
+case executes exactly six scrapes. It records every admission's reservation,
+commit, record fetch, create publication, Running-resume admission and resume
+publication. Separate Redis PING and same-transport revision reads are controls.
+Rows, arrival lateness, Redis command statistics and cgroup throttling counters
+are retained in JSON. Quantiles here use nearest rank; tables summarize the
+median of three run P95s, not a percentile of pooled or selected samples.
+
+The fixture still has 100,000 synthetic records across 1,000 node IDs. These
+measurements use unoptimized Rust test binaries, Linux arm64 in Docker Desktop,
+Redis 7.2.5 and AOF `appendfsync always`. The diagnostic `FSYNC=no` cases change
+only the isolated Redis fixture; production durability is unchanged. They did
+not remove the low-load difference. No other compile/test ran during timed
+workloads.
+
+Three controls separate implementation work from host execution conditions:
+
+1. `CPU_MS=600` replaces metrics with a 600 ms CPU-only blocking task each second;
+   it never reads the directory. The identical head binary's create P95 median
+   changed from 5.851 to 4.087 ms, resume from 2.345 to 1.998 ms, and PING from
+   0.485 to 0.282 ms. Reducing admission latency therefore does not require a
+   different implementation or a directory scan: changing background CPU load
+   alone reproduces it.
+2. `BACKGROUND_CPU=1` adds identical continuous CPU-only work to both revisions
+   while preserving their actual 1 Hz scrapes. The initial 2-CPU control was
+   confounded: base had 31–36 throttled periods (308–498 ms) while head had none.
+   Those results remain in the evidence and are not acceptance data. With a
+   temporary 4-CPU quota, all six matched cases had zero throttled periods/time.
+3. A shared `START_UNIX_MS` starts independent base/head processes at the same
+   time. Each owns its Redis server, catalog and admissions, while both
+   experience the same host load, including the base collector. Launch order
+   alternates. This corroborates the matched-load result without a synthetic
+   background task; it is a diagnostic comparison, not isolated-service
+   throughput or cluster capacity evidence.
+
+| Single collector, three runs | Base create / resume P95 (ms) | Head create / resume P95 (ms) | Base / head PING P95 (ms) |
+| --- | ---: | ---: | ---: |
+| 2 CPU, actual scrapes, no added work | 3.883 / 1.880 | 5.851 / 2.345 | 0.204 / 0.485 |
+| 2 CPU, CPU-only replacement | 3.915 / 1.810 | 4.087 / 1.998 | 0.251 / 0.282 |
+| 4 CPU, matched background + actual scrapes, no throttling | 3.164 / 1.256 | 2.649 / 1.207 | 0.137 / 0.158 |
+| 4 CPU, simultaneous actual scrapes, no added work | 4.058 / 2.105 | 3.964 / 2.252 | 0.227 / 0.234 |
+
+Matched 4-CPU run pairs (base → head) were create 4.317 → 2.777,
+2.787 → 2.371, 3.164 → 2.649 ms, and resume 2.235 → 1.281,
+1.182 → 1.168, 1.256 → 1.207 ms. No pair showed higher head admission P95.
+Create publication P95 medians were 17.208 → 20.750 microseconds; resume
+publication 9.417 → 12.292 microseconds (exact values in raw JSON). The added
+summary maintenance has a small measurable cost, not a zero-cost claim. Redis
+EVAL mean server execution medians were 14.03 → 17.12 microseconds across the
+whole fixture's EVAL mix; this is not a per-commit percentile or a direct measure
+of only the helper. No extra writer round trip was introduced.
+
+Base actual scrapes performed 36 catalog snapshots per six scrapes; head
+performed zero. In the first split-stage base run, admissions during a scrape
+had faster Redis controls but create-publication P95 1.260 ms versus 0.026 ms
+between scrapes, exposing the old scan's record-lock interference separately
+from the host-load effect. The head publication stage remained tens of
+microseconds. P95s of separate stages cannot be added to obtain total P95.
+
+The observed millisecond single-reader increase is a systematic workload/host
+execution bias plus run variation, rather than evidence of a millisecond
+regression in the added observation publication/counter code. Fixed-rate,
+matched-load controls do not reproduce that millisecond regression. The shared-
+host control still has a 0.147 ms (7.0%) higher median resume P95, with head higher
+in two of three pairs; this residual is retained and does not certify exact
+latency equality. Create P95 is lower in two of three shared-host pairs. These
+controls establish the dominant load bias, not that every remaining difference
+is random noise. The experiments do not
+identify a particular CPU-frequency, idle-state or hypervisor mechanism; no
+frequency tracing was performed. They close this local diagnosis, not a universal
+latency guarantee. Stable target-host thresholds, optimized-build public-API
+latency, runtime restoration and real-cluster SLO acceptance remain separate.
+
+The old `scale08_compare_scrapes_and_lifecycle_admission` is explicitly labeled a
+saturation workload. Use the fixed-cadence diagnostic for latency comparisons.
+The nonignored paused-clock contract
+`scrape_starts_follow_the_clock_instead_of_response_completion` proves that a
+40 ms response does not shift starts away from 0, 100, 200 and 300 ms.
+
+Reproduction (from each checkout, build concurrency 2; run one case at a time
+unless reproducing the explicitly simultaneous control):
+
+```sh
+cargo test --locked -p adx-coordinator --lib --no-run -j 2
+ADX_SCALE08_LATENCY_READERS=1 \
+ADX_SCALE08_LATENCY_SAMPLES=200 ADX_SCALE08_LATENCY_WARMUP=100 \
+ADX_SCALE08_LATENCY_ADMISSION_MS=20 ADX_SCALE08_LATENCY_SCRAPE_MS=1000 \
+ADX_SCALE08_LATENCY_FSYNC=always \
+ADX_SCALE08_LATENCY_OUTPUT=/tmp/scale08-latency.json \
+cargo test --locked -p adx-coordinator --lib -j 2 \
+  rpc::scale08_latency_tests::scale08_fixed_cadence_latency_diagnosis \
+  -- --exact --ignored --nocapture --test-threads=2
+```
+
+Copy the test module and its fixture helper/module registration unchanged to the
+recorded base checkout; do not replace baseline production modules. Select
+`ADX_SCALE08_LATENCY_CPU_MS=600` for the CPU-only replacement or
+`ADX_SCALE08_LATENCY_BACKGROUND_CPU=1` for matched background work. The shared
+start is a future Unix millisecond timestamp converted once to a monotonic
+clock. For simultaneous control, the archived `run-simultaneous.py` and per-case
+`*-command.json` contain the exact launch sequence and arguments. CPU quota was
+restored to 2 after each expanded-quota control.
+
+All follow-up artifacts are under `out/scale-plan/08/followup-single-reader/`:
+`{base,head}-{0,1,heat,no-0,no-1}.{log,json}` retain exploratory controls;
+`{base,head}-{actual,matched,placebo}-{1,2,3}.{log,json}` retain the full first
+matrix; `*-matched4-*.{log,json}` retain the nonthrottled control;
+`*-simultaneous-*.{log,json}` retain the shared-host control. Build logs, binary
+hashes, the launch script and machine-readable `results-summary.json` accompany
+them. The first exploratory four cases lack cgroup statistics because the
+initial instrumentation checked only the v2 path; later cases explicitly support
+this container's cgroup v1 path. Missing measurements are not zero.
+
+| Follow-up validation | Result | Log in follow-up directory |
+| --- | --- | --- |
+| Ordinary Coordinator lib UT, `cargo test --locked -p adx-coordinator --lib -j 2 -- --test-threads=2` | 176 passed, 123 ignored | `unit-followup.log` |
+| Future creation timestamp with State held, no catalog snapshots, skew flag exposed and unavailable age samples omitted; clearing the record restores zero samples | 1 passed | `clock-skew-contract.log` |
+| Fixed-cadence paused-clock contract | 1 passed | `clock-contract-v3.log` |
+| 40 isolated/paired diagnostic cases, 200 measured admissions each | 40 passed; 8,000 measured create/resume pairs | Individual logs/JSON above |
+| `make rust-check JOBS=2` | Passed: fmt, workspace all-target/all-feature Clippy, unwrap policy | `rust-check-followup.log` |
+| `make docs-check PYTHON=out/scale-plan/08/docs-venv/bin/python` | Passed: OpenAPI strict YAML, 14 tests, 209 documents | `docs-check-final.log` |
+
+The Grafana Wait Age Validity consumer now plots the existing fixed-dimension
+clock-skew flag alongside unknown-age counts. It does not turn unavailable
+counts into zero or scan objects to count future timestamps. Other reviewed
+suggestions did not require code changes: publication subtracts the exact prior
+record under its record shard; reconciliation contention returns retryable
+Unavailable, while Conflict fences the obsolete epoch's audit. All three review
+threads were answered and resolved after verification.
