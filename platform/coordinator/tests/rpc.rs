@@ -4434,8 +4434,16 @@ async fn inspect_node_uses_committed_cache_when_redis_is_unavailable() {
         .unwrap()
         .into_inner();
     redis.crash();
-    let after = node.inspect_node(request).await.unwrap().into_inner();
-    assert_eq!(after, before);
+    let mut after = node.inspect_node(request).await.unwrap().into_inner();
+    assert_ne!(
+        after.transfer_id, before.transfer_id,
+        "each first page starts a new transfer"
+    );
+    after.transfer_id.clone_from(&before.transfer_id);
+    assert_eq!(
+        after, before,
+        "committed directory and reference versions must be reused"
+    );
     // Empty background sweeps use the same committed inventory; neither a
     // recovery check nor dormant expiration needs a fresh durable catalog.
     assert_eq!(rpc.resume_pending().await.unwrap(), 0);
