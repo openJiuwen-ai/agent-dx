@@ -178,6 +178,7 @@ fn hundred_thousand_snapshots_and_holds_read_only_the_source_node() {
     for snapshot in snapshots {
         let mut deleted = snapshot.as_ref().clone();
         deleted.state = adx_core::snapshots::SnapshotState::Deleted;
+        deleted.revision += 1;
         drop(inventory.put_snapshot(deleted));
     }
     assert_eq!(inventory.references.view().artifacts.len(), 99_900);

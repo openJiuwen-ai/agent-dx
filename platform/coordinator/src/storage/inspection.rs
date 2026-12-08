@@ -185,7 +185,9 @@ impl InspectionInventory {
     }
     pub(super) fn put_snapshot(&mut self, next: Snapshot) -> Option<Arc<Snapshot>> {
         let old = self.snapshots.remove(&next.id);
-        if old.as_deref() != Some(&next) {
+        // Snapshot CAS advances the existing record revision on every change.
+        // Publishing its source version needs no template/reference payload walk.
+        if old.as_ref().is_none_or(|old| old.revision != next.revision) {
             let version = references::next_version();
             self.source_versions
                 .insert(next.source_node_id.clone(), version);
