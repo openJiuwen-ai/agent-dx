@@ -21,7 +21,7 @@ and remain outside that typed API.
 
 The default `activity-client` feature builds the core `adx-ingress` and `adx-relay` entrypoints without Agent or DigitalMate dependencies. Embedded and standalone Ingress both use `ingress::IngressService`; only the owning process changes. Standalone Ingress requires `ADX_INGRESS_CONTROL_CONFIG` pointing to [ingress-control.json](../build/config/examples/ingress-control.json). In mTLS mode, Coordinator maps the Ingress client certificate to the `ingress` role. Public listener TLS and Ingress-to-Node security remain separate settings; see [certificate-free deployment](../docs/deployment/no-tls.md) for HTTP/WS with internal network mode. The optional `etcd-watch` library and legacy test fixtures are retained separately; the managed Ingress entrypoint uses the new Coordinator route service.
 
-Agent business entrypoints (`/api/agent/v2/*`, `/agent/*`, and Agent SSH) live in [`recipes/adx-run/gateway/`](../recipes/adx-run/deploy/README.md) (`adx-run-ingress`), which embeds `data-plane-gateway` in-process.
+Agent business entrypoints (`/api/agent/v2/*`, `/agent/*`, and Agent SSH) live in [`recipes/adx-run/gateway/`](../recipes/adx-run/deploy/README.md) (`adx-run-ingress`), which embeds `data-plane-gateway` in-process. Extensions can mark authenticated application requests to preserve the business `Authorization` and raw query after the extension consumes platform credentials and routing selectors.
 
 The gateway is a member of the root Cargo workspace. Run from repository root:
 

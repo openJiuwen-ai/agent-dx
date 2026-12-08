@@ -2,12 +2,14 @@ use adx_cli::{http, Cli, Command, Configuration};
 use clap::Parser;
 use std::time::Duration;
 
+const BUSINESS_QUERY: &str = "instance=desk&token=a%2fb&tenant_id=team%20one&q=1&q=%2F";
+
 #[tokio::test]
-async fn http_omits_authorization_when_no_token_is_configured() {
+async fn http_omits_adx_auth_when_no_token_is_configured() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
-        assert!(!request.headers().contains_key("authorization"));
+        assert!(!request.headers().contains_key("x-adx-auth"));
         "hello"
     });
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -29,19 +31,18 @@ async fn http_routes_body_and_reports_binding_before_streaming_output() {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new().fallback(|request: axum::extract::Request| async {
         assert_eq!(request.method(), "POST");
-        assert_eq!(request.headers()["authorization"], "Bearer tenant-key");
+        assert_eq!(request.headers()["x-adx-auth"], "Bearer tenant-key");
+        assert_eq!(request.headers()["authorization"], "Sandbox business");
         assert_eq!(request.headers()["content-type"], "application/json");
         assert_eq!(
             request.headers()["x-adx-binding-id"],
             "user%3Aa%2F%E4%B8%AD%E6%96%87%25"
         );
         assert_eq!(request.uri().path(), "/agent/http/chat");
-        let pairs: Vec<_> =
-            url::form_urlencoded::parse(request.uri().query().unwrap().as_bytes()).collect();
-        assert!(pairs
-            .iter()
-            .any(|(k, v)| k == "target" && v == "urn:adx:template:demo:1"));
-        assert_eq!(pairs.iter().filter(|(k, _)| k == "q").count(), 2);
+        assert_eq!(
+            request.uri().query().unwrap(),
+            format!("{BUSINESS_QUERY}&target=urn%3Aadx%3Atemplate%3Ademo%3A1")
+        );
         assert_eq!(
             axum::body::to_bytes(request.into_body(), 1024)
                 .await
@@ -66,9 +67,11 @@ async fn http_routes_body_and_reports_binding_before_streaming_output() {
         "--method",
         "POST",
         "--path",
-        "/chat?q=1&q=2",
+        &format!("/chat?{BUSINESS_QUERY}"),
         "--header",
         "Content-Type: application/json",
+        "--header",
+        "Authorization: Sandbox business",
         "--data",
         "{\"message\":\"hi\"}",
     ])
@@ -109,7 +112,8 @@ fn http_validates_business_paths_and_preserves_explicit_binding() {
         "/../api/agent",
         "/%2e%2e/api",
         "/?target=other",
-        "/?instance=other",
+        "/?%74arget=other",
+        "/?port=8080",
     ] {
         let cli = Cli::try_parse_from([
             "adx",
