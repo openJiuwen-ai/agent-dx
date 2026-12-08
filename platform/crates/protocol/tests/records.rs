@@ -4,6 +4,24 @@ use adx_core::{
 use adx_protocol::control;
 
 #[test]
+fn snapshot_resource_policy_survives_wire_but_requires_normalization() {
+    use prost::Message;
+    let request = control::EnvironmentSpec {
+        snapshot_id: Some("saved".into()),
+        snapshot_oversubscription: Some(control::ResourceOversubscription {
+            cpu: 1.4,
+            memory: 2.0,
+            disk: 8.0,
+        }),
+        ..Default::default()
+    };
+    let decoded = control::EnvironmentSpec::decode(request.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded, request);
+    let error = EnvironmentSpec::try_from(decoded).unwrap_err();
+    assert!(error.to_string().contains("normalized before admission"));
+}
+
+#[test]
 fn start_options_preserve_presence_through_storage_and_wire() {
     use adx_core::execution::{ExecutionOptions, ProcessUser};
     use prost::Message;
@@ -70,6 +88,7 @@ fn environment_options_roundtrip_preserves_backend_contract() {
         cwd: Some("/workspace/task".into()),
         tunnel_http_port: Some(18766),
         tunnel_http_timeout_seconds: Some(3600),
+        tunnel_max_inflight: Some(32),
         rootfs: Some(model::Rootfs {
             readonly: true,
             source: model::StorageSource::S3(model::S3Source {

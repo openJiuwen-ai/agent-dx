@@ -6,6 +6,8 @@ mod mounts;
 mod node_reporting;
 #[path = "support/recovery_profile.rs"]
 mod recovery_profile;
+#[path = "common/redis_proxy.rs"]
+pub mod redis_proxy;
 #[path = "on_demand/retarget.rs"]
 mod retarget;
 #[path = "on_demand/source_session.rs"]
@@ -84,6 +86,7 @@ struct Backend {
     running: Mutex<BTreeMap<String, adxlet::RuntimeObservation>>,
     restored: AtomicUsize,
     inventory_hold_ms: AtomicUsize,
+    fail_inventory: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -106,6 +109,9 @@ impl RuntimeDriver for Backend {
         Ok(recovery_profile::qualify(&mut spec.clone()))
     }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {
+        if self.fail_inventory.load(Ordering::SeqCst) {
+            return Err(adx_core::Error::Unavailable("inventory unavailable".into()));
+        }
         let delay = self.inventory_hold_ms.load(Ordering::SeqCst);
         if delay != 0 {
             tokio::time::sleep(Duration::from_millis(delay as u64)).await;
@@ -380,6 +386,15 @@ async fn worker(
     remote: Arc<object_store::memory::InMemory>,
     address: Option<&str>,
 ) -> Worker {
+    worker_with_gate(id, coordinator, remote, address, None).await
+}
+async fn worker_with_gate(
+    id: &str,
+    coordinator: &str,
+    remote: Arc<object_store::memory::InMemory>,
+    address: Option<&str>,
+    gate: Option<std::path::PathBuf>,
+) -> Worker {
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(Backend::default());
     let session = format!("{id}-{}", uuid::Uuid::new_v4());
@@ -413,7 +428,10 @@ async fn worker(
         )
         .with_checkpointing(store.clone(), backend.clone())
         .unwrap()
-        .with_upgrade_control(dir.path().join("upgrade.json"), session.clone())
+        .with_upgrade_control(
+            gate.unwrap_or_else(|| dir.path().join("upgrade.json")),
+            session.clone(),
+        )
         .unwrap(),
     );
     manager
@@ -526,6 +544,15 @@ impl Rig {
     ) -> Self {
         let redis = common::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
+        Self::with_session(timeout, ttl_seconds, specification, redis, session).await
+    }
+    async fn with_session(
+        timeout: Duration,
+        ttl_seconds: u64,
+        specification: EnvironmentSpec,
+        redis: common::Redis,
+        session: Session,
+    ) -> Self {
         let rpc = CoordinatorRpc::new(
             session.clone(),
             Placement::Pack,
@@ -705,11 +732,16 @@ async fn upgrade_response(
 ) -> (u16, serde_json::Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/v1/node-upgrades/{path}")
+    };
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
     socket
         .write_all(
             format!(
-                "{method} /v1/node-upgrades/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
             .as_bytes(),
@@ -788,6 +820,14 @@ async fn drain_abort_settles_an_accepted_resume_before_fencing_the_source() {
     ));
     let frozen = post_upgrade(address, "tasks/drain/abort", freeze).await;
     assert_eq!(frozen["nodes"]["a"]["phase"], "evacuating");
+    let mut reporting_node = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::Node(source.node_id.clone())).await,
+    );
+    let mut report = source.clone();
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = false;
+    report.admission_blockers = vec![pb::NodeAdmissionBlocker::DiskPressure as i32];
+    reporting_node.register_node(report.clone()).await.unwrap();
     post_upgrade(
         address,
         "tasks/drain/abort",
@@ -803,6 +843,21 @@ async fn drain_abort_settles_an_accepted_resume_before_fencing_the_source() {
     .await;
     assert_eq!(aborted["phase"], "Aborted");
     assert!(rig.source.manager.accepting_allocations());
+    let snapshot = rig.session.snapshot().await.unwrap();
+    let restored = &snapshot.nodes["a"];
+    assert!(!restored.scheduling_paused);
+    assert!(restored.upgrade_pause.is_none());
+    assert!(!restored.node.available);
+
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = true;
+    report.admission_blockers.clear();
+    reporting_node.register_node(report).await.unwrap();
+    assert!(
+        rig.session.snapshot().await.unwrap().nodes["a"]
+            .node
+            .available
+    );
     server.abort();
 }
 
@@ -1175,6 +1230,42 @@ async fn coordinator_autoscaling_http_queries_authoritative_node_ownership_witho
         .await
         .0,
         404
+    );
+    let mut reporting_node = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(
+            &rig.address,
+            Principal::Node(rig.target.report.node_id.clone()),
+        )
+        .await,
+    );
+    let mut report = rig.target.report.clone();
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = false;
+    report.admission_blockers = vec![
+        pb::NodeAdmissionBlocker::DiskPressure as i32,
+        pb::NodeAdmissionBlocker::MemoryPressure as i32,
+        pb::NodeAdmissionBlocker::DiskOvercommit as i32,
+    ];
+    reporting_node.register_node(report.clone()).await.unwrap();
+    let (code, page) = call(address, "GET", &format!("{base}?node_id=b")).await;
+    assert_eq!(code, 200);
+    assert_eq!(page["node"]["scheduling_paused"], false);
+    assert_eq!(page["node"]["accepting_allocations"], false);
+    assert_eq!(
+        page["node"]["admission_blockers"],
+        serde_json::json!(["disk_overcommit", "disk_pressure", "memory_pressure"])
+    );
+    assert_eq!(page["node"]["admission_session_id"], report.session_id);
+    assert!(page["node"]["admission_heartbeat_age_millis"].is_u64());
+    report.heartbeat_sequence += 1;
+    report.admission_blockers.clear();
+    reporting_node.register_node(report).await.unwrap();
+    let (code, page) = call(address, "GET", &format!("{base}?node_id=b")).await;
+    assert_eq!(code, 200);
+    assert_eq!(page["node"]["accepting_allocations"], false);
+    assert_eq!(
+        page["node"]["admission_blockers"],
+        serde_json::json!(["unknown"])
     );
     rig._redis.crash();
     let (code, page) = call(address, "GET", &format!("{base}?node_id=a")).await;

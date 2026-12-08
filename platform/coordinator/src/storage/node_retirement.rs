@@ -47,13 +47,16 @@ impl Session {
                 .get(UPGRADE)
                 .map(|value| decode::<UpgradeTask>(value))
                 .transpose()?;
-            if upgrade.as_ref().is_some_and(UpgradeTask::active) {
-                return Ok(false);
-            }
             let Some(value) = raw.get(&field) else {
                 return Ok(false);
             };
             let node: StoredNode = decode(value)?;
+            if upgrade
+                .as_ref()
+                .is_some_and(|task| task.retains_offline_worker(&node))
+            {
+                return Ok(false);
+            }
             let Some(retirement) = node.retirement.as_ref() else {
                 return Ok(false);
             };
@@ -121,6 +124,139 @@ impl Session {
         Err(Error::Unavailable("node retirement changed; retry".into()))
     }
 
+    /// A GC tombstone proves there were no remaining Environment owners. Its
+    /// membership counter and live registration must still be absent when retiring it.
+    pub(crate) async fn withdraw_retired_worker(
+        &self,
+        task: &UpgradeTask,
+        id: &str,
+        receipt: ScopedRetirement,
+    ) -> Result<(UpgradeTask, String)> {
+        if !task.may_retire_scoped_member(id, &receipt.node_session_id) {
+            return Err(Error::Conflict);
+        }
+        let target = &receipt.target_node_id;
+        let binding = task.nodes.get(target).ok_or(Error::Conflict)?;
+        let mut next = task.clone();
+        next.nodes.remove(id).ok_or(Error::Conflict)?;
+        next.retired_nodes.insert(id.into(), receipt.clone());
+        next.revision = task.revision.checked_add(1).ok_or(Error::Conflict)?;
+        next.validate()?;
+        let tombstone_key = format!("retired-node:{id}");
+        let departed_key = departure_field(id, &receipt.node_session_id);
+        let fields = [
+            HEADER.into(),
+            UPGRADE.into(),
+            tombstone_key.clone(),
+            format!("node:{id}"),
+            format!("node-session:{id}"),
+            format!("node-ownership:{id}"),
+            departed_key.clone(),
+            format!("node:{target}"),
+            format!("node-session:{target}"),
+        ];
+        for _ in 0..ATTEMPTS {
+            let values = self.store.fields(fields.clone()).await?;
+            let [raw_header, journal, tombstone, live, session, ownership, departure, destination, token] =
+                &values;
+            let mut header = self.header(raw_header)?;
+            if decode::<UpgradeTask>(journal.as_deref().ok_or(Error::Conflict)?)? != *task {
+                return Err(Error::Conflict);
+            }
+            let mut retired: RetiredNode = decode(tombstone.as_deref().ok_or(Error::Conflict)?)?;
+            let worker: StoredNode = decode(destination.as_deref().ok_or(Error::Conflict)?)?;
+            let departed = encode(&(id, &receipt.node_session_id))?;
+            let offline_session = retired
+                .session
+                .as_ref()
+                .filter(|session| !session.routable)
+                .ok_or(Error::Conflict)?
+                .id
+                .clone();
+            let successor_lost = offline_session != receipt.node_session_id;
+            if live.is_some()
+                || session.is_some()
+                || ownership.is_some()
+                || departure.as_ref().is_some_and(|old| old != &departed)
+                || token.as_deref() != Some(binding.node_session_id.as_str())
+                || worker
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| !s.routable || s.id != binding.node_session_id)
+                || worker.upgrade_pause.is_some()
+                || worker.scheduling_paused
+                || !worker.node.available
+            {
+                return Err(Error::Conflict);
+            }
+            match retired.upgrade_pause.take() {
+                Some(pause) if pause.task_id == task.task_id && pause.epoch == task.epoch => {
+                    if successor_lost && !retired.scheduling_paused {
+                        return Err(Error::Conflict);
+                    }
+                    retired.scheduling_paused = pause.original_paused;
+                }
+                None if !successor_lost => {}
+                _ => return Err(Error::Conflict),
+            }
+            // The successor's same-task pause survived collection in the tombstone.
+            // Fence both sessions in the receipt write, even after that tombstone is reused.
+            let successor_departure = if successor_lost {
+                let field = departure_field(id, &offline_session);
+                let value = encode(&(id, &offline_session))?;
+                let [previous] = self.store.fields([field.clone()]).await?;
+                if previous.as_ref().is_some_and(|old| old != &value) {
+                    return Err(Error::Conflict);
+                }
+                Some((field, value, previous))
+            } else {
+                None
+            };
+            retired.unregistered = true;
+            header.advance()?;
+            let mut checks: BTreeMap<_, _> = fields
+                .iter()
+                .zip(&values)
+                .map(|(field, value)| (field.as_str(), value.as_deref().unwrap_or("")))
+                .collect();
+            if let Some((field, _, previous)) = &successor_departure {
+                checks.insert(field.as_str(), previous.as_deref().unwrap_or(""));
+            }
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(
+                r#"
+                for field,expected in pairs(cjson.decode(ARGV[1])) do
+                  if (redis.call('HGET',KEYS[1],field) or '') ~= expected then return 0 end
+                end
+                redis.call('HSET',KEYS[1],'header',ARGV[2],'node-upgrade',ARGV[3],ARGV[4],ARGV[5])
+                for i=6,#ARGV,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
+                return 1
+            "#,
+            )
+            .arg(1)
+            .arg(&self.store.key)
+            .arg(encode(&checks)?)
+            .arg(encode(&header)?)
+            .arg(encode(&next)?)
+            .arg(&tombstone_key)
+            .arg(encode(&retired)?)
+            .arg(&departed_key)
+            .arg(departed);
+            if let Some((field, value, _)) = &successor_departure {
+                cmd.arg(field).arg(value);
+            }
+            let write = self.store.publication_write(self.epoch, vec![]).await;
+            let applied = self.store.query::<u8>(cmd).await? == 1;
+            write.finish(applied, vec![]);
+            if applied {
+                return Ok((next, offline_session));
+            }
+        }
+        Err(Error::Unavailable(
+            "concurrent worker retirement; retry request".into(),
+        ))
+    }
+
     pub async fn is_unregistered_node(&self, id: &str, session_id: &str) -> Result<bool> {
         let [header, value] = self
             .store
@@ -155,7 +291,16 @@ impl Session {
             .as_deref()
             .map(decode::<UpgradeTask>)
             .transpose()?;
-        let mut upgrade_pause = match upgrade.as_ref().filter(|task| task.active()) {
+        if upgrade
+            .as_ref()
+            .is_some_and(|task| task.active() && task.retired_nodes.contains_key(&node.id))
+        {
+            return Err(Error::Conflict);
+        }
+        let mut upgrade_pause = match upgrade
+            .as_ref()
+            .filter(|task| task.isolates_registration(&node.id))
+        {
             Some(task) => Some(UpgradePause {
                 task_id: task.task_id.clone(),
                 epoch: task.epoch,

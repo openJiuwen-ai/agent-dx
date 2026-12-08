@@ -10,10 +10,14 @@ impl State {
             return Ok(false);
         };
         if self
-            .lifecycle
-            .environments
+            .claims_in_flight
             .values()
-            .any(|e| e.assignment.node_id == id)
+            .any(|nodes| nodes.contains_key(id))
+            || self
+                .lifecycle
+                .environments
+                .values()
+                .any(|e| e.assignment.node_id == id)
             || self
                 .scheduler
                 .snapshot()
@@ -47,8 +51,7 @@ impl CoordinatorRpc {
             return Err(Error::Invalid("node retention must be positive".into()));
         }
         let now = super::recovery::now()?;
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
+        let mut state = self.0.recovered_state().await?;
         state.healthy()?;
         let eligible: Vec<_> = state
             .nodes
@@ -59,7 +62,7 @@ impl CoordinatorRpc {
                         || now.saturating_sub(r.since_unix_seconds) >= retention.as_secs()
                 }) && state.live.get(*id).is_none_or(|live| live.expired)
             })
-            .map(|(id, _)| id.clone())
+            .filter_map(|(id, node)| node.session.as_ref().map(|_| id.clone()))
             .collect();
         if eligible.is_empty() {
             return Ok(0);
@@ -71,9 +74,19 @@ impl CoordinatorRpc {
             .values()
             .map(|e| e.assignment.node_id.clone())
             .collect();
+        let task = state.session.upgrade_task().await?;
         let candidates: Vec<_> = eligible
             .into_iter()
-            .filter(|id| !referenced.contains(id.as_str()))
+            .filter(|id| {
+                !referenced.contains(id.as_str())
+                    && !task
+                        .as_ref()
+                        .is_some_and(|t| t.retains_offline_worker(&state.nodes[id]))
+                    && !state
+                        .claims_in_flight
+                        .values()
+                        .any(|nodes| nodes.contains_key(id))
+            })
             .take(16)
             .collect();
         let mut completed = 0;
@@ -104,8 +117,7 @@ impl CoordinatorRpc {
                 "node identity does not match certificate",
             ));
         }
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         if !state.nodes.contains_key(&r.node_id) {
             if state

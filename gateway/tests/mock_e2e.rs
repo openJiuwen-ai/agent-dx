@@ -946,34 +946,39 @@ async fn assert_live_transfer_metrics(
     stream.read_exact(&mut echoed).await.unwrap();
     assert_eq!(echoed, payload);
     // These counters must advance before the active stream closes.
-    let after = node.metrics();
-    assert!(
-        after.bytes_up >= before.bytes_up + payload.len() as u64,
-        "upstream bytes are delayed until stream close"
-    );
-    assert!(
-        after.bytes_down >= before.bytes_down + payload.len() as u64,
-        "downstream bytes are delayed until stream close"
-    );
-    let metrics = raw_http(
-        health,
-        "GET /metrics HTTP/1.1\r\nHost: health\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    for direction in ["received", "sent"] {
-        let prefix =
-            format!("data_plane_ingress_frontend_bytes_total{{direction=\"{direction}\"}} ");
-        let value: u64 = metrics
-            .lines()
-            .find_map(|line| line.strip_prefix(&prefix))
-            .expect("Ingress traffic counter missing")
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(
-            value >= payload.len() as u64,
-            "Ingress counter excludes the active transfer"
-        );
-    }
+    // Active bytes are published by bounded background sampling. Keep the
+    // transfer open and require both production meters to eventually report it.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let after = node.metrics();
+            let metrics = raw_http(
+                health,
+                "GET /metrics HTTP/1.1\r\nHost: health\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+            let frontend_observed = ["received", "sent"].iter().all(|direction| {
+                let prefix = format!(
+                    "data_plane_ingress_frontend_bytes_total{{direction=\"{direction}\"}} "
+                );
+                let value: u64 = metrics
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&prefix))
+                    .expect("Ingress traffic counter missing")
+                    .trim()
+                    .parse()
+                    .unwrap();
+                value >= payload.len() as u64
+            });
+            if frontend_observed
+                && after.bytes_up >= before.bytes_up + payload.len() as u64
+                && after.bytes_down >= before.bytes_down + payload.len() as u64
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("background sampling must report bytes before the active transfer closes");
     stream.shutdown().await.unwrap();
 }

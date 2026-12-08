@@ -12,7 +12,7 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 
 独立进程同时配置自身的 HTTP 监听和连接 API Server 所需的字段，示例见 [local.json](examples/local.json)。入口与平台调用共用的服务凭据为 `ADX_ACTIVATOR_SERVICE_TOKEN`；`environment_url` 指向 API Server（示例端口 8081 须与其 `listen` 配置一致）。默认无需预先枚举静态租户 key：当租户未出现在可选的 `environment_api_key_envs` 映射中且进程设置了 `ADX_ACTIVATOR_SERVICE_TOKEN` 时，Activator 发送 `x-adx-agent-authorization`（服务密钥）与 `x-adx-tenant`（目标租户 ID）由 API Server 按该租户非管理员作用域鉴权；即使创建了新租户也无需重启或更新配置。如确需为特定租户指定独立 Platform API Key，仍可通过 `environment_api_key_envs` 映射到环境变量（例如 `{"tenant":"ADX_PLATFORM_TENANT_API_KEY"}`）；配置了映射时不得使用跨租户管理员 key。HTTP 明文必须显式允许，否则客户端需要 TLS 和受信任 CA。
 
-连接可信单租户的免 Key API Server 且未配置 `ADX_ACTIVATOR_SERVICE_TOKEN` 时，可省略 `environment_api_key_envs` 或设为 `{}`；Environment 管理请求将不带 Authorization，由 API Server 决定是否接受。Gateway 与 API Server 的 `unauthenticated_tenant` 必须一致，使 AgentBinding 与 Environment 归属同一租户；默认 API Key 鉴权服务仍拒绝缺失或错误的凭据。
+可信单租户部署可以省略 `environment_api_key_envs`，并在 Run Ingress 和 Core API Server 上配置相同的 `unauthenticated_tenant`。Agent v2 请求使用该租户，无需发送 `X-ADX-AUTH`。Activator 和 Run Ingress 的服务间请求使用 `ADX_ACTIVATOR_SERVICE_TOKEN`。
 
 模板发布者通过 `auto_prepare_snapshot: true` 启动 Golden 制备。Activator 基于不可变模板版本构造匿名制备任务，通过原生 Environment HTTP 接口提交给 API Server 和 Coordinator。版本与入队使用同一事务，后台扫描持久任务并沿原 UUID 重试，取得 Platform 制品保护后回填对应版本。新 Environment 的 Golden 选择按版本和已提交的决议执行。部署需同步更新使用 Agent 模板类型的 Gateway 和 Activator。业务镜像须遵守模板声明的就绪契约，并在首次认证连接后绑定真实工作区。新制备的版本 3 契约不注入 `GOLDEN_PHASE`，且 `restore_env` 必须为空；版本 2 配方不用于新分配，已有 Binding 的固定决议仍保留原配方环境。升级前在途任务完成时仍先取得制品保护。使用版本 3 Golden 需发布新模板版本。模板发布者负责可进入种子和快照的环境配置，Activator 不按变量名或内容实施 Golden 专属过滤。
 
@@ -168,7 +168,7 @@ Alias 配置统一通过 Gateway 的公开 Agent 管理 API 写入，使用同�
 
 ```sh
 curl --fail-with-body -X PUT "$ADX_SERVER_ADDRESS/api/agent/v2/templates/app/aliases/production" \
-  -H "Authorization: Bearer $ADX_TOKEN" \
+  -H "X-ADX-AUTH: Bearer $ADX_TOKEN" \
   -H 'Content-Type: application/json' \
   --data-binary '{"seed":"stable","versions":[{"version":"1","weight":9},{"version":"2","weight":1}],"expected_revision":null}'
 ```

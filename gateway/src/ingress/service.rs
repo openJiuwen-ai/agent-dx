@@ -321,6 +321,14 @@ mod tests {
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let certificate = fixture.join("ingress-cert.pem");
         let private_key = fixture.join("ingress-key.pem");
+        // The public ingress listener uses the server-only fixture above; the
+        // shared control-plane identity must carry both server and client EKUs.
+        let internal_fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../crates/transport/tests/fixtures");
+        let internal_ca = internal_fixture.join("ca.crt");
+        let internal_certificate = internal_fixture.join("server.crt");
+        let internal_private_key = internal_fixture.join("server.key");
+        let internal_peer = internal_fixture.join("server.der");
         let config = IngressConfig {
             transfer_observation: Default::default(),
             etcd_endpoints: Vec::new(),
@@ -381,11 +389,11 @@ mod tests {
             namespace: "ingress-service-test".into(),
             tls: TlsFiles {
                 mode: Default::default(),
-                ca: certificate.clone(),
-                certificate: certificate.clone(),
-                private_key,
+                ca: internal_ca,
+                certificate: internal_certificate,
+                private_key: internal_private_key,
                 server_name: "localhost".into(),
-                peers: BTreeMap::from([("coordinator".into(), certificate)]),
+                peers: BTreeMap::from([("coordinator".into(), internal_peer)]),
             },
             rpc_timeout_seconds: 1,
             refresh_seconds: 1,

@@ -195,10 +195,11 @@ impl EnvironmentService {
         {
             return Err(Status::invalid_argument("invalid seed launch geometry"));
         }
-        let spec = crate::contract::create_spec_with_environment(
+        let spec = crate::contract::create_spec_with_oversubscription(
             input.environment,
             caller,
             self.clients.config.runtime_profile.as_ref(),
+            self.clients.config.oversubscription.as_ref(),
         )?;
         let mut client =
             pb::snapshot_preparation_service_client::SnapshotPreparationServiceClient::new(

@@ -11,8 +11,8 @@ Runtime command and file operations use the separate
 
 **Support boundary:** the API Server maps the Environment schema into the typed
 Environment contract. It supports S3 rootfs and mounts, image-backed mounts,
-entrypoint inheritance, `extra_config`, independent resource request/limit
-values, published ports, per-Environment data-plane security, creation/runtime
+entrypoint inheritance, `extra_config`, cluster-derived resource requests and execution
+limits, published ports, per-Environment data-plane security, creation/runtime
 network policy, `failover=true`, and reload. Caller-prepared Local rootfs paths are supported. Paths must be absolute and contain no control characters or `.`/`..` components. A Local directory has no inherited image entrypoint: pass `process.commands` for a workload, or omit it for an Execd-only tool environment. Local mounts accept `host_path`
 (or `hostPath`) alongside the existing image/S3 source alternatives. `upstream` reverse
 tunnel is carried by the create contract; the legacy `/invoke` compatibility
@@ -92,7 +92,7 @@ Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1"]}` (authenticated; no envelope) |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1"]}` (authenticated; no envelope) |
 | Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId` and `failover` | `{"environmentId":"default-name","environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
@@ -133,7 +133,7 @@ omit them. Queries by ID use `Cache-Control: no-store`.
 
 `snapshotId` on the normal create route creates a new environment from a reusable
 snapshot. The snapshot is reusable; creating from it does not consume it.
-The Rust Coordinator resolves the tenant-scoped Ready snapshot, protects it with a restore reference and applies compatible template fields. A local-only artifact pins the clone to the source node; shared storage permits normal scheduling. A deleting snapshot admits only an already-held reference. Explicit image, runtime and scalar resource geometry must match the snapshot; omitted resources inherit. Clones receive independent Environment/backend identities and artifact copies. See [snapshot storage](../../../docs/testing/snapshot-storage.md).
+The Rust Coordinator resolves the tenant-scoped Ready snapshot, protects it with a restore reference and applies compatible template fields. A local-only artifact pins the clone to the source node; shared storage permits normal scheduling. A deleting snapshot admits only an already-held reference. Explicit image and runtime must match the snapshot. Resource overrides follow the new-create policy after snapshot defaults are resolved; runtime restore compatibility still applies. Clones receive independent Environment/backend identities and artifact copies. See [snapshot storage](../../../docs/testing/snapshot-storage.md).
 
 Create uses the ordinary `X-Request-Id` header. It is optional: when absent,
 API Server derives the request ID from the trace ID, echoes it as `X-Request-Id`,
@@ -255,7 +255,7 @@ uses the same timeout code with `outcome=unknown` / `retry=same_operation`;
 disconnections and lost replies retain `OUTCOME_UNKNOWN`. User commands use the
 separate EXECD HTTP data path.
 
-For snapshot creation, omitted/zero resource values inherit the source. Positive CPU/memory/disk values must equal its resource geometry; restoring with larger limits or resizing is rejected. This applies to the new Rust resolver even though the HTTP handler can encode positive overrides.
+For snapshot creation, the enabled oversubscription policy derives each new request from an explicit limit, an explicit request used as the limit, or the saved effective limit, in that order. Without the policy, omitted/zero requests and limits inherit independently and explicit values may change. Limits must cover requests, and runtime restore compatibility is checked separately. Existing Environments and resumes retain their recorded resources.
 
 Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
 

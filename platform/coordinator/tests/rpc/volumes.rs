@@ -194,6 +194,7 @@ async fn inspection_reports_latest_authorized_volume_execution() {
     let report = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
         checkpoint_scopes: Default::default(),
         storage_mounts: Default::default(),
         node_id: "node".into(),
@@ -527,6 +528,7 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
     let report = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
         checkpoint_scopes: Default::default(),
         storage_mounts: Default::default(),
         node_id: "node".into(),

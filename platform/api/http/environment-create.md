@@ -23,6 +23,22 @@ inherit the captured settings; explicit values, including `false` and `0:0`,
 configure the target runtime. The runtime owns restored credentials and restore
 compatibility checks.
 
+For a fresh Environment, `"tunnel": {"enabled": true, "maxInflight": 32}`
+sets the reverse-tunnel concurrency. It accepts integers from 1 through 64,
+defaults to 32, and is stored as an execution option. Out-of-range values are
+rejected; the reserved `ADX_TUNNEL_MAX_INFLIGHT` key cannot be supplied through
+public `env`. The create response confirms the persisted value in
+`tunnel.maxInflight`. A named create that reuses an Environment returns its
+existing value; it does not reconfigure the running tunnel. Snapshot restores
+inherit the source setting and reject an explicit `maxInflight` override.
+Clients can check for `tunnel-concurrency-v1` in the capabilities response.
+The SDK uses the confirmed value for both protocol admission and its upstream
+HTTP connection pool. Each SSE response occupies a request slot until it ends
+or is cancelled. Requests beyond the negotiated limit receive HTTP 429; they
+are not added to an unbounded queue. One active TunnelClient serves all
+requests in an Environment. Total upstream capacity must account for all
+Environments sharing the SDK host and LLM service.
+
 For a fresh Environment with a reverse tunnel, set
 `"tunnel": {"enabled": true, "httpTimeoutSeconds": 3600}` to configure Execd's
 HTTP response wait. The optional field accepts integer seconds from 1 through
@@ -97,11 +113,50 @@ result and the caller uses a new request ID to create again. After expiry, the
 same request ID may create a new Environment. Receipt expiry does not
 delete an Environment or release its resources.
 
-Reusable snapshot restores inherit scheduling reservations and execution limits
-independently. An omitted or zero CPU, memory or writable-storage limit inherits
-the saved limit; it must not become the smaller scheduling request. Explicit
-positive limits remain subject to runtime compatibility and request validation.
-Fresh creation retains the existing zero-limit behavior of following its request.
+Snapshot-based creation resolves source defaults before applying the same
+resource policy as image-based creation. With oversubscription enabled, each
+resource uses the explicit limit, then the explicit request, then the saved
+effective limit; its new scheduling request is `ceil(limit / ratio)`. Without
+oversubscription, omitted/zero requests and limits inherit their respective
+saved values, and explicit values remain independent. All results must satisfy
+request/limit validation and runtime restore compatibility.
+Fresh creation uses the deployment-owned API Server `oversubscription` policy.
+When this section is omitted or `null`, requests and execution limits remain
+independent. CPU/memory requests default to 1000 millicores / 2048 MiB, disk
+request defaults to zero, and omitted or zero limits follow their requests.
+A positive limit below its request is rejected.
+
+An explicit object enables limit-derived requests, including `{}` or an object
+with every ratio set to 1. The following rules apply when enabled:
+
+For each of CPU, memory and writable disk, a positive limit is authoritative:
+when both request and limit are supplied, the caller's request is ignored. If
+only a request is supplied, it becomes the execution limit. The API Server
+then sets the scheduling request to `ceil(limit / ratio)` in millicores for CPU
+and bytes for memory/disk. Execution limits are preserved. Within the configured object,
+omitted ratios default to 1, accept fractional values, and must be finite and at least 1.
+Rounding uses the configured ratio's decimal representation: a CPU limit of
+1260 millicores with ratio 1.4 reserves exactly 900 millicores.
+
+The public pairs are `cpu` / `cpu_limit` (millicores), `memory` / `mem_limit`
+(MiB), and `storageMb` / `storage_limit_mb` (MiB). Omitted or zero CPU/memory
+requests and limits select limits of 1000 millicores and 2048 MiB for fresh
+creates; omitted disk selects zero. An explicit `storageMb` must remain positive.
+For example, limits of 2000 millicores, 1024 MiB and 80 MiB with ratios 4, 2 and 8
+reserve 500 millicores, 512 MiB and 10 MiB. This conversion applies before both
+central and local-first scheduling, including native snapshot preparation.
+
+This also applies to new Environments created from snapshots, including E2B
+sandbox creation. For example, a saved 8000m CPU limit with a 4000m reservation
+creates a new 2000m reservation under ratio 4. Existing Environments, retries of
+an admitted create and resumes keep their persisted resources. Snapshot image,
+runtime and checkpoint compatibility constraints still apply.
+
+The API Server passes its deployment-owned ratios to Coordinator for snapshot
+creation. Coordinator resolves the source defaults and consumes the policy before
+scheduling or persisting the specification. Deploy these components together;
+older Coordinators do not implement this resource-policy field. No SDK argument
+or public HTTP field is required.
 
 `inheritEntrypoint=true` is a fresh-create option, not a snapshot override.
 Combining it with `snapshotId` is rejected with HTTP 400, matching the native

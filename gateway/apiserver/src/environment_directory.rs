@@ -51,6 +51,9 @@ enum DirectoryUpserts {
 impl PreparedDirectoryFrame {
     pub fn new(frame: pb::EnvironmentDirectoryFrame) -> Self {
         let upserts = (|| {
+            if frame.batch.is_some() {
+                return Err(Status::data_loss("incomplete environment directory batch"));
+            }
             let mut touched = BTreeSet::new();
             let upserts = frame.upserts.into_iter().map(|published| {
                 let (id, value) = response(published)?;
@@ -1102,6 +1105,7 @@ mod tests {
         deleted: Vec<&str>,
     ) -> pb::EnvironmentDirectoryFrame {
         pb::EnvironmentDirectoryFrame {
+            batch: None,
             epoch,
             revision,
             base_revision,

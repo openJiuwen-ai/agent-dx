@@ -5,6 +5,9 @@ use std::{
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
+mod node_index;
+pub(super) use node_index::EnvironmentCatalog;
+
 const SHARDS: usize = 16;
 
 /// One bounded round over all shards. Inserts before a shard's cursor are
@@ -38,6 +41,8 @@ pub(super) struct Catalog<T> {
     shards: Box<[Shard<T>]>,
     #[cfg(test)]
     successor_visits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    snapshot_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl<T> Default for Catalog<T> {
@@ -47,6 +52,8 @@ impl<T> Default for Catalog<T> {
             shards: (0..SHARDS).map(|_| RwLock::default()).collect(),
             #[cfg(test)]
             successor_visits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            snapshot_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -54,6 +61,16 @@ impl<T> Default for Catalog<T> {
 impl<T> Catalog<T> {
     fn shard(&self, id: &str) -> &Shard<T> {
         &self.shards[(self.hash.hash_one(id) % SHARDS as u64) as usize]
+    }
+
+    /// Fixed-shard scalar count. A busy or poisoned shard is unknown, never zero.
+    /// Independent lifecycle writers mean this is an observation, not a transaction.
+    pub(super) fn try_len(&self) -> Option<usize> {
+        let mut total = 0usize;
+        for shard in &self.shards {
+            total = total.checked_add(shard.try_read().ok()?.len())?;
+        }
+        Some(total)
     }
 
     pub(super) fn get(&self, id: &str) -> Option<Arc<T>> {
@@ -93,6 +110,7 @@ impl<T> Catalog<T> {
         write(self.shard(id)).remove(id)
     }
 
+    #[cfg(test)]
     pub(super) fn update<R>(&self, id: &str, f: impl FnOnce(Option<&mut Arc<T>>) -> R) -> R {
         f(write(self.shard(id)).get_mut(id))
     }
@@ -109,6 +127,9 @@ impl<T> Catalog<T> {
     /// Explicit ordered view of shared records; callers fence global repairs.
     /// This clones keys and Arc handles, never the record payloads.
     pub(super) fn snapshot(&self) -> BTreeMap<String, Arc<T>> {
+        #[cfg(test)]
+        self.snapshot_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut snapshot = BTreeMap::new();
         for shard in &self.shards {
             snapshot.extend(
@@ -121,6 +142,7 @@ impl<T> Catalog<T> {
     }
 
     /// Ordered full view sharing record payloads. Bounded readers use `scan`.
+    #[cfg(test)]
     pub(super) fn values(&self) -> impl Iterator<Item = Arc<T>> {
         self.snapshot().into_values()
     }
@@ -163,6 +185,7 @@ impl<T> Catalog<T> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn replace(&self, values: BTreeMap<String, T>) {
         for shard in &self.shards {
             write(shard).clear();
@@ -199,7 +222,7 @@ pub(super) struct RecoveryView {
 #[derive(Default)]
 pub(super) struct Lifecycle {
     recovery_view: RwLock<RecoveryView>,
-    pub(super) environments: Catalog<StoredEnvironment>,
+    pub(super) environments: EnvironmentCatalog,
     pub(super) requests: Catalog<BTreeSet<String>>,
     pub(super) deadlines: Catalog<(adx_core::Assignment, tokio::time::Instant)>,
     // Even versions admit independent writes. All global repairs mark an
@@ -880,5 +903,26 @@ mod tests {
         assert_eq!(lifecycle.version(), before + 1);
         lifecycle.set_recovering(false);
         assert_eq!(lifecycle.version(), before + 2);
+    }
+}
+
+#[cfg(test)]
+mod memory_count_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_count_does_not_clone_payloads_and_busy_shards_are_unknown() {
+        struct NotClone;
+        let catalog = Catalog::default();
+        assert_eq!(catalog.try_len(), Some(0));
+        catalog.insert("first".into(), NotClone);
+        catalog.insert("second".into(), NotClone);
+        assert_eq!(catalog.try_len(), Some(2));
+        assert_eq!(catalog.try_len(), Some(2));
+        let held = write(catalog.shard("first"));
+        assert_eq!(catalog.try_len(), None);
+        drop(held);
+        assert_eq!(catalog.try_len(), Some(2));
+        assert!(catalog.contains_key("first") && catalog.contains_key("second"));
     }
 }

@@ -30,6 +30,7 @@ struct State {
     deadlines: Mutex<Vec<u64>>,
     timeout_phase: Mutex<Option<String>>,
     snapshot: Mutex<Option<pb::ReusableSnapshot>>,
+    snapshot_resource_policies: Mutex<Vec<Option<pb::ResourceOversubscription>>>,
     snapshot_calls: AtomicUsize,
     snapshot_error: AtomicUsize,
     snapshot_requests: Mutex<Vec<(String, String)>>,
@@ -142,7 +143,10 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
         self.0.deadlines.lock().unwrap().push(request.get_ref().create_deadline_unix_millis);
         self.0.create_calls.fetch_add(1, Ordering::SeqCst);
         let request = request.into_inner();
-        let spec = request.spec.unwrap();
+        let mut spec = request.spec.unwrap();
+        // Observe the create-only handoff; resource normalization itself is
+        // covered by Coordinator tests, not this transport fixture.
+        self.0.snapshot_resource_policies.lock().unwrap().push(spec.snapshot_oversubscription.take());
         // The coordinator validates and canonicalizes E2B Environment specs
         // through the core model before publishing them.
         let mut spec = if spec.compatibility.is_some() {
@@ -429,6 +433,7 @@ service_impl!(
             assert_eq!(r.caller.unwrap().tenant_id, "tenant");
             let view = pb::SnapshotPreparationView {
                 name: r.name,
+                resources: r.resources,
                 template_id: id.clone(),
                 preparation_id: id,
                 phase: pb::SnapshotPreparationPhase::Registered as i32,
@@ -627,6 +632,9 @@ impl Fixture {
         Self::with_claim_mode(retention, local_first, None).await
     }
     async fn with_claim_mode(retention: u64, local_first: bool, persist: Option<bool>) -> Self {
+        Self::with_resources(retention, local_first, persist, Value::Null).await
+    }
+    async fn with_resources(retention: u64, local_first: bool, persist: Option<bool>, ratios: Value) -> Self {
         adx_transport::install_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -677,6 +685,9 @@ impl Fixture {
                 "env":{"ADX_ENVD_PATH":"/usr/local/bin/envd","ADX_ENVD_SHA256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ADX_ENVD_DEFAULT_USER":"user","ADX_ENVD_DEFAULT_WORKDIR":"/workspace"}
             }
         });
+        if !ratios.is_null() {
+            config["oversubscription"] = ratios;
+        }
         if let Some(persist) = persist {
             config["persist_local_claim"] = json!(persist);
         }

@@ -54,7 +54,7 @@ use tokio::{
     sync::{broadcast, Mutex},
     time::timeout,
 };
-pub use upgrade::{UpgradeNode, UpgradeOperation, UpgradeTask};
+pub use upgrade::{ScopedRetirement, UpgradeNode, UpgradeOperation, UpgradeTask};
 pub(crate) use volumes::has_volumes;
 pub use volumes::{
     AuthorizedExecution, Initialization, InitializationAction, InitializationOwner, StoredVolume,
@@ -970,7 +970,7 @@ impl RedisStore {
             None
         };
         let _access = self.lock_artifacts(&references)?;
-        let membership = if name.starts_with("environment:") {
+        let mut counter_to_advance = if name.starts_with("environment:") {
             let environment: StoredEnvironment = decode(&next)?;
             format!("node-ownership:{}", environment.assignment.node_id)
         } else {
@@ -979,6 +979,12 @@ impl RedisStore {
         let node_session = if name.starts_with("node:") {
             let node: StoredNode = decode(&next)?;
             let previous = old.map(decode::<StoredNode>).transpose()?;
+            // Freeze all claims prepared against an open node in the same
+            // Redis write as the first durable pause, including lost replies.
+            if node.scheduling_paused && previous.as_ref().is_some_and(|old| !old.scheduling_paused)
+            {
+                counter_to_advance = "claim-fence".into();
+            }
             if previous
                 .as_ref()
                 .and_then(|n| n.session.as_ref())
@@ -1019,7 +1025,7 @@ impl RedisStore {
             if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[4],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
         "#).arg(4).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key)).arg(format!("{}:checkpoint-cleanups", self.key))
-            .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(membership)
+            .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(counter_to_advance)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
             .arg(guarded_header.as_ref().map(|pair| pair.0.as_str()).unwrap_or(""))
             .arg(guarded_header.as_ref().map(|pair| pair.1.as_str()).unwrap_or(""))
@@ -1498,15 +1504,7 @@ impl Session {
     }
 
     pub(crate) async fn get_node(&self, id: &str) -> Result<StoredNode> {
-        if let Some(node) = self
-            .store
-            .connection
-            .live_nodes
-            .read()
-            .expect("node overlay lock poisoned")
-            .get(id)
-            .cloned()
-        {
+        if let Some(node) = self.observed_node(id) {
             node.node.validate()?;
             return Ok(node);
         }
@@ -1518,6 +1516,15 @@ impl Session {
         let node: StoredNode = decode(node.as_deref().ok_or(Error::NotFound)?)?;
         node.node.validate()?;
         Ok(node)
+    }
+    pub(crate) fn observed_node(&self, id: &str) -> Option<StoredNode> {
+        self.store
+            .connection
+            .live_nodes
+            .read()
+            .expect("node overlay lock poisoned")
+            .get(id)
+            .cloned()
     }
     fn header(&self, value: &Option<String>) -> Result<Header> {
         let header: Header = decode(value.as_deref().ok_or(Error::Conflict)?)?;
@@ -1924,7 +1931,10 @@ impl Session {
                 (shard, false, false)
             };
             let mut upgrade_pause = previous.as_ref().and_then(|old| old.upgrade_pause.clone());
-            if let Some(task) = upgrade.as_ref().filter(|task| task.active()) {
+            if let Some(task) = upgrade
+                .as_ref()
+                .filter(|task| task.isolates_registration(&node.id))
+            {
                 if upgrade_pause
                     .as_ref()
                     .is_some_and(|owner| owner.task_id != task.task_id || owner.epoch != task.epoch)
@@ -2098,15 +2108,16 @@ impl Session {
     }
 
     /// Add/remove only this task's pause. Restore uses the latest administrator
-    /// intent, including after a lost restore response or concurrent manual pause.
+    /// intent and availability from the current node session.
     pub async fn set_upgrade_node_scheduling(
         &self,
         task_id: &str,
         epoch: u64,
         id: &str,
         closed: bool,
+        available: bool,
     ) -> Result<StoredNode> {
-        self.update_node_scheduling(id, closed, !closed, Some((task_id, epoch)))
+        self.update_node_scheduling(id, closed, available, Some((task_id, epoch)))
             .await
     }
 
@@ -2153,6 +2164,9 @@ impl Session {
             if let Some((task_id, epoch)) = owner {
                 let task = upgrade.as_ref().ok_or(Error::Conflict)?;
                 task.fence(task_id, epoch)?;
+                if !task.isolates_registration(id) {
+                    return Err(Error::Conflict);
+                }
                 let original_paused = original_pause(&record, task_id, epoch)?;
                 record.upgrade_pause = paused.then(|| UpgradePause {
                     task_id: task_id.into(),
@@ -2160,7 +2174,7 @@ impl Session {
                     original_paused,
                 });
                 record.scheduling_paused = paused || original_paused;
-                record.node.available = !record.scheduling_paused;
+                record.node.available = available && !record.scheduling_paused;
             } else if let Some(marker) = &mut record.upgrade_pause {
                 let task = upgrade.as_ref().ok_or(Error::Conflict)?;
                 task.fence(&marker.task_id, marker.epoch)?;

@@ -1,3 +1,10 @@
+#[path = "../memory_service.rs"]
+mod memory_service;
+
+#[cfg(feature = "coordinator-jemalloc")]
+#[global_allocator]
+static COORDINATOR_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use adx_coordinator::{
     auth::{AuthRpc, Credential},
     lease::CoordinatorLease,
@@ -26,6 +33,8 @@ struct Bootstrap {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    memory: memory_service::MemorySettings,
     #[serde(default)]
     storage_domains: std::collections::BTreeMap<String, adx_core::volumes::StorageDomain>,
     #[serde(default)]
@@ -192,7 +201,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _logging_guard = adx_observability::logging::init("adx-coordinator", false)?;
-    let mut config: Config = read_config()?;
+    let config: Config = read_config()?;
+    let memory = memory_service::MemoryService::start(&config.memory)?;
+    let observer = memory.observer();
+    let outcome = run_configured(config, observer).await;
+    let stopped = memory.shutdown().await;
+    if let Err(error) = stopped {
+        if outcome.is_ok() {
+            return Err(error.into());
+        }
+        adx_observability::warn!(error=?error, "memory maintenance shutdown failed");
+    }
+    outcome
+}
+async fn run_configured(
+    mut config: Config,
+    memory: adx_coordinator::memory::MemoryReclaimer,
+) -> Result<(), Box<dyn std::error::Error>> {
     if config
         .unauthenticated_tenant
         .as_ref()
@@ -329,6 +354,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         &store,
         listener,
         &readiness,
+        memory,
     )
     .await;
     // Whatever ended the primary role — graceful drain, early failure, or
@@ -353,6 +379,7 @@ async fn run_primary(
     store: &RedisStore,
     listener: tokio::net::TcpListener,
     readiness: &readiness::Readiness,
+    memory: adx_coordinator::memory::MemoryReclaimer,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (server_tls, client_tls, peers) =
         tls.load_rpc(adx_protocol::auth::Principal::Coordinator)?;
@@ -447,6 +474,11 @@ async fn run_primary(
     };
     let metrics_rpc = rpc.clone();
     let metrics_lease = lease.clone();
+    let memory_metrics = adx_coordinator::metrics::MemoryMetrics::new(
+        memory,
+        routes.clone(),
+        config.memory.reclaim_interval_seconds,
+    );
     let autoscaling_listener = match config.autoscaling_listen {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
@@ -461,7 +493,13 @@ async fn run_primary(
     };
     let metrics = async move {
         if let Some(listener) = metrics_listener {
-            adx_coordinator::metrics::serve(listener, metrics_rpc, metrics_lease).await?;
+            adx_coordinator::metrics::serve_with_memory(
+                listener,
+                metrics_rpc,
+                metrics_lease,
+                memory_metrics,
+            )
+            .await?;
         }
         std::future::pending::<std::io::Result<()>>().await
     };

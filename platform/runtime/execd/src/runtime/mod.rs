@@ -55,8 +55,13 @@ pub async fn serve_http_only(
 ) -> Result<(), Box<dyn std::error::Error>> {
     boot(port, token, None).await
 }
-pub async fn serve_tunnel_only(ws_port: u16, http_port: u16) {
-    tunnel::run_standalone(ws_port, http_port).await;
+pub async fn serve_tunnel_only(
+    ws_port: u16,
+    http_port: u16,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tunnel::run_standalone(ws_port, http_port)
+        .await
+        .map_err(Into::into)
 }
 fn port(name: &str, default: u16) -> Result<u16, Box<dyn std::error::Error>> {
     let value = std::env::var(name)

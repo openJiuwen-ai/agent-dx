@@ -195,10 +195,11 @@ impl EnvironmentService {
         input: Value,
         caller: &pb::CallerContext,
     ) -> Result<pb::EnvironmentSpec, Status> {
-        let spec = contract::create_spec_with_environment(
+        let spec = contract::create_spec_with_oversubscription(
             input,
             caller,
             self.clients.config.runtime_profile.as_ref(),
+            self.clients.config.oversubscription.as_ref(),
         )?;
         let source = spec
             .execution
@@ -824,6 +825,9 @@ fn existing_running_response(
             "proxyUrl": format!("http://127.0.0.1:{port}"),
             "proxyPort": port,
         });
+        if let Some(limit) = options.tunnel_max_inflight {
+            response["tunnel"]["maxInflight"] = json!(limit);
+        }
         if let Some(seconds) = options.tunnel_http_timeout_seconds {
             response["tunnel"]["httpTimeoutSeconds"] = json!(seconds);
         }
@@ -1150,6 +1154,7 @@ mod tests {
         spec.execution = Some(pb::ExecutionOptions {
             tunnel_http_port: Some(18766),
             tunnel_http_timeout_seconds: Some(3600),
+            tunnel_max_inflight: Some(32),
             ..Default::default()
         });
         // Raw environment values cannot redirect the public response either.
@@ -1172,6 +1177,7 @@ mod tests {
         .unwrap();
         assert_eq!(response["tunnel"]["path"], "/tunnel/tenant-worker/18765");
         assert_eq!(response["tunnel"]["httpTimeoutSeconds"], 3600);
+        assert_eq!(response["tunnel"]["maxInflight"], 32);
     }
 
     #[test]

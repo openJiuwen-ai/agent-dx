@@ -59,9 +59,14 @@ pub struct WorkspaceAffinity {
     #[serde(default)]
     pub on_error: WorkspaceAffinityErrorPolicy,
 }
+pub use adx_core::oversubscription::Oversubscription;
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// An explicit object enables limit-derived requests; absence preserves caller requests.
+    #[serde(default)]
+    pub oversubscription: Option<Oversubscription>,
     #[serde(default)]
     pub e2b: Option<crate::e2b::Config>,
     #[serde(default)]
@@ -131,6 +136,9 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(oversubscription) = &self.oversubscription {
+            oversubscription.validate()?;
+        }
         if self
             .unauthenticated_tenant
             .as_ref()

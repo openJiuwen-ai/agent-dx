@@ -93,13 +93,13 @@ class Acceptance:
         self.save()
         _stdout_logger().info('[ACTIVATOR PASS] %s', name)
 
-    def request(self, endpoint, path, method='GET', payload=None, token=None):
+    def request(self, endpoint, path, method='GET', payload=None, token=None, *, auth_header='X-ADX-AUTH'):
         request = urllib.request.Request(
             endpoint + path,
             method=method,
             data=None if payload is None else json.dumps(payload).encode(),
             headers={
-                'Authorization': 'Bearer ' + (self.token if token is None else token),
+                auth_header: 'Bearer ' + (self.token if token is None else token),
                 'Content-Type': 'application/json',
             },
         )
@@ -281,6 +281,7 @@ class Acceptance:
                 'POST',
                 {'scope': scope, 'bypasscache': True},
                 token=(self.private / 'activator-key').read_text().strip(),
+                auth_header='Authorization',
             )
             if code != 200 or target['binding'] != self.result['original']['binding']:
                 raise AssertionError('independent Activators disagree')

@@ -1,6 +1,9 @@
 {{/* Module defaults and derived runtime settings have one source of truth. */}}
 {{- define "adx.config" -}}
 {{- $v := deepCopy .Values -}}
+{{- if not (hasKey $v.sandbox_network "pod_egress_policy_enabled") -}}
+{{- $_ := set $v.sandbox_network "pod_egress_policy_enabled" (dig "enabled" true $v.sandbox_network) -}}
+{{- end -}}
 {{- if $v.sfs.server -}}
 {{- $_ := set $v.node.sfs "server" $v.sfs.server -}}
 {{- end -}}

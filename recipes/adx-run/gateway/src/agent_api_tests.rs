@@ -227,7 +227,7 @@ fn request(
         .method(method)
         .uri(path)
         .header("x-trace-id", trace)
-        .header("authorization", format!("Bearer {token}"));
+        .header("x-adx-auth", format!("Bearer {token}"));
     builder
         .body(Full::new(Bytes::from(body.to_string())))
         .unwrap()
@@ -436,7 +436,7 @@ async fn managed_binding_management_and_protocol_forwarding() {
     let mut traffic = Request::builder()
         .uri("/agent/http/path?target=urn:adx:template:demo:1&port=8080")
         .header("x-adx-binding-id", "env")
-        .header("authorization", "Bearer tenant")
+        .header("x-adx-auth", "Bearer tenant")
         .body(())
         .unwrap();
     prepare_agent_data(&ext, &gateway, &mut traffic, IngressSecurity::Tls)
@@ -540,10 +540,11 @@ async fn managed_binding_management_and_protocol_forwarding() {
     for protocol in ["http", "ws"] {
         let mut builder = Request::builder()
             .uri(format!(
-                "/agent/{protocol}/path?target=urn:adx:template:demo:1&port=8080&q=1"
+                "/agent/{protocol}/path?target=urn:adx:template:demo:1&port=8080&q=a%2fb&token=biz"
             ))
             .header("x-adx-binding-id", "env")
-            .header("authorization", "Bearer tenant");
+            .header("x-adx-auth", "Bearer tenant")
+            .header("authorization", "Sandbox retry-credential");
         if protocol == "ws" {
             builder = builder.header("upgrade", "websocket");
         }
@@ -551,9 +552,13 @@ async fn managed_binding_management_and_protocol_forwarding() {
         prepare_agent_data(&ext, &gateway, &mut data, IngressSecurity::Tls)
             .await
             .unwrap();
-        assert_eq!(data.uri().to_string(), format!("/{id}/8080/path?q=1"));
+        let expected_uri = format!("/{id}/8080/path?q=a%2fb&token=biz");
+        assert_eq!(data.uri().to_string(), expected_uri);
         let before = backend.1.load(std::sync::atomic::Ordering::SeqCst);
         assert!(api.retry_data(&mut data).await.unwrap());
+        assert_eq!(data.uri().to_string(), expected_uri);
+        assert_eq!(data.headers()["authorization"], "Sandbox retry-credential");
+        assert!(!data.headers().contains_key("x-adx-auth"));
         assert_eq!(
             backend.1.load(std::sync::atomic::Ordering::SeqCst),
             before + 1,
@@ -564,7 +569,7 @@ async fn managed_binding_management_and_protocol_forwarding() {
     let mut pending = Request::builder()
         .uri("/agent/http/path?target=urn:adx:template:demo:1&port=8080")
         .header("x-adx-binding-id", "env")
-        .header("authorization", "Bearer tenant")
+        .header("x-adx-auth", "Bearer tenant")
         .body(())
         .unwrap();
     prepare_agent_data(&ext, &gateway, &mut pending, IngressSecurity::Tls)
@@ -752,7 +757,7 @@ async fn only_managed_data_entrypoint_resolves_and_reuses_authenticated_identity
     let mut request = Request::builder()
         .uri("/agent/http/?target=urn:adx:template:test:1&port=8080")
         .header("x-adx-binding-id", "env")
-        .header("authorization", "Bearer tenant")
+        .header("x-adx-auth", "Bearer tenant")
         .body(())
         .unwrap();
     prepare_agent_data(&ext, &gateway, &mut request, IngressSecurity::Tls)
@@ -771,7 +776,7 @@ async fn only_managed_data_entrypoint_resolves_and_reuses_authenticated_identity
     let mut wrong = Request::builder()
         .uri("/agent/http/?target=urn:adx:template:test:1&port=8080")
         .header("x-adx-binding-id", "env")
-        .header("authorization", "Bearer other")
+        .header("x-adx-auth", "Bearer other")
         .body(())
         .unwrap();
     let error = prepare_agent_data(&ext, &gateway, &mut wrong, IngressSecurity::Tls)
@@ -826,7 +831,7 @@ async fn managed_http_entry_authenticates_before_creating_binding() {
         .with_extension(ext.clone());
     let mut managed = Request::builder()
         .uri("/agent/http/chat?target=urn:adx:template:demo:1&q=one")
-        .header("authorization", "Bearer tenant")
+        .header("x-adx-auth", "Bearer tenant")
         .body(())
         .unwrap();
     prepare_agent_data(&ext, &gateway, &mut managed, IngressSecurity::Tls)
@@ -849,11 +854,6 @@ async fn managed_http_entry_authenticates_before_creating_binding() {
         )
     );
     for (path, token, status) in [
-        (
-            "/agent/http?instance=x&target=urn:adx:template:demo:1",
-            "tenant",
-            StatusCode::BAD_REQUEST,
-        ),
         ("/agent/http?instance=x", "tenant", StatusCode::BAD_REQUEST),
         (
             "/agent/http?target=urn:adx:template:demo:1",
@@ -863,7 +863,7 @@ async fn managed_http_entry_authenticates_before_creating_binding() {
     ] {
         let mut req = Request::builder()
             .uri(path)
-            .header("authorization", format!("Bearer {token}"))
+            .header("x-adx-auth", format!("Bearer {token}"))
             .body(())
             .unwrap();
         assert_eq!(
@@ -879,7 +879,7 @@ async fn managed_http_entry_authenticates_before_creating_binding() {
         .send_request(
             Request::builder()
                 .uri("/agent/http?target=urn:adx:template:demo:1")
-                .header("authorization", "Bearer tenant")
+                .header("x-adx-auth", "Bearer tenant")
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
         )
@@ -901,8 +901,56 @@ async fn managed_http_entry_authenticates_before_creating_binding() {
 }
 
 #[tokio::test]
+async fn agent_routes_require_only_the_adx_auth_header() {
+    let (gateway, _) = fixture().await;
+    let gateway = Arc::new(
+        gateway
+            .as_ref()
+            .clone()
+            .with_extension(Arc::new(AgentExtension::instance_only())),
+    );
+    for path in [
+        "/api/agent/v2/templates/demo/versions/1",
+        "/agent/http?target=urn:adx:instance:env&port=8080",
+        "/agent/ws?target=urn:adx:instance:env&port=8080",
+    ] {
+        let (mut sender, server, client) = connection(gateway.clone(), IngressSecurity::Tls).await;
+        let cases: &[(&[&str], StatusCode)] = &[
+            (&[], StatusCode::UNAUTHORIZED),
+            (&[""], StatusCode::UNAUTHORIZED),
+            (&["Bearer"], StatusCode::UNAUTHORIZED),
+            (&["invalid"], StatusCode::UNAUTHORIZED),
+            (&["tenant", "tenant"], StatusCode::BAD_REQUEST),
+            (&["tenant, tenant"], StatusCode::BAD_REQUEST),
+        ];
+        for (values, expected) in cases {
+            let mut request = Request::get(path)
+                .header("authorization", "Bearer tenant")
+                .header("x-auth", "tenant");
+            if path.starts_with("/agent/ws") {
+                request = request
+                    .header("Connection", "Upgrade")
+                    .header("Upgrade", "websocket");
+            }
+            for value in *values {
+                request = request.header("x-adx-auth", *value);
+            }
+            let response = sender
+                .send_request(request.body(Full::new(Bytes::new())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), *expected, "{path} {values:?}");
+            response.collect().await.unwrap();
+        }
+        server.abort();
+        client.abort();
+    }
+}
+
+#[tokio::test]
 async fn unified_access_forwards_payloads_and_returns_binding_headers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const QUERY: &str = "instance=desk&token=a%2fb&room=A%20B&room&flag=&q=a+b&&q=%2F";
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (seen_tx, mut seen) = mpsc::unbounded_channel();
@@ -982,10 +1030,21 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         .publish("tenant", &adx_agent_core::TemplateDraft::from(&template))
         .await
         .unwrap();
+    state
+        .put_alias(
+            &serde_json::from_value(serde_json::json!({
+                "tenant":"tenant", "template":"demo", "alias":"production", "seed":"stable",
+                "versions":[{"version":"1","weight":100}]
+            }))
+            .unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
     let scope = adx_agent_core::Scope {
         tenant: "tenant".into(),
         template: "demo".into(),
-        template_ref: adx_agent_core::TemplateRef::Version("1".into()),
+        template_ref: adx_agent_core::TemplateRef::Alias("production".into()),
         binding_id: "user:a/中文%2F".into(),
     };
     let binding = state.create_binding(scope).await.unwrap();
@@ -1009,42 +1068,91 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         ))),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
     });
-    let gateway = Arc::new(
-        Ingress::new(
-            Arc::new(IngressRouteResolver::new(routes.clone())),
-            DataPlaneL4Connector::new(H2PoolConfig::default()),
-            IngressAuthenticator::with_verifier(Arc::new(Identity)),
-            50090,
-            8765,
-            "127.0.0.1:1",
-            vec![StaticRoute::Prefix("/api".into())],
+    let build_gateway = |auth, extension| {
+        Arc::new(
+            Ingress::new(
+                Arc::new(IngressRouteResolver::new(routes.clone())),
+                DataPlaneL4Connector::new(H2PoolConfig::default()),
+                auth,
+                50090,
+                8765,
+                "127.0.0.1:1",
+                vec![StaticRoute::Prefix("/api".into())],
+            )
+            .with_port_host_domain(Some("sandbox.test".into()))
+            .with_e2b_enabled(true)
+            .with_extension(Arc::new(extension)),
         )
-        .with_extension(Arc::new(AgentExtension::new(api))),
+    };
+    let key_auth = IngressAuthenticator::with_verifier(Arc::new(Identity));
+    let gateway = build_gateway(key_auth.clone(), AgentExtension::new(api.clone()));
+    let instance_gateway = build_gateway(key_auth, AgentExtension::instance_only());
+    let fixed_tenant_gateway = build_gateway(
+        IngressAuthenticator::for_unauthenticated_tenant("tenant".into()).unwrap(),
+        AgentExtension::new(api),
     );
-    let fixed = Arc::new(
-        Ingress::new(
-            Arc::new(IngressRouteResolver::new(routes)),
-            DataPlaneL4Connector::new(H2PoolConfig::default()),
-            IngressAuthenticator::with_verifier(Arc::new(Identity)),
-            50090,
-            8765,
-            "127.0.0.1:1",
-            vec![StaticRoute::Prefix("/api".into())],
+
+    let (mut sender, server, client) = connection(
+        fixed_tenant_gateway.clone(),
+        IngressSecurity::AuthenticatedHttp,
+    )
+    .await;
+    let response = sender
+        .send_request(
+            Request::builder()
+                .uri("/api/agent/v2/templates/demo/aliases/production/bindings")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
         )
-        .with_extension(Arc::new(AgentExtension::instance_only())),
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json(response).await["bindings"],
+        serde_json::json!([binding])
     );
-    for (gateway, selector, binding_headers) in [
-        (gateway, "target=urn:adx:template:demo:1", true),
-        (fixed, "target=urn:adx:instance:api", false),
+    client.abort();
+    server.abort();
+
+    for (gateway, selector, binding_headers, tenant_key) in [
+        (
+            gateway,
+            "target=urn:adx:template:demo:production",
+            true,
+            Some("tenant"),
+        ),
+        (
+            instance_gateway,
+            "target=urn:adx:instance:api",
+            false,
+            Some("tenant"),
+        ),
+        (
+            fixed_tenant_gateway,
+            "target=urn:adx:template:demo:production",
+            true,
+            None,
+        ),
     ] {
-        let (mut sender, server, client) = connection(gateway.clone(), IngressSecurity::Tls).await;
+        let security = if tenant_key.is_some() {
+            IngressSecurity::Tls
+        } else {
+            IngressSecurity::AuthenticatedHttp
+        };
+        let (mut sender, server, client) = connection(gateway.clone(), security).await;
         let mut req = Request::builder()
             .method("POST")
-            .uri(format!("/agent/http/chat?{selector}&port={port}&q=a&q=b"))
+            .uri(format!("/agent/http/chat?{selector}&port={port}&{QUERY}"))
             .header("host", "public.example")
+            .header("e2b-sandbox-id", "unpublished-test-sandbox")
+            .header("e2b-sandbox-port", "8080")
             .header("x-business", "keep")
-            .header("authorization", "Bearer tenant")
+            .header("authorization", "Basic business-http")
+            .header("x-auth", "not-the-platform-credential")
             .header("x-adx-parameters", "%malformed");
+        if let Some(key) = tenant_key {
+            req = req.header("x-adx-auth", key);
+        }
         if binding_headers {
             req = req.header("x-adx-binding-id", "user%3Aa%2F%E4%B8%AD%E6%96%87%252F");
         }
@@ -1066,24 +1174,30 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             Bytes::from_static(b"business-result")
         );
         let (uri, headers) = seen.recv().await.unwrap();
-        assert_eq!(uri, "/chat?q=a&q=b");
+        assert_eq!(uri, format!("/chat?{QUERY}"));
         assert_eq!(headers["host"], "public.example");
         assert_eq!(headers["x-business"], "keep");
-        assert!(!headers.contains_key("authorization"));
+        assert_eq!(headers["authorization"], "Basic business-http");
+        assert!(!headers.contains_key("x-adx-auth"));
+        assert!(!headers.contains_key("x-auth"));
         assert!(!headers.contains_key("x-adx-parameters"));
         assert!(!headers.contains_key("x-adx-binding-id"));
         client.abort();
         server.abort();
 
-        let (mut sender, server, client) = connection(gateway.clone(), IngressSecurity::Tls).await;
+        let (mut sender, server, client) = connection(gateway.clone(), security).await;
         let mut req = Request::builder()
-            .uri(format!("/agent/ws?{selector}&port={port}"))
+            .uri(format!("/agent/ws/socket?{selector}&port={port}&{QUERY}"))
             .header("host", "public.example")
+            .header("e2b-sandbox-id", "unpublished-test-sandbox")
+            .header("e2b-sandbox-port", "8080")
             .header("connection", "upgrade")
             .header("upgrade", "websocket")
-            .header("sec-websocket-protocol", "chat");
-        {
-            req = req.header("authorization", "Bearer tenant");
+            .header("sec-websocket-protocol", "chat")
+            .header("authorization", "Sandbox business-ws")
+            .header("x-auth", "not-the-platform-credential");
+        if let Some(key) = tenant_key {
+            req = req.header("x-adx-auth", format!("Bearer {key}"));
         }
         if binding_headers {
             req = req.header("x-adx-binding-id", "user%3Aa%2F%E4%B8%AD%E6%96%87%252F");
@@ -1105,12 +1219,28 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
         upgraded.read_exact(&mut echoed).await.unwrap();
         assert_eq!(&echoed, b"\x82\x03abc");
         let (uri, headers) = seen.recv().await.unwrap();
-        assert_eq!(uri, "/");
+        assert_eq!(uri, format!("/socket?{QUERY}"));
+        assert_eq!(headers["authorization"], "Sandbox business-ws");
+        assert!(!headers.contains_key("x-adx-auth"));
+        assert!(!headers.contains_key("x-auth"));
         assert_eq!(headers["sec-websocket-protocol"], "chat");
         assert!(!headers.contains_key("x-adx-binding-id"));
         client.abort();
         server.abort();
-        for token in ["other", "invalid"] {
+        if tenant_key.is_none() {
+            continue;
+        }
+        // The alias is scoped to the tenant. An explicit Environment reaches
+        // route authorization, while the other tenant has no matching alias.
+        let other_tenant_status = if binding_headers {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        for (token, expected) in [
+            ("other", other_tenant_status),
+            ("invalid", StatusCode::UNAUTHORIZED),
+        ] {
             let (mut sender, server, client) =
                 connection(gateway.clone(), IngressSecurity::Tls).await;
             let mut denied = request(
@@ -1127,10 +1257,7 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
                 );
             }
             let response = sender.send_request(denied).await.unwrap();
-            assert!(matches!(
-                response.status(),
-                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED
-            ));
+            assert_eq!(response.status(), expected, "{selector} with {token}");
             assert!(seen.try_recv().is_err());
             client.abort();
             server.abort();
@@ -1595,7 +1722,7 @@ async fn instance_access_authenticates_without_activator_and_keeps_fixed_target(
     for path in ["/agent/http/chat", "/agent/ws/chat"] {
         let builder = Request::builder()
             .uri(format!("{path}?target=urn:adx:instance:api&port=18092&q=1"))
-            .header("authorization", "Bearer tenant")
+            .header("x-adx-auth", "Bearer tenant")
             .header("x-adx-parameters", "%malformed");
         let builder = if path.starts_with("/agent/ws") {
             builder.header("upgrade", "websocket")
@@ -1635,7 +1762,7 @@ async fn instance_access_authenticates_without_activator_and_keeps_fixed_target(
     ] {
         let mut request = Request::builder()
             .uri("/agent/http?target=urn:adx:instance:api&port=18092")
-            .header("authorization", format!("Bearer {token}"))
+            .header("x-adx-auth", format!("Bearer {token}"))
             .body(())
             .unwrap();
         let response = prepare_agent_data(&ext, &gateway, &mut request, security)
@@ -1695,7 +1822,7 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
                     "/agent/http?target=urn:adx:template:orbit:{reference}"
                 ))
                 .header("x-adx-binding-id", "user")
-                .header("authorization", "Bearer tenant")
+                .header("x-adx-auth", "Bearer tenant")
                 .body(Full::new(Bytes::new()))
                 .unwrap(),
             )
@@ -1816,7 +1943,7 @@ async fn instance_access_preserves_http2_authority_for_shared_e2b_forwarding() {
     let ext = AgentExtension::instance_only();
     let mut request = Request::builder()
         .uri("https://gateway.example.test/agent/http/files?target=urn:adx:instance:api&port=49983&path=%2Ftmp%2Fdata")
-        .header("authorization", "Bearer tenant")
+        .header("x-adx-auth", "Bearer tenant")
         .body(())
         .unwrap();
     prepare_agent_data(&ext, &gateway, &mut request, IngressSecurity::Tls)

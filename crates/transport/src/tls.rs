@@ -1,6 +1,6 @@
 //! Deployment-owned TLS files and shared HTTP/gRPC TLS builders.
 use adx_protocol::auth::{Peers, Principal};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -11,6 +11,7 @@ use std::{
 };
 use tokio_rustls::TlsAcceptor;
 use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
+use webpki::{EndEntityCert, KeyUsage, ALL_VERIFICATION_ALGS};
 
 /// TLS 1.2 is the floor; TLS 1.3 is preferred. rustls refuses anything older.
 static TLS_PROTOCOL_VERSIONS: &[&rustls::SupportedProtocolVersion] =
@@ -50,20 +51,25 @@ fn read_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, Box<dyn std::
 /// deployment-provided DER files and PEM fixtures for operator convenience.
 fn read_peer_certificate(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let data = std::fs::read(path)?;
-    let der = if data.starts_with(b"-----BEGIN") {
+    let certificate: CertificateDer<'static> = if data.starts_with(b"-----BEGIN") {
         let mut reader = BufReader::new(data.as_slice());
-        let certificate = rustls_pemfile::certs(&mut reader)
+        let mut certificates = rustls_pemfile::certs(&mut reader);
+        certificates
             .next()
             .transpose()?
-            .ok_or_else(|| format!("TLS peer {} contains no certificate", path.display()))?;
-        certificate.as_ref().to_vec()
+            .ok_or_else(|| format!("TLS peer {} contains no certificate", path.display()))?
     } else {
-        data
+        CertificateDer::from(data)
     };
-    if !der.starts_with(&[0x30]) {
-        return Err(format!("TLS peer {} is not a DER certificate", path.display()).into());
-    }
-    Ok(der)
+    // A PKCS#8 private key also starts with 0x30; parse the DER as an X.509
+    // end-entity certificate instead of relying on the first byte.
+    EndEntityCert::try_from(&certificate).map_err(|error| {
+        format!(
+            "TLS peer {} is not a DER X.509 certificate: {error:?}",
+            path.display()
+        )
+    })?;
+    Ok(certificate.as_ref().to_vec())
 }
 
 fn read_roots(path: &Path) -> Result<rustls::RootCertStore, Box<dyn std::error::Error>> {
@@ -76,15 +82,72 @@ fn read_roots(path: &Path) -> Result<rustls::RootCertStore, Box<dyn std::error::
 
 /// Parse the certificate, private key and CA and prove the key matches the
 /// leaf certificate before any listener binds or any connection is attempted.
+/// The leaf chain and validity window are verified against the configured CA,
+/// and the EKUs required by the identity's usage are enforced.
 fn validate_identity(
     ca: &Path,
     certificate: &Path,
     private_key: &Path,
+    require_server: bool,
+    require_client: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     crate::install_crypto_provider();
+    if !require_server && !require_client {
+        return Err("TLS identity must require server or client authentication".into());
+    }
     let certificates = read_certificates(certificate)?;
     let key = read_private_key(private_key)?;
     let roots = read_roots(ca)?;
+    let leaf = certificates.first().ok_or_else(|| {
+        format!(
+            "TLS certificate {} has no certificate",
+            certificate.display()
+        )
+    })?;
+    let end_entity = EndEntityCert::try_from(leaf).map_err(|error| {
+        format!(
+            "TLS certificate {} is not a valid X.509 certificate: {error:?}",
+            certificate.display()
+        )
+    })?;
+    let intermediates = certificates.get(1..).unwrap_or_default();
+    let now = UnixTime::now();
+    let server = end_entity.verify_for_usage(
+        ALL_VERIFICATION_ALGS,
+        &roots.roots,
+        intermediates,
+        now,
+        KeyUsage::server_auth(),
+        None,
+        None,
+    );
+    let client = end_entity.verify_for_usage(
+        ALL_VERIFICATION_ALGS,
+        &roots.roots,
+        intermediates,
+        now,
+        KeyUsage::client_auth(),
+        None,
+        None,
+    );
+    if require_server {
+        if let Err(error) = &server {
+            return Err(format!(
+                "TLS certificate {} is not valid for server authentication: {error:?}",
+                certificate.display()
+            )
+            .into());
+        }
+    }
+    if require_client {
+        if let Err(error) = &client {
+            return Err(format!(
+                "TLS certificate {} is not valid for client authentication: {error:?}",
+                certificate.display()
+            )
+            .into());
+        }
+    }
     rustls::ClientConfig::builder_with_protocol_versions(tls_protocol_versions())
         .with_root_certificates(roots)
         .with_client_auth_cert(certificates, key)?;
@@ -120,7 +183,7 @@ pub fn grpc_client_config(
     let ca = ca.into();
     let certificate = certificate.into();
     let private_key = private_key.into();
-    validate_identity(&ca, &certificate, &private_key)?;
+    validate_identity(&ca, &certificate, &private_key, false, true)?;
     let client = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(std::fs::read(&ca)?))
         .identity(Identity::from_pem(
@@ -205,8 +268,10 @@ impl TlsFiles {
             return Err("TLS server_name required".into());
         }
         // Fail before any listener binds: cert/key must parse and match, the CA
-        // must parse, and every configured peer DER must be a certificate.
-        validate_identity(&self.ca, &self.certificate, &self.private_key)?;
+        // must parse, the leaf chain/validity must verify, the shared identity
+        // must carry both server and client EKUs, and every configured peer DER
+        // must be a certificate.
+        validate_identity(&self.ca, &self.certificate, &self.private_key, true, true)?;
         let identity = Identity::from_pem(
             std::fs::read(&self.certificate)?,
             std::fs::read(&self.private_key)?,
@@ -371,9 +436,55 @@ mod tests {
             &fixture("ca.crt"),
             &fixture("server.crt"),
             &fixture("other.key"),
+            true,
+            true,
         )
         .expect_err("mismatched key must fail");
         assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn server_only_certificate_is_rejected_for_client_identity() {
+        let error = validate_identity(
+            &fixture("server-only.crt"),
+            &fixture("server-only.crt"),
+            &fixture("server-only.key"),
+            false,
+            true,
+        )
+        .expect_err("server-only material must fail client validation");
+        assert!(
+            error.to_string().contains("client authentication"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn client_only_certificate_is_rejected_for_server_identity() {
+        let error = validate_identity(
+            &fixture("client-only.crt"),
+            &fixture("client-only.crt"),
+            &fixture("client-only.key"),
+            true,
+            false,
+        )
+        .expect_err("client-only material must fail server validation");
+        assert!(
+            error.to_string().contains("server authentication"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn dual_identity_requires_both_ekus() {
+        validate_identity(
+            &fixture("ca.crt"),
+            &fixture("server.crt"),
+            &fixture("server.key"),
+            true,
+            true,
+        )
+        .expect("the shared fixture must carry both EKUs");
     }
 
     #[test]

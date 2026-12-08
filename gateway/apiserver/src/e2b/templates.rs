@@ -134,6 +134,10 @@ pub(super) async fn create_spec(
         } as i32,
     });
     adx_core::EnvironmentSpec::try_from(spec)
-        .map(Into::into)
+        .map(|spec| {
+            let mut spec = pb::EnvironmentSpec::from(spec);
+            spec.snapshot_oversubscription = api.clients.config.oversubscription.map(Into::into);
+            spec
+        })
         .map_err(|error| Status::invalid_argument(error.to_string()))
 }

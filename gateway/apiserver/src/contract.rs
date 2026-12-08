@@ -142,6 +142,7 @@ struct Tunnel {
     enabled: bool,
     proxy_port: i64,
     http_timeout_seconds: Option<u32>,
+    max_inflight: Option<u32>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -779,6 +780,19 @@ pub fn create_spec_with_environment(
     caller: &pb::CallerContext,
     runtime_profile: Option<&adx_core::runtime_profile::RuntimeProfile>,
 ) -> Result<pb::EnvironmentSpec, Status> {
+    create_spec_with_oversubscription(body, caller, runtime_profile, None)
+}
+
+/// Convert a public create using the deployment-owned resource ratios.
+pub fn create_spec_with_oversubscription(
+    body: Value,
+    caller: &pb::CallerContext,
+    runtime_profile: Option<&adx_core::runtime_profile::RuntimeProfile>,
+    oversubscription: Option<&crate::config::Oversubscription>,
+) -> Result<pb::EnvironmentSpec, Status> {
+    if let Some(oversubscription) = oversubscription {
+        oversubscription.validate().map_err(invalid)?;
+    }
     if let Some(e) = runtime_profile {
         e.validate().map_err(|e| invalid(&e.to_string()))?;
     }
@@ -802,6 +816,16 @@ pub fn create_spec_with_environment(
         root.r#type = "image".into();
     }
     let snapshot = (!r.snapshot_id.trim().is_empty()).then(|| r.snapshot_id.trim().to_string());
+    if r.tunnel.max_inflight.is_some() {
+        if !r.tunnel.enabled {
+            return Err(invalid("tunnel.maxInflight requires an enabled tunnel"));
+        }
+        if snapshot.is_some() {
+            return Err(invalid(
+                "tunnel.maxInflight cannot be combined with snapshotId",
+            ));
+        }
+    }
     if r.tunnel.http_timeout_seconds.is_some() {
         if !r.tunnel.enabled {
             return Err(invalid(
@@ -865,7 +889,9 @@ pub fn create_spec_with_environment(
         return Err(invalid("storageMb must be positive"));
     }
     let cpu = positive(
-        if r.cpu == 0 && snapshot.is_none() {
+        if oversubscription.is_some() && r.cpu_limit > 0 {
+            r.cpu_limit
+        } else if r.cpu == 0 && snapshot.is_none() {
             1000
         } else {
             r.cpu
@@ -873,16 +899,25 @@ pub fn create_spec_with_environment(
         1,
     )?;
     let memory = positive(
-        if r.memory == 0 && snapshot.is_none() {
+        if oversubscription.is_some() && r.mem_limit > 0 {
+            r.mem_limit
+        } else if r.memory == 0 && snapshot.is_none() {
             2048
         } else {
             r.memory
         },
         1048576,
     )?;
-    let disk = positive(r.storage.unwrap_or(0), 1048576)?;
-    if r.cpu_limit < 0 || r.mem_limit < 0 {
-        return Err(invalid("limits cannot be negative"));
+    let disk = positive(
+        if oversubscription.is_some() && r.storage_limit_mb > 0 {
+            r.storage_limit_mb
+        } else {
+            r.storage.unwrap_or(0)
+        },
+        1048576,
+    )?;
+    if r.cpu < 0 || r.memory < 0 || r.cpu_limit < 0 || r.mem_limit < 0 {
+        return Err(invalid("resources cannot be negative"));
     }
     let policy = affinities(r.affinities, r.labels)?;
     if r.env.keys().any(|k| {
@@ -934,6 +969,18 @@ pub fn create_spec_with_environment(
     {
         return Err(invalid("resource limits cannot be below requests"));
     }
+    let (cpu, memory, disk) =
+        if let Some(oversubscription) = oversubscription.filter(|_| snapshot.is_none()) {
+            use crate::config::Oversubscription;
+            (
+                Oversubscription::request(cpu_limit, oversubscription.cpu),
+                Oversubscription::request(memory_limit, oversubscription.memory),
+                Oversubscription::request(disk_limit, oversubscription.disk),
+            )
+        } else {
+            // Snapshot defaults are resolved by Coordinator before applying the policy.
+            (cpu, memory, disk)
+        };
     let readonly = if explicit_local_rootfs {
         let runsc = root.runtime == "runsc";
         let readonly = root.readonly.unwrap_or(!runsc);
@@ -985,6 +1032,15 @@ pub fn create_spec_with_environment(
         process: r.process,
         cwd: r.cwd,
         tunnel_http_timeout_seconds: r.tunnel.http_timeout_seconds,
+        tunnel_max_inflight: if r.tunnel.enabled && snapshot.is_none() {
+            Some(
+                r.tunnel
+                    .max_inflight
+                    .unwrap_or(adx_core::execution::ExecutionOptions::DEFAULT_TUNNEL_MAX_INFLIGHT),
+            )
+        } else {
+            None
+        },
         tunnel_http_port: if r.tunnel.enabled {
             Some(
                 u16::try_from(if r.tunnel.proxy_port > 1 {
@@ -1148,6 +1204,10 @@ pub fn create_spec_with_environment(
         None
     };
     Ok(pb::EnvironmentSpec {
+        snapshot_oversubscription: oversubscription
+            .filter(|_| snapshot.is_some())
+            .copied()
+            .map(Into::into),
         envd: None,
         run_policy: None,
         compatibility: None,

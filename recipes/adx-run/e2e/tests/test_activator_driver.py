@@ -174,6 +174,8 @@ class ActivatorAcceptanceTests(unittest.TestCase):
     def test_non_json_auth_rejection_keeps_http_status(self):
         def reject(environ, start_response):
             self.assertEqual(environ['HTTP_X_ADX_BINDING_ID'], 'shared')
+            self.assertEqual(environ['HTTP_X_ADX_AUTH'], 'Bearer invalid-test-key')
+            self.assertNotIn('HTTP_AUTHORIZATION', environ)
             start_response('401 Unauthorized', [('Content-Type', 'text/plain'), ('Content-Length', '12')])
             return [b'Unauthorized']
 

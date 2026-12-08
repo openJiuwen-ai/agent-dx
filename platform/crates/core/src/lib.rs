@@ -13,6 +13,7 @@ pub mod envd;
 pub mod environment_control;
 pub mod execution;
 pub mod observation;
+pub mod oversubscription;
 pub mod probes;
 pub mod redis_url;
 pub mod runtime;

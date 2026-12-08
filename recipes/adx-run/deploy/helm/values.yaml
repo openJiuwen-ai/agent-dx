@@ -10,6 +10,7 @@ core:
   apiserver_url: https://apiserver:8888
   platform_namespace: ''
   redis_host: redis:6379
+  # For trusted single-tenant deployments, match the Core chart's auth.unauthenticated_tenant.
   unauthenticated_tenant: ''
 
 run:

@@ -168,15 +168,8 @@ fn s3_rootfs_and_mount_credentials_follow_sandboxd_contract() {
 #[test]
 fn unsafe_or_inconsistent_environment_options_are_rejected() {
     for body in [
-        json!({"rootfs":{"runtime":"runsc","type":"local","path":"/host/root"},"inheritEntrypoint":true}),
         json!({"image":"img","cpu":1000,"cpu_limit":500}),
-    ] {
-        assert_eq!(
-            create_spec(body, &caller()).unwrap_err().code(),
-            tonic::Code::InvalidArgument
-        );
-    }
-    for body in [
+        json!({"rootfs":{"runtime":"runsc","type":"local","path":"/host/root"},"inheritEntrypoint":true}),
         json!({"image":"img","cpu":-1}),
         json!({"image":"img","env":{"ADX_ENVIRONMENT_ID":"fake"}}),
         json!({"image":"img","storageMb":0}),
@@ -640,6 +633,51 @@ fn tunnel_http_timeout_is_a_bounded_execution_option() {
         json!({"image":"image","tunnel":{"httpTimeoutSeconds":3600}}),
         json!({"snapshotId":"snapshot","tunnel":{"enabled":true,"httpTimeoutSeconds":3600}}),
         json!({"image":"image","env":{"ADX_TUNNEL_HTTP_TIMEOUT":"3600"}}),
+    ] {
+        assert_eq!(
+            create_spec(request, &caller()).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+}
+
+#[test]
+fn tunnel_max_inflight_is_a_bounded_execution_option() {
+    let defaults = create_spec(
+        json!({"image":"image","tunnel":{"enabled":true}}),
+        &caller(),
+    )
+    .unwrap();
+    assert_eq!(defaults.execution.unwrap().tunnel_max_inflight, Some(32));
+
+    for limit in [1, 16, 32, 64] {
+        let spec = create_spec(
+            json!({"image":"image","tunnel":{"enabled":true,"maxInflight":limit}}),
+            &caller(),
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("ADX_TUNNEL_MAX_INFLIGHT"));
+        let options: adx_core::execution::ExecutionOptions =
+            spec.execution.unwrap().try_into().unwrap();
+        // Serialize the domain model and go through the internal wire format.
+        let saved = serde_json::to_value(&options).unwrap();
+        assert_eq!(saved["tunnel_max_inflight"], limit);
+        let captured: adx_core::execution::ExecutionOptions =
+            serde_json::from_value(saved).unwrap();
+        let roundtrip =
+            adx_core::execution::ExecutionOptions::try_from(pb::ExecutionOptions::from(captured))
+                .unwrap();
+        assert_eq!(roundtrip, options);
+    }
+    for request in [
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":0}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":-1}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":65}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":1.5}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":"32"}}),
+        json!({"image":"image","tunnel":{"maxInflight":32}}),
+        json!({"snapshotId":"snapshot","tunnel":{"enabled":true,"maxInflight":32}}),
+        json!({"image":"image","env":{"ADX_TUNNEL_MAX_INFLIGHT":"32"}}),
     ] {
         assert_eq!(
             create_spec(request, &caller()).unwrap_err().code(),

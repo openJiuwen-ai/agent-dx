@@ -10,7 +10,12 @@ description = "ADX persistent control-plane state and shard scheduling service"
 [lints]
 workspace = true
 
+[features]
+default = []
+coordinator-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl", "dep:tikv-jemalloc-sys"]
+
 [dependencies]
+im = { version = "15.1", default-features = false }
 adx-checkpoint-storage = { path = "../crates/checkpoint-storage" }
 adx-observability = { path = "../../crates/observability" }
 adx-transport = { path = "../../crates/transport" }
@@ -35,6 +40,10 @@ serde_json = "1"
 url = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "process"] }
 
+tikv-jemallocator = { version = "=0.7.0", optional = true, default-features = false, features = ["background_threads_runtime_support", "stats", "profiling"] }
+tikv-jemalloc-ctl = { version = "=0.7.0", optional = true, features = ["use_std", "stats", "profiling"] }
+tikv-jemalloc-sys = { version = "=0.7.1", optional = true }
+
 [dev-dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
@@ -46,3 +55,4 @@ data-plane-gateway = { path = "../../gateway", features = ["mock-e2e"] }
 adxlet = { path = "../adxlet" }
 async-trait = "0.1"
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

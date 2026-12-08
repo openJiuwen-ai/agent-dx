@@ -23,6 +23,7 @@ impl Published {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn replace_scheduler(&self, scheduler: &Coordinator) -> Result<()> {
         let retired = std::mem::replace(
             &mut *self.scheduler.write().map_err(|_| {
@@ -31,6 +32,21 @@ impl Published {
             scheduler.published_metrics(),
         );
         drop(retired);
+        Ok(())
+    }
+
+    pub(super) fn install(&self, prepared: &Self) -> Result<()> {
+        {
+            let mut current = self.scheduler.write().map_err(|_| {
+                Error::Unavailable("scheduler metrics publication unavailable".into())
+            })?;
+            let mut next = prepared
+                .scheduler
+                .write()
+                .map_err(|_| Error::Unavailable("prepared scheduler metrics unavailable".into()))?;
+            std::mem::swap(&mut *current, &mut *next);
+            self.nodes.swap(&prepared.nodes);
+        }
         Ok(())
     }
 

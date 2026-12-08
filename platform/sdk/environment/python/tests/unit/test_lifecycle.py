@@ -401,9 +401,10 @@ class LifecycleTests(unittest.TestCase):
                 return environment_id
 
         class Tunnel:
-            def __init__(self, _target, token=None, environment_id=None):
+            def __init__(self, _target, token=None, environment_id=None, max_inflight=None):
                 self.token = token
                 self.environment_id = environment_id
+                self.max_inflight = max_inflight
 
             @staticmethod
             def start(_url, timeout=60):
@@ -454,9 +455,10 @@ class LifecycleTests(unittest.TestCase):
                 return environment_id
 
         class Tunnel:
-            def __init__(self, _target, token=None, environment_id=None):
+            def __init__(self, _target, token=None, environment_id=None, max_inflight=None):
                 seen["token"] = token
                 seen["environment_id"] = environment_id
+                seen["max_inflight"] = max_inflight
 
             @staticmethod
             def start(url, timeout=60):

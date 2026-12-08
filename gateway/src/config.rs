@@ -14,9 +14,14 @@ const CONTROL_PLANE_ADDRESS_ENV: &str = "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_AD
 const CONTROL_PLANE_CA_FILE_ENV: &str = "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_CA_FILE";
 pub const DEFAULT_CONTROL_PLANE_ROUTES: &str = "exact:/,exact:/healthz,prefix:/terminal,prefix:/api/instances,prefix:/api/admin,prefix:/api/jobs,prefix:/api/environment,prefix:/functions,prefix:/api-docs,prefix:/admin/v1/functions,prefix:/serverless/v1/functions,prefix:/serverless/v1/stream,prefix:/serverless/v1/componentshealth,prefix:/serverless/v1/posix,prefix:/frontend/v1/instance,prefix:/datasystem/v1,prefix:/serverless/v2,prefix:/app/v1,prefix:/client/v1/lease,prefix:/invocations,prefix:/global-scheduler";
 
-/// Host-side Ingress/Relay listeners default to loopback. Deployments that
-/// need cross-node or sandbox-network reachability must set the corresponding
-/// `ADX_DATA_PLANE_*_BIND` explicitly to the node IP or bridge IP.
+/// Host-side Ingress/Relay listeners default to loopback; the code-level
+/// default does not enable the public `0.0.0.0:8443` Ingress entry. Built-in
+/// profile templates may set it explicitly for container port publishing.
+/// When `ADX_DATA_PLANE_INGRESS_LISTENERS` is unset, the Ingress still starts
+/// its TLS capability listener on this loopback default and requires
+/// certificate material. Deployments that need cross-node or sandbox-network
+/// reachability must set the corresponding listeners/binds explicitly, and a
+/// `0.0.0.0` fallback must be recorded in the deployment report/`up` output.
 pub const DEFAULT_INGRESS_TLS_BIND: &str = "127.0.0.1:8443";
 pub const DEFAULT_INGRESS_PLAIN_BIND: &str = "127.0.0.1:8080";
 pub const DEFAULT_RELAY_BIND: &str = "127.0.0.1:8443";
@@ -1028,8 +1033,9 @@ mod tests {
     }
 
     #[test]
-    fn agent_side_listener_defaults_are_loopback() {
-        // Host-side Ingress/Relay listeners must not default to a wildcard.
+    fn listener_defaults_are_loopback() {
+        // Host-side TLS/plain/Relay listeners must not default to a wildcard;
+        // cross-node reachability is an explicit deployment choice.
         assert_eq!(
             DEFAULT_INGRESS_TLS_BIND.parse::<SocketAddr>().unwrap(),
             SocketAddr::from(([127, 0, 0, 1], 8443))

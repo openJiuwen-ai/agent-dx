@@ -410,7 +410,8 @@ mod route_consumer_tests {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlConfig {
-    /// Fixed public request tenant for a trusted deployment without API Key authentication.
+    /// Fixed tenant for client-facing requests, including management APIs.
+    /// This mode ignores API keys and requires network isolation from untrusted callers.
     #[serde(default)]
     pub unauthenticated_tenant: Option<String>,
     pub redis_url: String,
