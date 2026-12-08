@@ -347,8 +347,8 @@ impl CoordinatorRpc {
             };
             match client.check_node_recovery_admission(request).await {
                 Ok(_) => Ok(true),
-                // An older adxlet or changed receiver cannot confirm this
-                // transfer. The source still owns the stopped checkpoint.
+                // An older adxlet or changed receiver cannot authorize this
+                // transfer. The source still owns the Sandbox.
                 Err(error)
                     if matches!(
                         error.code(),
@@ -2366,14 +2366,18 @@ impl CoordinatorRpc {
         &'a self,
         task: &'a mut UpgradeTask,
         operation_id: &'a str,
-        op: &'a UpgradeOperation,
         source: &'a StoredNode,
         previous: &'a adx_core::Assignment,
         expected_revision: Option<u64>,
+        retry_target_admission: bool,
     ) -> RpcFuture<'a, Value> {
         Box::pin(async move {
-            // A rejected or superseded Pause requires positive proof that the
-            // original execution remains published and no capture is pending.
+            // Require a published original execution with no pending capture.
+            let op = task
+                .operations
+                .get(operation_id)
+                .ok_or(Error::Conflict)?
+                .clone();
             let current = self.upgrade_session().await.get(&op.environment_id).await?;
             if current.assignment != *previous {
                 return Err(Error::Conflict);
@@ -2389,9 +2393,14 @@ impl CoordinatorRpc {
             }
             self.require_rebound_source_adoption(task, source, &current)
                 .await?;
-            self.begin_migration_deferral(task, operation_id, false, Some(running))
-                .await?;
-            Box::pin(self.finish_migration_deferral(task, operation_id, op, None)).await
+            self.begin_migration_deferral(
+                task,
+                operation_id,
+                retry_target_admission,
+                Some(running),
+            )
+            .await?;
+            Box::pin(self.finish_migration_deferral(task, operation_id, &op, None)).await
         })
     }
 
@@ -2857,6 +2866,7 @@ impl CoordinatorRpc {
                 let target_node = self.upgrade_node(&target).await?;
                 self.require_matching_rootfs(&source_node, &target_node, Some(&stored.spec))
                     .await?;
+                let was_running = source.state == EnvironmentState::Running;
                 task.operations.insert(
                     r.operation_id.clone(),
                     UpgradeOperation {
@@ -2868,12 +2878,48 @@ impl CoordinatorRpc {
                         source_revision: source.revision,
                         source_stopped_revision: None,
                         retry_target_admission: false,
-                        source_session_id: source_node.session.ok_or(Error::Conflict)?.id,
-                        target_session_id: target_node.session.ok_or(Error::Conflict)?.id,
-                        was_running: source.state == EnvironmentState::Running,
+                        source_session_id: source_node
+                            .session
+                            .as_ref()
+                            .ok_or(Error::Conflict)?
+                            .id
+                            .clone(),
+                        target_session_id: target_node
+                            .session
+                            .as_ref()
+                            .ok_or(Error::Conflict)?
+                            .id
+                            .clone(),
+                        was_running,
                         phase: "Prepared".into(),
                     },
                 );
+                if scoped && was_running {
+                    // Probe before publishing Prepared. Replays must assume a
+                    // previously published Prepared may have dispatched Pause.
+                    let op = &task.operations[&r.operation_id];
+                    let retry = match self
+                        .check_migration_admission(&target_node, &task, op, &stored.spec)
+                        .await
+                    {
+                        Ok(true) => None,
+                        Ok(false) => Some(true),
+                        Err(Error::NoCapacity) => Some(false),
+                        Err(error) => return Err(error),
+                    };
+                    if let Some(retry) = retry {
+                        return self
+                            .defer_running_migration(
+                                &mut task,
+                                &r.operation_id,
+                                &source_node,
+                                &stored.assignment,
+                                Some(source.revision),
+                                retry,
+                            )
+                            .await;
+                    }
+                }
                 task = self.save_task(task).await?;
             }
             let mut op = task
@@ -2970,10 +3016,10 @@ impl CoordinatorRpc {
                         .defer_running_migration(
                             &mut task,
                             &r.operation_id,
-                            &op,
                             &source_node,
                             &stored.assignment,
                             Some(source.revision),
+                            false,
                         )
                         .await;
                 }
@@ -3005,10 +3051,10 @@ impl CoordinatorRpc {
                                 .defer_running_migration(
                                     &mut task,
                                     &r.operation_id,
-                                    &op,
                                     &source_node,
                                     &stored.assignment,
                                     None,
+                                    false,
                                 )
                                 .await;
                         }

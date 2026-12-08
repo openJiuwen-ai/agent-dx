@@ -616,11 +616,9 @@ impl Session {
                             }
                         }
                     }
+                    let previous_operation = old.operations.get(id);
                     let starts_deferral = operation.phase == "Deferring"
-                        && old
-                            .operations
-                            .get(id)
-                            .is_some_and(|op| op.phase == "Prepared");
+                        && previous_operation.is_none_or(|op| op.phase == "Prepared");
                     let finishes_deferral = operation.phase == "Deferred"
                         && old
                             .operations
@@ -666,11 +664,12 @@ impl Session {
                         || token.as_deref() != Some(source_session.as_str())
                         || starts_deferral
                             && !original_running
-                            && source.result.as_ref().is_none_or(|r| {
-                                r.state != EnvironmentState::Paused
-                                    || r.resources_held
-                                    || Some(r.revision) != operation.source_stopped_revision
-                            })
+                            && (previous_operation.is_none()
+                                || source.result.as_ref().is_none_or(|r| {
+                                    r.state != EnvironmentState::Paused
+                                        || r.resources_held
+                                        || Some(r.revision) != operation.source_stopped_revision
+                                }))
                         || finishes_deferral
                             && (deferred_result.is_none()
                                 || source.result.as_ref() != deferred_result)
@@ -785,7 +784,9 @@ impl Session {
                 // when inserting a new operation into the active task.
                 if let Some(old) = old_active {
                     for (id, operation) in &task.operations {
-                        if operation.phase != "Prepared" || old.operations.contains_key(id) {
+                        if !matches!(operation.phase.as_str(), "Prepared" | "Deferring")
+                            || old.operations.contains_key(id)
+                        {
                             continue;
                         }
                         let key = format!("environment:{}", operation.environment_id);

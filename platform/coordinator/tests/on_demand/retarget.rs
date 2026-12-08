@@ -216,6 +216,76 @@ async fn scoped_v1_capacity_loss_after_pause_resumes_source_and_allows_retry() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn scoped_v1_repeated_admission_rejection_does_not_checkpoint_source() {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    let running = rig.resume(false).await.unwrap().record.unwrap();
+    let original = rig.session.get("sleep").await.unwrap();
+    let period = Duration::from_secs(60);
+    let (address, server, mut migrate) = prepare_scoped_v1_migration(
+        &rig,
+        original.assignment.generation,
+        running.revision,
+        period,
+    )
+    .await;
+    let advertised = rig.session.snapshot().await.unwrap().nodes["b"]
+        .node
+        .capacity;
+    rig.target.manager.set_sandboxd_healthy(false).unwrap();
+    let checkpoint = Arc::new(Notify::new());
+    *rig.source.backend.checkpoint_gate.lock().unwrap() = Some(checkpoint.clone());
+
+    for operation_id in ["rejected-first", "rejected-retry"] {
+        // Keep the same healthy registration and advertised capacity while
+        // the target's local recovery admission remains closed.
+        report(&mut rig.target, &rig.address, period).await.unwrap();
+        assert_eq!(
+            rig.session.snapshot().await.unwrap().nodes["b"]
+                .node
+                .capacity,
+            advertised
+        );
+        migrate["operation_id"] = operation_id.into();
+        checkpoint.notify_one();
+        let deferred = post_upgrade(address, MIGRATE_PATH, migrate.clone()).await;
+        assert!(
+            timeout(
+                Duration::ZERO,
+                rig.source.backend.checkpoint_entered.notified()
+            )
+            .await
+            .is_err(),
+            "rejected admission must not checkpoint the source"
+        );
+        assert_eq!(deferred["outcome"], "deferred");
+        assert_eq!(deferred["retry_target_admission"], true);
+        assert_eq!(rig.session.get("sleep").await.unwrap(), original);
+        let task = rig.session.upgrade_task().await.unwrap().unwrap();
+        let operation = &task.operations[operation_id];
+        assert_eq!(operation.phase, "Deferred");
+        assert!(operation.retry_target_admission);
+        assert_eq!(operation.source_stopped_revision, None);
+        assert_eq!(
+            post_upgrade(address, MIGRATE_PATH, migrate.clone()).await,
+            deferred
+        );
+    }
+    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
+
+    *rig.source.backend.checkpoint_gate.lock().unwrap() = None;
+    rig.target.manager.set_sandboxd_healthy(true).unwrap();
+    migrate["operation_id"] = "move-after-admission".into();
+    finish_capacity_retry(&mut rig, address, migrate, period).await;
+    let final_record = rig.session.get("sleep").await.unwrap();
+    assert_eq!(final_record.assignment.node_id, "b");
+    assert!(final_record.assignment.generation > original.assignment.generation);
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn scoped_v1_local_admission_loss_after_pause_resumes_source_and_allows_retry() {
     scoped_v1_capacity_loss(ScopedV1CapacityLoss::LocalAdmission).await;
 }
