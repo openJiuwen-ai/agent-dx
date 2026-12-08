@@ -85,6 +85,8 @@ An incomplete override logs a warning and falls back to automatic selection.
 | Variable | Default | Applies to / responsibility |
 |---|---|---|
 | `ADX_OBS_UPLOAD` | base `1`, SDK `0` | `0` disables OBS upload for the selected pipeline |
+| `ADX_ASCEND_ADAPTER_VERSION` | `devel+<commit>` | Optional explicit version for the independent Ascend plugin bundle; does not use the ADX root version |
+| `ADX_PLUGINS_ONLY` | `0` | `1` selects only optional plugin packaging; normal Base/daily builds do not load plugin jobs |
 | `ADX_WITH_AFS` | Base/Full `1`, others `0` | Base builds AFS in each enabled architecture, adds AFS lint/UT and runs the required component/SDK smoke after public L0/auth. Full matches its candidate mode and adds the same AFS smoke after its existing public profile. Explicit `0` selects OFF packages/bundles. |
 | `ADX_ARM_BUILD` | `1` | Base: `0` defers all ARM compile, assembly, publication and index steps; x86 and shared gates still run |
 | `ADX_ARM_TESTS` | `0` | Base: `1` runs Rust component tests and install smoke on ARM, as on x86 |
@@ -492,6 +494,29 @@ schema/example validation, document links and CI/release tooling checks. The
 contract checks use an isolated Python environment with the pinned dependencies
 in `build/docs/requirements.txt`; logs and JSON verdicts are saved under
 `out/buildkite/`. This gate does not replace runtime E2E acceptance.
+Plugin packaging is disabled by default, including daily Base builds. The dedicated
+[Ascend adapter pipeline](https://buildkite.com/agent-dx/agent-dx-ascend-adapter)
+loads `.buildkite/pipeline-plugins.yml`, independently of the core release
+pipeline. The existing `ADX_PLUGINS_ONLY=1` switch on `agent-dx` remains supported. Its `ascend-adapter-package` job initializes the pinned
+`third_party/mind-cluster` submodule from Ascend's GitCode mirror at the same
+upstream commit and runs format, unit test, vet and build
+checks for [`plugins/ascend-oci-adapter`](../plugins/ascend-oci-adapter/README.md).
+It builds a Linux/amd64 release bundle, verifies its SHA-256 and runs the packaged
+binary's version command. NPU hardware is not required. CI versions use
+`devel+<commit>` with the first twelve characters of `BUILDKITE_COMMIT`; the
+plugin does not use the ADX root `VERSION`. Set `ADX_ASCEND_ADAPTER_VERSION`
+to an explicit plugin version; malformed values are rejected before bootstrap.
+See the [plugin trigger instructions](../plugins/ascend-oci-adapter/README.md#adx-ownership-and-provenance)
+for UI/CLI triggering and artifact download.
+
+The optional submodule has `update = none`; core checkouts skip it, and the
+plugin job initializes it explicitly with `--checkout --depth=1`.
+Set `ADX_PLUGINS_ONLY=1` on the `agent-dx` pipeline to run only plugin packaging.
+The `.tar.gz` and `.sha256` are uploaded as Buildkite artifacts from
+`out/ascend-oci-adapter/dist/`; logs are under `out/buildkite/logs/`.
+Plugin archives remain separate from the default core release and OBS publication.
+Manual release bundles use `make ascend-adapter-release VERSION=<version>`.
+
 `admin-package` and `sdk-package` produce tested Python artifacts in parallel.
 
 The base SDK step reuses the independent SDK pipeline command and produces a
