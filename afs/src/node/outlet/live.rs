@@ -2278,10 +2278,12 @@ mod tests {
         }
     }
 
-    fn config(root: &Path) -> MirrorConfig {
+    fn prepared_config(root: &Path) -> MirrorConfig {
+        let public_root = root.join("public");
+        prepare(&public_root).unwrap();
         MirrorConfig {
-            public_root: root.to_path_buf(),
-            import_root: "/imports".into(),
+            public_root,
+            import_root: root.join("imports").to_str().unwrap().to_owned(),
             interval: Duration::from_millis(10),
         }
     }
@@ -2306,17 +2308,17 @@ mod tests {
     #[test]
     fn round_publishes_active_roots() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![full("d1", vec![node("root-61", 7, "node-a")])]);
         let mut digest = None;
         let mut roots = Vec::new();
 
-        let applied = converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        let applied = converge(&config, &meta, &mut digest, &mut roots).unwrap();
         assert_eq!(applied, 1);
-        let link = dir.path().join("a");
+        let link = config.public_root.join("a");
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
-            Path::new("/imports/node-a/users/a")
+            Path::new(&config.import_root).join("node-a/users/a")
         );
         assert_eq!(digest.as_deref(), Some("d1"));
     }
@@ -2325,19 +2327,19 @@ mod tests {
     #[test]
     fn unchanged_reply_keeps_the_previous_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![
             full("d1", vec![node("root-61", 7, "node-a")]),
             converged("d1"),
         ]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
-        let applied = converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
+        let applied = converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
         assert_eq!(applied, 0, "unchanged round must do nothing");
         assert!(
-            dir.path().join("a").symlink_metadata().is_ok(),
+            config.public_root.join("a").symlink_metadata().is_ok(),
             "H14: an unchanged reply must not be read as 'no active roots'"
         );
         // 第二轮必须把上一轮的 digest 传上去，否则服务端永远回全量。
@@ -2352,19 +2354,19 @@ mod tests {
     #[test]
     fn generation_change_keeps_the_link_target() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![
             full("d1", vec![node("root-61", 7, "node-a")]),
             full("d2", vec![node("root-61", 8, "node-a")]),
         ]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
         assert_eq!(
-            std::fs::read_link(dir.path().join("a")).unwrap(),
-            Path::new("/imports/node-a/users/a")
+            std::fs::read_link(config.public_root.join("a")).unwrap(),
+            Path::new(&config.import_root).join("node-a/users/a")
         );
     }
 
@@ -2372,17 +2374,18 @@ mod tests {
     #[test]
     fn removed_root_is_unlinked() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![
             full("d1", vec![node("root-61", 7, "node-a")]),
             full("d2", Vec::new()),
         ]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
+        assert!(config.public_root.join("a").symlink_metadata().is_ok());
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
-        assert!(dir.path().join("a").symlink_metadata().is_err());
+        assert!(config.public_root.join("a").symlink_metadata().is_err());
     }
 
     /// 非 UTF-8 名字本轮不发布（P0 延后）：既不创建也不发布替代字符版本。
@@ -2391,7 +2394,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         // hex(b"utf8cafe\xe9") = 7574663863616665e9，与 OwnerFs 的编码一致。
         let meta = ScriptedMeta::new(vec![
             full("d1", vec![node("root-7574663863616665e9", 3, "node-a")]),
@@ -2399,10 +2402,10 @@ mod tests {
         ]);
         let mut digest = None;
         let mut roots = Vec::new();
-        let applied = converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        let applied = converge(&config, &meta, &mut digest, &mut roots).unwrap();
         assert_eq!(applied, 0, "non-UTF-8 roots stay unpublished");
 
-        let on_disk = scan_public(dir.path()).unwrap();
+        let on_disk = scan_public(&config.public_root).unwrap();
         let exact = OsString::from_vec(b"utf8cafe\xe9".to_vec());
         assert!(
             !on_disk.contains_key(&exact),
@@ -2415,7 +2418,7 @@ mod tests {
         );
 
         // 第二轮同样不应产生动作。
-        let applied = converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        let applied = converge(&config, &meta, &mut digest, &mut roots).unwrap();
         assert_eq!(applied, 0, "converged state must be a no-op");
     }
 
@@ -2423,22 +2426,22 @@ mod tests {
     #[test]
     fn foreign_directory_is_quarantined_not_destroyed() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
-        let ghost = dir.path().join("a");
+        let config = prepared_config(dir.path());
+        let ghost = config.public_root.join("a");
         std::fs::create_dir(&ghost).unwrap();
         std::fs::write(ghost.join("evidence"), b"x").unwrap();
 
         let meta = ScriptedMeta::new(vec![full("d1", vec![node("root-61", 7, "node-a")])]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
         // 名字现在是 symlink，原目录被移入隔离区而不是被删掉。
         assert_eq!(
-            std::fs::read_link(dir.path().join("a")).unwrap(),
-            Path::new("/imports/node-a/users/a")
+            std::fs::read_link(config.public_root.join("a")).unwrap(),
+            Path::new(&config.import_root).join("node-a/users/a")
         );
-        let quarantined: Vec<_> = std::fs::read_dir(dir.path().join(QUARANTINE_DIR))
+        let quarantined: Vec<_> = std::fs::read_dir(config.public_root.join(QUARANTINE_DIR))
             .unwrap()
             .flatten()
             .collect();
@@ -2450,17 +2453,17 @@ mod tests {
     #[test]
     fn meta_failure_preserves_published_names() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![full("d1", vec![node("root-61", 7, "node-a")])]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
         // 第二次调用时脚本已耗尽 → 返回错误。
-        let result = converge(&config(dir.path()), &meta, &mut digest, &mut roots);
+        let result = converge(&config, &meta, &mut digest, &mut roots);
         assert!(result.is_err());
         assert!(
-            dir.path().join("a").symlink_metadata().is_ok(),
+            config.public_root.join("a").symlink_metadata().is_ok(),
             "a failed round must not retract names"
         );
     }
@@ -2469,12 +2472,12 @@ mod tests {
     #[test]
     fn reserved_directories_survive_a_round() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![full("d1", Vec::new())]);
-        converge(&config(dir.path()), &meta, &mut None, &mut Vec::new()).unwrap();
+        converge(&config, &meta, &mut None, &mut Vec::new()).unwrap();
 
-        assert!(dir.path().join(STAGING_DIR).is_dir());
-        assert!(dir.path().join(QUARANTINE_DIR).is_dir());
+        assert!(config.public_root.join(STAGING_DIR).is_dir());
+        assert!(config.public_root.join(QUARANTINE_DIR).is_dir());
     }
 
     /// 启动残留的 staging 链接被清掉，避免后续 symlinkat 撞 EEXIST。
@@ -2550,16 +2553,16 @@ mod tests {
     #[test]
     fn diagnosis_does_not_disturb_published_names() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![full("d1", vec![node("root-61", 7, "node-a")])]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
-        // import 根下什么都没有 → 应当报告，但名字面不受影响。
-        let findings = diagnose(&config(dir.path()), b"");
+        // import 根下没有实际挂载 → 应当报告，但名字面不受影响。
+        let findings = diagnose(&config, b"");
         assert!(
-            dir.path().join("a").symlink_metadata().is_ok(),
+            config.public_root.join("a").symlink_metadata().is_ok(),
             "diagnosis must never retract names"
         );
         // 该临时目录不是 tmpfs 挂载点，因此 public 也应有 finding。
