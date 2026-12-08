@@ -565,4 +565,59 @@ mod tests {
             1
         );
     }
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn scale08_redis_outage_retains_counters_and_exposes_cache_age() {
+        let mut redis = super::super::cancellation_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let client = redis::Client::open(redis.url.as_str()).unwrap();
+        let mut admin = client.get_multiplexed_async_connection().await.unwrap();
+        let counters = crate::storage::BusinessCounters {
+            creations: [7, 0, 0],
+            ..Default::default()
+        };
+        redis::cmd("HSET")
+            .arg("adx:{test}:control:v1:business")
+            .arg("retired:00")
+            .arg(serde_json::to_string(&counters).unwrap())
+            .query_async::<()>(&mut admin)
+            .await
+            .unwrap();
+        let rpc = CoordinatorRpc::new(
+            session,
+            Placement::Spread,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        drop(admin);
+        redis.crash();
+        let _state = rpc.0.state.lock().await;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let text = tokio::time::timeout(Duration::from_secs(5), rpc.metrics())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            text.contains("adx_environment_owned_creation_results_total{outcome=\"success\"} 7\n")
+        );
+        let age = text
+            .lines()
+            .find_map(|line| line.strip_prefix("adx_observability_snapshot_age_seconds "))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap();
+        assert!(age >= 1.0, "failed refresh must not reset cache age: {age}");
+        eprintln!("scale08 redis_outage_cache_age_seconds={age} retained_creation_count=7 state_held=true");
+        // On the current-thread executor no background refresh can interleave
+        // these synchronous checks. Missing history must not become counter zero.
+        *rpc.0.business.write().unwrap() = None;
+        let summary = rpc.0.lifecycle.environments.observation_summary();
+        assert!(matches!(
+            rpc.business_metrics((0, None, None, 0), &summary),
+            Err(Error::Unavailable(_))
+        ));
+    }
 }

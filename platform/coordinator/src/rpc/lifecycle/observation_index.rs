@@ -1,5 +1,5 @@
-//! Commit-driven observations, sharded with the owning records. Readers copy
-//! bounded pages before filtering or encoding, without holding State.
+//! Commit-driven summaries partitioned by node, and detail indexes by object.
+//! Readers copy bounded pages before filtering or encoding, without holding State.
 use super::*;
 use crate::storage::{CreationResult, InterruptionSummary};
 use adx_core::observation::OperationIntent;
