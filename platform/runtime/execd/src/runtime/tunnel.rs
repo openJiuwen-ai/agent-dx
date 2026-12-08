@@ -1548,8 +1548,7 @@ pub async fn run_standalone(ws_port: u16, http_port: u16) -> Result<(), String> 
         http_port,
         Arc::new(State::with_max_inflight(limit)),
     )
-    .await;
-    Ok(())
+    .await
 }
 
 /// Both tunnel listeners reserved as one startup unit. Binding happens before
@@ -1705,16 +1704,11 @@ impl BoundTunnelServers {
     }
 }
 
-async fn run_servers(ws_port: u16, http_port: u16, state: Arc<State>) {
-    let bound = match BoundTunnelServers::bind(ws_port, http_port).await {
-        Ok(bound) => bound,
-        Err(e) => {
-            execd_error!("[adx-execd] tunnel readiness failed: {e}");
-            return;
-        }
-    };
+async fn run_servers(ws_port: u16, http_port: u16, state: Arc<State>) -> Result<(), String> {
+    let bound = BoundTunnelServers::bind(ws_port, http_port).await?;
     execd_info!("[adx-execd] tunnel listening ws=0.0.0.0:{ws_port} http=127.0.0.1:{http_port}");
     serve(bound.porta, bound.portb, state).await;
+    Ok(())
 }
 
 /// Drive both accept loops over pre-bound listeners (split out for tests).

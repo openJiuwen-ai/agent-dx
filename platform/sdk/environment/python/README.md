@@ -668,6 +668,19 @@ Execd alone does not repair an older client's recovery behavior. Existing
 Environment calls can omit the new option. Explicit concurrency configuration
 requires a supporting server, and values above 64 are rejected.
 
+**Upgrading standalone tunnels:** earlier versions accepted
+`ADX_TUNNEL_MAX_INFLIGHT` values up to 1024 and capped larger values. Standalone
+Execd also fell back to the default for malformed or non-positive values;
+the Python client already rejected those values. The supported range is now
+strictly 1–64: invalid values fail `TunnelClient` initialization or Execd
+startup. Before upgrading, check this
+variable on both the SDK host and the standalone Execd process. Set it to an
+integer from 1 through 64, or remove it to use the default of 32. For example,
+replace an old value of 128 with 64 on both peers; changing only one peer does
+not make the other peer's invalid configuration valid. Existing persisted
+Environment limits of 16 remain unchanged. Standalone Execd also exits with
+a nonzero status if either tunnel listener port is already occupied.
+
 During reconnection, each response replays its unacknowledged data in its own
 task while the receive loop continues processing window updates and heartbeats.
 Credits are renewed for the new connection. Failed upstream responses release

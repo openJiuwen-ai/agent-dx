@@ -225,3 +225,38 @@ default-16 implementation, then passed with the new default. Evidence directory:
 The compatibility baseline remains `f76215c1fcde1357efced313c5ae0aa9df4451cc`.
 PyPI still had no `0.1.0rc21` release when checked on 2026-12-08, so this update
 retains that package version.
+
+## Standalone startup review follow-up: 2026-12-08
+
+Standalone Execd previously logged tunnel listener bind errors but exited with
+status zero. `run_servers` now returns the bind error through `run_standalone`
+to the process entrypoint. Both listeners still have to bind before serving;
+the managed-runtime startup path already propagated bind errors.
+
+The new `platform/runtime/execd/tests/tunnel_startup.rs` integration tests hold
+the WS or HTTP listener address open and start the real Execd binary. They
+check both the specific bind error and a nonzero exit status, with a bounded
+wait and child cleanup. Both failed against `d382372c` because Execd exited
+successfully despite the bind error (`out/pr538-startup-review/startup-red.log`).
+
+The SDK README now explains how to migrate standalone concurrency settings:
+replace values above 64 with a value in 1–64 on both peers, or remove the
+variable to use 32. Earlier Execd versions also replaced malformed or
+non-positive values with the default; the Python client already rejected
+those values. Strict validation is retained, and persisted Environment limits
+are unchanged.
+
+After the fix, both startup tests and all 38 Execd tunnel unit tests passed.
+The existing real-process invalid-configuration check also passed for `0`,
+`65`, `1024` and `invalid`. Logs are retained in `out/pr538-startup-review/`:
+`startup-green.log`, `tunnel-tests.log` and `invalid-config.log`.
+
+```bash
+eval "$(python3 build/cache/cargo_cache.py env --mode shared)"
+cargo test --locked -j 2 -p adx-execd --test tunnel_startup -- --test-threads=2
+cargo test --locked -j 2 -p adx-execd --lib tunnel -- --test-threads=2
+```
+
+These tests exercise local Execd processes and tunnel units. The 60-second
+streaming and cross-version acceptance results above precede this startup-only
+fix; they were not rerun for this follow-up.
