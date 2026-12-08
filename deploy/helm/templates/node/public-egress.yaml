@@ -1,5 +1,5 @@
 {{- $v := include "adx.config" . | fromYaml -}}
-{{- if and (has $v.deployment_component (list "all" "adx-node")) (dig "enabled" true $v.sandbox_network) -}}
+{{- if and (has $v.deployment_component (list "all" "adx-node")) $v.sandbox_network.pod_egress_policy_enabled -}}
 {{- $egress := list -}}
 {{- $reserved := include "adx.network.reservedCIDRs" . | fromJsonArray -}}
 {{- if $v.sandbox_network.public_egress }}{{ $egress = append $egress (dict "to" (list (dict "ipBlock" (dict "cidr" "0.0.0.0/0" "except" (concat $reserved (default (list) $v.sandbox_network.internal_cidrs) (default (list) $v.sandbox_network.sandbox_cidrs) | uniq))))) }}{{ end -}}
