@@ -61,6 +61,12 @@ rebuild can publish readiness again; a committed result from an obsolete
 transport invalidates the cache instead of applying to the replacement view.
 Prepared writes that have not submitted a Redis command do not invalidate it.
 
+These checks protect specific uncertainty boundaries: an unconfirmed write may
+have reached Redis, transport replacement may restore an older durable view, and
+a session or epoch change can retire the requesting node's authority. In those
+cases the index is unavailable until authoritative recovery. Chunk sequencing and
+stable metadata prevent partial or mixed views from becoming cleanup authority.
+
 The two committed reference views are captured together under the short
 inventory-to-publication lock order, preventing a reference handoff between
 sources from appearing as an empty set. Both reference indexes use persistent
