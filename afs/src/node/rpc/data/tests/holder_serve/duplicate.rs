@@ -315,8 +315,9 @@ async fn h2_2c1_dup_native_crc_reader_under_response_backpressure() {
             crate::node::rpc::data::HolderTestPoint::ResponsePoll,
             move || {
                 let _ = reached.send(());
-                blocked
-                    .recv_timeout(timeout)
+                // Receiving the header can wake the producer on this same worker.
+                // Hand off its tasks while we wait for the producer to fill the queue.
+                tokio::task::block_in_place(|| blocked.recv_timeout(timeout))
                     .expect("transport gate timed out");
             },
         );
