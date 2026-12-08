@@ -1,3 +1,16 @@
+#[test]
+fn scrapes_read_published_totals_without_sampling_active_connections() {
+    let meter = Arc::new(TrafficMeter::default());
+    let counters = ByteCounters::default();
+    let guard = meter.register(counters.clone());
+    counters.up.store(17, Ordering::Relaxed);
+    // No background sampler exists in this synchronous fixture. Scraping must
+    // not walk the live registry; close publishes the unsampled final delta.
+    assert_eq!(meter.snapshot(), (0, 0));
+    drop(guard);
+    assert_eq!(meter.snapshot(), (17, 0));
+}
+
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -11,6 +24,9 @@ async fn active_and_completed_bytes_are_monotonic() {
     peer.read_exact(&mut bytes).await.unwrap();
     peer.write_all(b"reply").await.unwrap();
     client.read_exact(&mut bytes[..5]).await.unwrap();
+    for _ in 0..SHARDS {
+        meter.sample_batch();
+    }
     assert_eq!(meter.snapshot(), (5, 7));
     drop(client);
     assert_eq!(meter.snapshot(), (5, 7));
@@ -18,6 +34,9 @@ async fn active_and_completed_bytes_are_monotonic() {
     let guard = meter.register(counters.clone());
     counters.up.store(11, Ordering::Relaxed);
     counters.down.store(13, Ordering::Relaxed);
+    for _ in 0..SHARDS {
+        meter.sample_batch();
+    }
     assert_eq!(meter.snapshot(), (16, 20));
     drop(guard);
     assert_eq!(meter.snapshot(), (16, 20));
@@ -38,6 +57,7 @@ fn scrape_racing_connection_close_never_double_counts_or_loses_bytes() {
     });
     let mut last = (0, 0);
     while !task.is_finished() {
+        meter.sample_batch();
         let now = meter.snapshot();
         assert!(now.0 >= last.0 && now.1 >= last.1);
         assert!(now.0 <= 17_000 && now.1 <= 19_000);
@@ -141,4 +161,192 @@ async fn loopback_traffic_overhead() {
     forward.abort();
     echo.abort();
     scrape.abort();
+}
+
+#[test]
+fn sampling_is_bounded_and_closing_a_sampled_connection_merges_only_the_delta() {
+    let meter = Arc::new(TrafficMeter::default());
+    let connections: Vec<_> = (0..SHARDS * (SAMPLE_BATCH + 2))
+        .map(|_| {
+            let counters = ByteCounters::default();
+            let guard = meter.register(counters.clone());
+            counters.up.store(7, Ordering::Relaxed);
+            (counters, guard)
+        })
+        .collect();
+    for _ in 0..SHARDS {
+        assert_eq!(meter.sample_batch(), SAMPLE_BATCH);
+    }
+    assert_eq!(meter.snapshot().0, (SHARDS * SAMPLE_BATCH * 7) as u64);
+    for (counters, _) in &connections {
+        counters.up.store(11, Ordering::Relaxed);
+    }
+    drop(connections);
+    assert_eq!(
+        meter.snapshot(),
+        ((SHARDS * (SAMPLE_BATCH + 2) * 11) as u64, 0)
+    );
+    assert_eq!(meter.active_connections(), 0);
+    for _ in 0..SHARDS {
+        assert_eq!(meter.sample_batch(), 0);
+    }
+    assert!(meter.sampled_at_ms() > 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_sampler_reports_open_connections_without_scrape_work() {
+    let meter = Arc::new(TrafficMeter::default());
+    let counters = ByteCounters::default();
+    let guard = meter.register(counters.clone());
+    counters.up.store(31, Ordering::Relaxed);
+    tokio::task::yield_now().await;
+    for _ in 0..=SHARDS {
+        tokio::time::advance(SAMPLE_INTERVAL).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(meter.snapshot(), (31, 0));
+    assert!(meter.sampled_at_ms() > 0);
+    assert_eq!(meter.active_connections(), 1);
+    drop(guard);
+    assert_eq!(meter.snapshot(), (31, 0));
+}
+
+// This measures the complete batch call, including lock wait and bookkeeping;
+// therefore its maximum is an upper bound on the registry lock hold duration.
+#[test]
+#[ignore = "manual 100k-connection sampling budget and lock-duration probe"]
+fn traffic_sampling_lock_bound() {
+    let meter = Arc::new(TrafficMeter::default());
+    let connections: Vec<_> = (0..100_000)
+        .map(|_| {
+            let counters = ByteCounters::default();
+            let guard = meter.register(counters.clone());
+            counters.up.store(17, Ordering::Relaxed);
+            guard
+        })
+        .collect();
+    let barrier = Arc::new(std::sync::Barrier::new(6));
+    let stop = Arc::new(AtomicBool::new(false));
+    let scrapers: Vec<_> = (0..4)
+        .map(|_| {
+            let (meter, barrier, stop) = (meter.clone(), barrier.clone(), stop.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut last = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let current = meter.snapshot().0;
+                    assert!(current >= last);
+                    last = current;
+                    std::thread::yield_now();
+                }
+            })
+        })
+        .collect();
+    let churn = {
+        let (meter, barrier, stop) = (meter.clone(), barrier.clone(), stop.clone());
+        std::thread::spawn(move || {
+            barrier.wait();
+            while !stop.load(Ordering::Relaxed) {
+                drop(meter.register(ByteCounters::default()));
+                std::thread::yield_now();
+            }
+        })
+    };
+    barrier.wait();
+    let mut durations = Vec::new();
+    let mut examined = 0;
+    for _ in 0..SHARDS * 32 {
+        let now = std::time::Instant::now();
+        let batch = meter.sample_batch();
+        durations.push(now.elapsed().as_nanos());
+        assert!(batch <= SAMPLE_BATCH);
+        examined += batch;
+    }
+    stop.store(true, Ordering::Relaxed);
+    for scraper in scrapers {
+        scraper.join().unwrap();
+    }
+    churn.join().unwrap();
+    durations.sort_unstable();
+    println!("SCALE10 sampling connections=100000 scrapers=4 churn_threads=1 batches={} examined={} budget={} batch_p99_us={:.3} lock_hold_upper_bound_us={:.3}", durations.len(), examined, SAMPLE_BATCH, durations[durations.len()*99/100] as f64/1000.0, durations[durations.len()-1] as f64/1000.0);
+    drop(connections);
+    assert_eq!(meter.snapshot(), (1_700_000, 0));
+}
+
+fn registrations_in_shard(
+    meter: &Arc<TrafficMeter>,
+    shard: usize,
+    count: usize,
+) -> Vec<Registration> {
+    let mut registrations = Vec::new();
+    while registrations.len() < count {
+        let registration = meter.register(ByteCounters::default());
+        if registration.shard == shard {
+            registrations.push(registration);
+        }
+    }
+    registrations
+}
+
+fn sample_each_shard(meter: &TrafficMeter) {
+    for _ in 0..SHARDS {
+        assert!(meter.sample_batch() <= SAMPLE_BATCH);
+    }
+}
+
+#[test]
+fn sampling_sweep_revisits_open_connection_under_constant_churn() {
+    let meter = Arc::new(TrafficMeter::default());
+    let counters = ByteCounters::default();
+    let oldest = meter.register(counters.clone());
+    let mut newer = registrations_in_shard(&meter, oldest.shard, SAMPLE_BATCH + 1);
+    counters.up.store(1, Ordering::Relaxed);
+    sample_each_shard(&meter);
+    assert_eq!(meter.snapshot(), (1, 0));
+
+    for expected in 2..=5 {
+        counters.up.store(expected, Ordering::Relaxed);
+        for _ in 0..2 {
+            drop(newer);
+            newer = registrations_in_shard(&meter, oldest.shard, SAMPLE_BATCH + 1);
+            assert_eq!(meter.active_connections(), (SAMPLE_BATCH + 2) as u64);
+            sample_each_shard(&meter);
+        }
+        assert_eq!(
+            meter.snapshot(),
+            (expected, 0),
+            "the old connection stays open"
+        );
+        assert!(meter.completed_sweep_ms[oldest.shard].load(Ordering::Relaxed) > 0);
+    }
+    drop(newer);
+    drop(oldest);
+    assert_eq!(meter.snapshot(), (5, 0));
+}
+
+#[test]
+fn sampling_sweep_finishes_after_boundary_connection_closes() {
+    let meter = Arc::new(TrafficMeter::default());
+    let counters = ByteCounters::default();
+    let oldest = meter.register(counters.clone());
+    let mut newer = registrations_in_shard(&meter, oldest.shard, SAMPLE_BATCH);
+    counters.up.store(1, Ordering::Relaxed);
+    sample_each_shard(&meter);
+    drop(newer.pop().unwrap()); // Remove the unvisited end of this sweep.
+    let next = registrations_in_shard(&meter, oldest.shard, 1);
+    next[0].counters.up.store(7, Ordering::Relaxed);
+    counters.up.store(11, Ordering::Relaxed);
+
+    sample_each_shard(&meter);
+    assert_eq!(meter.snapshot(), (1, 0), "new IDs belong to the next sweep");
+    assert!(meter.completed_sweep_ms[oldest.shard].load(Ordering::Relaxed) > 0);
+    for _ in 0..2 {
+        sample_each_shard(&meter);
+    }
+    assert_eq!(meter.snapshot(), (18, 0));
+    drop((oldest, newer, next));
+    assert_eq!(meter.snapshot(), (18, 0));
+    sample_each_shard(&meter);
+    assert_eq!(meter.active_connections(), 0);
+    assert!(meter.sampled_at_ms() > 0);
 }

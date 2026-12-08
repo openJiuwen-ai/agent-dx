@@ -6,11 +6,11 @@ use crate::{
 };
 use adx_agent_core::{parameters, target::Target};
 use data_plane_gateway::{
-    common::protocol::{H_INSTANCE_ID, H_TARGET_IP, H_TARGET_PORT, H_WORKLOAD_ID},
+    common::protocol::{H_ACCESS_KIND, H_INSTANCE_ID, H_TARGET_IP, H_TARGET_PORT, H_WORKLOAD_ID},
     ingress::{
-        error_response, replace_request_path, response_text, strip_token_query, tls_required,
+        auth::ADX_AUTH_HEADER, error_response, replace_request_path, response_text, tls_required,
         AccessKind, Ingress, IngressExtension, IngressSecurity, ParsedDirectPath, PrepareOutcome,
-        ProxyBody, ResponseHeaderMutations,
+        PreserveApplicationData, ProxyBody, ResponseHeaderMutations,
     },
 };
 use http::{header, Request, Response, StatusCode};
@@ -50,17 +50,24 @@ impl AgentExtension {
         }
         let identity = ingress
             .authenticator()
-            .authenticate_request_identity_with_policy(request, true)
+            .authenticate_adx_request(request)
             .await
             .map_err(|error| response_text(error.status(), &error.to_string()))?;
-        if identity.tenant_id.is_empty() {
-            return Err(response_text(
-                StatusCode::UNAUTHORIZED,
-                "tenant authentication required",
-            ));
-        }
         let tenant = identity.tenant_id.clone();
         request.extensions_mut().insert(identity);
+        request.extensions_mut().insert(PreserveApplicationData);
+        for name in [
+            ADX_AUTH_HEADER,
+            "x-auth",
+            H_INSTANCE_ID,
+            H_WORKLOAD_ID,
+            H_TARGET_IP,
+            H_TARGET_PORT,
+            H_ACCESS_KIND,
+            "x-adx-binding-urn",
+        ] {
+            request.headers_mut().remove(name);
+        }
         if let Target::Instance(id) = &access.target {
             let port = access.port.ok_or_else(|| {
                 response_text(
@@ -137,17 +144,16 @@ impl IngressExtension for AgentExtension {
         }
         match ingress
             .authenticator()
-            .authenticate_request_with_policy(&request, true)
+            .authenticate_adx_request(&request)
             .await
         {
-            Ok(tenant) if !tenant.is_empty() => match &self.api {
-                Some(api) => api.management(request, &tenant).await,
+            Ok(identity) => match &self.api {
+                Some(api) => api.management(request, &identity.tenant_id).await,
                 None => agent_response::error_response(
                     adx_agent_api::Error::Unavailable("Agent Activator is not configured".into()),
                     None,
                 ),
             },
-            Ok(_) => response_text(StatusCode::UNAUTHORIZED, "tenant authentication required"),
             Err(error) => response_text(error.status(), &error.to_string()),
         }
     }
@@ -174,29 +180,7 @@ impl IngressExtension for AgentExtension {
                             return error_response(error);
                         }
                     };
-                    let query = backend_uri
-                        .query()
-                        .map(strip_token_query)
-                        .unwrap_or_default();
-                    let uri = if query.is_empty() {
-                        backend_uri.path().to_owned()
-                    } else {
-                        format!("{}?{query}", backend_uri.path())
-                    };
-                    let Ok(uri) = uri.parse() else {
-                        return response_text(StatusCode::BAD_REQUEST, "invalid backend URI");
-                    };
-                    *request.uri_mut() = uri;
-                    for name in [
-                        H_INSTANCE_ID,
-                        H_WORKLOAD_ID,
-                        H_TARGET_IP,
-                        H_TARGET_PORT,
-                        "x-auth",
-                        "authorization",
-                    ] {
-                        request.headers_mut().remove(name);
-                    }
+                    *request.uri_mut() = backend_uri;
                     return ingress
                         .proxy_upgraded_http(request, stream, "environment")
                         .await;

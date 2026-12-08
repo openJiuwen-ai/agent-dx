@@ -23,7 +23,9 @@ pub mod service;
 
 pub use auth::{AuthError, IngressAuthenticator};
 pub use connector::DataPlaneL4Connector;
-pub use extension::{IngressExtension, PrepareOutcome, ResponseHeaderMutations};
+pub use extension::{
+    IngressExtension, PrepareOutcome, PreserveApplicationData, ResponseHeaderMutations,
+};
 pub use http_pool::{BackendHttpPool, BackendHttpPoolConfig, BackendHttpPoolKey};
 pub use listener::{ListenerConfig, ListenerRoute};
 pub use path::ParsedDirectPath;
@@ -34,9 +36,9 @@ pub use route_store::{RouteChange, RouteStore};
 #[cfg(feature = "etcd-watch")]
 pub use route_watch::RouteWatcher;
 pub use server::{
-    error_response, parse_static_routes, replace_request_path, response_text, strip_token_query,
-    tls_required, CommandWatchConfig, FrontendGuard, FrontendWork, Ingress, IngressOpenError,
-    IngressSecurity, IngressStream, ProxyBody, StaticRoute,
+    error_response, parse_static_routes, replace_request_path, response_text, tls_required,
+    CommandWatchConfig, FrontendGuard, FrontendWork, Ingress, IngressOpenError, IngressSecurity,
+    IngressStream, ProxyBody, StaticRoute,
 };
 #[cfg(feature = "activity-client")]
 pub use service::{IngressReadiness, IngressService};

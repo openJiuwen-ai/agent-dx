@@ -24,3 +24,37 @@ Start with the [minimal values](examples/minimal/values.yaml) and replace the im
 The Node runtime uses `images.node` or its `images.adx-node` override. Helm renders its deployment config, sandboxd config, and sandbox resolver options into the Node ConfigMap. At Pod startup, Node reads its identity and IP from the Downward API, reads credentials from mounted Secrets, and uses the Pod DNS when `node.dns_address` is unset. Node uses a single runtime image and can be installed independently of the control-plane images.
 
 To add the Agent recipe (`adx-activator` and `adx-run-ingress`), install [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml) as a separate release using the same namespace.
+
+## Sandbox ACL and Node Pod egress
+
+`sandbox_network.enabled` controls the sandboxd ACL. The optional `sandbox_network.pod_egress_policy_enabled` controls whether the Core Chart renders `adx-node-control-egress` and `adx-node-public-egress`. If omitted, it follows `sandbox_network.enabled`.
+
+To enable the sandbox ACL and let the environment manage Node Pod egress separately, set the following Core values.
+
+```yaml
+sandbox_network:
+  enabled: true
+  pod_egress_policy_enabled: false
+```
+
+## Cluster resource oversubscription
+
+The default `oversubscription: null` preserves caller requests and limits.
+Set a top-level object to enable the policy for all API Server replicas:
+
+```yaml
+oversubscription:
+  cpu: 4
+  memory: 2
+  disk: 8
+```
+
+An explicit object, including `{}` or all ratios set to 1, enables limit-based
+requests. Each omitted ratio in that object defaults to 1 and must be at least 1;
+fractional ratios are supported. Setting the value to `null` disables the policy.
+The chart passes these values to API Server in standalone, embedded and disabled
+Ingress modes. For fresh Environment requests, API Server preserves execution
+limits and reserves `ceil(limit / ratio)` for scheduling. A supplied positive
+limit wins over the request; when only request is supplied it becomes the limit.
+Existing Environments and snapshot restores keep their saved resource values.
+See the [API contract](../../platform/api/http/environment-create.md).

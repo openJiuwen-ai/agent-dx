@@ -10,9 +10,10 @@ async fn optional_tokens_reach_the_server_and_preserve_authentication_errors() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
+        assert!(!request.headers().contains_key("authorization"));
         let token = request
             .headers()
-            .get("authorization")
+            .get("x-adx-auth")
             .map(|value| value.to_str().unwrap());
         if request.uri().path().ends_with("/denied") {
             assert!(token.is_none());
@@ -23,7 +24,7 @@ async fn optional_tokens_reach_the_server_and_preserve_authentication_errors() {
         } else {
             (
                 axum::http::StatusCode::OK,
-                axum::Json(json!({"authorization":token})),
+                axum::Json(json!({"x-adx-auth":token})),
             )
         }
     });
@@ -56,7 +57,7 @@ async fn optional_tokens_reach_the_server_and_preserve_authentication_errors() {
             .unwrap();
         let value: Value = serde_json::from_str(&result).unwrap();
         assert_eq!(
-            value["authorization"],
+            value["x-adx-auth"],
             json!(token.map(|key| format!("Bearer {key}")))
         );
     }
@@ -96,7 +97,7 @@ async fn public_management_routes_credentials_and_json_output() {
         let uri = request.uri().to_string();
         let auth = request
             .headers()
-            .get("authorization")
+            .get("x-adx-auth")
             .unwrap()
             .to_str()
             .unwrap()

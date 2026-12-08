@@ -5,6 +5,187 @@ use tokio::{sync::Notify, time::timeout};
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
+async fn completed_migration_allows_same_pod_rebind_and_next_migration() {
+    rebind_after_first_migration(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn abort_after_cancelled_migration_rebinds_remaining_source_owner() {
+    rebind_after_first_migration(true).await;
+}
+
+async fn rebind_after_first_migration(abort: bool) {
+    let mut rig = Rig::new(Duration::from_secs(4)).await;
+    // Start a second Sandbox on A. A preference still permits its recovery on B.
+    let mut load = spec();
+    load.id = "first-mover".into();
+    load.scheduling
+        .preferred_node
+        .push(adx_core::scheduling::WeightedSelector {
+            weight: 100,
+            selector: LabelSelector {
+                match_labels: BTreeMap::from([("NODE_ID".into(), "a".into())]),
+                ..Default::default()
+            },
+        });
+    let running = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    )
+    .create_environment(pb::CreateEnvironmentRequest {
+        spec: Some(load.into()),
+        caller: caller(),
+        schedule_timeout_seconds: 3,
+        create_timeout_seconds: 3,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .into_inner()
+    .record
+    .unwrap();
+    assert_eq!(running.assignment.as_ref().unwrap().node_id, "a");
+    let (address, server, mut first) = prepare_migration(&rig, running).await;
+    first["environment_id"] = json!("first-mover");
+    let period = Duration::from_secs(60);
+    retry_after_capacity(&mut rig, address, first.clone(), period).await;
+    let transferred = rig.session.get("first-mover").await.unwrap().assignment;
+    let receipt = post_upgrade(address, MIGRATE_PATH, first.clone()).await;
+    assert_eq!(receipt["generation"], transferred.generation);
+    assert_eq!(receipt["state"], "Running");
+
+    if abort {
+        // The executor lost the response after the second operation reached Prepared.
+        let remaining = rig.session.get("sleep").await.unwrap();
+        let mut task = rig.session.upgrade_task().await.unwrap().unwrap();
+        let revision = task.revision;
+        let mut second = task.operations["migrate"].clone();
+        second.environment_id = remaining.spec.id;
+        second.source_generation = remaining.assignment.generation;
+        second.source_revision = remaining.result.unwrap().revision;
+        second.source_stopped_revision = None;
+        second.was_running = false;
+        second.phase = "Prepared".into();
+        task.operations.insert("second-move".into(), second);
+        rig.session
+            .save_upgrade(task, Some(revision))
+            .await
+            .unwrap();
+        let frozen = post_upgrade(address, "tasks/planned-migration/abort",
+            json!({"task_id":"planned-migration","epoch":1,"operation_id":"freeze","stage":"freeze"})).await;
+        assert_eq!(frozen["operations"]["second-move"]["phase"], "Cancelled");
+        first["rollback"] = true.into();
+    }
+    rig.source.task.abort();
+    let _ = (&mut rig.source.task).await;
+    let _ = super::source_session::restart_source_report(&mut rig, period).await;
+    let new_session = &rig.source.report.session_id;
+    assert_ne!(first["node_session_id"], new_session.as_str());
+    if !abort {
+        assert_eq!(
+            post_upgrade(address, MIGRATE_PATH, first.clone()).await,
+            receipt
+        );
+    }
+    let path = "tasks/planned-migration/rebind-session";
+    let mut replay = first.clone();
+    replay["node_session_id"] = json!(new_session);
+    if abort {
+        let mut task = rig.session.upgrade_task().await.unwrap().unwrap();
+        let revision = task.revision;
+        let original = task.operations["second-move"].source_generation;
+        task.operations
+            .get_mut("second-move")
+            .unwrap()
+            .source_generation = original + 1;
+        let mut task = rig
+            .session
+            .save_upgrade(task, Some(revision))
+            .await
+            .unwrap();
+        assert_eq!(
+            upgrade_response(address, "POST", path, replay.to_string())
+                .await
+                .0,
+            409
+        );
+        let revision = task.revision;
+        task.operations
+            .get_mut("second-move")
+            .unwrap()
+            .source_generation = original;
+        rig.session
+            .save_upgrade(task, Some(revision))
+            .await
+            .unwrap();
+    }
+    let rebound = post_upgrade(address, path, replay.clone()).await;
+    assert_eq!(
+        rebound["nodes"]["a"]["node_session_id"],
+        new_session.as_str()
+    );
+    assert_eq!(
+        rebound["operations"]["migrate"]["source_session_id"],
+        first["node_session_id"]
+    );
+    assert_eq!(post_upgrade(address, path, replay.clone()).await, rebound);
+    report(&mut rig.source, &rig.address, period).await.unwrap();
+    assert!(!rig.source.manager.accepting_allocations());
+
+    let remaining = rig.session.get("sleep").await.unwrap();
+    assert_eq!(remaining.assignment.node_id, "a");
+    let grants = rig.source.manager.inspect_upgrade().await.unwrap().grants;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].environment_id, "sleep");
+    assert_eq!(
+        grants[0].assignment_generation,
+        remaining.assignment.generation
+    );
+    if abort {
+        assert!(!grants[0]
+            .actions
+            .iter()
+            .any(|action| action == "pause" || action == "resume"));
+        let abort_path = "tasks/planned-migration/abort";
+        replay["stage"] = "restore-original".into();
+        assert_eq!(
+            post_upgrade(address, abort_path, replay.clone()).await["restored_original"],
+            true
+        );
+        replay["stage"] = "finalize".into();
+        replay["template_restored"] = true.into();
+        assert_eq!(
+            post_upgrade(address, abort_path, replay).await["phase"],
+            "Aborted"
+        );
+        assert_eq!(
+            rig.session.get("sleep").await.unwrap().assignment,
+            remaining.assignment
+        );
+        assert_eq!(
+            rig.session.get("first-mover").await.unwrap().assignment,
+            transferred
+        );
+        server.abort();
+        return;
+    }
+    replay["operation_id"] = json!("second-move");
+    replay["environment_id"] = json!("sleep");
+    replay["expected_source_generation"] = json!(remaining.assignment.generation);
+    replay["expected_source_revision"] = json!(remaining.result.unwrap().revision);
+    retry_after_capacity(&mut rig, address, replay.clone(), period).await;
+    let completed = post_upgrade(address, MIGRATE_PATH, replay).await;
+    assert_eq!(completed["state"], "Paused");
+    assert_eq!(
+        rig.session.get("first-mover").await.unwrap().assignment,
+        transferred
+    );
+    assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
 async fn automatic_migration_reselects_target_when_capacity_is_taken_during_checkpoint() {
     migration_capacity_race(true).await;
 }
@@ -412,13 +593,22 @@ async fn retry_after_capacity(
         .unwrap();
     rig.target.report.capacity = Some(capacity.into());
     report(&mut rig.target, &rig.address, period).await.unwrap();
+    let environment = migrate["environment_id"].as_str().unwrap();
     let body = migrate.to_string();
     let transfer =
         tokio::spawn(async move { upgrade_response(address, "POST", MIGRATE_PATH, body).await });
     // Wait for committed assignment before waking the two workers' reconciliation.
     timeout(Duration::from_secs(3), async {
         loop {
-            if rig.session.get("sleep").await.unwrap().assignment.node_id == "b" {
+            if rig
+                .session
+                .get(environment)
+                .await
+                .unwrap()
+                .assignment
+                .node_id
+                == "b"
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

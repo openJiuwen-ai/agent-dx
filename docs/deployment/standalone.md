@@ -82,6 +82,25 @@ ADX Relay 的目标 CIDR 需要覆盖实际使用的地址池。私有 OCI 镜�
 自定义 ADX 安装路径时需相应调整 unit 和配置中的二进制路径。sandboxd 就绪后按下文启动
 ADX，使用 `runtime="runc"` 或 `runtime="runsc"` 创建实例。随包 runsc 及配套 helper 采用 AKernel `release-20261012.0-akernel.4`，版本和摘要固定在 `third_party/sandboxd/source.json`。
 
+## Coordinator 内存观测与回收
+
+Coordinator 配置中的 `memory` 与部署 YAML 的 Coordinator `services[].config.memory` 使用相同字段。省略时不启动周期回收或堆采样；默认仍使用系统 allocator。需要显式启用周期回收时，例如：
+
+```yaml
+memory:
+  reclaim_interval_seconds: 60
+```
+
+间隔以秒计，`0` 关闭，非零上限为 86400。首次执行在一个完整间隔后；错过的周期不会补发。Linux GNU 构建调用 glibc `malloc_trim(0)`，jemalloc 构建调用所有 arena 的 purge。原生调用在阻塞线程执行，并与 allocator 观测串行；停止服务会等待已进入的调用完成。返回没有可释放页也算正常完成。回收只处理 allocator 已释放的页，不能释放仍由数据结构持有的对象。根据同负载下的 CPU、时延和 RSS 对照选择间隔。
+
+可选构建使用 `cargo build --release --locked -p adx-coordinator --bin adx-coordinator --features coordinator-jemalloc`。该 feature 只为 Coordinator 安装 jemalloc，不改变其它组件的 allocator。后台回收与堆采样使用 allocator 自身的原生配置和诊断工具；ADX 不提供自动堆文件管理任务或相应配置字段。诊断文件应保存在私有目录，由使用者管理权限与清理。
+
+Environment 目录的增量历史只在有活跃目录流时保留。订阅的全量快照、游标和流租约在同一 View 锁内建立，尚未 poll 的流也计为活跃。没有目录订阅者时，新发布的历史会被分离释放；最后一条流退出后的静默历史，由既有发布维护循环在重新确认无人订阅后清理。新连接始终读取当前全量 reset；活跃慢订阅仍受原有历史预算、gap 错误和 64 MiB 帧限制保护。`active_environment_subscribers` 指标仅计 Environment 流，不含 Node/Route。这个内存回收不修改 Environment 生命周期，也不修改 Redis 删除墓碑的 TTL。
+
+普通 `/metrics` 还提供 State 中环境、请求集合、生命周期 deadline、spec、失败扫描集合和节点等持有数量；这些是表项数量，不是堆字节。固定分片锁繁忙时对应数量未知并省略，不访问 Redis 或复制对象内容。
+
+普通 `/metrics` 增加 `adx_coordinator_memory_*` 指标，分别提供 allocator 类型、可用的 allocated/active/resident、进程 RSS、回收次数与耗时，以及当前发布对象数量和目录历史保留的编码字节/帧/更新数。目录编码字节不等于原生堆大小。系统 allocator 无法提供的统计、广播队列未知字节以及采集失败的值会省略，并提供可用性/失败计数，不填成零。指标不包含堆文件路径或对象内容。原有 `/metrics/environments` 不附加这些 allocator 操作。
+
 ## 证书与初始密钥
 
 以下为默认 mTLS 模式的证书要求；network 模式只需要对外 HTTPS 证书与初始 API Key。证书由部署环境签发。内部证书需要合适的 serverAuth/clientAuth 用途，SAN 必须覆盖实际连接的目标地址：默认单机部署使用 `127.0.0.1`；跨机部署还需覆盖各节点 IP（或显式配置的 `server_name`）。模板中的 `server_name: auto` 会按目标 IP 校验对端证书的 IP SAN，不再依赖 `adx.internal` 这类服务名。每个组件使用独立的证书和私钥。

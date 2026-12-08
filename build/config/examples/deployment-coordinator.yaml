@@ -13,6 +13,8 @@ services:
     config:
       listen: 10.0.0.10:19000
       scheduler_shards: 1
+      memory:
+        reclaim_interval_seconds: 0
       placement: pack
       rpc_timeout_seconds: 30
       # Optional legacy_checkpoint_proofs entries require audited capture facts

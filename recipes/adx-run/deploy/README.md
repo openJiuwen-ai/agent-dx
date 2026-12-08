@@ -8,6 +8,12 @@
 2. **`adx-activator`** (`recipes/adx-run/activator`): Runs standalone, stores Templates/Bindings in Redis (`adx-agent-store`), and calls `adx-apiserver` Environment APIs over HTTP.
 3. **`adx-run-ingress`** (`recipes/adx-run/gateway`): Embeds `data-plane-gateway` (`Ingress` / `IngressService`) with `AgentExtension`, handles `/api/agent/v2/*`, `/agent/*`, and optional SSH terminal sessions (`ADX_SSH_CONFIG`), and forwards data-plane traffic directly to Worker `adx-relay`.
 
+## Connecting a Business Gateway
+
+From the same namespace, use `https://run-ingress:8443` with the configured CA and a serving certificate that covers `run-ingress`. Check the SAN in the actual runtime Secret before changing the origin of an existing deployment. The chart reuses existing credentials.
+
+Agent v2 management and data requests require a tenant key in `X-ADX-AUTH`. Use a deployment with tenant key validation enabled. For `/agent/http` and `/agent/ws`, pass any Harness credential in `Authorization`. The Ingress consumes the platform key and routing selectors and forwards `Authorization` and the remaining query to the Harness unchanged. Use a stable Binding ID for template requests. See the [Agent HTTP/WS contract](../README.md#统一-httpws-访问).
+
 ## Environment Variables for `adx-run-ingress`
 
 `adx-run-ingress` loads the standard `data-plane-gateway` ingress environment configuration (`IngressConfig::from_env()`) plus:

@@ -207,6 +207,15 @@ def run(connection, image, output, ca_path, *, runtime='runc', node_ids=('node1'
         info = environment.get_info()
         if not (info.id == environment.id and info.state == 'running'):
             raise AssertionError()
+        page_token = None
+        listed_ids = set()
+        while True:
+            page, page_token = Environment.list(connection=connection, page_size=100, page_token=page_token)
+            listed_ids.update(item.id for item in page)
+            if not page_token:
+                break
+        if environment.id not in listed_ids:
+            raise AssertionError('created Environment is missing from the paginated directory')
         attached = Environment.from_id(environment.id, connection=connection)
         try:
             if attached.newly_created:

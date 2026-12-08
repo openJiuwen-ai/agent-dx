@@ -214,6 +214,35 @@ class Environment:
             **kwargs,
         )
 
+    @classmethod
+    def list(
+        cls,
+        *,
+        page_token: Optional[str] = None,
+        page_size: Optional[int] = None,
+        timeout: float = 60,
+        connection: Optional[ConnectionConfig] = None,
+    ) -> Tuple[List[EnvironmentInfo], str]:
+        """List one directory page with bounded retries for transient read failures."""
+        if page_token is not None and not isinstance(page_token, str):
+            raise TypeError("page_token must be a string or None")
+        if page_size is not None and (type(page_size) is not int or not 1 <= page_size <= 1000):
+            raise ValueError("page_size must be between 1 and 1000")
+        client = EnvironmentClient(connection=connection) if connection is not None else EnvironmentClient()
+        try:
+            page = client.list_environments(page_token=page_token, page_size=page_size, timeout=timeout)
+            try:
+                items = [EnvironmentInfo(
+                    id=str(info["id"]), state=str(info["status"]), cpu=info.get("required_cpu"),
+                    memory=info.get("required_mem"), image=info.get("image"),
+                    failure=EnvironmentFailure(**info["failure"]) if info.get("failure") else None,
+                ) for info in page["items"]]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise EnvironmentError("environment list returned an invalid record") from exc
+            return items, str(page.get("nextPageToken") or "")
+        finally:
+            client.close()
+
     @staticmethod
     def _volume_info(payload: Mapping[str, Any]) -> VolumeInfo:
         try:
@@ -468,11 +497,14 @@ class Environment:
             xpu: Optional whole-device XPU request in ``type:model:count``
                 format. Leave ``model`` empty to accept any model. The first
                 version supports one ``gpu`` or ``npu`` request.
-            storage_mb: Temporary writable root filesystem capacity in MiB.
-                ``None`` uses the cluster default.
-            storage_limit_mb: Writable root filesystem hard limit in MiB. ``0``
-                uses *storage_mb* (or the cluster default when *storage_mb* is
-                omitted).
+            storage_mb: Writable root filesystem scheduling request in MiB.
+                With an explicit cluster oversubscription policy, API Server
+                instead derives the request from the effective limit and ratio.
+            storage_limit_mb: Writable root filesystem hard limit in MiB.
+                ``0`` uses *storage_mb*, or zero when both are omitted. With an
+                explicit cluster policy, a positive limit takes precedence over
+                *storage_mb*; otherwise a limit below the request is rejected.
+                Snapshot restores retain the saved resource geometry.
             failover: Restore this environment on the same node from its latest
                 local anonymous checkpoint after a environment failure.
             inherit_entrypoint: Start the effective ``Entrypoint`` and ``Cmd``
@@ -590,8 +622,6 @@ class Environment:
             raise TypeError("storage_limit_mb must be an integer")
         if storage_limit_mb < 0:
             raise ValueError("storage_limit_mb must be 0 or greater")
-        if storage_mb is not None and 0 < storage_limit_mb < storage_mb:
-            raise ValueError("storage_limit_mb must be greater than or equal to storage_mb")
         if network is not None and not isinstance(network, NetworkPolicy):
             raise TypeError("network must be a NetworkPolicy or None")
         if connection is not None and not isinstance(connection, ConnectionConfig):

@@ -13,6 +13,7 @@ use tokio::time::timeout;
 
 const IAM_TIMEOUT: Duration = Duration::from_secs(3);
 const HEADER_X_AUTH: &str = "x-auth";
+pub const ADX_AUTH_HEADER: &str = "x-adx-auth";
 
 #[derive(Debug, Clone)]
 pub struct IngressAuthenticator {
@@ -122,6 +123,41 @@ impl IngressAuthenticator {
 
     pub async fn authenticate_request<B>(&self, request: &Request<B>) -> Result<String, AuthError> {
         self.authenticate_request_with_policy(request, true).await
+    }
+
+    /// Verify a tenant key supplied in X-ADX-AUTH. Missing, invalid, or ambiguous
+    /// credentials are rejected, including on deployments without key authentication.
+    pub async fn authenticate_adx_request<B>(
+        &self,
+        request: &Request<B>,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        let value =
+            unique_header(request, ADX_AUTH_HEADER, "X-ADX-AUTH")?.ok_or(AuthError::Missing)?;
+        if value.contains(',') {
+            return Err(AuthError::Ambiguous("multiple X-ADX-AUTH values".into()));
+        }
+        let mut parts = value.split_ascii_whitespace();
+        let first = parts.next().ok_or(AuthError::Missing)?;
+        let token = if first.eq_ignore_ascii_case("bearer") {
+            parts.next().ok_or(AuthError::Missing)?
+        } else {
+            first
+        };
+        if parts.next().is_some() {
+            return Err(AuthError::Invalid("invalid X-ADX-AUTH value".into()));
+        }
+        if !self.required {
+            return Err(AuthError::Invalid(
+                "X-ADX-AUTH requires tenant key authentication".into(),
+            ));
+        }
+        let identity = self
+            .authenticate_token_identity(token, request_id(request), true)
+            .await?;
+        if identity.tenant_id.is_empty() {
+            return Err(AuthError::Missing);
+        }
+        Ok(identity)
     }
 
     pub async fn authenticate_request_with_policy<B>(
@@ -412,6 +448,43 @@ mod tests {
     fn token(payload: &str) -> String {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload);
         format!("e30.{payload}.signature")
+    }
+
+    #[tokio::test]
+    async fn adx_auth_requires_verified_key_identity_even_with_fixed_tenant_configured() {
+        let valid = token(r#"{"sub":"tenant-a","exp":0}"#);
+        let fixed = IngressAuthenticator::for_unauthenticated_tenant("local".into()).unwrap();
+        let auth = IngressAuthenticator::new(true, false, "", Duration::ZERO).unwrap();
+        for value in [valid.clone(), format!("Bearer {valid}")] {
+            let request = Request::builder()
+                .header(ADX_AUTH_HEADER, value)
+                .header(header::AUTHORIZATION, "opaque business credential")
+                .body(())
+                .unwrap();
+            assert_eq!(
+                auth.authenticate_adx_request(&request)
+                    .await
+                    .unwrap()
+                    .tenant_id,
+                "tenant-a"
+            );
+            assert_eq!(
+                fixed
+                    .authenticate_adx_request(&request)
+                    .await
+                    .unwrap_err()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let request = Request::builder()
+            .header(ADX_AUTH_HEADER, token(r#"{"sub":"tenant-a","exp":1}"#))
+            .body(())
+            .unwrap();
+        assert!(matches!(
+            auth.authenticate_adx_request(&request).await,
+            Err(AuthError::Expired)
+        ));
     }
 
     #[tokio::test]

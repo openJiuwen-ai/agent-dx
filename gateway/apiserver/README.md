@@ -92,6 +92,33 @@ The directory watch uses bounded receive and apply queues. It prepares frames be
 taking the write lock, applies ready updates in publication order, and disposes of
 replaced entries after releasing the lock. Readiness latches after the first
 successful Environment and node directory snapshots.
-An oversized frame invalidates the current directory subscription; the watcher
-retries after the existing one-second delay and can recover once a snapshot fits
-within the 64 MiB frame limit.
+Full snapshots and large delta batches use byte-bounded begin/chunk/end transfers
+with a 2 MiB chunk target and the existing 64 MiB per-frame hard limit. The API
+Server assembles a temporary batch and publishes only at end. A history gap or
+interrupted batch triggers a fresh subscription; partial data never makes the
+initial directory ready. See the [directory protocol](../../platform/api/proto/directory-sync.md)
+for ordering, memory bounds and single-record limits.
+
+## Cluster resource oversubscription
+
+Omitting `oversubscription`, or setting it to `null`, preserves independent
+caller-supplied requests and limits, including the existing defaults and
+validation that a positive limit cannot be below its request.
+
+To enable cluster-derived requests, configure
+`"oversubscription": {"cpu": 4, "memory": 2, "disk": 8}` in every API Server's JSON config, or in `services[].config` for the `apiserver` role in an
+adxctl deployment. Use the same values on all API Server replicas in a cluster
+and restart them to apply changes. An explicit object enables the policy,
+including `{}` or an object with every ratio set to 1. Within that object,
+each omitted ratio defaults to 1; values must be finite and at least 1. This is deployment configuration, not a field a
+caller can override.
+
+With the policy enabled, for fresh Environment creates the API Server selects each nonzero limit,
+falling back to the request when the limit is omitted or zero, and reserves
+`ceil(limit / ratio)`. CPU uses millicores and memory/disk use bytes after MiB
+conversion. Runtime limits remain unchanged. With neither supplied, CPU and
+memory limits default to 1000 millicores and 2048 MiB; disk defaults to zero.
+Native snapshot preparations use the same conversion. Existing Environments,
+resumes and snapshot restores keep their persisted resources. See the
+[create contract](../../platform/api/http/environment-create.md) for resource
+precedence and the [Helm configuration](../../deploy/helm/README.md).

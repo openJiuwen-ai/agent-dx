@@ -13,15 +13,12 @@ async fn directory(publisher: &RoutePublisher) -> pb::EnvironmentDirectoryFrame 
     request
         .metadata_mut()
         .insert("adx-component", "apiserver".parse().unwrap());
-    publisher
+    let stream = publisher
         .watch_environments(request)
         .await
         .unwrap()
-        .into_inner()
-        .next()
-        .await
-        .unwrap()
-        .unwrap()
+        .into_inner();
+    complete_directory(stream).await
 }
 
 fn record(id: &str, generation: u64) -> EnvironmentRecord {
@@ -156,7 +153,7 @@ async fn publication_overflow_recovers_during_continuous_writes_and_again_after_
                 .metadata_mut()
                 .insert("adx-component", "apiserver".parse().unwrap());
             if let Ok(response) = publisher.watch_environments(request).await {
-                let frame = response.into_inner().next().await.unwrap().unwrap();
+                let frame = complete_directory(response.into_inner()).await;
                 if frame
                     .upserts
                     .iter()
@@ -375,4 +372,19 @@ async fn failed_cached_initial_publication_waits_for_authoritative_repair() {
         session.get("unwritten").await,
         Err(Error::NotFound)
     ));
+}
+
+async fn complete_directory(
+    mut stream: impl tokio_stream::Stream<Item = Result<pb::EnvironmentDirectoryFrame, tonic::Status>>
+        + Unpin,
+) -> pb::EnvironmentDirectoryFrame {
+    let mut assembly = adx_protocol::directory::Assembly::default();
+    loop {
+        if let Some(frame) = assembly
+            .push(stream.next().await.unwrap().unwrap())
+            .unwrap()
+        {
+            return frame;
+        }
+    }
 }

@@ -246,7 +246,18 @@ impl Clients {
             }
             return result;
         }
+        let mut assembly = adx_protocol::directory::Assembly::default();
         while let Some(frame) = stream.message().await? {
+            let (next_assembly, complete) = tokio::task::spawn_blocking(move || {
+                let complete = assembly.push(frame);
+                (assembly, complete)
+            })
+            .await
+            .map_err(|_| Status::unavailable("directory assembly task failed"))?;
+            assembly = next_assembly;
+            let Some(frame) = complete? else {
+                continue;
+            };
             let reset = frame.reset;
             let (path, sample) = if reset {
                 ("watch_reset", self.environment_directory_lock_timing)
@@ -259,7 +270,10 @@ impl Clients {
             if environment_watch::requires_snapshot(&frame) {
                 environment_watch::apply_large_frame(&self.environments, frame).await?;
             } else if self.environment_directory_short_lock {
-                let prepared = PreparedDirectoryFrame::new(frame);
+                let prepared =
+                    tokio::task::spawn_blocking(move || PreparedDirectoryFrame::new(frame))
+                        .await
+                        .map_err(|_| Status::unavailable("directory preparation task failed"))?;
                 self.with_environment_directory(path, sample, |directory| {
                     directory.update_prepared(prepared)
                 })

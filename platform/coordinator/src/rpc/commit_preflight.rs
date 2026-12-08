@@ -80,7 +80,13 @@ pub(super) async fn run(owner: Weak<Inner>, mut input: mpsc::Receiver<Pending>) 
         let Some(owner) = owner.upgrade() else { break };
         // Drain after acquiring State, so requests arriving during contention
         // share one acquisition. Every item still runs the original checks.
-        let mut state = owner.state.lock().await;
+        let mut state = match owner.recovered_state().await {
+            Ok(state) => state,
+            Err(error) => {
+                let _ = first.reply.send(Err(error));
+                continue;
+            }
+        };
         drain_batch(first, &mut input, &mut batch);
         for Pending {
             record,
@@ -107,7 +113,6 @@ async fn prepare(
     record: &EnvironmentRecord,
     session_id: &str,
 ) -> Result<Prepared> {
-    state.recover_authoritative_state().await?;
     state.healthy()?;
     let id = &record.assignment.node_id;
     if state.heartbeat_expired(id, owner.heartbeat_timeout) {

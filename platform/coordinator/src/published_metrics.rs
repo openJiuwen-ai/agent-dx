@@ -62,6 +62,21 @@ impl<T> PublishedMap<T> {
         drop(retired);
     }
 
+    /// Swap a privately prepared replacement without destroying old entries
+    /// under the publication lock. The caller retains and retires `prepared`.
+    pub(crate) fn swap(&self, prepared: &Self) {
+        std::mem::swap(
+            &mut *self
+                .entries
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut *prepared
+                .entries
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.entries
             .read()

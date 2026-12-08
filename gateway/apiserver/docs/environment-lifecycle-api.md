@@ -11,8 +11,8 @@ Runtime command and file operations use the separate
 
 **Support boundary:** the API Server maps the Environment schema into the typed
 Environment contract. It supports S3 rootfs and mounts, image-backed mounts,
-entrypoint inheritance, `extra_config`, independent resource request/limit
-values, published ports, per-Environment data-plane security, creation/runtime
+entrypoint inheritance, `extra_config`, cluster-derived resource requests and execution
+limits, published ports, per-Environment data-plane security, creation/runtime
 network policy, `failover=true`, and reload. Caller-prepared Local rootfs paths are supported. Paths must be absolute and contain no control characters or `.`/`..` components. A Local directory has no inherited image entrypoint: pass `process.commands` for a workload, or omit it for an Execd-only tool environment. Local mounts accept `host_path`
 (or `hostPath`) alongside the existing image/S3 source alternatives. `upstream` reverse
 tunnel is carried by the create contract; the legacy `/invoke` compatibility
@@ -255,7 +255,7 @@ uses the same timeout code with `outcome=unknown` / `retry=same_operation`;
 disconnections and lost replies retain `OUTCOME_UNKNOWN`. User commands use the
 separate EXECD HTTP data path.
 
-For snapshot creation, omitted/zero resource values inherit the source. Positive CPU/memory/disk values must equal its resource geometry; restoring with larger limits or resizing is rejected. This applies to the new Rust resolver even though the HTTP handler can encode positive overrides.
+For snapshot creation, omitted/zero scheduling requests and execution limits inherit their respective saved values. Explicit CPU/memory/disk requests must match the source; explicit positive execution limits are preserved, subject to request validation and runtime compatibility. The current cluster oversubscription policy is not reapplied during restore, so changing a limit does not automatically change the saved scheduling request.
 
 Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
 

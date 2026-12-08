@@ -151,7 +151,8 @@ async fn http_create_returns_the_persisted_tunnel_concurrency_on_reuse() {
 #[tokio::test]
 async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let fixture = Fixture::new().await;
+    let fixture =
+        Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
     let id = "8ae5d16d-545e-4a25-9773-2f51464003b5";
     let path = format!("/api/environment/v1/snapshot-preparations/{id}");
     let volume_id = format!("adx-agent-seed-{id}");
@@ -201,6 +202,21 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let request = &requests[0];
         assert_eq!(request.preparation_id, id);
         let spec: adx_core::EnvironmentSpec = request.spec.clone().unwrap().try_into().unwrap();
+        assert_eq!(spec.resources.cpu_millis, 500);
+        assert_eq!(spec.resources.memory_bytes, 2048 << 20);
+        assert_eq!(spec.execution.limits.cpu_millis, 2000);
+        assert_eq!(spec.execution.limits.memory_bytes, 4096 << 20);
+        let registered = fixture.state.native_preparation.lock().unwrap();
+        assert_eq!(
+            registered
+                .as_ref()
+                .unwrap()
+                .resources
+                .as_ref()
+                .unwrap()
+                .cpu_millis,
+            500
+        );
         let adx_core::execution::MountSource::Volume(target) = &spec.execution.mounts[0].source
         else {
             panic!("expected a managed volume");
@@ -687,7 +703,8 @@ async fn completed_cache_capacity_never_rejects_new_creates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn e2b_create_through_http_listener_completes_on_default_worker_stack() {
-    let fixture = Fixture::new().await;
+    let fixture =
+        Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let api = fixture.api.clone();
@@ -3111,4 +3128,143 @@ async fn busy_template_delete_uses_e2b_bad_request_without_snapshot_fallback() {
     .await;
     assert_eq!(response.status().as_u16(), 400);
     assert_eq!(fixture.state.snapshot_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn http_oversubscription_reaches_central_and_local_first_rpc_without_changing_limits() {
+    for local_first in [false, true] {
+        let fixture =
+            Fixture::with_resources(600, local_first, None, json!({"cpu":4,"memory":2,"disk":8}))
+                .await;
+        if local_first {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fixture.clients.nodes().await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        for (i, mut body) in [
+            json!({"cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
+            json!({"cpu":9000,"memory":8192,"storageMb":800,
+                   "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
+            json!({"cpu":2000,"memory":1024,"storageMb":80}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body["image"] = json!("tools:1");
+            body["name"] = json!(format!("ratio-{i}"));
+            for _ in 0..2 {
+                let response = http::request(
+                    fixture.api.clone(),
+                    "POST",
+                    "/api/environment/v1/environments",
+                    &[
+                        ("Authorization", format!("Bearer {}", "k".repeat(32))),
+                        ("Content-Type", "application/json".into()),
+                        ("X-Request-Id", format!("ratio-{i}")),
+                    ],
+                    &body.to_string(),
+                )
+                .await;
+                assert_eq!(response.status(), 200, "{:?}", response.body());
+            }
+        }
+        let owners = fixture.state.owners.lock().unwrap();
+        assert_eq!(owners.len(), 3);
+        for owner in owners.values() {
+            let spec = owner.record.as_ref().unwrap().spec.as_ref().unwrap();
+            let requests = spec.resources.as_ref().unwrap();
+            let limits = spec.execution.as_ref().unwrap().limits.as_ref().unwrap();
+            assert_eq!(
+                (
+                    requests.cpu_millis,
+                    requests.memory_bytes,
+                    requests.disk_bytes
+                ),
+                (500, 512 << 20, 10 << 20)
+            );
+            assert_eq!(
+                (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),
+                (2000, 1024 << 20, 80 << 20)
+            );
+        }
+        assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            fixture.state.local_persistence.lock().unwrap().len(),
+            if local_first { 3 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_resource_policy_preserves_default_requests_and_applies_explicit_ratio_one() {
+    for local_first in [false, true] {
+        for (policy, expected) in [
+            (Value::Null, (500, 256 << 20, 10 << 20)),
+            (json!({}), (2000, 1024 << 20, 80 << 20)),
+            (
+                json!({"cpu":1,"memory":1,"disk":1}),
+                (2000, 1024 << 20, 80 << 20),
+            ),
+        ] {
+            let fixture = Fixture::with_resources(600, local_first, None, policy).await;
+            if local_first {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while fixture.clients.nodes().await.is_err() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let response = http::request(
+                fixture.api.clone(),
+                "POST",
+                "/api/environment/v1/environments",
+                &[
+                    ("Authorization", format!("Bearer {}", "k".repeat(32))),
+                    ("Content-Type", "application/json".into()),
+                ],
+                &json!({"name":"policy", "image":"tools:1",
+                    "cpu":500,"memory":256,"storageMb":10,
+                    "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80})
+                .to_string(),
+            )
+            .await;
+            assert_eq!(response.status(), 200, "{:?}", response.body());
+            let owners = fixture.state.owners.lock().unwrap();
+            assert_eq!(owners.len(), 1);
+            let spec = owners
+                .values()
+                .next()
+                .unwrap()
+                .record
+                .as_ref()
+                .unwrap()
+                .spec
+                .as_ref()
+                .unwrap();
+            let requests = spec.resources.as_ref().unwrap();
+            let limits = spec.execution.as_ref().unwrap().limits.as_ref().unwrap();
+            assert_eq!(
+                (
+                    requests.cpu_millis,
+                    requests.memory_bytes,
+                    requests.disk_bytes
+                ),
+                expected
+            );
+            assert_eq!(
+                (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),
+                (2000, 1024 << 20, 80 << 20)
+            );
+            assert_eq!(
+                fixture.state.local_persistence.lock().unwrap().len(),
+                usize::from(local_first)
+            );
+        }
+    }
 }
