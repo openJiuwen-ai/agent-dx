@@ -133,7 +133,12 @@ impl Fixture {
         })
         .await
         .expect("supervisor and fixture services must become ready");
+        assert!(fixture.config_directory().is_dir());
         fixture
+    }
+
+    fn config_directory(&self) -> PathBuf {
+        self.state.join(format!("config-{}", self.child.id()))
     }
 
     async fn status(&self) -> Option<Value> {
@@ -189,6 +194,7 @@ impl Fixture {
         .await
         .expect("supervisor must stop within its process deadlines");
         assert!(!self.state.join("supervisor.sock").exists());
+        assert!(!self.config_directory().exists());
     }
 }
 

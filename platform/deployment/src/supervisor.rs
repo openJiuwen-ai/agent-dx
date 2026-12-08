@@ -463,6 +463,7 @@ fn stopped_status(children: &[ManagedService]) -> Value {
 pub async fn run(deployment: Deployment) -> Result<()> {
     deployment.validate()?;
     let guard = acquire_lock(&deployment.state_dir)?;
+    crate::config_cleanup::reclaim(&deployment.state_dir);
     let config_directory = deployment
         .state_dir
         .join(format!("config-{}", std::process::id()));
@@ -537,6 +538,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                         .await
                         {
                             Ok(()) => {
+                                crate::config_cleanup::remove(&config_directory);
                                 let service_status = stopped_status(&children)
                                     .get("services")
                                     .cloned()
@@ -574,7 +576,10 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 )
                 .await
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        crate::config_cleanup::remove(&config_directory);
+                        return Ok(());
+                    }
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
                 }
             }
@@ -586,7 +591,10 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 )
                 .await
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        crate::config_cleanup::remove(&config_directory);
+                        return Ok(());
+                    }
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
                 }
             }
