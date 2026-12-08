@@ -254,6 +254,7 @@ dependencies = [
  "http",
  "rustls",
  "rustls-pemfile",
+ "rustls-webpki",
  "serde",
  "tokio",
  "tokio-rustls",

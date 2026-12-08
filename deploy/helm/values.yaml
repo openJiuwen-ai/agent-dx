@@ -111,6 +111,7 @@ managed_dependencies:
 
 secrets:
   runtime: runtime-credentials
+  ingress_der_key: ingress.der
   registry: adx-registry-credentials
 
 bootstrap:

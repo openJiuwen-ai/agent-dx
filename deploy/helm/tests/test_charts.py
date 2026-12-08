@@ -69,6 +69,17 @@ def _apiserver_configs(docs):
 
 
 class CoreHelmChartTests(unittest.TestCase):
+    def test_coordinator_mounts_configured_ingress_peer_key(self):
+        objects = _render_core(
+            mode="disabled", extra=["secrets.ingress_der_key=run-ingress.der"]
+        )
+        coordinator = _by_kind_name(objects)[("Deployment", "coordinator")]
+        volumes = coordinator["spec"]["template"]["spec"]["volumes"]
+        credentials = next(volume for volume in volumes if volume["name"] == "credentials")
+        self.assertIn(
+            {"key": "run-ingress.der", "path": "ingress.der"}, credentials["secret"]["items"]
+        )
+
     def test_helm_show_values_includes_workload_defaults_and_public_redis_image(self):
         result = _helm(["show", "values", str(CORE_CHART)])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -128,11 +139,36 @@ class CoreHelmChartTests(unittest.TestCase):
         bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
         files = core[("ConfigMap", bootstrap)]["data"]
         self.assertTrue(files["resolv.conf"].startswith("nameserver 10.0.0.53\n"))
-        self.assertEqual(tomllib.loads(files["config.toml"])["rootDir"], "/work/sandboxd/root")
+        sandboxd = tomllib.loads(files["config.toml"])
+        self.assertEqual(sandboxd["rootDir"], "/work/sandboxd/root")
+        self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], "/opt/adx/backend/runsc")
         deployment = json.loads(files["deployment.yaml"])
         self.assertEqual(deployment["redis_url"], "${ADX_NODE_REDIS_URL}")
         self.assertEqual(deployment["services"][0]["config"]["node_id"], "${POD_NAME}")
+        self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
+        self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
         self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
+
+    def test_node_renders_checkpoint_recovery_settings(self):
+        runsc_path = "/usr/local/bin/runsc"
+        core = _by_kind_name(_render_core(extra=[
+            f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
+            "node.max_concurrent_checkpoints=4",
+        ]))
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
+        files = core[("ConfigMap", bootstrap)]["data"]
+        deployment = json.loads(files["deployment.yaml"])
+        node_config = deployment["services"][0]["config"]
+        self.assertEqual(node_config["checkpoint_runtime_binaries"], {"runsc": runsc_path})
+        self.assertEqual(node_config["max_concurrent_checkpoints"], 4)
+        sandboxd = tomllib.loads(files["config.toml"])
+        self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], runsc_path)
+
+    def test_node_rejects_ambiguous_checkpoint_runtime_binary_paths(self):
+        for path in ("usr/bin/runsc", "/usr//bin/runsc", "/usr/bin/./runsc", "/usr/bin/../runsc", "/usr/bin/runsc/"):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
+                _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
 
     def test_node_workload_is_independent_of_control_image_updates(self):
         original = _by_kind_name(_render_core())
