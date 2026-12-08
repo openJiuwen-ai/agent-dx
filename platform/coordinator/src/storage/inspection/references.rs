@@ -24,7 +24,7 @@ pub(crate) struct References {
     history_bytes: usize,
 }
 static NEXT_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-fn next_version() -> u64 {
+pub(super) fn next_version() -> u64 {
     NEXT_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 impl Default for References {

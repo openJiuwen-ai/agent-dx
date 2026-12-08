@@ -346,6 +346,10 @@ message InspectNodeResponse {
   bool complete = 8;
   string references_version = 9;
   bool references_reset = 10;
+  // Compare these with coordinator_epoch independently of references_version.
+  uint64 node_directory_version = 11;
+  uint64 snapshot_directory_version = 12;
+  uint64 recovery_generation = 13;
 }
 message ArtifactIdentity { string storage = 1; string location = 2; }
 message ArtifactReferenceDelta {

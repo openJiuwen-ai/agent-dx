@@ -15,6 +15,7 @@ pub(super) struct SyncCache {
 }
 pub(super) struct Transfer {
     pub(super) id: String,
+    pub(super) last_access: std::sync::Mutex<tokio::time::Instant>,
     pub(super) epoch: u64,
     pub(super) session_id: String,
     pub(super) recovery: u64,
@@ -22,6 +23,7 @@ pub(super) struct Transfer {
     pub(super) channel: Arc<OnceCell<Channel>>,
     pub(super) lifecycle: Arc<lifecycle::Lifecycle>,
     pub(super) owners: Vec<Arc<StoredEnvironment>>,
+    pub(super) snapshot_version: u64,
     pub(super) node_version: lifecycle::node_index::NodeVersion,
     pub(super) references_version: String,
     pub(super) reset: bool,
@@ -82,12 +84,37 @@ impl SyncCache {
         drop(retired);
     }
     pub(super) fn transfer(&self, node: &str, id: &str) -> Option<Arc<Transfer>> {
-        self.transfers
+        let transfers = self
+            .transfers
             .lock()
-            .expect("inspection transfer cache poisoned")
-            .get(node)
-            .filter(|t| t.id == id)
-            .cloned()
+            .expect("inspection transfer cache poisoned");
+        let transfer = transfers.get(node).filter(|t| t.id == id).cloned()?;
+        *transfer
+            .last_access
+            .lock()
+            .expect("inspection access clock poisoned") = tokio::time::Instant::now();
+        Some(transfer)
+    }
+    pub(super) fn expire_idle(&self, node: &str, id: &str) -> Option<Duration> {
+        let mut transfers = self
+            .transfers
+            .lock()
+            .expect("inspection transfer cache poisoned");
+        let transfer = transfers.get(node).filter(|t| t.id == id)?;
+        let remaining = (Duration::from_secs(60)).saturating_sub(
+            transfer
+                .last_access
+                .lock()
+                .expect("inspection access clock poisoned")
+                .elapsed(),
+        );
+        if !remaining.is_zero() {
+            return Some(remaining);
+        }
+        let retired = transfers.remove(node);
+        drop(transfers);
+        drop(retired);
+        None
     }
 }
 
@@ -156,6 +183,9 @@ impl Transfer {
             page,
             references_version: self.references_version.clone(),
             references_reset: self.reset,
+            node_directory_version: self.node_version.revision(),
+            snapshot_directory_version: self.snapshot_version,
+            recovery_generation: self.recovery,
             complete: offset + CHUNK_BYTES >= size,
             reference_chunk: part(&self.references),
             catalog_chunk: part(&self.encoded_catalog),
@@ -217,5 +247,42 @@ mod tests {
         );
         assert_eq!(decoded.upsert.len(), 2);
         eprintln!("reference sync: references=100000 full_bytes={} full_us={} same_version_bytes=0 delta_bytes={} delta_us={}", full.len(), full_us, delta.len(), delta_us);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn slow_active_transfer_renews_idle_expiry() {
+        let cache = SyncCache::default();
+        let lifecycle = Arc::new(lifecycle::Lifecycle::default());
+        let node = lifecycle.environments.node_records("node");
+        cache.publish(
+            "node".into(),
+            Arc::new(Transfer {
+                id: "slow".into(),
+                last_access: std::sync::Mutex::new(tokio::time::Instant::now()),
+                epoch: 1,
+                session_id: "boot".into(),
+                recovery: 1,
+                transport: 0,
+                channel: Default::default(),
+                lifecycle,
+                owners: node.records,
+                node_version: node.version,
+                snapshot_version: 0,
+                references_version: "1/1/1".into(),
+                reset: true,
+                references: Arc::new(vec![]),
+                catalog: Default::default(),
+                encoded_catalog: vec![],
+            }),
+        );
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(cache.transfer("node", "slow").is_some());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            cache.expire_idle("node", "slow").is_some(),
+            "active transfer expired at its original creation deadline"
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(cache.expire_idle("node", "slow").is_none());
+        assert!(cache.transfer("node", "slow").is_none());
     }
 }

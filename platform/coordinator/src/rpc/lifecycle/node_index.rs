@@ -30,6 +30,12 @@ pub(in super::super) struct NodeVersion {
     revision: u64,
 }
 
+impl NodeVersion {
+    pub(in super::super) fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
 pub(in super::super) struct NodeRecords {
     pub(in super::super) records: Vec<Arc<StoredEnvironment>>,
     pub(in super::super) version: NodeVersion,

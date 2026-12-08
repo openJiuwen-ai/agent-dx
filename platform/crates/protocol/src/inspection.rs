@@ -16,6 +16,9 @@ pub struct Complete {
     pub epoch: u64,
     pub version: String,
     pub reset: bool,
+    pub node_directory_version: u64,
+    pub snapshot_directory_version: u64,
+    pub recovery_generation: u64,
 }
 impl Assembly {
     /// Reject reordered or mixed transfers; incomplete buffers never become authority.
@@ -33,6 +36,9 @@ impl Assembly {
                 || page.coordinator_epoch != first.coordinator_epoch
                 || page.references_version != first.references_version
                 || page.references_reset != first.references_reset
+                || page.node_directory_version != first.node_directory_version
+                || page.snapshot_directory_version != first.snapshot_directory_version
+                || page.recovery_generation != first.recovery_generation
                 || !page.records.is_empty()
                 || !page.snapshots.is_empty()
             {
@@ -48,6 +54,9 @@ impl Assembly {
                 transfer_id: page.transfer_id.clone(),
                 references_version: page.references_version.clone(),
                 references_reset: page.references_reset,
+                node_directory_version: page.node_directory_version,
+                snapshot_directory_version: page.snapshot_directory_version,
+                recovery_generation: page.recovery_generation,
                 ..Default::default()
             });
         }
@@ -84,6 +93,9 @@ impl Assembly {
             epoch: page.coordinator_epoch,
             version: page.references_version,
             reset: page.references_reset,
+            node_directory_version: page.node_directory_version,
+            snapshot_directory_version: page.snapshot_directory_version,
+            recovery_generation: page.recovery_generation,
         }))
     }
 }

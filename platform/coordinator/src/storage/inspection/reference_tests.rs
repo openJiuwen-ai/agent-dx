@@ -157,6 +157,15 @@ fn hundred_thousand_snapshots_and_holds_read_only_the_source_node() {
         &inventory.references.view()
     ));
     assert_eq!(before.artifacts.len(), 100_000);
+    let own_version = inventory.source_versions["node-0"];
+    let mut unrelated = inventory.snapshots["snapshot-1"].as_ref().clone();
+    unrelated.revision += 1;
+    drop(inventory.put_snapshot(unrelated));
+    assert_eq!(inventory.source_versions["node-0"], own_version);
+    assert!(
+        std::sync::Arc::ptr_eq(&before, &inventory.references.view()),
+        "Snapshot metadata does not change shared artifact identity"
+    );
     eprintln!("snapshot/hold scale: snapshots=100000 holds=100000 nodes=1000 returned=100 snapshot_payload_copies=0 hold_copies=0 query_us={} references={}", elapsed.as_micros(), before.artifacts.len());
     let retired = inventory.release_holds("node-0");
     assert_eq!(retired.len(), 100);

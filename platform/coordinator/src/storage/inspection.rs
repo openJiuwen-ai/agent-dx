@@ -167,6 +167,7 @@ pub(super) struct InspectionInventory {
     pub snapshots: BTreeMap<String, Arc<Snapshot>>,
     pub(super) snapshot_owners: BTreeMap<references::Identity, BTreeSet<String>>,
     pub(super) by_source: BTreeMap<String, BTreeSet<String>>,
+    source_versions: BTreeMap<String, u64>,
     pub(super) holds_by_node: BTreeMap<String, BTreeSet<String>>,
     pub(super) references: references::References,
     pub holds: BTreeMap<String, Arc<artifacts::ExecutionHold>>,
@@ -184,6 +185,15 @@ impl InspectionInventory {
     }
     pub(super) fn put_snapshot(&mut self, next: Snapshot) -> Option<Arc<Snapshot>> {
         let old = self.snapshots.remove(&next.id);
+        if old.as_deref() != Some(&next) {
+            let version = references::next_version();
+            self.source_versions
+                .insert(next.source_node_id.clone(), version);
+            if let Some(old) = &old {
+                self.source_versions
+                    .insert(old.source_node_id.clone(), version);
+            }
+        }
         if let Some(old) = &old {
             if let Some(ids) = self.by_source.get_mut(&old.source_node_id) {
                 ids.remove(&old.id);
@@ -385,11 +395,25 @@ impl Session {
         &self,
         node_id: &str,
     ) -> Result<Vec<Arc<Snapshot>>> {
+        Ok(self.node_snapshot_view(node_id).await?.0)
+    }
+
+    pub(crate) async fn node_snapshot_view(
+        &self,
+        node_id: &str,
+    ) -> Result<(Vec<Arc<Snapshot>>, u64)> {
         let inventory = self.inspection.lock().await;
         let inventory = inventory
             .as_ref()
             .ok_or_else(|| Error::Unavailable("inspection inventory requires recovery".into()))?;
-        Ok(inventory.node_snapshots(node_id))
+        Ok((
+            inventory.node_snapshots(node_id),
+            inventory
+                .source_versions
+                .get(node_id)
+                .copied()
+                .unwrap_or_default(),
+        ))
     }
 }
 

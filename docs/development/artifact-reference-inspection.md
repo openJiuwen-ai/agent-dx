@@ -25,14 +25,16 @@ Concatenate and decode both streams only after `complete=true`. The shared
 A reset replaces the reference set; otherwise apply `removed` identities and
 `upsert` artifacts to the previously completed set. No changes produces an empty
 reference byte stream with `references_reset=false`, not an empty reference set.
-The adxlet stages changes in a persistent ordered map and publishes only a
-complete view. Failure or cancellation discards the staging buffers.
+The adxlet stages changes in persistent ordered maps/sets and publishes only a
+complete view. Stable periodic comparisons reuse the completed set without
+rebuilding all artifact keys. Failure or cancellation discards the staging buffers.
 
 Transfers retain the captured Environment owners, session, connection identity,
 Coordinator epoch, recovery generation and Redis transport generation. Each page
 revalidates these before returning authority. A new assignment after capture is
 permitted; a moved or replaced captured owner requires a restart. An unfinished
-transfer expires after 60 seconds. Restart from page zero after `Aborted` or an
+transfer expires after 60 seconds without a continuation; active slow transfers
+renew that idle timeout. Restart from page zero after `Aborted` or an
 authority precondition failure; the node reporter continues independently.
 
 ## Committed indexes and locking
@@ -54,7 +56,10 @@ for Redis with the committed inventory mutex held. A cancelled/ambiguous durable
 write or transport replacement makes the inventory unavailable until recovery.
 Prepared writes that have not submitted a Redis command do not invalidate it.
 
-Both reference indexes use persistent ordered maps. Stable reads clone an `Arc`;
+The two committed reference views are captured together under the short
+inventory-to-publication lock order, preventing a reference handoff between
+sources from appearing as an empty set. Both reference indexes use persistent
+ordered maps. Stable reads clone an `Arc`;
 a changed reference copies only tree paths for affected identities. Counts retain
 the existing conservative `(storage, location)` identity, including unscoped
 aliases; local artifacts participate in deletion exclusion but are not sent in
@@ -80,8 +85,11 @@ deletion and inventory acknowledgement. The view version alone is not deletion
 authority. Storage-only sessions without an initialized inventory retain the
 existing authoritative Redis fallback. GC scheduling and execution are unchanged.
 
-Task 06 can use the transfer's completed directory independently from the shared
-reference version. Task 08 continues using its own metrics module; this change
+Task 06 compares `node_directory_version` and `snapshot_directory_version`
+with the Coordinator epoch and `recovery_generation`, independently from
+`references_version`. Only changes to that source node's Snapshot records advance
+its Snapshot version. A complete transfer carries the captured directory versions;
+a subsequent inspection detects records created after that capture. Task 08 continues using its own metrics module; this change
 adds no metrics refresh logic or alternate Environment publication path.
 
 All internal producers, consumers and test peers must use this protocol together.

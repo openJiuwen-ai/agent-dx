@@ -2477,13 +2477,13 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             let channel = live.create_channel.clone();
             let transport_generation = session.transport_generation();
             drop(state);
-            let cached_snapshots = if r.transfer_id.is_empty() {
+            let (cached_snapshots, snapshot_version) = if r.transfer_id.is_empty() {
                 session
-                    .node_inspection_inventory(&r.node_id)
+                    .node_snapshot_view(&r.node_id)
                     .await
                     .map_err(status)?
             } else {
-                Vec::new()
+                (Vec::new(), 0)
             };
             let state = self.0.state.lock().await;
             state.healthy().map_err(status)?;
@@ -2566,6 +2566,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     };
                     Ok(Arc::new(inspection_sync::Transfer {
                         id: uuid::Uuid::new_v4().to_string(),
+                        last_access: std::sync::Mutex::new(tokio::time::Instant::now()),
                         epoch: coordinator_epoch,
                         session_id,
                         recovery: recovery_generation,
@@ -2574,6 +2575,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         lifecycle,
                         owners: node_records.records,
                         node_version: node_records.version,
+                        snapshot_version,
                         references_version,
                         reset,
                         references,
@@ -2655,9 +2657,16 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     let node = r.node_id;
                     let id = response.transfer_id.clone();
                     tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(60)).await;
-                        if let Some(owner) = owner.upgrade() {
-                            owner.inspection_sync.forget(&node, &id);
+                        let mut remaining = Duration::from_secs(60);
+                        loop {
+                            tokio::time::sleep(remaining).await;
+                            let Some(owner) = owner.upgrade() else {
+                                break;
+                            };
+                            let Some(next) = owner.inspection_sync.expire_idle(&node, &id) else {
+                                break;
+                            };
+                            remaining = next;
                         }
                     });
                 }
