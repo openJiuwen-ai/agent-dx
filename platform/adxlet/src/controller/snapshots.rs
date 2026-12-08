@@ -192,43 +192,35 @@ impl Controller {
             }
         };
         self.capture_preparation = None;
-        let source_environment_id = self.record.spec.id.clone();
-        let operation_id = request.operation_id.clone();
-        let step_error = |phase: &'static str, error: Error| {
+        // sandboxd takes whole seconds. The actor uses the original deadline even
+        // when the wire timeout rounds up, including while waiting for the
+        // runtime to confirm it resumed. An exited runtime may never confirm.
+        let mut phase = "runtime-capture";
+        let captured = tokio::time::timeout_at(deadline, async {
+            self.services
+                .runtime
+                .checkpoint_running(&self.record.runtime.id, &staged, timeout)
+                .await?;
+            phase = "runtime-resume-handoff";
+            services
+                .cooperation
+                .resumed(&self.record, &request.operation_id)
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::Unavailable(format!(
+                "snapshot timed out during {phase}"
+            )))
+        });
+        if let Err(error) = captured {
             adx_observability::warn!(
-                environment_id = %source_environment_id,
-                operation_id = %operation_id,
+                environment_id = %self.record.spec.id,
+                operation_id = %request.operation_id,
                 phase,
                 error = %error,
                 "Reusable snapshot step failed"
             );
-            error
-        };
-        let captured = self
-            .services
-            .runtime
-            .checkpoint_running(&self.record.runtime.id, &staged, timeout)
-            .await
-            .map_err(|error| step_error("runtime-capture", error));
-        let captured = match captured {
-            // A runtime that exits during capture may never report that it resumed.
-            // Treat a missed handoff as a capture failure so cleanup runs below.
-            Ok(()) => tokio::time::timeout_at(
-                deadline,
-                services
-                    .cooperation
-                    .resumed(&self.record, &request.operation_id),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err(Error::Unavailable(
-                    "snapshot resume handoff timed out".into(),
-                ))
-            })
-            .map_err(|error| step_error("runtime-resume-handoff", error)),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = captured {
             // Outcome may be unknown: stop the writer before touching its files.
             self.cleanup().await?;
             self.transition(Event::Fail)?;

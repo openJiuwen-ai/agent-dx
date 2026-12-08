@@ -21,8 +21,8 @@ Coordinator epoch、该 Environment 的旧记录与业务计数，不再比较�
 Snapshot inspection 目录仍以既有锁保护已提交视图，Redis 写入失败／取消后要求恢复目录；
 此次没有取消该锁，也没有改变 runsc 保存、fsync 或存储持久化语义。ADXlet catalog 发布
 使用快照操作的剩余 deadline，重试不能延长调用方预算。
-对可复用快照，sandboxd 完成捕获后，ADXlet 使用同一截止时间等待运行时确认恢复。
-确认超时会走捕获失败的清理流程。只有确认运行时清理成功后才释放容量并发布 Failed，
+对可复用快照，ADXlet 等待 sandboxd 捕获和运行时恢复确认时共用同一截止时间。
+sandboxd 接口以整秒传递超时，向上取整不会延长这个截止时间。任一阶段超时都会走捕获失败的清理流程。只有确认运行时清理成功后才释放容量并发布 Failed，
 后续删除请求可继续处理。
 
 可用真实 Redis 回归验证上述边界（测试自行创建并清理隔离 Redis）：

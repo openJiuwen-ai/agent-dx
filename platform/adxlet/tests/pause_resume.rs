@@ -43,7 +43,7 @@ struct Backend {
     checkpoints_active: std::sync::atomic::AtomicUsize,
     checkpoints_peak: std::sync::atomic::AtomicUsize,
     running_checkpoint_delay: Mutex<Duration>,
-    missing_resume_notification: std::sync::atomic::AtomicBool,
+    missing_resume_notification: Mutex<Option<Arc<tokio::sync::Notify>>>,
     snapshots: Mutex<BTreeMap<String, adx_core::snapshots::Snapshot>>,
     committed_records: Mutex<BTreeMap<String, EnvironmentRecord>>,
     fail_snapshot_publish: Mutex<bool>,
@@ -195,6 +195,7 @@ impl RuntimeDriver for Backend {
     }
     async fn checkpoint_running(&self, id: &str, path: &Path, timeout: Duration) -> Result<()> {
         self.event("checkpoint-running");
+        self.checkpoint_entered.notify_one();
         let delay = *self.running_checkpoint_delay.lock().unwrap();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -305,10 +306,9 @@ impl CheckpointCooperation for Backend {
     }
     async fn resumed(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
         self.event("handoff");
-        if self
-            .missing_resume_notification
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let missing_resume = self.missing_resume_notification.lock().unwrap().clone();
+        if let Some(entered) = missing_resume {
+            entered.notify_one();
             return std::future::pending().await;
         }
         Ok(())
@@ -1962,26 +1962,77 @@ async fn golden_snapshot_capture_replays_metadata_and_rejects_kind_changes() {
 }
 
 #[tokio::test]
+async fn reusable_snapshot_capture_respects_the_fractional_remaining_budget() {
+    let (_temp, backend, node, spec, assignment) = fixture();
+    let env = node.environment(spec, assignment).unwrap();
+    let running = env.create().await.unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *backend.prepare_gate.lock().unwrap() = Some(gate.clone());
+    *backend.running_checkpoint_delay.lock().unwrap() = Duration::from_millis(1500);
+
+    tokio::time::pause();
+    let snapshot = env.snapshot(adxlet::checkpoint::SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "fractional-budget".into(),
+        expected_revision: running.record.revision,
+        names: vec![],
+        timeout_seconds: 60,
+    });
+    tokio::pin!(snapshot);
+    tokio::select! {
+        result = &mut snapshot => panic!("snapshot returned before prepare: {result:?}"),
+        () = backend.prepare_entered.notified() => {}
+    }
+    // Leave at most 1.2 seconds. The sandboxd wire timeout rounds up to whole seconds.
+    tokio::time::advance(Duration::from_millis(58_800)).await;
+    gate.notify_one();
+    tokio::select! {
+        result = &mut snapshot => panic!("snapshot returned before capture: {result:?}"),
+        () = backend.checkpoint_entered.notified() => {}
+    }
+    tokio::time::advance(Duration::from_millis(1210)).await;
+    tokio::time::resume();
+    let result = snapshot.await;
+    assert!(matches!(result, Err(Error::Unavailable(reason)) if reason.contains("capture")));
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "handoff"));
+    assert!(backend.snapshots.lock().unwrap().is_empty());
+    assert_eq!(
+        env.delete().await.unwrap().record.state,
+        EnvironmentState::Deleted
+    );
+}
+
+#[tokio::test]
 async fn missing_snapshot_resume_notification_allows_environment_cleanup() {
     let (_temp, backend, node, spec, assignment) = fixture();
     let environment = node.environment(spec, assignment).unwrap();
     let created = environment.create().await.unwrap();
-    backend
-        .missing_resume_notification
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        environment.snapshot(adxlet::checkpoint::SnapshotRequest {
-            kind: adx_core::snapshots::SnapshotKind::Regular,
-            operation_id: "missing-resume".into(),
-            expected_revision: created.record.revision,
-            names: vec![],
-            timeout_seconds: 1,
-        }),
-    )
-    .await
-    .expect("a missing resume notification must not block the environment actor");
+    let handoff = Arc::new(tokio::sync::Notify::new());
+    *backend.missing_resume_notification.lock().unwrap() = Some(handoff.clone());
+    let request = adxlet::checkpoint::SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "missing-resume".into(),
+        expected_revision: created.record.revision,
+        names: vec![],
+        timeout_seconds: 60,
+    };
+    let snapshot = environment.snapshot(request);
+    tokio::pin!(snapshot);
+    tokio::select! {
+        result = &mut snapshot => panic!("snapshot returned before handoff: {result:?}"),
+        () = handoff.notified() => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    let result = tokio::time::timeout(Duration::from_secs(5), snapshot)
+        .await
+        .expect("handoff must expire at the original deadline");
     assert!(matches!(result, Err(Error::Unavailable(message)) if message.contains("handoff")));
     assert!(backend
         .events
