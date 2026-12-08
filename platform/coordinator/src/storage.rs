@@ -23,6 +23,7 @@ mod recovery;
 pub use observability::{
     BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
 };
+pub(crate) use recovery::scoped_migration_receiver;
 pub(crate) use recovery::validate_checkpoint_target;
 pub(crate) use recovery::{checkpoint_requirements, recovery_profile_requirements};
 pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
@@ -1763,7 +1764,9 @@ impl Session {
             {
                 return Err(Error::Conflict);
             }
+            // A returning upgrade worker must see a persisted retirement fence.
             if self.store.connection.active_epoch.load(Ordering::Acquire) == self.epoch
+                && (previous.retirement.is_none() || previous.upgrade_pause.is_none())
                 && previous.address == address
                 && previous.proxy_address == proxy_address
                 && previous.session.as_ref().map(|s| &s.id) == session.as_ref().map(|s| &s.id)
@@ -1830,6 +1833,12 @@ impl Session {
                 .as_deref()
                 .map(decode::<UpgradeTask>)
                 .transpose()?;
+            if upgrade
+                .as_ref()
+                .is_some_and(|task| task.fences_retired_registration(&node.id))
+            {
+                return Err(Error::Conflict);
+            }
             if node_value.is_none() {
                 if let Some(raw) = retired_value.as_deref() {
                     let record = self

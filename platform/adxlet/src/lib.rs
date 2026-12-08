@@ -523,7 +523,7 @@ impl Admission {
         .flatten()
     }
 
-    fn reserve(&mut self, id: &str, spec: &EnvironmentSpec, assignment: &Assignment) -> Result<()> {
+    fn check_runtime(&self, runtime_class: &str) -> Result<()> {
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Unavailable("node is stopping".into()));
         }
@@ -533,10 +533,17 @@ impl Admission {
             || self
                 .runtime_classes
                 .as_ref()
-                .is_some_and(|classes| !classes.contains(&spec.runtime_class))
+                .is_some_and(|classes| !classes.contains(runtime_class))
             || self.valid_until.is_none()
-            || (!spec.scheduling.devices.is_empty() && self.devices_valid_until.is_none())
         {
+            return Err(Error::NoCapacity);
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, id: &str, spec: &EnvironmentSpec, assignment: &Assignment) -> Result<()> {
+        self.check_runtime(&spec.runtime_class)?;
+        if !spec.scheduling.devices.is_empty() && self.devices_valid_until.is_none() {
             return Err(Error::NoCapacity);
         }
         let mut scalar = self.ledger.clone();

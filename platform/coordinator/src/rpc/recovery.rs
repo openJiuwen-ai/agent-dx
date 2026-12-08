@@ -602,6 +602,7 @@ mod tests {
                                     source_generation: 1,
                                     source_revision: 1,
                                     source_stopped_revision: Some(1),
+                                    retry_target_admission: false,
                                     source_session_id: "source-session".into(),
                                     target_session_id: "target-session".into(),
                                     was_running: resume,

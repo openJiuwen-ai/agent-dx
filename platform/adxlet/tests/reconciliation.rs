@@ -1787,6 +1787,9 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
                 .try_into()
                 .unwrap(),
         );
+        // Keep background heartbeats out of this explicit retry. An automatic
+        // report could fence the session before the stale catalog is compared.
+        fixture.start_reporting(&node, Duration::from_secs(2), Duration::from_secs(60));
         fixture.cycle(&node).await.unwrap();
         let mut stale = record("kept", EnvironmentState::Pending);
         stale.runtime.ip = None;

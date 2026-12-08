@@ -200,11 +200,36 @@ fn output_preserves_tail_after_five_seconds_with_finite_and_unlimited_execution(
 
 #[test]
 fn output_distinguishes_single_held_pipe_from_eof() {
-    let command = CommandFixture::start("printf out; sleep 30 2>/dev/null &", Some(0.2));
-    command.exited();
-    let mut lookup = command.lookup();
-    lookup.insert("timeout".into(), Value::from(2.0));
-    let result = cmd_wait(&lookup);
+    let exit = make_exit_state();
+    let activity = Arc::new(crate::runtime::activity::enter_command());
+    let (stdout, stderr, mut stdout_writer, stderr_writer) =
+        output::capture_pipes(&exit, &activity).unwrap();
+    stdout_writer.write_all(b"out").unwrap();
+    drop(stderr_writer);
+
+    // Publish process exit with a test-controlled deadline. The stdout writer
+    // stays open until the captured result is checked.
+    *exit.code.lock().unwrap() = Some(0);
+    *exit.finished_at_ms.lock().unwrap() = Some(now_ms());
+    exit.output_deadline.set(Instant::now()).unwrap();
+    complete_component(&exit);
+    assert!(wait_result(&exit, Some(Duration::from_secs(10))).unwrap());
+    let result = record_value(
+        &CommandSnapshot {
+            command_id: "single-held-pipe".into(),
+            pid: 1,
+            cmd: String::new(),
+            created_at_ms: 0,
+            started_at_ms: Some(0),
+            stdout,
+            stderr,
+            exit,
+        },
+        true,
+    );
+    assert_eq!(field(&result, "status").as_str(), Some("SUCCEEDED"));
+    assert_eq!(field(&result, "stdout").as_str(), Some("out"));
+    assert_eq!(field(&result, "output_complete").as_bool(), Some(false));
     assert_eq!(
         field(&result, "stdout_end_reason").as_str(),
         Some("deadline")

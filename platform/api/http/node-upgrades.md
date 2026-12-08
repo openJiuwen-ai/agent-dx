@@ -60,7 +60,9 @@ separate failure cases; this protocol does not promise transparent stream migrat
 | `POST /tasks/{task_id}/quiesce` | Revoke grants, settle local work, issue an empty-node permit. |
 | `POST /tasks/{task_id}/revoke-delete` | Revoke a pending delete after Kubernetes CAS advances that Pod's RV. |
 | `POST /tasks/{task_id}/enroll-node` | Enroll or replay a bootstrap-isolated worker in a scoped validation task. |
-| `POST /tasks/{task_id}/retire-node` | Retire a permanently lost scoped member after a different worker has been verified. |
+| `POST /tasks/{task_id}/retire-node` | Retire a permanently lost scoped target worker after a different worker has been verified. |
+| `POST /tasks/{task_id}/prepare-retire-v1` | Seal an empty old worker and authorize its handoff to the scaling controller. |
+| `POST /tasks/{task_id}/confirm-retire-v1` | Record the offline old worker after the scaling controller confirms retirement. |
 | `POST /tasks/{task_id}/verify-node` | Recheck empty evidence, registered recovery capabilities and session, then restore original admission. |
 | `POST /tasks/{task_id}/complete` | Release verified node gates and complete the task. |
 | `POST /tasks/{task_id}/abort` | Freeze, restore an untouched original Pod, or finalize rollback. |
@@ -80,8 +82,8 @@ For an automatic operation the recorded selection policy takes precedence over
 any target hint sent on retry. The ownership CAS fixes the target.
 Executors must treat an automatic Prepared target as provisional and read the
 durable receipt again after retrying the same operation.
-For a `drain-node` source, both automatic and explicit targets must be
-compatible, remain `pending` in the task and match the registered session.
+For in-place `drain-node` migrations, both automatic and explicit targets must
+be compatible, remain `pending` in the task and match the registered session.
 A source prepared with `prepare-node` can transfer to an already verified,
 schedulable node if its runtime, rootfs and checkpoint storage are compatible.
 The Coordinator does not prefer a node simply because it has been upgraded.
@@ -125,8 +127,8 @@ task's scheduling pause in one write. A lost response can be reconciled by
 reading the same task. Within a session, a verified worker remains pinned to its
 Pod UID.
 Run `complete` after all remaining members are verified. Verification and completion
-preserve an independent administrative pause. A scoped task accepts no migration, Pod deletion
-or in-place rollback actions. Keep serving workers running and retry the same
+preserve an independent administrative pause. A scoped task accepts Pod retirement
+only through the scaling controller. Keep serving workers running and retry the same
 task if verification or finalization is interrupted.
 Upgrade every Coordinator replica before starting scoped validation. Keep all
 writers on a version that recognizes `verifying` until the task completes.
@@ -162,6 +164,53 @@ retirement record only if it retained the scheduling pause for this task, and
 permanently fences both sessions. A different session using A's node ID may
 register again after the task ends. Keep all Coordinator replicas on a version
 that understands `retired_nodes` while this receipt is the latest task record.
+
+#### Migrating between old workers during a dual-pool upgrade
+
+Require `dual_pool_v1_migration:true` on every Coordinator. Set
+`source_daemonset_uid` at task creation to enable this behavior. Omit it for
+scoped validation that waits for the old workloads to exit.
+
+Enroll old workers with `drain-node`, `register_source:true`, the source
+DaemonSet UID and the current Pod and session. Mark the workers that will
+receive migrations with `migration_target:true`. Both roles stop accepting new
+Sandbox placements. Start a migration from a source with an explicit compatible
+receiver, expected source generation and expected source revision. The Coordinator
+checks the receiver's local restore admission before pausing a running Sandbox
+and again before transferring ownership. If the receiver temporarily rejects
+admission or the check fails to connect or times out, the attempt is deferred.
+The Sandbox keeps running if capture has not started. After a completed capture,
+the Coordinator restores it on the source with its original generation. The
+persisted operation and Deferred receipt include `retry_target_admission: true`
+so the executor can retry after a delay even when advertised resources and
+sessions stay unchanged. If no Pause was recorded, the same source revision is
+eligible after the delay. Capacity loss, an older adxlet that lacks the check,
+or missing cross-node checkpoint evidence also settles on the source before
+ownership transfers.
+A user Pause that wins the race stays paused. If an old checkpoint
+expires or a completed user operation supersedes the Pause revision, or the
+runtime rejects checkpoint capture as unsupported, the Coordinator defers
+the attempt after confirming the source is still Running. Use the task's
+Deferred receipt to resume draining.
+If adxlet restarts in the same Pod, use `rebind-session` with the current
+isolated session, then wait for reconciliation before retrying the same move.
+Reuse the operation ID and the `source_session_id` recorded in the operation
+for `Prepared` or `Assigned`. A source rebind can update a `Prepared` receipt.
+An `Assigned` receipt keeps the original source session as its replay identity.
+For `Deferring`, use the acknowledged current source session for local recovery.
+The new session can adopt only the generations it owns in the durable catalog.
+
+Before asking the scaling controller to remove an old worker, call
+`prepare-retire-v1` with its bound Pod and session. Wait for
+`retirement_ready`, which records strict empty evidence and a local release
+acknowledgement. The Coordinator keeps scheduling paused. A same-Pod session
+restart preserves the previous authorization for a removal already submitted.
+Before submitting a new removal, check that the current session acknowledges
+release and remains empty. After the scaling controller confirms removal,
+replay the same retirement operation ID with
+`confirm-retire-v1` and the saved binding. The Coordinator records `retired`
+after the session goes offline. Complete the original task once every enrolled
+old worker is retired and every new worker is verified.
 
 `register_source:true` explicitly adds a late source with its current Pod UID and
 process session. It is accepted by Active `prepare-node` or `drain-node`, or by Aborting
