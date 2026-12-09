@@ -748,6 +748,23 @@ impl Ingress {
         access_kind: AccessKind,
         request_id: String,
     ) -> Result<RouteHandle, IngressOpenError> {
+        if self
+            .extension
+            .as_ref()
+            .is_some_and(|e| !e.allows_native_environment(instance_id))
+        {
+            return Err(IngressOpenError::Forbidden);
+        }
+        self.resolve_forward_target(instance_id, target_port, access_kind, request_id)
+            .await
+    }
+    async fn resolve_forward_target(
+        &self,
+        instance_id: &str,
+        target_port: u16,
+        access_kind: AccessKind,
+        request_id: String,
+    ) -> Result<RouteHandle, IngressOpenError> {
         if self.draining.load(Ordering::Acquire) {
             return Err(IngressOpenError::Draining);
         }
@@ -1554,6 +1571,10 @@ impl Ingress {
         } else {
             None
         };
+        let lifetime = request
+            .extensions()
+            .get::<super::extension::ForwardLifetime>()
+            .cloned();
         let response = if let Some(response) = extension_error {
             response
         } else if agent_forward {
@@ -1610,7 +1631,10 @@ impl Ingress {
                 _ => self.proxy_direct(request, ingress_security).await,
             }
         };
-        let mut response = response;
+        let mut response = match lifetime {
+            Some(guard) => guard.attach(response),
+            None => response,
+        };
         if let Some(mutations) = response_headers {
             mutations.apply(response.headers_mut());
         }
@@ -2371,8 +2395,20 @@ impl Ingress {
             }
         }
         let request_id = header_string(&request, "x-request-id");
+        let managed = request
+            .extensions()
+            .get::<super::extension::ForwardLifetime>()
+            .is_some();
+        if !managed
+            && self
+                .extension
+                .as_ref()
+                .is_some_and(|e| !e.allows_native_environment(&parsed.instance_id))
+        {
+            return Ok(error_response(IngressOpenError::Forbidden));
+        }
         let mut route = match self
-            .resolve_route(
+            .resolve_forward_target(
                 &parsed.instance_id,
                 parsed.target_port,
                 parsed.access_kind,
@@ -3371,6 +3407,9 @@ where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let upgrade_requested = request.headers().contains_key(header::UPGRADE);
+    let forward_lifetime = request
+        .extensions_mut()
+        .remove::<super::extension::ForwardLifetime>();
     let downstream_upgrade = upgrade_requested.then(|| hyper::upgrade::on(&mut request));
     let (mut sender, connection) =
         match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
@@ -3405,6 +3444,7 @@ where
         if let Some(downstream_upgrade) = downstream_upgrade {
             let upstream_upgrade = hyper::upgrade::on(&mut response);
             tokio::spawn(async move {
+                let _lifetime = forward_lifetime;
                 let _frontend = FrontendGuard::adopted(frontend_work);
                 let relay = async move {
                     let downstream = downstream_upgrade

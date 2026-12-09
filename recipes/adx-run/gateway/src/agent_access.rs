@@ -14,6 +14,10 @@ pub(crate) struct AccessRequest {
     pub port: Option<u16>,
     pub backend_uri: http::Uri,
 }
+/// Correlates both a forwarded response and a control-plane rejection with its receipt.
+#[derive(Debug, Clone)]
+pub(crate) struct PoolRequestId(pub http::HeaderValue);
+
 #[derive(Debug, Clone)]
 pub(crate) struct BindingNotice {
     id: http::HeaderValue,

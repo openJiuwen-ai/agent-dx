@@ -23,6 +23,9 @@ pub struct ActivatorConfig {
     #[serde(default)]
     pub binding_cache: CacheSettings,
     pub registration: Option<RegistrationConfig>,
+    pub service_pool_redis_run_id: Option<String>,
+    pub service_pool_redis_replid: Option<String>,
+    pub service_pool_metrics: Option<crate::pool_metrics::MetricsSettings>,
     /// Docker config for publish-time OCI tag resolution. Only listed registries are queried.
     pub image_registry_auth_file: Option<PathBuf>,
 }
@@ -47,12 +50,31 @@ impl ActivatorConfig {
         environment: Arc<dyn Environment>,
     ) -> Result<(Arc<Activator>, RedisRepository)> {
         let redis_url = self.resolved_redis_url()?;
-        let store = RedisRepository::connect(&redis_url, &self.namespace, REDIS_TIMEOUT).await?;
+        let mut store =
+            RedisRepository::connect(&redis_url, &self.namespace, REDIS_TIMEOUT).await?;
+        match (
+            &self.service_pool_redis_run_id,
+            &self.service_pool_redis_replid,
+        ) {
+            (Some(id), Some(replid)) => store.pin_pool_authority(id, replid).await?,
+            (None, None) => {}
+            _ => {
+                return Err(crate::Error::Invalid(
+                    "shared pools require both Redis identity pins".into(),
+                ))
+            }
+        }
         let mut activator = Activator::with_cache(
             AgentState::new(Arc::new(store.clone())),
             environment,
             self.binding_cache,
         )?;
+        activator.pool_bus = Some(store.clone());
+        activator.pool_metrics = self
+            .service_pool_metrics
+            .as_ref()
+            .map(crate::pool_metrics::MetricsClient::new)
+            .transpose()?;
         activator.image_resolver = self
             .image_registry_auth_file
             .as_deref()

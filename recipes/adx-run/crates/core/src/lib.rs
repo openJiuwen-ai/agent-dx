@@ -6,6 +6,7 @@ pub mod activator;
 pub mod cache;
 pub mod environment;
 pub mod error;
+pub mod harness;
 pub mod lifecycle;
 pub mod limits;
 pub mod mounts;
@@ -13,6 +14,7 @@ pub mod network;
 pub mod parameters;
 pub mod prewarm;
 pub mod probes;
+pub mod service_pool;
 pub use adx_core::redis_url;
 pub mod target;
 pub mod transport;
@@ -213,6 +215,8 @@ pub struct TemplateDraft {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub resources: Resources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_pool: Option<service_pool::ServicePoolPolicy>,
     #[serde(
         default,
         skip_serializing_if = "lifecycle::LifecyclePolicy::is_default"
@@ -253,6 +257,8 @@ pub struct TemplateVersion {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub resources: Resources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_pool: Option<service_pool::ServicePoolPolicy>,
     #[serde(
         default,
         skip_serializing_if = "lifecycle::LifecyclePolicy::is_default"
@@ -304,6 +310,7 @@ impl TemplateDraft {
             prewarm_recipe: None,
             env: self.env.clone(),
             resources: self.resources.clone(),
+            service_pool: self.service_pool.clone(),
             lifecycle: self.lifecycle.clone(),
             mounts: self.mounts.clone(),
             volumes: self.volumes.clone(),
@@ -325,6 +332,7 @@ impl From<&TemplateVersion> for TemplateDraft {
             prefer_golden_snapshot_source: template.prefer_golden_snapshot_source,
             env: template.env.clone(),
             resources: template.resources.clone(),
+            service_pool: template.service_pool.clone(),
             lifecycle: template.lifecycle.clone(),
             mounts: template.mounts.clone(),
             volumes: template.volumes.clone(),
@@ -436,6 +444,16 @@ impl TemplateVersion {
             }
         }
         self.lifecycle.validate()?;
+        if let Some(policy) = &self.service_pool {
+            policy.validate()?;
+            if self.service.is_empty()
+                || self.service.iter().any(|s| s.protocol == Protocol::Ssh)
+                || self.readiness_probe.is_none()
+                || self.lifecycle.idle_timeout_seconds != 0
+            {
+                return Err("service_pool requires a service, readiness probe and disabled idle reclamation".into());
+            }
+        }
         if self
             .init_timeout_seconds
             .is_some_and(|seconds| seconds == 0 || seconds > 86400)

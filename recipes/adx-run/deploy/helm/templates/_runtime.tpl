@@ -2,6 +2,9 @@
 {{- $v := .config -}}
 {{- $registration := dict "instance_id_env" "POD_NAME" "advertise_ip_env" "POD_IP" "advertise_port" 8091 "lease_seconds" 15 "heartbeat_seconds" 5 -}}
 {{- $activator := dict "listen" "0.0.0.0:8091" "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "environment_url" $v.core.apiserver_url "allow_plaintext_transport" true "environment_ca_file" "/secrets/ca.pem" "request_timeout_seconds" ($v.run.timeout_seconds | int) "registration" $registration -}}
+{{- with $v.run.service_pool_redis_run_id -}}{{- $_ := set $activator "service_pool_redis_run_id" . -}}{{- end -}}
+{{- with $v.run.service_pool_redis_replid -}}{{- $_ := set $activator "service_pool_redis_replid" . -}}{{- end -}}
+{{- with $v.run.service_pool_metrics -}}{{- $_ := set $activator "service_pool_metrics" . -}}{{- end -}}
 {{- $network := $v.sandbox_network -}}
 {{- if dig "enabled" true $network -}}
 {{- $allow := list -}}
@@ -34,6 +37,7 @@
 {{- $unauth := dig "core" "unauthenticated_tenant" "" $v -}}
 {{- if ne $unauth "" }}{{ $_ := set $control "unauthenticated_tenant" $unauth }}{{ end -}}
 {{- $agent := dict "timeout_seconds" ($v.run.timeout_seconds | int) "activator" (dict "discovery" (dict "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "refresh_seconds" 2) "token_env" "ADX_ACTIVATOR_SERVICE_TOKEN" "allow_plaintext" true) -}}
+{{- with $v.run.pool_operator_token_env -}}{{- $_ := set $agent "pool_operator_token_env" . -}}{{- end -}}
 {{- $filesAccess := dict "port" 50090 "token_env" "ADX_EXECD_HTTP_TOKEN" -}}
 {{ dict "ingress-control.json" ($control | toPrettyJson) "agent.json" ($agent | toPrettyJson) "environment-files.json" ($filesAccess | toPrettyJson) | toJson }}
 {{- end -}}

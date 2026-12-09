@@ -119,3 +119,41 @@ impl RedisRepository {
         .map_err(|_| Error::Unavailable("Redis subscription setup timed out".into()))?
     }
 }
+
+pub struct AssignmentSubscription(redis::aio::PubSub);
+impl AssignmentSubscription {
+    pub async fn next(&mut self) -> Result<String> {
+        self.0
+            .on_message()
+            .next()
+            .await
+            .ok_or_else(|| Error::Unavailable("assignment subscription closed".into()))?
+            .get_payload()
+            .map_err(|_| Error::Corrupt("invalid assignment notice".into()))
+    }
+}
+impl RedisRepository {
+    fn assignment_channel(&self, owner: &str) -> String {
+        format!(
+            "{}notify:{}",
+            self.prefix,
+            adx_agent_core::encode_key(&[owner])
+        )
+    }
+    pub async fn subscribe_assignments(&self, owner: &str) -> Result<AssignmentSubscription> {
+        let mut sub = self
+            .client
+            .get_async_pubsub()
+            .await
+            .map_err(|_| Error::Unavailable("assignment subscription unavailable".into()))?;
+        sub.subscribe(self.assignment_channel(owner))
+            .await
+            .map_err(|_| Error::Unavailable("assignment subscription unavailable".into()))?;
+        Ok(AssignmentSubscription(sub))
+    }
+    pub async fn notify_assignment(&self, owner: &str, token: &str) -> Result<()> {
+        let mut command = redis::cmd("PUBLISH");
+        command.arg(self.assignment_channel(owner)).arg(token);
+        self.execute::<usize>(command, false).await.map(|_| ())
+    }
+}

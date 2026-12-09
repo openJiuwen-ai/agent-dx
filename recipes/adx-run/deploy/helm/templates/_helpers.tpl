@@ -86,6 +86,14 @@ data: {{ $data | toJson }}
 {{- end -}}
 {{- $_ := set $c "env" (concat $c.env $ingressEnv) -}}
 {{- end -}}
+{{- if and (eq $role "run-ingress") $v.run.pool_operator_token_env -}}
+{{- $_ := set $c "env" (append $c.env (dict "name" $v.run.pool_operator_token_env "valueFrom" (dict "secretKeyRef" (dict "name" $v.secrets.activator "key" "pool-operator-token")))) -}}
+{{- end -}}
+{{- if eq $role "activator" -}}
+{{- with $v.run.service_pool_metrics -}}{{- with .token_env -}}
+{{- $_ := set $c "env" (append $c.env (dict "name" . "valueFrom" (dict "secretKeyRef" (dict "name" $v.secrets.activator "key" "prometheus-token")))) -}}
+{{- end -}}{{- end -}}
+{{- end -}}
 {{- $boot := "" -}}
 {{- range $vol := $pod.volumes -}}
 {{- if hasKey $vol "configMap" }}{{ $_ := set $vol.configMap "name" $cm }}{{ $boot = $vol.name }}{{ end -}}

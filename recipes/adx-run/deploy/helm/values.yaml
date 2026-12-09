@@ -18,6 +18,10 @@ run:
   redis_host: ''
   redis_db: 1
   timeout_seconds: 120
+  service_pool_redis_run_id: ''
+  service_pool_redis_replid: ''
+  service_pool_metrics: {}
+  pool_operator_token_env: ''
 
 secrets:
   core: runtime-credentials

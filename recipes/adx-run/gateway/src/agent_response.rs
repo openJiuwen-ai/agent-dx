@@ -16,6 +16,8 @@ where
     F: FnOnce(Request<B>, Arc<RequestContext>) -> Fut,
     Fut: Future<Output = Result<serde_json::Value, Error>>,
 {
+    let pool_mutation = request.uri().path().contains("/service-pool/")
+        && (request.method() == http::Method::POST || request.method() == http::Method::PUT);
     let publication_id = if request.method() == http::Method::POST
         && request.uri().path() == "/api/agent/v2/templates"
     {
@@ -48,23 +50,56 @@ where
         None => uuid::Uuid::new_v4().to_string(),
     };
     match ctx.run(handler(request, ctx.clone())).await {
-        Ok(value) => json_response(StatusCode::OK, &value, Some(&trace)),
+        Ok(value) => json_response(
+            if pool_mutation {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            },
+            &value,
+            Some(&trace),
+        ),
         Err(error) => error_response(error, Some(&trace)),
     }
 }
 
 pub(crate) fn error_response(error: Error, trace: Option<&str>) -> Response<ProxyBody> {
     let status = match &error {
+        Error::Forbidden(_) => StatusCode::FORBIDDEN,
+        Error::CapacityTimeout(_) => StatusCode::TOO_MANY_REQUESTS,
         Error::Invalid(_) => StatusCode::BAD_REQUEST,
         Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         Error::NotFound => StatusCode::NOT_FOUND,
-        Error::Conflict(_) => StatusCode::CONFLICT,
+        Error::Conflict(_) | Error::DuplicateRequest { .. } => StatusCode::CONFLICT,
         Error::NotReady(_)
         | Error::Unavailable(_)
         | Error::OutcomeUnknown(_)
         | Error::SchedulingCancelled(_)
         | Error::CreationDeferred { .. } => StatusCode::SERVICE_UNAVAILABLE,
     };
+    if let Error::DuplicateRequest { location } = &error {
+        let mut response = json_response(
+            status,
+            &serde_json::json!({"code":409,"reason":"request_id_in_use","location":location}),
+            trace,
+        );
+        if let Ok(value) = location.parse() {
+            response.headers_mut().insert(http::header::LOCATION, value);
+        }
+        return response;
+    }
+    if matches!(error, Error::CapacityTimeout(_)) {
+        let mut response = json_response(
+            status,
+            &serde_json::json!({"code":"RESOURCE_EXHAUSTED","retry":"after_backoff","outcome":"not_started","details":{"reason":"admission_wait_timeout"},"message":error.to_string()}),
+            trace,
+        );
+        response.headers_mut().insert(
+            http::header::RETRY_AFTER,
+            http::HeaderValue::from_static("1"),
+        );
+        return response;
+    }
     json_response(
         status,
         &serde_json::json!({"code":status.as_u16(),"message":error.to_string(),"error":error}),

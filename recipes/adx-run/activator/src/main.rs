@@ -225,6 +225,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 *slot = registered;
                 drop(slot);
+                if activator_config.service_pool_redis_run_id.is_some() {
+                    activator.start_wait_signals(store.clone());
+                    activator.start_pool_reconciliation(draining.clone());
+                }
                 let _ = activator_slot.set(activator);
                 tracing::info!("Activator initialized and registered for selection");
                 return;
