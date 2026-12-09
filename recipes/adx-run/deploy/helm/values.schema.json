@@ -29,9 +29,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "apiserver_url": {
+        "internal_security": {
           "type": "string",
-          "minLength": 1
+          "enum": ["mtls", "network"]
+        },
+        "apiserver_url": {
+          "type": "string"
         },
         "platform_namespace": {
           "type": "string"

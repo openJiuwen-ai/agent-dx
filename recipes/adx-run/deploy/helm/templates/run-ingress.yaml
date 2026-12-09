@@ -43,8 +43,10 @@ spec:
         ports:
         - containerPort: 8080
           protocol: TCP
+        {{- if ne .Values.core.internal_security "network" }}
         - containerPort: 8443
           protocol: TCP
+        {{- end }}
         - containerPort: 18080
           protocol: TCP
         readinessProbe:
@@ -129,10 +131,11 @@ metadata:
 spec:
   internalTrafficPolicy: Cluster
   ports:
-  - name: tcp
-    port: 8443
+  {{- $network := eq .Values.core.internal_security "network" }}
+  - name: {{ ternary "http" "tcp" $network }}
+    port: {{ ternary 8080 8443 $network }}
     protocol: TCP
-    targetPort: 8443
+    targetPort: {{ ternary 8080 8443 $network }}
   selector:
     app: run-ingress
   sessionAffinity: None

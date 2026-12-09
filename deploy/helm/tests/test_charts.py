@@ -436,6 +436,76 @@ class CoreHelmChartTests(unittest.TestCase):
         ])
         self.assertNotEqual(res.returncode, 0)
 
+    def test_network_mode_renders_http_and_no_pki(self):
+        for mode in ("standalone", "embedded", "disabled"):
+            with self.subTest(mode=mode):
+                docs = _render_core(mode, extra=[
+                    "internal_security=network",
+                    "auth.unauthenticated_tenant=demo",
+                ])
+                index = _by_kind_name(docs)
+                services = {}
+                for doc in docs:
+                    if doc["kind"] != "ConfigMap":
+                        continue
+                    deployment = doc["data"].get("deployment.yaml")
+                    if deployment is None:
+                        continue
+                    for service in json.loads(deployment)["services"]:
+                        services[service["role"]] = service
+                coordinator = services.get("coordinator", {}).get("config")
+                self.assertIsNotNone(coordinator, "Coordinator configuration is missing")
+                self.assertEqual(coordinator["tls"], {"mode": "network"})
+                self.assertEqual(coordinator["advertised_address"], "http://${POD_IP}:17000")
+                coord_container = index[("Deployment", "coordinator")]["spec"]["template"]["spec"]["containers"][0]
+                self.assertIn({"name": "POD_IP", "valueFrom": {
+                    "fieldRef": {"apiVersion": "v1", "fieldPath": "status.podIP"},
+                }}, coord_container["env"])
+                self.assertEqual(coordinator["bootstrap_credentials"], [])
+                api = services.get("apiserver", {}).get("config")
+                self.assertIsNotNone(api, "API Server configuration is missing")
+                self.assertEqual(api["internal_security"], "network")
+                self.assertTrue(api["allow_http_credentials"])
+                self.assertNotIn("certificate", api)
+                self.assertEqual(index[("Service", "apiserver")]["spec"]["ports"][0]["name"], "http")
+                node = services.get("adxlet")
+                self.assertIsNotNone(node, "adxlet service is missing")
+                self.assertEqual(node["config"]["tls"], {"mode": "network"})
+                self.assertEqual(node["env"]["ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE"], "network")
+                self.assertNotIn("ADX_DATA_PLANE_RELAY_TLS_CERT", node["env"])
+                if mode == "disabled":
+                    self.assertNotIn("ingress", services)
+                    self.assertNotIn(("Service", "ingress"), index)
+                else:
+                    ingress = services.get("ingress")
+                    self.assertIsNotNone(ingress, "Ingress service is missing")
+                    self.assertEqual(ingress["config"]["tls"], {"mode": "network"})
+                    self.assertEqual(ingress["config"]["unauthenticated_tenant"], "demo")
+                    self.assertEqual(ingress["env"]["ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE"], "network")
+                    self.assertEqual(
+                        ingress["env"]["ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS"], "http://apiserver:8888",
+                    )
+                    self.assertEqual(json.loads(ingress["env"]["ADX_DATA_PLANE_INGRESS_LISTENERS"]), [
+                        {"listen": "0.0.0.0:8080", "tls": False, "allow_http_credentials": True},
+                    ])
+                    self.assertNotIn("ADX_DATA_PLANE_INGRESS_PLAIN_BIND", ingress["env"])
+                    self.assertEqual(index[("Service", "ingress")]["spec"]["ports"], [
+                        {"name": "http", "port": 8080, "protocol": "TCP", "targetPort": 8080},
+                    ])
+                self.assertNotIn(("Secret", "adx-node-identities-v1"), index)
+                self.assertNotIn(("Secret", "adx-node-peers-v1"), index)
+                runtime = index[("Secret", "runtime-credentials")]["data"]
+                self.assertNotIn("ca.pem", runtime)
+                self.assertIn("service-token", runtime)
+                for doc in docs:
+                    if doc["kind"] not in ("Deployment", "StatefulSet"):
+                        continue
+                    for volume in doc["spec"]["template"]["spec"]["volumes"]:
+                        if volume["name"] == "credentials":
+                            for item in volume["secret"].get("items", []):
+                                self.assertIn(item["key"], runtime)
+                        self.assertNotIn(volume["name"], ("node-identity", "node-peers"))
+
     def test_single_tenant_unauthenticated_mode_standalone_and_embedded(self):
         standalone = _render_core("standalone", extra=["auth.unauthenticated_tenant=default"])
         coord_cm = next(

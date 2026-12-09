@@ -13,11 +13,7 @@ metadata:
   namespace: {{ $v.namespace }}
 spec:
   internalTrafficPolicy: Cluster
-  ports:
-  - name: tcp
-    port: 8443
-    protocol: TCP
-    targetPort: 8443
+  ports: {{ include "adx.ingress.servicePorts" . | nindent 4 }}
   selector:
     app: apiserver
   sessionAffinity: None
@@ -151,13 +147,15 @@ metadata:
   name: ingress
 spec:
   internalTrafficPolicy: Cluster
-  ports:
-  - name: tcp
-    port: 8443
-    protocol: TCP
-    targetPort: 8443
+  ports: {{ include "adx.ingress.servicePorts" . | nindent 4 }}
   selector:
     app: ingress
   sessionAffinity: None
   type: ClusterIP
+{{- end -}}
+
+{{- define "adx.ingress.servicePorts" -}}
+{{- $network := eq .Values.internal_security "network" -}}
+{{- $port := ternary 8080 8443 $network -}}
+{{- list (dict "name" (ternary "http" "tcp" $network) "port" $port "targetPort" $port "protocol" "TCP") | toYaml -}}
 {{- end -}}

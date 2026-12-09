@@ -15,7 +15,11 @@
 {{- end -}}
 
 {{- define "adx.runtime.tls" -}}
+{{- if eq .mode "network" -}}
+{{- dict "mode" "network" | toJson -}}
+{{- else -}}
 {{- dict "ca" "/secrets/ca.pem" "certificate" (printf "/secrets/%s.pem" .name) "private_key" (printf "/secrets/%s.key" .name) "server_name" "adx.internal" "peers" .peers | toJson -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "adx.runtime.controlFiles" -}}

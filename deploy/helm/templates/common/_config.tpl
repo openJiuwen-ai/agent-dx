@@ -1,6 +1,7 @@
 {{/* Module defaults and derived runtime settings have one source of truth. */}}
 {{- define "adx.config" -}}
 {{- $v := deepCopy .Values -}}
+{{- $_ := set $v "internal_security" (default "mtls" $v.internal_security) -}}
 {{- if not (hasKey $v.sandbox_network "pod_egress_policy_enabled") -}}
 {{- $_ := set $v.sandbox_network "pod_egress_policy_enabled" (dig "enabled" true $v.sandbox_network) -}}
 {{- end -}}

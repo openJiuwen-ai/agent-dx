@@ -59,14 +59,7 @@ With tenant key validation enabled, Agent v2 management and data requests use `X
 
 ## Helm Deployment
 
-Install the standalone `adx-run` chart (`adx-run`, located at [helm/](helm/Chart.yaml)) alongside an existing Core release (`agent-dx`, located at [deploy/helm/](../../../deploy/helm/Chart.yaml)):
-
-```bash
-helm install adx deploy/helm -f core-values.yaml
-helm install adx-run recipes/adx-run/deploy/helm -f agent-values.yaml
-```
-
-See [deploy/helm/README.md](../../../deploy/helm/README.md) and [recipes/adx-run/deploy/helm/README.md](helm/README.md) for Core `ingress.mode` options (`standalone`, `embedded`, `disabled`) and Agent values.
+Install the `adx-run` release in the same namespace as Core, using matching transport and tenant settings. [Core Helm quickstart](../../../docs/deployment/helm-quickstart.md) · [Agent quickstart](quickstart.md) · [Agent Chart reference](helm/README.md)
 
 ## Building the `adx-run` Recipe
 

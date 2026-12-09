@@ -206,6 +206,44 @@ class AdxRunHelmChartTests(unittest.TestCase):
         ])
         self.assertNotEqual(res.returncode, 0)
 
+    def test_run_network_mode_renders_http_without_core_certificates(self):
+        docs = _render_run(["core.internal_security=network", "core.unauthenticated_tenant=demo"])
+        index = _by_kind_name(docs)
+        files = {}
+        for doc in docs:
+            if doc["kind"] == "ConfigMap":
+                for name, config in doc["data"].items():
+                    files[name] = json.loads(config)
+        activator = files.get("activator.json")
+        self.assertIsNotNone(activator, "Activator configuration is missing")
+        self.assertEqual(activator["environment_url"], "http://apiserver:8888")
+        self.assertNotIn("environment_ca_file", activator)
+        ingress_control = files.get("ingress-control.json")
+        self.assertIsNotNone(ingress_control, "Ingress control configuration is missing")
+        self.assertEqual(ingress_control["tls"], {"mode": "network"})
+        self.assertEqual(ingress_control["unauthenticated_tenant"], "demo")
+        self.assertEqual(index[("Service", "run-ingress")]["spec"]["ports"], [
+            {"name": "http", "port": 8080, "protocol": "TCP", "targetPort": 8080},
+        ])
+        pod = index[("Deployment", "run-ingress")]["spec"]["template"]["spec"]
+        env = {entry["name"]: entry.get("value") for entry in pod["containers"][0]["env"]}
+        self.assertEqual(env["ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE"], "network")
+        self.assertEqual(env["ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS"], "http://apiserver:8888")
+        self.assertEqual(json.loads(env["ADX_DATA_PLANE_INGRESS_LISTENERS"]), [
+            {"listen": "0.0.0.0:8080", "tls": False, "allow_http_credentials": True},
+        ])
+        self.assertNotIn("ADX_DATA_PLANE_INGRESS_PLAIN_BIND", env)
+        for name in env:
+            self.assertNotIn("_TLS_", name)
+            self.assertFalse(name.endswith("_CA_FILE"))
+        for workload in ("activator", "run-ingress"):
+            pod = index[("Deployment", workload)]["spec"]["template"]["spec"]
+            credentials = next(
+                volume["secret"] for volume in pod["volumes"] if volume["name"] == "credentials"
+            )
+            for item in credentials["items"]:
+                self.assertIn(item["key"], ("redis-key", "execd-token"))
+
     def test_single_tenant_unauthenticated_mode_propagates_to_run_ingress(self):
         docs = _render_run(["core.unauthenticated_tenant=default"])
         ing_cm = next(

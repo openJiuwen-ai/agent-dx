@@ -64,6 +64,8 @@ sudo ./adx-release/install.sh
 
 ## 🔧 快速开始
 
+在 Kubernetes 上部署时，查看 [Helm 单租户 HTTP 快速部署](docs/deployment/helm-quickstart.md)。部署 Core 后，可按 [Agent 快速启动](recipes/adx-run/deploy/quickstart.md) 发布模板并启动第一个 HTTP 服务。
+
 默认 `standalone` profile 在一台主机启动托管 Redis、Coordinator、内嵌 Relay 的 adxlet，以及内嵌 Ingress 的 API Server。开始前先准备 sandboxd、网络、证书和初始管理员密钥。
 
 ```sh
@@ -225,4 +227,4 @@ SDK 发布名为 `adx-environment`，Python 导入名为 `adx_environment`，CLI
 
 Agent DX 使用 [Apache License 2.0](LICENSE)。
 
-实验性的 [E2B 兼容入口](docs/deployment/e2b-compatibility.md) 可显式启用管理协议适配、固定 envd、凭据路由和绝对运行期限；部署、支持范围与验证入口见该能力文档。Kubernetes Helm 部署可使用 Core Chart [deploy/helm/](deploy/helm/README.md) 与可选 Agent Chart [recipes/adx-run/deploy/helm/](recipes/adx-run/deploy/helm/README.md)。
+实验性的 [E2B 兼容入口](docs/deployment/e2b-compatibility.md) 可显式启用管理协议适配、固定 envd、凭据路由和绝对运行期限；部署、支持范围与验证入口见该能力文档。

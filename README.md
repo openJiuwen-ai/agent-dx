@@ -68,6 +68,8 @@ The installer verifies the manifest, file digests, and host architecture. It ins
 
 ## 🔧 Quick start
 
+For Kubernetes, start with the [single-tenant HTTP Helm quickstart](docs/deployment/helm-quickstart.md) (Chinese). To launch an HTTP service from a template, follow the [Agent quickstart](recipes/adx-run/deploy/quickstart.md) (Chinese).
+
 The default `standalone` profile starts managed Redis, Coordinator, adxlet with embedded Relay, and API Server with embedded Ingress on one host. Prepare sandboxd, networking, certificates, and the initial administrator key first.
 
 ```sh
