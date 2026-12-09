@@ -503,12 +503,24 @@ impl Fixture {
     }
 
     async fn request(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
-        let request = Request::builder()
+        self.request_with_id(method, uri, body, None).await
+    }
+
+    async fn request_with_id(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Value,
+        request_id: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
             .method(method)
             .uri(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(body.to_string()))
-            .unwrap();
+            .header("content-type", "application/json");
+        if let Some(request_id) = request_id {
+            request = request.header("x-request-id", request_id);
+        }
+        let request = request.body(Body::from(body.to_string())).unwrap();
         let response = self.api.clone().router().oneshot(request).await.unwrap();
         let status = response.status();
         let value =
@@ -519,6 +531,141 @@ impl Fixture {
         }
         (status, value)
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_http_log_contract() {
+    const PROBE: &str = "AFS_WORKSPACE_LOG_CONTRACT_TEST";
+    if std::env::var_os(PROBE).is_none() {
+        // The logger is process-global; capture real logs without affecting other tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "node::api::workspace::tests::workspace_http_log_contract",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let fixture = Fixture::new().await;
+    let log_path = fixture.directory.path().join("workspace.log");
+    let logging = afs_logging::init_process_logging(
+        &afs_logging::LoggingConfig {
+            level: afs_logging::slog::Level::Debug,
+            output: afs_logging::LogOutput::File(log_path.clone()),
+            ..Default::default()
+        },
+        afs_logging::ProcessIdentity::new("afs-test", "workspace"),
+    )
+    .unwrap();
+
+    let (status, response) = fixture
+        .request_with_id(
+            "POST",
+            "/v1/workspaces",
+            json!({"owner": "alice", "uid": "client-value-sentinel"}),
+            Some("parse-req"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response["error"], "invalid_request");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap()
+            .contains("client-value-sentinel")
+    );
+
+    let reservation = fixture.prepare_workspace("alice").await;
+    fixture.lookup_fault.calls.store(0, Ordering::SeqCst);
+    fixture.lookup_fault.fail.store(true, Ordering::SeqCst);
+    let (status, response) = fixture
+        .request_with_id("GET", "/v1/workspaces", Value::Null, Some("list-req"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["complete"], true);
+    assert_eq!(response["total"], 1);
+    assert!(response["items"][0]["node_ip"].is_null());
+    assert!(response["items"][0]["uid"].is_null());
+    fixture.lookup_fault.fail.store(false, Ordering::SeqCst);
+
+    for (request_id, expected) in [("delete-req", true), ("retry-req", false)] {
+        let (status, response) = fixture
+            .request_with_id(
+                "DELETE",
+                "/v1/workspaces/alice",
+                Value::Null,
+                Some(request_id),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["deleted"], expected);
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", "long-error-req".parse().unwrap());
+    let response = fixture
+        .api
+        .clone()
+        .execute("lookup", None, &headers, |_, _| {
+            Err(ApiError::home(format!("{}hidden-tail", "界".repeat(256))))
+        })
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains("hidden-tail"));
+
+    drop(logging);
+    let logs = std::fs::read_to_string(log_path).unwrap();
+    let records: Vec<Value> = logs
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let messages = |id: &str, level: &str| {
+        records
+            .iter()
+            .filter(|record| record["request_id"] == id && record["level"] == level)
+            .map(|record| record["msg"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(!logs.contains("client-value-sentinel"), "{logs}");
+    assert_eq!(
+        messages("parse-req", "WARN"),
+        ["Workspace create failed (HTTP 400): invalid_request: invalid JSON body"]
+    );
+    let warn = messages("list-req", "WARN");
+    assert_eq!(warn.len(), 1, "{logs}");
+    for part in ["home_info", "entry", "meta_unavailable", "complete=true"] {
+        assert!(warn[0].contains(part), "{warn:?}");
+    }
+    assert_eq!(
+        messages("list-req", "DEBG"),
+        ["Workspace list succeeded (HTTP 200)"]
+    );
+    assert_eq!(
+        messages("delete-req", "INFO"),
+        [format!(
+            "Workspace delete for owner alice completed (deleted=true, epoch={})",
+            reservation.epoch
+        )]
+    );
+    assert_eq!(
+        messages("retry-req", "INFO"),
+        ["Workspace delete for owner alice completed (deleted=false)"]
+    );
+    let warning = messages("long-error-req", "WARN");
+    assert_eq!(warning.len(), 1, "{logs}");
+    assert!(warning[0].len() <= 600, "{warning:?}");
+    assert!(!warning[0].contains("hidden-tail"), "{warning:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -784,13 +931,46 @@ async fn expired_request_does_not_start_an_outlet_probe() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_request_id_uses_valid_header_or_generates_uuid() {
+    let fixture = Fixture::new().await;
+    for header in [
+        Some("platform-req-1".to_owned()),
+        None,
+        Some(String::new()),
+        Some("invalid id".into()),
+        Some("a".repeat(129)),
+    ] {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = &header {
+            headers.insert("x-request-id", value.parse().unwrap());
+        }
+        let response = fixture
+            .api
+            .clone()
+            .execute("lookup", None, &headers, move |_, request_id| {
+                if header.as_deref() == Some("platform-req-1") {
+                    assert_eq!(request_id, "platform-req-1");
+                } else {
+                    assert_eq!(
+                        uuid::Uuid::parse_str(request_id).unwrap().get_version_num(),
+                        4
+                    );
+                }
+                Ok((StatusCode::OK, Value::Null))
+            })
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn workspace_timeout_returns_unavailable() {
     let fixture = Fixture::new().await;
     let (send, receive) = std::sync::mpsc::channel::<()>();
     let response = fixture
         .api
         .clone()
-        .execute("lookup", move |_| {
+        .execute("lookup", None, &HeaderMap::new(), move |_, _| {
             receive.recv().map_err(ApiError::home)?;
             Ok((StatusCode::OK, Value::Null))
         })
@@ -1393,8 +1573,12 @@ async fn remote_delete_retries_cleanup_and_meta_without_directory_lookup() {
     // Remote attributes come from a control RPC, so the Home admits no peer grant.
     let api = fixture.api.clone();
     let (status, record) = bridge::spawn_blocking(move || {
-        api.lookup("remote-retry".into(), Instant::now() + api.timeout())
-            .unwrap()
+        api.lookup(
+            "remote-retry".into(),
+            Instant::now() + api.timeout(),
+            "lookup",
+        )
+        .unwrap()
     })
     .await
     .unwrap();
@@ -1415,6 +1599,7 @@ async fn remote_delete_retries_cleanup_and_meta_without_directory_lookup() {
                     false,
                     None,
                     Instant::now() + api.timeout(),
+                    "delete",
                 )
             })
             .await
@@ -1500,6 +1685,7 @@ async fn remote_delete_retries_cleanup_and_meta_without_directory_lookup() {
             true,
             None,
             Instant::now() + api.timeout(),
+            "force-delete",
         )
     })
     .await
