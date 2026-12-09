@@ -87,3 +87,11 @@ CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 - 受信业务入口只暴露共享会话业务路径。专用 Run Ingress 可用 `ADX_RUN_SERVICE_ONLY=true` 禁用原生直连、CONNECT、SSH 和管理路由。运营者使用独立的私有管理入口。通过网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
 - 最终用户的 Session 访问授权由受信业务入口处理，Harness 按会话隔离请求上下文、工作区与业务凭据。转发可以携带 Harness 所需的业务 Authorization。
 - 可在 Activator 配置 `service_metrics.url` 指向私有 HTTPS Prometheus 查询端。必要时设置 `ca_file` 和 `token_env`。adxlet 抓取端需要提供 `/metrics/environments` 和三个 Environment 明细指标。缺少新鲜 CPU 或内存证据时，完整的缩容窗口无法形成。
+
+### Redis 连续性中断与回退
+
+观测到 Redis 可能丢写时，先关闭受影响的业务入口。停止使用该 Redis 的 Activator，冻结新准入与容量操作，并保留原有运行代次及请求身份。使用持久化存储并保留恢复前后的 Redis 持久化证据。共享同一 Redis 的部署应按使用范围安排停写窗口。
+
+恢复后，检查 Coordinator 的发现租约和节点注册，再在受限的私有入口启动兼容当前状态的组件。同一请求沿原 `X-Request-Id` 查询收据，按原 Environment ID 和 runtime ID 核对会话映射及运行状态。Redis 回档后的缺失记录须结合持久化证据、旧运行代次隔离和业务对账判断。保持业务入口关闭，直到写入连续性确认或遗留结果完成对账。
+
+使用当前版本的管理入口发起别名退役，按原操作 ID 查询进度。退役操作完成、物理占用归零且 Platform 确认原成员已清退后，可以回退到不理解共享池记录的版本。仍有 `suspect` 收据或未确认删除的成员时，保留当前组件处理后续核对。
