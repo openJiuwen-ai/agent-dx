@@ -292,6 +292,56 @@ class CoreHelmChartTests(unittest.TestCase):
         file_config = json.loads(ingress_cm["data"]["environment-files.json"])
         self.assertEqual(file_config, {"port": 50090, "token_env": "ADX_EXECD_HTTP_TOKEN"})
 
+    def test_control_rolling_upgrade_wiring_uses_per_pod_addressing_and_http_probes(self):
+        docs = _render_core("standalone")
+        index = _by_kind_name(docs)
+
+        coord_deploy = index[("Deployment", "coordinator")]
+        coord_container = coord_deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"containerPort": 17091, "protocol": "TCP"}, coord_container["ports"])
+        self.assertEqual(
+            coord_container["livenessProbe"]["httpGet"],
+            {"path": "/healthz", "port": 17091, "scheme": "HTTP"},
+        )
+        self.assertEqual(
+            coord_container["readinessProbe"]["httpGet"],
+            {"path": "/readyz", "port": 17091, "scheme": "HTTP"},
+        )
+        self.assertEqual(
+            coord_container["startupProbe"]["httpGet"],
+            {"path": "/healthz", "port": 17091, "scheme": "HTTP"},
+        )
+        # A throttled primary misses the lease deadline and flips ownership
+        # without any Kubernetes-visible signal; the limit must leave headroom,
+        # and requests are the only CPU floor under node contention, so the
+        # lease holder keeps renewing on a busy node.
+        self.assertEqual(coord_container["resources"]["requests"]["cpu"], "500m")
+        self.assertEqual(coord_container["resources"]["limits"]["cpu"], "2")
+        # The replacement pod becomes primary before the old one exits.
+        self.assertEqual(
+            coord_deploy["spec"]["strategy"]["rollingUpdate"],
+            {"maxSurge": 1, "maxUnavailable": 0},
+        )
+
+        coord_cm = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
+        )
+        coord_cfg = json.loads(coord_cm["data"]["deployment.yaml"])["services"][0]["config"]
+        self.assertEqual(coord_cfg["advertised_address"], "auto")
+        self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
+
+        ingress_deploy = index[("Deployment", "ingress")]
+        self.assertEqual(
+            ingress_deploy["spec"]["strategy"]["rollingUpdate"],
+            {"maxSurge": 1, "maxUnavailable": 0},
+        )
+        ingress_container = ingress_deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"containerPort": 18080, "protocol": "TCP"}, ingress_container["ports"])
+
+        # Clients follow the per-Pod advertise key from discovery; the static
+        # Service address must not leak back into any rendered configuration.
+        self.assertNotIn("https://coordinator:17000", yaml.safe_dump_all(docs))
+
     def test_core_embedded_mode_merges_logical_ingress_into_apiserver(self):
         docs = _render_core("embedded")
         index = _by_kind_name(docs)
