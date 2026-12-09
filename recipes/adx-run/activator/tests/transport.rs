@@ -291,7 +291,9 @@ async fn apiserver_contract_preserves_identity_tenant_credentials_and_idempotenc
             assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
             assert_eq!(query.len(), 1);
             assert_eq!(query["instance_id"], "adx-id");
-            Json(serde_json::json!([{"id":"adx-id", "status":"running"}]))
+            Json(serde_json::json!([{
+                "id":"adx-id", "tenant_id":"tenant", "status":"running", "runtime_id":"adx-id-7"
+            }]))
         }))
         .route("/api/environment/v1/environments/adx-id", delete(|headers: HeaderMap| async move {
             assert!(headers["x-request-id"].to_str().unwrap().starts_with("activator-delete-"));
@@ -324,7 +326,9 @@ async fn apiserver_contract_preserves_identity_tenant_credentials_and_idempotenc
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], calls[1]);
     }
-    assert!(client.get("tenant", "adx-id").await.unwrap().unwrap().ready);
+    let observed = client.get("tenant", "adx-id").await.unwrap().unwrap();
+    assert!(observed.ready);
+    assert_eq!(observed.runtime_id.as_deref(), Some("adx-id-7"));
     assert_eq!(
         client.delete("tenant", "adx-id").await.unwrap().phase,
         EnvironmentPhase::Deleted
