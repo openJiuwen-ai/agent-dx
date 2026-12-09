@@ -668,6 +668,12 @@ impl Jiuwenbox {
         }
         // Match the YuanRong executors: creation env belongs to backend policy,
         // while the create API env stays absent from SandboxRef / sandbox ls.
+        // The backend policy is persisted as {sandbox_id}_sandbox_policy.yaml
+        // and its environment becomes bwrap --setenv arguments visible in the
+        // host process list, so control credentials reach execd through the
+        // exec request (daemon IPC env) only and never enter the policy.
+        const CONTROL_CREDENTIAL_ENV_KEYS: [&str; 2] =
+            ["ADX_RUNTIME_CONTROL_TOKEN", "JIUWENSWARM_ADX_API_TOKEN"];
         let environment = if spec.runtime_class == "conch" {
             &mut backend_policy["conch"]["env"]
         } else {
@@ -683,6 +689,7 @@ impl Jiuwenbox {
                 request
                     .envs
                     .iter()
+                    .filter(|(key, _)| !CONTROL_CREDENTIAL_ENV_KEYS.contains(&key.as_str()))
                     .map(|(key, value)| (key.clone(), json!(value))),
             );
         let mut body = json!({"sandbox_id":sandbox_id(id),"sandbox_runtime":if spec.runtime_class=="conch"{"conch"}else{"bwrap"},"policy_mode":"append","policy":backend_policy});

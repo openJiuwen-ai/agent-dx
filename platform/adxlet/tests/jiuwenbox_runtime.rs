@@ -423,6 +423,76 @@ async fn supervisor_runtime_logs_use_creation_stdio_paths() {
 }
 
 #[tokio::test]
+async fn control_credentials_stay_out_of_the_persisted_policy() {
+    // The backend policy is persisted as {sandbox_id}_sandbox_policy.yaml and
+    // its environment section becomes bwrap --setenv arguments visible in the
+    // host process list, so control credentials must reach execd only through
+    // the exec request (daemon IPC env), never through the policy.
+    for class in ["supervisor", "conch"] {
+        let fixture = Fixture::new();
+        let launch = LaunchConfig {
+            env: [
+                (
+                    "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+                    "http://127.0.0.1:19503".into(),
+                ),
+                (
+                    "ADX_RUNTIME_CONTROL_SECRET".into(),
+                    "node-secret-0123456789abcdef0123456789".into(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let driver = Jiuwenbox::with_host(fixture.config.clone(), launch, fixture.host.clone())
+            .await
+            .unwrap();
+        let mut environment = spec(class);
+        environment
+            .env
+            .insert("JIUWENSWARM_ADX_API_TOKEN".into(), "platform-secret".into());
+        driver
+            .start_with_deadline(
+                &environment,
+                "tenant-agent-1",
+                1,
+                &[],
+                Instant::now() + CREATE_BUDGET,
+            )
+            .await
+            .unwrap();
+        let calls = fixture.backend.calls.lock().unwrap();
+        let create = &calls
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes")
+            .unwrap()
+            .2;
+        let exec = &calls
+            .iter()
+            .find(|(_, p, _)| p.ends_with("/exec_background"))
+            .unwrap()
+            .2;
+        let policy_environment = if class == "conch" {
+            &create["policy"]["conch"]["env"]
+        } else {
+            &create["policy"]["environment"]
+        };
+        assert!(policy_environment
+            .get("ADX_RUNTIME_CONTROL_TOKEN")
+            .is_none());
+        assert!(policy_environment
+            .get("JIUWENSWARM_ADX_API_TOKEN")
+            .is_none());
+        assert!(policy_environment["ADX_ENVIRONMENT_ID"].is_string());
+        assert!(exec["env"]["ADX_RUNTIME_CONTROL_TOKEN"].is_string());
+        assert_eq!(
+            exec["env"]["JIUWENSWARM_ADX_API_TOKEN"],
+            json!("platform-secret")
+        );
+    }
+}
+
+#[tokio::test]
 async fn inherited_workload_overrides_reach_execd_for_both_jiuwenbox_runtimes() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
