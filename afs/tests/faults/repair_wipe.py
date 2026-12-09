@@ -5,9 +5,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
-from urllib.request import urlopen
 
 
 LOGGER = logging.getLogger(__name__)
@@ -30,15 +31,25 @@ def ready_nodes(chunk, response):
     return nodes
 
 
+def replica_health(chunk):
+    url = f"{os.environ['META_HTTP_URL']}/v1/dfs/chunks/{chunk}/replication"
+    # The fault harness routes curl to Meta's network namespace.
+    curl = shutil.which("curl")
+    if curl is None:
+        raise FileNotFoundError("fault harness curl is unavailable")
+    command = [curl, "-fsS", "--max-time", "3", url]
+    result = subprocess.run(command, check=True, capture_output=True, timeout=4)
+    return json.loads(result.stdout)
+
+
 def verify_copies(root, chunks):
     if not chunks:
         raise ValueError("no baseline chunks")
+    expected_nodes = {os.environ["NODE_A_ID"], os.environ["NODE_B_ID"]}
     for chunk, expected in chunks.items():
-        url = f"http://127.0.0.1:7401/v1/dfs/chunks/{chunk}/replication"
-        with urlopen(url, timeout=3) as stream:
-            response = json.load(stream)
+        response = replica_health(chunk)
         nodes = ready_nodes(chunk, response)
-        if nodes != {"node-a", "node-b"}:
+        if nodes != expected_nodes:
             raise ValueError(f"{chunk}: health={response.get('health')} available durable nodes={sorted(nodes)}")
         path = root / "node-b/state/dfs/chunks" / chunk
         if digest(path.read_bytes()) != expected:
@@ -51,7 +62,7 @@ def wait_for_copies(root, chunks):
         try:
             verify_copies(root, chunks)
             break
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             if time.monotonic() - started >= 300:
                 raise TimeoutError(f"replicas did not converge: {error}") from error
             time.sleep(2)

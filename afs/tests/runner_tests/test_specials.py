@@ -4,6 +4,7 @@ from pathlib import Path
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import time
@@ -26,7 +27,8 @@ class WipedReplicaTests(unittest.TestCase):
             record = {"role": role, "state": "Ready", "location": {"Node": {"node_id": node}}}
             return {"available": True, "record": record}
 
-        copies = [copy("node-a"), copy("node-b")]
+        nodes = {"NODE_A_ID": "node-198-18-0-20", "NODE_B_ID": "node-198-18-0-30"}
+        copies = [copy(node) for node in nodes.values()]
         response = {"chunk_id": "expected", "health": "Satisfied", "copies": copies}
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -36,13 +38,13 @@ class WipedReplicaTests(unittest.TestCase):
             chunks = {"expected": repair_wipe.digest(b"original")}
 
             def verify(reply):
-                with patch.object(repair_wipe, "urlopen", return_value=io.BytesIO(json.dumps(reply).encode())):
+                with patch.dict(os.environ, nodes), patch.object(repair_wipe, "replica_health", return_value=reply):
                     repair_wipe.verify_copies(root, chunks)
 
             verify(response)
             for bad in ({}, dict(response, health=None), dict(response, chunk_id="other"),
                         dict(response, copies=copies[:1]),
-                        dict(response, copies=[copies[0], copy("node-b", "VerifiedCache")]),
+                        dict(response, copies=[copies[0], copy(nodes["NODE_B_ID"], "VerifiedCache")]),
                         dict(response, copies=[copies[0], dict(copies[1], available=False)])):
                 with self.subTest(bad=bad), self.assertRaises((ValueError, KeyError)):
                     verify(bad)
