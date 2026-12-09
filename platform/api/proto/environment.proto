@@ -242,10 +242,18 @@ message ConfirmRuntimeDeletionRequest {
   string environment_id = 1;
   string runtime_id = 2;
   CallerContext caller = 3;
+  RuntimeDeletionAction action = 4;
+}
+enum RuntimeDeletionAction {
+  RUNTIME_DELETION_ACTION_QUERY = 0;
+  RUNTIME_DELETION_ACTION_RETAIN = 1;
+  RUNTIME_DELETION_ACTION_RELEASE = 2;
 }
 message ConfirmRuntimeDeletionResponse {
   // Only an owner-published deletion receipt for this exact runtime confirms deletion.
   bool confirmed = 1;
+  // Legacy Coordinators only query. They do not acknowledge retain or release.
+  bool mutation_applied = 2;
 }
 
 message GetEnvironmentResponse {

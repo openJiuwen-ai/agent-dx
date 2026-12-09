@@ -22,6 +22,11 @@ pub struct ServiceMember {
     pub creation_started: bool,
     #[serde(default)]
     pub old_runtime_terminated: bool,
+    /// The original runtime stopped, though its Environment can still exist.
+    #[serde(default)]
+    pub runtime_teardown_confirmed: bool,
+    #[serde(default)]
+    pub runtime_deletion_retained: bool,
     #[serde(default)]
     pub drain_started_unix_ms: Option<u64>,
     pub phase: ServiceMemberPhase,
@@ -38,6 +43,39 @@ pub enum ServiceMemberPhase {
     Unknown,
     Failed,
     Deleting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeFailureEvidence {
+    Unconfirmed,
+    RuntimeStopped,
+    EnvironmentDeleted,
+}
+
+impl ServiceMember {
+    pub fn old_runtime_stopped(&self) -> bool {
+        self.runtime_teardown_confirmed || self.old_runtime_terminated
+    }
+}
+
+/// Keeps the cleanup identity after another Activator has removed a pool member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeDeletionRetention {
+    pub tenant: String,
+    pub template: String,
+    pub alias: String,
+    pub binding_id: String,
+    pub environment_id: String,
+    pub runtime_id: String,
+}
+
+impl RuntimeDeletionRetention {
+    fn key(&self) -> Result<Key> {
+        Key::new(
+            "service-runtime-retention",
+            &[&self.tenant, &self.template, &self.alias, &self.binding_id],
+        )
+    }
 }
 
 pub(crate) fn member_key(tenant: &str, template: &str, alias: &str, id: &str) -> Result<Key> {
@@ -69,6 +107,102 @@ struct MemberOwner {
 }
 
 impl AgentState {
+    /// Write the cleanup identity before requesting retention from Platform.
+    pub async fn track_service_runtime_deletion(
+        &self,
+        saved: &ServiceMember,
+        runtime_id: &str,
+    ) -> Result<bool> {
+        let member_key = saved.key()?;
+        let Some(member_record) = self.store.get(&member_key).await? else {
+            return Ok(false);
+        };
+        let member: ServiceMember = member_record.decode()?;
+        if member.generation != saved.generation
+            || member.phase == ServiceMemberPhase::Deleting
+            || member.runtime_id.as_deref() != Some(runtime_id)
+            || member.old_runtime_stopped()
+        {
+            return Ok(false);
+        }
+        let proof = RuntimeDeletionRetention {
+            tenant: member.binding.tenant,
+            template: member.binding.template,
+            alias: member.alias,
+            binding_id: member.binding.binding_id,
+            environment_id: member.environment_id,
+            runtime_id: runtime_id.to_owned(),
+        };
+        let key = proof.key()?;
+        if let Some(record) = self.store.get(&key).await? {
+            return Ok(record.decode::<RuntimeDeletionRetention>()? == proof);
+        }
+        self.store
+            .commit(&Transaction::new(
+                vec![
+                    check(&member_key, &member_record),
+                    Check {
+                        key: key.clone(),
+                        expected: None,
+                    },
+                ],
+                vec![put(&key, &proof)?],
+            )?)
+            .await
+    }
+
+    pub async fn service_runtime_retentions(
+        &self,
+        alias: &AliasConfig,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, RuntimeDeletionRetention)>> {
+        self.store
+            .page(
+                &Index::service_runtime_retentions(&alias.tenant, &alias.template, &alias.alias),
+                after,
+                limit,
+            )
+            .await?
+            .into_iter()
+            .map(|(cursor, record)| Ok((cursor, record.decode()?)))
+            .collect()
+    }
+
+    pub async fn service_runtime_retention_releasable(
+        &self,
+        proof: &RuntimeDeletionRetention,
+    ) -> Result<bool> {
+        let key = member_key(
+            &proof.tenant,
+            &proof.template,
+            &proof.alias,
+            &proof.binding_id,
+        )?;
+        Ok(self.store.get(&key).await?.is_none())
+    }
+
+    pub async fn finish_service_runtime_retention(
+        &self,
+        proof: &RuntimeDeletionRetention,
+    ) -> Result<()> {
+        let key = proof.key()?;
+        let Some(record) = self.store.get(&key).await? else {
+            return Ok(());
+        };
+        if record.decode::<RuntimeDeletionRetention>()? != *proof {
+            return Err(Error::Conflict("runtime retention identity changed".into()));
+        }
+        self.store
+            .commit(&Transaction::with_deletes(
+                vec![check(&key, &record)],
+                vec![],
+                vec![key],
+            )?)
+            .await?;
+        Ok(())
+    }
+
     pub async fn service_pools(
         &self,
         after: Option<&str>,
@@ -177,16 +311,18 @@ impl AgentState {
             if member.generation != saved.generation
                 || member.phase != saved.phase
                 || member.runtime_id != saved.runtime_id
-                || (member.old_runtime_terminated && route_ready)
+                || (member.old_runtime_stopped() && route_ready)
                 || (member.phase == phase
                     && member.runtime_id.as_deref() == runtime_id
-                    && member.route_ready == route_ready)
+                    && member.route_ready == route_ready
+                    && (!route_ready || member.runtime_deletion_retained))
             {
                 return Ok(());
             }
             member.phase = phase;
             member.route_ready = route_ready;
             member.runtime_id = runtime_id.map(str::to_owned);
+            member.runtime_deletion_retained |= route_ready;
             if self
                 .store
                 .commit(&Transaction::new(
@@ -439,6 +575,8 @@ impl AgentState {
             route_ready: false,
             creation_started: false,
             old_runtime_terminated: false,
+            runtime_teardown_confirmed: false,
+            runtime_deletion_retained: false,
             drain_started_unix_ms: None,
             phase: ServiceMemberPhase::Starting,
             running_requests: 0,

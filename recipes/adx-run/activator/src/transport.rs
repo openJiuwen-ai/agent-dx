@@ -23,6 +23,60 @@ pub struct HttpEnvironment {
     platform_egress: Option<PlatformEgress>,
 }
 impl HttpEnvironment {
+    async fn runtime_deletion_request(
+        &self,
+        method: Method,
+        tenant: &str,
+        id: &str,
+        runtime_id: &str,
+    ) -> Result<bool, EnvironmentError> {
+        validate_identity(tenant)?;
+        validate_identity(id)?;
+        validate_identity(runtime_id)?;
+        let invalid = || EnvironmentError::Invalid("invalid API Server URL".into());
+        let mut url = self.base.join(ENVIRONMENT_PATH).map_err(|_| invalid())?;
+        url.path_segments_mut()
+            .map_err(|_| invalid())?
+            .extend([id, "runtime-deletion"]);
+        url.query_pairs_mut().append_pair("runtime_id", runtime_id);
+        let unavailable =
+            || EnvironmentError::Unavailable("runtime deletion proof unavailable".into());
+        let read = method == Method::GET;
+        let request = self.client.request(method, url);
+        let request = if read {
+            self.apply_auth(request, tenant, unavailable)?.0
+        } else {
+            self.delegated_request(
+                request,
+                tenant,
+                self.service_token.as_deref().ok_or_else(unavailable)?,
+            )?
+        };
+        let mut response = request.send().await.map_err(|_| unavailable())?;
+        if !read {
+            return if response.status() == StatusCode::NO_CONTENT {
+                Ok(false)
+            } else {
+                Err(unavailable())
+            };
+        }
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            if chunk.len() > limits::HTTP_JSON_BYTES.saturating_sub(body.len()) {
+                return Err(unavailable());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value: Value = serde_json::from_slice(&body).map_err(|_| unavailable())?;
+        value["confirmed"].as_bool().ok_or_else(unavailable)
+    }
+
     /// An empty map omits credentials. Configured keys must be scoped to their tenant.
     pub fn new(
         base: &str,
@@ -100,15 +154,8 @@ impl HttpEnvironment {
             };
             Ok((req, false))
         } else if let Some(service_token) = &self.service_token {
-            let encoded_tenant = adx_core::encode_delegated_tenant_header(tenant)
-                .map_err(|_| EnvironmentError::Invalid("invalid Environment identity".into()))?;
             Ok((
-                request
-                    .header(
-                        "x-adx-agent-authorization",
-                        format!("Bearer {service_token}"),
-                    )
-                    .header("x-adx-tenant", encoded_tenant),
+                self.delegated_request(request, tenant, service_token)?,
                 true,
             ))
         } else if self.api_keys.is_empty() {
@@ -116,6 +163,22 @@ impl HttpEnvironment {
         } else {
             Err(missing())
         }
+    }
+
+    fn delegated_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        tenant: &str,
+        service_token: &str,
+    ) -> Result<reqwest::RequestBuilder, EnvironmentError> {
+        let encoded_tenant = adx_core::encode_delegated_tenant_header(tenant)
+            .map_err(|_| EnvironmentError::Invalid("invalid Environment identity".into()))?;
+        Ok(request
+            .header(
+                "x-adx-agent-authorization",
+                format!("Bearer {service_token}"),
+            )
+            .header("x-adx-tenant", encoded_tenant))
     }
 
     async fn snapshot_metadata(&self, tenant: &str, id: &str) -> Result<Value, EnvironmentError> {
@@ -737,34 +800,28 @@ impl Environment for HttpEnvironment {
         id: &str,
         runtime_id: &str,
     ) -> Result<bool, EnvironmentError> {
-        validate_identity(tenant)?;
-        validate_identity(id)?;
-        validate_identity(runtime_id)?;
-        let invalid = || EnvironmentError::Invalid("invalid API Server URL".into());
-        let mut url = self.base.join(ENVIRONMENT_PATH).map_err(|_| invalid())?;
-        url.path_segments_mut()
-            .map_err(|_| invalid())?
-            .extend([id, "runtime-deletion"]);
-        url.query_pairs_mut().append_pair("runtime_id", runtime_id);
-        let unavailable =
-            || EnvironmentError::Unavailable("runtime deletion proof unavailable".into());
-        let (request, _) = self.apply_auth(self.client.get(url), tenant, unavailable)?;
-        let mut response = request.send().await.map_err(|_| unavailable())?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        if !response.status().is_success() {
-            return Err(unavailable());
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
-            if chunk.len() > limits::HTTP_JSON_BYTES.saturating_sub(body.len()) {
-                return Err(unavailable());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let value: Value = serde_json::from_slice(&body).map_err(|_| unavailable())?;
-        value["confirmed"].as_bool().ok_or_else(unavailable)
+        self.runtime_deletion_request(Method::GET, tenant, id, runtime_id)
+            .await
+    }
+    async fn retain_runtime_deletion(
+        &self,
+        tenant: &str,
+        id: &str,
+        runtime_id: &str,
+    ) -> Result<(), EnvironmentError> {
+        self.runtime_deletion_request(Method::PUT, tenant, id, runtime_id)
+            .await?;
+        Ok(())
+    }
+    async fn release_runtime_deletion(
+        &self,
+        tenant: &str,
+        id: &str,
+        runtime_id: &str,
+    ) -> Result<(), EnvironmentError> {
+        self.runtime_deletion_request(Method::DELETE, tenant, id, runtime_id)
+            .await?;
+        Ok(())
     }
     async fn delete(
         &self,

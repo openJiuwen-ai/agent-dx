@@ -2,8 +2,8 @@
 use crate::{
     service_pool::member_key,
     state::{check, put},
-    AgentState, Check, Error, Index, Key, PoolIntent, Record, Result, ServiceMember,
-    ServiceMemberPhase, Transaction,
+    AgentState, Check, Error, Index, Key, PoolIntent, Record, Result, RuntimeFailureEvidence,
+    ServiceMember, ServiceMemberPhase, Transaction,
 };
 use adx_agent_core::{
     limits,
@@ -406,7 +406,7 @@ impl AgentState {
     pub async fn mark_service_runtime_failed(
         &self,
         saved: &ServiceMember,
-        termination_confirmed: bool,
+        evidence: RuntimeFailureEvidence,
     ) -> Result<()> {
         let key = member_key(
             &saved.binding.tenant,
@@ -423,13 +423,17 @@ impl AgentState {
         }
         if member.phase == ServiceMemberPhase::Ready
             || member.route_ready
-            || (termination_confirmed && !member.old_runtime_terminated)
+            || (evidence == RuntimeFailureEvidence::RuntimeStopped && !member.old_runtime_stopped())
+            || (evidence == RuntimeFailureEvidence::EnvironmentDeleted
+                && !member.old_runtime_terminated)
         {
             if member.phase == ServiceMemberPhase::Ready {
                 member.phase = ServiceMemberPhase::Unknown;
             }
             member.route_ready = false;
-            member.old_runtime_terminated |= termination_confirmed;
+            // Older Activators use this field to skip deleting the Environment.
+            member.old_runtime_terminated |= evidence == RuntimeFailureEvidence::EnvironmentDeleted;
+            member.runtime_teardown_confirmed |= evidence == RuntimeFailureEvidence::RuntimeStopped;
             if !self
                 .store
                 .commit(&Transaction::new(
@@ -549,7 +553,7 @@ impl AgentState {
             return Ok(());
         };
         let mut receipt: Receipt = record.decode()?;
-        if member.old_runtime_terminated
+        if member.old_runtime_stopped()
             && receipt.mapping.binding_generation == member.generation
             && Some(&receipt.mapping.runtime_id) == member.runtime_id.as_ref()
         {

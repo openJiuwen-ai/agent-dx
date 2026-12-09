@@ -5,7 +5,8 @@ use adx_agent_core::{
     Protocol, TemplateDraft,
 };
 use adx_agent_store::{
-    AgentState, MemoryRepository, RedisRepository, Repository, ServiceMemberPhase,
+    AgentState, MemoryRepository, RedisRepository, Repository, RuntimeFailureEvidence,
+    ServiceMemberPhase,
 };
 use serde_json::json;
 use std::sync::{
@@ -577,7 +578,9 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         .await
         .unwrap()
         .unwrap();
-    a.mark_service_runtime_failed(&old, false).await.unwrap();
+    a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::Unconfirmed)
+        .await
+        .unwrap();
     assert_eq!(
         a.session(&one.scope).await.unwrap().unwrap().phase,
         SessionPhase::RecoveryRequired
@@ -645,7 +648,9 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     a.observe_service_member(&replacement, ServiceMemberPhase::Ready, Some("runtime2"))
         .await
         .unwrap();
-    a.mark_service_runtime_failed(&old, true).await.unwrap();
+    a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::RuntimeStopped)
+        .await
+        .unwrap();
     let rebuild = PoolCommand {
         scope: scope.clone(),
         operation_id: "rebuild".into(),

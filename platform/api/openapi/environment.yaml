@@ -539,12 +539,13 @@ paths:
       operationId: confirmRuntimeDeletion
       summary: Confirm deletion of a specific Environment runtime
       description: |
-        True means the owning worker durably committed deletion of the exact
-        runtime for the authenticated tenant and released its resources.
-        Deletion receipts are retained for 600 seconds. A missing, expired,
-        older-format, or nonmatching receipt returns false, meaning deletion
-        could not be confirmed. The normal instance lookup still hides deleted
-        Environments.
+        True means the owning worker confirmed physical teardown of the exact
+        runtime for the authenticated tenant. This includes teardown during a
+        runtime replacement that keeps the same Environment ID. Opt-in
+        confirmation is durable until released. A worker's untracked
+        Environment deletion receipt is queryable for 600 seconds.
+        False means exact teardown could not be confirmed. The normal instance
+        lookup still hides deleted Environments.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - name: runtime_id
@@ -566,6 +567,38 @@ paths:
                   confirmed: {type: boolean}
         "4XX":
           $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
+    put:
+      tags: [Environments]
+      operationId: retainRuntimeDeletion
+      summary: Retain eventual teardown proof for a running runtime
+      description: Requires authenticated Activator delegation for the Environment tenant.
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentId"
+        - name: runtime_id
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+      responses:
+        "204":
+          description: Retention registered. Repeating the call preserves the existing entry.
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      tags: [Environments]
+      operationId: releaseRuntimeDeletion
+      summary: Release teardown proof retention after the consumer has settled the runtime
+      description: Requires authenticated Activator delegation for the Environment tenant.
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentId"
+        - name: runtime_id
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+      responses:
+        "204":
+          description: Retention released, including when there was no registered retention.
         default:
           $ref: "#/components/responses/Error"
   /api/environment/v1/environments/{environmentId}/stop:

@@ -20,6 +20,7 @@ use std::{
 struct Platform {
     records: Mutex<BTreeMap<String, EnvironmentObservation>>,
     deleted: Mutex<BTreeMap<String, EnvironmentObservation>>,
+    released: Mutex<Vec<String>>,
     attempts: Mutex<Vec<String>>,
     lose_reply: AtomicBool,
     lose_delete_reply: AtomicBool,
@@ -73,6 +74,16 @@ impl Environment for Platform {
         }))
     }
 
+    async fn release_runtime_deletion(
+        &self,
+        _: &str,
+        _: &str,
+        runtime_id: &str,
+    ) -> Result<(), EnvironmentError> {
+        self.released.lock().unwrap().push(runtime_id.to_owned());
+        Ok(())
+    }
+
     async fn delete(
         &self,
         tenant: &str,
@@ -98,6 +109,20 @@ impl Environment for Platform {
 
 #[tokio::test]
 async fn retire_settles_original_suspect_receipt_only_after_exact_runtime_deletion() {
+    retire_after_runtime_stops(false, false).await;
+}
+
+#[tokio::test]
+async fn retire_settles_original_suspect_receipt_after_in_place_runtime_replacement() {
+    retire_after_runtime_stops(true, false).await;
+}
+
+#[tokio::test]
+async fn an_older_activator_can_finish_retirement_without_leaking_the_runtime_proof() {
+    retire_after_runtime_stops(false, true).await;
+}
+
+async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     use adx_agent_core::{
         activator::{AliasRequest, ServiceSelector},
         service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
@@ -214,6 +239,16 @@ async fn retire_settles_original_suspect_receipt_only_after_exact_runtime_deleti
 
     record.phase = EnvironmentPhase::Deleted;
     record.runtime_id = Some("different-runtime".into());
+    if replaced {
+        platform.records.lock().unwrap().insert(
+            id.clone(),
+            EnvironmentObservation {
+                phase: EnvironmentPhase::Running,
+                ready: true,
+                ..record.clone()
+            },
+        );
+    }
     platform
         .deleted
         .lock()
@@ -238,17 +273,27 @@ async fn retire_settles_original_suspect_receipt_only_after_exact_runtime_deleti
         1
     );
 
-    record.runtime_id = runtime_id;
+    record.runtime_id = runtime_id.clone();
     platform.deleted.lock().unwrap().insert(id.clone(), record);
     service.reconcile_service_pools(&routes).await.unwrap();
-    assert!(
-        state
-            .service_member_by_binding(&member.binding)
+    let stopped = state
+        .service_member_by_binding(&member.binding)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stopped.runtime_teardown_confirmed);
+    assert!(!stopped.old_runtime_terminated);
+    if legacy {
+        // The previous Activator could settle and remove the member without
+        // releasing the proof it read from Platform.
+        state.sweep_service_activity(&stopped).await.unwrap();
+        assert!(state
+            .begin_service_member_delete(&stopped)
             .await
             .unwrap()
-            .unwrap()
-            .old_runtime_terminated
-    );
+            .is_some());
+        state.finish_service_member_delete(&stopped).await.unwrap();
+    }
     service.reconcile_service_pools(&routes).await.unwrap();
     let settled = state
         .query_service_pool(&receipt_query)
@@ -279,7 +324,24 @@ async fn retire_settles_original_suspect_receipt_only_after_exact_runtime_deleti
         .unwrap();
     assert_eq!(operation["operation"]["status"], "complete");
     assert_eq!(operation["operation"]["revision"], retire.revision);
-    assert!(platform.deletions.lock().unwrap().is_empty());
+    if legacy {
+        assert!(platform.deletions.lock().unwrap().is_empty());
+    } else {
+        assert_eq!(
+            platform.deletions.lock().unwrap().as_slice(),
+            std::slice::from_ref(id)
+        );
+    }
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert_eq!(
+        platform.released.lock().unwrap().as_slice(),
+        std::slice::from_ref(&runtime_id.unwrap())
+    );
+    assert!(state
+        .service_runtime_retentions(&update.config, None, 10)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[derive(Default)]

@@ -20,6 +20,7 @@ mod node_retirement;
 mod observability;
 use observability::CounterUpdate;
 mod recovery;
+mod runtime_deletion;
 pub use observability::{
     BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
 };
@@ -1526,7 +1527,13 @@ impl Session {
         id: &str,
         runtime_id: &str,
     ) -> Result<bool> {
-        Ok(self
+        if self
+            .has_retained_runtime_deletion(tenant, id, runtime_id)
+            .await?
+        {
+            return Ok(true);
+        }
+        let confirmed = self
             .store
             .deleted_receipt(id)
             .await?
@@ -1535,7 +1542,14 @@ impl Session {
                     && receipt.runtime_deletion.is_some_and(|deleted| {
                         deleted.tenant_id == tenant && deleted.runtime_id == runtime_id
                     })
-            }))
+            });
+        if confirmed {
+            // Preserve the proof for a tracked runtime if an older Coordinator
+            // committed its deletion during a rolling upgrade.
+            self.confirm_retained_runtime_deletions(tenant, id, [runtime_id])
+                .await?;
+        }
+        Ok(confirmed)
     }
 
     pub(crate) async fn get_node(&self, id: &str) -> Result<StoredNode> {
@@ -2690,6 +2704,19 @@ impl Session {
                 } else {
                     counters.prepare_retirement(&self.store).await?;
                 }
+                // The owning worker reported physical teardown. Preserve this
+                // exact proof before removing the authoritative record.
+                if !session.is_empty() && !result.resources_held {
+                    self.confirm_retained_runtime_deletions(
+                        &result.spec.tenant_id,
+                        &result.spec.id,
+                        stopped
+                            .iter()
+                            .map(String::as_str)
+                            .chain([result.runtime.id.as_str()]),
+                    )
+                    .await?;
+                }
                 self.store
                     .retire_environment_with_cleanup(
                         (
@@ -2708,6 +2735,14 @@ impl Session {
                     )
                     .await
             } else {
+                if !stopped.is_empty() {
+                    self.confirm_retained_runtime_deletions(
+                        &result.spec.tenant_id,
+                        &result.spec.id,
+                        stopped.iter().map(String::as_str),
+                    )
+                    .await?;
+                }
                 self.assignment_cas_checked_with_cleanup(
                     &header,
                     Some(environment_value),

@@ -347,7 +347,7 @@ impl AgentState {
                             ..
                         } if session.phase == SessionPhase::RecoveryRequired
                             && session.in_flight == 0
-                            && member.old_runtime_terminated
+                            && member.old_runtime_stopped()
                             && !pool.control.retiring =>
                         {
                             let version =

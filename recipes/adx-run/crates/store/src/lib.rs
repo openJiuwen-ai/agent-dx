@@ -17,7 +17,9 @@ mod service_admin;
 mod service_pool;
 mod service_scale;
 mod session;
-pub use service_pool::{ServiceMember, ServiceMemberPhase};
+pub use service_pool::{
+    RuntimeDeletionRetention, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase,
+};
 #[cfg(feature = "test-memory")]
 mod memory;
 mod prewarm;
@@ -78,6 +80,12 @@ impl Index {
             adx_agent_core::encode_key(&[tenant, template, alias])
         ))
     }
+    pub(crate) fn service_runtime_retentions(tenant: &str, template: &str, alias: &str) -> Self {
+        Self(format!(
+            "service-runtime-retentions:{}",
+            adx_agent_core::encode_key(&[tenant, template, alias])
+        ))
+    }
     pub fn all_bindings() -> Self {
         Self("all-bindings".into())
     }
@@ -100,6 +108,7 @@ impl Key {
                 | "service-member"
                 | "service-member-binding"
                 | "service-member-environment"
+                | "service-runtime-retention"
                 | "service-pressure"
                 | "service-session"
                 | "service-active-session"
@@ -134,6 +143,9 @@ impl Key {
         }
         if let ("service-member", [tenant, template, alias, _]) = (kind, parts) {
             indexes.push(Index::service_members(tenant, template, alias));
+        }
+        if let ("service-runtime-retention", [tenant, template, alias, _]) = (kind, parts) {
+            indexes.push(Index::service_runtime_retentions(tenant, template, alias));
         }
         if kind == "binding" {
             indexes.push(Index::all_bindings());

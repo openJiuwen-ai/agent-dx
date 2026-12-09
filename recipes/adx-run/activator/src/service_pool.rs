@@ -2,7 +2,8 @@
 pub mod metrics;
 pub mod route_probe;
 use super::*;
-use adx_agent_store::{PoolIntent, ServiceMember, ServiceMemberPhase};
+use adx_agent_store::{PoolIntent, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase};
+use std::collections::HashSet;
 
 const BATCH_SIZE: usize = 32;
 
@@ -149,6 +150,48 @@ impl Activator {
                 }
             }
             if !more {
+                return self
+                    .release_retired_runtime_retentions(pool, &members)
+                    .await;
+            }
+        }
+    }
+
+    async fn release_retired_runtime_retentions(
+        &self,
+        pool: &PoolIntent,
+        live: &[ServiceMember],
+    ) -> Result<()> {
+        let live: HashSet<_> = live
+            .iter()
+            .map(|member| member.binding.binding_id.as_str())
+            .collect();
+        let mut cursor = None;
+        loop {
+            let page = self
+                .state
+                .service_runtime_retentions(&pool.config, cursor.as_deref(), BATCH_SIZE)
+                .await?;
+            let more = page.len() == BATCH_SIZE;
+            for (key, proof) in page {
+                cursor = Some(key);
+                if !live.contains(proof.binding_id.as_str())
+                    && self
+                        .state
+                        .service_runtime_retention_releasable(&proof)
+                        .await?
+                {
+                    self.environment
+                        .release_runtime_deletion(
+                            &proof.tenant,
+                            &proof.environment_id,
+                            &proof.runtime_id,
+                        )
+                        .await?;
+                    self.state.finish_service_runtime_retention(&proof).await?;
+                }
+            }
+            if !more {
                 return Ok(());
             }
         }
@@ -179,7 +222,7 @@ impl Activator {
         else {
             return Ok(false);
         };
-        if creation_started && !member.old_runtime_terminated {
+        if creation_started {
             match self
                 .environment
                 .delete(&binding.scope.tenant, &member.environment_id)
@@ -193,7 +236,9 @@ impl Activator {
                         ));
                     }
                 }
-                Err(EnvironmentError::NotFound) if self.confirm_member_deletion(member).await? => {}
+                Err(EnvironmentError::NotFound)
+                    if member.old_runtime_stopped()
+                        || self.confirm_member_deletion(member).await? => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -289,12 +334,27 @@ impl Activator {
                         .is_some_and(|runtime| Some(runtime) != member.runtime_id.as_ref()))
                 {
                     self.state
-                        .mark_service_runtime_failed(
-                            member,
-                            observed.phase == EnvironmentPhase::Deleted
-                                && member.runtime_id == observed.runtime_id,
-                        )
+                        .mark_service_runtime_failed(member, RuntimeFailureEvidence::Unconfirmed)
                         .await?;
+                    if observed.phase == EnvironmentPhase::Deleted
+                        && member.runtime_id == observed.runtime_id
+                    {
+                        self.state
+                            .mark_service_runtime_failed(
+                                member,
+                                RuntimeFailureEvidence::EnvironmentDeleted,
+                            )
+                            .await?;
+                    } else if !member.old_runtime_stopped()
+                        && self.confirm_member_deletion(member).await?
+                    {
+                        self.state
+                            .mark_service_runtime_failed(
+                                member,
+                                RuntimeFailureEvidence::RuntimeStopped,
+                            )
+                            .await?;
+                    }
                     if let Some(current) = self
                         .state
                         .service_member_by_binding(&member.binding)
@@ -321,6 +381,34 @@ impl Activator {
             }
             None => (ServiceMemberPhase::Unknown, member.runtime_id.clone()),
         };
+        if phase == ServiceMemberPhase::Ready && !member.runtime_deletion_retained {
+            let runtime = runtime_id.as_deref().ok_or_else(|| {
+                Error::Conflict("routable service member lost its runtime ID".into())
+            })?;
+            // Persist this identity before the Platform can retain anything for
+            // it, so a concurrent retirement knows which retention to release.
+            if member.runtime_id.is_none() {
+                self.state
+                    .observe_service_member_route(
+                        member,
+                        unavailable_phase(member),
+                        Some(runtime),
+                        false,
+                    )
+                    .await?;
+                return Ok(());
+            }
+            if !self
+                .state
+                .track_service_runtime_deletion(member, runtime)
+                .await?
+            {
+                return Ok(());
+            }
+            self.environment
+                .retain_runtime_deletion(&member.binding.tenant, &member.environment_id, runtime)
+                .await?;
+        }
         self.state
             .observe_service_member_route(
                 member,
@@ -333,9 +421,10 @@ impl Activator {
                 phase == ServiceMemberPhase::Ready,
             )
             .await?;
-        if missing && !member.old_runtime_terminated && self.confirm_member_deletion(member).await?
-        {
-            self.state.mark_service_runtime_failed(member, true).await?;
+        if missing && !member.old_runtime_stopped() && self.confirm_member_deletion(member).await? {
+            self.state
+                .mark_service_runtime_failed(member, RuntimeFailureEvidence::RuntimeStopped)
+                .await?;
         }
         Ok(())
     }

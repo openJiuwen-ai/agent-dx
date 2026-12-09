@@ -324,6 +324,23 @@ pub trait Environment: Send + Sync {
     ) -> Result<bool, EnvironmentError> {
         Ok(false)
     }
+    /// Retain confirmation of this running runtime until its consumer releases it.
+    async fn retain_runtime_deletion(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _runtime_id: &str,
+    ) -> Result<(), EnvironmentError> {
+        Ok(())
+    }
+    async fn release_runtime_deletion(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _runtime_id: &str,
+    ) -> Result<(), EnvironmentError> {
+        Ok(())
+    }
     /// Deleted is returned only with backend confirmation/fencing; absence alone may race a late create.
     /// Explicit NotFound permits binding cleanup; authentication and transport failures must
     /// use other errors so they cannot be mistaken for an absent environment.

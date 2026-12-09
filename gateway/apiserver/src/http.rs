@@ -259,6 +259,10 @@ impl Api {
                 .unwrap_or("")
                 .trim()
         };
+        let delegated_agent = self.clients.config.unauthenticated_tenant.is_none()
+            && !e2b_route
+            && api_key.is_empty()
+            && header(&request, "x-adx-agent-authorization").is_some();
         let caller = if let Some(caller) = if self.clients.config.unauthenticated_tenant.is_none()
             && !e2b_route
             && !crate::e2b::keys::route(request.uri().path())
@@ -309,7 +313,7 @@ impl Api {
             // frame; both protocols share this listener on default stacks.
             return Box::pin(crate::e2b::http::handle(self.clone(), request, caller)).await;
         }
-        Box::pin(self.handle_native(request, caller, request_id, rejection)).await
+        Box::pin(self.handle_native(request, caller, request_id, rejection, delegated_agent)).await
     }
 
     async fn handle_native(
@@ -318,6 +322,7 @@ impl Api {
         caller: pb::CallerContext,
         request_id: String,
         mut rejection: crate::metrics::Rejection<'_>,
+        delegated_agent: bool,
     ) -> Response<Body> {
         let path = match percent_encoding::percent_decode_str(request.uri().path()).decode_utf8() {
             Ok(path) => path.trim_end_matches('/').to_string(),
@@ -756,24 +761,44 @@ impl Api {
         let rest = path
             .strip_prefix("/api/environment/v1/environments/")
             .or_else(|| path.strip_prefix("/api/environment/"));
-        if method == "GET" {
+        let runtime_deletion_action = match method.as_str() {
+            "GET" => Some(pb::RuntimeDeletionAction::Query),
+            "PUT" => Some(pb::RuntimeDeletionAction::Retain),
+            "DELETE" => Some(pb::RuntimeDeletionAction::Release),
+            _ => None,
+        };
+        if let Some(action) = runtime_deletion_action {
             if let Some(id) = path
                 .strip_prefix("/api/environment/v1/environments/")
                 .and_then(|rest| rest.strip_suffix("/runtime-deletion"))
                 .filter(|id| !id.contains('/'))
             {
+                if action != pb::RuntimeDeletionAction::Query && !delegated_agent {
+                    return error_response(
+                        Status::permission_denied(
+                            "Activator delegation required for runtime deletion retention",
+                        ),
+                        &request_id,
+                        None,
+                        Some(id),
+                        true,
+                    );
+                }
                 let result = match query.get("runtime_id") {
                     Some(runtime_id) => {
                         Box::pin(
                             self.clients
-                                .confirm_runtime_deletion(id, runtime_id, &caller),
+                                .confirm_runtime_deletion(id, runtime_id, &caller, action),
                         )
                         .await
                     }
                     None => Err(Status::invalid_argument("runtime_id required")),
                 };
                 let mut reply = match result {
-                    Ok(confirmed) => plain(200, json!({ "confirmed": confirmed })),
+                    Ok(confirmed) if action == pb::RuntimeDeletionAction::Query => {
+                        plain(200, json!({ "confirmed": confirmed }))
+                    }
+                    Ok(_) => plain(204, Value::Null),
                     Err(error) => error_response(error, &request_id, None, Some(id), false),
                 };
                 reply.headers_mut().insert(

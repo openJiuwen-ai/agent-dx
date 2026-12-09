@@ -3037,13 +3037,47 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         "Environment and runtime IDs required",
                     ));
                 }
+                let action = pb::RuntimeDeletionAction::try_from(r.action)
+                    .map_err(|_| Status::invalid_argument("invalid runtime deletion action"))?;
                 let session = self.0.state.lock().await.session.clone();
-                let confirmed = session
-                    .confirm_runtime_deletion(&caller.tenant_id, &r.environment_id, &r.runtime_id)
-                    .await
-                    .map_err(status)?;
+                let confirmed = match action {
+                    pb::RuntimeDeletionAction::Query => session
+                        .confirm_runtime_deletion(
+                            &caller.tenant_id,
+                            &r.environment_id,
+                            &r.runtime_id,
+                        )
+                        .await
+                        .map_err(status)?,
+                    pb::RuntimeDeletionAction::Retain => {
+                        let _guard = self
+                            .create_guard(format!("publication:{}", r.environment_id))
+                            .await;
+                        session
+                            .retain_runtime_deletion(
+                                &caller.tenant_id,
+                                &r.environment_id,
+                                &r.runtime_id,
+                            )
+                            .await
+                            .map_err(status)?;
+                        false
+                    }
+                    pb::RuntimeDeletionAction::Release => {
+                        session
+                            .release_runtime_deletion(
+                                &caller.tenant_id,
+                                &r.environment_id,
+                                &r.runtime_id,
+                            )
+                            .await
+                            .map_err(status)?;
+                        false
+                    }
+                };
                 Ok(Response::new(pb::ConfirmRuntimeDeletionResponse {
                     confirmed,
+                    mutation_applied: action != pb::RuntimeDeletionAction::Query,
                 }))
             })
             .await
