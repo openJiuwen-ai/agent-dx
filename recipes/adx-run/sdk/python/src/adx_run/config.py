@@ -1,0 +1,155 @@
+"""Connection settings aligned with the ``adx`` CLI environment variables.
+
+Resolution order mirrors the CLI: environment variables, then the explicit
+JSON config file (``ADX_CONFIG``), then defaults. Credentials never appear in
+``repr`` output or error text.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+
+import httpx
+
+from .errors import ConfigError
+
+DEFAULT_ENDPOINT = "https://localhost:8443"
+DEFAULT_TIMEOUT_SECONDS = 60.0
+CONNECT_TIMEOUT_SECONDS = 3.0
+
+_ENV_ENDPOINT = "ADX_SERVER_ADDRESS"
+_ENV_TOKEN = "ADX_TOKEN"
+_ENV_CA_CERT = "ADX_CA_CERT"
+_ENV_TIMEOUT_SECONDS = "ADX_TIMEOUT_SECONDS"
+_ENV_ALLOW_HTTP = "ADX_ALLOW_HTTP"
+_ENV_CONFIG = "ADX_CONFIG"
+
+#: The config file carries connection fields only; unknown keys fail closed.
+CONFIG_FILE_FIELDS = frozenset({"endpoint", "token_file", "ca", "timeout_seconds", "allow_http"})
+
+
+@dataclass
+class ConnectionConfig:
+    """Validated connection settings for one adx-run-ingress endpoint."""
+
+    endpoint: str
+    token: str = ""
+    ca: str | None = None
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
+    allow_http: bool = False
+
+    def __post_init__(self) -> None:
+        self._validate()
+
+    def _validate(self) -> None:
+        split = urlsplit(self.endpoint)
+        scheme_allowed = split.scheme == "https" or (self.allow_http and split.scheme == "http")
+        url_shape_ok = (
+            not split.username
+            and not split.password
+            and split.path in ("", "/")
+            and not split.query
+            and not split.fragment
+        )
+        if not scheme_allowed or not split.hostname or not url_shape_ok:
+            raise ConfigError(
+                "endpoint must be an HTTPS origin; plaintext HTTP requires explicit allow_http"
+            )
+        if any(ord(character) < 32 or ord(character) == 127 for character in self.token):
+            raise ConfigError("credentials must not contain control characters")
+        if self.timeout_seconds <= 0:
+            raise ConfigError("request timeout must be positive")
+
+    def __repr__(self) -> str:
+        token = "[redacted]" if self.token else ""
+        return (
+            f"ConnectionConfig(endpoint={self.endpoint!r}, token={token!r}, ca={self.ca!r}, "
+            f"timeout_seconds={self.timeout_seconds!r}, allow_http={self.allow_http!r})"
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        env: Mapping[str, str] | None = None,
+        *,
+        config_file: str | Path | None = None,
+    ) -> "ConnectionConfig":
+        """Build a configuration from the environment, the config file and defaults."""
+        source = os.environ if env is None else env
+        file_data = _read_config_file(config_file or source.get(_ENV_CONFIG))
+        endpoint = source.get(_ENV_ENDPOINT) or file_data.get("endpoint") or DEFAULT_ENDPOINT
+        token = source.get(_ENV_TOKEN) or _read_token_file(file_data.get("token_file"))
+        timeout_seconds = _resolve_timeout(source.get(_ENV_TIMEOUT_SECONDS), file_data.get("timeout_seconds"))
+        allow_http = _resolve_allow_http(source.get(_ENV_ALLOW_HTTP), file_data.get("allow_http"))
+        ca = source.get(_ENV_CA_CERT) or file_data.get("ca")
+        return cls(
+            endpoint=endpoint,
+            token=token,
+            ca=ca,
+            timeout_seconds=timeout_seconds,
+            allow_http=allow_http,
+        )
+
+    def build_client(self, transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
+        """One async client for the whole SDK lifetime: no redirects, direct connections."""
+        return httpx.AsyncClient(
+            base_url=self.endpoint,
+            verify=self.ca or True,
+            timeout=httpx.Timeout(self.timeout_seconds, connect=min(CONNECT_TIMEOUT_SECONDS, self.timeout_seconds)),
+            follow_redirects=False,
+            trust_env=False,
+            transport=transport,
+        )
+
+
+def _read_config_file(path: str | Path | None) -> dict[str, Any]:
+    if path is None:
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ConfigError(f"invalid CLI JSON configuration: {error}") from error
+    if not isinstance(data, dict):
+        raise ConfigError("invalid CLI JSON configuration: expected an object")
+    unknown = sorted(set(data) - CONFIG_FILE_FIELDS)
+    if unknown:
+        raise ConfigError(f"configuration has unknown field(s): {', '.join(unknown)}")
+    return data
+
+
+def _read_token_file(path: str | Path | None) -> str:
+    if path is None:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8").rstrip("\r\n")
+    except OSError as error:
+        raise ConfigError(f"cannot read token file: {error}") from error
+
+
+def _resolve_timeout(env_value: str | None, file_value: Any) -> float:
+    raw = env_value if env_value is not None else file_value
+    if raw is None:
+        return DEFAULT_TIMEOUT_SECONDS
+    try:
+        timeout = float(raw)
+    except (TypeError, ValueError) as error:
+        raise ConfigError(f"invalid {_ENV_TIMEOUT_SECONDS}: {raw!r}") from error
+    if timeout <= 0:
+        raise ConfigError("request timeout must be positive")
+    return timeout
+
+
+def _resolve_allow_http(env_value: str | None, file_value: Any) -> bool:
+    raw = env_value if env_value is not None else file_value
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and raw.lower() in ("true", "false"):
+        return raw.lower() == "true"
+    raise ConfigError(f"invalid {_ENV_ALLOW_HTTP}: {raw!r}")
