@@ -62,7 +62,7 @@ struct CatalogServer {
 }
 
 impl CatalogServer {
-    async fn start(delay_ms: u64) -> (Self, CoordinatorStateSink) {
+    async fn start(delay_ms: u64, rpc_timeout: Duration) -> (Self, CoordinatorStateSink) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let service = DelayedCatalog {
@@ -81,13 +81,9 @@ impl CatalogServer {
             .connect()
             .await
             .unwrap();
-        let sink = CoordinatorStateSink::new(
-            channel,
-            Principal::Node("node".into()),
-            Duration::from_millis(10),
-        )
-        .unwrap()
-        .with_session("node-session".into());
+        let sink = CoordinatorStateSink::new(channel, Principal::Node("node".into()), rpc_timeout)
+            .unwrap()
+            .with_session("node-session".into());
         (Self { service, task }, sink)
     }
 }
@@ -100,7 +96,9 @@ impl Drop for CatalogServer {
 
 #[tokio::test]
 async fn publication_uses_remaining_snapshot_budget_instead_of_general_rpc_timeout() {
-    let (server, sink) = CatalogServer::start(100).await;
+    // The catalog lookup shares this timeout. Keep it below the catalog delay,
+    // so a publication cut short by it still fails, yet above CI jitter.
+    let (server, sink) = CatalogServer::start(100, Duration::from_millis(50)).await;
     let (_temp, backend, node, spec, assignment) = fixture();
     let node = node.with_snapshot_catalog(Arc::new(sink)).unwrap();
     let handle = node.environment(spec, assignment).unwrap();
@@ -130,7 +128,9 @@ async fn publication_uses_remaining_snapshot_budget_instead_of_general_rpc_timeo
 
 #[tokio::test]
 async fn publication_still_stops_at_snapshot_deadline_and_retains_same_capture() {
-    let (server, sink) = CatalogServer::start(1500).await;
+    // Only the snapshot deadline may end the publication here, so the shared
+    // RPC timeout stays far beyond it and cannot fail the catalog lookup.
+    let (server, sink) = CatalogServer::start(1500, Duration::from_secs(5)).await;
     let (_temp, backend, node, spec, assignment) = fixture();
     let node = node.with_snapshot_catalog(Arc::new(sink)).unwrap();
     let handle = node.environment(spec, assignment).unwrap();
@@ -143,8 +143,12 @@ async fn publication_still_stops_at_snapshot_deadline_and_retains_same_capture()
         timeout_seconds: 1,
     };
     let began = tokio::time::Instant::now();
-    assert!(handle.snapshot(request.clone()).await.is_err());
-    assert!(began.elapsed() >= Duration::from_millis(500));
+    let first = handle.snapshot(request.clone()).await;
+    assert!(first.is_err());
+    assert!(
+        began.elapsed() >= Duration::from_millis(500),
+        "snapshot gave up before its deadline: {first:?}"
+    );
     assert!(began.elapsed() < Duration::from_secs(2));
     assert_eq!(server.service.publications.load(Ordering::SeqCst), 1);
     assert_eq!(
