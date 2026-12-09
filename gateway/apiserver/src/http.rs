@@ -756,6 +756,33 @@ impl Api {
         let rest = path
             .strip_prefix("/api/environment/v1/environments/")
             .or_else(|| path.strip_prefix("/api/environment/"));
+        if method == "GET" {
+            if let Some(id) = path
+                .strip_prefix("/api/environment/v1/environments/")
+                .and_then(|rest| rest.strip_suffix("/runtime-deletion"))
+                .filter(|id| !id.contains('/'))
+            {
+                let result = match query.get("runtime_id") {
+                    Some(runtime_id) => {
+                        Box::pin(
+                            self.clients
+                                .confirm_runtime_deletion(id, runtime_id, &caller),
+                        )
+                        .await
+                    }
+                    None => Err(Status::invalid_argument("runtime_id required")),
+                };
+                let mut reply = match result {
+                    Ok(confirmed) => plain(200, json!({ "confirmed": confirmed })),
+                    Err(error) => error_response(error, &request_id, None, Some(id), false),
+                };
+                reply.headers_mut().insert(
+                    hyper::header::CACHE_CONTROL,
+                    hyper::header::HeaderValue::from_static("no-store"),
+                );
+                return reply;
+            }
+        }
         if let Some(rest) = rest {
             let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
             let kind = match (method.as_str(), action) {

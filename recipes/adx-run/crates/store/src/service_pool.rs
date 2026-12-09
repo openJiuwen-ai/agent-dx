@@ -177,6 +177,7 @@ impl AgentState {
             if member.generation != saved.generation
                 || member.phase != saved.phase
                 || member.runtime_id != saved.runtime_id
+                || (member.old_runtime_terminated && route_ready)
                 || (member.phase == phase
                     && member.runtime_id.as_deref() == runtime_id
                     && member.route_ready == route_ready)

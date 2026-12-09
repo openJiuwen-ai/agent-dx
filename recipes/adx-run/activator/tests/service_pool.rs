@@ -19,6 +19,7 @@ use std::{
 #[derive(Default)]
 struct Platform {
     records: Mutex<BTreeMap<String, EnvironmentObservation>>,
+    deleted: Mutex<BTreeMap<String, EnvironmentObservation>>,
     attempts: Mutex<Vec<String>>,
     lose_reply: AtomicBool,
     lose_delete_reply: AtomicBool,
@@ -61,6 +62,17 @@ impl Environment for Platform {
         Ok(self.records.lock().unwrap().get(id).cloned())
     }
 
+    async fn confirm_runtime_deletion(
+        &self,
+        tenant: &str,
+        id: &str,
+        runtime_id: &str,
+    ) -> Result<bool, EnvironmentError> {
+        Ok(self.deleted.lock().unwrap().get(id).is_some_and(|record| {
+            record.tenant == tenant && record.runtime_id.as_deref() == Some(runtime_id)
+        }))
+    }
+
     async fn delete(
         &self,
         tenant: &str,
@@ -82,6 +94,192 @@ impl Environment for Platform {
             message: None,
         })
     }
+}
+
+#[tokio::test]
+async fn retire_settles_original_suspect_receipt_only_after_exact_runtime_deletion() {
+    use adx_agent_core::{
+        activator::{AliasRequest, ServiceSelector},
+        service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
+        session::{Admission, AdmissionRequest, ReceiptUpdate, ReceiptUpdateKind, SessionScope},
+        Protocol,
+    };
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let platform = Arc::new(Platform::default());
+    let service = Activator::new(state.clone(), platform.clone());
+    let routes = Routes::default();
+    let draft: TemplateDraft = serde_json::from_value(json!({
+        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "shared_service":true, "service":[{"protocol":"http","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    let update = alias("prod", 1);
+    service.update_alias(&update).await.unwrap();
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let member = state
+        .service_members(&update.config, None, 10)
+        .await
+        .unwrap()
+        .remove(0)
+        .1;
+    let id = &member.environment_id;
+    let mut record = {
+        let mut records = platform.records.lock().unwrap();
+        let record = records.get_mut(id).unwrap();
+        record.ready = true;
+        record.clone()
+    };
+    let runtime_id = record.runtime_id.clone();
+    routes
+        .0
+        .lock()
+        .unwrap()
+        .insert(id.clone(), runtime_id.clone().unwrap());
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let request = AdmissionRequest {
+        scope: SessionScope {
+            tenant: "tenant".into(),
+            template: "chat".into(),
+            alias: "prod".into(),
+            session: "one".into(),
+        },
+        request_id: "request".into(),
+        owner: "fixture".into(),
+        service: ServiceSelector {
+            protocol: Protocol::Http,
+            port: None,
+        },
+        ttl_seconds: Some(0),
+        metadata_digest: None,
+    };
+    let deadline = adx_agent_core::unix_time_millis() + 20_000;
+    let Admission::Reserved(receipt) = state.try_admit_service(&request, deadline).await.unwrap()
+    else {
+        panic!("expected reservation")
+    };
+    for kind in [ReceiptUpdateKind::Forwarding, ReceiptUpdateKind::Suspect] {
+        state
+            .transition_receipt(
+                &ReceiptUpdate {
+                    request: request.clone(),
+                    admission_id: receipt.admission_id.clone(),
+                    kind,
+                },
+                deadline,
+            )
+            .await
+            .unwrap();
+    }
+    let scope = AliasRequest {
+        tenant: "tenant".into(),
+        template: "chat".into(),
+        alias: "prod".into(),
+    };
+    let pool = state
+        .service_pool("tenant", "chat", "prod")
+        .await
+        .unwrap()
+        .unwrap();
+    let retire = state
+        .command_service_pool(&PoolCommand {
+            scope: scope.clone(),
+            operation_id: "retire".into(),
+            expected_revision: pool.scale_revision,
+            action: PoolAction::Retire,
+        })
+        .await
+        .unwrap();
+    let receipt_query = PoolQuery {
+        scope: scope.clone(),
+        query: PoolQueryKind::Receipt {
+            session_id: "one".into(),
+            request_id: "request".into(),
+        },
+    };
+
+    routes.0.lock().unwrap().remove(id);
+    platform.records.lock().unwrap().remove(id);
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert!(
+        !state
+            .service_member_by_binding(&member.binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .old_runtime_terminated
+    );
+
+    record.phase = EnvironmentPhase::Deleted;
+    record.runtime_id = Some("different-runtime".into());
+    platform
+        .deleted
+        .lock()
+        .unwrap()
+        .insert(id.clone(), record.clone());
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert_eq!(
+        state
+            .query_service_pool(&receipt_query)
+            .await
+            .unwrap()
+            .unwrap()["phase"],
+        "suspect"
+    );
+    assert_eq!(
+        state
+            .session(&request.scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .in_flight,
+        1
+    );
+
+    record.runtime_id = runtime_id;
+    platform.deleted.lock().unwrap().insert(id.clone(), record);
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert!(
+        state
+            .service_member_by_binding(&member.binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .old_runtime_terminated
+    );
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let settled = state
+        .query_service_pool(&receipt_query)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled["phase"], "completed");
+    assert_eq!(settled["admission_id"], receipt.admission_id);
+    assert_eq!(settled["mapping_revision"], receipt.mapping.revision);
+    assert_eq!(
+        state
+            .session(&request.scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .in_flight,
+        0
+    );
+    let operation = state
+        .query_service_pool(&PoolQuery {
+            scope,
+            query: PoolQueryKind::Operation {
+                operation_id: retire.operation_id,
+            },
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(operation["operation"]["status"], "complete");
+    assert_eq!(operation["operation"]["revision"], retire.revision);
+    assert!(platform.deletions.lock().unwrap().is_empty());
 }
 
 #[derive(Default)]

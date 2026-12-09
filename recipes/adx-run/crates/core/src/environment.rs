@@ -315,6 +315,15 @@ pub trait Environment: Send + Sync {
         tenant: &str,
         id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError>;
+    /// Confirms a deletion committed for this exact runtime. False means no proof is available.
+    async fn confirm_runtime_deletion(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _runtime_id: &str,
+    ) -> Result<bool, EnvironmentError> {
+        Ok(false)
+    }
     /// Deleted is returned only with backend confirmation/fencing; absence alone may race a late create.
     /// Explicit NotFound permits binding cleanup; authentication and transport failures must
     /// use other errors so they cannot be mistaken for an absent environment.

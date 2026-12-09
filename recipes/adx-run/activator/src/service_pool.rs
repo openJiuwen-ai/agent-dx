@@ -179,16 +179,22 @@ impl Activator {
         else {
             return Ok(false);
         };
-        if creation_started {
-            let outcome = self
+        if creation_started && !member.old_runtime_terminated {
+            match self
                 .environment
                 .delete(&binding.scope.tenant, &member.environment_id)
-                .await?;
-            Self::validate_observation(&binding, &binding.current, &outcome)?;
-            if outcome.phase != EnvironmentPhase::Deleted {
-                return Err(Error::OutcomeUnknown(
-                    "physical member deletion not confirmed".into(),
-                ));
+                .await
+            {
+                Ok(outcome) => {
+                    Self::validate_observation(&binding, &binding.current, &outcome)?;
+                    if outcome.phase != EnvironmentPhase::Deleted {
+                        return Err(Error::OutcomeUnknown(
+                            "physical member deletion not confirmed".into(),
+                        ));
+                    }
+                }
+                Err(EnvironmentError::NotFound) if self.confirm_member_deletion(member).await? => {}
+                Err(error) => return Err(error.into()),
             }
         }
         self.release_environment_associations(&binding, &binding.current)
@@ -257,6 +263,7 @@ impl Activator {
                 return Err(error);
             }
         };
+        let missing = observed.is_none();
         let (phase, runtime_id) = match observed {
             Some(observed) => {
                 if let Err(error) =
@@ -284,7 +291,8 @@ impl Activator {
                     self.state
                         .mark_service_runtime_failed(
                             member,
-                            observed.phase == EnvironmentPhase::Deleted,
+                            observed.phase == EnvironmentPhase::Deleted
+                                && member.runtime_id == observed.runtime_id,
                         )
                         .await?;
                     if let Some(current) = self
@@ -325,7 +333,21 @@ impl Activator {
                 phase == ServiceMemberPhase::Ready,
             )
             .await?;
+        if missing && !member.old_runtime_terminated && self.confirm_member_deletion(member).await?
+        {
+            self.state.mark_service_runtime_failed(member, true).await?;
+        }
         Ok(())
+    }
+
+    async fn confirm_member_deletion(&self, member: &ServiceMember) -> Result<bool> {
+        let Some(runtime_id) = &member.runtime_id else {
+            return Ok(false);
+        };
+        Ok(self
+            .environment
+            .confirm_runtime_deletion(&member.binding.tenant, &member.environment_id, runtime_id)
+            .await?)
     }
 
     async fn activate_service_member(

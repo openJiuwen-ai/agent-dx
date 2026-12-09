@@ -3010,6 +3010,44 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             })
             .await
     }
+    async fn confirm_runtime_deletion(
+        &self,
+        request: Request<pb::ConfirmRuntimeDeletionRequest>,
+    ) -> std::result::Result<Response<pb::ConfirmRuntimeDeletionResponse>, Status> {
+        let trace =
+            adx_observability::trace::Trace::rpc("coordinator.confirm_runtime_deletion", &request);
+        trace
+            .run_result(async {
+                let principal = self.0.peers.authenticate(&request)?;
+                if !matches!(principal, Principal::ApiServer | Principal::Node(_)) {
+                    return Err(Status::permission_denied("API Server peer required"));
+                }
+                let r = request.into_inner();
+                let caller = r
+                    .caller
+                    .ok_or_else(|| Status::unauthenticated("validated caller context required"))?;
+                if !adx_core::is_valid_tenant_id(&caller.tenant_id) {
+                    return Err(Status::unauthenticated("valid tenant context required"));
+                }
+                if r.environment_id.trim().is_empty()
+                    || r.runtime_id.trim().is_empty()
+                    || r.runtime_id.len() > adx_core::MAX_RUNTIME_ID_BYTES
+                {
+                    return Err(Status::invalid_argument(
+                        "Environment and runtime IDs required",
+                    ));
+                }
+                let session = self.0.state.lock().await.session.clone();
+                let confirmed = session
+                    .confirm_runtime_deletion(&caller.tenant_id, &r.environment_id, &r.runtime_id)
+                    .await
+                    .map_err(status)?;
+                Ok(Response::new(pb::ConfirmRuntimeDeletionResponse {
+                    confirmed,
+                }))
+            })
+            .await
+    }
     async fn commit_environment(
         &self,
         request: Request<pb::CommitEnvironmentRequest>,

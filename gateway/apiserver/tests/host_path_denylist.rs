@@ -393,6 +393,7 @@ coordinator_stub![
     inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     get_environment(GetEnvironmentRequest) -> GetEnvironmentResponse,
+    confirm_runtime_deletion(ConfirmRuntimeDeletionRequest) -> ConfirmRuntimeDeletionResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
     retire_dormant(RetireDormantRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,

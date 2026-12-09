@@ -65,6 +65,7 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     get_environment(GetEnvironmentRequest) -> GetEnvironmentResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
     retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    confirm_runtime_deletion(ConfirmRuntimeDeletionRequest) -> ConfirmRuntimeDeletionResponse,
     add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
     remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
     list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,

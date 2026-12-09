@@ -324,12 +324,21 @@ struct DeletedReceipt {
     result_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cleanup_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_deletion: Option<RuntimeDeletion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RuntimeDeletion {
+    tenant_id: String,
+    runtime_id: String,
 }
 
 impl DeletedReceipt {
     fn from_result(
         result: &EnvironmentRecord,
         cleanup: &[adx_core::CheckpointArtifact],
+        owner_confirmed: bool,
     ) -> Result<Self> {
         Ok(Self {
             environment_id: result.spec.id.clone(),
@@ -341,6 +350,12 @@ impl DeletedReceipt {
                     encode(&checkpoint_cleanup::normalized_artifacts(cleanup))?.as_bytes()
                 )
             )),
+            runtime_deletion: (owner_confirmed && !result.resources_held).then(|| {
+                RuntimeDeletion {
+                    tenant_id: result.spec.tenant_id.clone(),
+                    runtime_id: result.runtime.id.clone(),
+                }
+            }),
         })
     }
 
@@ -349,7 +364,7 @@ impl DeletedReceipt {
         result: &EnvironmentRecord,
         cleanup: &[adx_core::CheckpointArtifact],
     ) -> Result<bool> {
-        let expected = Self::from_result(result, cleanup)?;
+        let expected = Self::from_result(result, cleanup, false)?;
         Ok(self.environment_id == expected.environment_id
             && self.generation == expected.generation
             && self.result_digest == expected.result_digest
@@ -1502,6 +1517,25 @@ impl Session {
             decode(environment_value.as_deref().ok_or(Error::NotFound)?)?;
         record.validate()?;
         Ok(record)
+    }
+
+    /// A positive result is historical and remains valid if the Environment ID is reused.
+    pub(crate) async fn confirm_runtime_deletion(
+        &self,
+        tenant: &str,
+        id: &str,
+        runtime_id: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .store
+            .deleted_receipt(id)
+            .await?
+            .is_some_and(|receipt| {
+                receipt.environment_id == id
+                    && receipt.runtime_deletion.is_some_and(|deleted| {
+                        deleted.tenant_id == tenant && deleted.runtime_id == runtime_id
+                    })
+            }))
     }
 
     pub(crate) async fn get_node(&self, id: &str) -> Result<StoredNode> {
@@ -2663,7 +2697,11 @@ impl Session {
                             environment_value,
                         ),
                         &header,
-                        &DeletedReceipt::from_result(&result, cleanup_artifacts)?,
+                        &DeletedReceipt::from_result(
+                            &result,
+                            cleanup_artifacts,
+                            !session.is_empty(),
+                        )?,
                         &counters,
                         catalog.as_ref(),
                         cleanup,

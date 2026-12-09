@@ -33,6 +33,7 @@ service CoordinatorService {
   rpc InspectNode(InspectNodeRequest) returns (InspectNodeResponse);
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (EnvironmentResult);
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
+  rpc ConfirmRuntimeDeletion(ConfirmRuntimeDeletionRequest) returns (ConfirmRuntimeDeletionResponse);
   rpc EnsureRunning(EnsureRunningRequest) returns (GetEnvironmentResponse);
   // Retire a dormant Environment whose original execution ownership is invalidated.
   rpc RetireDormant(RetireDormantRequest) returns (EnvironmentResult);
@@ -236,6 +237,16 @@ message CreateEnvironmentRequest {
 }
 
 message GetEnvironmentRequest { string environment_id = 1; CallerContext caller = 2; }
+
+message ConfirmRuntimeDeletionRequest {
+  string environment_id = 1;
+  string runtime_id = 2;
+  CallerContext caller = 3;
+}
+message ConfirmRuntimeDeletionResponse {
+  // Only an owner-published deletion receipt for this exact runtime confirms deletion.
+  bool confirmed = 1;
+}
 
 message GetEnvironmentResponse {
   EnvironmentRecord record = 1;

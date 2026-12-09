@@ -1184,6 +1184,36 @@ mod tests {
             session.get(&deleted.spec.id).await,
             Err(Error::NotFound)
         ));
+        assert!(session
+            .confirm_runtime_deletion(
+                &deleted.spec.tenant_id,
+                &deleted.spec.id,
+                &deleted.runtime.id
+            )
+            .await
+            .unwrap());
+        for (tenant, id, runtime) in [
+            (
+                "other-tenant",
+                deleted.spec.id.as_str(),
+                deleted.runtime.id.as_str(),
+            ),
+            (
+                deleted.spec.tenant_id.as_str(),
+                "other-environment",
+                deleted.runtime.id.as_str(),
+            ),
+            (
+                deleted.spec.tenant_id.as_str(),
+                deleted.spec.id.as_str(),
+                "different-runtime",
+            ),
+        ] {
+            assert!(!session
+                .confirm_runtime_deletion(tenant, id, runtime)
+                .await
+                .unwrap());
+        }
         assert_eq!(session.business_counters().await.unwrap(), counters);
         // First DELETE and an identical retry must retire and account once.
         assert_eq!(

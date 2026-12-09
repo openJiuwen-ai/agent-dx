@@ -838,6 +838,26 @@ impl Clients {
         )
         .await
     }
+    pub async fn confirm_runtime_deletion(
+        &self,
+        id: &str,
+        runtime_id: &str,
+        caller: &pb::CallerContext,
+    ) -> Result<bool, Status> {
+        let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+            self.coordinator().await?,
+        );
+        self.rpc(
+            "apiserver.confirm_runtime_deletion",
+            client.confirm_runtime_deletion(trace::inject(pb::ConfirmRuntimeDeletionRequest {
+                environment_id: id.into(),
+                runtime_id: runtime_id.into(),
+                caller: Some(caller.clone()),
+            })),
+        )
+        .await
+        .map(|response| response.confirmed)
+    }
     pub async fn owner(
         &self,
         id: &str,

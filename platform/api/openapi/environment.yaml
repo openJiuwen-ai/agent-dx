@@ -533,6 +533,41 @@ paths:
           $ref: "#/components/responses/Error"
         default:
           $ref: "#/components/responses/Error"
+  /api/environment/v1/environments/{environmentId}/runtime-deletion:
+    get:
+      tags: [Environments]
+      operationId: confirmRuntimeDeletion
+      summary: Confirm deletion of a specific Environment runtime
+      description: |
+        True means the owning worker durably committed deletion of the exact
+        runtime for the authenticated tenant and released its resources.
+        Deletion receipts are retained for 600 seconds. A missing, expired,
+        older-format, or nonmatching receipt returns false, meaning deletion
+        could not be confirmed. The normal instance lookup still hides deleted
+        Environments.
+      parameters:
+        - $ref: "#/components/parameters/EnvironmentId"
+        - name: runtime_id
+          in: query
+          required: true
+          schema: {type: string, minLength: 1}
+      responses:
+        "200":
+          description: Deletion confirmation for the requested tenant and runtime.
+          headers:
+            Cache-Control:
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [confirmed]
+                properties:
+                  confirmed: {type: boolean}
+        "4XX":
+          $ref: "#/components/responses/Error"
+        default:
+          $ref: "#/components/responses/Error"
   /api/environment/v1/environments/{environmentId}/stop:
     post:
       tags: [Environments]

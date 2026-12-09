@@ -191,6 +191,12 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
     ) -> Result<Response<pb::GetEnvironmentResponse>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
+    async fn confirm_runtime_deletion(
+        &self,
+        _: Request<pb::ConfirmRuntimeDeletionRequest>,
+    ) -> Result<Response<pb::ConfirmRuntimeDeletionResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     async fn get_environment_control(
         &self,
         _: Request<pb::GetEnvironmentControlRequest>,

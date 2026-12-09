@@ -95,3 +95,5 @@ CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 恢复后，检查 Coordinator 的发现租约和节点注册，再在受限的私有入口启动兼容当前状态的组件。同一请求沿原 `X-Request-Id` 查询收据，按原 Environment ID 和 runtime ID 核对会话映射及运行状态。Redis 回档后的缺失记录须结合持久化证据、旧运行代次隔离和业务对账判断。保持业务入口关闭，直到写入连续性确认或遗留结果完成对账。
 
 使用当前版本的管理入口发起别名退役，按原操作 ID 查询进度。退役操作完成、物理占用归零且 Platform 确认原成员已清退后，可以回退到不理解共享池记录的版本。仍有 `suspect` 收据或未确认删除的成员时，保留当前组件处理后续核对。
+
+Platform 删除实例后，Activator 在普通实例查询缺失时按租户、Environment ID 和 runtime ID 核验原代次删除回执，确认后结算关联的请求收据。API Server、Coordinator 和 Activator 需要共同支持该查询。Platform 将删除回执保存 600 秒，建议在排查期间保持 Activator 对 Core API 的访问。回执缺失、过期或与原代次不符时，请求保留待确认状态。

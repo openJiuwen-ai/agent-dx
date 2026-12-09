@@ -731,6 +731,41 @@ impl Environment for HttpEnvironment {
             })?;
         environment_request::observed(tenant, id, &rows[0]).map(Some)
     }
+    async fn confirm_runtime_deletion(
+        &self,
+        tenant: &str,
+        id: &str,
+        runtime_id: &str,
+    ) -> Result<bool, EnvironmentError> {
+        validate_identity(tenant)?;
+        validate_identity(id)?;
+        validate_identity(runtime_id)?;
+        let invalid = || EnvironmentError::Invalid("invalid API Server URL".into());
+        let mut url = self.base.join(ENVIRONMENT_PATH).map_err(|_| invalid())?;
+        url.path_segments_mut()
+            .map_err(|_| invalid())?
+            .extend([id, "runtime-deletion"]);
+        url.query_pairs_mut().append_pair("runtime_id", runtime_id);
+        let unavailable =
+            || EnvironmentError::Unavailable("runtime deletion proof unavailable".into());
+        let (request, _) = self.apply_auth(self.client.get(url), tenant, unavailable)?;
+        let mut response = request.send().await.map_err(|_| unavailable())?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !response.status().is_success() {
+            return Err(unavailable());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+            if chunk.len() > limits::HTTP_JSON_BYTES.saturating_sub(body.len()) {
+                return Err(unavailable());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value: Value = serde_json::from_slice(&body).map_err(|_| unavailable())?;
+        value["confirmed"].as_bool().ok_or_else(unavailable)
+    }
     async fn delete(
         &self,
         tenant: &str,
