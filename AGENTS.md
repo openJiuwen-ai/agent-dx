@@ -1,5 +1,15 @@
 # Agent DX development
 
+## Development skills
+
+Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use the commands and test contracts in the checked-out branch.
+
+| Task | Skill |
+| --- | --- |
+| Find the source owner, request path, interface contract, or nearest test | [ADX source navigation](.agent/skill/adx-source-navigation/SKILL.md) |
+| Choose build, lint, or developer test commands for a change | [ADX build and test](.agent/skill/adx-build-test/SKILL.md) |
+| Validate OwnerFs or DFS with real mounts, multiple roles, or a release candidate | [AFS acceptance](.agent/skill/afs-acceptance/SKILL.md) |
+
 ## Boundaries
 
 - `recipes/adx-run/` owns the official optional Agent reference implementation (Template/AgentBinding APIs, stateless Activators, and `adx-run-ingress`). Platform lifecycle access goes through the Environment capability interface; user Harness traffic uses shared Gateway forwarding.
