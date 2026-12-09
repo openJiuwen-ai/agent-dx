@@ -61,3 +61,6 @@ credentials*.csv
 
 # Local multi-host validation scratch (scripts, logs, binaries)
 .validation/
+
+# Local design testing material is not versioned.
+/.agents/agent-docs/designs/testing/
