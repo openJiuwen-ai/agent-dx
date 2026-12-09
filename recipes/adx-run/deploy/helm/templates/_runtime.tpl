@@ -4,7 +4,13 @@
 {{- $activator := dict "listen" "0.0.0.0:8091" "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "environment_url" $v.core.apiserver_url "allow_plaintext_transport" true "environment_ca_file" "/secrets/ca.pem" "request_timeout_seconds" ($v.run.timeout_seconds | int) "registration" $registration -}}
 {{- $shared := $v.run.shared_pool -}}
 {{- if $shared.route_probe_url -}}
-{{- $_ := set $activator "service_route_probe" (dict "url" $shared.route_probe_url "ca_file" "/secrets/ca.pem") -}}
+{{- $plain := hasPrefix "http://" $shared.route_probe_url -}}
+{{- if and $plain (not $shared.route_probe_allow_plaintext) -}}
+{{- fail "HTTP shared-pool route probe requires run.shared_pool.route_probe_allow_plaintext=true" -}}
+{{- end -}}
+{{- $probe := dict "url" $shared.route_probe_url "allow_plaintext" $shared.route_probe_allow_plaintext -}}
+{{- if not $plain }}{{ $_ := set $probe "ca_file" "/secrets/ca.pem" }}{{ end -}}
+{{- $_ := set $activator "service_route_probe" $probe -}}
 {{- if $shared.prometheus_url -}}
 {{- $metrics := dict "url" $shared.prometheus_url -}}
 {{- if $shared.prometheus_token -}}{{- $_ := set $metrics "token_env" "ADX_RUN_PROMETHEUS_TOKEN" -}}{{- end -}}

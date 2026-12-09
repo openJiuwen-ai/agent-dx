@@ -20,6 +20,7 @@ run:
   timeout_seconds: 120
   shared_pool:
     route_probe_url: ''
+    route_probe_allow_plaintext: false
     secret: ''
     prometheus_url: ''
     prometheus_token: false

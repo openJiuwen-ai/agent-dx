@@ -65,7 +65,8 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "route_probe_url": {"type": "string", "pattern": "^$|^https://"},
+            "route_probe_url": {"type": "string", "pattern": "^$|^https?://"},
+            "route_probe_allow_plaintext": {"type": "boolean"},
             "secret": {"type": "string"},
             "prometheus_url": {"type": "string", "pattern": "^$|^https://"},
             "prometheus_token": {"type": "boolean"},

@@ -14,6 +14,8 @@ use super::RouteReadiness;
 pub struct RouteProbeConfig {
     pub url: String,
     pub ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub allow_plaintext: bool,
 }
 
 pub struct HttpRouteProbe {
@@ -28,7 +30,8 @@ impl HttpRouteProbe {
         let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| Error::Invalid("invalid route probe token".into()))?;
         authorization.set_sensitive(true);
-        let mut url = service_origin(&config.url, false).map_err(Error::Invalid)?;
+        let mut url =
+            service_origin(&config.url, config.allow_plaintext).map_err(Error::Invalid)?;
         url.set_path(ROUTE_READINESS_PATH);
         let mut client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
@@ -70,5 +73,58 @@ impl RouteReadiness for HttpRouteProbe {
             StatusCode::NOT_FOUND => Ok(false),
             _ => Err(Error::Unavailable("route probe rejected by ingress".into())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    use tokio::net::TcpListener;
+
+    const TOKEN: &str = "route-probe-test-token-at-least-32-bytes";
+
+    #[test]
+    fn route_probe_requires_https_by_default() {
+        let config = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:8080"
+        }))
+        .unwrap();
+        assert!(HttpRouteProbe::new(config, TOKEN).is_err());
+        let config = serde_json::from_value(serde_json::json!({
+            "url": "https://127.0.0.1:8443"
+        }))
+        .unwrap();
+        assert!(HttpRouteProbe::new(config, TOKEN).is_ok());
+    }
+
+    #[tokio::test]
+    async fn explicitly_allowed_http_route_probe_sends_authenticated_observation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            ROUTE_READINESS_PATH,
+            post(
+                |headers: HeaderMap, Json(observation): Json<RouteReadinessRequest>| async move {
+                    assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
+                    assert_eq!(observation.tenant, "default");
+                    assert_eq!(observation.environment, "environment-1");
+                    assert_eq!(observation.runtime, "runtime-1");
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = serde_json::from_value(serde_json::json!({
+            "url": format!("http://{address}"),
+            "allow_plaintext": true
+        }))
+        .unwrap();
+        let probe = HttpRouteProbe::new(config, TOKEN).unwrap();
+        assert!(probe
+            .is_ready("default", "environment-1", "runtime-1")
+            .await
+            .unwrap());
+        server.abort();
     }
 }
