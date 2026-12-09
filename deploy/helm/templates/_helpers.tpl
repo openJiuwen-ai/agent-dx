@@ -2,6 +2,7 @@
 {{- $root := .root -}}
 {{- $v := .config -}}
 {{- $role := .role -}}
+{{- $network := eq $v.internal_security "network" -}}
 {{- $sfs := and (hasKey $v.node "sfs") (dig "sfs" "enabled" true $v.node) -}}
 {{- $obs := and (hasKey $v.node "checkpoint_storage") (dig "checkpoint_storage" "enabled" true $v.node) -}}
 {{- $objects := .objects -}}
@@ -78,6 +79,11 @@ data: {{ $data | toJson }}
 {{- $_ := set $c "ports" (concat (default (list) $c.ports) (list (dict "containerPort" 8080 "protocol" "TCP") (dict "containerPort" 8443 "protocol" "TCP") (dict "containerPort" 18080 "protocol" "TCP"))) -}}
 {{- end -}}
 {{- end -}}
+{{- if and $network (or (eq $role "ingress") (and (eq $role "apiserver") (eq $v.ingress.mode "embedded"))) -}}
+{{- $ports := list -}}
+{{- range $port := $c.ports }}{{ if ne (int $port.containerPort) 8443 }}{{ $ports = append $ports $port }}{{ end }}{{ end -}}
+{{- $_ := set $c "ports" $ports -}}
+{{- end -}}
 {{- range $e := $c.env }}{{ if eq $e.name "ADX_RUNTIME_PAYLOAD" }}{{ $_ := set $e "value" $v.runtime_payload_path }}{{ end }}{{ end -}}
 {{- $boot := "" -}}
 {{- range $vol := $pod.volumes -}}
@@ -85,12 +91,16 @@ data: {{ $data | toJson }}
 {{- if hasKey $vol "secret" -}}
 {{- $key := index (dict "credentials" "runtime" "registry" "registry") $vol.name -}}
 {{- $_ := set $vol.secret "secretName" (index $v.secrets $key) -}}
-{{- if and (eq $vol.name "credentials") (or $node (eq $role "coordinator")) -}}
+{{- if and $network (eq $vol.name "credentials") -}}
+{{- $items := list -}}
+{{- range $item := $vol.secret.items }}{{ if has $item.key (list "redis-key" "admin-key" "execd-token") }}{{ $items = append $items $item }}{{ end }}{{ end -}}
+{{- $_ := set $vol.secret "items" $items -}}
+{{- else if and (eq $vol.name "credentials") (or $node (eq $role "coordinator")) -}}
 {{- $items := list -}}
 {{- range $item := $vol.secret.items }}{{ if not (has $item.key (list "node.pem" "node.key" "node.der")) }}{{ $items = append $items $item }}{{ end }}{{ end -}}
 {{- $_ := set $vol.secret "items" $items -}}
 {{- end -}}
-{{- if and (eq $vol.name "credentials") (eq $role "apiserver") (eq $v.ingress.mode "embedded") -}}
+{{- if and (not $network) (eq $vol.name "credentials") (eq $role "apiserver") (eq $v.ingress.mode "embedded") -}}
 {{- $extra := list (dict "key" "ingress.pem" "path" "ingress.pem") (dict "key" "ingress.key" "path" "ingress.key") (dict "key" "coordinator.der" "path" "coordinator.der") -}}
 {{- $_ := set $vol.secret "items" (concat $vol.secret.items $extra) -}}
 {{- end -}}{{- end -}}{{- end -}}
@@ -101,7 +111,7 @@ data: {{ $data | toJson }}
 {{- range $mount := $c.volumeMounts }}{{ if ne $mount.name $boot }}{{ $mounts = append $mounts $mount }}{{ end }}{{ end -}}
 {{- $_ := set $c "volumeMounts" (append $mounts (dict "name" $boot "mountPath" "/etc/adx-iac" "readOnly" true)) -}}
 {{- end -}}
-{{- if or $node (eq $role "coordinator") -}}
+{{- if and (not $network) (or $node (eq $role "coordinator")) -}}
 {{- $items := list -}}
 {{- range $i := until (int $v.node_identities.capacity) -}}
 {{- if $node -}}

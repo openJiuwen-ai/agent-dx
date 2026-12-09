@@ -2,6 +2,8 @@
 
 Agent 层是位于 [`recipes/adx-run/`](.) 的官方可选参考实现，不作为核心平台或通用 Gateway 的强制依赖。数据面入口 `adx-run-ingress`（位于 `recipes/adx-run/gateway`）在进程内通过 `IngressExtension` 组合 `data-plane-gateway`，与 Worker `adx-relay` 直连而不增加额外跳转；控制面由无状态独立进程 `adx-activator` 提供，多个副本使用相同产品状态命名空间并通过公开 Environment HTTP API 访问 `adx-apiserver`。单跳部署与配置示例见 [部署说明](deploy/README.md)。
 
+通过 Helm 安装、发布模板并访问第一个 HTTP 服务，见 [Agent 快速启动](deploy/quickstart.md)。
+
 | 目录 | 职责 |
 | --- | --- |
 | `crates/core` | 产品类型、协议、Environment 能力边界及通用校验 |

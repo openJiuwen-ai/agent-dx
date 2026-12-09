@@ -63,6 +63,10 @@
         }
       }
     },
+    "internal_security": {
+      "type": "string",
+      "enum": ["mtls", "network"]
+    },
     "auth": {
       "type": "object",
       "additionalProperties": false,

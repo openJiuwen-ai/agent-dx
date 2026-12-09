@@ -2,6 +2,8 @@
 
 Deploys the Core Agent-DX platform (`adx-coordinator`, `adx-apiserver`, `adx-node` / `adxlet`, optional managed Redis/SFS, and configurable generic Ingress). It has zero Agent recipe dependencies.
 
+For Worker and registry preparation, installation, and the first Environment, see the [single-tenant HTTP quickstart](../../docs/deployment/helm-quickstart.md).
+
 `helm show values deploy/helm` lists the default configuration. Helm merges the environment values into these defaults. Workload manifests live under `templates/`, and `files/node/` contains only the runtime assets bundled into the Node ConfigMap.
 
 ## `ingress.mode`
@@ -19,11 +21,19 @@ helm lint --strict deploy/helm -f deploy/helm/examples/minimal/values.yaml
 helm template agent-dx deploy/helm -f deploy/helm/examples/minimal/values.yaml
 ```
 
-Start with the [minimal values](examples/minimal/values.yaml) and replace the image and EROFS placeholders before installation. This example uses local sandbox storage. For SFS, set `node.sfs.enabled: true` and provide `sfs.server` and the export path for your environment; Coordinator's default `sfs` domain configures `base_path: "<release-namespace>/workspaces"` so tenants created later via `adxadmin` are dynamically isolated without redeploying the chart. Deployment creates only the bootstrap admin credential (`admin-key`); create operational tenants and API keys after rollout with `adxadmin`. For trusted-network single-tenant deployments without API key auth, set `auth.unauthenticated_tenant` (for example `default`), which configures `unauthenticated_tenant` across Coordinator, API Server, and Ingress with `bootstrap_credentials: []` and administrator scope for that fixed tenant; keep Ingress and API Server isolated from untrusted callers in that mode.
+Start with the [minimal values](examples/minimal/values.yaml) and replace the image and EROFS placeholders before installation. This example uses local sandbox storage. For SFS, set `node.sfs.enabled: true` and provide `sfs.server` and `sfs.export_path` for your environment. Coordinator's default `sfs` domain assigns tenant storage under `<release-namespace>/workspaces`. In API Key mode, use the bootstrap admin credential (`admin-key`) through the API Server management Service to create tenant keys with [adxadmin](../../docs/deployment/adxadmin.md).
 
 The Node runtime uses `images.node` or its `images.adx-node` override. Helm renders its deployment config, sandboxd config, and sandbox resolver options into the Node ConfigMap. At Pod startup, Node reads its identity and IP from the Downward API, reads credentials from mounted Secrets, and uses the Pod DNS when `node.dns_address` is unset. Node uses a single runtime image and can be installed independently of the control-plane images.
 
 To add the Agent recipe (`adx-activator` and `adx-run-ingress`), install [recipes/adx-run/deploy/helm/](../../recipes/adx-run/deploy/helm/Chart.yaml) as a separate release using the same namespace.
+
+## Transport and tenant
+
+`internal_security: mtls` is the default. It uses HTTPS on `service/ingress:8443` and TLS for internal RPC and Relay traffic.
+
+`internal_security: network` uses HTTP on `service/ingress:8080` in standalone and embedded modes, HTTP on `service/apiserver:8888`, and plaintext internal RPC and Relay traffic. The chart bootstraps runtime credentials for a fresh network-mode release without issuing certificates. Use a trusted network and isolate the component ports from untrusted callers. Switch transport modes across components in a coordinated deployment.
+
+`auth.unauthenticated_tenant` sets a fixed tenant across Coordinator, API Server and Ingress. The Coordinator uses `bootstrap_credentials: []` and API Server grants the fixed tenant administrator scope. When setting a fixed tenant, restrict access to Ingress and API Server to trusted callers in both `mtls` and `network` modes. For the optional Agent release, set the same tenant and transport under `core`.
 
 ## Ingress identity
 

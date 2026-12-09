@@ -7,7 +7,9 @@ images:
   run-ingress: ''
 
 core:
-  apiserver_url: https://apiserver:8888
+  # Match the Core chart's internal_security. An empty URL uses its default Service.
+  internal_security: mtls
+  apiserver_url: ''
   platform_namespace: ''
   redis_host: redis:6379
   # For trusted single-tenant deployments, match the Core chart's auth.unauthenticated_tenant.

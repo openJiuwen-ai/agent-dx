@@ -112,7 +112,7 @@ metadata:
 spec:
   internalTrafficPolicy: Cluster
   ports:
-  - name: https
+  - name: {{ ternary "http" "https" (eq .Values.internal_security "network") }}
     port: 8888
     protocol: TCP
     targetPort: 8888
