@@ -61,6 +61,17 @@
           "minimum": 0,
           "maximum": 15
         },
+        "shared_pool": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "route_probe_url": {"type": "string", "pattern": "^$|^https://"},
+            "secret": {"type": "string"},
+            "prometheus_url": {"type": "string", "pattern": "^$|^https://"},
+            "prometheus_token": {"type": "boolean"},
+            "service_only_ingress": {"type": "boolean"}
+          }
+        },
         "timeout_seconds": {
           "type": "integer",
           "minimum": 1

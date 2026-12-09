@@ -5,6 +5,8 @@ pub mod environment_request;
 mod image_resolution;
 pub mod reconciliation;
 pub mod server;
+pub mod service_pool;
+mod sessions;
 pub mod snapshot_preparation;
 pub mod transport;
 use adx_agent_core::environment::{
@@ -160,6 +162,9 @@ impl Activator {
     /// Advance a single declarative version change. False means more work remains.
     /// Platform owns readiness and deletion; no Environment health recovery runs here.
     pub async fn reconcile_binding(&self, scope: &Scope, deadline: u64) -> Result<bool> {
+        if self.state.service_member_by_binding(scope).await?.is_some() {
+            return Ok(true);
+        }
         let Some(existing) = self.state.binding(scope).await? else {
             return Ok(true);
         };
@@ -638,28 +643,27 @@ impl Activator {
             .alias(&request.tenant, &request.template, &request.alias)
             .await?
             .ok_or(Error::NotFound)?;
+        let pool = self
+            .state
+            .service_pool(&request.tenant, &request.template, &request.alias)
+            .await?;
+        if pool
+            .as_ref()
+            .is_some_and(|pool| pool.alias_revision != revision.as_str())
+        {
+            return Err(Error::Conflict("alias changed during read".into()));
+        }
         Ok(adx_agent_core::activator::AliasSnapshot {
             config,
             revision: revision.as_str().into(),
+            service_pool: pool.map(|pool| pool.policy),
         })
     }
     pub async fn update_alias(
         &self,
         request: &adx_agent_core::activator::AliasUpdate,
     ) -> Result<adx_agent_core::activator::AliasSnapshot> {
-        let expected = request
-            .expected_revision
-            .as_deref()
-            .map(adx_agent_store::Revision::parse)
-            .transpose()?;
-        let revision = self
-            .state
-            .put_alias(&request.config, expected.as_ref())
-            .await?;
-        Ok(adx_agent_core::activator::AliasSnapshot {
-            config: request.config.clone(),
-            revision: revision.as_str().into(),
-        })
+        self.state.update_alias(request).await.map_err(Into::into)
     }
     pub async fn template(
         &self,
@@ -678,6 +682,7 @@ impl Activator {
         scope: &Scope,
     ) -> Result<adx_agent_core::activator::BindingView> {
         scope.validate().map_err(Error::Invalid)?;
+        self.require_independent_binding(scope).await?;
         let binding = self.state.binding(scope).await?;
         let version = match &binding {
             Some(binding) => binding.current.version.clone(),
@@ -709,6 +714,7 @@ impl Activator {
         })
     }
     pub async fn binding(&self, scope: &Scope) -> Result<AgentBinding> {
+        self.require_independent_binding(scope).await?;
         self.state.binding(scope).await?.ok_or(Error::NotFound)
     }
     pub async fn list_bindings(
@@ -728,7 +734,20 @@ impl Activator {
                     .ok_or(Error::NotFound)?;
             }
         }
-        Ok(self.state.list_bindings(query).await?)
+        let mut page = self.state.list_bindings(query).await?;
+        let mut visible = Vec::with_capacity(page.bindings.len());
+        for binding in page.bindings {
+            if self
+                .state
+                .service_member_by_binding(&binding.scope)
+                .await?
+                .is_none()
+            {
+                visible.push(binding);
+            }
+        }
+        page.bindings = visible;
+        Ok(page)
     }
     fn validate_observation(
         binding: &AgentBinding,
@@ -854,6 +873,7 @@ impl Activator {
             }
             attempt
         };
+        self.require_independent_binding(scope).await?;
         let existing = if request.reuse_subject_binding {
             self.state.subject_binding(scope).await?
         } else {
@@ -1013,6 +1033,7 @@ impl Activator {
     }
 
     pub async fn delete_binding(&self, scope: &Scope) -> Result<()> {
+        self.require_independent_binding(scope).await?;
         scope.validate().map_err(Error::Invalid)?;
         self.invalidate(scope).await;
         self.binding(scope).await?;
@@ -1049,6 +1070,15 @@ impl Activator {
             Err(EnvironmentError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
+        self.release_environment_associations(binding, environment)
+            .await
+    }
+
+    async fn release_environment_associations(
+        &self,
+        binding: &AgentBinding,
+        environment: &EnvironmentRef,
+    ) -> Result<()> {
         self.environment
             .release_volumes(&binding.scope.tenant, &environment.environment_id)
             .await?;

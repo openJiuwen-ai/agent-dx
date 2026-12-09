@@ -12,7 +12,12 @@ pub use notifications::{MetadataChange, RedisChanges};
 mod state;
 pub use state::{AgentState, PreparedTemplate, PublishedTemplate};
 mod aliases;
-pub use aliases::RolloutProgress;
+pub use aliases::{PoolIntent, RolloutProgress};
+mod service_admin;
+mod service_pool;
+mod service_scale;
+mod session;
+pub use service_pool::{ServiceMember, ServiceMemberPhase};
 #[cfg(feature = "test-memory")]
 mod memory;
 mod prewarm;
@@ -58,6 +63,21 @@ impl Index {
             adx_agent_core::encode_key(&[tenant, template, reference.kind(), reference.name()])
         )))
     }
+    pub(crate) fn service_pressure(tenant: &str, template: &str, alias: &str) -> Self {
+        Self(format!(
+            "service-pressure:{}",
+            adx_agent_core::encode_key(&[tenant, template, alias])
+        ))
+    }
+    pub(crate) fn service_pools() -> Self {
+        Self("all-service-pools".into())
+    }
+    pub(crate) fn service_members(tenant: &str, template: &str, alias: &str) -> Self {
+        Self(format!(
+            "service-members:{}",
+            adx_agent_core::encode_key(&[tenant, template, alias])
+        ))
+    }
     pub fn all_bindings() -> Self {
         Self("all-bindings".into())
     }
@@ -75,6 +95,16 @@ impl Key {
                 | "binding-launch"
                 | "binding-rollout"
                 | "alias"
+                | "service-pool"
+                | "service-pool-operation"
+                | "service-member"
+                | "service-member-binding"
+                | "service-member-environment"
+                | "service-pressure"
+                | "service-session"
+                | "service-active-session"
+                | "service-receipt"
+                | "service-unsettled-receipt"
                 | "binding-history"
                 | "snapshot-preparation"
                 | "snapshot-preparation-result"
@@ -87,6 +117,23 @@ impl Key {
         let mut indexes = Vec::new();
         if kind == "snapshot-preparation" {
             indexes.push(Index::snapshot_preparations());
+        }
+        if let [tenant, template, alias, member, ..] = parts {
+            if matches!(kind, "service-active-session" | "service-unsettled-receipt") {
+                indexes.push(Index(format!(
+                    "{kind}:{}",
+                    adx_agent_core::encode_key(&[tenant, template, alias, member])
+                )));
+            }
+        }
+        if let ("service-pressure", [tenant, template, alias, ..]) = (kind, parts) {
+            indexes.push(Index::service_pressure(tenant, template, alias));
+        }
+        if kind == "service-pool" {
+            indexes.push(Index::service_pools());
+        }
+        if let ("service-member", [tenant, template, alias, _]) = (kind, parts) {
+            indexes.push(Index::service_members(tenant, template, alias));
         }
         if kind == "binding" {
             indexes.push(Index::all_bindings());
@@ -166,8 +213,30 @@ pub struct Transaction {
     checks: Vec<Check>,
     puts: Vec<Put>,
     deletes: Vec<Key>,
+    not_before_unix_ms: Option<u64>,
+    before_unix_ms: Option<u64>,
+    retention_ms: std::collections::BTreeMap<Key, u64>,
 }
 impl Transaction {
+    pub(crate) fn retain(mut self, key: &Key, retention_ms: u64) -> Result<Self> {
+        if !key.1.is_empty() || retention_ms == 0 || !self.puts.iter().any(|put| &put.key == key) {
+            return Err(Error::Invalid(
+                "retention requires a non-indexed transaction write".into(),
+            ));
+        }
+        self.retention_ms.insert(key.clone(), retention_ms);
+        Ok(self)
+    }
+    pub(crate) fn with_time_bounds(
+        mut self,
+        not_before_unix_ms: Option<u64>,
+        before_unix_ms: Option<u64>,
+    ) -> Self {
+        self.not_before_unix_ms = not_before_unix_ms;
+        self.before_unix_ms = before_unix_ms;
+        self
+    }
+
     pub fn new(checks: Vec<Check>, puts: Vec<Put>) -> Result<Self> {
         Self::with_deletes(checks, puts, Vec::new())
     }
@@ -210,12 +279,18 @@ impl Transaction {
             checks,
             puts,
             deletes,
+            not_before_unix_ms: None,
+            before_unix_ms: None,
+            retention_ms: Default::default(),
         })
     }
 }
 
 #[async_trait]
 pub trait Repository: Send + Sync {
+    async fn time_ms(&self) -> Result<u64> {
+        Ok(adx_agent_core::unix_time_millis())
+    }
     async fn get(&self, key: &Key) -> Result<Option<Record>>;
     /// False means a definite conflict with no writes. Errors may mean unknown outcome.
     async fn commit(&self, transaction: &Transaction) -> Result<bool>;

@@ -6,6 +6,7 @@ pub mod e2b_route;
 mod e2b_signing;
 pub mod environment_files;
 pub mod extension;
+mod forward_observer;
 mod http10_websocket;
 pub mod http_pool;
 mod listener;
@@ -26,6 +27,7 @@ pub use connector::DataPlaneL4Connector;
 pub use extension::{
     IngressExtension, PrepareOutcome, PreserveApplicationData, ResponseHeaderMutations,
 };
+pub use forward_observer::{ForwardEnd, ForwardObserver};
 pub use http_pool::{BackendHttpPool, BackendHttpPoolConfig, BackendHttpPoolKey};
 pub use listener::{ListenerConfig, ListenerRoute};
 pub use path::ParsedDirectPath;

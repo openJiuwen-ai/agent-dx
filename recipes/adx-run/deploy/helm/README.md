@@ -20,3 +20,18 @@ helm template adx-run recipes/adx-run/deploy/helm -f recipes/adx-run/deploy/helm
 ```
 
 The [minimal values](examples/minimal/values.yaml) use Core's default Service names and runtime Secret in the same namespace. Replace the image placeholder before installation. Set `core` and `secrets` overrides if the Core release uses different connection settings.
+
+
+## 共享别名
+
+```yaml
+run:
+  shared_pool:
+    route_probe_url: https://run-ingress.internal.example:8443
+    secret: agent-pool-credentials
+    prometheus_url: https://prometheus.internal.example
+    prometheus_token: false
+    service_only_ingress: false
+```
+
+自行预置 Secret `agent-pool-credentials`。`route-probe-token` 供 Ingress 与 Activator 共享。私有管理入口可额外读取 `pool-operator-token`。启用 `prometheus_token` 时提供 `prometheus-token`。Prometheus URL 应使用 Activator 受信的 CA，探针 URL 使用 Core CA 签发且包含所用地址的证书。业务专用入口可设置 `service_only_ingress: true`，管理请求走保留管理路由的私有入口。

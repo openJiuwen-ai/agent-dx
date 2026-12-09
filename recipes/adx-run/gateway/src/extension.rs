@@ -4,7 +4,12 @@ use crate::{
     agent_response,
     agent_service::ServiceAccessError,
 };
-use adx_agent_core::{parameters, target::Target};
+use adx_agent_core::{
+    activator::{RouteReadinessRequest, ROUTE_READINESS_PATH},
+    parameters,
+    target::Target,
+    transport::ServiceAuth,
+};
 use data_plane_gateway::{
     common::protocol::{H_ACCESS_KIND, H_INSTANCE_ID, H_TARGET_IP, H_TARGET_PORT, H_WORKLOAD_ID},
     ingress::{
@@ -14,20 +19,90 @@ use data_plane_gateway::{
     },
 };
 use http::{header, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use std::sync::Arc;
 
 pub struct AgentExtension {
     api: Option<Arc<AgentApi>>,
+    route_probe_auth: Option<ServiceAuth>,
+    pool_operator_auth: Option<ServiceAuth>,
+    incarnation: String,
+    service_only: bool,
 }
 
 impl AgentExtension {
     pub fn new(api: Arc<AgentApi>) -> Self {
-        Self { api: Some(api) }
+        Self {
+            api: Some(api),
+            route_probe_auth: None,
+            pool_operator_auth: None,
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            service_only: false,
+        }
     }
 
     pub fn instance_only() -> Self {
-        Self { api: None }
+        Self {
+            api: None,
+            route_probe_auth: None,
+            pool_operator_auth: None,
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            service_only: false,
+        }
+    }
+
+    pub fn service_only(mut self) -> Self {
+        self.service_only = true;
+        self
+    }
+
+    pub fn with_pool_operator(mut self, token: &str) -> Result<Self, String> {
+        self.pool_operator_auth = Some(ServiceAuth::new(token)?);
+        Ok(self)
+    }
+
+    pub fn with_route_probe(mut self, token: &str) -> Result<Self, String> {
+        self.route_probe_auth = Some(ServiceAuth::new(token)?);
+        Ok(self)
+    }
+
+    async fn probe_running_route(
+        &self,
+        ingress: &Ingress,
+        request: Request<Incoming>,
+    ) -> Response<ProxyBody> {
+        if request.method() != http::Method::POST
+            || !self.route_probe_auth.as_ref().is_some_and(|auth| {
+                auth.accepts(
+                    request
+                        .headers()
+                        .get(header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok()),
+                )
+            })
+        {
+            return response_text(
+                StatusCode::UNAUTHORIZED,
+                "route probe authentication required",
+            );
+        }
+        let Ok(body) = Limited::new(request.into_body(), 1024).collect().await else {
+            return response_text(StatusCode::BAD_REQUEST, "invalid route probe body");
+        };
+        let Ok(observation) = serde_json::from_slice::<RouteReadinessRequest>(&body.to_bytes())
+        else {
+            return response_text(StatusCode::BAD_REQUEST, "invalid route probe request");
+        };
+        if ingress.observes_running_route(
+            &observation.tenant,
+            &observation.environment,
+            &observation.runtime,
+        ) {
+            response_text(StatusCode::NO_CONTENT, "")
+        } else {
+            response_text(StatusCode::NOT_FOUND, "")
+        }
     }
 
     pub fn api(&self) -> Option<&Arc<AgentApi>> {
@@ -40,8 +115,8 @@ impl AgentExtension {
         request: &mut Request<B>,
         ingress_security: IngressSecurity,
     ) -> Result<PrepareOutcome, Response<ProxyBody>> {
-        let Some(access) = AccessRequest::parse(request)
-            .map_err(|error| agent_response::error_response(error, None))?
+        let Some(access) =
+            AccessRequest::parse(request).map_err(agent_response::session_error_response)?
         else {
             return Ok(PrepareOutcome::PassThrough);
         };
@@ -65,10 +140,40 @@ impl AgentExtension {
             H_TARGET_PORT,
             H_ACCESS_KIND,
             "x-adx-binding-urn",
+            "x-adx-admission-id",
+            "x-adx-session-revision",
+            crate::service_admin::OPERATOR_HEADER,
+            "x-adx-request-id",
+            adx_agent_core::session::SESSION_TTL_HEADER,
         ] {
             request.headers_mut().remove(name);
         }
         if let Target::Instance(id) = &access.target {
+            if self.service_only {
+                return Err(response_text(
+                    StatusCode::FORBIDDEN,
+                    "listener only serves shared sessions",
+                ));
+            }
+            if access.ttl_seconds.is_some() {
+                return Err(agent_response::session_error_response(
+                    adx_agent_api::Error::Invalid("Session TTL requires a service alias".into()),
+                ));
+            }
+            if let Some(api) = &self.api {
+                let context = adx_agent_api::request::RequestContext::new(api.request_timeout);
+                let managed = api
+                    .managed
+                    .is_service_environment(&context, &tenant, id)
+                    .await
+                    .map_err(agent_response::session_error_response)?;
+                if managed {
+                    return Err(response_text(
+                        StatusCode::FORBIDDEN,
+                        "shared member requires Session access",
+                    ));
+                }
+            }
             let port = access.port.ok_or_else(|| {
                 response_text(
                     StatusCode::BAD_REQUEST,
@@ -96,6 +201,23 @@ impl AgentExtension {
                 None,
             ));
         };
+        if api
+            .prepare_session(request, &tenant, &self.incarnation, &access)
+            .await
+            .map_err(agent_response::session_error_response)?
+        {
+            return Ok(PrepareOutcome::ForwardDirect {
+                direct_override: None,
+                retryable: true,
+                response_headers: ResponseHeaderMutations::default(),
+            });
+        }
+        if self.service_only {
+            return Err(response_text(
+                StatusCode::FORBIDDEN,
+                "listener only serves shared sessions",
+            ));
+        }
         api.prepare_data(request, &tenant, access)
             .await
             .map_err(|error| agent_response::error_response(error, None))?;
@@ -116,6 +238,9 @@ impl AgentExtension {
 
 #[async_trait::async_trait]
 impl IngressExtension for AgentExtension {
+    fn permits_native_routes(&self) -> bool {
+        !self.service_only
+    }
     fn ready(&self) -> bool {
         self.api.as_ref().is_none_or(|api| api.ready())
     }
@@ -130,7 +255,7 @@ impl IngressExtension for AgentExtension {
     }
 
     fn matches_route(&self, path: &str) -> bool {
-        AgentApi::matches(path)
+        path == ROUTE_READINESS_PATH || (!self.service_only && AgentApi::matches(path))
     }
 
     async fn handle_route(
@@ -142,12 +267,27 @@ impl IngressExtension for AgentExtension {
         if security == IngressSecurity::Plaintext {
             return tls_required();
         }
+        if request.uri().path() == ROUTE_READINESS_PATH {
+            return self.probe_running_route(ingress, request).await;
+        }
         match ingress
             .authenticator()
             .authenticate_adx_request(&request)
             .await
         {
             Ok(identity) => match &self.api {
+                Some(api) if crate::service_admin::matches(request.uri().path()) => {
+                    let operator = self.pool_operator_auth.as_ref().is_some_and(|auth| {
+                        auth.accepts(
+                            request
+                                .headers()
+                                .get(crate::service_admin::OPERATOR_HEADER)
+                                .and_then(|value| value.to_str().ok()),
+                        )
+                    });
+                    api.service_pool_management(request, &identity.tenant_id, operator)
+                        .await
+                }
                 Some(api) => api.management(request, &identity.tenant_id).await,
                 None => agent_response::error_response(
                     adx_agent_api::Error::Unavailable("Agent Activator is not configured".into()),
@@ -164,6 +304,14 @@ impl IngressExtension for AgentExtension {
         mut request: Request<Incoming>,
         security: IngressSecurity,
     ) -> Response<ProxyBody> {
+        if let Some(prepared) = request
+            .extensions_mut()
+            .remove::<crate::session_access::PreparedSession>()
+        {
+            if let Some(api) = &self.api {
+                return api.proxy_session(ingress, request, prepared).await;
+            }
+        }
         if request.headers().contains_key(header::UPGRADE) {
             if let Some(api) = &self.api {
                 if let Some((selection, backend_uri)) = api.take_service_selection(&mut request) {

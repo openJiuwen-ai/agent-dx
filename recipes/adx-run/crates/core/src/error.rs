@@ -7,6 +7,7 @@ pub enum Error {
     Unsupported(String),
     NotFound,
     NotReady(String),
+    AdmissionWaitTimeout,
     Conflict(String),
     Unavailable(String),
     OutcomeUnknown(String),

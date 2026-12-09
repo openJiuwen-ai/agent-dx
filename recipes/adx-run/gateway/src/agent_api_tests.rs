@@ -1682,6 +1682,8 @@ async fn websocket_retry_uses_the_final_template_version_after_alias_switch() {
             }],
         },
         expected_revision: None,
+        service_pool: None,
+        operation_id: None,
     };
     let created = activator.update_alias(&alias("1")).await.unwrap();
     let scope = Scope {

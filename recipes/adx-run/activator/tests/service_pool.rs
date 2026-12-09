@@ -1,0 +1,472 @@
+use adx_activator::{service_pool::RouteReadiness, Activator};
+use adx_agent_core::{
+    activator::AliasUpdate,
+    environment::{
+        CreateEnvironment, Environment, EnvironmentError, EnvironmentObservation, EnvironmentPhase,
+    },
+    TemplateDraft,
+};
+use adx_agent_store::{AgentState, MemoryRepository, ServiceMemberPhase};
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
+
+#[derive(Default)]
+struct Platform {
+    records: Mutex<BTreeMap<String, EnvironmentObservation>>,
+    attempts: Mutex<Vec<String>>,
+    lose_reply: AtomicBool,
+    lose_delete_reply: AtomicBool,
+    deletions: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl Environment for Platform {
+    async fn create(
+        &self,
+        request: &CreateEnvironment,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        self.attempts.lock().unwrap().push(request.id.clone());
+        let value = self
+            .records
+            .lock()
+            .unwrap()
+            .entry(request.id.clone())
+            .or_insert_with(|| EnvironmentObservation {
+                id: request.id.clone(),
+                tenant: request.tenant.clone(),
+                phase: EnvironmentPhase::Running,
+                ready: false,
+                runtime_id: Some(format!("runtime-{}", request.id)),
+                message: None,
+            })
+            .clone();
+        if self.lose_reply.swap(false, Ordering::SeqCst) {
+            Err(EnvironmentError::OutcomeUnknown("lost create reply".into()))
+        } else {
+            Ok(value)
+        }
+    }
+
+    async fn get(
+        &self,
+        _: &str,
+        id: &str,
+    ) -> Result<Option<EnvironmentObservation>, EnvironmentError> {
+        Ok(self.records.lock().unwrap().get(id).cloned())
+    }
+
+    async fn delete(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        self.deletions.lock().unwrap().push(id.to_owned());
+        if self.lose_delete_reply.swap(false, Ordering::SeqCst) {
+            return Err(EnvironmentError::OutcomeUnknown(
+                "lost deletion reply".into(),
+            ));
+        }
+        self.records.lock().unwrap().remove(id);
+        Ok(EnvironmentObservation {
+            id: id.into(),
+            tenant: tenant.into(),
+            phase: EnvironmentPhase::Deleted,
+            ready: false,
+            runtime_id: None,
+            message: None,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Routes(Mutex<BTreeMap<String, String>>);
+
+#[async_trait::async_trait]
+impl RouteReadiness for Routes {
+    async fn is_ready(
+        &self,
+        _: &str,
+        environment: &str,
+        runtime: &str,
+    ) -> adx_activator::Result<bool> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .get(environment)
+            .is_some_and(|id| id == runtime))
+    }
+}
+
+fn alias(name: &str, replicas: u32) -> AliasUpdate {
+    serde_json::from_value(json!({
+        "config": {
+            "tenant": "tenant", "template": "chat", "alias": name,
+            "seed": "seed", "versions": [{"version": "1","weight": 1}]
+        },
+        "operation_id": "initial",
+        "service_pool": {
+            "reserved_replicas": replicas, "min_replicas": 1, "max_replicas": 3,
+            "target_cpu_percent": 65, "target_memory_percent": 70, "target_concurrency": 6,
+            "max_concurrency_per_replica": 8, "sample_period_seconds": 30,
+            "scale_out_window_seconds": 60, "scale_in_window_seconds": 300,
+            "scale_out_cooldown_seconds": 30, "scale_in_cooldown_seconds": 300,
+            "drain_alert_seconds": 900
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let platform = Arc::new(Platform::default());
+    let a = Activator::new(state.clone(), platform.clone());
+    let b = Activator::new(state.clone(), platform.clone());
+    let routes = Routes::default();
+    let draft: TemplateDraft = serde_json::from_value(json!({
+        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "shared_service":true, "service":[{"protocol":"http","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    a.reconcile_service_pools(&routes).await.unwrap();
+    assert!(platform.attempts.lock().unwrap().is_empty());
+
+    let prod = alias("prod", 2);
+    let beta = alias("beta", 1);
+    a.update_alias(&prod).await.unwrap();
+    b.update_alias(&beta).await.unwrap();
+    platform.lose_reply.store(true, Ordering::SeqCst);
+    a.reconcile_service_pools(&routes).await.unwrap();
+    b.reconcile_service_pools(&routes).await.unwrap();
+    let prod_members = state.service_members(&prod.config, None, 10).await.unwrap();
+    let beta_members = state.service_members(&beta.config, None, 10).await.unwrap();
+    assert_eq!(prod_members.len(), 2);
+    assert_eq!(beta_members.len(), 1);
+    let members: Vec<_> = prod_members
+        .iter()
+        .chain(&beta_members)
+        .map(|(_, member)| member)
+        .collect();
+    for member in &members {
+        assert_eq!(member.phase, ServiceMemberPhase::Starting);
+        platform
+            .records
+            .lock()
+            .unwrap()
+            .get_mut(&member.environment_id)
+            .unwrap()
+            .ready = true;
+    }
+    assert_eq!(platform.attempts.lock().unwrap().len(), 3);
+    a.reconcile_service_pools(&routes).await.unwrap();
+    for member in &members {
+        assert_eq!(
+            state
+                .service_member_by_binding(&member.binding)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            ServiceMemberPhase::Unknown
+        );
+        routes
+            .0
+            .lock()
+            .unwrap()
+            .insert(member.environment_id.clone(), "old-runtime".into());
+    }
+    b.reconcile_service_pools(&routes).await.unwrap();
+    for member in &members {
+        assert_eq!(
+            state
+                .service_member_by_binding(&member.binding)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            ServiceMemberPhase::Unknown
+        );
+        routes.0.lock().unwrap().insert(
+            member.environment_id.clone(),
+            format!("runtime-{}", member.environment_id),
+        );
+    }
+    a.reconcile_service_pools(&routes).await.unwrap();
+    for member in &members {
+        assert_eq!(
+            state
+                .service_member_by_binding(&member.binding)
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            ServiceMemberPhase::Ready
+        );
+    }
+    let member = members[0];
+    platform
+        .records
+        .lock()
+        .unwrap()
+        .get_mut(&member.environment_id)
+        .unwrap()
+        .phase = EnvironmentPhase::Failed;
+    b.reconcile_service_pools(&routes).await.unwrap();
+    assert_eq!(
+        state
+            .service_member_by_binding(&member.binding)
+            .await
+            .unwrap()
+            .unwrap()
+            .phase,
+        ServiceMemberPhase::Failed
+    );
+    assert_eq!(platform.attempts.lock().unwrap().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
+    use adx_agent_core::{
+        activator::ServiceSelector,
+        session::{Admission, AdmissionRequest, SessionScope},
+        transport::RequestProgress,
+        Protocol,
+    };
+    use std::sync::atomic::AtomicU64;
+    let clock = Arc::new(AtomicU64::new(1000));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+    let service = Arc::new(Activator::new(state.clone(), Arc::new(Platform::default())));
+    let draft: TemplateDraft = serde_json::from_value(json!({
+        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "shared_service":true, "admission_wait_timeout_ms":4000, "service":[{"protocol":"http","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    })).unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    let mut update = alias("prod", 1);
+    let policy = update.service_pool.as_mut().unwrap();
+    policy.admission_wait_timeout_ms = std::num::NonZeroU32::new(100);
+    let snapshot = service.update_alias(&update).await.unwrap();
+    let member = state
+        .reserve_service_member(&update.config, &snapshot.revision, "1", None)
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .observe_service_member(&member, ServiceMemberPhase::Ready, Some("runtime"))
+        .await
+        .unwrap();
+    let request = |id: String| AdmissionRequest {
+        scope: SessionScope {
+            tenant: "tenant".into(),
+            template: "chat".into(),
+            alias: "prod".into(),
+            session: "s1".into(),
+        },
+        request_id: id,
+        owner: "ingress-test".into(),
+        service: ServiceSelector {
+            protocol: Protocol::Http,
+            port: None,
+        },
+        ttl_seconds: Some(120),
+        metadata_digest: None,
+    };
+    let mut admitted = Vec::new();
+    for index in 0..8 {
+        let request = request(format!("admitted-{index}"));
+        let Admission::Reserved(receipt) = state.try_admit_service(&request, 10_000).await.unwrap()
+        else {
+            panic!("expected reserved position")
+        };
+        admitted.push((request, receipt));
+    }
+    let wait = |req: AdmissionRequest| {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .admit_service(&req, 10_000, &RequestProgress::default())
+                .await
+        })
+    };
+    let first = wait(request("first-wait".into()));
+    tokio::task::yield_now().await;
+    assert!(!first.is_finished());
+    update.expected_revision = Some(snapshot.revision);
+    update.operation_id = Some("updated-timeout".into());
+    update
+        .service_pool
+        .as_mut()
+        .unwrap()
+        .admission_wait_timeout_ms = std::num::NonZeroU32::new(800);
+    service.update_alias(&update).await.unwrap();
+    clock.store(1100, Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert!(first.is_finished());
+    assert!(matches!(
+        first.await.unwrap(),
+        Err(adx_activator::Error::AdmissionWaitTimeout)
+    ));
+
+    let second = wait(request("second-wait".into()));
+    tokio::task::yield_now().await;
+    assert!(!second.is_finished());
+    let (old, receipt) = &admitted[0];
+    state
+        .complete_service_request(old, &receipt.admission_id)
+        .await
+        .unwrap();
+    clock.store(1200, Ordering::SeqCst);
+    tokio::time::advance(std::time::Duration::from_millis(100)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(second.await.unwrap().unwrap().mapping, receipt.mapping);
+}
+
+#[tokio::test]
+async fn cutover_drains_the_pinned_runtime_and_holds_capacity_after_unknown_delete() {
+    use adx_agent_core::{
+        activator::ServiceSelector,
+        session::{Admission, AdmissionRequest, SessionScope},
+        Protocol,
+    };
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let platform = Arc::new(Platform::default());
+    let service = Activator::new(state.clone(), platform.clone());
+    let routes = Routes::default();
+    let draft: TemplateDraft = serde_json::from_value(json!({
+        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "shared_service":true, "service":[{"protocol":"http","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    let mut update = alias("prod", 1);
+    update.service_pool.as_mut().unwrap().max_replicas = 1;
+    let snapshot = service.update_alias(&update).await.unwrap();
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let old = state
+        .service_members(&update.config, None, 10)
+        .await
+        .unwrap()
+        .remove(0)
+        .1;
+    let old_runtime = format!("runtime-{}", old.environment_id);
+    platform
+        .records
+        .lock()
+        .unwrap()
+        .get_mut(&old.environment_id)
+        .unwrap()
+        .ready = true;
+    routes
+        .0
+        .lock()
+        .unwrap()
+        .insert(old.environment_id.clone(), old_runtime.clone());
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let call = |id: &str, session: &str, ttl| AdmissionRequest {
+        scope: SessionScope {
+            tenant: "tenant".into(),
+            template: "chat".into(),
+            alias: "prod".into(),
+            session: session.into(),
+        },
+        request_id: id.into(),
+        owner: "fixture".into(),
+        service: ServiceSelector {
+            protocol: Protocol::Http,
+            port: None,
+        },
+        ttl_seconds: ttl,
+        metadata_digest: None,
+    };
+    let deadline = adx_agent_core::unix_time_millis() + 20_000;
+    let one = call("first", "old", Some(120));
+    let Admission::Reserved(first) = state.try_admit_service(&one, deadline).await.unwrap() else {
+        panic!("first request")
+    };
+    update.expected_revision = Some(snapshot.revision);
+    update.operation_id = Some("switch".into());
+    update.config.versions[0].version = "2".into();
+    service.update_alias(&update).await.unwrap();
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert_eq!(
+        state
+            .service_member_by_environment("tenant", &old.environment_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .phase,
+        ServiceMemberPhase::Draining
+    );
+    assert!(state
+        .try_admit_service(&call("first", "new", None), deadline)
+        .await
+        .is_err());
+    let last = call("end", "old", Some(0));
+    let Admission::Reserved(end) = state.try_admit_service(&last, deadline).await.unwrap() else {
+        panic!("closing request")
+    };
+    assert_eq!(end.mapping.runtime_id, old_runtime);
+    state
+        .complete_service_request(&one, &first.admission_id)
+        .await
+        .unwrap();
+    state
+        .complete_service_request(&last, &end.admission_id)
+        .await
+        .unwrap();
+    platform.lose_delete_reply.store(true, Ordering::SeqCst);
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let pool = state
+        .service_pool("tenant", "chat", "prod")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pool.physical_members(), 1);
+    assert_eq!(
+        state
+            .service_member_by_environment("tenant", &old.environment_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .phase,
+        ServiceMemberPhase::Deleting
+    );
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert_eq!(
+        state
+            .service_pool("tenant", "chat", "prod")
+            .await
+            .unwrap()
+            .unwrap()
+            .physical_members(),
+        0
+    );
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let new = state
+        .service_members(&update.config, None, 10)
+        .await
+        .unwrap()
+        .remove(0)
+        .1;
+    assert_eq!(new.binding.template_ref.name(), "2");
+    assert_ne!(new.environment_id, old.environment_id);
+    assert_eq!(
+        *platform.deletions.lock().unwrap(),
+        vec![old.environment_id.clone(), old.environment_id]
+    );
+}

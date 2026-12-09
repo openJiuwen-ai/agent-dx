@@ -2,6 +2,15 @@
 {{- $v := .config -}}
 {{- $registration := dict "instance_id_env" "POD_NAME" "advertise_ip_env" "POD_IP" "advertise_port" 8091 "lease_seconds" 15 "heartbeat_seconds" 5 -}}
 {{- $activator := dict "listen" "0.0.0.0:8091" "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "environment_url" $v.core.apiserver_url "allow_plaintext_transport" true "environment_ca_file" "/secrets/ca.pem" "request_timeout_seconds" ($v.run.timeout_seconds | int) "registration" $registration -}}
+{{- $shared := $v.run.shared_pool -}}
+{{- if $shared.route_probe_url -}}
+{{- $_ := set $activator "service_route_probe" (dict "url" $shared.route_probe_url "ca_file" "/secrets/ca.pem") -}}
+{{- if $shared.prometheus_url -}}
+{{- $metrics := dict "url" $shared.prometheus_url -}}
+{{- if $shared.prometheus_token -}}{{- $_ := set $metrics "token_env" "ADX_RUN_PROMETHEUS_TOKEN" -}}{{- end -}}
+{{- $_ := set $activator "service_metrics" $metrics -}}
+{{- end -}}
+{{- end -}}
 {{- $network := $v.sandbox_network -}}
 {{- if dig "enabled" true $network -}}
 {{- $allow := list -}}

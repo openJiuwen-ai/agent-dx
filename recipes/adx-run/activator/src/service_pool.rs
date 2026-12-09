@@ -1,0 +1,397 @@
+//! Reconcile persisted alias pool members through the public Environment API.
+pub mod metrics;
+pub mod route_probe;
+use super::*;
+use adx_agent_store::{PoolIntent, ServiceMember, ServiceMemberPhase};
+
+const BATCH_SIZE: usize = 32;
+
+#[async_trait::async_trait]
+pub trait RouteReadiness: Send + Sync {
+    /// True only when the running generation is present in the shared Gateway route table.
+    async fn is_ready(&self, tenant: &str, environment: &str, runtime: &str) -> Result<bool>;
+}
+
+impl Activator {
+    pub fn start_service_pools(
+        self: &Arc<Self>,
+        routes: Arc<dyn RouteReadiness>,
+        metrics: Option<metrics::PrometheusSource>,
+    ) {
+        let service = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut previous = Default::default();
+            let mut ticker = tokio::time::interval(Duration::from_secs(3));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(service) = service.upgrade() else {
+                    break;
+                };
+                if let Err(error) = service.reconcile_service_pools(routes.as_ref()).await {
+                    tracing::warn!(%error, "Service pool scan incomplete");
+                }
+                if let Err(error) = service
+                    .sample_service_capacity(metrics.as_ref(), &mut previous)
+                    .await
+                {
+                    tracing::warn!(%error, "Service pool capacity sample incomplete");
+                }
+            }
+        });
+    }
+
+    pub async fn reconcile_service_pools(&self, routes: &dyn RouteReadiness) -> Result<()> {
+        let mut cursor = None;
+        loop {
+            let page = self
+                .state
+                .service_pools(cursor.as_deref(), BATCH_SIZE)
+                .await?;
+            let more = page.len() == BATCH_SIZE;
+            for (key, pool) in page {
+                cursor = Some(key);
+                if let Err(error) = self.reconcile_service_pool(&pool, routes).await {
+                    tracing::warn!(%error, "Service alias reconciliation incomplete");
+                }
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn reconcile_service_pool(
+        &self,
+        pool: &PoolIntent,
+        routes: &dyn RouteReadiness,
+    ) -> Result<()> {
+        let mut members = self.observed_members(pool).await?;
+        members.sort_by(|a, b| {
+            (a.sessions, a.running_requests, &a.binding.binding_id).cmp(&(
+                b.sessions,
+                b.running_requests,
+                &b.binding.binding_id,
+            ))
+        });
+        for member in &members {
+            let version = member.binding.template_ref.name();
+            let target = pool.target_by_version.get(version).copied().unwrap_or(0);
+            let active = pool
+                .allocated_by_version
+                .get(version)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(pool.draining_by_version.get(version).copied().unwrap_or(0));
+            if active != target {
+                self.state
+                    .set_service_member_draining(member, active > target)
+                    .await?;
+            }
+        }
+        let mut budget = BATCH_SIZE;
+        let mut cursor = None;
+        for (version, target) in &pool.target_by_version {
+            let allocated = pool
+                .allocated_by_version
+                .get(version)
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(pool.draining_by_version.get(version).copied().unwrap_or(0));
+            if budget == 0 || *target <= allocated {
+                continue;
+            }
+            let published = self
+                .state
+                .published_template(&pool.config.tenant, &pool.config.template, version)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let parameters = Default::default();
+            let chosen = self
+                .select_template_golden(
+                    &pool.config.tenant,
+                    &published,
+                    &parameters,
+                    member_deadline(),
+                )
+                .await?;
+            for _ in allocated..*target {
+                if budget == 0
+                    || self
+                        .state
+                        .reserve_service_member(
+                            &pool.config,
+                            &pool.alias_revision,
+                            version,
+                            chosen.as_deref(),
+                        )
+                        .await?
+                        .is_none()
+                {
+                    break;
+                }
+                budget -= 1;
+            }
+        }
+        loop {
+            let page = self
+                .state
+                .service_members(&pool.config, cursor.as_deref(), BATCH_SIZE)
+                .await?;
+            let more = page.len() == BATCH_SIZE;
+            for (key, member) in page {
+                cursor = Some(key);
+                if let Err(error) = self.state.sweep_service_activity(&member).await {
+                    tracing::warn!(%error, "Service member activity scan incomplete");
+                }
+                if let Err(error) = self.reconcile_service_member(&member, routes).await {
+                    tracing::warn!(%error, "Service member observation incomplete");
+                }
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn observed_members(&self, pool: &PoolIntent) -> Result<Vec<ServiceMember>> {
+        let mut cursor = None;
+        let mut members = Vec::new();
+        loop {
+            let page = self
+                .state
+                .service_members(&pool.config, cursor.as_deref(), BATCH_SIZE)
+                .await?;
+            let more = page.len() == BATCH_SIZE;
+            for (key, member) in page {
+                cursor = Some(key);
+                members.push(member);
+            }
+            if !more {
+                return Ok(members);
+            }
+        }
+    }
+
+    async fn delete_service_member(&self, member: &ServiceMember) -> Result<bool> {
+        let Some((binding, creation_started)) =
+            self.state.begin_service_member_delete(member).await?
+        else {
+            return Ok(false);
+        };
+        if creation_started {
+            let outcome = self
+                .environment
+                .delete(&binding.scope.tenant, &member.environment_id)
+                .await?;
+            Self::validate_observation(&binding, &binding.current, &outcome)?;
+            if outcome.phase != EnvironmentPhase::Deleted {
+                return Err(Error::OutcomeUnknown(
+                    "physical member deletion not confirmed".into(),
+                ));
+            }
+        }
+        self.release_environment_associations(&binding, &binding.current)
+            .await?;
+        self.state.finish_service_member_delete(member).await?;
+        Ok(true)
+    }
+
+    async fn reconcile_service_member(
+        &self,
+        member: &ServiceMember,
+        routes: &dyn RouteReadiness,
+    ) -> Result<()> {
+        if matches!(
+            member.phase,
+            ServiceMemberPhase::Draining | ServiceMemberPhase::Deleting
+        ) && self.delete_service_member(member).await?
+        {
+            return Ok(());
+        }
+        if member.phase == ServiceMemberPhase::Deleting {
+            return Ok(());
+        }
+        let Some(binding) = self.state.binding(&member.binding).await? else {
+            return Err(Error::Conflict("service member Binding missing".into()));
+        };
+        if binding.generation != member.generation
+            || binding.current.environment_id != member.environment_id
+            || binding.phase != BindingPhase::Active
+        {
+            return Err(Error::Conflict(
+                "service member Binding identity changed".into(),
+            ));
+        }
+        let retry_create = member.runtime_id.is_none()
+            && matches!(
+                member.phase,
+                ServiceMemberPhase::Starting | ServiceMemberPhase::Unknown
+            );
+        let observed = if retry_create {
+            if !self.state.mark_service_creation_started(member).await? {
+                return Ok(());
+            }
+            self.activate_service_member(binding.clone())
+                .await
+                .map(Some)
+        } else {
+            self.environment
+                .get(&member.binding.tenant, &member.environment_id)
+                .await
+                .map_err(Error::from)
+        };
+        let observed = match observed {
+            Ok(observed) => observed,
+            Err(error) => {
+                if member.phase != ServiceMemberPhase::Starting {
+                    self.state
+                        .observe_service_member_route(
+                            member,
+                            unavailable_phase(member),
+                            member.runtime_id.as_deref(),
+                            false,
+                        )
+                        .await?;
+                }
+                return Err(error);
+            }
+        };
+        let (phase, runtime_id) = match observed {
+            Some(observed) => {
+                if let Err(error) =
+                    Self::validate_observation(&binding, &binding.current, &observed)
+                {
+                    self.state
+                        .observe_service_member_route(
+                            member,
+                            unavailable_phase(member),
+                            member.runtime_id.as_deref(),
+                            false,
+                        )
+                        .await?;
+                    return Err(error);
+                }
+                if member.runtime_id.is_some()
+                    && (matches!(
+                        observed.phase,
+                        EnvironmentPhase::Failed | EnvironmentPhase::Deleted
+                    ) || observed
+                        .runtime_id
+                        .as_ref()
+                        .is_some_and(|runtime| Some(runtime) != member.runtime_id.as_ref()))
+                {
+                    self.state
+                        .mark_service_runtime_failed(
+                            member,
+                            observed.phase == EnvironmentPhase::Deleted,
+                        )
+                        .await?;
+                    if let Some(current) = self
+                        .state
+                        .service_member_by_binding(&member.binding)
+                        .await?
+                    {
+                        let (phase, runtime) =
+                            project_service_member(&observed, &current, routes).await;
+                        self.state
+                            .observe_service_member_route(
+                                &current,
+                                if current.phase == ServiceMemberPhase::Draining {
+                                    current.phase
+                                } else {
+                                    phase
+                                },
+                                runtime.as_deref(),
+                                phase == ServiceMemberPhase::Ready,
+                            )
+                            .await?;
+                    }
+                    return Ok(());
+                }
+                project_service_member(&observed, member, routes).await
+            }
+            None => (ServiceMemberPhase::Unknown, member.runtime_id.clone()),
+        };
+        self.state
+            .observe_service_member_route(
+                member,
+                if member.phase == ServiceMemberPhase::Draining {
+                    member.phase
+                } else {
+                    phase
+                },
+                runtime_id.as_deref(),
+                phase == ServiceMemberPhase::Ready,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn activate_service_member(
+        &self,
+        binding: AgentBinding,
+    ) -> Result<EnvironmentObservation> {
+        let deadline = member_deadline();
+        let binding = self.settle_snapshot(binding, false, deadline).await?;
+        let published = self
+            .state
+            .published_template(
+                &binding.scope.tenant,
+                &binding.scope.template,
+                &binding.current.version,
+            )
+            .await?
+            .ok_or(Error::NotFound)?;
+        let execution = Self::binding_execution(&published, &binding.parameters, &binding.current)?;
+        self.environment.validate_execution(&execution)?;
+        let volumes =
+            creation::definitions(&published.template, &binding.parameters, &execution.mounts)?;
+        self.activate_environment(&binding, &binding.current, execution, &volumes, deadline)
+            .await
+            .map(|(observed, _)| observed)
+    }
+}
+
+async fn project_service_member(
+    observed: &EnvironmentObservation,
+    member: &ServiceMember,
+    routes: &dyn RouteReadiness,
+) -> (ServiceMemberPhase, Option<String>) {
+    if member.runtime_id.is_some() && member.runtime_id != observed.runtime_id {
+        return (ServiceMemberPhase::Unknown, member.runtime_id.clone());
+    }
+    let phase = match observed.phase {
+        EnvironmentPhase::Creating => ServiceMemberPhase::Starting,
+        EnvironmentPhase::Running if !observed.ready => ServiceMemberPhase::Starting,
+        EnvironmentPhase::Running => match &observed.runtime_id {
+            Some(runtime)
+                if routes
+                    .is_ready(&observed.tenant, &observed.id, runtime)
+                    .await
+                    .unwrap_or(false) =>
+            {
+                ServiceMemberPhase::Ready
+            }
+            _ => ServiceMemberPhase::Unknown,
+        },
+        EnvironmentPhase::Failed | EnvironmentPhase::Deleted => ServiceMemberPhase::Failed,
+        _ => ServiceMemberPhase::Unknown,
+    };
+    (phase, observed.runtime_id.clone())
+}
+
+fn unavailable_phase(member: &ServiceMember) -> ServiceMemberPhase {
+    if member.phase == ServiceMemberPhase::Draining {
+        member.phase
+    } else {
+        ServiceMemberPhase::Unknown
+    }
+}
+
+fn member_deadline() -> u64 {
+    adx_agent_core::transport::capped_deadline(
+        None,
+        adx_agent_core::limits::ENVIRONMENT_REQUEST_TIMEOUT,
+    )
+}

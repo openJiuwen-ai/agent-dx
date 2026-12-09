@@ -59,6 +59,7 @@ pub(crate) fn error_response(error: Error, trace: Option<&str>) -> Response<Prox
         Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Conflict(_) => StatusCode::CONFLICT,
+        Error::AdmissionWaitTimeout => StatusCode::TOO_MANY_REQUESTS,
         Error::NotReady(_)
         | Error::Unavailable(_)
         | Error::OutcomeUnknown(_)
@@ -71,6 +72,53 @@ pub(crate) fn error_response(error: Error, trace: Option<&str>) -> Response<Prox
         trace,
     )
 }
+pub(crate) fn session_error_response(error: Error) -> Response<ProxyBody> {
+    let (status, code, reason, retry, outcome) = match error {
+        Error::Invalid(_) => (
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+            "invalid_session_access",
+            "never",
+            "not_started",
+        ),
+        Error::AdmissionWaitTimeout => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "RESOURCE_EXHAUSTED",
+            "admission_wait_timeout",
+            "after_backoff",
+            "not_started",
+        ),
+        Error::Conflict(_) => (
+            StatusCode::CONFLICT,
+            "CONFLICT",
+            "session_conflict",
+            "never",
+            "not_started",
+        ),
+        Error::OutcomeUnknown(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OUTCOME_UNKNOWN",
+            "operation_not_confirmed",
+            "same_operation",
+            "unknown",
+        ),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "session_unavailable",
+            "after_backoff",
+            "not_started",
+        ),
+    };
+    json_response(
+        status,
+        &serde_json::json!({
+            "code": code, "message": error.to_string(), "reason": reason, "retry": retry, "outcome": outcome,
+        }),
+        None,
+    )
+}
+
 pub(crate) fn json_response(
     status: StatusCode,
     value: &serde_json::Value,

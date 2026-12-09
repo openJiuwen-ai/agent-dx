@@ -76,6 +76,21 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        if std::env::var_os("ADX_TEST_SPRING_HARNESS_PORT").is_some() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let proof = "Spring Harness through TLS Ingress and Relay: concurrent sessions share one process, with separate files and credentials";
+            assert!(
+                stderr.contains(proof),
+                "missing Spring Harness verification evidence"
+            );
+            eprintln!("{proof}");
+            let ws_proof = "Spring WebSocket: 101 keeps the TTL 0 Session Closing; relay close finalizes its receipt";
+            assert!(
+                stderr.contains(ws_proof),
+                "missing Spring WebSocket verification evidence"
+            );
+            eprintln!("{ws_proof}");
+        }
         return;
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -91,8 +106,9 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 "resources":{"cpu_millis":1000,"memory_mib":512}, "service":[{"protocol":"ws","port":18092}]
             }))
             .unwrap();
+            let state = AgentState::new(Arc::new(MemoryRepository::default()));
             let activator = Arc::new(Activator::new(
-                AgentState::new(Arc::new(MemoryRepository::default())),
+                state.clone(),
                 Arc::new(UnsupportedBackend),
             ));
             let token = "agent-ingress-stack-test-token-32-bytes";
@@ -145,7 +161,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             routes.set_ready(true);
             let ingress = Arc::new(
                 Ingress::new(
-                    Arc::new(IngressRouteResolver::new(routes)),
+                    Arc::new(IngressRouteResolver::new(routes.clone())),
                     DataPlaneL4Connector::new(H2PoolConfig::default()),
                     IngressAuthenticator::with_verifier(Arc::new(Identity)),
                     50090,
@@ -153,7 +169,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                     "127.0.0.1:1",
                     vec![],
                 )
-                .with_extension(Arc::new(AgentExtension::new(api)))
+                .with_extension(Arc::new(AgentExtension::new(api).with_pool_operator("adx-role-test-operator-secret-at-least-32-bytes").unwrap()))
                 .with_client_acl(vec!["127.0.0.1/32".parse().unwrap()], false),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -188,6 +204,204 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             .expect("HTTP create must remain bounded")
             .unwrap();
             assert_eq!(response.status(), hyper::StatusCode::NOT_IMPLEMENTED);
+            use adx_agent_core::{
+                activator::{AliasUpdate, ServiceSelector},
+                session::{AdmissionRequest, SessionScope},
+                Protocol, TemplateDraft,
+            };
+            use adx_agent_store::ServiceMemberPhase;
+            let spring_port = std::env::var("ADX_TEST_SPRING_HARNESS_PORT").ok()
+                .map(|raw| raw.parse::<u16>().expect("Spring Harness port"));
+            let backend_port = spring_port.unwrap_or(8080);
+            let shared: TemplateDraft = serde_json::from_value(json!({
+                "name": "chat", "image": "chat:1", "isolation_runtime": "runc",
+                "resources": {"cpu_millis": 1000, "memory_mib": 512},
+                "shared_service": true, "admission_wait_timeout_ms": 120,
+                "service": [{"protocol": "http", "port": backend_port}, {"protocol": "ws", "port": spring_port.unwrap_or(8081)}],
+                "readiness_probe": {"http_get": {"port": backend_port, "path": "/ready"}}
+            })).unwrap();
+            state.publish("tenant", &shared).await.unwrap();
+            let alias: AliasUpdate = serde_json::from_value(json!({
+                "config": {"tenant":"tenant", "template":"chat", "alias":"prod", "seed":"seed",
+                    "versions":[{"version":"1", "weight":1}]},
+                "operation_id":"enable",
+                "service_pool": {"reserved_replicas":1, "min_replicas":1, "max_replicas":1,
+                    "target_cpu_percent":65, "target_memory_percent":70,
+                    "target_concurrency":6, "max_concurrency_per_replica":8,
+                    "sample_period_seconds":30, "scale_out_window_seconds":60, "scale_in_window_seconds":300,
+                    "scale_out_cooldown_seconds":30, "scale_in_cooldown_seconds":300, "drain_alert_seconds":900}
+            })).unwrap();
+            let alias = state.update_alias(&alias).await.unwrap();
+            let member = state.reserve_service_member(&alias.config, &alias.revision, "1", None).await.unwrap().unwrap();
+            state.observe_service_member(&member, ServiceMemberPhase::Ready, Some("runtime")).await.unwrap();
+            let mut occupied = Vec::new();
+            for index in 0..8 {
+                let input = AdmissionRequest {
+                    scope: SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S1".into() },
+                    request_id: format!("existing-{index}"), owner:"fixture".into(),
+                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), metadata_digest: None,
+                };
+                let adx_agent_core::session::Admission::Reserved(receipt) =
+                    state.try_admit_service(&input, adx_agent_core::unix_time_millis()+1000).await.unwrap()
+                else { panic!("expected fixture reservation") };
+                occupied.push((input, receipt));
+            }
+            let fake_operator = "Bearer adx-role-test-operator-secret-at-least-32-bytes";
+            let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
+            for (operator, expected) in [(None, hyper::StatusCode::FORBIDDEN), (Some(fake_operator), hyper::StatusCode::OK)] {
+                let mut pool_request = hyper::Request::get(pool_path)
+                    .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user");
+                if let Some(token) = operator {
+                    pool_request = pool_request.header("X-ADX-Pool-Authorization", token);
+                }
+                let pool_response = sender.send_request(pool_request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
+                assert_eq!(pool_response.status(), expected);
+                let _ = http_body_util::BodyExt::collect(pool_response.into_body()).await.unwrap();
+            }
+            let bypass = hyper::Request::get(format!("/agent/http/state?target=urn:adx:instance:{}&port={backend_port}", member.environment_id))
+                .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
+                .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
+            let rejected = sender.send_request(bypass).await.unwrap();
+            assert_eq!(rejected.status(), hyper::StatusCode::FORBIDDEN);
+            let _ = http_body_util::BodyExt::collect(rejected.into_body()).await.unwrap();
+            for protocol in ["http", "ws"] {
+                let mut request = hyper::Request::get(format!("/agent/{protocol}/chat?target=urn:adx:template:chat:prod&sessionId=S1"))
+                    .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
+                    .header("X-Request-Id", format!("waiting-{protocol}")).header("X-ADX-Session-TTL-Seconds", "0");
+                if protocol == "ws" {
+                    request = request.header("Connection", "Upgrade").header("Upgrade", "websocket")
+                        .header("Sec-WebSocket-Version", "13").header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+                }
+                let before = std::time::Instant::now();
+                let response = sender.send_request(request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), hyper::StatusCode::TOO_MANY_REQUESTS);
+                assert!(before.elapsed() >= Duration::from_millis(110));
+                assert_eq!(response.headers()["x-request-id"], format!("waiting-{protocol}"));
+                let bytes = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
+                let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(error["reason"], "admission_wait_timeout");
+                assert_eq!(error["outcome"], "not_started");
+            }
+            let scope = SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S1".into() };
+            let session = state.session(&scope).await.unwrap().unwrap();
+            assert_eq!(session.effective_ttl_seconds, 120);
+            assert_eq!(session.in_flight, 8);
+            let direct = hyper::Request::get("/agent/http/chat?target=urn:adx:template:chat:1&sessionId=S2")
+                .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
+                .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
+            let response = sender.send_request(direct).await.unwrap();
+            assert_eq!(response.status(), hyper::StatusCode::BAD_REQUEST);
+
+            if let Some(port) = spring_port {
+                for (request, receipt) in occupied {
+                    state.complete_service_request(&request, &receipt.admission_id).await.unwrap();
+                }
+                use data_plane_gateway::{
+                    common::protocol::GatewayPolicy,
+                    common::route::{EnvironmentStatus, RouteInfo},
+                    node::Relay,
+                };
+                let source = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+                source.connect("192.0.2.1:9").unwrap();
+                let backend_ip = source.local_addr().unwrap().ip();
+                let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let relay_address = relay_listener.local_addr().unwrap();
+                let relay = Arc::new(Relay::new(GatewayPolicy::new(vec!["0.0.0.0/0".parse().unwrap()])).with_route_enforcement());
+                relay.activate_route(member.environment_id.clone(), "runtime".into(), backend_ip).await;
+                let relay_task = tokio::spawn(async move {
+                    while let Ok((stream, _)) = relay_listener.accept().await {
+                        let relay = relay.clone();
+                        tokio::spawn(async move { let _ = relay.serve_h2(stream).await; });
+                    }
+                });
+                routes.put(RouteInfo {
+                    instance_id: member.environment_id.clone(),
+                    environment_status: EnvironmentStatus { code: 3, ..Default::default() },
+                    tenant_id: "tenant".into(), environment_id: "runtime".into(),
+                    relay_address: relay_address.to_string(),
+                    environment_ip: backend_ip.to_string(),
+                    tunnel_security_mode: Default::default(), port_forward_security_mode: Default::default(),
+                    port_forward_routes: Vec::new(), private_service_ports: Vec::new(), e2b: None,
+                });
+                let second_tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+                let second_io = connector.connect("localhost".try_into().unwrap(), second_tcp).await.unwrap();
+                let (mut second, second_connection) =
+                    hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(second_io)).await.unwrap();
+                let second_client = tokio::spawn(second_connection);
+                let app_request = |id: &str, business_id: &str, value: Option<&'static str>| {
+                    let method = if value.is_some() { "POST" } else { "GET" };
+                    hyper::Request::builder().method(method)
+                        .uri(format!("/agent/http/state?target=urn:adx:template:chat:prod&sessionId={id}"))
+                        .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")
+                        .header("Authorization", format!("Bearer fixture-{business_id}"))
+                        .header("Content-Type", "text/plain")
+                        .body(http_body_util::Full::new(bytes::Bytes::from_static(value.unwrap_or_default().as_bytes())))
+                        .unwrap()
+                };
+                let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
+                let (left, right) = tokio::join!(
+                    sender.send_request(app_request("S1", "S1", Some("alpha"))),
+                    second.send_request(app_request("S2", "S2", Some("beta"))),
+                );
+                let left = left.unwrap();
+                let right = right.unwrap();
+                assert_eq!(left.status(), hyper::StatusCode::OK, "Spring Harness port {port}");
+                assert_eq!(right.status(), hyper::StatusCode::OK);
+                let (left, right) = tokio::join!(
+                    http_body_util::BodyExt::collect(left.into_body()),
+                    http_body_util::BodyExt::collect(right.into_body()),
+                );
+                assert_eq!(left.unwrap().to_bytes(), right.unwrap().to_bytes());
+                for (session, expected) in [("S1", "alpha"), ("S2", "beta")] {
+                    let response = sender.send_request(app_request(session, session, None)).await.unwrap();
+                    assert_eq!(response.status(), hyper::StatusCode::OK);
+                    let data = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
+                    let state: serde_json::Value = serde_json::from_slice(&data).unwrap();
+                    assert_eq!(state["payload"], expected);
+                }
+                let rejected = second.send_request(app_request("S1", "S2", Some("cross-access"))).await.unwrap();
+                assert_eq!(rejected.status(), hyper::StatusCode::FORBIDDEN);
+                eprintln!("Spring Harness through TLS Ingress and Relay: concurrent sessions share one process, with separate files and credentials");
+                let ws_tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+                let ws_io = connector.connect("localhost".try_into().unwrap(), ws_tcp).await.unwrap();
+                let (mut ws_sender, ws_connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(ws_io)).await.unwrap();
+                let ws_client = tokio::spawn(ws_connection.with_upgrades());
+                let ws_request = hyper::Request::get("/agent/ws/echo?target=urn:adx:template:chat:prod&sessionId=S3")
+                    .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user").header("Authorization", "Bearer fixture-S3")
+                    .header("Connection", "Upgrade").header("Upgrade", "websocket").header("Sec-WebSocket-Version", "13")
+                    .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("X-ADX-Session-TTL-Seconds", "0")
+                    .body(http_body_util::Full::new(bytes::Bytes::new())).unwrap();
+                let mut response = ws_sender.send_request(ws_request).await.unwrap();
+                assert_eq!(response.status(), hyper::StatusCode::SWITCHING_PROTOCOLS);
+                let websocket = SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S3".into() };
+                let saved = state.session(&websocket).await.unwrap().unwrap();
+                assert_eq!(saved.phase, adx_agent_core::session::SessionPhase::Closing);
+                assert_eq!(saved.in_flight, 1);
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut wire = hyper_util::rt::TokioIo::new(hyper::upgrade::on(&mut response).await.unwrap());
+                wire.write_all(&[0x81, 0x81, 1, 2, 3, 4, b'x' ^ 1]).await.unwrap();
+                let mut reply = [0; 3];
+                tokio::time::timeout(Duration::from_secs(3), wire.read_exact(&mut reply)).await.unwrap().unwrap();
+                assert_eq!(reply, [0x81, 1, b'x']);
+                wire.write_all(&[0x88, 0x80, 1, 2, 3, 4]).await.unwrap();
+                let mut close = [0; 2];
+                tokio::time::timeout(Duration::from_secs(3), wire.read_exact(&mut close)).await.unwrap().unwrap();
+                assert_eq!(close[0] & 0x0f, 8);
+                wire.shutdown().await.unwrap();
+                drop(wire);
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if state.session(&websocket).await.unwrap().unwrap().phase == adx_agent_core::session::SessionPhase::Closed {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.expect("closing the upgraded connection releases the original slot");
+                ws_client.abort();
+                eprintln!("Spring WebSocket: 101 keeps the TTL 0 Session Closing; relay close finalizes its receipt");
+                second_client.abort();
+                relay_task.abort();
+            }
             client.abort();
             http_server.abort();
             act_server.abort();

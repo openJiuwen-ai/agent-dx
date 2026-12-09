@@ -73,6 +73,14 @@ fn redis_client(url: &str) -> redis::RedisResult<redis::Client> {
 // only the revision string is decoded, so application u64 fields never pass through Lua numbers.
 const CAS: &str = r#"
 local count = tonumber(ARGV[1])
+local after = tonumber(ARGV[count*3+2])
+local before = tonumber(ARGV[count*3+3])
+local retention = cjson.decode(ARGV[count*3+4])
+if after or before then
+  local time = redis.call('TIME')
+  local now = tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
+  if (after and now < after) or (before and now >= before) then return 0 end
+end
 for i = count + 1, #KEYS do
   local kind = redis.call('TYPE', KEYS[i]).ok
   if kind ~= 'none' and kind ~= 'zset' then return redis.error_reply('invalid index type') end
@@ -97,7 +105,12 @@ for i = 1, count do
     redis.call('DEL', key)
     for _, index in ipairs(indexes) do redis.call('ZREM', KEYS[index], key) end
   elseif replacement ~= '' then
-    redis.call('SET', key, replacement)
+    local ttl = retention[tostring(i)]
+    if ttl then
+      redis.call('SET', key, replacement, 'PX', ttl)
+    else
+      redis.call('SET', key, replacement)
+    end
     for _, index in ipairs(indexes) do redis.call('ZADD', KEYS[index], 0, key) end
   end
 end
@@ -259,6 +272,13 @@ impl RedisRepository {
 
 #[async_trait]
 impl Repository for RedisRepository {
+    async fn time_ms(&self) -> Result<u64> {
+        let (seconds, micros): (u64, u64) = self.execute(redis::cmd("TIME"), false).await?;
+        seconds
+            .checked_mul(1_000)
+            .and_then(|value| value.checked_add(micros / 1_000))
+            .ok_or_else(|| Error::Corrupt("Redis clock outside the supported range".into()))
+    }
     async fn get(&self, key: &Key) -> Result<Option<Record>> {
         let mut command = redis::cmd("GET");
         command.arg(self.key(key));
@@ -311,6 +331,30 @@ impl Repository for RedisRepository {
             command
                 .arg(serde_json::to_string(&positions).map_err(|e| Error::Invalid(e.to_string()))?);
         }
+        command
+            .arg(
+                tx.not_before_unix_ms
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            )
+            .arg(
+                tx.before_unix_ms
+                    .map(|value| value.to_string())
+                    .unwrap_or_default(),
+            );
+        let retention: std::collections::BTreeMap<_, _> = tx
+            .checks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, check)| {
+                tx.retention_ms
+                    .get(&check.key)
+                    .map(|ttl| ((index + 1).to_string(), *ttl))
+            })
+            .collect();
+        command.arg(
+            serde_json::to_string(&retention).map_err(|error| Error::Invalid(error.to_string()))?,
+        );
         let result: i64 = self.execute(command, true).await?;
         match result {
             0 => Ok(false),

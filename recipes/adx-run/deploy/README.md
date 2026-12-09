@@ -77,3 +77,13 @@ make -C recipes/adx-run check JOBS=4
 # Or build a standalone release bundle in an isolated target directory:
 CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 ```
+
+
+## 共享别名部署
+
+启动配置见 [共享别名成员就绪](../activator/README.md#共享别名成员就绪)。
+
+- Run Ingress 与 Activator 通过同一份 `ADX_RUN_ROUTE_PROBE_TOKEN` 在私有 HTTPS 地址执行只读路由探针。证书名称须匹配地址。
+- 受信业务入口只暴露共享会话业务路径。专用 Run Ingress 可用 `ADX_RUN_SERVICE_ONLY=true` 禁用原生直连、CONNECT、SSH 和管理路由。运营者使用独立的私有管理入口。通过网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
+- 最终用户的 Session 访问授权由受信业务入口处理，Harness 按会话隔离请求上下文、工作区与业务凭据。转发可以携带 Harness 所需的业务 Authorization。
+- 可在 Activator 配置 `service_metrics.url` 指向私有 HTTPS Prometheus 查询端。必要时设置 `ca_file` 和 `token_env`。adxlet 抓取端需要提供 `/metrics/environments` 和三个 Environment 明细指标。缺少新鲜 CPU 或内存证据时，完整的缩容窗口无法形成。

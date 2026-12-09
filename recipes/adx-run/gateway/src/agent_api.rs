@@ -124,8 +124,10 @@ struct AliasInput {
     seed: String,
     versions: Vec<adx_agent_core::alias::VersionWeight>,
     expected_revision: Option<String>,
+    service_pool: Option<adx_agent_core::service_pool::ServicePoolPolicy>,
+    operation_id: Option<String>,
 }
-fn segment(value: &str) -> Result<String, Error> {
+pub(crate) fn segment(value: &str) -> Result<String, Error> {
     let value = percent_encoding::percent_decode_str(value)
         .decode_utf8()
         .map_err(|_| Error::Invalid("invalid UTF-8 path identifier".into()))?
@@ -234,6 +236,8 @@ impl AgentApi {
                     versions: input.versions,
                 },
                 expected_revision: input.expected_revision,
+                service_pool: input.service_pool,
+                operation_id: input.operation_id,
             };
             return Ok(serde_json::json!({"alias":managed.update_alias(ctx, &request).await?}));
         }
@@ -364,7 +368,7 @@ impl AgentApi {
     }
 }
 
-async fn decode_body<T: serde::de::DeserializeOwned>(
+pub(crate) async fn decode_body<T: serde::de::DeserializeOwned>(
     body: hyper::body::Incoming,
 ) -> Result<T, Error> {
     let bytes = read_body(body).await?;

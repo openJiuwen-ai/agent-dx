@@ -1,32 +1,76 @@
 use crate::*;
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 use tokio::sync::Mutex;
 
 /// Explicit test fixture, never selected automatically after a Redis failure.
 #[derive(Default)]
 pub struct MemoryRepository {
     state: Mutex<MemoryState>,
+    clock: Option<Arc<AtomicU64>>,
+}
+
+impl MemoryRepository {
+    pub fn with_clock(clock: Arc<AtomicU64>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::default()
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.clock
+            .as_ref()
+            .map_or_else(adx_agent_core::unix_time_millis, |clock| {
+                clock.load(Ordering::SeqCst)
+            })
+    }
 }
 #[derive(Default)]
 struct MemoryState {
     records: BTreeMap<String, Record>,
+    expirations: BTreeMap<String, u64>,
     indexes: BTreeMap<Index, BTreeSet<String>>,
 }
 
 #[async_trait]
 impl Repository for MemoryRepository {
+    async fn time_ms(&self) -> Result<u64> {
+        Ok(self.now())
+    }
     async fn get(&self, key: &Key) -> Result<Option<Record>> {
-        Ok(self.state.lock().await.records.get(&key.0).cloned())
+        let mut state = self.state.lock().await;
+        state.expire(key, self.now());
+        Ok(state.records.get(&key.0).cloned())
     }
     async fn commit(&self, tx: &Transaction) -> Result<bool> {
         let mut state = self.state.lock().await;
+        let now = self.now();
+        if tx.not_before_unix_ms.is_some_and(|bound| now < bound)
+            || tx.before_unix_ms.is_some_and(|bound| now >= bound)
+        {
+            return Ok(false);
+        }
         for check in &tx.checks {
+            state.expire(&check.key, now);
             if state.records.get(&check.key.0).map(|r| &r.revision) != check.expected.as_ref() {
                 return Ok(false);
             }
         }
         for put in &tx.puts {
             state.records.insert(put.key.0.clone(), put.record.clone());
+            if let Some(ttl) = tx.retention_ms.get(&put.key) {
+                state
+                    .expirations
+                    .insert(put.key.0.clone(), now.saturating_add(*ttl));
+            } else {
+                state.expirations.remove(&put.key.0);
+            }
             for index in &put.key.1 {
                 state
                     .indexes
@@ -37,6 +81,7 @@ impl Repository for MemoryRepository {
         }
         for key in &tx.deletes {
             state.records.remove(&key.0);
+            state.expirations.remove(&key.0);
             for index in &key.1 {
                 if let Some(members) = state.indexes.get_mut(index) {
                     members.remove(&key.0);
@@ -69,5 +114,18 @@ impl Repository for MemoryRepository {
                     .ok_or_else(|| Error::Corrupt("AgentBinding index member missing".into()))
             })
             .collect()
+    }
+}
+
+impl MemoryState {
+    fn expire(&mut self, key: &Key, now: u64) {
+        if self
+            .expirations
+            .get(&key.0)
+            .is_some_and(|&deadline| deadline <= now)
+        {
+            self.expirations.remove(&key.0);
+            self.records.remove(&key.0);
+        }
     }
 }

@@ -72,6 +72,8 @@ impl ExecutionSpec {
     pub fn validate(&self) -> ValidationResult {
         let template = TemplateVersion {
             name: "execution".into(),
+            shared_service: false,
+            admission_wait_timeout_ms: None,
             version: "1".into(),
             image: self.image.clone(),
             isolation_runtime: self.isolation_runtime.clone(),

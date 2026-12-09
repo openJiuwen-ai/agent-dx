@@ -229,3 +229,18 @@ HTTP 模式复用线上既有 CREATE 错误协议：409 的 `message` 必须精�
 API Server 在重放 CREATE 成功缓存前校验现有本地 Env 目录，Activator 直接使用已确认的 CREATE 成功响应，不再增加成功后的 GET。该 Activator 行为需要配套 API Server 的成功缓存校验修复；终态 409 后确认原 Env 不存在的 GET 仍保留。
 
 Alias目标变化会先退役原候选；清理完成时同时移除该候选的创建尝试元数据，不改Binding generation。此机制不会改变业务请求对current的解析、主动暂停旧Env或保留休眠状态的既有灰度行为。
+
+### 共享别名成员就绪
+
+共享池控制器启用时，`service_route_probe.url` 指向 Run Ingress 的私有 HTTPS 服务地址，`service_route_probe.ca_file` 可以指定该地址所需的 CA 文件。证书名称须与 HTTPS 地址匹配。两端通过环境变量 `ADX_RUN_ROUTE_PROBE_TOKEN` 注入同一份只读路由探针凭据。
+
+```json
+{
+  "service_route_probe": {
+    "url": "https://run-ingress.internal.example",
+    "ca_file": "/run/tls/ingress-ca.pem"
+  }
+}
+```
+
+控制器在别名配置提交后逐批持久化并创建固定版本成员。Platform 报告 `Running`、`ready=true` 和运行 ID，且 Run Ingress 的路由表可见同一代次时，成员进入 `ready`。探针直接读取路由表。已经启动但暂时缺少匹配路由的成员进入 `unknown`。

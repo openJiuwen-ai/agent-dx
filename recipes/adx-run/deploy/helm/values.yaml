@@ -18,6 +18,12 @@ run:
   redis_host: ''
   redis_db: 1
   timeout_seconds: 120
+  shared_pool:
+    route_probe_url: ''
+    secret: ''
+    prometheus_url: ''
+    prometheus_token: false
+    service_only_ingress: false
 
 secrets:
   core: runtime-credentials

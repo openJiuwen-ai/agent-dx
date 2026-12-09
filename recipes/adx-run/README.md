@@ -62,6 +62,13 @@ prefer_golden_snapshot_source: false
 
 Agent 模板无需逐镜像注册预装 profile。Environment Running 仍不等于业务端口通过自定义就绪检查。
 
+## 共享服务模板发布字段
+
+模板版本可以声明 `"shared_service": true`，表明 Harness 支持在同一个进程中隔离多个 Session。
+启用时需要声明 HTTP 或 WebSocket 端口、就绪探针，保持 `lifecycle.idle_timeout_seconds` 为 0，
+并确保环境变量、挂载和卷无需依赖请求参数。发布时可提供正整数毫秒
+`admission_wait_timeout_ms`，其值作为不可变模板版本的一部分保存。模板发布只写入版本的规格。
+
 ## 自动暂停与按需恢复
 
 模板可声明 `lifecycle`，由 Activator 透传至公共 Sandbox 创建接口：
@@ -178,7 +185,33 @@ Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 
 
 启用固定租户时，所有能访问 Run Ingress 的客户端都可以以该租户身份调用管理端点，包括发布模板、更新 Alias 和删除 Binding。将 Run Ingress 和 Core API Server 的入口与不可信客户端及沙箱网络隔离。
 
-Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, expected_revision?}`，返回 `{alias:{config,revision}}`；tenant 由 Gateway 按与模板发布相同的规则确定。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
+Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{alias}`。PUT 请求为 `{seed, versions, expected_revision?, service_pool?, operation_id?}`，返回 `{alias:{config,revision,service_pool?}}`。Gateway 从调用者凭据解析租户。共享别名更新须携带 `operation_id`，已有别名须携带当前 `expected_revision`。同一操作 ID 可原样重试并回读原修订。省略整个 `service_pool` 时沿用已保存的策略。提交完整策略并省略其中的 `admission_wait_timeout_ms` 时清除别名覆盖。示例见 [Alias 配置](activator/README.md#别名收敛配置)。
+
+共享别名 PUT 示例首次配置版本 7 的 2 个目标位置。
+
+```json
+{
+  "seed": "chat-v1",
+  "versions": [{"version": "7", "weight": 100}],
+  "operation_id": "prod-initial",
+  "service_pool": {
+    "reserved_replicas": 2,
+    "min_replicas": 1,
+    "max_replicas": 8,
+    "target_cpu_percent": 65,
+    "target_memory_percent": 70,
+    "target_concurrency": 6,
+    "max_concurrency_per_replica": 8,
+    "admission_wait_timeout_ms": 1500,
+    "sample_period_seconds": 30,
+    "scale_out_window_seconds": 60,
+    "scale_in_window_seconds": 300,
+    "scale_out_cooldown_seconds": 30,
+    "scale_in_cooldown_seconds": 300,
+    "drain_alert_seconds": 900
+  }
+}
+```
 
 SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文件入口从 Activator 的只读 Binding/模板联合结果读取实际版本配置与 EnvID，不重新根据 Alias 选择模板，也不因查询元数据创建 Env。业务会话鉴权、下载令牌与文件范围检查仍由 Ingress 负责。
 
@@ -272,3 +305,40 @@ Template 的 service 声明 HTTP/WS/SSH 协议及端口，例如 `[{"protocol":"
 创建重试由Activator管理：Binding保存当前创建尝试序号及5→10→20→40→60秒封顶的退避时间，Env ID保持不变；每轮先查询Env。升级候选不存在时，在第一次创建及后续重试前统一检查旧Env已Paused/Deleted或不存在，不区分模板卷模式。旧Env尚未暂停只延后检查。确定分配前取消可推进Request ID；HTTP与嵌入式模式也可在原CREATE明确终态且原Env再次查询确认不存在后推进。序号单调递增且成功后不清零，不作为累计恢复次数上限；退避秒数同样跨删除事件累积，成功不归零，后续恢复沿用上次退避并在60秒封顶，引用退役清除元数据后才重置；每次推进后仍按持久化退避等待后续请求。普通404/409和未知结果均不授权推进。Activator为创建请求注入统一的3次故障重启策略，由Platform执行，模板无需新增配置。详见[创建排队取消与退避](activator/README.md#创建排队取消与退避)和[已删除Env的请求触发重试](activator/README.md#已删除-env-的请求触发重试)。
 
 候选创建通过后，reconcile 在切换前还会再查一次旧Env相态：已休眠则立即把候选checkpoint再切换，仍活跃则保持候选Running切换（详见[休眠沙箱升级时立即checkpoint](activator/README.md#休眠沙箱升级时立即-checkpoint)）。
+
+
+## 共享服务别名
+
+请求使用 `urn:adx:template:<模板>:<别名>` 和一个 `sessionId`。同一租户、模板、别名和 Session ID 的请求使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 1800，0 允许本次请求并把会话置于关闭中。每次成功准入更新有效 TTL，最后一项活动确认结束后再启动空闲计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
+
+```http
+POST /agent/http/chat?target=urn:adx:template:chat:prod&sessionId=S1
+X-Request-Id: chat-001
+X-ADX-Session-TTL-Seconds: 120
+
+GET /agent/ws/chat?target=urn:adx:template:chat:prod&sessionId=S2
+X-Request-Id: chat-002
+X-ADX-Session-TTL-Seconds: 0
+Upgrade: websocket
+```
+
+WebSocket 客户端还需生成标准握手头。共享别名的 Session 调用禁止启动参数和显式 Binding Header。共享固定版本的 Session 调用返回 400。受管成员的 Binding 管理、实例 URN 和 SSH 由成员归属检查保护。
+
+已绑定成员满载，或新 Session 所选版本的合格成员均满载时，Activator 等待原子准入。每次首次满载按别名覆盖、实际模板版本发布值、2000 毫秒的顺序确定窗口，并受请求总期限限制。别名覆盖和模板值均为正整数毫秒。继续满载至窗口结束且确认本次未准入时返回 HTTP 429，错误 `code=RESOURCE_EXHAUSTED`、`reason=admission_wait_timeout`、`retry=after_backoff`、`outcome=not_started`。未就绪返回 503，关闭、过期和重用请求 ID 等冲突返回 409。结果未知时以 `OUTCOME_UNKNOWN` 和原请求 ID 核对收据。
+
+### 操作与核对
+
+共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。在私有管理入口使用租户认证。池级查询、成员分页和变更附带 `X-ADX-Pool-Authorization: Bearer <operator-token>`。配置令牌从 `ADX_RUN_POOL_OPERATOR_TOKEN` 读取。
+
+| 操作 | 路径和参数 |
+| --- | --- |
+| 查看池状态 | `GET /`，返回 `pool.scale_revision`、目标数量、物理占用、状态计数、准入压力和 Ready 缺口 |
+| 分页看成员 | `GET /members?page_size=50`，继续使用返回的 `next_page_token` |
+| 设置手动目标 | `PUT /scale`，提交 `{"mode":"manual","target":3,"expected_revision":"<scale_revision>","operation_id":"scale-1"}` |
+| 恢复自动伸缩 | `PUT /scale`，提交 `mode=auto`、池修订和新操作 ID |
+| 退役 | `POST /retire`，提交池修订和操作 ID |
+| 查询操作 | `GET /operations/{operationId}`，接受的异步请求返回 202 和 `Location` |
+| 查看会话和收据 | `GET /sessions/{sessionId}` 或 `GET /sessions/{sessionId}/requests/{requestId}` |
+| 关闭、恢复或重建 | `POST /sessions/{sessionId}/close`、`/recover` 或 `/rebuild`，提交 `expected_revision`（会话映射修订）和操作 ID。重建另传 `accept_context_loss: true`。 |
+
+切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。物理容量须在成员删除获 Platform 确认后才释放。管理响应提供成员状态和占用，便于定位仍在排空的成员。
