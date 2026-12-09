@@ -804,7 +804,7 @@ impl CoordinatorRpc {
         session: Session,
         placement: Placement,
         peers: Peers,
-        node_tls: impl Into<RpcClient>,
+        node_tls: RpcClient,
         timeout: Duration,
     ) -> Result<Self> {
         Self::with_node_recovery_limits(
@@ -823,7 +823,7 @@ impl CoordinatorRpc {
         session: Session,
         placement: Placement,
         peers: Peers,
-        node_tls: impl Into<RpcClient>,
+        node_tls: RpcClient,
         timeout: Duration,
         heartbeat_timeout: Duration,
     ) -> Result<Self> {
@@ -848,7 +848,7 @@ impl CoordinatorRpc {
         session: Session,
         placement: Placement,
         peers: Peers,
-        node_tls: impl Into<RpcClient>,
+        node_tls: RpcClient,
         timeout: Duration,
         heartbeat_timeout: Duration,
         unconfirmed_probe_failures: u32,
@@ -858,7 +858,7 @@ impl CoordinatorRpc {
             session,
             placement,
             peers,
-            node_tls.into(),
+            node_tls,
             timeout,
             heartbeat_timeout,
             unconfirmed_probe_failures,

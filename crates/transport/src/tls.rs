@@ -153,11 +153,22 @@ fn validate_identity(
         .with_client_auth_cert(certificates, key)?;
     Ok(())
 }
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerMode {
+    /// Require a static DER -> identity peer map (fail closed when empty).
+    #[default]
+    Certificates,
+    /// Trust the TLS-verified client and its authenticated metadata identity.
+    CaOnly,
+}
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsFiles {
     #[serde(default)]
     pub mode: crate::rpc::SecurityMode,
+    #[serde(default)]
+    pub peer_mode: PeerMode,
     #[serde(default)]
     pub ca: PathBuf,
     #[serde(default)]
@@ -257,7 +268,11 @@ impl TlsFiles {
             ));
         }
         let (server, client, peers) = self.load()?;
-        Ok((Some(server), client.into(), peers))
+        Ok((
+            Some(server),
+            crate::rpc::RpcClient::tls(client, principal),
+            peers,
+        ))
     }
 
     pub fn load(
@@ -276,6 +291,36 @@ impl TlsFiles {
             std::fs::read(&self.certificate)?,
             std::fs::read(&self.private_key)?,
         );
+        if self.peer_mode == PeerMode::CaOnly {
+            if !self.peers.is_empty() {
+                adx_observability::warn!(
+                    peers = self.peers.len(),
+                    "tls.peers is ignored because tls.peer_mode is ca_only"
+                );
+            }
+            adx_observability::warn!(
+                "ADX TLS peer mode is ca_only; node/component identity is declared in authenticated RPC metadata and the CA is the trust boundary"
+            );
+            let client = grpc_client_config(
+                &self.ca,
+                &self.certificate,
+                &self.private_key,
+                &self.server_name,
+            )?;
+            return Ok((
+                ServerTlsConfig::new()
+                    .identity(identity)
+                    .client_ca_root(Certificate::from_pem(std::fs::read(&self.ca)?)),
+                client,
+                Peers::ca_only(),
+            ));
+        }
+        if self.peers.is_empty() {
+            return Err(
+                "TLS peer identities required; set tls.peer_mode: ca_only for CA-only identity"
+                    .into(),
+            );
+        }
         let mut by_der = BTreeMap::<Vec<u8>, (Vec<Principal>, std::path::PathBuf)>::new();
         for (role, path) in &self.peers {
             let principal = match role.as_str() {
@@ -373,6 +418,7 @@ mod tests {
     fn files(peers: &[(&str, PathBuf)]) -> TlsFiles {
         TlsFiles {
             mode: crate::rpc::SecurityMode::Mtls,
+            peer_mode: PeerMode::Certificates,
             ca: fixture("ca.crt"),
             certificate: fixture("server.crt"),
             private_key: fixture("server.key"),
@@ -407,11 +453,24 @@ mod tests {
     }
 
     #[test]
-    fn alias_only_duplicate_der_keeps_first_component_identity() {
+    fn component_aliases_only_use_certificate_mapping() {
         let tls = files(&[
             ("apiserver", fixture("server.der")),
             ("ingress", fixture("server.der")),
         ]);
+        assert!(tls.load().is_ok());
+    }
+
+    #[test]
+    fn component_aliases_only_require_readable_der_in_certificates_mode() {
+        let tls = files(&[("coordinator", PathBuf::from("/nonexistent/coordinator.der"))]);
+        assert!(tls.load().is_err());
+    }
+
+    #[test]
+    fn component_aliases_only_ignore_der_in_explicit_ca_only_mode() {
+        let mut tls = files(&[("coordinator", PathBuf::from("/nonexistent/coordinator.der"))]);
+        tls.peer_mode = PeerMode::CaOnly;
         assert!(tls.load().is_ok());
     }
 
@@ -426,8 +485,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_peer_set_is_rejected() {
-        assert!(files(&[]).load().is_err());
+    fn empty_peer_set_requires_explicit_ca_only_mode() {
+        let error = files(&[]).load().err().expect("load must fail").to_string();
+        assert!(error.contains("tls.peer_mode: ca_only"), "{error}");
+
+        let mut tls = files(&[]);
+        tls.peer_mode = PeerMode::CaOnly;
+        assert!(tls.load().is_ok());
     }
 
     #[test]

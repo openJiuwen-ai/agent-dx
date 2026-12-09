@@ -37,9 +37,13 @@ async fn terminal_seed_create_failure_scenario() {
         pause_writes_after_remove: Mutex::new(None),
     });
     let sink = Arc::new(
-        CoordinatorStateSink::new(channel(address, "node").await, Duration::from_secs(2))
-            .unwrap()
-            .with_session("golden-boot".into()),
+        CoordinatorStateSink::new(
+            channel(address, "node").await,
+            Principal::Node("node".into()),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .with_session("golden-boot".into()),
     );
     let manager = Arc::new(Adxlet::new(
         "node".into(),
