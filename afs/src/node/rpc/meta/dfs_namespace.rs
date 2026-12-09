@@ -406,28 +406,25 @@ impl crate::node::vfs::dfs::DfsMeta for GrpcDfsMeta {
     ) -> afs_error::Result<Option<(crate::node::vfs::dfs::OpenedForRead, crate::dfs::WriteLease)>>
     {
         let attempt_id = self.request_id();
-        let reply = self.run(
-            "afs.meta.v1.DfsMeta/ResolveWriteAuthority",
-            self.client().resolve_write_authority(
-                afs_protocol::meta::ResolveDfsWriteAuthorityRequest {
-                    caller_id: self.node_id.clone(),
-                    owner_session_id: self.session_id.clone(),
-                    operation_id: attempt_id.clone(),
-                    inode_id: inode_id.0.clone(),
-                    lease_seconds: 0,
-                    reader: Some(afs_protocol::meta::DfsWriteReaderRequest {
-                        reader,
-                        name_check: name.is_some(),
-                        namespace_id: self.namespace_id.0.clone(),
-                        parent_inode_id: name.map(|(p, _)| p.0.clone()).unwrap_or_default(),
-                        name: name.map(|(_, n)| n.to_vec()).unwrap_or_default(),
-                        share_read_cache: shared,
-                        attempt_id: attempt_id.clone(),
-                        acquire_lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
-                    }),
-                },
-            ),
-        );
+        let reply = self.run(self.client().resolve_write_authority(
+            afs_protocol::meta::ResolveDfsWriteAuthorityRequest {
+                caller_id: self.node_id.clone(),
+                owner_session_id: self.session_id.clone(),
+                operation_id: attempt_id.clone(),
+                inode_id: inode_id.0.clone(),
+                lease_seconds: 0,
+                reader: Some(afs_protocol::meta::DfsWriteReaderRequest {
+                    reader,
+                    name_check: name.is_some(),
+                    namespace_id: self.namespace_id.0.clone(),
+                    parent_inode_id: name.map(|(p, _)| p.0.clone()).unwrap_or_default(),
+                    name: name.map(|(_, n)| n.to_vec()).unwrap_or_default(),
+                    share_read_cache: shared,
+                    attempt_id: attempt_id.clone(),
+                    acquire_lease_seconds: crate::dfs::DFS_WRITE_LEASE_SECONDS,
+                }),
+            },
+        ));
         match reply {
             Ok(reply) => decode_write_reader(reply.into_inner(), inode_id, reader, &attempt_id),
             // An old Meta interpreted the zero duration as observe-only. Without
