@@ -1216,14 +1216,20 @@ async fn list_returns_snapshot_when_node_details_fail_or_exhaust_budget() {
                 StatusCode::OK,
                 "delay={delay}, filter={filter}, list={list}"
             );
-            assert_eq!(list["complete"], !filter);
+            // 节点详情超时或失败不是会话丢失：条目标 degraded，整份列表不完整。
+            // 有 IP 过滤时无法判断归属，条目不进入结果，但 complete 仍为 false。
+            assert_eq!(list["complete"], false, "delay={delay}, filter={filter}");
             assert_eq!(list["total"], if filter { 0 } else { 2 });
             if !filter {
                 assert!(
                     list["items"].as_array().unwrap().iter().all(|record| {
-                        record["node_ip"].is_null() && record["state"] == "unavailable"
+                        record["node_ip"].is_null()
+                            && record["state"] == "degraded"
+                            && record["uid"].is_null()
+                            && record["gid"].is_null()
+                            && record["mode"].is_null()
                     }),
-                    "a Home without a session must not be listed as ready: {list}"
+                    "a failed node lookup is an incomplete snapshot, not a dead session: {list}"
                 );
             }
         }
@@ -1272,6 +1278,38 @@ async fn list_returns_snapshot_while_local_home_holds_workspace_lock() {
     }
 }
 
+/// 会话还在，但 gRPC 地址解析不出 host。这不是会话丢失：点查询返回 200
+/// 且 `state=degraded`，属性仍可读；列表同样标 degraded，并且不完整。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lookup_and_list_report_degraded_when_endpoint_has_no_host() {
+    let fixture = Fixture::with_node_address("/no-host").await;
+    fixture.prepare_workspace("alice").await;
+    let (status, record) = fixture
+        .request("GET", "/v1/workspaces/alice", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["state"], "degraded");
+    assert_eq!(record["node_id"], "entry");
+    assert!(record["node_ip"].is_null(), "{record}");
+    assert_eq!(record["mode"], "0700");
+    assert!(record.get("error").is_none(), "{record}");
+
+    let (status, list) = fixture.request("GET", "/v1/workspaces", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["complete"], false);
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["items"][0]["state"], "degraded");
+    assert!(list["items"][0]["node_ip"].is_null());
+    assert_eq!(list["items"][0]["mode"], "0700");
+
+    let (status, filtered) = fixture
+        .request("GET", "/v1/workspaces?node_ip=127.0.0.1", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{filtered}");
+    assert_eq!(filtered["total"], 0);
+    assert_eq!(filtered["complete"], false);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_marks_hostname_ip_filter_as_incomplete() {
     for host in ["localhost", "home.invalid"] {
@@ -1282,6 +1320,7 @@ async fn list_marks_hostname_ip_filter_as_incomplete() {
         assert_eq!(list["total"], 1);
         assert_eq!(list["complete"], true);
         assert_eq!(list["items"][0]["node_ip"], host);
+        assert_eq!(list["items"][0]["state"], "ready");
         for ip in ["127.0.0.1", "127.0.0.2", "::1"] {
             let (status, list) = fixture
                 .request("GET", &format!("/v1/workspaces?node_ip={ip}"), Value::Null)
@@ -1734,7 +1773,8 @@ fn lookup_status_count(api: &WorkspaceApi, status: &str) -> u64 {
 }
 
 /// Home 会话过期后，点查询必须与调额一样返回 503，不能把登记的 `node_id`
-/// 包装成 `state=ready`。列表仍给出快照，但用 `unavailable` 标出故障。
+/// 包装成 `state=ready`。列表仍给出快照，但用 `unavailable` 标出确认的会话丢失。
+/// 无 IP 过滤时这次回答是完整的：Meta 已经说明没有当前会话。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lookup_does_not_report_ready_when_home_has_no_meta_session() {
     use crate::meta::store::{
@@ -1843,6 +1883,7 @@ async fn lookup_does_not_report_ready_when_home_has_no_meta_session() {
     assert_eq!(item["node_id"], "expired-home");
     assert!(item["node_ip"].is_null());
     assert_eq!(item["state"], "unavailable");
+    assert_eq!(list["complete"], true);
 
     // 会话仍在时，属性读失败只留空 uid/gid/mode，不把活着的 Home 报成无会话。
     let live = Fixture::new().await;

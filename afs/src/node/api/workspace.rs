@@ -713,7 +713,14 @@ impl WorkspaceApi {
         };
         let _timer = self.outlet_wait.start_timer();
         self.wait_outlet(&request.owner, &location, &info, &attributes, deadline)?;
-        let mut value = self.record(&request.owner, &location, &info, Some(&attributes), quota);
+        let mut value = self.record(
+            &request.owner,
+            &location,
+            &info,
+            Some(&attributes),
+            quota,
+            true,
+        );
         value["created"] = json!(created);
         Ok((
             if created {
@@ -732,16 +739,22 @@ impl WorkspaceApi {
         info: &LookupNodeReply,
         attributes: Option<&Ownership>,
         quota: Option<Value>,
+        details_ok: bool,
     ) -> Value {
-        let node_ip = home_host(info);
-        // `ready` 只表示 Home 仍有当前 Meta 会话，且端点能解析出 host。
-        // 会话过期后 `node_id` 仍是 Meta 里登记的属主，但 `node_ip` 为空；
-        // 把这种记录标成 ready 会让 ADX 亲和性钉到已经不能服务的节点。
-        // resolver 同时要求 `state=ready` 和非空 `node_ip`。
-        let state = if node_ip.is_some() {
-            "ready"
-        } else {
+        // 详情没取到时不用默认回复冒充「没有会话」。
+        let node_ip = details_ok.then(|| home_host(info)).flatten();
+        // `ready`：这次拿到了当前会话，且端点能解析出非空 host。
+        // `unavailable`：Meta 明确没有当前会话。`node_id` 仍是登记的属主，但没有地址。
+        // `degraded`：详情超时/失败，或会话还在但端点解析不出 host。Home 可能还活着。
+        // resolver 只接受 `state=ready` 和非空 `node_ip`。
+        let state = if !details_ok {
+            "degraded"
+        } else if !info.found {
             "unavailable"
+        } else if node_ip.is_none() {
+            "degraded"
+        } else {
+            "ready"
         };
         json!({"owner": owner, "epoch": location.epoch, "node_id": location.home_node_id, "node_ip": node_ip,
             "uid": attributes.map(|a| a.uid), "gid": attributes.map(|a| a.gid), "mode": attributes.map(|a| format!("{:04o}", a.mode & 0o7777)),
@@ -767,15 +780,14 @@ impl WorkspaceApi {
             .map_err(ApiError::meta)?
             .ok_or_else(ApiError::missing)?;
         let info = self.node_info(&location.home_node_id)?;
-        // 与调额、删除和 `attributes` 同一门槛。没有当前会话时属性读取会失败，
-        // 过去被吞成 `None` 后仍以 200 + `state=ready` 返回，亲和性据此选中死节点，
-        // `afs_workspace_api_requests_total{operation="lookup"}` 的 status 也仍是 200。
+        // 没有当前会话时与调额一样返回 503，不把登记的 node_id 包成 200。
+        // 会话还在、但端点解析不出 host，不是会话丢失：继续返回记录，state=degraded。
         require_current_home(&info)?;
         let attributes = match self.attributes(&location, &info, deadline) {
             Ok(attributes) => Some(attributes),
             Err(error) if error.code == "claim_conflict" => return Err(ApiError::missing()),
-            // 上面已确认会话和 host。此处的失败是单次属性读取（超时、目录暂不可读），
-            // 不是 Home 会话丢失：uid/gid/mode 留空，放置字段仍指向这个活着的 Home。
+            // 上面已确认会话仍在。此处的失败是单次属性读取（超时、目录暂不可读），
+            // 不是 Home 会话丢失：uid/gid/mode 留空。端点没有 host 时 state 为 degraded。
             // 会话丢失不会落到这个分支，它在 `require_current_home` 返回 503。
             Err(_) => None,
         };
@@ -787,7 +799,7 @@ impl WorkspaceApi {
             .map(quota_json);
         Ok((
             StatusCode::OK,
-            self.record(&owner, &location, &info, attributes.as_ref(), quota),
+            self.record(&owner, &location, &info, attributes.as_ref(), quota, true),
         ))
     }
 
@@ -942,10 +954,16 @@ impl WorkspaceApi {
             } else {
                 self.meta.workspace_node_with_timeout(&home, remaining).ok()
             };
-            if details.is_none() && filter.is_some() {
+            // 超时/失败不能 unwrap 成 found=false：那会把还活着的 Home 报成会话丢失。
+            let (info, details_ok) = match details {
+                Some(details) => (details, true),
+                None => (LookupNodeReply::default(), false),
+            };
+            // 详情没取到，或会话还在但端点解析不出 host：整份列表都不完整。
+            // 确认的会话丢失不是这种情况，无过滤时列表仍然完整。
+            if !details_ok || (info.found && home_host(&info).is_none()) {
                 complete = false;
             }
-            let info = details.unwrap_or_default();
             let ip = info
                 .node
                 .as_ref()
@@ -989,7 +1007,14 @@ impl WorkspaceApi {
                 } else {
                     None
                 };
-                items.push(self.record(&owner, &location, &info, attributes.as_ref(), quota));
+                items.push(self.record(
+                    &owner,
+                    &location,
+                    &info,
+                    attributes.as_ref(),
+                    quota,
+                    details_ok,
+                ));
             }
         }
         Ok((
@@ -1240,8 +1265,8 @@ impl ApiError {
 /// Host of the Home gRPC endpoint when Meta still has a current session.
 ///
 /// `found == false` is an expired or missing session: the root row can still
-/// name that `node_id`, but there is no address to prefer. An empty host is
-/// treated the same way so lookup does not report the node as ready.
+/// name that `node_id`, but there is no address to prefer. An empty or
+/// unparseable host is not a missing session; callers report `degraded`.
 fn home_host(info: &LookupNodeReply) -> Option<String> {
     info.node
         .as_ref()
@@ -1251,11 +1276,14 @@ fn home_host(info: &LookupNodeReply) -> Option<String> {
         .filter(|host| !host.is_empty())
 }
 
-/// Reject a Home that cannot be placed: no current Meta session, or a session
-/// whose endpoint does not yield a host. Same status and message as quota
-/// update, delete, and attribute reads (`owner_node_unavailable`, HTTP 503).
+/// Reject a point lookup whose Home has no current Meta session.
+///
+/// A live session whose endpoint does not yield a host is not this error.
+/// That record is returned with `state=degraded`. Same status and message as
+/// quota update, delete, and attribute reads when the session itself is gone
+/// (`owner_node_unavailable`, HTTP 503).
 fn require_current_home(info: &LookupNodeReply) -> Result<(), ApiError> {
-    if home_host(info).is_none() {
+    if !info.found {
         return Err(ApiError::home("Home has no current Meta session"));
     }
     Ok(())
@@ -1558,6 +1586,7 @@ mod validation_tests {
                 valid
             );
         }
+        assert_eq!(endpoint_host("/no-host"), None);
         assert_eq!(endpoint_host("http://[::1]:18888"), Some("::1".into()));
         assert_eq!(
             endpoint_host("http://10.0.0.1:18888"),
