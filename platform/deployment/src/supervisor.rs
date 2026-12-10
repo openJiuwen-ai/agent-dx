@@ -16,7 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -464,9 +464,11 @@ pub async fn run(deployment: Deployment) -> Result<()> {
     deployment.validate()?;
     let guard = acquire_lock(&deployment.state_dir)?;
     crate::config_cleanup::reclaim(&deployment.state_dir);
-    let config_directory = deployment
-        .state_dir
-        .join(format!("config-{}", std::process::id()));
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let config_directory = deployment.state_dir.join(format!(
+        "config-{timestamp}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let process_specs = deployment.render(&config_directory)?;
     // Validate the complete executable set before starting anything.
     for process in &process_specs {

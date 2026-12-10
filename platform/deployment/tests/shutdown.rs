@@ -43,6 +43,7 @@ struct Fixture {
     admin: Option<tokio::task::JoinHandle<()>>,
     drains: Arc<AtomicUsize>,
     allow_drain: Arc<AtomicBool>,
+    generated_config: Option<PathBuf>,
 }
 
 impl Fixture {
@@ -113,6 +114,7 @@ impl Fixture {
             admin,
             drains,
             allow_drain,
+            generated_config: None,
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -133,12 +135,19 @@ impl Fixture {
         })
         .await
         .expect("supervisor and fixture services must become ready");
+        fixture.generated_config = Some(
+            fs::read_dir(&fixture.state)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.join("coordinator.json").is_file())
+                .expect("running supervisor must have its generated configuration"),
+        );
         assert!(fixture.config_directory().is_dir());
         fixture
     }
 
     fn config_directory(&self) -> PathBuf {
-        self.state.join(format!("config-{}", self.child.id()))
+        self.generated_config.clone().unwrap()
     }
 
     async fn status(&self) -> Option<Value> {
