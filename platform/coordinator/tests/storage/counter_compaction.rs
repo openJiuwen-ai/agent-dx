@@ -533,7 +533,7 @@ async fn rpc_startup_keeps_epoch_fencing_fatal() {
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
-async fn scale08_summary_reads_are_fixed_and_reconciliation_repairs_missed_notifications() {
+async fn summary_reads_are_fixed_and_reconciliation_repairs_missed_notifications() {
     let mut rig = common::Redis::new().await;
     let store = counter_store(&rig).await;
     let session = store.begin(1).await.unwrap();
@@ -577,12 +577,15 @@ async fn scale08_summary_reads_are_fixed_and_reconciliation_repairs_missed_notif
         pipe.query_async::<()>(&mut connection).await.unwrap();
     }
     eprintln!(
-        "scale08 redis_populate_100k_ms={}",
+        "counter_summary redis_populate_100k_ms={}",
         populate.elapsed().as_millis()
     );
     let start = std::time::Instant::now();
     let expected = session.reconcile_business_counters().await.unwrap();
-    eprintln!("scale08 reconcile_100k_ms={}", start.elapsed().as_millis());
+    eprintln!(
+        "counter_summary reconcile_100k_ms={}",
+        start.elapsed().as_millis()
+    );
     assert_eq!(expected.creations, [100001, 0, 0]);
     redis::cmd("CONFIG")
         .arg("RESETSTAT")
@@ -594,7 +597,7 @@ async fn scale08_summary_reads_are_fixed_and_reconciliation_repairs_missed_notif
         assert_eq!(session.business_counters().await.unwrap(), expected);
     }
     eprintln!(
-        "scale08 summary_16_reads_us={}",
+        "counter_summary summary_16_reads_us={}",
         start.elapsed().as_micros()
     );
     let stats: String = redis::cmd("INFO")
@@ -605,7 +608,7 @@ async fn scale08_summary_reads_are_fixed_and_reconciliation_repairs_missed_notif
     assert!(!stats.contains("cmdstat_hvals:"));
     assert!(!stats.contains("cmdstat_hscan:"));
     assert!(stats.contains("cmdstat_hgetall:calls=16,"));
-    eprintln!("scale08 summary_read_stats={stats}");
+    eprintln!("counter_summary summary_read_stats={stats}");
     // Duplicate commits, pending retirement and folding cannot change totals.
     session.commit(record.clone()).await.unwrap();
     session
@@ -650,8 +653,8 @@ async fn scale08_summary_reads_are_fixed_and_reconciliation_repairs_missed_notif
 
 // Kept identical in the base/head comparison checkout.
 #[tokio::test]
-#[ignore = "requires dedicated real Redis; author scale08 workload"]
-async fn scale08_compare_redis_read_volume() {
+#[ignore = "requires dedicated real Redis; cumulative counter read benchmark"]
+async fn measure_counter_summary_and_pending_index_read_volume() {
     let rig = common::Redis::new().await;
     let session = counter_store(&rig).await.begin(1).await.unwrap();
     let client = redis::Client::open(rig.url.as_str()).unwrap();
@@ -698,7 +701,7 @@ async fn scale08_compare_redis_read_volume() {
         .await
         .unwrap();
     eprintln!(
-        "scale08_compare redis_reads=8 records=100000 read_p50_us={} read_p95_us={} stats={stats}",
+        "counter_reads redis_reads=8 records=100000 read_p50_us={} read_p95_us={} stats={stats}",
         times[3], times[6]
     );
     redis::cmd("CONFIG")
@@ -725,12 +728,12 @@ async fn scale08_compare_redis_read_volume() {
         .query_async(&mut connection)
         .await
         .unwrap();
-    eprintln!("scale08_compare pending_empty_active=100000 pages={pages} returned_entries={entries} elapsed_us={} stats={stats}",start.elapsed().as_micros());
+    eprintln!("counter_reads pending_empty_active=100000 pages={pages} returned_entries={entries} elapsed_us={} stats={stats}",start.elapsed().as_micros());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
-async fn scale08_reconciliation_progresses_while_lifecycle_commits_continue() {
+async fn reconciliation_progresses_while_lifecycle_commits_continue() {
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -836,7 +839,7 @@ async fn scale08_reconciliation_progresses_while_lifecycle_commits_continue() {
         .unwrap()
         .parse()
         .unwrap();
-    eprintln!("scale08_reconcile_contended elapsed_ms={elapsed_ms} commits={writes} creations={creations} scans={scans} commit_p50_us={commit_p50_us} commit_p95_us={commit_p95_us} result={repaired:?}");
+    eprintln!("counter_reconciliation elapsed_ms={elapsed_ms} commits={writes} creations={creations} scans={scans} commit_p50_us={commit_p50_us} commit_p95_us={commit_p95_us} result={repaired:?}");
     assert!(writes > 0);
     repaired.unwrap();
     // A fixed number of passes, not up to 32 rescans of 100k facts.

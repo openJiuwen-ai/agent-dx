@@ -28,13 +28,13 @@ mod maintenance;
 mod metrics;
 mod node_directory;
 mod node_retirement;
+#[cfg(test)]
+mod observability_latency_tests;
+#[cfg(test)]
+mod observability_load_tests;
 mod observation;
 mod recovery;
 mod resume;
-#[cfg(test)]
-mod scale08_latency_tests;
-#[cfg(test)]
-mod scale08_tests;
 mod scheduling;
 mod snapshot_preparation;
 mod snapshots;

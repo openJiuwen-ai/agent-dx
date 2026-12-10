@@ -321,7 +321,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut value = serde_json::to_value(super::super::scale08_tests::environment(0)).unwrap();
+        let mut value =
+            serde_json::to_value(super::super::observability_load_tests::environment(0)).unwrap();
         value["creation"] = serde_json::json!({
             "request_id":"request", "result":"unsettled", "reason":null,
             "settled_at_unix_millis":null, "started_at_unix_millis":u64::MAX
@@ -492,7 +493,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires isolated Redis; run control-rpc suite"]
-    async fn scale08_hundred_thousand_shared_observations_and_sparse_pages() {
+    async fn hundred_thousand_shared_observations_and_sparse_pages() {
         let redis = super::super::cancellation_test_redis::Redis::new().await;
         let rpc = CoordinatorRpc::new(
             redis.store().await.begin(1).await.unwrap(),
@@ -504,15 +505,15 @@ mod tests {
         .await
         .unwrap();
         let catalog = &rpc.0.lifecycle.environments;
-        let rss_before = super::super::scale08_tests::rss_kib();
+        let rss_before = super::super::observability_load_tests::rss_kib();
         let build = std::time::Instant::now();
         for i in 0..100_000 {
             catalog.insert(format!("scale-{i:06}"), scale_environment(i));
         }
         eprintln!(
-            "scale08 populate_100k_ms={} rss_before_kib={rss_before:?} rss_after_kib={:?}",
+            "observability populate_100k_ms={} rss_before_kib={rss_before:?} rss_after_kib={:?}",
             build.elapsed().as_millis(),
-            super::super::scale08_tests::rss_kib()
+            super::super::observability_load_tests::rss_kib()
         );
         let calls = catalog.snapshot_calls();
         let state = rpc.0.state.lock().await;
@@ -534,7 +535,7 @@ mod tests {
                 task.await.unwrap();
             }
             eprintln!(
-                "scale08 readers={readers} scrapes={} elapsed_us={}",
+                "observability readers={readers} scrapes={} elapsed_us={}",
                 readers * 5,
                 start.elapsed().as_micros()
             );
@@ -585,7 +586,10 @@ mod tests {
         for i in 0..1000 {
             catalog.insert(format!("scale-{i:06}"), scale_environment(i));
         }
-        eprintln!("scale08 duplicate_1000_us={}", start.elapsed().as_micros());
+        eprintln!(
+            "observability duplicate_1000_us={}",
+            start.elapsed().as_micros()
+        );
         assert_eq!(catalog.observation_summary().starting, 100000);
         drop(state);
         // A prepared authoritative rebuild replaces summaries with the directory.
@@ -603,7 +607,7 @@ mod tests {
     }
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires isolated Redis; run control-rpc suite"]
-    async fn scale08_redis_outage_retains_counters_and_exposes_cache_age() {
+    async fn redis_outage_retains_counters_and_exposes_cache_age() {
         let mut redis = super::super::cancellation_test_redis::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
         let client = redis::Client::open(redis.url.as_str()).unwrap();
@@ -646,7 +650,7 @@ mod tests {
             .parse::<f64>()
             .unwrap();
         assert!(age >= 1.0, "failed refresh must not reset cache age: {age}");
-        eprintln!("scale08 redis_outage_cache_age_seconds={age} retained_creation_count=7 state_held=true");
+        eprintln!("observability redis_outage_cache_age_seconds={age} retained_creation_count=7 state_held=true");
         // On the current-thread executor no background refresh can interleave
         // these synchronous checks. Missing history must not become counter zero.
         *rpc.0.business.write().unwrap() = None;

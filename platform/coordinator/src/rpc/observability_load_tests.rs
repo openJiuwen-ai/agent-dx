@@ -1,6 +1,6 @@
-//! Reproducible saturation workload, also run unchanged at the recorded base.
+//! Metrics scraping and lifecycle admission under a saturation workload.
 //! Readers wait after each response, so their offered rate varies with cost.
-//! Use `scale08_latency_tests` for fixed-cadence lifecycle latency comparisons.
+//! Use `observability_latency_tests` for fixed-cadence lifecycle latency comparisons.
 use super::*;
 
 pub(super) fn environment(index: usize) -> StoredEnvironment {
@@ -25,8 +25,8 @@ fn percentile(mut times: Vec<u128>, percent: usize) -> u128 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires isolated Redis; author scale08 component benchmark"]
-async fn scale08_compare_scrapes_and_lifecycle_admission() {
+#[ignore = "requires isolated Redis; metrics saturation benchmark"]
+async fn metrics_scraping_under_lifecycle_load() {
     let redis = cancellation_test_redis::Redis::new().await;
     let store = crate::storage::RedisStore::connect(&redis.url, "test", Duration::from_secs(10))
         .await
@@ -50,7 +50,7 @@ async fn scale08_compare_scrapes_and_lifecycle_admission() {
             .insert(format!("bench-{i:06}"), environment(i));
     }
     eprintln!(
-        "scale08_compare population_ms={} rss_before_kib={rss_before:?} rss_after_kib={:?}",
+        "observability_load population_ms={} rss_before_kib={rss_before:?} rss_after_kib={:?}",
         start.elapsed().as_millis(),
         rss_kib()
     );
@@ -73,15 +73,15 @@ async fn scale08_compare_scrapes_and_lifecycle_admission() {
         )
         .await
         .unwrap();
-    let gap = std::env::var("ADX_SCALE08_SCRAPE_GAP_MS")
+    let gap = std::env::var("ADX_OBSERVABILITY_LOAD_SCRAPE_GAP_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(5);
-    let spacing = std::env::var("ADX_SCALE08_ADMISSION_SPACING_MS")
+    let spacing = std::env::var("ADX_OBSERVABILITY_LOAD_ADMISSION_SPACING_MS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    eprintln!("scale08_compare scrape_gap_ms={gap} admission_spacing_ms={spacing}");
+    eprintln!("observability_load scrape_gap_ms={gap} admission_spacing_ms={spacing}");
     for readers in [0, 1, 8] {
         let before = rpc.0.lifecycle.environments.snapshot_calls();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -162,14 +162,14 @@ async fn scale08_compare_scrapes_and_lifecycle_admission() {
         }
         let scans = rpc.0.lifecycle.environments.snapshot_calls() - before;
         let count = scrapes.len();
-        eprintln!("scale08_compare readers={readers} create_p50_us={} create_p95_us={} resume_admission_p50_us={} resume_admission_p95_us={} scrapes={count} catalog_snapshots={scans} response_bytes={size} scrape_p50_us={} scrape_p95_us={}",
+        eprintln!("observability_load readers={readers} create_p50_us={} create_p95_us={} resume_admission_p50_us={} resume_admission_p95_us={} scrapes={count} catalog_snapshots={scans} response_bytes={size} scrape_p50_us={} scrape_p95_us={}",
             percentile(create_times.clone(),50),percentile(create_times,95),percentile(resume_times.clone(),50),percentile(resume_times,95),
             if count==0 {0} else {percentile(scrapes.clone(),50)},if count==0 {0} else {percentile(scrapes,95)});
     }
     let start = std::time::Instant::now();
     let text = rpc.environment_metrics().await.unwrap();
     eprintln!(
-        "scale08_compare detail_bytes={} detail_elapsed_us={}",
+        "observability_load detail_bytes={} detail_elapsed_us={}",
         text.len(),
         start.elapsed().as_micros()
     );

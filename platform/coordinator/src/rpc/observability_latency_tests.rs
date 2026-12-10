@@ -1,4 +1,4 @@
-//! Paired, fixed-cadence latency diagnosis. Copied unchanged to the base checkout.
+//! Fixed-cadence metrics scrapes with stage timings for lifecycle admission.
 use super::*;
 use serde::Serialize;
 use std::time::Instant;
@@ -98,16 +98,16 @@ fn cpu_stat() -> Option<BTreeMap<String, u64>> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "author-only fixed-cadence Redis latency diagnosis"]
-async fn scale08_fixed_cadence_latency_diagnosis() {
-    let readers = number("ADX_SCALE08_LATENCY_READERS", 0);
-    let heat_ms = number("ADX_SCALE08_LATENCY_CPU_MS", 0);
-    let background_cpu = number("ADX_SCALE08_LATENCY_BACKGROUND_CPU", 0) != 0;
-    let warmup = number("ADX_SCALE08_LATENCY_WARMUP", 100);
-    let count = number("ADX_SCALE08_LATENCY_SAMPLES", 200);
-    let cadence = Duration::from_millis(number("ADX_SCALE08_LATENCY_ADMISSION_MS", 20));
-    let scrape_period = Duration::from_millis(number("ADX_SCALE08_LATENCY_SCRAPE_MS", 1000));
-    let fsync = std::env::var("ADX_SCALE08_LATENCY_FSYNC").unwrap_or("always".into());
+#[ignore = "requires isolated Redis; fixed-cadence latency benchmark"]
+async fn measure_lifecycle_admission_with_fixed_cadence_scrapes() {
+    let readers = number("ADX_OBSERVABILITY_LATENCY_READERS", 0);
+    let heat_ms = number("ADX_OBSERVABILITY_LATENCY_CPU_MS", 0);
+    let background_cpu = number("ADX_OBSERVABILITY_LATENCY_BACKGROUND_CPU", 0) != 0;
+    let warmup = number("ADX_OBSERVABILITY_LATENCY_WARMUP", 100);
+    let count = number("ADX_OBSERVABILITY_LATENCY_SAMPLES", 200);
+    let cadence = Duration::from_millis(number("ADX_OBSERVABILITY_LATENCY_ADMISSION_MS", 20));
+    let scrape_period = Duration::from_millis(number("ADX_OBSERVABILITY_LATENCY_SCRAPE_MS", 1000));
+    let fsync = std::env::var("ADX_OBSERVABILITY_LATENCY_FSYNC").unwrap_or("always".into());
     assert!(count > 0 && readers <= 8 && ["always", "everysec", "no"].contains(&fsync.as_str()));
     let redis = cancellation_test_redis::Redis::new().await;
     let client = redis::Client::open(redis.url.as_str()).unwrap();
@@ -135,7 +135,7 @@ async fn scale08_fixed_cadence_latency_diagnosis() {
     for i in 0..100000 {
         rpc.0.lifecycle.environments.insert(
             format!("bench-{i:06}"),
-            super::scale08_tests::environment(i),
+            super::observability_load_tests::environment(i),
         );
     }
     session
@@ -160,7 +160,7 @@ async fn scale08_fixed_cadence_latency_diagnosis() {
     let mut records = Vec::new();
     for i in 0..warmup + count {
         let id = format!("latency-{i:06}");
-        let mut spec = super::scale08_tests::environment(i as usize).spec;
+        let mut spec = super::observability_load_tests::environment(i as usize).spec;
         spec.id = id.clone();
         let generation = session.next_generation().unwrap();
         records.push(EnvironmentRecord {
@@ -193,7 +193,7 @@ async fn scale08_fixed_cadence_latency_diagnosis() {
     let cpu_before = cpu_stat();
     // Optional shared wall-clock start lets independent base/head processes
     // experience the same host load. Convert once, then use a monotonic clock.
-    let delay = std::env::var("ADX_SCALE08_LATENCY_START_UNIX_MS").map_or(
+    let delay = std::env::var("ADX_OBSERVABILITY_LATENCY_START_UNIX_MS").map_or(
         Duration::from_millis(100),
         |value| {
             let target: u128 = value.parse().unwrap();
@@ -332,9 +332,9 @@ async fn scale08_fixed_cadence_latency_diagnosis() {
         "resume_total":quantiles(rows.iter().map(|r|r.resume_ns+r.publish_resume_ns)),"arrival_late":quantiles(rows.iter().map(|r|r.late_ns)),
         "catalog_snapshots":rpc.0.lifecycle.environments.snapshot_calls()-scans_before,"cpu_before":cpu_before,"cpu_after":cpu_after});
     let evidence = serde_json::json!({"summary":summary,"admissions":rows,"scrapes":scrapes,"commandstats":commandstats});
-    if let Ok(path) = std::env::var("ADX_SCALE08_LATENCY_OUTPUT") {
+    if let Ok(path) = std::env::var("ADX_OBSERVABILITY_LATENCY_OUTPUT") {
         std::fs::write(path, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
     }
-    eprintln!("scale08_latency {summary}");
+    eprintln!("observability_latency {summary}");
     assert_eq!(rows.len(), count as usize);
 }

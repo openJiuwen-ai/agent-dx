@@ -3864,7 +3864,7 @@ async fn busy_controllers_do_not_starve_other_runtime_samples() {
         .unwrap()
         .unwrap();
     eprintln!(
-        "scale08 adxlet_busy_controllers=32 runtime_samples={sample_count} sampling_elapsed_ms={}",
+        "runtime_sampling adxlet_busy_controllers=32 runtime_samples={sample_count} sampling_elapsed_ms={}",
         sampling_started.elapsed().as_millis()
     );
     assert!(
@@ -4746,7 +4746,7 @@ async fn a_paused_record_without_a_restorable_checkpoint_fails_individually() {
 }
 
 #[tokio::test]
-async fn scale08_skewed_stats_are_bounded_and_missing_samples_remain_unknown() {
+async fn skewed_stats_are_bounded_and_missing_samples_remain_unknown() {
     use std::sync::atomic::Ordering;
     let (_temp, backend, node, mut spec, assignment) = fixture();
     let node = Arc::new(node);
@@ -4788,5 +4788,5 @@ async fn scale08_skewed_stats_are_bounded_and_missing_samples_remain_unknown() {
     assert!(after.contains(
         "adx_node_environment_resource_sample_available{runtime_class=\"firecracker\"} 1\n"
     ));
-    eprintln!("scale08 skewed_node_samples=64 slow_samples=32 injected_delay_ms=200 peak_concurrency={peak} elapsed_ms={}",start.elapsed().as_millis());
+    eprintln!("runtime_sampling skewed_node_samples=64 slow_samples=32 injected_delay_ms=200 peak_concurrency={peak} elapsed_ms={}",start.elapsed().as_millis());
 }

@@ -66,7 +66,7 @@ fn deltas_preserve_u64_and_retirement_does_not_recount() {
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; run control-rpc suite"]
-async fn scale08_atomic_summary_handles_unsigned_precision_and_overflow() {
+async fn atomic_summary_handles_unsigned_precision_and_overflow() {
     let rig = crate::storage::transport_test_redis::Redis::new().await;
     let store = rig.store().await;
     let key = format!("{}:business", store.key);
