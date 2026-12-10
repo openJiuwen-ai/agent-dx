@@ -6,6 +6,9 @@ can assert routing, response parsing, and failure recovery without an implicit
 control-plane replay. Run: ``python tests/test_transport_direct.py`` (or via pytest).
 """
 
+# This file also runs as a standalone test CLI and reports checks on stdout.
+# ruff: noqa: T201
+
 import ast
 import base64
 import hashlib
@@ -1757,10 +1760,11 @@ def test_reverse_tunnel_url_uses_gateway_tunnel_alias():
             return original_client._safe_id(environment_id)
 
     class FakeTunnelClient:
-        def __init__(self, upstream, token=None, *, environment_id=None):
+        def __init__(self, upstream, token=None, *, environment_id=None, max_inflight=None):
             seen["upstream"] = upstream
             seen["token"] = token
             seen["environment_id"] = environment_id
+            seen["max_inflight"] = max_inflight
 
         @staticmethod
         def start(url, timeout=60):
@@ -1794,7 +1798,7 @@ def test_reverse_tunnel_url_uses_gateway_tunnel_alias():
         f"tunnel URL should use gateway /tunnel alias, got {seen['url']}",
     )
     _check("8765" not in seen["url"], f"tunnel URL leaked control port: {seen['url']}")
-    _check(seen["token"] is None, "plaintext tunnel should not carry token by default")
+    _check(seen["token"] is None, "HTTPS control credentials must stay off the plaintext tunnel")
     _check(
         seen["create_ports"] is None,
         f"SDK should not request EXECD/tunnel control ports, got {seen['create_ports']}",
@@ -1853,9 +1857,10 @@ def test_reverse_tunnel_uses_frontend_returned_tunnel_metadata():
             return original_client._safe_id(environment_id)
 
     class FakeTunnelClient:
-        def __init__(self, upstream, token=None, *, environment_id=None):
+        def __init__(self, upstream, token=None, *, environment_id=None, max_inflight=None):
             seen["token"] = token
             seen["environment_id"] = environment_id
+            seen["max_inflight"] = max_inflight
 
         @staticmethod
         def start(url, timeout=60):
@@ -1891,7 +1896,7 @@ def test_reverse_tunnel_uses_frontend_returned_tunnel_metadata():
         seen["create_tunnel"] == {"enabled": True, "proxyPort": 9876},
         f"declarative tunnel mismatch: {seen['create_tunnel']}",
     )
-    _check(seen["token"] is None, "plaintext tunnel should not carry token")
+    _check(seen["token"] is None, "HTTPS control credentials must stay off the plaintext tunnel")
     print("ok: reverse tunnel uses frontend-returned metadata")
 
 

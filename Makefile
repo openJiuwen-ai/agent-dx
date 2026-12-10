@@ -66,10 +66,11 @@ else
 $(error ADX_AFS_ALL_FEATURES must be 0 or 1)
 endif
 
-.PHONY: help cargo-cache-info cargo-cache-env cargo-cache-isolated-env generate build test rust-check rust-test afs-check afs-build afs-build-identity afs-archive afs-lint afs-all-features-lint afs-test scheduler-bench python-test agent-test activator-e2e environment-sdk-test admin-test package ci data-plane-gateway data-plane-gateway-dev data-plane-gateway-ut
+.PHONY: help cargo-cache-info cargo-cache-env cargo-cache-isolated-env generate build test rust-check rust-test afs-check afs-build afs-build-identity afs-archive afs-lint afs-all-features-lint afs-test scheduler-bench python-test environment-sdk-test admin-test package ci data-plane-gateway data-plane-gateway-dev data-plane-gateway-ut
 help:
 	@echo 'generate | build | test | package | ci SUITE=<suite>; set ADX_WITH_AFS=1 for Agent FS (AFS); tests: rust-check rust-test scheduler-bench python-test; cache: cargo-cache-info cargo-cache-env cargo-cache-isolated-env'
 	@echo 'Python precheck: make python-check PYTHON_CHECK_BASE=<target-branch-ref> (requires uv)'
+	@echo 'Documentation and OpenAPI YAML: make docs-check (install build/docs/requirements.txt in the selected PYTHON environment)'
 cargo-cache-info:
 	@$(PYTHON) $(ADX_CARGO_CACHE_HELPER) --repo $(CURDIR) status --target-dir '$(CARGO_TARGET_DIR)'
 cargo-cache-env:
@@ -159,24 +160,21 @@ ifeq ($(AFS_WITH_HIXL),1)
 endif
 scheduler-bench:
 	$(CARGO) test --locked --release -p adx-coordinator --test benchmark -j $(JOBS) -- --ignored --nocapture
-.PHONY: python-check
+.PHONY: python-check docs-check
+docs-check:
+	$(PYTHON) build/docs/openapi_check.py
+	$(PYTHON) -m unittest discover -s build/docs/tests -v
+	$(PYTHON) build/docs/check.py
 python-check:
 	bash build/ci/python-check.sh '$(PYTHON_CHECK_BASE)'
 python-test: environment-sdk-test admin-test
-activator-e2e:
-	@test -n "$(BUNDLE)" || { echo 'set BUNDLE to a bundle prepared with --activator' >&2; exit 2; }
-	$(PYTHON) build/e2e/run.py --bundle "$(BUNDLE)" --output "$(OUT)/activator-standalone" --profile standalone --case activator-standalone --cgroupns $(E2E_CGROUPNS)
-	$(PYTHON) build/e2e/run.py --bundle "$(BUNDLE)" --output "$(OUT)/activator-embedded" --profile standalone --case activator-embedded --cgroupns $(E2E_CGROUPNS)
-agent-test:
-	$(CARGO) test --locked -p adx-agent-core -p adx-agent-store -p adx-agent-api -p adx-activator -p adx-cli --features adx-agent-store/test-memory -j $(JOBS) -- --test-threads=$(JOBS)
-	$(CARGO) test --locked -p data-plane-gateway --features agent-api --lib -j $(JOBS) -- --test-threads=$(JOBS)
 environment-sdk-test:
 	PYTHONPATH=platform/sdk/environment/python $(PYTHON) -m pytest -q -c platform/sdk/environment/pytest.ini platform/sdk/environment/python/tests $(PYTEST_ARGS)
 admin-test:
 	PYTHONPATH=tools/admin/src $(PYTHON) -m unittest discover -s tools/admin/tests -p 'test_*.py'
 ci:
 	$(PYTHON) build/ci/run.py $(SUITE) --jobs $(JOBS)
-test: rust-check rust-test python-test
+test: docs-check rust-check rust-test python-test
 package:
 	PYTHON='$(PYTHON)' bash platform/sdk/environment/python/build.sh '$(OUT)/wheels'
 	PYTHON='$(PYTHON)' bash tools/admin/build.sh '$(OUT)/wheels'

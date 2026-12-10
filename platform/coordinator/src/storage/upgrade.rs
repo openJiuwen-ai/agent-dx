@@ -5,6 +5,14 @@ use super::*;
 #[serde(default, deny_unknown_fields)]
 pub struct UpgradeNode {
     pub node_id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub v1: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub migration_target: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement_operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retirement_authorized_session_id: Option<String>,
     pub pod_uid: String,
     pub original_pod_uid: String,
     pub original_session_id: String,
@@ -14,6 +22,15 @@ pub struct UpgradeNode {
     pub control_revision: u64,
     pub permit_id: Option<String>,
     pub delete_resource_version: Option<String>,
+}
+
+impl UpgradeNode {
+    fn fences_resume(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "evacuating" | "quiescing" | "verifying" | "retiring" | "retirement_ready" | "retired"
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +44,8 @@ pub struct UpgradeOperation {
     pub source_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_stopped_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retry_target_admission: bool,
     pub source_session_id: String,
     pub target_session_id: String,
     pub was_running: bool,
@@ -48,6 +67,14 @@ impl UpgradeOperation {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedRetirement {
+    pub operation_id: String,
+    pub pod_uid: String,
+    pub node_session_id: String,
+    pub target_node_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(try_from = "UpgradeTaskWire")]
 pub struct UpgradeTask {
@@ -56,10 +83,17 @@ pub struct UpgradeTask {
     pub epoch: u64,
     pub namespace: String,
     pub daemonset_uid: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub source_daemonset_uid: String,
     pub target_image: String,
     pub revision: u64,
     pub phase: String,
+    /// Only explicitly enrolled nodes may acquire registration isolation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub scoped_registration: bool,
     pub nodes: BTreeMap<String, UpgradeNode>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired_nodes: BTreeMap<String, ScopedRetirement>,
     pub operations: BTreeMap<String, UpgradeOperation>,
 }
 
@@ -73,10 +107,13 @@ struct UpgradeTaskWire {
     epoch: u64,
     namespace: String,
     daemonset_uid: String,
+    source_daemonset_uid: String,
     target_image: String,
     revision: u64,
     phase: String,
+    scoped_registration: bool,
     nodes: BTreeMap<String, UpgradeNode>,
+    retired_nodes: BTreeMap<String, ScopedRetirement>,
     operations: BTreeMap<String, UpgradeOperation>,
     canaries: Option<BTreeMap<String, String>>,
     revoked_canaries: Option<BTreeSet<String>>,
@@ -112,10 +149,13 @@ impl TryFrom<UpgradeTaskWire> for UpgradeTask {
             epoch: value.epoch,
             namespace: value.namespace,
             daemonset_uid: value.daemonset_uid,
+            source_daemonset_uid: value.source_daemonset_uid,
             target_image: value.target_image,
             revision: value.revision,
             phase: value.phase,
+            scoped_registration: value.scoped_registration,
             nodes: value.nodes,
+            retired_nodes: value.retired_nodes,
             operations: value.operations,
         })
     }
@@ -127,6 +167,40 @@ impl UpgradeTask {
             return Err(Error::Invalid("upgrade task protocol version 3 required; finish legacy tasks with their original version".into()));
         }
         Ok(())
+    }
+    pub(crate) fn isolates_registration(&self, id: &str) -> bool {
+        self.active() && (!self.scoped_registration || self.nodes.contains_key(id))
+    }
+    pub(crate) fn may_retire_scoped_member(&self, id: &str, session: &str) -> bool {
+        self.phase == "Active"
+            && self.scoped_registration
+            && self.nodes.get(id).is_some_and(|n| {
+                !n.v1
+                    && n.node_session_id == session
+                    && matches!(
+                        n.phase.as_str(),
+                        "pending" | "quiescing" | "verifying" | "verified"
+                    )
+            })
+    }
+    pub(crate) fn retains_offline_worker(&self, node: &StoredNode) -> bool {
+        let id = &node.node.id;
+        self.isolates_registration(id)
+            && !self.nodes.get(id).is_some_and(|binding| {
+                binding.phase == "retired"
+                    || (self.may_retire_scoped_member(id, &binding.node_session_id)
+                        && node.session.as_ref().is_some_and(|session| {
+                            // Registration isolates a successor before the executor can rebind it.
+                            session.id == binding.node_session_id || self.owns_upgrade_pause(node)
+                        }))
+            })
+    }
+    pub(crate) fn owns_upgrade_pause(&self, node: &StoredNode) -> bool {
+        node.scheduling_paused
+            && node
+                .upgrade_pause
+                .as_ref()
+                .is_some_and(|owner| owner.task_id == self.task_id && owner.epoch == self.epoch)
     }
     pub fn active(&self) -> bool {
         !matches!(self.phase.as_str(), "Completed" | "Aborted")
@@ -155,20 +229,25 @@ impl UpgradeTask {
         })
     }
     pub(crate) fn drain_target_eligible(&self, node_id: &str, session_id: &str) -> bool {
-        self.nodes
-            .get(node_id)
-            .is_some_and(|entry| entry.phase == "pending" && entry.node_session_id == session_id)
+        self.nodes.get(node_id).is_some_and(|entry| {
+            entry.node_session_id == session_id
+                && if self.source_daemonset_uid.is_empty() {
+                    entry.phase == "pending"
+                } else {
+                    entry.v1
+                        && entry.migration_target
+                        && !entry.original_paused
+                        && entry.phase == "draining"
+                }
+        })
     }
-    pub(crate) fn has_deferral_rebind(&self, id: &str) -> bool {
+    /// A source-session transition on the same original Pod is durably
+    /// authorized by the Coordinator before re-opening its owned controllers.
+    pub(crate) fn has_rebound_source(&self, id: &str) -> bool {
         self.nodes.get(id).is_some_and(|node| {
             node.pod_uid == node.original_pod_uid
                 && node.node_session_id != node.original_session_id
                 && matches!(node.phase.as_str(), "draining" | "evacuating")
-                && self.operations.values().any(|op| {
-                    op.source_node_id == id
-                        && op.source_session_id != node.node_session_id
-                        && matches!(op.phase.as_str(), "Deferring" | "Deferred")
-                })
         })
     }
     /// An upgrade-owned pause can still drive accepted resumes on the same session.
@@ -214,7 +293,7 @@ impl UpgradeTask {
                     .nodes
                     .get(&stored.assignment.node_id)
                     .is_some_and(|node| {
-                        matches!(node.phase.as_str(), "evacuating" | "quiescing")
+                        node.fences_resume()
                         // Freeze new demand while the existing intents settle before evacuation.
                         || (node.phase == "draining"
                             && self.phase == "Aborting"
@@ -227,6 +306,8 @@ impl UpgradeTask {
             || self.epoch == 0
             || self.namespace.is_empty()
             || self.daemonset_uid.is_empty()
+            || (!self.source_daemonset_uid.is_empty()
+                && (!self.scoped_registration || self.source_daemonset_uid == self.daemonset_uid))
             || !self
                 .target_image
                 .rsplit_once("@sha256:")
@@ -237,7 +318,11 @@ impl UpgradeTask {
                 })
             || self.nodes.is_empty()
             || self.nodes.iter().any(|(id, node)| {
-                id != &node.node_id || node.pod_uid.is_empty() || node.node_session_id.is_empty()
+                id != &node.node_id
+                    || node.pod_uid.is_empty()
+                    || node.node_session_id.is_empty()
+                    || (node.v1 && self.source_daemonset_uid.is_empty())
+                    || (node.migration_target && (!node.v1 || node.original_paused))
             })
         {
             return Err(Error::Invalid(
@@ -276,6 +361,166 @@ impl Session {
         self.header(&raw)?;
         value.as_deref().map(decode::<UpgradeTask>).transpose()
     }
+    /// Commit the scoped acknowledgement together with its durable pause update.
+    pub(crate) async fn confirm_scoped_node(
+        &self,
+        task: &UpgradeTask,
+        id: &str,
+        retirement_operation: Option<&str>,
+    ) -> Result<(UpgradeTask, StoredNode)> {
+        let binding = task.nodes.get(id).ok_or(Error::Conflict)?;
+        let retiring = retirement_operation.is_some();
+        let expected = if retiring {
+            "retirement_ready"
+        } else {
+            "verifying"
+        };
+        if !task.scoped_registration
+            || task.phase != "Active"
+            || binding.phase != expected
+            || binding.v1 != retiring
+        {
+            return Err(Error::Conflict);
+        }
+        let mut confirmed = task.clone();
+        let entry = confirmed.nodes.get_mut(id).ok_or(Error::Conflict)?;
+        entry.phase = if retiring { "retired" } else { "verified" }.into();
+        entry.retirement_operation_id = retirement_operation.map(str::to_owned);
+        confirmed.revision = task.revision.checked_add(1).ok_or(Error::Conflict)?;
+        let next_task = encode(&confirmed)?;
+        let field = format!("node:{id}");
+        let token = format!("node-session:{id}");
+        let ownership = format!("node-ownership:{id}");
+        for _ in 0..ATTEMPTS {
+            let [header_value, task_value, node_value, session] = self
+                .store
+                .fields([HEADER.into(), UPGRADE.into(), field.clone(), token.clone()])
+                .await?;
+            let mut header = self.header(&header_value)?;
+            let journal = task_value.as_deref().ok_or(Error::Conflict)?;
+            let raw_node = node_value.as_deref().ok_or(Error::Conflict)?;
+            let stored: StoredNode = decode(raw_node)?;
+            let current_session = stored.session.as_ref().ok_or(Error::Conflict)?.id.as_str();
+            let expected_token = if retiring {
+                None
+            } else {
+                Some(binding.node_session_id.as_str())
+            };
+            if decode::<UpgradeTask>(journal)? != *task
+                || (!retiring && current_session != binding.node_session_id)
+                || session.as_deref() != expected_token
+                || !task.owns_upgrade_pause(&stored)
+            {
+                return Err(Error::Conflict);
+            }
+            let mut node = if retiring {
+                stored.clone()
+            } else {
+                self.get_node(id).await?
+            };
+            if node
+                .session
+                .as_ref()
+                .is_none_or(|s| s.id != current_session || s.routable == retiring)
+            {
+                return Err(Error::Conflict);
+            }
+            let mut ownership_version = String::new();
+            if retiring {
+                let values = self.store.raw().await?;
+                if values.get(HEADER) != header_value.as_ref()
+                    || values.get(&field) != node_value.as_ref()
+                {
+                    continue;
+                }
+                node.retirement
+                    .as_mut()
+                    .ok_or(Error::Conflict)?
+                    .unregistered = true;
+                for (field, value) in &values {
+                    if field.starts_with("environment:") {
+                        let env: StoredEnvironment = decode(value)?;
+                        if env.assignment.node_id == id
+                            && env.result.as_ref().is_none_or(|record| {
+                                record.state != EnvironmentState::Deleted || record.resources_held
+                            })
+                        {
+                            return Err(Error::Conflict);
+                        }
+                    }
+                }
+                ownership_version = values.get(&ownership).cloned().unwrap_or_default();
+            }
+            // Retiring clears only task ownership and never reopens placement.
+            node.scheduling_paused =
+                retiring || original_pause(&stored, &task.task_id, task.epoch)?;
+            node.upgrade_pause = None;
+            // Releasing a task pause does not prove that the worker accepts allocations.
+            node.node.available = false;
+            header.advance()?;
+            let mut cmd = redis::cmd("EVAL");
+            cmd.arg(
+                r#"
+                if redis.call('HGET',KEYS[1],'header') ~= ARGV[1]
+                    or redis.call('HGET',KEYS[1],'node-upgrade') ~= ARGV[2]
+                    or redis.call('HGET',KEYS[1],ARGV[3]) ~= ARGV[4]
+                    or (redis.call('HGET',KEYS[1],ARGV[5]) or '') ~= ARGV[6]
+                    or (ARGV[10] ~= '' and (redis.call('HGET',KEYS[1],ARGV[10]) or '') ~= ARGV[11])
+                    then return 0 end
+                redis.call('HSET',KEYS[1],'header',ARGV[7],'node-upgrade',ARGV[8],ARGV[3],ARGV[9]);
+                for i=12,#ARGV,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
+                return 1
+            "#,
+            )
+            .arg(1)
+            .arg(&self.store.key)
+            .arg(header_value.as_deref().ok_or(Error::Conflict)?)
+            .arg(journal)
+            .arg(&field)
+            .arg(raw_node)
+            .arg(&token)
+            .arg(expected_token.unwrap_or(""))
+            .arg(encode(&header)?)
+            .arg(&next_task)
+            .arg(encode(&node)?)
+            .arg(if retiring { ownership.as_str() } else { "" })
+            .arg(&ownership_version);
+            if retiring {
+                // A process can restart while the executor removes the worker.
+                // Keep the receipt bound to the prior session and fence both.
+                for session in [
+                    binding.retirement_authorized_session_id.as_deref(),
+                    Some(binding.node_session_id.as_str()),
+                    Some(current_session),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    cmd.arg(node_retirement::departure_field(id, session))
+                        .arg(encode(&(id, session))?);
+                }
+            }
+            let write = self
+                .store
+                .publication_write(self.epoch, vec![field.clone()])
+                .await;
+            let applied = self.store.query::<u8>(cmd).await? == 1;
+            write.finish(
+                applied,
+                vec![PublicationValue::Node(
+                    id.into(),
+                    Some(Arc::new(node.clone())),
+                )],
+            );
+            if applied {
+                return Ok((confirmed, node));
+            }
+        }
+        Err(Error::Unavailable(
+            "concurrent scoped node change; retry request".into(),
+        ))
+    }
+
     pub async fn save_upgrade(
         &self,
         task: UpgradeTask,
@@ -323,13 +568,58 @@ impl Session {
             }
             let mut checks = vec![(HEADER.into(), raw.clone())];
             let old_active = previous.as_ref().filter(|old| old.active());
+            if old_active.is_some_and(|old| {
+                old.scoped_registration != task.scoped_registration
+                    || old.source_daemonset_uid != task.source_daemonset_uid
+                    || old.nodes.iter().any(|(id, previous)| {
+                        task.nodes.get(id).is_some_and(|next| {
+                            previous.v1 != next.v1
+                                || previous.migration_target != next.migration_target
+                        })
+                    })
+                    || old.retired_nodes != task.retired_nodes
+                    || (old.scoped_registration
+                        && old.nodes.keys().any(|id| !task.nodes.contains_key(id)))
+            }) {
+                return Err(Error::Conflict);
+            }
             if let Some(old) = old_active {
                 for (id, operation) in &task.operations {
+                    if !task.source_daemonset_uid.is_empty() {
+                        if let Some(previous) = old.operations.get(id) {
+                            let source_changed =
+                                previous.source_session_id != operation.source_session_id;
+                            let target_changed =
+                                previous.target_session_id != operation.target_session_id;
+                            if source_changed || target_changed {
+                                let field = format!("environment:{}", operation.environment_id);
+                                let [value] = self.store.fields([field.clone()]).await?;
+                                let stored: StoredEnvironment =
+                                    decode(value.as_deref().ok_or(Error::Conflict)?)?;
+                                if (source_changed
+                                    && (operation.phase != "Prepared"
+                                        || stored.assignment.node_id != operation.source_node_id
+                                        || stored.assignment.generation
+                                            != operation.source_generation
+                                        || stored.invalidated
+                                        || stored.resume.is_some()))
+                                    || (target_changed
+                                        && (operation.phase != "Assigned"
+                                            || !operation.owns_transfer(&stored)
+                                            || stored
+                                                .recovery
+                                                .as_ref()
+                                                .is_none_or(|recovery| !recovery.stopped_source)))
+                                {
+                                    return Err(Error::Conflict);
+                                }
+                                checks.push((field, value));
+                            }
+                        }
+                    }
+                    let previous_operation = old.operations.get(id);
                     let starts_deferral = operation.phase == "Deferring"
-                        && old
-                            .operations
-                            .get(id)
-                            .is_some_and(|op| op.phase == "Prepared");
+                        && previous_operation.is_none_or(|op| op.phase == "Prepared");
                     let finishes_deferral = operation.phase == "Deferred"
                         && old
                             .operations
@@ -346,6 +636,18 @@ impl Session {
                         .await?;
                     let source: StoredEnvironment =
                         decode(value.as_deref().ok_or(Error::Conflict)?)?;
+                    let original_running = !task.source_daemonset_uid.is_empty()
+                        && operation.was_running
+                        && operation.source_stopped_revision.is_none()
+                        && deferred_result.is_some_and(|record| {
+                            source.result.as_ref() == Some(record)
+                                && record.assignment == source.assignment
+                                && record.revision >= operation.source_revision
+                                && record.state == EnvironmentState::Running
+                                && record.resources_held
+                                && record.runtime.ip.is_some()
+                                && !record.restart_pending
+                        });
                     let source_session = if finishes_deferral {
                         &task
                             .nodes
@@ -362,11 +664,13 @@ impl Session {
                         || source.recovery.as_ref().is_some_and(|r| r.pending)
                         || token.as_deref() != Some(source_session.as_str())
                         || starts_deferral
-                            && source.result.as_ref().is_none_or(|r| {
-                                r.state != EnvironmentState::Paused
-                                    || r.resources_held
-                                    || Some(r.revision) != operation.source_stopped_revision
-                            })
+                            && !original_running
+                            && (previous_operation.is_none()
+                                || source.result.as_ref().is_none_or(|r| {
+                                    r.state != EnvironmentState::Paused
+                                        || r.resources_held
+                                        || Some(r.revision) != operation.source_stopped_revision
+                                }))
                         || finishes_deferral
                             && (deferred_result.is_none()
                                 || source.result.as_ref() != deferred_result)
@@ -377,40 +681,83 @@ impl Session {
                     // one of the transfer and deferral CAS operations can win.
                     checks.extend([(field, value), (token_field, token)]);
                 }
-                for (id, node) in &task.nodes {
-                    let previous = old.nodes.get(id);
-                    let old_rv = previous.and_then(|node| node.delete_resource_version.as_ref());
-                    let confirms_delete = node.delete_resource_version.is_some()
-                        && old_rv != node.delete_resource_version.as_ref();
-                    let restores_original = node.phase == "RestoredOriginal"
+            }
+            let mut replaced_verified_workers = BTreeSet::new();
+            for (id, node) in &task.nodes {
+                let previous = old_active.and_then(|old| old.nodes.get(id));
+                let enrolls_session = task.scoped_registration
+                    && previous.is_none_or(|old| old.node_session_id != node.node_session_id);
+                let old_rv = previous.and_then(|node| node.delete_resource_version.as_ref());
+                let confirms_delete = node.delete_resource_version.is_some()
+                    && old_rv != node.delete_resource_version.as_ref();
+                let restores_original = node.phase == "RestoredOriginal"
+                    && previous.is_some_and(|old| {
+                        old.node_session_id != node.node_session_id
+                            || old.control_revision != node.control_revision
+                    });
+                let rebinds_session = previous.is_some_and(|old| {
+                    old.pod_uid == node.pod_uid
+                        && (old.node_session_id != node.node_session_id
+                            || old.control_revision != node.control_revision)
+                        && (task.has_rebound_source(id)
+                            || (old.phase == "verified" && node.phase == "verified"))
+                });
+                if task.scoped_registration
+                    && node.phase == "verified"
+                    && previous.is_some_and(|old| old.phase == "verifying")
+                {
+                    // This transition must release scheduling in the same write.
+                    return Err(Error::Conflict);
+                }
+                let replaces_verified = task.scoped_registration
+                    && previous.is_some_and(|old| {
+                        old.phase == "verified"
+                            && node.phase == "quiescing"
+                            && old.pod_uid != node.pod_uid
+                            && old.node_session_id != node.node_session_id
+                    });
+                if replaces_verified {
+                    replaced_verified_workers.insert(id.as_str());
+                }
+                let verifies = replaces_verified
+                    || task.scoped_registration
                         && previous.is_some_and(|old| {
-                            old.node_session_id != node.node_session_id
-                                || old.control_revision != node.control_revision
+                            (old.phase == "quiescing" && node.phase == "verifying")
+                                || (old.phase == "verifying" && node.phase != "verifying")
                         });
-                    let rebinds_deferral = previous
-                        .is_some_and(|old| old.node_session_id != node.node_session_id)
-                        && task.has_deferral_rebind(id);
-                    if !confirms_delete && !restores_original && !rebinds_deferral {
-                        continue;
-                    }
-                    // Registration does not update this task. Fence DELETE,
-                    // original-Pod release and deferral rebind against that race.
-                    let field = format!("node-session:{id}");
-                    let [token] = self.store.fields([field.clone()]).await?;
-                    if token.as_deref() != Some(node.node_session_id.as_str()) {
+                if verifies {
+                    // Registration or a pause change cannot race a verification acknowledgement.
+                    let field = format!("node:{id}");
+                    let [value] = self.store.fields([field.clone()]).await?;
+                    let current: StoredNode = decode(value.as_deref().ok_or(Error::Conflict)?)?;
+                    if !task.owns_upgrade_pause(&current) {
                         return Err(Error::Conflict);
                     }
-                    checks.push((field, token));
+                    checks.push((field, value));
                 }
+                if !enrolls_session
+                    && !confirms_delete
+                    && !restores_original
+                    && !rebinds_session
+                    && !verifies
+                {
+                    continue;
+                }
+                // Registration does not update this task. Fence DELETE
+                // and in-place rebind/release against a subsequent restart.
+                let field = format!("node-session:{id}");
+                let [token] = self.store.fields([field.clone()]).await?;
+                if token.as_deref() != Some(node.node_session_id.as_str()) {
+                    return Err(Error::Conflict);
+                }
+                checks.push((field, token));
             }
             let new_fence = task.active()
                 && (task.nodes.iter().any(|(id, node)| {
-                    matches!(node.phase.as_str(), "evacuating" | "quiescing")
+                    node.fences_resume()
                         && old_active
                             .and_then(|old| old.nodes.get(id))
-                            .is_none_or(|old| {
-                                !matches!(old.phase.as_str(), "evacuating" | "quiescing")
-                            })
+                            .is_none_or(|old| !old.fences_resume())
                 }) || task.operations.iter().any(|(id, operation)| {
                     !operation.settled()
                         && old_active
@@ -438,7 +785,9 @@ impl Session {
                 // when inserting a new operation into the active task.
                 if let Some(old) = old_active {
                     for (id, operation) in &task.operations {
-                        if operation.phase != "Prepared" || old.operations.contains_key(id) {
+                        if !matches!(operation.phase.as_str(), "Prepared" | "Deferring")
+                            || old.operations.contains_key(id)
+                        {
                             continue;
                         }
                         let key = format!("environment:{}", operation.environment_id);
@@ -477,6 +826,13 @@ impl Session {
                 for (field, value) in &values {
                     if field.starts_with("environment:") {
                         let stored: StoredEnvironment = decode(value)?;
+                        if replaced_verified_workers.contains(stored.assignment.node_id.as_str())
+                            && stored.result.as_ref().is_none_or(|record| {
+                                record.state != EnvironmentState::Deleted || record.resources_held
+                            })
+                        {
+                            return Err(Error::Conflict);
+                        }
                         if stored.resume.is_some()
                             && task.blocks_resume(&stored)
                             && !old_active.is_some_and(|old| old.blocks_resume(&stored))
@@ -501,17 +857,23 @@ impl Session {
                             .map(|id| decode::<StoredNode>(value).map(|node| (id, node)))
                     })
                     .collect::<Result<BTreeMap<_, _>>>()?;
-                if task.nodes.iter().any(|(id, expected)| {
-                    nodes.get(id.as_str()).is_none_or(|node| {
-                        node.session
-                            .as_ref()
-                            .is_none_or(|session| session.id != expected.node_session_id)
+                if task
+                    .nodes
+                    .iter()
+                    .filter(|(_, n)| n.phase != "retired")
+                    .any(|(id, expected)| {
+                        nodes.get(id.as_str()).is_none_or(|node| {
+                            node.session
+                                .as_ref()
+                                .is_none_or(|session| session.id != expected.node_session_id)
+                        })
                     })
-                }) || nodes.values().any(|node| {
-                    node.upgrade_pause.as_ref().is_some_and(|owner| {
-                        owner.task_id == task.task_id && owner.epoch == task.epoch
+                    || nodes.values().any(|node| {
+                        node.upgrade_pause.as_ref().is_some_and(|owner| {
+                            owner.task_id == task.task_id && owner.epoch == task.epoch
+                        })
                     })
-                }) {
+                {
                     return Err(Error::Conflict);
                 }
             }
@@ -540,6 +902,39 @@ impl Session {
 #[cfg(test)]
 mod drain_tests {
     use super::*;
+
+    #[test]
+    fn scoped_v1_migration_accepts_only_draining_receivers() {
+        let mut task = UpgradeTask {
+            scoped_registration: true,
+            source_daemonset_uid: "v1".into(),
+            nodes: [(
+                "receiver".into(),
+                UpgradeNode {
+                    node_id: "receiver".into(),
+                    node_session_id: "current".into(),
+                    phase: "draining".into(),
+                    v1: true,
+                    migration_target: true,
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        assert!(task.drain_target_eligible("receiver", "current"));
+        assert!(!task.drain_target_eligible("receiver", "stale"));
+        let receiver = task.nodes.get_mut("receiver").unwrap();
+        receiver.phase = "retiring".into();
+        assert!(!task.drain_target_eligible("receiver", "current"));
+        let receiver = task.nodes.get_mut("receiver").unwrap();
+        receiver.phase = "pending".into();
+        receiver.v1 = false;
+        receiver.migration_target = false;
+        assert!(!task.drain_target_eligible("receiver", "current"));
+        task.source_daemonset_uid.clear();
+        assert!(task.drain_target_eligible("receiver", "current"));
+    }
 
     #[test]
     fn drain_resume_requires_the_current_task_owned_source_session() {
@@ -579,6 +974,35 @@ mod drain_tests {
                 allowed,
                 "{phase} {session} {original_paused}"
             );
+        }
+    }
+
+    #[test]
+    fn pending_verification_keeps_the_resume_fence_until_acknowledged() {
+        let stored: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "creation_generation":1,
+            "spec":{"id":"env","tenant_id":"test","image":"image","runtime_class":"runsc","priority":0,
+                    "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}},
+            "assignment":{"environment_id":"env","node_id":"n","shard_id":0,"generation":1,"devices":[]}
+        })).unwrap();
+        let mut task = UpgradeTask {
+            phase: "Active".into(),
+            scoped_registration: true,
+            ..Default::default()
+        };
+        for (phase, blocked) in [
+            ("quiescing", true),
+            ("verifying", true),
+            ("verified", false),
+        ] {
+            task.nodes.insert(
+                "n".into(),
+                UpgradeNode {
+                    phase: phase.into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(task.blocks_resume(&stored), blocked, "{phase}");
         }
     }
 
@@ -627,6 +1051,7 @@ mod drain_tests {
                     source_generation: 1,
                     source_revision: 1,
                     source_stopped_revision: Some(2),
+                    retry_target_admission: false,
                     source_session_id: "source".into(),
                     target_session_id: "target".into(),
                     was_running: true,

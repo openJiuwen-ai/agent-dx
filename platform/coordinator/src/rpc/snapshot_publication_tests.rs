@@ -96,12 +96,19 @@ async fn fixture() -> (
                 last_seen: tokio::time::Instant::now(),
                 inspected: true,
                 report: report.clone(),
+                create_channel: Default::default(),
             },
         );
         state.scheduler.submit(spec.clone()).unwrap();
         state.specs.insert(spec.id.clone(), spec.clone());
         state.drive().await.unwrap();
-        state.environments[&spec.id].assignment.clone()
+        state
+            .lifecycle
+            .environments
+            .get(&spec.id)
+            .unwrap()
+            .assignment
+            .clone()
     };
     let artifact = adx_core::CheckpointArtifact {
         storage: "shared".into(),

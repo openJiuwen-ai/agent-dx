@@ -370,12 +370,18 @@ impl OwnerReadSession {
             .lock()
             .map_err(|_| protocol_error("OwnerFs HIXL window lock poisoned"))?;
         let epoch = entry.epoch.load(Ordering::Acquire);
-        let cacheable = entry.cacheable && self.cache_allowed(&entry.identity);
+        let cache_allowed = self.cache_allowed(&entry.identity);
+        let cacheable = entry.cacheable && cache_allowed;
         if !cacheable {
             // A lookup may have raced the invalidation on another peer client.
             *state = WindowState::default();
-            if entry.batch.as_ref().is_some_and(|route| route.batch_only) {
-                return Ok(WindowRead::Fallback { served: 0 });
+            // A Commit with unknown outcome may still own a ticket on the
+            // shared wire. In Auto, use a fresh Home READ without trying to
+            // rotate that wire or cache bytes while the Commit may still land.
+            if (!cache_allowed && self.reader.policy.mode == DataMode::Auto)
+                || entry.batch.as_ref().is_some_and(|route| route.batch_only)
+            {
+                return self.fallback(&mut state, offset, 0, out.len());
             }
         }
         if state

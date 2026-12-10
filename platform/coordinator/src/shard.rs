@@ -3,20 +3,181 @@ use crate::{
     queue::{Entry, TenantQueue},
     SchedulerConfig, VolumePlacement,
 };
-use adx_core::scheduling::{select_devices, Device, DeviceLedger};
-use adx_core::{Assignment, EnvironmentSpec, Error, ResourceLedger, Result};
+use adx_core::scheduling::{select_devices, Device, DeviceLedger, DeviceRequest};
+use adx_core::{Assignment, EnvironmentSpec, Error, ResourceLedger, Resources, Result};
 use adx_scheduling::{query::Prepared, Candidate, Framework, Node, Snapshot};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard},
 };
+
+fn device_rejection(requests: &[DeviceRequest], inventory: &[Device]) -> &'static str {
+    if select_devices(requests, inventory).is_ok() {
+        "devices_reserved"
+    } else if requests
+        .iter()
+        .any(|r| !inventory.iter().any(|d| d.kind == r.kind))
+    {
+        "device_kind_unavailable"
+    } else if requests.iter().any(|r| {
+        r.model
+            .as_ref()
+            .is_some_and(|m| !inventory.iter().any(|d| d.kind == r.kind && &d.model == m))
+    }) {
+        "device_model_unavailable"
+    } else {
+        let mut installed = inventory.to_vec();
+        for device in &mut installed {
+            device.healthy = true;
+        }
+        if select_devices(requests, &installed).is_ok() {
+            "devices_unhealthy"
+        } else {
+            "insufficient_devices"
+        }
+    }
+}
+
+fn update_max(max: &mut Resources, value: Resources) {
+    max.cpu_millis = max.cpu_millis.max(value.cpu_millis);
+    max.memory_bytes = max.memory_bytes.max(value.memory_bytes);
+    max.disk_bytes = max.disk_bytes.max(value.disk_bytes);
+}
 
 struct NodeState {
     node: Node,
+    resources: Arc<Mutex<NodeResources>>,
+}
+
+struct NodeResources {
     scalar: ResourceLedger,
     devices: DeviceLedger,
-    free_devices: Vec<Device>,
+    free_devices: Arc<[Device]>,
+    generations: BTreeMap<String, u64>,
+}
+
+impl NodeState {
+    fn resources(&self) -> MutexGuard<'_, NodeResources> {
+        lock_resources(&self.resources)
+    }
+
+    fn available_resources(&self) -> (Resources, Arc<[Device]>) {
+        let ledger = self.resources();
+        (ledger.scalar.available(), Arc::clone(&ledger.free_devices))
+    }
+}
+
+fn lock_resources(ledger: &Mutex<NodeResources>) -> MutexGuard<'_, NodeResources> {
+    ledger
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl NodeResources {
+    fn release(&mut self, assignment: &Assignment) -> Result<()> {
+        let id = &assignment.environment_id;
+        if self.generations.get(id) != Some(&assignment.generation) {
+            return Err(Error::Conflict);
+        }
+        self.scalar.release(id)?;
+        self.devices.release(id)?;
+        self.generations.remove(id);
+        if !assignment.devices.is_empty() {
+            self.free_devices = self.devices.available().into();
+        }
+        Ok(())
+    }
+}
+
+/// Metadata is pinned by the persistent scheduling snapshot. Resource handles
+/// are observed one Worker at a time after State unlock, just as release lanes
+/// may independently update ledgers outside State.
+pub(crate) struct ShardFailureView {
+    framework: Arc<Framework>,
+    nodes: Vec<(Arc<Node>, Arc<Mutex<NodeResources>>)>,
+}
+
+impl ShardFailureView {
+    pub(crate) fn diagnose(
+        &self,
+        spec: &EnvironmentSpec,
+        snapshot: &Snapshot,
+        failure: &mut adx_core::scheduling::SchedulingFailure,
+        placement: Option<&VolumePlacement>,
+    ) -> Result<()> {
+        let prepared = Prepared::new(spec, snapshot);
+        for (node, ledger) in &self.nodes {
+            let (capacity, available, devices, inventory) = {
+                let resources = lock_resources(ledger);
+                (
+                    resources.scalar.capacity(),
+                    resources.scalar.available(),
+                    Arc::clone(&resources.free_devices),
+                    // Read installed and free devices from the same ledger revision.
+                    if spec.scheduling.devices.is_empty() {
+                        Vec::new()
+                    } else {
+                        resources.devices.inventory().to_vec()
+                    },
+                )
+            };
+            failure.node_count += 1;
+            update_max(&mut failure.max_capacity, capacity);
+            update_max(&mut failure.max_available, available);
+            let mut reasons = self.framework.rejections(
+                spec,
+                &Candidate {
+                    node,
+                    available,
+                    devices: &devices,
+                    snapshot,
+                    prepared: Some(&prepared),
+                },
+            )?;
+            if let Some(placement) = placement {
+                if placement.waiting_for.is_some() {
+                    reasons.push("waiting_for_volume".into());
+                } else if !placement.nodes.contains(&node.id) {
+                    reasons.push("volume_topology".into());
+                }
+            }
+            if reasons.is_empty() {
+                failure.eligible_nodes += 1;
+            }
+            if reasons.iter().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "insufficient_cpu" | "insufficient_memory" | "insufficient_disk"
+                )
+            }) {
+                if let Some(compatible) = failure.compatible_resources.as_mut() {
+                    compatible.node_count += 1;
+                    compatible.fits_capacity_nodes += u64::from(spec.resources.fits(&capacity));
+                    update_max(&mut compatible.max_capacity, capacity);
+                    update_max(&mut compatible.max_available, available);
+                }
+            }
+            if reasons.iter().any(|reason| reason == "device_fit") {
+                reasons.push(device_rejection(&spec.scheduling.devices, &inventory).into());
+            }
+            for reason in reasons {
+                *failure.rejections.entry(reason).or_default() += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct WorkerRelease {
+    resources: Arc<Mutex<NodeResources>>,
+    assignment: Assignment,
+}
+
+impl WorkerRelease {
+    pub(crate) fn apply(self) -> Result<()> {
+        lock_resources(&self.resources).release(&self.assignment)
+    }
 }
 /// IDs, tenant and priority control queue order, not placement in the eligible
 /// builtin scalar profile. They stay on each queued request, not its computation
@@ -70,6 +231,10 @@ pub(crate) enum Attempt {
     Deferred(Entry),
     Empty,
 }
+pub(crate) struct SelectionScope<'a> {
+    pub volumes: &'a BTreeMap<String, VolumePlacement>,
+    pub admissible: Option<&'a dyn Fn(&str) -> bool>,
+}
 pub(crate) struct ShardScheduler {
     nodes: BTreeMap<String, NodeState>,
     queue: TenantQueue,
@@ -82,7 +247,89 @@ pub(crate) struct ShardScheduler {
     cache_order: VecDeque<Signature>,
     excluded: BTreeMap<String, BTreeSet<String>>,
     pub stats: SchedulingStats,
+    published: Arc<PublishedShardMetrics>,
 }
+#[derive(Default)]
+pub(crate) struct PublishedShardMetrics {
+    nodes: crate::published_metrics::PublishedMap<(bool, Arc<Mutex<NodeResources>>)>,
+    queued: crate::published_metrics::PublishedMap<u64>,
+}
+
+impl PublishedShardMetrics {
+    pub(crate) fn snapshot(&self) -> ShardMetrics {
+        ShardMetrics {
+            pending: self.queued.len(),
+            nodes: self
+                .nodes
+                .snapshot()
+                .into_iter()
+                .map(|(id, value)| (id, value.0, Arc::clone(&value.1)))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn pending_times(&self) -> Vec<(String, u64)> {
+        self.queued
+            .snapshot()
+            .into_iter()
+            .map(|(id, time)| (id, *time))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_changes(&self) -> usize {
+        self.queued.changes()
+    }
+}
+
+pub(crate) struct ShardMetrics {
+    pending: usize,
+    nodes: Vec<(String, bool, Arc<Mutex<NodeResources>>)>,
+}
+
+impl ShardMetrics {
+    pub(crate) fn write(
+        &self,
+        out: &mut adx_observability::metrics::Text,
+        shard: usize,
+        unavailable: &BTreeSet<String>,
+    ) {
+        let shard_labels = [("shard_id", shard.to_string())];
+        out.gauge(
+            "adx_coordinator_queued_requests",
+            &shard_labels,
+            self.pending as u64,
+        );
+        self.for_each_node_snapshot(unavailable, |id, accepting, resources| {
+            let labels = [("shard_id", shard.to_string()), ("node_id", id.to_owned())];
+            out.gauge(
+                "adx_coordinator_node_schedulable",
+                &labels,
+                u64::from(accepting),
+            );
+            resources.write(out, "adx_coordinator_node", &labels, accepting, true);
+        });
+    }
+
+    fn for_each_node_snapshot(
+        &self,
+        unavailable: &BTreeSet<String>,
+        mut write: impl FnMut(&str, bool, adx_observability::metrics::ResourcesSnapshot),
+    ) {
+        for (id, available, resources) in &self.nodes {
+            let snapshot = {
+                let resources = lock_resources(resources);
+                adx_observability::metrics::ResourcesSnapshot::capture(
+                    &resources.scalar,
+                    &resources.devices,
+                )
+            };
+            // No ledger guard reaches labels, model aggregation, or formatting.
+            write(id, *available && !unavailable.contains(id), snapshot);
+        }
+    }
+}
+
 impl ShardScheduler {
     pub fn new(framework: Arc<Framework>) -> Self {
         Self {
@@ -97,6 +344,7 @@ impl ShardScheduler {
             cache_order: VecDeque::new(),
             excluded: BTreeMap::new(),
             stats: SchedulingStats::default(),
+            published: Arc::default(),
         }
     }
     pub(crate) fn forget_node(&mut self, id: &str) -> Result<()> {
@@ -104,6 +352,7 @@ impl ShardScheduler {
             return Err(Error::Conflict);
         }
         self.nodes.remove(id);
+        self.published.nodes.remove(id);
         self.cache.clear();
         self.cache_order.clear();
         for nodes in self.excluded.values_mut() {
@@ -111,96 +360,55 @@ impl ShardScheduler {
         }
         Ok(())
     }
-    pub fn metrics(
-        &self,
-        out: &mut adx_observability::metrics::Text,
-        shard: usize,
-        unavailable: &BTreeSet<String>,
-    ) {
-        let shard_labels = [("shard_id", shard.to_string())];
-        out.gauge(
-            "adx_coordinator_queued_requests",
-            &shard_labels,
-            self.pending() as u64,
-        );
-        for (id, state) in &self.nodes {
-            let labels = [("shard_id", shard.to_string()), ("node_id", id.clone())];
-            let accepting = state.node.available && !unavailable.contains(id);
-            out.gauge(
-                "adx_coordinator_node_schedulable",
-                &labels,
-                u64::from(accepting),
-            );
-            adx_observability::metrics::resources(
-                out,
-                "adx_coordinator_node",
-                &labels,
-                &state.scalar,
-                &state.devices,
-                accepting,
-                true,
-            );
+    pub(crate) fn published_metrics(&self) -> Arc<PublishedShardMetrics> {
+        Arc::clone(&self.published)
+    }
+
+    pub(crate) fn metrics_snapshot(&self) -> ShardMetrics {
+        ShardMetrics {
+            pending: self.pending(),
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(id, state)| {
+                    (
+                        id.clone(),
+                        state.node.available,
+                        Arc::clone(&state.resources),
+                    )
+                })
+                .collect(),
         }
     }
-    pub fn diagnose(
-        &self,
-        spec: &EnvironmentSpec,
-        snapshot: &Snapshot,
-        failure: &mut adx_core::scheduling::SchedulingFailure,
-        placement: Option<&VolumePlacement>,
-    ) -> Result<()> {
-        let prepared = Prepared::new(spec, snapshot);
-        for state in self.nodes.values() {
-            failure.node_count += 1;
-            let available = state.scalar.available();
-            for (max, value) in [
-                (&mut failure.max_capacity, state.scalar.capacity()),
-                (&mut failure.max_available, available),
-            ] {
-                max.cpu_millis = max.cpu_millis.max(value.cpu_millis);
-                max.memory_bytes = max.memory_bytes.max(value.memory_bytes);
-                max.disk_bytes = max.disk_bytes.max(value.disk_bytes);
-            }
-            let mut reasons = self.framework.rejections(
-                spec,
-                &Candidate {
-                    node: &state.node,
-                    available,
-                    devices: &state.free_devices,
-                    snapshot,
-                    prepared: Some(&prepared),
-                },
-            )?;
-            if let Some(placement) = placement {
-                if placement.waiting_for.is_some() {
-                    reasons.push("waiting_for_volume".into());
-                } else if !placement.nodes.contains(&state.node.id) {
-                    reasons.push("volume_topology".into());
-                }
-            }
-            if reasons.is_empty() {
-                failure.eligible_nodes += 1;
-            }
-            for reason in reasons {
-                *failure.rejections.entry(reason).or_default() += 1;
-            }
-        }
-        Ok(())
+    pub(crate) fn failure_view(&self, snapshot: &Snapshot) -> Result<ShardFailureView> {
+        Ok(ShardFailureView {
+            framework: Arc::clone(&self.framework),
+            nodes: self
+                .nodes
+                .iter()
+                .map(|(id, state)| {
+                    let node = snapshot.nodes().get(id).cloned().ok_or(Error::Conflict)?;
+                    Ok((node, Arc::clone(&state.resources)))
+                })
+                .collect::<Result<_>>()?,
+        })
     }
 
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
     pub fn node_resources(&self, id: &str) -> Option<(adx_core::Resources, adx_core::Resources)> {
-        self.nodes
-            .get(id)
-            .map(|state| (state.scalar.capacity(), state.scalar.available()))
+        self.nodes.get(id).map(|state| {
+            let resources = state.resources();
+            (resources.scalar.capacity(), resources.scalar.available())
+        })
     }
     pub fn node_devices(&self, id: &str) -> Option<(Vec<Device>, Vec<Device>)> {
         self.nodes.get(id).map(|state| {
+            let resources = state.resources();
             (
-                state.devices.inventory().to_vec(),
-                state.free_devices.clone(),
+                resources.devices.inventory().to_vec(),
+                resources.free_devices.to_vec(),
             )
         })
     }
@@ -212,13 +420,20 @@ impl ShardScheduler {
             .nodes
             .get_mut(&assignment.node_id)
             .ok_or(Error::NotFound)?;
-        let mut scalar = state.scalar.clone();
-        let mut devices = state.devices.clone();
+        let mut resources = state.resources();
+        if resources.generations.contains_key(&spec.id) {
+            return Err(Error::Conflict);
+        }
+        let mut scalar = resources.scalar.clone();
+        let mut devices = resources.devices.clone();
         scalar.restore(&spec.id, spec.resources)?;
         devices.restore(&spec.id, &assignment.devices)?;
-        state.scalar = scalar;
-        state.devices = devices;
-        state.free_devices = state.devices.available();
+        resources.scalar = scalar;
+        resources.devices = devices;
+        resources.free_devices = resources.devices.available().into();
+        resources
+            .generations
+            .insert(spec.id.clone(), assignment.generation);
         self.assigned.insert(spec.id.clone(), assignment.clone());
         Ok(())
     }
@@ -228,6 +443,7 @@ impl ShardScheduler {
         }
     }
     pub fn forget_queued(&mut self, id: &str) {
+        self.published.queued.remove(id);
         self.queue.remove(id);
         self.deferred.remove(id);
         self.excluded.remove(id);
@@ -241,24 +457,36 @@ impl ShardScheduler {
         node: &str,
         devices: &[adx_core::scheduling::DeviceAllocation],
         snapshot: &Snapshot,
+        planned_migration: bool,
     ) -> Result<bool> {
         let Some(state) = self.nodes.get(node) else {
             return Ok(false);
         };
+        let (available, free_devices, mut cards) = {
+            let resources = state.resources();
+            (
+                resources.scalar.available(),
+                Arc::clone(&resources.free_devices),
+                resources.devices.clone(),
+            )
+        };
         let prepared = Prepared::new(spec, snapshot);
+        let migration_view = (planned_migration && !state.node.available).then(|| Node {
+            available: true,
+            ..state.node.clone()
+        });
         if !self.framework.allows(
             spec,
             &Candidate {
-                node: &state.node,
-                available: state.scalar.available(),
-                devices: &state.free_devices,
+                node: migration_view.as_ref().unwrap_or(&state.node),
+                available,
+                devices: &free_devices,
                 snapshot,
                 prepared: Some(&prepared),
             },
         )? {
             return Ok(false);
         }
-        let mut cards = state.devices.clone();
         match cards.reserve(&spec.id, &spec.scheduling.devices, devices) {
             Ok(()) => Ok(true),
             Err(adx_core::Error::NoCapacity) => Ok(false),
@@ -282,24 +510,36 @@ impl ShardScheduler {
     }
     pub fn register(&mut self, node: Node) -> Result<()> {
         node.validate()?;
+        let id = node.id.clone();
         if let Some(state) = self.nodes.get_mut(&node.id) {
-            state.devices.update(node.devices.clone())?;
-            state.free_devices = state.devices.available();
-            state.scalar.set_capacity(node.capacity);
+            {
+                let mut resources = state.resources();
+                resources.devices.update(node.devices.clone())?;
+                resources.free_devices = resources.devices.available().into();
+                resources.scalar.set_capacity(node.capacity);
+            }
             state.node = node;
         } else {
             let mut devices = DeviceLedger::default();
             devices.update(node.devices.clone())?;
-            let free_devices = devices.available();
+            let free_devices = devices.available().into();
             self.nodes.insert(
                 node.id.clone(),
                 NodeState {
-                    scalar: ResourceLedger::new(node.capacity),
+                    resources: Arc::new(Mutex::new(NodeResources {
+                        scalar: ResourceLedger::new(node.capacity),
+                        devices,
+                        free_devices,
+                        generations: BTreeMap::new(),
+                    })),
                     node,
-                    devices,
-                    free_devices,
                 },
             );
+        }
+        if let Some(state) = self.nodes.get(&id) {
+            self.published
+                .nodes
+                .insert(id, (state.node.available, Arc::clone(&state.resources)));
         }
         Ok(())
     }
@@ -307,6 +547,9 @@ impl ShardScheduler {
         self.enqueue_entry(Entry::new(0, request));
     }
     pub fn enqueue_entry(&mut self, mut entry: Entry) {
+        self.published
+            .queued
+            .insert(entry.spec.id.clone(), entry.enqueue_time_millis);
         // Start the next sweep before adding new work to an exhausted one.
         // Deferred tickets must participate in priority/FIFO ordering.
         self.begin_round();
@@ -333,6 +576,9 @@ impl ShardScheduler {
         self.queue.entries().chain(self.deferred.entries())
     }
     pub fn defer(&mut self, entry: Entry) {
+        self.published
+            .queued
+            .insert_if_absent(entry.spec.id.clone(), entry.enqueue_time_millis);
         self.deferred.restore(entry);
     }
     pub fn exclusions(&self, id: &str) -> BTreeSet<String> {
@@ -366,10 +612,11 @@ impl ShardScheduler {
                 continue;
             }
             self.stats.candidate_evaluations += 1;
+            let (available, devices) = state.available_resources();
             let candidate = Candidate {
                 node: &state.node,
-                available: state.scalar.available(),
-                devices: &state.free_devices,
+                available,
+                devices: &devices,
                 snapshot,
                 prepared: Some(&prepared),
             };
@@ -436,12 +683,13 @@ impl ShardScheduler {
             };
             self.stats.candidate_evaluations += 1;
             self.stats.reconciled_nodes += 1;
+            let (available, devices) = state.available_resources();
             let score = self.framework.evaluate(
                 request,
                 &Candidate {
                     node: &state.node,
-                    available: state.scalar.available(),
-                    devices: &state.free_devices,
+                    available,
+                    devices: &devices,
                     snapshot,
                     prepared: Some(&prepared),
                 },
@@ -473,18 +721,24 @@ impl ShardScheduler {
         snapshot: &Snapshot,
         journal: &MutationJournal,
         config: &SchedulerConfig,
-        placements: &BTreeMap<String, VolumePlacement>,
+        selection: &SelectionScope<'_>,
     ) -> Result<Attempt> {
         let Some(entry) = self.queue.pop_entry() else {
             return Ok(Attempt::Empty);
         };
         self.stats.attempts += 1;
+        if selection
+            .admissible
+            .is_some_and(|accept| !accept(&entry.spec.id))
+        {
+            return Ok(Attempt::Deferred(entry));
+        }
         let best = match self.select(
             &entry.spec,
             snapshot,
             journal,
             config,
-            placements.get(&entry.spec.id),
+            selection.volumes.get(&entry.spec.id),
         ) {
             Ok(best) => best,
             Err(e) => {
@@ -495,18 +749,32 @@ impl ShardScheduler {
         let Some(node_id) = best else {
             return Ok(Attempt::Deferred(entry));
         };
+        if selection
+            .admissible
+            .is_some_and(|accept| !accept(&entry.spec.id))
+        {
+            return Ok(Attempt::Deferred(entry));
+        }
         let state = self.nodes.get_mut(&node_id).expect("selected node exists");
         let r = &entry.spec;
         let reserved = (|| {
-            let allocations = select_devices(&r.scheduling.devices, &state.free_devices)?;
-            state.scalar.reserve(&r.id, r.resources)?;
-            if let Err(e) = state
+            let mut resources = state.resources();
+            if resources.generations.contains_key(&r.id) {
+                return Err(Error::Conflict);
+            }
+            let allocations = select_devices(&r.scheduling.devices, &resources.free_devices)?;
+            resources.scalar.reserve(&r.id, r.resources)?;
+            if let Err(e) = resources
                 .devices
                 .reserve(&r.id, &r.scheduling.devices, &allocations)
             {
-                state.scalar.release(&r.id).expect("just reserved");
+                resources.scalar.release(&r.id).expect("just reserved");
                 return Err(e);
             }
+            if !allocations.is_empty() {
+                resources.free_devices = resources.devices.available().into();
+            }
+            resources.generations.insert(r.id.clone(), generation);
             Ok(allocations)
         })();
         let devices = match reserved {
@@ -516,9 +784,6 @@ impl ShardScheduler {
                 return Err(e);
             }
         };
-        if !devices.is_empty() {
-            state.free_devices = state.devices.available();
-        }
         let assignment = Assignment {
             environment_id: r.id.clone(),
             node_id,
@@ -526,6 +791,7 @@ impl ShardScheduler {
             generation,
             devices,
         };
+        self.published.queued.remove(&r.id);
         self.assigned.insert(r.id.clone(), assignment.clone());
         Ok(Attempt::Assigned(assignment, entry.spec))
     }
@@ -546,17 +812,204 @@ impl ShardScheduler {
         if self.assigned.get(&assignment.environment_id) != Some(assignment) {
             return Err(Error::Conflict);
         }
-        let state = self
-            .nodes
-            .get_mut(&assignment.node_id)
-            .ok_or(Error::NotFound)?;
-        state.scalar.release(&assignment.environment_id)?;
-        state.devices.release(&assignment.environment_id)?;
-        if !assignment.devices.is_empty() {
-            state.free_devices = state.devices.available();
-        }
+        let state = self.nodes.get(&assignment.node_id).ok_or(Error::NotFound)?;
+        state.resources().release(assignment)?;
         self.assigned.remove(&assignment.environment_id);
         self.excluded.remove(&assignment.environment_id);
         Ok(())
+    }
+
+    /// Detach the placement first. The capacity remains charged until the
+    /// worker-local ledger validates the same generation and applies the release.
+    pub(crate) fn detach_worker_release(
+        &mut self,
+        assignment: &Assignment,
+    ) -> Result<WorkerRelease> {
+        if self.assigned.get(&assignment.environment_id) != Some(assignment) {
+            return Err(Error::Conflict);
+        }
+        let resources = self
+            .nodes
+            .get(&assignment.node_id)
+            .map(|node| Arc::clone(&node.resources))
+            .ok_or(Error::NotFound)?;
+        self.assigned.remove(&assignment.environment_id);
+        self.excluded.remove(&assignment.environment_id);
+        Ok(WorkerRelease {
+            resources,
+            assignment: assignment.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod metrics_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn device_metrics_formatting_does_not_block_reserve_or_release() {
+        use adx_core::scheduling::{DeviceAllocation, DeviceKind, DeviceRequest};
+        use std::{sync::mpsc, time::Duration};
+
+        let mut scheduler =
+            ShardScheduler::new(Arc::new(Framework::builtin(crate::Placement::Pack)));
+        scheduler
+            .register(Node {
+                id: "node".into(),
+                runtime_classes: vec!["runc".into()],
+                capacity: Resources {
+                    cpu_millis: 10,
+                    memory_bytes: 20,
+                    disk_bytes: 0,
+                },
+                available: true,
+                labels: Default::default(),
+                devices: vec![Device {
+                    id: 1,
+                    kind: DeviceKind::Gpu,
+                    model: "card".into(),
+                    healthy: true,
+                }],
+            })
+            .unwrap();
+        let resources = Arc::clone(&scheduler.nodes["node"].resources);
+        let request = DeviceRequest {
+            kind: DeviceKind::Gpu,
+            model: None,
+            count: 1,
+        };
+        let allocation = DeviceAllocation {
+            id: 1,
+            kind: DeviceKind::Gpu,
+            model: "card".into(),
+        };
+        let assignment = Assignment {
+            environment_id: "old".into(),
+            node_id: "node".into(),
+            shard_id: 0,
+            generation: 1,
+            devices: vec![allocation.clone()],
+        };
+        {
+            let mut ledger = lock_resources(&resources);
+            ledger
+                .scalar
+                .reserve(
+                    "old",
+                    Resources {
+                        cpu_millis: 2,
+                        memory_bytes: 3,
+                        disk_bytes: 0,
+                    },
+                )
+                .unwrap();
+            ledger
+                .devices
+                .reserve(
+                    "old",
+                    std::slice::from_ref(&request),
+                    std::slice::from_ref(&allocation),
+                )
+                .unwrap();
+            ledger.generations.insert("old".into(), 1);
+        }
+        let snapshot = scheduler.metrics_snapshot();
+        let (formatting, ready) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        let formatter = std::thread::spawn(move || {
+            let mut out = adx_observability::metrics::Text::default();
+            snapshot.for_each_node_snapshot(&BTreeSet::new(), |_, accepting, values| {
+                formatting.send(()).unwrap();
+                blocked.recv().unwrap();
+                values.write(&mut out, "node", &[], accepting, true);
+            });
+            out.finish()
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (completed, completion) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            WorkerRelease {
+                resources: Arc::clone(&resources),
+                assignment,
+            }
+            .apply()
+            .unwrap();
+            let mut ledger = lock_resources(&resources);
+            ledger
+                .scalar
+                .reserve(
+                    "new",
+                    Resources {
+                        cpu_millis: 4,
+                        memory_bytes: 5,
+                        disk_bytes: 0,
+                    },
+                )
+                .unwrap();
+            ledger
+                .devices
+                .reserve("new", &[request], std::slice::from_ref(&allocation))
+                .unwrap();
+            ledger.generations.insert("new".into(), 2);
+            ledger
+                .release(&Assignment {
+                    environment_id: "new".into(),
+                    node_id: "node".into(),
+                    shard_id: 0,
+                    generation: 2,
+                    devices: vec![allocation],
+                })
+                .unwrap();
+            completed.send(()).unwrap();
+        });
+        let progressed = completion.recv_timeout(Duration::from_secs(5));
+        resume.send(()).unwrap();
+        let text = formatter.join().unwrap();
+        writer.join().unwrap();
+        assert!(
+            progressed.is_ok(),
+            "reserve/release waited for the blocked metrics formatter"
+        );
+        assert!(text.contains("node_reserved_cpu_millis 2"));
+        assert!(text.contains("node_devices{kind=\"gpu\",model=\"card\",state=\"reserved\"} 1"));
+    }
+
+    #[test]
+    fn metrics_snapshot_detaches_membership_without_copying_resource_ledgers() {
+        let mut scheduler =
+            ShardScheduler::new(Arc::new(Framework::builtin(crate::Placement::Pack)));
+        scheduler
+            .register(Node {
+                id: "node".into(),
+                runtime_classes: vec!["runc".into()],
+                capacity: Resources {
+                    cpu_millis: 10,
+                    memory_bytes: 20,
+                    disk_bytes: 0,
+                },
+                available: true,
+                labels: Default::default(),
+                devices: vec![],
+            })
+            .unwrap();
+        let snapshot = scheduler.metrics_snapshot();
+        assert!(Arc::ptr_eq(
+            &snapshot.nodes[0].2,
+            &scheduler.nodes["node"].resources
+        ));
+        scheduler.forget_node("node").unwrap();
+        assert!(scheduler.nodes.is_empty());
+        let mut out = adx_observability::metrics::Text::default();
+        snapshot.write(&mut out, 0, &BTreeSet::from(["node".into()]));
+        let text = out.finish();
+        assert!(
+            text.contains("adx_coordinator_node_schedulable{shard_id=\"0\",node_id=\"node\"} 0")
+        );
+        assert!(text.contains(
+            "adx_coordinator_node_capacity_cpu_millis{shard_id=\"0\",node_id=\"node\"} 10"
+        ));
+        assert!(text.contains(
+            "adx_coordinator_node_available_cpu_millis{shard_id=\"0\",node_id=\"node\"} 0"
+        ));
     }
 }

@@ -18,10 +18,7 @@ impl Adxlet {
         if self.is_stopping() {
             return Err(Error::Unavailable("node is stopping".into()));
         }
-        if self
-            .authority_reconciling
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.authority_pending() {
             return Err(Error::Unavailable(
                 "node authority reconciliation pending".into(),
             ));

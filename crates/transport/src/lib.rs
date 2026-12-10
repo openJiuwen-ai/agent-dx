@@ -4,6 +4,7 @@ pub mod deadline;
 pub mod request;
 pub mod rpc;
 pub mod tls;
+pub mod weighted_queue;
 
 /// Select Ring explicitly when the workspace dependency graph contains more
 /// than one rustls crypto provider.

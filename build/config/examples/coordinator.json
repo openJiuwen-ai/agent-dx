@@ -9,7 +9,7 @@
     "ca": "/opt/adx/config/tls/ca.pem",
     "certificate": "/opt/adx/config/tls/coordinator.pem",
     "private_key": "/opt/adx/config/tls/coordinator.key",
-    "server_name": "adx.internal",
+    "server_name": "auto",
     "peers": {
       "apiserver": "/opt/adx/config/tls/apiserver.der",
       "node:node-1": "/opt/adx/config/tls/node-1.der",
@@ -35,5 +35,8 @@
   "readiness_listen": "0.0.0.0:19091",
   "metrics_listen": "127.0.0.1:19090",
   "autoscaling_listen": "127.0.0.1:19092",
-  "checkpoint_reclaimers": []
+  "checkpoint_reclaimers": [],
+  "memory": {
+    "reclaim_interval_seconds": 0
+  }
 }

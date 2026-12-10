@@ -1,0 +1,143 @@
+# Supply the Control and Node images, the matching EROFS payload, and the SFS server for your environment.
+deployment_component: all
+
+kubernetes_scheduling:
+  node_names: []
+
+resource_quota:
+  pods: '10'
+
+components:
+  coordinator:
+    replicas: 1
+    resources:
+      # Requests are the only CPU floor under node contention: the lease
+      # holder must keep renewing even on a busy node, so requests carry the
+      # same headroom rationale as the limit.
+      requests:
+        cpu: 500m
+        memory: 64Mi
+      limits:
+        cpu: '2'
+        memory: 256Mi
+  apiserver:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
+  ingress:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  adx-node:
+    resources:
+      requests:
+        cpu: '2'
+        memory: 4Gi
+      limits:
+        cpu: '2'
+        memory: 4Gi
+
+# Set an object to derive requests from limits; null preserves caller requests.
+oversubscription: null
+
+scheduling:
+  placement: pack
+
+ingress:
+  mode: standalone
+
+# network uses plaintext for both the Ingress and internal platform traffic.
+internal_security: mtls
+
+auth:
+  unauthenticated_tenant: ''
+
+node:
+  shutdown_mode: preserve
+  max_sandboxes: 4
+  sandbox_rootfs_size: 1G
+  filestore_size: 8G
+  data_storage: emptyDir
+  pvc_size: 16Gi
+  dns_options:
+  - ndots:5
+  - no-aaaa
+  sandbox_gateway_cidr: 10.233.16.1/20
+  sandbox_target_cidr: 10.233.16.0/20
+  runtime_control_port: 17002
+  sfs:
+    claim_size: 1Gi
+    export_path: /
+    mount_options:
+    - vers=3
+    - hard
+    - proto=tcp
+    - lookupcache=pos
+    mount_path: /mnt/sfs
+    enabled: true
+  checkpoint_storage:
+    enabled: false
+
+node_identities:
+  capacity: 1
+  private_secret: adx-node-identities-v1
+  public_secret: adx-node-peers-v1
+
+dependencies:
+  redis_host: redis:6379
+  services:
+  - redis
+
+managed_dependencies:
+  enabled: true
+  redis:
+    enabled: true
+    image: redis:7.2.5-alpine
+    use_image_entrypoint: true
+    data_storage: emptyDir
+    secret: runtime-credentials
+    notify_keyspace_events: K$g
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 500m
+        memory: 256Mi
+
+secrets:
+  runtime: runtime-credentials
+  ingress_der_key: ingress.der
+  registry: adx-registry-credentials
+
+bootstrap:
+  enabled: true
+
+images:
+  control: ''
+  node: ''
+
+runtime_payload_path: ''
+
+sfs:
+  server: ''
+
+sandbox_network:
+  enabled: false
+  # When omitted, the Node Pod egress policies follow enabled.
+  # pod_egress_policy_enabled: false
+  public_egress: false
+  sandbox_cidrs:
+  - 10.233.16.0/20
+  internal_cidrs: []
+  egress_allow: []

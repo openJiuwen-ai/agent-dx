@@ -28,6 +28,17 @@ list of absolute source paths to restrict admission, or `[]` to deny all inline
 Local mounts. A raw API Server configuration that omits this field also denies
 inline Local mounts. In YAML, quote the `"*"` entry.
 
+Set `oversubscription: {cpu: 4, memory: 2, disk: 8}` in the API Server service
+config to derive fresh Environment scheduling requests from execution limits.
+For profiles, use `service_overrides.apiserver.config.oversubscription`. Apply
+the same values to every API Server in the cluster and restart the processes.
+Omitting the section or setting it to `null` preserves caller requests and
+limits. An explicit object enables the policy, including `{}` or all ratios
+set to 1. Within that object, omitted ratios default to 1; each must be finite
+and at least 1. Existing
+Environments and snapshot restores keep their saved resource values. See the
+[API Server configuration](../../../gateway/apiserver/README.md#cluster-resource-oversubscription).
+
 String values in deployment YAML may use `${VAR}` or `${VAR:-default}`. Expansion happens after YAML parsing, so environment values remain scalar strings and cannot inject mappings or lists. Missing variables without defaults fail configuration loading. Numeric and boolean fields remain native YAML values rather than implicitly converting environment strings.
 
 Compact `service_overrides` keys are local role names. The default Node profile has one `adxlet` service that embeds Relay, so Proxy environment overrides also belong under `adxlet`. Each worker has its own deployment YAML; its cluster-wide identity is the `adxlet` configuration's `node_id`, not the supervisor service ID.
@@ -168,3 +179,5 @@ Prepare the recovery pool before updating Coordinator:
 `node-jiuwenbox.json` 是 Jiuwenbox／Conch 的 adxlet 配置示例；替换 EROFS SHA256、Conch socket、镜像绑定和证书路径后使用。Linux 前置条件、配置语义及未完成的运行时验收见 [Jiuwenbox P0](../../../docs/testing/jiuwenbox-runtime.md)。
 
 API Server examples enable private `metrics_listen` at `127.0.0.1:19093` for creation telemetry. Coordinator/adxlet expose optional per-Environment inventory/resource samples at `/metrics/environments`; use the separate short-retention collector described in [observability capacity](../../../docs/testing/observability-capacity.md).
+
+可信内网的单租户配置使用 [deployment-no-tls.yaml](deployment-no-tls.yaml)，选择 `internal_security: network`、显式 HTTP 入口及 `unauthenticated_tenant: default`，无需证书或 API Key。详见[无 TLS 部署指南](../../../docs/deployment/no-tls.md)。

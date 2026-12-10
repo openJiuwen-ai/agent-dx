@@ -48,8 +48,8 @@ docker run --rm --platform "$platform" \
     bash -euo pipefail -c '
         find /out -mindepth 1 -maxdepth 1 -type f -delete
         export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-feature=+crt-static -C link-self-contained=yes -C relocation-model=static"
-        cargo --config '\''source.crates-io.replace-with="rsproxy-sparse"'\'' \
-            --config '\''source.rsproxy-sparse.registry="sparse+https://rsproxy.cn/index/"'\'' \
+        cargo --config '\''source.crates-io.replace-with="ustc-sparse"'\'' \
+            --config '\''source.ustc-sparse.registry="sparse+https://mirrors.ustc.edu.cn/crates.io-index/"'\'' \
             build --locked -p data-plane-gateway --release --all-features --bins --target '"$target"'
         for binary in adx-relay adx-ingress adx-data-plane-forward; do
             strip "/target/'"$target"'/release/${binary}"

@@ -544,6 +544,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         checkpoint_scopes,
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![pb::NodeAdmissionBlocker::Reconciling as i32],
     };
     // Bind before registration so dispatch cannot race an unbound address.
     let node_rpc = NodeRpc::new(manager.clone(), peers, session_id.clone())
@@ -565,7 +566,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(pb::node_service_server::NodeServiceServer::new(
             node_rpc.clone(),
         ))
-        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener));
+        .serve_with_incoming(adx_transport::rpc::server_tcp_incoming(listener)?);
     tokio::pin!(server);
     let admin = async {
         if let Some(path) = &config.admin_socket {
@@ -667,10 +668,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         Ok::<(), Box<dyn std::error::Error>>(())
     };
-    let report = async {
-        let mut last = registration.clone();
+    let (reporting, reporting_task) = adxlet::node_reconciliation::NodeReporting::new(
+        (*manager).clone(),
+        coordinator.clone(),
+        registration.clone(),
+        timeout,
+        period,
+    )?;
+    let mut reporting_tasks = tokio::task::JoinSet::new();
+    reporting_tasks
+        .spawn(reporting_task.run(move |registration| latest.borrow().apply(registration)));
+    let reconciliation = async {
         let mut interval =
             tokio::time::interval(Duration::from_secs(config.report_interval_seconds));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             manager.wait_for_reconciliation(&mut interval).await;
             if let Some(discovery) = &discovery {
@@ -680,20 +691,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         sink.reconnect(channel.clone())?;
                         coordinator =
                             pb::coordinator_service_client::CoordinatorServiceClient::new(channel);
+                        reporting.reconnect(coordinator.clone()).await?;
                         endpoint = found.address;
                     }
                     // Existing channel may remain useful while Redis is unavailable.
                     _ => (),
                 }
             }
-            // Read only published values; no resource observation is awaited here.
-            latest.borrow().apply(&mut last);
             // Startup and every reporting period use the same complete authority
             // cycle for every configured runtime. The cycle publishes readiness
             // immediately after success, before waiting for the next report tick.
             match adxlet::node_reconciliation::reconcile_node(
                 &mut coordinator,
-                &mut last,
+                &reporting,
                 &manager,
                 journal.as_deref(),
                 timeout,
@@ -763,7 +773,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::select! {
             result = control_server => result?,
             result = &mut server => result?,
-            result = report => result?,
+            result = reconciliation => result?,
+            result = reporting_tasks.join_next() => {
+                result.ok_or("node reporting task missing")???;
+            },
             result = metrics => result?,
             _ = claim_retries => {}
             _ = monitoring => {}
@@ -779,7 +792,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let services = observations::serve(services, sampling);
-    let mode = adxlet::proxy::serve_until_shutdown(&manager, embedded, services, shutdown).await?;
+    let outcome = adxlet::proxy::serve_until_shutdown(&manager, embedded, services, shutdown).await;
+    // Join cancellation before departure; an independently scheduled reporter
+    // must not send another registration after unregister begins.
+    reporting_tasks.abort_all();
+    while reporting_tasks.join_next().await.is_some() {}
+    let mode = outcome?;
     if let Err(error) = adxlet::node_reconciliation::finish_shutdown(
         mode,
         &mut coordinator,

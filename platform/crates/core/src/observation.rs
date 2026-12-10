@@ -20,7 +20,7 @@ labels!(CreateStage {
     Readiness => "readiness", RouteActivation => "route_activation", StatePublish => "state_publish", Unknown => "unknown",
 });
 labels!(InterruptionReason {
-    Oom => "oom", RuntimeExit => "runtime_exit", ProbeFailed => "probe_failed",
+    Oom => "oom", RuntimeExit => "runtime_exit", RuntimeStopped => "runtime_stopped", ProbeFailed => "probe_failed",
     ExecutionMissing => "execution_missing", NodeUnreachable => "node_unreachable",
     ControlUnhealthy => "control_unhealthy", Unknown => "unknown",
 });

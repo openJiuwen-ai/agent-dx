@@ -159,3 +159,90 @@ async fn master_deleted_receipts_replay_only_the_exact_result_without_new_cleanu
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn same_pod_upgrade_rebind_cas_fences_the_current_process() {
+    use adx_coordinator::storage::{NodeSession, UpgradeNode, UpgradeTask};
+
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    let register = |id: &str| {
+        session.register_session(
+            node("node"),
+            "127.0.0.1:9000".into(),
+            "127.0.0.1:9001".into(),
+            Some(NodeSession {
+                id: id.into(),
+                sequence: 1,
+                routable: true,
+            }),
+        )
+    };
+    register("initial").await.unwrap();
+    let mut task = session
+        .save_upgrade(
+            UpgradeTask {
+                protocol_version: 3,
+                task_id: "task".into(),
+                epoch: 1,
+                namespace: "test".into(),
+                daemonset_uid: "daemonset".into(),
+                target_image: format!("node@sha256:{}", "a".repeat(64)),
+                phase: "Active".into(),
+                nodes: [(
+                    "node".into(),
+                    UpgradeNode {
+                        node_id: "node".into(),
+                        pod_uid: "original".into(),
+                        original_pod_uid: "original".into(),
+                        node_session_id: "initial".into(),
+                        original_session_id: "initial".into(),
+                        phase: "draining".into(),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    for phase in ["draining", "evacuating", "verified"] {
+        // Establish the current workflow phase before the next restart.
+        let node = task.nodes.get_mut("node").unwrap();
+        node.phase = phase.into();
+        if phase == "verified" {
+            node.pod_uid = "replacement".into();
+        }
+        task = session
+            .save_upgrade(task.clone(), Some(task.revision))
+            .await
+            .unwrap();
+
+        let stale = format!("{phase}-stale");
+        let current = format!("{phase}-current");
+        register(&stale).await.unwrap();
+        register(&current).await.unwrap();
+        let mut rebound = task.clone();
+        let node = rebound.nodes.get_mut("node").unwrap();
+        node.control_revision += 1;
+        node.node_session_id = stale;
+        assert_eq!(
+            session
+                .save_upgrade(rebound.clone(), Some(task.revision))
+                .await,
+            Err(Error::Conflict),
+            "{phase}: a second restart invalidates the observed session"
+        );
+        assert_eq!(session.upgrade_task().await.unwrap().unwrap(), task);
+
+        rebound.nodes.get_mut("node").unwrap().node_session_id = current;
+        task = session
+            .save_upgrade(rebound, Some(task.revision))
+            .await
+            .unwrap();
+        assert_eq!(task.nodes["node"].original_session_id, "initial");
+    }
+}

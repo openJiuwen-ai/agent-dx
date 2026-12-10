@@ -1,4 +1,4 @@
-use adx_apiserver::contract::create_spec;
+use adx_apiserver::contract::{create_spec, delete_termination};
 use adx_protocol::control as pb;
 use serde_json::json;
 fn caller() -> pb::CallerContext {
@@ -168,15 +168,8 @@ fn s3_rootfs_and_mount_credentials_follow_sandboxd_contract() {
 #[test]
 fn unsafe_or_inconsistent_environment_options_are_rejected() {
     for body in [
-        json!({"rootfs":{"runtime":"runsc","type":"local","path":"/host/root"},"inheritEntrypoint":true}),
         json!({"image":"img","cpu":1000,"cpu_limit":500}),
-    ] {
-        assert_eq!(
-            create_spec(body, &caller()).unwrap_err().code(),
-            tonic::Code::InvalidArgument
-        );
-    }
-    for body in [
+        json!({"rootfs":{"runtime":"runsc","type":"local","path":"/host/root"},"inheritEntrypoint":true}),
         json!({"image":"img","cpu":-1}),
         json!({"image":"img","env":{"ADX_ENVIRONMENT_ID":"fake"}}),
         json!({"image":"img","storageMb":0}),
@@ -649,6 +642,51 @@ fn tunnel_http_timeout_is_a_bounded_execution_option() {
 }
 
 #[test]
+fn tunnel_max_inflight_is_a_bounded_execution_option() {
+    let defaults = create_spec(
+        json!({"image":"image","tunnel":{"enabled":true}}),
+        &caller(),
+    )
+    .unwrap();
+    assert_eq!(defaults.execution.unwrap().tunnel_max_inflight, Some(32));
+
+    for limit in [1, 16, 32, 64] {
+        let spec = create_spec(
+            json!({"image":"image","tunnel":{"enabled":true,"maxInflight":limit}}),
+            &caller(),
+        )
+        .unwrap();
+        assert!(!spec.env.contains_key("ADX_TUNNEL_MAX_INFLIGHT"));
+        let options: adx_core::execution::ExecutionOptions =
+            spec.execution.unwrap().try_into().unwrap();
+        // Serialize the domain model and go through the internal wire format.
+        let saved = serde_json::to_value(&options).unwrap();
+        assert_eq!(saved["tunnel_max_inflight"], limit);
+        let captured: adx_core::execution::ExecutionOptions =
+            serde_json::from_value(saved).unwrap();
+        let roundtrip =
+            adx_core::execution::ExecutionOptions::try_from(pb::ExecutionOptions::from(captured))
+                .unwrap();
+        assert_eq!(roundtrip, options);
+    }
+    for request in [
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":0}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":-1}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":65}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":1.5}}),
+        json!({"image":"image","tunnel":{"enabled":true,"maxInflight":"32"}}),
+        json!({"image":"image","tunnel":{"maxInflight":32}}),
+        json!({"snapshotId":"snapshot","tunnel":{"enabled":true,"maxInflight":32}}),
+        json!({"image":"image","env":{"ADX_TUNNEL_MAX_INFLIGHT":"32"}}),
+    ] {
+        assert_eq!(
+            create_spec(request, &caller()).unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+}
+
+#[test]
 fn tunnel_listeners_roundtrip_with_default_and_custom_ports() {
     for (input, expected) in [(0, 8766), (18766, 18766)] {
         let spec = create_spec(json!({"image":"image", "tunnel":{"enabled":true,"proxyPort":input},"network":{"blockNetwork":true}}), &caller()).unwrap();
@@ -868,4 +906,129 @@ fn explicit_local_rootfs_rejects_writable_layer_limits_and_runsc_gpu() {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(error.message().contains(reason), "{error}");
     }
+}
+
+fn admin() -> pb::CallerContext {
+    pb::CallerContext {
+        tenant_id: "verified".into(),
+        administrator: true,
+    }
+}
+
+fn quota_evidence() -> serde_json::Value {
+    json!({
+        "host_path": "/mnt/sfs/workspaces/tenant-a/user-1",
+        "quota_bytes": 1_099_511_627_776u64,
+        "usage_bytes": 1_154_483_189_186u64,
+        "sampled_at_unix_millis": 1_767_168_000_000u64,
+    })
+}
+
+#[test]
+fn plain_delete_bodies_stay_plain() {
+    assert_eq!(delete_termination(&json!({}), &admin()).unwrap(), None);
+    assert_eq!(delete_termination(&json!(null), &admin()).unwrap(), None);
+    // A tenant may still issue the plain delete without any body.
+    assert_eq!(delete_termination(&json!({}), &caller()).unwrap(), None);
+}
+
+#[test]
+fn termination_bodies_require_administrator() {
+    let body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota_evidence()});
+    let error = delete_termination(&body, &caller()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+}
+
+#[test]
+fn termination_reason_is_a_closed_enumeration() {
+    for reason in [
+        json!("QuotaExceeded"),
+        json!("workspace_quota_exceeded"),
+        json!("AdminTerminated"),
+        json!(1),
+    ] {
+        let body = json!({"reason": reason, "quota": quota_evidence()});
+        let error = delete_termination(&body, &admin()).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{reason:?}");
+    }
+}
+
+#[test]
+fn termination_rejects_unknown_fields() {
+    let mut body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota_evidence()});
+    body["hostPath"] = json!("/tmp/x");
+    let error = delete_termination(&body, &admin()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    let mut quota = quota_evidence();
+    quota["quota"] = json!(1);
+    let body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota});
+    let error = delete_termination(&body, &admin()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+}
+
+#[test]
+fn termination_no_longer_accepts_a_timeout_field() {
+    let body = json!({
+        "reason": "WorkspaceQuotaExceeded",
+        "timeoutSeconds": 30,
+        "quota": quota_evidence(),
+    });
+    let error = delete_termination(&body, &admin()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("timeoutSeconds"));
+    // A plain delete still accepts an empty body and is unaffected.
+    assert_eq!(delete_termination(&json!({}), &admin()).unwrap(), None);
+}
+
+#[test]
+fn termination_requires_quota_evidence_for_the_quota_reason() {
+    let body = json!({"reason": "WorkspaceQuotaExceeded"});
+    let error = delete_termination(&body, &admin()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    // Evidence keys without a reason never trigger a termination.
+    let body = json!({"quota": quota_evidence()});
+    let error = delete_termination(&body, &admin()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+}
+
+#[test]
+fn termination_quota_evidence_bounds_follow_the_record_contract() {
+    for (field, value) in [
+        ("host_path", json!("relative/path")),
+        ("quota_bytes", json!(-1)),
+        ("usage_bytes", json!(9_223_372_036_854_775_808u64)),
+        ("sampled_at_unix_millis", json!(0)),
+    ] {
+        let mut quota = quota_evidence();
+        quota[field] = value;
+        let body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota});
+        let error = delete_termination(&body, &admin()).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{field}");
+    }
+}
+
+#[test]
+fn termination_message_is_a_bounded_public_text() {
+    let mut body = json!({"reason": "WorkspaceQuotaExceeded", "quota": quota_evidence()});
+    body["message"] = json!("x".repeat(257));
+    let error = delete_termination(&body, &admin()).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    body["message"] = json!("workspace usage exceeds quota");
+    let termination = delete_termination(&body, &admin()).unwrap().unwrap();
+    assert_eq!(termination.message, "workspace usage exceeds quota");
+}
+
+#[test]
+fn termination_evidence_is_retained_verbatim() {
+    let body = json!({
+        "reason": "WorkspaceQuotaExceeded",
+        "message": "workspace usage exceeds quota",
+        "quota": quota_evidence(),
+    });
+    let termination = delete_termination(&body, &admin()).unwrap().unwrap();
+    let quota = termination.quota.as_ref().unwrap();
+    assert_eq!(quota.host_path, "/mnt/sfs/workspaces/tenant-a/user-1");
+    assert_eq!(quota.quota_bytes, 1_099_511_627_776);
+    assert_eq!(quota.usage_bytes, 1_154_483_189_186);
+    assert_eq!(quota.sampled_at_unix_millis, 1_767_168_000_000);
 }

@@ -1,7 +1,7 @@
 //! Meta store, log, checkpoint and history settings with their defaults, and
 //! the Meta limits validated for every role.
 
-use super::{Cli, Config, FileConfig, MetaStoreBackend, invalid};
+use super::{Cli, Config, FileConfig, MetaStoreBackend, Role, invalid};
 use afs_error::Result;
 
 /// Meta settings; the defaults come from the Meta store itself.
@@ -28,14 +28,14 @@ pub(super) struct MetaSettings {
     pub(super) ownerfs_mkdir_load_balance: bool,
 }
 
-pub(super) fn resolve(cli: &Cli, file: &FileConfig) -> MetaSettings {
+pub(super) fn resolve(role: Role, cli: &Cli, file: &FileConfig) -> MetaSettings {
     let log_defaults = crate::meta::store::local_log::LocalLogOptions::default();
     let maintenance = crate::meta::store::journal::MaintenancePolicy::default();
     let history = crate::meta::store::HistoryLimits::default();
     let meta_store = cli
         .meta_store
         .or(file.meta_store)
-        .unwrap_or(MetaStoreBackend::LocalFile);
+        .unwrap_or(MetaStoreBackend::Etcd);
     MetaSettings {
         meta_store,
         meta_redis_url: cli.meta_redis_url.clone().or(file.meta_redis_url.clone()),
@@ -64,7 +64,9 @@ pub(super) fn resolve(cli: &Cli, file: &FileConfig) -> MetaSettings {
         meta_wal_max_bytes: cli
             .meta_wal_max_bytes
             .or(file.meta_wal_max_bytes)
-            .unwrap_or(if meta_store == MetaStoreBackend::Etcd {
+            // Only Meta opens the log. A Node keeps the local default so the
+            // etcd backend choice cannot shrink the limits it validates.
+            .unwrap_or(if role == Role::Meta && meta_store == MetaStoreBackend::Etcd {
                 crate::meta::store::ETCD_WAL_MAX_BYTES
             } else {
                 log_defaults.wal_max_bytes
@@ -164,7 +166,18 @@ impl Config {
     /// Endpoints are required by their own backend and rejected otherwise;
     /// the prefix is 1..=128 printable ASCII bytes without spaces, `*?[]\`
     /// or a trailing `/`.
-    pub(crate) fn meta_store_target(&self) -> Result<MetaStoreTarget> {
+    /// A Node never opens the log, so the etcd default alone must not make it
+    /// demand an endpoint. A backend that was written out is still validated
+    /// in full, so `redis` / `etcd` keep failing on a Node for lacking the
+    /// endpoint a Node is not allowed to carry.
+    pub(crate) fn meta_store_target(
+        &self,
+        role: Role,
+        backend_named: bool,
+    ) -> Result<MetaStoreTarget> {
+        if role == Role::Node && !backend_named {
+            return Ok(MetaStoreTarget::Local);
+        }
         let prefix = &self.meta_store_prefix;
         if prefix.is_empty()
             || prefix.len() > 128
@@ -214,6 +227,27 @@ impl Config {
                     return Err(invalid(
                         "meta_store = \"etcd\" requires meta_etcd_endpoints",
                     ));
+                }
+                // The scheme must match the transport: a plaintext address
+                // under mTLS, or a TLS address without credentials, is a
+                // misconfiguration rather than something to downgrade to.
+                let mtls_identity = matches!(
+                    self.tls_config(),
+                    afs_transport::grpc::TlsConfig::MutualTls { .. }
+                );
+                let required_scheme = if mtls_identity { "https://" } else { "http://" };
+                if let Some(bad) = self
+                    .meta_etcd_endpoints
+                    .iter()
+                    // etcd-client splits a comma-joined element itself, so a
+                    // second address hidden behind a valid prefix must not slip past.
+                    .find(|endpoint| {
+                        endpoint.contains(',') || !endpoint.starts_with(required_scheme)
+                    })
+                {
+                    return Err(invalid(format!(
+                        "meta_etcd_endpoints must use {required_scheme} when an mTLS identity is {mtls_identity}: {bad}"
+                    )));
                 }
                 if !(256 * 1024..=1024 * 1024 * 1024).contains(&self.meta_etcd_max_request_bytes) {
                     return Err(invalid("meta_etcd_max_request_bytes must be 256KiB..=1GiB"));

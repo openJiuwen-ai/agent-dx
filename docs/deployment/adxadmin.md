@@ -1,7 +1,7 @@
 # `adxadmin` 集群管理工具
 
 `adxadmin` 是运行在管理员工作站、运维机或 CI 中的 Python 客户端。它只通过 Ingress/API
-Server 的公开 HTTPS API 管理 ADX，不读取部署 YAML，不连接 Redis，也不调用 Coordinator
+Server 的公开 API（默认 HTTPS）管理 ADX，不读取部署 YAML，不连接 Redis，也不调用 Coordinator
 内部 gRPC。主机进程部署仍由 [`adxctl`](adxctl.md) 负责，Environment 业务操作仍由
 `adx-environment` 或 Python SDK 负责。
 
@@ -38,7 +38,7 @@ pipx install adxadmin==0.1.0rc2
 
 ## 连接配置
 
-生产入口必须使用 HTTPS。私有 CA、管理员 Key 和超时可以通过参数配置：
+默认使用 HTTPS。私有 CA、管理员 Key 和超时可以通过参数配置：
 
 ```sh
 adxadmin \
@@ -65,8 +65,17 @@ install -m 0600 /secure/source/admin-key ~/.config/adx/admin.key
 ```
 
 Windows 不使用 POSIX mode；管理员需要通过用户 ACL 保护该文件。CLI 拒绝带用户名、
-密码、路径、查询参数或 fragment 的 endpoint。仅本机测试可显式使用
-`--allow-loopback-http` 访问 `http://localhost` 或回环 IP；远端明文 HTTP 始终被拒绝。
+密码、路径、查询参数或 fragment 的 endpoint。无 Key 时可直接使用 HTTP；携带 Key 的
+本机测试可使用 `--allow-loopback-http` 访问 `http://localhost` 或回环 IP。
+部署者管理的私有网络可使用 `--allow-http-credentials` 显式允许向远端 HTTP 发送 API Key；
+Key 将随明文请求发送，由服务端处理鉴权。
+例如 `adxadmin --endpoint http://adx.internal:8080 --allow-http-credentials --token-file /secure/admin.key key list`。
+完整配置见[无 TLS 部署](no-tls.md)。
+
+`--token-file` 和 `ADX_ADMIN_TOKEN_FILE` 可选：提供 Key 时发送 Authorization，未提供时直接请求，
+由服务端决定是否接受。可信内网中的单租户部署启用 `unauthenticated_tenant` 后，可运行
+`adxadmin --endpoint http://adx.internal:8080 key list`；带 Key 和不带 Key 的请求都作为固定租户的管理员处理。
+未启用服务端免鉴权模式时，服务端仍要求有效的管理员 API Key。
 
 默认跳过 HTTPS 证书链和主机名校验，可以直接访问 IP，无需 CA 文件：
 
@@ -76,7 +85,7 @@ adxadmin --endpoint https://113.44.226.187 \
   key list --tenant default
 ```
 
-HTTPS 加密和管理员 API Key 鉴权保持启用；远端明文 HTTP 仍被拒绝。
+此 HTTPS 配置保留加密和管理员 API Key 鉴权；通过 HTTP 发送 Key 需要独立的显式开关。
 默认模式不验证服务器身份。需要校验时，使用 `--verify-tls` 信任系统 CA，
 或通过 `--ca` / `ADX_CA_FILE` 指定 CA 文件；指定 CA 文件会自动开启证书校验。
 

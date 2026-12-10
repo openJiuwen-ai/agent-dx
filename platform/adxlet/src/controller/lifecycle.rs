@@ -205,7 +205,7 @@ impl Controller {
     ) -> Result<Option<OperationResult>> {
         if self.record.state == EnvironmentState::Paused {
             self.operation_intent(adx_core::observation::OperationIntent::Policy);
-            return self.delete(false).await.map(Some);
+            return self.delete(false, None).await.map(Some);
         }
         if self.record.state != EnvironmentState::Running
             && self.record.state != EnvironmentState::Failed

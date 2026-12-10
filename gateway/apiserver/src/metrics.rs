@@ -37,8 +37,8 @@ const BOUNDS: [f64; 12] = [
 #[derive(Default)]
 pub(crate) struct CreationMetrics {
     http: AtomicU64,
-    embedded: AtomicU64,
     in_flight: AtomicU64,
+    host_path_denied: AtomicU64,
     completed: Mutex<Completed>,
 }
 #[derive(Default)]
@@ -203,11 +203,13 @@ impl CreationMetrics {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .workspace_affinity_fallbacks += 1;
     }
+    /// A create was refused because a Local mount source is on the Coordinator's
+    /// denied host path policy.
+    pub fn host_path_denied(&self) {
+        self.host_path_denied.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn http_request(&self) {
         self.http.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn embedded_request(&self) {
-        self.embedded.fetch_add(1, Ordering::Relaxed);
     }
     pub fn attempt(&self) -> Attempt<'_> {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
@@ -225,8 +227,8 @@ impl CreationMetrics {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut output = format!(
-            "# TYPE adx_environment_create_requests_total counter\nadx_environment_create_requests_total{{source=\"http\"}} {}\nadx_environment_create_requests_total{{source=\"embedded\"}} {}\n# TYPE adx_environment_create_in_flight gauge\nadx_environment_create_in_flight {}\n# TYPE adx_environment_create_responses_total counter\n",
-            self.http.load(Ordering::Relaxed), self.embedded.load(Ordering::Relaxed), self.in_flight.load(Ordering::Relaxed));
+            "# TYPE adx_environment_create_requests_total counter\nadx_environment_create_requests_total{{source=\"http\"}} {}\n# TYPE adx_environment_create_in_flight gauge\nadx_environment_create_in_flight {}\n# TYPE adx_environment_create_responses_total counter\n",
+            self.http.load(Ordering::Relaxed), self.in_flight.load(Ordering::Relaxed));
         for (outcome, count) in ["success", "failure", "unknown", "cancelled"]
             .iter()
             .zip(completed.outcomes)
@@ -277,6 +279,10 @@ impl CreationMetrics {
         output.push_str(&format!(
             "# TYPE adx_environment_create_workspace_affinity_fallbacks_total counter\nadx_environment_create_workspace_affinity_fallbacks_total {}\n",
             completed.workspace_affinity_fallbacks
+        ));
+        output.push_str(&format!(
+            "# TYPE adx_apiserver_host_path_denied_total counter\nadx_apiserver_host_path_denied_total {}\n",
+            self.host_path_denied.load(Ordering::Relaxed)
         ));
         output
     }
@@ -456,7 +462,6 @@ mod tests {
     fn results_distinguish_unknown_from_confirmed_failure_and_cancellation() {
         let metrics = CreationMetrics::default();
         metrics.http_request();
-        metrics.embedded_request();
         for result in [
             Ok(()),
             Err(Status::unavailable("lost response")),

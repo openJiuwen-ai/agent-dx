@@ -1,3 +1,10 @@
+#[path = "../memory_service.rs"]
+mod memory_service;
+
+#[cfg(feature = "coordinator-jemalloc")]
+#[global_allocator]
+static COORDINATOR_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use adx_coordinator::{
     auth::{AuthRpc, Credential},
     lease::CoordinatorLease,
@@ -14,7 +21,7 @@ use adx_transport::tls::TlsFiles;
 use serde::Deserialize;
 #[cfg(test)]
 use std::future::Future;
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, num::NonZeroUsize, path::PathBuf, time::Duration};
 use tokio::sync::{oneshot, watch};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +33,8 @@ struct Bootstrap {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(default)]
+    memory: memory_service::MemorySettings,
     #[serde(default)]
     storage_domains: std::collections::BTreeMap<String, adx_core::volumes::StorageDomain>,
     #[serde(default)]
@@ -84,6 +93,8 @@ struct Config {
     placement: String,
     rpc_timeout_seconds: u64,
     tls: TlsFiles,
+    #[serde(default)]
+    unauthenticated_tenant: Option<String>,
     bootstrap_credentials: Vec<Bootstrap>,
 }
 fn default_node_retention() -> u64 {
@@ -171,11 +182,51 @@ where
     }
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    const WORKER_THREADS: &str = "ADX_COORDINATOR_WORKER_THREADS";
+    let worker_threads = match std::env::var(WORKER_THREADS) {
+        Ok(value) => value
+            .parse::<NonZeroUsize>()
+            .map_err(|error| format!("{WORKER_THREADS} must be a positive integer: {error}"))?
+            .get(),
+        Err(std::env::VarError::NotPresent) => 12,
+        Err(error) => return Err(format!("cannot read {WORKER_THREADS}: {error}").into()),
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
 
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _logging_guard = adx_observability::logging::init("adx-coordinator", false)?;
-    let mut config: Config = read_config()?;
+    let config: Config = read_config()?;
+    let memory = memory_service::MemoryService::start(&config.memory)?;
+    let observer = memory.observer();
+    let outcome = run_configured(config, observer).await;
+    let stopped = memory.shutdown().await;
+    if let Err(error) = stopped {
+        if outcome.is_ok() {
+            return Err(error.into());
+        }
+        adx_observability::warn!(error=?error, "memory maintenance shutdown failed");
+    }
+    outcome
+}
+async fn run_configured(
+    mut config: Config,
+    memory: adx_coordinator::memory::MemoryReclaimer,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if config
+        .unauthenticated_tenant
+        .as_ref()
+        .is_some_and(|tenant| tenant.is_empty() || tenant != tenant.trim())
+    {
+        return Err(
+            "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+        );
+    }
     resolve_advertised_address(&mut config.advertised_address, config.listen.port())?;
     if config.node_retention_seconds == 0
         || config.heartbeat_timeout_seconds == 0
@@ -303,6 +354,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &store,
         listener,
         &readiness,
+        memory,
     )
     .await;
     // Whatever ended the primary role — graceful drain, early failure, or
@@ -327,6 +379,7 @@ async fn run_primary(
     store: &RedisStore,
     listener: tokio::net::TcpListener,
     readiness: &readiness::Readiness,
+    memory: adx_coordinator::memory::MemoryReclaimer,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (server_tls, client_tls, peers) =
         tls.load_rpc(adx_protocol::auth::Principal::Coordinator)?;
@@ -389,7 +442,9 @@ async fn run_primary(
             tenants.push(entry);
         }
     }
-    session.reconcile_administrators(&administrators).await?;
+    if config.unauthenticated_tenant.is_none() {
+        session.reconcile_administrators(&administrators).await?;
+    }
     for (key, credential) in tenants {
         session.bootstrap_credential(&key, &credential).await?;
     }
@@ -419,6 +474,11 @@ async fn run_primary(
     };
     let metrics_rpc = rpc.clone();
     let metrics_lease = lease.clone();
+    let memory_metrics = adx_coordinator::metrics::MemoryMetrics::new(
+        memory,
+        routes.clone(),
+        config.memory.reclaim_interval_seconds,
+    );
     let autoscaling_listener = match config.autoscaling_listen {
         Some(address) => Some(tokio::net::TcpListener::bind(address).await?),
         None => None,
@@ -433,7 +493,13 @@ async fn run_primary(
     };
     let metrics = async move {
         if let Some(listener) = metrics_listener {
-            adx_coordinator::metrics::serve(listener, metrics_rpc, metrics_lease).await?;
+            adx_coordinator::metrics::serve_with_memory(
+                listener,
+                metrics_rpc,
+                metrics_lease,
+                memory_metrics,
+            )
+            .await?;
         }
         std::future::pending::<std::io::Result<()>>().await
     };
@@ -627,7 +693,7 @@ async fn run_primary(
                 .max_encoding_message_size(64 * 1024 * 1024),
             )
             .serve_with_incoming_shutdown(
-                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                adx_transport::rpc::server_tcp_incoming(listener)?,
                 async move {
                     let _ = server_shutdown.await;
                 },

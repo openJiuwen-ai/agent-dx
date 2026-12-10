@@ -19,8 +19,7 @@ impl CoordinatorRpc {
     pub async fn collect_failed(&self, retention: Duration) -> Result<usize> {
         let now = recovery::now()?;
         let work = {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await?;
+            let mut state = self.0.recovered_state().await?;
             state.healthy()?;
             let cursor = state.collection_cursor.clone().unwrap_or_default();
             let ids: Vec<_> = state
@@ -56,6 +55,9 @@ impl CoordinatorRpc {
         let (stored, node, session_id, coordinator_epoch) = {
             let mut state = self.0.state.lock().await;
             state.healthy()?;
+            if state.claims_in_flight.contains_key(id) {
+                return Ok(false);
+            }
             let coordinator_epoch = state.session.epoch();
             let stored = state.session.observe_failed(id, now).await?;
             state.remember_environment(stored.clone());
@@ -82,7 +84,7 @@ impl CoordinatorRpc {
                 }
                 // Any failure after the durable retirement must rebuild the in-memory
                 // ledger before serving another placement or collection request.
-                state.needs_recovery = true;
+                state.set_recovery(true);
                 // This is persisted ownership, not a pending scheduling request.
                 // If retirement loses its response, do not requeue the old spec as
                 // an absent, never-persisted request during authoritative recovery.
@@ -103,11 +105,12 @@ impl CoordinatorRpc {
                         .await?;
                 }
                 state.scheduler.forget_deleted(id)?;
-                state.environments.remove(id);
-                state.failed_environments.remove(id);
-                state.specs.remove(id);
-                state.scheduling_deadlines.remove(id);
-                state.needs_recovery = false;
+                let retired = state.forget_committed_delete(id);
+                state.set_recovery(false);
+                // Match ordinary committed deletion: release every lifecycle
+                // owner only after leaving the scheduler's global State lock.
+                drop(state);
+                drop(retired);
                 self.0.changed.notify_waiters();
                 return Ok(true);
             }
@@ -140,6 +143,7 @@ impl CoordinatorRpc {
                     failed_revision: Some(record.revision),
                     node_session_id: session_id.clone(),
                     coordinator_epoch,
+                    termination: None,
                 })
                 .await
                 .map_err(adx_protocol::dependency_status)?
@@ -158,5 +162,114 @@ impl CoordinatorRpc {
         }
         self.commit(deleted, session_id).await?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn offline_collection_releases_pending_claim_transients() {
+        let redis = cancellation_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let node = Node {
+            id: "offline-claim-node".into(),
+            capacity: adx_core::Resources {
+                cpu_millis: 100,
+                memory_bytes: 128,
+                disk_bytes: 0,
+            },
+            available: true,
+            labels: Default::default(),
+            devices: vec![],
+            runtime_classes: vec!["runsc".into()],
+        };
+        session
+            .register_session(
+                node,
+                "127.0.0.1:1".into(),
+                "127.0.0.1:2".into(),
+                Some(NodeSession {
+                    id: "pending-boot".into(),
+                    sequence: 1,
+                    routable: true,
+                }),
+            )
+            .await
+            .unwrap();
+        let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"offline-pending-claim", "tenant_id":"tenant", "image":"image",
+            "runtime_class":"runsc", "priority":0,
+            "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+        }))
+        .unwrap();
+        let assignment = adx_core::Assignment {
+            environment_id: spec.id.clone(),
+            node_id: "offline-claim-node".into(),
+            shard_id: 0,
+            generation: session.next_generation().unwrap(),
+            devices: vec![],
+        };
+        let pending = session
+            .reserve_with_request(spec.clone(), assignment.clone(), "pending-request")
+            .await
+            .unwrap();
+        assert!(pending.result.is_none());
+        let rpc = CoordinatorRpc::new(
+            session.clone(),
+            Placement::Pack,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let (requests, deadline) = {
+            let mut state = rpc.0.state.lock().await;
+            // These are the volatile catalogs installed by claim_environment before
+            // its first result (claims.rs). Losing the owner before Running is a
+            // legal pending-claim transition, not an already-confirmed sentinel.
+            state
+                .lifecycle
+                .requests
+                .insert(spec.id.clone(), BTreeSet::from(["pending-request".into()]));
+            state.lifecycle.deadlines.insert(
+                spec.id.clone(),
+                (
+                    assignment,
+                    tokio::time::Instant::now() + Duration::from_secs(3600),
+                ),
+            );
+            let requests = Arc::downgrade(&state.lifecycle.requests.get(&spec.id).unwrap());
+            let deadline = Arc::downgrade(&state.lifecycle.deadlines.get(&spec.id).unwrap());
+            state.invalidate_node("offline-claim-node").await.unwrap();
+            let failed = state.lifecycle.environments.get(&spec.id).unwrap();
+            assert!(failed.invalidated && !failed.resources_held());
+            assert_eq!(
+                failed.result.as_ref().unwrap().state,
+                EnvironmentState::Failed
+            );
+            (requests, deadline)
+        };
+        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 1);
+        let state = rpc.0.state.lock().await;
+        assert!(!state.lifecycle.environments.contains_key(&spec.id));
+        assert!(!state.specs.contains_key(&spec.id));
+        assert!(!state.failed_environments.contains(&spec.id));
+        assert!(!state.scheduling_deadlines.contains_key(&spec.id));
+        assert!(!state.lifecycle.requests.contains_key(&spec.id));
+        assert!(!state.lifecycle.deadlines.contains_key(&spec.id));
+        assert!(
+            requests.upgrade().is_none(),
+            "request owner must be released"
+        );
+        assert!(
+            deadline.upgrade().is_none(),
+            "deadline owner must be released"
+        );
+        drop(state);
+        assert!(matches!(session.get(&spec.id).await, Err(Error::NotFound)));
     }
 }

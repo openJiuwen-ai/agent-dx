@@ -8,13 +8,32 @@ fn example() -> Value {
 #[test]
 fn default_routes_forward_key_management_to_authenticated_frontend() {
     let routes = parse_static_routes(DEFAULT_CONTROL_PLANE_ROUTES).unwrap();
-    for path in ["/api/admin/v1/keys", "/api/admin/v1/keys/key-1"] {
+    for path in [
+        "/api/admin/v1/keys",
+        "/api/admin/v1/keys/key-1",
+        "/api/admin/v1/host-path-denylist",
+    ] {
         assert!(
             routes.iter().any(|r| r.matches(path)),
             "missing route {path}"
         );
     }
-    assert!(!routes.iter().any(|r| r.matches("/api/admin/v1/keys-other")));
+    // Ingress matches `Uri::path()`, so a selector on the denylist request must
+    // not move it off the control route.
+    let target = "/api/admin/v1/host-path-denylist?path=%2Fmnt%2Fworkspaces%2Ftenant-a";
+    let path = target.split_once('?').map_or(target, |(path, _)| path);
+    assert!(
+        routes.iter().any(|r| r.matches(path)),
+        "missing route {target}"
+    );
+    // A prefix route ends at a path segment: a sibling path that merely shares
+    // the leading characters must stay on the direct proxy.
+    for path in ["/api/adminother", "/api/adminother/v1/keys"] {
+        assert!(
+            !routes.iter().any(|r| r.matches(path)),
+            "over-matched {path}"
+        );
+    }
 }
 
 #[test]
@@ -38,6 +57,7 @@ fn shipped_example_routes_reach_its_frontend_listener() {
         "/api/instances",
         "/api/environment/v1/snapshots",
         "/api/admin/v1/keys",
+        "/api/admin/v1/host-path-denylist",
     ] {
         assert!(
             routes.iter().any(|r| r.matches(path)),

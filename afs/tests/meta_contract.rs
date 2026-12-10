@@ -362,7 +362,7 @@ async fn dfs_write_authority_rpc_validates_fields_and_uses_new_endpoint() {
             Code::InvalidArgument
         );
     }
-    let secured = rpc::DfsMetaRpc(Arc::new(Meta::with_store_and_peer_identity(
+    let secured = rpc::DfsMetaRpc(Arc::new(Meta::with_store_and_test_peer_identity(
         "test".into(),
         Observability::new().unwrap(),
         store,
@@ -908,7 +908,7 @@ async fn dfs_lock_resolver_rpc_validates_fields_and_requires_enforced_peer_ident
             Code::InvalidArgument
         );
     }
-    let secured = rpc::DfsMetaRpc(Arc::new(Meta::with_store_and_peer_identity(
+    let secured = rpc::DfsMetaRpc(Arc::new(Meta::with_store_and_test_peer_identity(
         "test".into(),
         Observability::new().unwrap(),
         store,

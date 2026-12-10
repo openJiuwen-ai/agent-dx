@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import httpx
 from typing_extensions import Self
 
+from .credentials import validate_token
 from .errors import ApiError, InvalidInput
 
 KEY_PATH = "/api/admin/v1/keys"
@@ -19,10 +20,11 @@ KEY_ID = re.compile(r"^[0-9a-fA-F]{64}$")
 @dataclass
 class ClientOptions:
     endpoint: str
-    token: str
+    token: str = ""
     timeout_seconds: float = 30.0
     ca_file: str | None = None
     allow_loopback_http: bool = False
+    allow_http_credentials: bool = False
     verify_tls: bool = False
 
 
@@ -33,11 +35,12 @@ class AdminClient:
         *,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
-        self._endpoint = _validate_endpoint(options.endpoint, options.allow_loopback_http)
-        _validate_secret(options.token, "administrator API Key")
+        self._endpoint = _validate_endpoint(
+            options.endpoint, options.allow_loopback_http, options.allow_http_credentials or not options.token
+        )
         if options.timeout_seconds <= 0:
             raise InvalidInput("request timeout must be positive")
-        self._token = options.token
+        self._token = validate_token(options.token)
         self._client = httpx.Client(
             base_url=self._endpoint,
             timeout=options.timeout_seconds,
@@ -113,9 +116,10 @@ class AdminClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         headers = {
-            "Authorization": f"Bearer {self._token}",
             "X-Request-ID": str(uuid.uuid4()),
         }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
         try:
             return self._client.request(method, path, headers=headers, **kwargs)
         except httpx.HTTPError as error:
@@ -138,7 +142,7 @@ class AdminClient:
         return value
 
 
-def _validate_endpoint(endpoint: str, allow_loopback_http: bool) -> str:
+def _validate_endpoint(endpoint: str, allow_loopback_http: bool, allow_http_credentials: bool) -> str:
     parsed = urlsplit(endpoint)
     endpoint_origin_invalid = (
         not parsed.hostname
@@ -152,11 +156,11 @@ def _validate_endpoint(endpoint: str, allow_loopback_http: bool) -> str:
         raise InvalidInput("endpoint must be an origin URL without credentials, path, query or fragment")
     if parsed.scheme == "https":
         return endpoint.rstrip("/")
-    if parsed.scheme == "http" and allow_loopback_http and _is_loopback(parsed.hostname):
-        return endpoint.rstrip("/")
     if parsed.scheme == "http":
-        raise InvalidInput("plaintext endpoint is permitted only for loopback with --allow-loopback-http")
-    raise InvalidInput("endpoint must use https")
+        if allow_http_credentials or (allow_loopback_http and _is_loopback(parsed.hostname)):
+            return endpoint.rstrip("/")
+        raise InvalidInput("HTTP requires --allow-http-credentials or loopback with --allow-loopback-http")
+    raise InvalidInput("endpoint must use http or https")
 
 
 def _is_loopback(host: str) -> bool:

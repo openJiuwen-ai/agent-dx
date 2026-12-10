@@ -43,6 +43,7 @@ struct Backend {
     checkpoints_active: std::sync::atomic::AtomicUsize,
     checkpoints_peak: std::sync::atomic::AtomicUsize,
     running_checkpoint_delay: Mutex<Duration>,
+    missing_resume_notification: Mutex<Option<Arc<tokio::sync::Notify>>>,
     snapshots: Mutex<BTreeMap<String, adx_core::snapshots::Snapshot>>,
     committed_records: Mutex<BTreeMap<String, EnvironmentRecord>>,
     fail_snapshot_publish: Mutex<bool>,
@@ -194,6 +195,7 @@ impl RuntimeDriver for Backend {
     }
     async fn checkpoint_running(&self, id: &str, path: &Path, timeout: Duration) -> Result<()> {
         self.event("checkpoint-running");
+        self.checkpoint_entered.notify_one();
         let delay = *self.running_checkpoint_delay.lock().unwrap();
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
@@ -304,6 +306,11 @@ impl CheckpointCooperation for Backend {
     }
     async fn resumed(&self, _: &EnvironmentRecord, _: &str) -> Result<()> {
         self.event("handoff");
+        let missing_resume = self.missing_resume_notification.lock().unwrap().clone();
+        if let Some(entered) = missing_resume {
+            entered.notify_one();
+            return std::future::pending().await;
+        }
         Ok(())
     }
     async fn finish_workload(
@@ -1955,6 +1962,95 @@ async fn golden_snapshot_capture_replays_metadata_and_rejects_kind_changes() {
 }
 
 #[tokio::test]
+async fn reusable_snapshot_capture_respects_the_fractional_remaining_budget() {
+    let (_temp, backend, node, spec, assignment) = fixture();
+    let env = node.environment(spec, assignment).unwrap();
+    let running = env.create().await.unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *backend.prepare_gate.lock().unwrap() = Some(gate.clone());
+    *backend.running_checkpoint_delay.lock().unwrap() = Duration::from_millis(1500);
+
+    tokio::time::pause();
+    let snapshot = env.snapshot(adxlet::checkpoint::SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "fractional-budget".into(),
+        expected_revision: running.record.revision,
+        names: vec![],
+        timeout_seconds: 60,
+    });
+    tokio::pin!(snapshot);
+    tokio::select! {
+        result = &mut snapshot => panic!("snapshot returned before prepare: {result:?}"),
+        () = backend.prepare_entered.notified() => {}
+    }
+    // Leave at most 1.2 seconds. The sandboxd wire timeout rounds up to whole seconds.
+    tokio::time::advance(Duration::from_millis(58_800)).await;
+    gate.notify_one();
+    tokio::select! {
+        result = &mut snapshot => panic!("snapshot returned before capture: {result:?}"),
+        () = backend.checkpoint_entered.notified() => {}
+    }
+    tokio::time::advance(Duration::from_millis(1210)).await;
+    tokio::time::resume();
+    let result = snapshot.await;
+    assert!(matches!(result, Err(Error::Unavailable(reason)) if reason.contains("capture")));
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "handoff"));
+    assert!(backend.snapshots.lock().unwrap().is_empty());
+    assert_eq!(
+        env.delete().await.unwrap().record.state,
+        EnvironmentState::Deleted
+    );
+}
+
+#[tokio::test]
+async fn missing_snapshot_resume_notification_allows_environment_cleanup() {
+    let (_temp, backend, node, spec, assignment) = fixture();
+    let environment = node.environment(spec, assignment).unwrap();
+    let created = environment.create().await.unwrap();
+    let handoff = Arc::new(tokio::sync::Notify::new());
+    *backend.missing_resume_notification.lock().unwrap() = Some(handoff.clone());
+    let request = adxlet::checkpoint::SnapshotRequest {
+        kind: adx_core::snapshots::SnapshotKind::Regular,
+        operation_id: "missing-resume".into(),
+        expected_revision: created.record.revision,
+        names: vec![],
+        timeout_seconds: 60,
+    };
+    let snapshot = environment.snapshot(request);
+    tokio::pin!(snapshot);
+    tokio::select! {
+        result = &mut snapshot => panic!("snapshot returned before handoff: {result:?}"),
+        () = handoff.notified() => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    let result = tokio::time::timeout(Duration::from_secs(5), snapshot)
+        .await
+        .expect("handoff must expire at the original deadline");
+    assert!(matches!(result, Err(Error::Unavailable(message)) if message.contains("handoff")));
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "handoff"));
+    assert!(backend.snapshots.lock().unwrap().is_empty());
+    assert!(backend.running.lock().unwrap().is_empty());
+    let failed = environment.sync().await.unwrap().record;
+    assert_eq!(failed.state, EnvironmentState::Failed);
+    assert!(!failed.resources_held);
+    let deleted = environment.delete().await.unwrap();
+    assert_eq!(deleted.record.state, EnvironmentState::Deleted);
+    assert_eq!(deleted.durability, Durability::Published);
+}
+
+#[tokio::test]
 async fn snapshot_publication_failure_attempts_to_resume_source() {
     use adxlet::checkpoint::SnapshotRequest;
     let (_temp, backend, node, spec, assignment) = fixture();
@@ -2038,6 +2134,14 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     let mut spec = spec;
     spec.id = "clone".into();
     spec.snapshot_id = Some(snapshot.id.clone());
+    // A new clone may reserve less scheduling capacity without changing the
+    // runtime limits saved in the source. Resume must retain the new reservation.
+    spec.execution.limits.cpu_millis = spec.resources.cpu_millis;
+    spec.execution.limits.memory_bytes = spec.resources.memory_bytes;
+    spec.resources.cpu_millis /= 2;
+    spec.resources.memory_bytes /= 2;
+    let clone_resources = spec.resources;
+    let clone_limits = spec.execution.limits.clone();
     let mut assignment = assignment;
     assignment.environment_id = spec.id.clone();
     let clone = node.environment(spec, assignment).unwrap();
@@ -2052,6 +2156,8 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     assert!(clone.create().await.is_err());
     let created = clone.create_from_snapshot(snapshot.clone()).await.unwrap();
     assert_eq!(created.record.spec.id, "clone");
+    assert_eq!(created.record.spec.resources, clone_resources);
+    assert_eq!(created.record.spec.execution.limits, clone_limits);
     assert!(created.record.checkpoint.is_none());
     let cp = created.record.snapshot_source.as_ref().unwrap();
     assert_eq!(cp.artifact, snapshot.artifact);
@@ -2073,7 +2179,9 @@ async fn assert_snapshot_clone_lifecycle(kind: adx_core::snapshots::SnapshotKind
     assert!(Path::new(&snapshot.artifact.location).exists());
     let paused = clone.pause(pause(created.record.revision)).await.unwrap();
     assert!(paused.record.checkpoint.as_ref().unwrap().origin.is_none());
-    clone.resume(resume(paused.record.revision)).await.unwrap();
+    let resumed = clone.resume(resume(paused.record.revision)).await.unwrap();
+    assert_eq!(resumed.record.spec.resources, clone_resources);
+    assert_eq!(resumed.record.spec.execution.limits, clone_limits);
     clone.delete().await.unwrap();
     snapshot
         .release(&Reference::Restore {
@@ -2094,6 +2202,61 @@ async fn clone_borrows_snapshot_and_blocks_deletion_until_it_releases_input() {
 #[tokio::test]
 async fn golden_clone_uses_the_same_restore_references_and_collection() {
     assert_snapshot_clone_lifecycle(adx_core::snapshots::SnapshotKind::Golden).await;
+}
+
+#[tokio::test]
+async fn failed_snapshot_clone_publishes_input_release_once_on_cleanup_retry() {
+    use adx_core::snapshots::{Reference, SnapshotKind};
+
+    let (_temp, backend, node, mut spec, mut assignment) = fixture();
+    let source = node.environment(spec.clone(), assignment.clone()).unwrap();
+    let running = source.create().await.unwrap();
+    let mut snapshot = source
+        .snapshot(adxlet::checkpoint::SnapshotRequest {
+            kind: SnapshotKind::Regular,
+            operation_id: "cleanup-retry".into(),
+            expected_revision: running.record.revision,
+            names: vec![],
+            timeout_seconds: 60,
+        })
+        .await
+        .unwrap()
+        .snapshot;
+    source.delete().await.unwrap();
+    spec.id = "clone".into();
+    spec.snapshot_id = Some(snapshot.id.clone());
+    assignment.environment_id = spec.id.clone();
+    snapshot
+        .acquire(
+            "tenant",
+            Reference::Restore {
+                environment_id: spec.id.clone(),
+            },
+        )
+        .unwrap();
+    let clone = node.environment(spec, assignment).unwrap();
+    *backend.fail_restore.lock().unwrap() = true;
+    *backend.fail_remove.lock().unwrap() = true;
+    assert!(clone.create_from_snapshot(snapshot).await.is_err());
+    let failed = clone.sync().await.unwrap().record;
+    assert!(!failed.resources_held);
+    assert!(!failed.execution_artifacts.is_empty());
+
+    *backend.fail_remove.lock().unwrap() = false;
+    *backend.unavailable_commit.lock().unwrap() = true;
+    assert!(clone.tick().await.is_err());
+    assert_eq!(backend.committed_records.lock().unwrap()["clone"], failed);
+
+    *backend.unavailable_commit.lock().unwrap() = false;
+    clone.tick().await.unwrap();
+    let published = backend.committed_records.lock().unwrap()["clone"].clone();
+    assert!(published.execution_artifacts.is_empty());
+    assert_eq!(published.revision, failed.revision + 1);
+    clone.tick().await.unwrap();
+    assert_eq!(
+        backend.committed_records.lock().unwrap()["clone"],
+        published
+    );
 }
 
 #[tokio::test]
@@ -3766,6 +3929,7 @@ async fn reload_uncertain_cleanup_does_not_hide_independent_oom() {
         exit_code: Some(137),
         message: "backend confirmed OOM".into(),
         probe_failure: None,
+        quota: None,
     });
     *backend.fail_remove.lock().unwrap() = false;
     handle.tick().await.unwrap();
@@ -3804,6 +3968,7 @@ async fn intended_removal_with_late_exit_is_not_runtime_interruption() {
         exit_code: Some(137),
         message: "runtime stopped by requested removal".into(),
         probe_failure: None,
+        quota: None,
     });
     handle.tick().await.unwrap();
     let records = backend.committed_records.lock().unwrap();

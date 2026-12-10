@@ -90,6 +90,8 @@ python3 build/e2e/afs/scripts/ownerfs/bind-two-node-localfile.py --help
 `ownerfs_acceptance.py`（R-OWN2）要求每个角色使用全新的运行目录，重复的
 `--run-id` 不会卸载或覆盖旧现场。挂载就绪以精确挂载点、`afs-ownerfs` source
 和 FUSE 类型核对，不要求挂载根中再有一个 `ownerfs` 子目录。
+调用者必须通过 `--meta-ip`、`--node-a-ip`、`--node-b-ip` 提供非回环集群地址；
+Node ID 由地址派生，三个地址共同组成默认 `cluster_nodes`。
 每个角色的运行目录创建后通过远端 `realpath` 绑定物理路径，目录别名不替代
 精确挂载检查。REST 判定保留完整正文后解析，不能把日志摘要的截断用于归属判断；
 非法 JSON 或错误的 root/Home 身份仍使验收失败，日志 tail 仍保持原上限。
@@ -117,7 +119,7 @@ sudo python3 build/e2e/afs/scripts/ownerfs/bind-two-node-localfile.py \
   --work-root "/var/tmp/adx-dfs-bind-two-node-$(date +%Y%m%dT%H%M%S)"
 ```
 
-前置条件：Linux root 权限、`/dev/fuse` 可用、`openssl`、`findmnt`、`fusermount3` 可执行，`127.0.0.1/2/3` 上 `26400/26401/26500/26501` 端口空闲，`--work-root` 父目录至少 1GiB 可用空间。脚本会在 work root 写入 `identity.json`、`checks.json`、`waits.json`、进程日志和最终 `result.json`。
+前置条件：Linux root 权限、`/dev/fuse` 可用、`openssl`、`findmnt`、`fusermount3`、`ip`、`nsenter`、`iptables` 可执行，`--work-root` 父目录至少 1GiB 可用空间。脚本在 `10.203.0.0/24` 内建立测试网络命名空间，仅对本次临时桥增加 FORWARD 放行并在结束时删除；每个 Meta/Node 使用独立源 IP、证书和 Node ID，REST 仍只监听各自回环地址。业务挂载保留在公共挂载命名空间。脚本会在 work root 写入 `identity.json`、`checks.json`、`waits.json`、进程日志和最终 `result.json`。
 
 ### DFS 一写多读最小入口
 

@@ -1,5 +1,5 @@
-//! Snapshot creation inherits runtime geometry and defaults to source-node
-//! affinity. Its reference protects the artifact while restoring the execution.
+//! Snapshot creation resolves defaults before resource admission and preserves
+//! runtime compatibility. Its reference protects the artifact during restore.
 use super::*;
 use adx_core::snapshots::{Reference, Snapshot, SnapshotState};
 
@@ -36,6 +36,81 @@ pub(super) async fn normalize(
     inherit_template(request, &snapshot, existing.as_ref())
 }
 
+fn resolve_resources(
+    request: &mut pb::EnvironmentSpec,
+    template: &EnvironmentSpec,
+    existing: Option<&EnvironmentSpec>,
+) -> Result<()> {
+    use adx_core::oversubscription::Oversubscription;
+    let policy = request
+        .snapshot_oversubscription
+        .take()
+        .map(Oversubscription::try_from)
+        .transpose()?;
+    let resources = request.resources.get_or_insert_with(Default::default);
+    let limits = request
+        .execution
+        .get_or_insert_with(Default::default)
+        .limits
+        .get_or_insert_with(Default::default);
+    // An admitted identity keeps its recorded reservation across retries and
+    // policy changes. New snapshot clones independently resolve their resources.
+    if let Some(existing) = existing {
+        *resources = existing.resources.into();
+        *limits = pb::ResourceLimits {
+            cpu_millis: existing.execution.limits.cpu_millis,
+            memory_bytes: existing.execution.limits.memory_bytes,
+            disk_bytes: existing.execution.limits.disk_bytes,
+        };
+        return Ok(());
+    }
+    let saved = &template.execution.limits;
+    for (requested, limit, saved_request, saved_limit, ratio) in [
+        (
+            &mut resources.cpu_millis,
+            &mut limits.cpu_millis,
+            template.resources.cpu_millis,
+            saved.cpu_millis,
+            policy.map(|p| p.cpu),
+        ),
+        (
+            &mut resources.memory_bytes,
+            &mut limits.memory_bytes,
+            template.resources.memory_bytes,
+            saved.memory_bytes,
+            policy.map(|p| p.memory),
+        ),
+        (
+            &mut resources.disk_bytes,
+            &mut limits.disk_bytes,
+            template.resources.disk_bytes,
+            saved.disk_bytes,
+            policy.map(|p| p.disk),
+        ),
+    ] {
+        if let Some(ratio) = ratio {
+            // Same priority as fresh creates: explicit limit, explicit request,
+            // then the source's effective runtime limit. Never scale twice.
+            if *limit == 0 {
+                *limit = if *requested != 0 {
+                    *requested
+                } else {
+                    saved_limit.max(saved_request)
+                };
+            }
+            *requested = Oversubscription::request(*limit, ratio);
+        } else {
+            if *requested == 0 {
+                *requested = saved_request;
+            }
+            if *limit == 0 {
+                *limit = saved_limit;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn inherit_template(
     mut request: pb::EnvironmentSpec,
     snapshot: &Snapshot,
@@ -43,6 +118,7 @@ fn inherit_template(
 ) -> Result<EnvironmentSpec> {
     snapshot.origin()?;
     let template = &snapshot.template;
+    resolve_resources(&mut request, template, existing)?;
     request.runtime_profile = template.runtime_profile.clone().map(Into::into);
     inherit_service_protection(&mut request, template)?;
     // This flag also controls the managed image-process metadata mount. Keep
@@ -57,20 +133,6 @@ fn inherit_template(
         ));
     }
     execution.inherit_entrypoint = template.execution.inherit_entrypoint;
-    // Requests reserve scheduling capacity; execution limits cap the actual
-    // runtime. Restoring only the former can turn an overcommitted 8 GiB
-    // sandbox into a 64 MiB cgroup and OOM while loading its checkpoint.
-    let limits = execution.limits.get_or_insert_with(Default::default);
-    let saved_limits = &template.execution.limits;
-    if limits.cpu_millis == 0 {
-        limits.cpu_millis = saved_limits.cpu_millis;
-    }
-    if limits.memory_bytes == 0 {
-        limits.memory_bytes = saved_limits.memory_bytes;
-    }
-    if limits.disk_bytes == 0 {
-        limits.disk_bytes = saved_limits.disk_bytes;
-    }
     let captured: pb::ExecutionOptions = template.execution.clone().into();
     if execution
         .tunnel_http_timeout_seconds
@@ -81,6 +143,15 @@ fn inherit_template(
         ));
     }
     execution.tunnel_http_timeout_seconds = captured.tunnel_http_timeout_seconds;
+    if execution
+        .tunnel_max_inflight
+        .is_some_and(|limit| Some(limit) != captured.tunnel_max_inflight)
+    {
+        return Err(Error::Invalid(
+            "snapshot tunnel concurrency must match its source".into(),
+        ));
+    }
+    execution.tunnel_max_inflight = captured.tunnel_max_inflight;
     execution.prefer_image_path = execution.prefer_image_path.or(captured.prefer_image_path);
     if execution.process_user.is_none() {
         execution.process_user =
@@ -123,22 +194,9 @@ fn inherit_template(
     if request.runtime_class.is_empty() {
         request.runtime_class = template.runtime_class.clone();
     }
-    let resources = request.resources.get_or_insert_with(Default::default);
-    if resources.cpu_millis == 0 {
-        resources.cpu_millis = template.resources.cpu_millis;
-    }
-    if resources.memory_bytes == 0 {
-        resources.memory_bytes = template.resources.memory_bytes;
-    }
-    if resources.disk_bytes == 0 {
-        resources.disk_bytes = template.resources.disk_bytes;
-    }
-    if request.image != template.image
-        || request.runtime_class != template.runtime_class
-        || *resources != pb::Resources::from(template.resources)
-    {
+    if request.image != template.image || request.runtime_class != template.runtime_class {
         return Err(Error::Invalid(
-            "snapshot image, runtime and resource geometry must match its source".into(),
+            "snapshot image and runtime must match its source".into(),
         ));
     }
     let overrides = std::mem::take(&mut request.env);
@@ -317,6 +375,103 @@ mod tests {
     }
 
     #[test]
+    fn clone_accepts_new_scheduling_requests_without_changing_saved_limits() {
+        let mut snapshot = source("s3");
+        snapshot.template.execution.limits = adx_core::execution::ResourceLimits {
+            cpu_millis: 4000,
+            memory_bytes: 8192,
+            disk_bytes: 4096,
+        };
+        let mut request = clone_request(&snapshot);
+        request.resources = Some(pb::Resources {
+            cpu_millis: 2000,
+            memory_bytes: 1024,
+            disk_bytes: 2048,
+        });
+        let restored = inherit_template(request, &snapshot, None).unwrap();
+        assert_eq!(restored.resources.cpu_millis, 2000);
+        assert_eq!(restored.resources.memory_bytes, 1024);
+        assert_eq!(restored.resources.disk_bytes, 2048);
+        assert_eq!(
+            restored.execution.limits,
+            snapshot.template.execution.limits
+        );
+        assert_eq!(snapshot.template.resources.cpu_millis, 100);
+        let replay = inherit_template(restored.clone().into(), &snapshot, Some(&restored)).unwrap();
+        assert_eq!(replay, restored);
+    }
+
+    #[test]
+    fn snapshot_policy_uses_new_create_priorities_and_exact_rounding() {
+        let mut snapshot = source("s3");
+        snapshot.template.resources.cpu_millis = 4000;
+        snapshot.template.execution.limits.cpu_millis = 8000;
+        for (explicit_request, explicit_limit, ratio, expected_request, expected_limit) in [
+            (0, 0, 4.0, 2000, 8000),
+            (99999, 16000, 4.0, 4000, 16000),
+            (12000, 0, 4.0, 3000, 12000),
+            (0, 1260, 1.4, 900, 1260),
+        ] {
+            let mut request = clone_request(&snapshot);
+            request.snapshot_oversubscription = Some(pb::ResourceOversubscription {
+                cpu: ratio,
+                memory: 2.0,
+                disk: 8.0,
+            });
+            request.resources = Some(pb::Resources {
+                cpu_millis: explicit_request,
+                ..Default::default()
+            });
+            request.execution = Some(pb::ExecutionOptions {
+                limits: Some(pb::ResourceLimits {
+                    cpu_millis: explicit_limit,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let resolved = inherit_template(request.clone(), &snapshot, None).unwrap();
+            assert_eq!(resolved.resources.cpu_millis, expected_request);
+            assert_eq!(resolved.execution.limits.cpu_millis, expected_limit);
+            assert_eq!(resolved.resources.memory_bytes, 64);
+            assert_eq!(resolved.execution.limits.memory_bytes, 128);
+            let normalized = pb::EnvironmentSpec::from(resolved.clone());
+            assert!(normalized.snapshot_oversubscription.is_none());
+            assert_eq!(
+                inherit_template(normalized, &snapshot, None).unwrap(),
+                resolved
+            );
+            request.snapshot_oversubscription.as_mut().unwrap().cpu = 8.0;
+            assert_eq!(
+                inherit_template(request, &snapshot, Some(&resolved)).unwrap(),
+                resolved
+            );
+        }
+        assert_eq!(snapshot.template.resources.cpu_millis, 4000);
+        assert_eq!(snapshot.template.execution.limits.cpu_millis, 8000);
+    }
+
+    #[test]
+    fn snapshot_resource_overrides_still_validate_limits_and_policy() {
+        let mut snapshot = source("s3");
+        snapshot.template.execution.limits.cpu_millis = 2000;
+        let mut request = clone_request(&snapshot);
+        request.resources = Some(pb::Resources {
+            cpu_millis: 3000,
+            ..Default::default()
+        });
+        assert!(inherit_template(request, &snapshot, None).is_err());
+        for ratio in [0.0, 0.5, f64::NAN, f64::INFINITY] {
+            let mut request = clone_request(&snapshot);
+            request.snapshot_oversubscription = Some(pb::ResourceOversubscription {
+                cpu: ratio,
+                memory: 1.0,
+                disk: 1.0,
+            });
+            assert!(inherit_template(request, &snapshot, None).is_err());
+        }
+    }
+
+    #[test]
     fn clone_inherits_start_options_and_preserves_explicit_target_values() {
         let mut snapshot = source("local");
         snapshot.template.execution.prefer_image_path = Some(true);
@@ -380,6 +535,26 @@ mod tests {
             .as_mut()
             .unwrap()
             .tunnel_http_timeout_seconds = Some(600);
+        assert!(inherit_template(request, &snapshot, None).is_err());
+    }
+
+    #[test]
+    fn clone_inherits_tunnel_concurrency_and_rejects_overrides() {
+        let mut snapshot = source("local");
+        snapshot.template.execution.tunnel_http_port = Some(8766);
+        snapshot.template.execution.tunnel_max_inflight = Some(32);
+        let mut request = clone_request(&snapshot);
+        request.execution = Some(pb::ExecutionOptions {
+            tunnel_http_port: Some(8766),
+            ..Default::default()
+        });
+        let normalized = inherit_template(request.clone(), &snapshot, None).unwrap();
+        assert_eq!(normalized.execution.tunnel_max_inflight, Some(32));
+        assert_eq!(
+            inherit_template(normalized.clone().into(), &snapshot, Some(&normalized)).unwrap(),
+            normalized
+        );
+        request.execution.as_mut().unwrap().tunnel_max_inflight = Some(16);
         assert!(inherit_template(request, &snapshot, None).is_err());
     }
 
@@ -923,9 +1098,15 @@ mod tests {
                 state.drive().await.unwrap(),
                 "a transfer must wake the next shard without waiting for a heartbeat"
             );
-            assert!(state.environments.is_empty());
+            assert!(state.lifecycle.environments.is_empty());
             assert!(state.drive().await.unwrap());
-            let assignment = state.environments[&spec.id].assignment.clone();
+            let assignment = state
+                .lifecycle
+                .environments
+                .get(&spec.id)
+                .unwrap()
+                .assignment
+                .clone();
             assert_eq!(assignment.node_id, "other-node");
             assert!(!state.drive().await.unwrap());
         }

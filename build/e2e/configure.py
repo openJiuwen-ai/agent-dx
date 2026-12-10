@@ -217,9 +217,6 @@ capacity = {
 }
 (P / 'capacity-base.json').write_text(json.dumps(capacity))
 services = []
-activator_mode = os.getenv('ADX_E2E_ACTIVATOR_MODE', '')
-if activator_mode not in ('', 'standalone', 'embedded'):
-    raise ValueError('invalid Activator E2E mode')
 
 
 def add(service_id, role, config=None, env=None):
@@ -347,7 +344,7 @@ node_config['runtime_control'] = {
 add(node, 'adxlet', node_config, np)
 if relay_mode == 'standalone':
     add('relay', 'relay', {}, np)
-if node == 'node1' or activator_mode:
+if node == 'node1':
     ingress_mode = os.getenv('ADX_E2E_INGRESS_MODE', 'embedded')
     if ingress_mode not in ('embedded', 'standalone'):
         raise ValueError('invalid E2E Ingress mode')
@@ -376,21 +373,17 @@ if node == 'node1' or activator_mode:
         'ADX_DATA_PLANE_INGRESS_HEALTH_BIND': '127.0.0.1:18080',
         'ADX_DATA_PLANE_INGRESS_TLS_CERT': str(T / 'ingress.pem'),
         'ADX_DATA_PLANE_INGRESS_TLS_KEY': str(T / 'ingress.key'),
-        'ADX_DATA_PLANE_INGRESS_ALLOWED_CLIENT_CIDRS': os.getenv('ADX_E2E_API_CLIENT_CIDRS') or (
-            '127.0.0.1/32,172.16.0.0/12'
-            if activator_mode
-            else ','.join(
-                ['127.0.0.1/32']
-                + [str(ipaddress.IPv4Network((socket.gethostbyname(peer), 32))) for peer in ('coordinator', 'node2')]
-            )
+        'ADX_DATA_PLANE_INGRESS_ALLOWED_CLIENT_CIDRS': os.getenv('ADX_E2E_API_CLIENT_CIDRS') or ','.join(
+            ['127.0.0.1/32']
+            + [str(ipaddress.IPv4Network((socket.gethostbyname(peer), 32))) for peer in ('coordinator', 'node2')]
         ),
         'ADX_DATA_PLANE_INGRESS_NODE_TLS_CA': str(T / 'ca.pem'),
         'ADX_DATA_PLANE_INGRESS_NODE_TLS_SERVER_NAME': 'localhost',
         'ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_CERT': str(T / 'ingress.pem'),
         'ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_KEY': str(T / 'ingress.key'),
         'ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS': '127.0.0.1:8888',
+        'ADX_DATA_PLANE_INGRESS_PORT_HOST_DOMAIN': 'example.test',
     }
-    ee['ADX_DATA_PLANE_INGRESS_PORT_HOST_DOMAIN'] = 'example.test'
     add(
         'ingress',
         'ingress',
@@ -402,12 +395,6 @@ if node == 'node1' or activator_mode:
             'auth_cache_entries': 1000,
         },
         ee,
-    )
-if activator_mode:
-    from activator_fixture import configure
-
-    configure(
-        activator_mode, node, services, f'redis://:{redis_key.read_text().strip()}@{redis_host}:6379/', PRIVATE, P
     )
 for service in services:
     service.setdefault('env', {}).update(
@@ -479,10 +466,7 @@ elif runtime_artifact.is_file():
             'services': [
                 {
                     **service,
-                    'env': {
-                        key: ('REDACTED' if key == 'ADX_ACTIVATOR_SERVICE_TOKEN' else value)
-                        for key, value in service['env'].items()
-                    },
+                    'env': service['env'],
                 }
                 for service in services
             ],

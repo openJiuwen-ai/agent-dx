@@ -1,31 +1,21 @@
 #!/usr/bin/env bash
 # Round 2 C-1 E2 (MODE=r2, COPIES_R2=1), and E4 with READER_LAPSE=partition: node-b opens V1 read-only and reads
 # it; node-b then loses Meta for longer than its 30 s session lease, either stopped (SIGSTOP) or cut off from
-# Meta by a stalled TCP proxy (node-b is restarted to dial Meta through it). Meanwhile node-a writes V2 and GC
+# Meta by an OUTPUT DROP rule in its network namespace. Meanwhile node-a writes V2 and GC
 # runs: once node-b's session is past its deadline plus grace, its in-memory reader no longer protects V1, and
 # V1's chunks go. node-b must then never deliver bytes from the old handle: a read fails (it must not return
 # other content), and node-b fails closed (its session cannot be renewed).
 set -u
 mode=${READER_LAPSE:-stop}
-if [ "$mode" = partition ]; then
-  python3 "$FAULTS/freeze_proxy.py" 7409 7400 "$ROOT/meta-freeze" >"$OUT/meta-freeze-proxy.log" 2>&1 &
-  echo $! > "$ROOT/meta-freeze-proxy.pid"
-  kill -TERM "$(cat "$ROOT/node-b.pid")"
-  for _ in $(seq 1 120); do kill -0 "$(cat "$ROOT/node-b.pid")" 2>/dev/null || break; sleep 0.25; done
-  findmnt -n "$ROOT/mnt-b" >/dev/null 2>&1 && fusermount3 -u "$ROOT/mnt-b"
-  sed -i 's#^meta_endpoint = "https://127.0.0.1:7400"#meta_endpoint = "https://127.0.0.1:7409"#' "$ROOT/node-b.toml"
-  "$BIN/afs-node" --config "$ROOT/node-b.toml" >>"$OUT/node-b.log" 2>&1 &
-  echo $! > "$ROOT/node-b.pid"
-  for _ in $(seq 1 240); do findmnt -n "$ROOT/mnt-b" >/dev/null 2>&1 && break; sleep 0.25; done
-fi
 python3 -u - "$ROOT" "$mode" <<'PY'
-import glob, mmap, os, signal, sys, time
+import glob, mmap, os, signal, subprocess, sys, time
 
 root, mode = sys.argv[1], sys.argv[2]
 a, b = (os.path.join(root, d, "lapse") for d in ("mnt", "mnt-b"))
 pid = int(open(os.path.join(root, "node-b.pid")).read())
 size = 1 << 20
 ok = True
+blocked = False
 
 def check(label, condition):
     global ok
@@ -49,9 +39,31 @@ check("V1's chunks identified on node-a", bool(v1))
 time.sleep(2)
 reader = os.open(b, os.O_RDONLY | os.O_DIRECT)
 check("node-b reads V1", read(reader) == b"1" * size)
-freeze = os.path.join(root, "meta-freeze")
 if mode == "partition":
-    open(freeze, "w").close()
+    iptables = [
+        "nsenter",
+        f"--net=/var/run/netns/{os.environ['NODE_B_NS']}",
+        "--",
+        "iptables",
+        "-w",
+        "5",
+    ]
+    match = [
+        "-p",
+        "tcp",
+        "-d",
+        os.environ["META_IP"],
+        "--dport",
+        "7400",
+        "-j",
+        "DROP",
+    ]
+    subprocess.run(
+        [*iptables, "-I", "OUTPUT", "1", *match],
+        check=True,
+        capture_output=True,
+    )
+    blocked = True
 else:
     os.kill(pid, signal.SIGSTOP)
 cut = time.monotonic()
@@ -67,7 +79,12 @@ check(f"V1 collected once node-b's session lapsed ({gone_after:.0f} s after the 
 # The session deadline is the last heartbeat (every 10 s) plus 30 s: 20 to 30 s after the cut.
 check("not before node-b's session could have lapsed", gone_after >= 19)
 if mode == "partition":
-    os.unlink(freeze)
+    subprocess.run(
+        [*iptables, "-D", "OUTPUT", *match],
+        check=True,
+        capture_output=True,
+    )
+    blocked = False
 else:
     os.kill(pid, signal.SIGCONT)
 try:
@@ -93,8 +110,13 @@ try:
     os.close(reader)
 except OSError:
     pass
+if blocked:
+    subprocess.run(
+        [*iptables, "-D", "OUTPUT", *match],
+        check=False,
+        capture_output=True,
+    )
 sys.exit(0 if ok else 1)
 PY
 rc=$?
-[ -f "$ROOT/meta-freeze-proxy.pid" ] && { rm -f "$ROOT/meta-freeze"; kill -TERM "$(cat "$ROOT/meta-freeze-proxy.pid")" 2>/dev/null; }
 exit $rc

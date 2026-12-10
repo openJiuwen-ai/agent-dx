@@ -738,25 +738,44 @@ impl Session {
         counters: Option<&CounterUpdate>,
         checks: &[(String, Option<String>)],
     ) -> Result<bool> {
+        self.assignment_cas_checked_with_cleanup(
+            header, previous, record, catalog, counters, checks, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn assignment_cas_checked_with_cleanup(
+        &self,
+        header: &Header,
+        previous: Option<&str>,
+        record: &StoredEnvironment,
+        catalog: Option<&Catalog>,
+        counters: Option<&CounterUpdate>,
+        checks: &[(String, Option<String>)],
+        cleanup: Option<&adx_core::CheckpointCleanup>,
+    ) -> Result<bool> {
         let field = format!("environment:{}", record.spec.id);
         let Some(catalog) = catalog else {
-            return Box::pin(self.store.object_cas_checked(
+            return Box::pin(self.store.object_cas_checked_with_cleanup(
                 header,
                 Some((&field, previous, encode(record)?)),
                 counters,
                 checks,
+                cleanup,
             ))
             .await;
         };
         if catalog.control.get(&field).map(String::as_str) != previous {
             return Ok(false);
         }
-        Box::pin(self.control_volume_cas_checked(
+        Box::pin(self.control_volume_cas_checked_with_cleanup(
             (&catalog.header_value, &catalog.advanced_header()?),
             &[(field, encode(record)?)],
             catalog,
             counters,
             checks,
+            cleanup,
         ))
         .await
     }
@@ -770,6 +789,27 @@ impl Session {
         catalog: &Catalog,
         counters: Option<&CounterUpdate>,
         additional_checks: &[(String, Option<String>)],
+    ) -> Result<bool> {
+        self.control_volume_cas_checked_with_cleanup(
+            expected_header,
+            fields,
+            catalog,
+            counters,
+            additional_checks,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn control_volume_cas_checked_with_cleanup(
+        &self,
+        expected_header: (&str, &Header),
+        fields: &[(String, String)],
+        catalog: &Catalog,
+        counters: Option<&CounterUpdate>,
+        additional_checks: &[(String, Option<String>)],
+        cleanup: Option<&adx_core::CheckpointCleanup>,
     ) -> Result<bool> {
         let (expected, header) = expected_header;
         let mut checks = BTreeMap::new();
@@ -838,10 +878,11 @@ impl Session {
             for _,key in ipairs(cjson.decode(ARGV[cursor])) do redis.call('HINCRBY',KEYS[1],key,1) end
             cursor=cursor+1
             for field,value in pairs(cjson.decode(ARGV[cursor])) do redis.call('HSET',KEYS[1],field,value) end
-            for i=cursor+1,#ARGV,2 do redis.call('HSET',KEYS[3],ARGV[i],ARGV[i+1]) end
+            for i=cursor+1,#ARGV-2,2 do redis.call('HSET',KEYS[3],ARGV[i],ARGV[i+1]) end
+            if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[5],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
-        "#).arg(4).arg(&self.store.key).arg(self.volumes_key())
-            .arg(format!("{}:artifacts",self.store.key)).arg(format!("{}:business",self.store.key))
+        "#).arg(5).arg(&self.store.key).arg(self.volumes_key())
+            .arg(format!("{}:artifacts",self.store.key)).arg(format!("{}:business",self.store.key)).arg(format!("{}:checkpoint-cleanups",self.store.key))
             .arg(expected).arg(encode(header)?).arg(encode(&checks)?)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
             .arg(fields.len());
@@ -856,6 +897,14 @@ impl Session {
             command
                 .arg(artifacts::artifact_key(&artifact))
                 .arg(encode(&artifact)?);
+        }
+        match cleanup {
+            Some(task) => {
+                command.arg(task.id()).arg(encode(task)?);
+            }
+            None => {
+                command.arg("").arg("");
+            }
         }
         let values = RedisStore::publication_values(
             fields.iter().map(|(f, v)| (f.as_str(), Some(v.as_str()))),
@@ -1041,7 +1090,12 @@ impl Session {
                 command.arg("").arg("").arg(0);
             }
         }
+        let write = self
+            .store
+            .publication_write(self.epoch, vec![HEADER.into()])
+            .await;
         let result = self.store.query::<u8>(command).await?;
+        write.finish(false, vec![]);
         if result == 2 {
             return Err(Error::Conflict);
         }
@@ -1432,7 +1486,12 @@ impl Session {
             remove
                 .arg(header.ok_or(Error::Conflict)?)
                 .arg(encode(&next_header)?);
+            let write = self
+                .store
+                .publication_write(self.epoch, vec![HEADER.into()])
+                .await;
             let _: u8 = self.store.query(remove).await?;
+            write.finish(false, vec![]);
         }
         Ok(next)
     }

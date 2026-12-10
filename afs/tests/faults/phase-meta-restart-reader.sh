@@ -6,9 +6,11 @@
 # handle then lets GC collect V1.
 set -u
 python3 -u - "$ROOT" "$OUT" "$BIN" <<'PY'
-import glob, json, mmap, os, signal, subprocess, sys, time, urllib.request
+import glob, json, mmap, os, signal, subprocess, sys, time
 
 root, out, bin_dir = sys.argv[1:4]
+sys.path.insert(0, os.environ["FAULTS"])
+from ns_http import get_text
 a, b = (os.path.join(root, d, "restart") for d in ("mnt", "mnt-b"))
 size = 1 << 20
 ok = True
@@ -29,7 +31,7 @@ def read(fd):
 
 def gate():
     try:
-        text = urllib.request.urlopen("http://127.0.0.1:7401/metrics", timeout=5).read().decode()
+        text = get_text(f"{os.environ['META_HTTP_URL']}/metrics")
     except OSError:
         return None
     for line in text.splitlines():
@@ -62,7 +64,7 @@ meta = subprocess.Popen([os.path.join(bin_dir, "afs-meta"), "--config", os.path.
 open(os.path.join(root, "meta.pid"), "w").write(str(meta.pid))
 for _ in range(120):
     try:
-        urllib.request.urlopen("http://127.0.0.1:7401/health", timeout=2); break
+        get_text(f"{os.environ['META_HTTP_URL']}/health", timeout=2); break
     except OSError:
         time.sleep(0.25)
 print("Meta restarted", flush=True)

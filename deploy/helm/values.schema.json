@@ -1,0 +1,289 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "definitions": {
+    "absolutePath": {
+      "type": "string",
+      "pattern": "^/[^/]+(/[^/]+)*$",
+      "not": {"pattern": "(^|/)\\.{1,2}(/|$)"}
+    }
+  },
+  "properties": {
+    "bootstrap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      }
+    },
+    "images": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "coordinator": {
+          "type": "string",
+          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "apiserver": {
+          "type": "string",
+          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "ingress": {
+          "type": "string",
+          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "adx-node": {
+          "type": "string",
+          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "control": {
+          "type": "string",
+          "pattern": "^$|^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        },
+        "node": {
+          "type": "string",
+          "pattern": "^$|^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+        }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "standalone",
+            "embedded",
+            "disabled"
+          ]
+        }
+      }
+    },
+    "internal_security": {
+      "type": "string",
+      "enum": ["mtls", "network"]
+    },
+    "auth": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "unauthenticated_tenant": {
+          "type": "string",
+          "pattern": "^$|^[^\\s/\\\\]([^/\\\\]*[^\\s/\\\\])?$"
+        }
+      }
+    },
+    "components": {
+      "type": "object"
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runtime": {
+          "type": "string"
+        },
+        "ingress_der_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "registry": {
+          "type": "string"
+        },
+        "obs": {
+          "type": "string"
+        }
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "redis_host": {
+          "type": "string"
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "const": "redis"
+          }
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "properties": {
+        "shutdown_mode": {
+          "type": "string",
+          "enum": [
+            "preserve",
+            "drain"
+          ]
+        },
+        "sfs": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "checkpoint_storage": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "checkpoint_runtime_binaries": {
+          "type": "object",
+          "properties": {
+            "runsc": {"$ref": "#/definitions/absolutePath"}
+          },
+          "additionalProperties": false
+        },
+        "max_concurrent_checkpoints": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "node_identities": {
+      "type": "object"
+    },
+    "allowed_host_paths": {
+      "type": "array",
+      "items": {"$ref": "#/definitions/absolutePath"}
+    },
+    "sandbox_network": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "pod_egress_policy_enabled": {
+          "type": "boolean"
+        },
+        "public_egress": {
+          "type": "boolean"
+        },
+        "sandbox_cidrs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "internal_cidrs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "egress_allow": {
+          "type": "array"
+        }
+      }
+    },
+    "resource_quota": {
+      "type": "object"
+    },
+    "oversubscription": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "cpu": {"type": "number", "minimum": 1},
+        "memory": {"type": "number", "minimum": 1},
+        "disk": {"type": "number", "minimum": 1}
+      }
+    },
+    "scheduling": {
+      "type": "object"
+    },
+    "namespace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "context": {
+      "type": "string",
+      "minLength": 1
+    },
+    "platform_namespace": {
+      "type": "string",
+      "minLength": 1
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "deployment_component": {
+      "enum": [
+        "all",
+        "control",
+        "coordinator",
+        "apiserver",
+        "ingress",
+        "adx-node",
+        "budget",
+        "dependencies"
+      ]
+    },
+    "kubernetes_scheduling": {
+      "type": "object",
+      "properties": {
+        "node_names": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "managed_dependencies": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "redis": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "use_image_entrypoint": {
+              "type": "boolean"
+            },
+            "image": {
+              "type": "string",
+              "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime_payload_path": {
+      "type": "string",
+      "pattern": "^$|^/opt/adx/runtime/[0-9a-f]{64}\\.erofs$"
+    },
+    "sfs": {
+      "type": "object",
+      "properties": {
+        "server": {
+          "type": "string"
+        },
+        "export_path": {
+          "type": "string",
+          "pattern": "^/"
+        }
+      }
+    },
+    "storage_domains": {
+      "type": "object"
+    },
+    "checkpoint_reclaimers": {
+      "type": "array"
+    }
+  }
+}

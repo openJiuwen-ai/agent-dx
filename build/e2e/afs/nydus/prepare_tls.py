@@ -46,12 +46,19 @@ cmd(
     "-out",
     r / "ca.pem",
 )
-(r / "extensions").write_text(
-    "subjectAltName=DNS:afs-meta,IP:10.203.0.10,IP:10.203.0.20,IP:10.203.0.21,IP:10.203.0.22,IP:10.203.0.23\n"
-    "extendedKeyUsage=serverAuth,clientAuth\n"
-)
+addresses = {
+    "meta": "10.203.0.10",
+    "node-a": "10.203.0.20",
+    "node-b": "10.203.0.21",
+    "node-c": "10.203.0.22",
+    "node-d": "10.203.0.23",
+}
 for n in ["meta", "node-a", "node-b", "node-c"] + (["node-d"] if options.four_workers else []):
     cmd("req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={n}", "-keyout", r / f"{n}.key", "-out", r / f"{n}.csr")
+    (r / f"{n}.extensions").write_text(
+        f"subjectAltName=IP:{addresses[n]}\n"
+        "extendedKeyUsage=serverAuth,clientAuth\n"
+    )
     cmd(
         "x509",
         "-req",
@@ -65,10 +72,11 @@ for n in ["meta", "node-a", "node-b", "node-c"] + (["node-d"] if options.four_wo
         "-days",
         "3",
         "-extfile",
-        r / "extensions",
+        r / f"{n}.extensions",
         "-out",
         r / f"{n}.pem",
     )
+    (r / f"{n}.extensions").unlink()
 for key in r.glob("*.key"):
     key.chmod(0o600)
 logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)

@@ -8,14 +8,12 @@
 
 | 层 | 职责 | 当前状态 |
 |---|---|---|
-| Agent 产品 `agent/` | Template、AgentBinding、无状态 Activator | Rust 产品 API 集成在 Gateway Ingress；AgentBinding 保存业务身份到稳定逻辑 Environment 的映射，首次访问按需激活 |
+| `recipes/adx-run/` | Template、AgentBinding、独立 Activator、`adx-run-ingress` | 官方可选 Agent 配方，位于 `recipes/adx-run/`；`adx-run-ingress` 在进程内通过 `IngressExtension` 组合 `data-plane-gateway` 与 Agent v2 / SSH 入口；`adx-activator` 经公开 Environment HTTP API 调用平台；核心平台与 `gateway/` 不反向依赖它 |
 | 公开能力 `platform/sdk/environment` | Environment 生命周期、命令/文件、快照、放置约束 | Python SDK 已实现；客户端保留字段与新服务端支持范围不同 |
 | 执行平台 `platform/` | 通用 Environment、调度、持久化、节点生命周期、Execd | Coordinator、adxlet、本地优先创建及 EROFS/OCI 运行环境已接入；沿用已有实现；本次验证见 [命名调整记录](../testing/environment-naming.md) |
-| 共享接入 `gateway/` | Environment API Server、Ingress、Relay、反向代理与转发 | API Server 默认内嵌 Ingress；adxlet 默认内嵌 Relay；Agent API 装配于 Ingress，业务规则归 Agent 层 |
+| 共享接入 `gateway/` | Environment API Server、Ingress、Relay、反向代理与转发 | API Server 默认内嵌核心 `adx-ingress`（不依赖 Agent 层）；adxlet 默认内嵌 Relay；扩展钩子 `IngressExtension` 供 `recipes/adx-run/gateway` 等组合复用 |
 
-Agent API 在 Gateway Ingress 内处理产品请求。独立模式通过 ActivatorClient 调用远程 Activator，后者经 API Server Environment HTTP 接口访问平台；API Server 内嵌模式通过 LocalControl 调用同进程 Activator，直接复用 Environment 应用服务。两种模式均由 Activator 持久化 Template/AliasConfig/AgentBinding，公开 Alias GET/PUT 与模板管理共用 Ingress 的租户鉴权。Gateway 选择逻辑 Binding 身份，Activator 统一选择别名实际版本并校验服务协议/端口。文件入口从 Activator 一次读取 Binding 及其实际版本模板的只读快照，再由 Gateway 校验业务权限。Activator 的共享转换逻辑将 Agent 执行规格转成 Environment 创建请求，并在其中合并部署出站规则和模板规则。API Server 应用服务统一校验请求，转换为 EnvironmentSpec 并注入 runtime。Gateway 与 Activator 均缓存不可变模板；Activator 的 AgentBinding 激活缓存采用有界 LRU，默认 200000 条、5 小时滑动 TTL，请求命中续期，过期检查只随请求发生。独立模式的数字版本及别名全热解析均只有一次 Activator RPC，Activator 不访问 Agent Redis 或 Environment API；嵌入式模式仅本地调用。bypass 在查询权威状态前失效旧绑定，发送前目标重试自动启用 bypass；HTTP/SSH 固定 generation，WS 在发送任何后端握手或业务字节前，可对权威确认的 Binding 删除/换代在原期限内刷新一次，缺失时复用本次初始化参数；删除中的并发请求允许成功或失败，缓存不代表实时健康。
-
-独立 Activator 模式下，Gateway 按完整 AgentBinding scope 做 Rendezvous Hash 亲和路由；静态直达实例列表和 Redis 注册发现二选一。启用发现时，Activator 默认每 5 秒续租 15 秒成员租约，Gateway 约每 5 秒刷新本地列表；请求路径不访问注册目录。Gateway 只读取独立注册键，Template/AgentBinding 权威元数据仍仅由 Activator 访问。成员变化和故障转移重新分配请求亲和与别名收敛 owner，本身不迁移 Environment。别名配置变化由 Activator 准备新 Env、CAS 切换 current，再通过既有 Environment delete 清理旧引用；优雅退出为 Platform 能力缺口，本次不实现，Activator 不统计连接。启动、订阅重连和成员变化触发恢复扫描，无周期全量 Binding 扫描。Agent 不直接操作平台 Redis/SQLite 或 sandboxd。Activator 的生命周期访问只经 API Server：独立部署调用现有 HTTP 接口，嵌入部署调用应用服务；Ingress 不提供旧 Environment v2 管理入口。Jiuwen 通过 Ingress 通用文件能力读写 Environment，归属与 Running 状态经 API Server 查询，文件正文经 Relay/Execd 传输；Execd 凭据由共享数据面持有。用户 Harness 的 HTTP/WS/SSH 经共享数据面转发，业务协议由用户定义。
+核心平台与 `gateway/` 通过 `IngressExtension` 实现依赖反转：外层根工作区（`Cargo.toml`、`Makefile`、`.buildkite/`、`build/`、`deploy/`、`platform/`、`gateway/`）仅构建、测试并发布 `platform/` 与核心 `gateway/`，对 `recipes/` 保持零依赖；`recipes/adx-run/` 拥有完全独立的 Cargo 工作区（`recipes/adx-run/Cargo.toml`）、`Makefile`、打包脚本（`recipes/adx-run/build/`）、CI 流水线、Helm Chart（`recipes/adx-run/deploy/helm/`）与 E2E 夹具（`recipes/adx-run/e2e/`），产出的 `adx-activator` 与 `adx-run-ingress` 作为可选配方部署在独立发布的 Core 集群旁，保持单跳转连接 Worker `adx-relay`。Activator 持久化 Template/AliasConfig/AgentBinding 并以独立无状态服务运行，通过 Rendezvous Hash（静态 URL 列表或 Redis 发现）路由亲和请求；Gateway 与 Activator 均缓存不可变模板，Activator 维护有界 LRU AgentBinding 激活缓存与绕过缓存刷新语义。用户 Harness 的 HTTP/WS/SSH 经共享数据面转发，业务协议由用户定义。
 
 API Server 仍保留原有九条 `/api/agent` 兼容转发路由，由 `agent_address` 指向外部 Agent 服务；这是平台侧既有入口，不属于当前 Ingress Agent API／Activator 链路，本轮保持不变。
 
@@ -44,10 +42,18 @@ agent-dx/
 ├── assets/                       # Logo、设计语言与架构图的统一来源
 │   ├── logo/                     # 黑白标志、独立图标和反相版本
 │   └── architecture/             # 系统架构与当前组件调用图
-├── agent/
-│   ├── api/                       # Gateway 产品入口
-│   ├── activator/                 # 无状态产品管理与按需激活
-│   └── crates/                    # core 协议模型、store 产品状态；测试随各 crate 放置
+├── recipes/
+│   └── adx-run/                   # 官方可选 Agent 配方（完全独立 Cargo workspace / Makefile / CI / E2E）
+│       ├── Cargo.toml             # 独立工作区配置，仅通过公开契约或 gateway 库组合
+│       ├── Makefile               # 独立构建、检查与 E2E 入口（make -C recipes/adx-run ...）
+│       ├── api/                   # Activator 客户端与受管选择
+│       ├── activator/             # 无状态产品管理与按需激活（调用公开 Environment API）
+│       ├── gateway/               # adx-run-ingress：组合 data-plane-gateway 与 Agent v2 / SSH
+│       ├── cli/                   # Rust adx CLI
+│       ├── build/                 # 独立 CI 与发布打包脚本
+│       ├── e2e/                   # 独立 Activator E2E 用例与驱动测试
+│       ├── deploy/                # 单跳部署示例与 adx-run Helm Chart（deploy/helm/）
+│       └── crates/                # core 协议模型、store 产品状态；测试随各 crate 放置
 ├── afs/                           # 可选 Agent FS，ADX_WITH_AFS=1 显式启用
 │   ├── src/node/vfs/ownerfs/       # OwnerFs workspace / Home 路径
 │   ├── src/node/vfs/dfs/           # 与 OwnerFs 平级的 DistributedFs 路径
@@ -85,7 +91,7 @@ agent-dx/
 │   │   └── docs/                  # Environment HTTP 支持范围
 │   └── src/
 │       ├── common/                # Gateway 内部监听、路由与数据面协议
-│       ├── ingress/               # Agent/Environment 适配、路由订阅、认证、连接池、反向代理
+│       ├── ingress/               # 环境路由订阅、认证、连接池、IngressExtension、反向代理与文件接入
 │       ├── node/                  # RelayService、绑定、活动、转发
 │       └── bin/                   # Ingress、Relay、forwarder
 ├── tools/
@@ -102,6 +108,8 @@ agent-dx/
 │   ├── observability/             # 外部 Collector / Prometheus 示例
 │   ├── docs/                      # 架构页生成与文档检查
 │   └── dev/                       # 自动刷新本地进度页
+├── deploy/
+│   └── helm/                      # Core agent-dx Helm Chart（支持 standalone / embedded / disabled Ingress）
 ├── .buildkite/                    # 独立 build / images / K8s E2E 步骤
 └── docs/                          # 架构、部署、契约、验收和迁移记录
 ```
@@ -141,13 +149,13 @@ Proxy 首次启动关闭 Environment 准入，adxlet 完成权威对账与全量
 | 模式 | 配置与装配 | 共同契约 |
 |---|---|---|
 | embedded（默认） | 部署文件保留 `apiserver` 与 `ingress` 两个逻辑角色；API Server 省略 `ingress_mode` 或配置 `ingress_mode=embedded`，渲染为一个 `adx-apiserver` 进程 | API 与 Ingress 保持各自监听端口、TLS 身份、路由订阅和认证缓存；Ingress 控制请求仍转发到 API 回环监听 |
-| standalone | API Server 显式配置 `ingress_mode=standalone`，Supervisor 启动 `adx-apiserver` 与 `adx-ingress` | 两种模式复用同一 `IngressService`，不复制路由或转发实现 |
+| standalone | API Server 显式配置 `ingress_mode=standalone`，Supervisor 启动 `adx-apiserver` 与独立 ingress（核心 `adx-ingress` 或扩展后的 `adx-run-ingress`） | 两种模式复用同一 `IngressService`，不复制路由或转发实现 |
 
-默认共进程时，Ingress 监听绑定失败会阻止 API Server 就绪，运行期监听异常会使整个进程退出并由 Supervisor 重启。详见 [模式配置与验证](../testing/api-ingress-process-modes.md)。
+默认共进程时，Ingress 监听绑定失败会阻止 API Server 就绪，运行期监听异常会使整个进程退出并由 Supervisor 重启。详见 [模式配置与验证](../testing/api-ingress-process-modes.md)。`adx-apiserver` 本身不内嵌 Activator，也不依赖 `recipes/adx-run/`。
 
 ## Agent 首次访问与模板参数
 
-通用 HTTP/WS 接入的 `X-ADX-Parameters` 使用 URL 表单编码。Ingress 将原始字节交给共享解析/激活流程，只有 Binding 不存在时才解析、校验并原子保存参数；已有 Binding 忽略新输入，包括格式错误。并发首次访问复用成功落库的 Binding。Template.env 和 mounts.host_path 使用持久化参数渲染，挂载参数仍受路径约束；Binding 参数当前明文保存。内置 Jiuwen 通过共享流程按需提供业务参数，不再有独立 prepare 阶段、私有 launch 快照或模型专用覆盖逻辑。参数 Header 在转发前移除。
+通用 HTTP/WS 接入的 `X-ADX-Parameters` 使用 URL 表单编码。Ingress 将原始字节交给共享解析/激活流程，只有 Binding 不存在时才解析、校验并原子保存参数；已有 Binding 忽略新输入，包括格式错误。并发首次访问复用成功落库的 Binding。Template.env 和 mounts.host_path 使用持久化参数渲染，挂载参数仍受路径约束；Binding 参数当前明文保存。业务网关在首次请求时通过该过程提供模板参数。`adx-run-ingress` 使用配置的固定租户，或者在启用 Key 鉴权时验证 `X-ADX-AUTH`。Ingress 剥离平台凭据及参数 Header，并通过共享数据面把业务 `Authorization` 和剩余 query 原样传给 Harness。
 
 模板发布定义不携带版本号；Agent 用同一持久化 CAS 事务推进 tenant/template 序列并保存数字版本快照。统一 template URN 中的纯数字 reference 选择版本，非数字 reference 选择 Alias；Binding ID 独立放在 HTTP/WS 的 `X-ADX-Binding-Id` Header 或 SSH 的 `binding_id` 路由选项。内部 Scope 继续保存显式类型。Orbit 入口配置 `template_ref` 字符串并复用此解析，用户和 workspace 身份不变；其模板通过受管 Volume 挂载原目录。已有字符串模板转成同名 Alias 由独立的人工运维流程完成，不在运行时自动迁移。
 

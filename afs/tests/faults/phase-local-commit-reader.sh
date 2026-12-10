@@ -10,8 +10,10 @@
 #  4. Closing the descriptor drops the last reference: GC then collects V2, leaving only the head V3.
 set -u
 python3 -u - "$ROOT" <<'PY'
-import hashlib, json, mmap, os, sys, time, urllib.request
+import hashlib, json, mmap, os, sys, time
 root = sys.argv[1]
+sys.path.insert(0, os.environ["FAULTS"])
+from ns_http import get_text
 a, b = os.path.join(root, "mnt", "r94"), os.path.join(root, "mnt-b", "r94")
 size = 2 * 1024 * 1024
 ok = True
@@ -27,8 +29,9 @@ def write(path, byte):
         os.fsync(f.fileno())
 
 def versions():
-    with urllib.request.urlopen("http://127.0.0.1:7401/v1/store", timeout=5) as response:
-        return json.load(response)["entities"].get("dfs_file_version", 0)
+    return json.loads(get_text(f"{os.environ['META_HTTP_URL']}/v1/store"))["entities"].get(
+        "dfs_file_version", 0
+    )
 
 def direct_read(fd, offset, length):
     with mmap.mmap(-1, length) as buffer:

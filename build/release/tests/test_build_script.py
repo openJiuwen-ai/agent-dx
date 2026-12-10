@@ -2,6 +2,7 @@
 
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -28,7 +29,7 @@ class AfsBuildBoundaryTests(unittest.TestCase):
                               "esac\n")
                 binaries = root / "target" / "release"
                 binaries.mkdir(parents=True)
-                for name in ("adx-activator", "adx-apiserver", "adx-ingress", "adx-relay", "adxctl",
+                for name in ("adx-apiserver", "adx-ingress", "adx-relay", "adxctl",
                              "adx-inspect", "adx-coordinator", "adxlet", "adx-execd"):
                     (binaries / name).write_text("fixture")
             for name, body in {
@@ -51,7 +52,11 @@ class AfsBuildBoundaryTests(unittest.TestCase):
             )
             if legacy is not None:
                 env[legacy] = "1"
-            result = subprocess.run(["bash", str(SCRIPT)], cwd=ROOT, env=env, capture_output=True, text=True)
+            bash = shutil.which("bash", path=env["PATH"])
+            if bash is None:
+                raise FileNotFoundError("bash is required")
+            result = subprocess.run([os.path.abspath(bash), str(SCRIPT)], cwd=ROOT, env=env,
+                                    capture_output=True, text=True)
             return result, marker.exists()
 
     def test_hixl_requires_explicit_afs_component_before_build(self):

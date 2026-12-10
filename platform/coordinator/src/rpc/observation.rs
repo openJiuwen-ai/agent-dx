@@ -17,7 +17,11 @@ fn operation_unknown(env: &StoredEnvironment) -> bool {
 }
 
 impl CoordinatorRpc {
-    pub(super) fn business_metrics(&self, state: &State) -> Result<String> {
+    pub(super) fn business_metrics(
+        &self,
+        queued: &[(String, u64)],
+        lifecycle: &lifecycle::Lifecycle,
+    ) -> Result<String> {
         if self
             .0
             .business_fenced
@@ -68,13 +72,12 @@ impl CoordinatorRpc {
         }
         output.push_str(&format!("# TYPE adx_observability_snapshot_age_seconds gauge\nadx_observability_snapshot_age_seconds {}\n", snapshot.refreshed.elapsed().as_secs_f64()));
         let now = now_millis()?;
-        let queued = state.scheduler.pending_requests();
         let queued_ages: Vec<_> = queued
             .iter()
-            .filter(|item| !state.environments.contains_key(&item.spec.id))
-            .map(|item| Some(item.enqueue_time_millis))
+            .filter(|item| !lifecycle.environments.contains_key(&item.0))
+            .map(|item| Some(item.1))
             .collect();
-        let starting_ages: Vec<_> = state
+        let starting_ages: Vec<_> = lifecycle
             .environments
             .values()
             .filter(|env| {
@@ -117,7 +120,7 @@ impl CoordinatorRpc {
             RecoveryState::Recovering,
             RecoveryState::Unrecoverable,
         ] {
-            let count = state
+            let count = lifecycle
                 .environments
                 .values()
                 .filter(|e| {
@@ -131,7 +134,7 @@ impl CoordinatorRpc {
                 status.as_str()
             ));
         }
-        let unknown = state
+        let unknown = lifecycle
             .environments
             .values()
             .filter(|env| operation_unknown(env))
@@ -240,6 +243,7 @@ impl CoordinatorRpc {
             return Err(Error::Conflict);
         }
         let matching: Vec<_> = state
+            .lifecycle
             .environments
             .values()
             .filter(|env| {
@@ -283,7 +287,6 @@ impl CoordinatorRpc {
             .iter()
             .filter(|env| env.spec.id.as_str() > after)
             .take(limit as usize + 1)
-            .copied()
             .collect();
         let more = page.len() > limit as usize;
         if more {

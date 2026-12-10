@@ -29,6 +29,13 @@ struct LookupFault {
     fail: AtomicBool,
     hide_next: AtomicBool,
 }
+struct FixedPeerAuthenticator(&'static str);
+
+impl crate::node::rpc::data::PeerAuthenticator for FixedPeerAuthenticator {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
+        Ok(self.0.into())
+    }
+}
 struct FaultMeta {
     inner: MetaRpc,
     fault: Arc<LookupFault>,
@@ -288,7 +295,11 @@ impl Fixture {
             "-subj",
             "/CN=entry",
         ]);
-        std::fs::write(tls_path.join("leaf.ext"), "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth,clientAuth\n").unwrap();
+        std::fs::write(
+            tls_path.join("leaf.ext"),
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth,clientAuth\n",
+        )
+        .unwrap();
         generate(&[
             "x509",
             "-req",
@@ -311,7 +322,7 @@ impl Fixture {
             ca_certificate: tls_path.join("ca.pem"),
             identity_certificate: tls_path.join("entry.pem"),
             identity_private_key: tls_path.join("entry.key"),
-            server_name: "localhost".into(),
+            allowed_node_ips: vec![],
         };
         let trusted = std::collections::HashMap::from([(
             crate::config::read_certificate_der(&tls_path.join("entry.pem")).unwrap(),
@@ -344,7 +355,7 @@ impl Fixture {
             "https://localhost:{}",
             listener.local_addr().unwrap().port()
         );
-        let meta = Arc::new(Meta::with_store_and_peer_identity(
+        let meta = Arc::new(Meta::with_store_and_test_peer_identity(
             "workspace-test".into(),
             Observability::new().unwrap(),
             store.clone(),
@@ -1370,16 +1381,10 @@ async fn remote_delete_retries_cleanup_and_meta_without_directory_lookup() {
         ca_certificate: tls_path.join("ca.pem"),
         identity_certificate: tls_path.join("entry.pem"),
         identity_private_key: tls_path.join("entry.key"),
-        server_name: "localhost".into(),
+        allowed_node_ips: vec![],
     })
     .unwrap();
-    let authenticator = Arc::new(
-        crate::node::rpc::data::MtlsPeerAuthenticator::new([(
-            "entry".into(),
-            crate::config::read_certificate_der(&tls_path.join("entry.pem")).unwrap(),
-        )])
-        .unwrap(),
-    );
+    let authenticator = Arc::new(FixedPeerAuthenticator("entry"));
     let service = crate::node::rpc::control::OwnerControlService::new(Default::default())
         .with_owner_locks(fixture.api.owner.peer_executor().unwrap(), authenticator)
         .into_server();
@@ -1414,7 +1419,9 @@ async fn remote_delete_retries_cleanup_and_meta_without_directory_lookup() {
     assert!(
         stale_session_error
             .message()
-            .contains("requester Meta session")
+            .contains("requester Meta session"),
+        "{}",
+        stale_session_error.message()
     );
     // Exercise entry-to-Home gRPC against the same durable authority.
     Arc::get_mut(&mut Arc::get_mut(&mut fixture.api).unwrap().node)

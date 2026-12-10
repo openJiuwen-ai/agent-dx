@@ -1,13 +1,23 @@
 # Agent DX development
 
+## Development skills
+
+Read the skill for the task at hand. Follow the applicable `AGENTS.md` and use the commands and test contracts in the checked-out branch.
+
+| Task | Skill |
+| --- | --- |
+| Find the source owner, request path, interface contract, or nearest test | [ADX source navigation](.agent/skill/adx-source-navigation/SKILL.md) |
+| Choose build, lint, or developer test commands for a change | [ADX build and test](.agent/skill/adx-build-test/SKILL.md) |
+| Validate OwnerFs or DFS with real mounts, multiple roles, or a release candidate | [AFS acceptance](.agent/skill/afs-acceptance/SKILL.md) |
+
 ## Boundaries
 
-- `agent/` owns Template/AgentBinding APIs and stateless Activators. Platform lifecycle access goes through the Environment capability interface; user Harness traffic uses shared Gateway forwarding.
+- `recipes/adx-run/` owns the official optional Agent reference implementation (Template/AgentBinding APIs, stateless Activators, and `adx-run-ingress`). Platform lifecycle access goes through the Environment capability interface; user Harness traffic uses shared Gateway forwarding.
 - `platform/` owns Environment scheduling and execution, the Environment SDK, Coordinator, adxlet and Execd.
-- `gateway/` owns the public Environment API Server, shared entrypoints, routing and node forwarding; it does not own Environment lifecycle.
+- `gateway/` owns the core Environment API Server (`gateway/apiserver`) and shared data-plane Gateway (`data-plane-gateway`, `adx-ingress`, `adx-relay`), with zero dependency on `recipes/adx-run/` or Agent lifecycle.
 - Root `crates/` owns product-wide error semantics, observability, process bootstrap support and transport mechanics. Platform domain models, protocol, scheduling and discovery remain under `platform/crates/`.
 - Environment SDK uses adx-environment / adx_environment / ADX_ naming. Owned Agent namespaces use adx, Gateway commands use adx-, and config/headers use ADX. External runtime dependencies require functional replacement, not fabricated import renames. `docs/migration/sources.json` records exact provenance.
-- Keep the Rust API Server small: public HTTP types, validation and direct Environment RPC clients. Preserve Environment and Agent entrypoints. Do not reintroduce the removed runtime SDK, function/Job packages or metadata watchers to satisfy a helper import. Agent business logic belongs under `agent/`.
+- Keep the Rust API Server small: public HTTP types, validation and direct Environment RPC clients. Preserve Environment entrypoints and legacy `/api/agent` proxy forwarding. Do not reintroduce the removed runtime SDK, function/Job packages, metadata watchers, or Agent dependencies into `gateway/`. Agent business logic and `adx-run-ingress` belong under `recipes/adx-run/`.
 
 - Queue-expiry diagnostics use `adx_core::scheduling::SchedulingFailure`. Only confirmed cancellation before assignment may return `never / not_started`; preserve unknown outcomes for runtime/transport ambiguity. Keep JSON, SSE and SDK error fields aligned with `platform/api/http/error-contract.md`.
 
@@ -40,7 +50,7 @@
 - Documentation describes the checked-in implementation. A behavior, API, configuration, component, deployment mode or test is not documented as available until its implementation and required validation exist.
 - Any change to public behavior or architecture updates the affected README, API/error contract, configuration examples, deployment/use instructions and architecture material in the same change. Delete stale text instead of preserving historical behavior in current-state documents; keep history in migration reports and label future work explicitly in roadmaps.
 - Code names, paths, defaults, environment variables, ports, process roles and package names in documentation must match source and generated configuration exactly. Examples must remain executable and must not imply a stronger validation boundary than the recorded evidence.
-- When architecture Markdown changes, regenerate its HTML with `python3 build/docs/render_architecture.py`. Before completion run `python3 build/docs/check.py`, inspect the resulting errors, and run `git diff --check`.
+- When architecture Markdown changes, regenerate its HTML with `python3 build/docs/render_architecture.py`. Before completion install `build/docs/requirements.txt` in the selected Python environment and run `make docs-check PYTHON=<python>`, which includes strict OpenAPI YAML duplicate-key validation, contract tests and documentation checks. Inspect the resulting errors and run `git diff --check`.
 - Report verification evidence and material gaps together with the change. Local unit/component tests must not be presented as standalone, multi-VM, Kubernetes or full end-to-end proof.
 
 ## Commits

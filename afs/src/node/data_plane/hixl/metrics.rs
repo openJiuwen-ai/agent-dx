@@ -28,6 +28,7 @@ pub enum Operation {
     Connect,
     Read,
     Validate,
+    WindowPermitWait,
     Release,
     Close,
     Fallback,
@@ -45,6 +46,7 @@ impl Operation {
             Self::Connect => "connect",
             Self::Read => "read",
             Self::Validate => "validate",
+            Self::WindowPermitWait => "window_permit_wait",
             Self::Release => "release",
             Self::Close => "close",
             Self::Fallback => "fallback",
@@ -60,6 +62,7 @@ pub struct HixlMetrics {
     lane_payload: IntCounterVec,
     lane_read_duration: HistogramVec,
     reader_owner_queue: Histogram,
+    shared_read_permits_in_use: Histogram,
     reader_sdk_transfer: Histogram,
     reader_output_copy: Histogram,
     reader_native_batch_calls: IntCounter,
@@ -101,6 +104,13 @@ impl HixlMetrics {
                     "Native READ and scheduling duration per configured lane; spans can overlap.",
                 ),
                 &["lane", "result"],
+            )?;
+            let shared_read_permits_in_use = Histogram::with_opts(
+                HistogramOpts::new(
+                    "afs_hixl_shared_read_permits_in_use_at_acquire",
+                    "Home pool permits unavailable immediately after a shared read acquires a permit.",
+                )
+                .buckets(vec![1.0, 8.0, 16.0, 32.0, 64.0, 96.0, 120.0, 127.0, 128.0]),
             )?;
             let reader_owner_queue = Histogram::with_opts(HistogramOpts::new(
                 "afs_hixl_reader_owner_queue_seconds",
@@ -177,6 +187,7 @@ impl HixlMetrics {
             register_collector(registry, &lane_payload)?;
             register_collector(registry, &lane_read_duration)?;
             register_collector(registry, &reader_owner_queue)?;
+            register_collector(registry, &shared_read_permits_in_use)?;
             register_collector(registry, &reader_sdk_transfer)?;
             register_collector(registry, &reader_output_copy)?;
             register_collector(registry, &reader_native_batch_calls)?;
@@ -199,6 +210,7 @@ impl HixlMetrics {
                 lane_payload,
                 lane_read_duration,
                 reader_owner_queue,
+                shared_read_permits_in_use,
                 reader_sdk_transfer,
                 reader_output_copy,
                 reader_native_batch_calls,
@@ -219,6 +231,10 @@ impl HixlMetrics {
         self.duration
             .with_label_values(&[operation.label(), if success { "ok" } else { "error" }])
             .observe(elapsed.as_secs_f64());
+    }
+
+    pub(crate) fn observe_shared_read_permits_in_use(&self, permits: usize) {
+        self.shared_read_permits_in_use.observe(permits as f64);
     }
 
     pub fn record_validated_bytes(&self, bytes: u64) {

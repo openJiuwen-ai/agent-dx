@@ -7,6 +7,7 @@ use crate::{
     ownership::Cache,
     workspace_affinity,
 };
+use adx_observability::trace;
 use adx_protocol::control as pb;
 use adx_transport::deadline::Deadline;
 use serde_json::{json, Value};
@@ -18,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
+
 use tonic::{Code, Status};
 
 type CreateKey = (String, String);
@@ -67,17 +69,13 @@ impl CreateReplays {
 pub struct EnvironmentService {
     pub(crate) creation_metrics: crate::metrics::CreationMetrics,
     pub(crate) clients: Arc<Clients>,
+    /// Same cache the Coordinator watch fills; read on every create admission.
+    host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
     operations: Operations,
     creates: Mutex<CreateReplays>,
     names: Mutex<HashMap<String, CreateKey>>,
     #[cfg(test)]
     cleanup_started: [tokio::sync::Notify; 2],
-    /// In-process embedded Activator operations (activations, bindings and
-    /// their environment management calls) currently executing. They run
-    /// inside Ingress connection tasks, so the management HTTP connection
-    /// count cannot see them; shutdown waits for this gauge instead —
-    /// "management HTTP at zero ≠ activations finished".
-    pub(crate) embedded_operations: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl EnvironmentService {
@@ -91,11 +89,11 @@ impl EnvironmentService {
                 pending: HashMap::new(),
                 completed: Cache::new(clients.config.cache_entries),
             }),
+            host_path_policy: clients.host_path_policy.clone(),
             clients,
             names: Mutex::default(),
             #[cfg(test)]
             cleanup_started: Default::default(),
-            embedded_operations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
         let weak = Arc::downgrade(&service);
         tokio::spawn(async move {
@@ -157,14 +155,20 @@ impl EnvironmentService {
     }
 
     pub fn metrics(&self) -> String {
-        self.creation_metrics.render()
+        let mut output = self.creation_metrics.render();
+        output.push_str(&self.clients.environment_directory_metrics());
+        // Revision of the frame admission currently follows; 0 means no frame has
+        // arrived yet, so the create gate is failing open.
+        output.push_str(&format!(
+            "# TYPE adx_apiserver_host_path_policy_revision gauge\nadx_apiserver_host_path_policy_revision {}\n",
+            self.host_path_policy.revision()
+        ));
+        output
     }
 
-    /// Embedded Activator operations currently executing (see the field
-    /// comment). The shutdown completion criterion reads this.
-    pub fn embedded_operations(&self) -> usize {
-        self.embedded_operations
-            .load(std::sync::atomic::Ordering::Relaxed)
+    /// The admission policy cache the Coordinator watch fills.
+    pub fn host_path_policy(&self) -> &crate::host_path_policy::HostPathPolicy {
+        &self.host_path_policy
     }
 
     /// Inspect the caller-visible Environment through the same versioned
@@ -191,10 +195,11 @@ impl EnvironmentService {
         input: Value,
         caller: &pb::CallerContext,
     ) -> Result<pb::EnvironmentSpec, Status> {
-        let spec = contract::create_spec_with_environment(
+        let spec = contract::create_spec_with_oversubscription(
             input,
             caller,
             self.clients.config.runtime_profile.as_ref(),
+            self.clients.config.oversubscription.as_ref(),
         )?;
         let source = spec
             .execution
@@ -239,6 +244,23 @@ impl EnvironmentService {
                 return Err(Status::invalid_argument(
                     "host_path must be an absolute path without traversal",
                 ));
+            }
+            // Denial precedes the allowlist: a path on the denied set stays denied
+            // even when an allowlist wildcard would otherwise admit it. While no
+            // policy frame has arrived the decision is absent and admission fails
+            // open, so an unsynchronized Coordinator cannot block all creates.
+            if let Some(decision) = self.host_path_policy.decision(path) {
+                if decision.denied {
+                    self.creation_metrics.host_path_denied();
+                    adx_observability::warn!(
+                        host_path = %path,
+                        policy_revision = decision.revision,
+                        "host_path denied by the Coordinator policy"
+                    );
+                    return Err(Status::permission_denied(
+                        "host_path is denied by denied_host_paths",
+                    ));
+                }
             }
             if !self
                 .clients
@@ -346,20 +368,6 @@ impl EnvironmentService {
         Ok(spec)
     }
 
-    pub async fn create_request(
-        &self,
-        input: Value,
-        request_id: &str,
-        caller: &pb::CallerContext,
-    ) -> Result<Value, Status> {
-        self.creation_metrics.embedded_request();
-        let spec = self
-            .prepare_create_with_workspace_affinity(input.clone(), caller, request_id)
-            .await
-            .inspect_err(|error| self.creation_metrics.rejection(error))?;
-        Box::pin(self.create(spec, input, request_id, caller)).await
-    }
-
     pub async fn create(
         &self,
         spec: pb::EnvironmentSpec,
@@ -380,7 +388,13 @@ impl EnvironmentService {
         let environment_id = spec.id.clone();
         let mut attempt = self.creation_metrics.attempt();
         let result = trace
-            .scope_result(self.create_inner(spec, input, request_id, caller, &mut attempt))
+            .scope_result(Box::pin(self.create_inner(
+                spec,
+                input,
+                request_id,
+                caller,
+                &mut attempt,
+            )))
             .await;
         attempt.finish(&result);
         outcome_guard.finish(attempt.outcome());
@@ -555,7 +569,10 @@ impl EnvironmentService {
         });
         #[cfg(test)]
         self.cleanup_started[0].notify_one();
-        self.names.lock().await.remove(&operation.spec.id);
+        {
+            let mut names = self.names.lock().await;
+            names.remove(&operation.spec.id);
+        }
         self.finish_create(&create_key, &mut operation, &result)
             .await;
         result
@@ -598,7 +615,13 @@ impl EnvironmentService {
         let expected_assignment = &mut operation.assignment;
         // A pending retry bypasses a potentially stale subscription. Absence
         // still retries the same identity through atomic ownership, never a new ID.
-        match self.clients.owner(&spec.id, caller, retry_pending).await {
+        let (owner, seed_fence) = trace::Trace::child("apiserver.create.owner_lookup")
+            .run(
+                self.clients
+                    .create_owner_before_dispatch(&spec.id, caller, retry_pending),
+            )
+            .await;
+        match owner {
             Ok(owner) => {
                 let record = owner
                     .record
@@ -628,8 +651,8 @@ impl EnvironmentService {
         let budget = deadline.remaining().map_err(|_| {
             Status::deadline_exceeded("create deadline exceeded during ownership lookup")
         })?;
-        // The RPC future is large in debug builds; keep it off the nested
-        // embedded HTTP/Activator polling stack while preserving cancellation.
+        // The RPC future is large in debug builds; keep it off the HTTP
+        // polling stack while preserving cancellation.
         let (result, source) = Box::pin(self.clients.create_environment(
             pb::CreateEnvironmentRequest {
                 request_id: request_id.to_owned(),
@@ -651,6 +674,12 @@ impl EnvironmentService {
         if result.durability != pb::Durability::Published as i32 {
             return Err(Status::unavailable("create is not durably confirmed"));
         }
+        let allow_seed = source == "central"
+            && !retry_pending
+            && record
+                .spec
+                .as_ref()
+                .is_some_and(|value| value.id == spec.id);
         let source = if retry_pending { "replay" } else { source };
         write_create_target(&record, source);
         write_retry_result_attributes(&result);
@@ -659,6 +688,25 @@ impl EnvironmentService {
         // This bit comes from the node's creation result, never requestId echo
         // or a pre-create existence query. Cached retries retain the same bit.
         response["newlyCreated"] = Value::Bool(result.newly_created);
+
+        let seed = seed_fence
+            .zip(result.directory_seed.as_ref())
+            .filter(|_| allow_seed);
+        let seeded = match seed {
+            Some((fence, seed)) => {
+                trace::Trace::child("apiserver.create.seed_directory")
+                    .run_result(self.clients.seed_create_owner(&record, seed, fence))
+                    .await?
+            }
+            None => false,
+        };
+        if seeded {
+            adx_observability::trace::attribute("create.owner_from_result", "true".into());
+            if result.newly_created {
+                attempt.successful_create(attempt.elapsed());
+            }
+            return Ok(response);
+        }
 
         // Node-local success seeds the versioned in-memory directory from the
         // trusted node result. Central fallback and startup races use one
@@ -747,6 +795,8 @@ fn existing_running_response(
         "environmentId": confirmed_spec.id,
         "status": "running",
         "requestId": record.creation_request_id,
+        "generation": record.assignment.as_ref().map(|a| a.generation),
+        "creationGeneration": (record.creation_generation != 0).then_some(record.creation_generation),
         "newlyCreated": false,
     });
     if input.pointer("/tunnel/enabled").and_then(Value::as_bool) == Some(true) {
@@ -775,6 +825,9 @@ fn existing_running_response(
             "proxyUrl": format!("http://127.0.0.1:{port}"),
             "proxyPort": port,
         });
+        if let Some(limit) = options.tunnel_max_inflight {
+            response["tunnel"]["maxInflight"] = json!(limit);
+        }
         if let Some(seconds) = options.tunnel_http_timeout_seconds {
             response["tunnel"]["httpTimeoutSeconds"] = json!(seconds);
         }
@@ -831,7 +884,7 @@ fn write_retry_status_attributes(status: &Status) {
     }
 }
 
-fn owner_covers_create(
+pub(super) fn owner_covers_create(
     owner: &pb::GetEnvironmentResponse,
     created: &pb::EnvironmentRecord,
 ) -> Result<bool, Status> {
@@ -861,45 +914,6 @@ fn map_create_owner_error(error: Status) -> Status {
         Status::already_exists("environment name is already owned by another tenant")
     } else {
         error
-    }
-}
-
-/// Embedded Ingress uses the same tenant-filtered directory as the public instance API.
-/// No runtime credentials or EnvironmentSpec are returned to business adapters.
-#[async_trait::async_trait]
-impl data_plane_gateway::ingress::environment_files::EnvironmentDirectory for EnvironmentService {
-    async fn authorize(
-        &self,
-        tenant: &str,
-        environment_id: &str,
-    ) -> Result<(), data_plane_gateway::ingress::environment_files::ReadError> {
-        use data_plane_gateway::ingress::environment_files::ReadError;
-        if tenant.trim().is_empty() || environment_id.trim().is_empty() {
-            return Err(ReadError::Identity);
-        }
-        let response = self
-            .inspect(tenant, environment_id)
-            .await
-            .map_err(|error| match error.code() {
-                Code::NotFound | Code::PermissionDenied => ReadError::NotFound,
-                _ => ReadError::Runtime,
-            })?
-            .ok_or(ReadError::NotFound)?;
-        let record = response.record.ok_or(ReadError::Runtime)?;
-        let spec = record.spec.ok_or(ReadError::Runtime)?;
-        if spec.tenant_id != tenant || spec.id != environment_id {
-            return Err(ReadError::NotFound);
-        }
-        if !matches!(
-            pb::EnvironmentState::try_from(record.state),
-            Ok(pb::EnvironmentState::Running
-                | pb::EnvironmentState::Pausing
-                | pb::EnvironmentState::Paused
-                | pb::EnvironmentState::Resuming)
-        ) {
-            return Err(ReadError::Runtime);
-        }
-        Ok(())
     }
 }
 
@@ -1072,12 +1086,19 @@ mod tests {
             failure: None,
             spec: Some(spec.clone()),
             creation_request_id: "create-a".into(),
+            creation_generation: 1,
+            assignment: Some(pb::Assignment {
+                generation: 3,
+                ..Default::default()
+            }),
             state: pb::EnvironmentState::Running as i32,
             ..Default::default()
         };
         let response = existing_running_response(&json!({}), &record).unwrap();
         assert_eq!(response["environmentId"], "tenant-worker");
         assert_eq!(response["requestId"], "create-a");
+        assert_eq!(response["generation"], 3);
+        assert_eq!(response["creationGeneration"], 1);
 
         let mut pending = record;
         pending.state = pb::EnvironmentState::Starting as i32;
@@ -1133,6 +1154,7 @@ mod tests {
         spec.execution = Some(pb::ExecutionOptions {
             tunnel_http_port: Some(18766),
             tunnel_http_timeout_seconds: Some(3600),
+            tunnel_max_inflight: Some(32),
             ..Default::default()
         });
         // Raw environment values cannot redirect the public response either.
@@ -1155,6 +1177,7 @@ mod tests {
         .unwrap();
         assert_eq!(response["tunnel"]["path"], "/tunnel/tenant-worker/18765");
         assert_eq!(response["tunnel"]["httpTimeoutSeconds"], 3600);
+        assert_eq!(response["tunnel"]["maxInflight"], 32);
     }
 
     #[test]

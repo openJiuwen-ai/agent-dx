@@ -3,9 +3,77 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
-const CREATE_RECEIPT_TTL: Duration = Duration::from_secs(600);
+const CREATE_RECEIPT_TTL: Duration = create_receipts::RETENTION;
+
+pub(crate) enum CreateInspection {
+    Replay(StoredEnvironment),
+    Current(Option<StoredEnvironment>),
+}
+
+pub(crate) struct CreateIdentity<'a> {
+    pub(crate) tenant: &'a str,
+    pub(crate) request: &'a str,
+    pub(crate) environment: &'a str,
+}
 
 impl Session {
+    pub(super) fn receipt_hint_key(
+        &self,
+        tenant: &str,
+        request: &str,
+    ) -> Result<create_receipts::Key> {
+        Ok(Sha256::digest(self.receipt_key(tenant, request)?.as_bytes()).into())
+    }
+
+    /// Epoch fencing has completed and this Session has not yet been exposed.
+    /// SCAN therefore covers the surviving receipts of every previous writer;
+    /// expiry during the scan can only leave conservative positive hints.
+    pub(super) async fn seed_create_receipts(&self) -> Result<()> {
+        let prefix = format!("{}:create-receipt:", self.store.key);
+        let mut pattern = String::with_capacity(prefix.len() + 1);
+        for ch in prefix.chars() {
+            if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push('*');
+        let transport = self.transport_generation();
+        let mut cursor = 0_u64;
+        loop {
+            let mut command = redis::cmd("SCAN");
+            command
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&pattern)
+                .arg("COUNT")
+                .arg(1024);
+            let (next, keys): (u64, Vec<String>) = self.store.query(command).await?;
+            for key in keys {
+                if !key.starts_with(&prefix)
+                    || !self
+                        .create_receipts
+                        .remember(Sha256::digest(key.as_bytes()).into())
+                {
+                    return Err(Error::Unavailable(
+                        "create receipt inventory unavailable".into(),
+                    ));
+                }
+            }
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+        }
+        if transport != self.transport_generation() {
+            return Err(Error::Unavailable(
+                "create receipt transport changed".into(),
+            ));
+        }
+        self.create_receipts.complete_seed();
+        Ok(())
+    }
+
     fn receipt_key(&self, tenant: &str, request: &str) -> Result<String> {
         let identity = encode(&(tenant, request))?;
         Ok(format!(
@@ -37,6 +105,60 @@ impl Session {
         }
     }
 
+    /// A request receipt takes priority over the requested name, even when
+    /// the receipt points to a different Environment. Only the waiting caller
+    /// resolves that receipt, so replay lookups do not hold up fresh creates.
+    pub(crate) async fn inspect_create_batch(
+        &self,
+        identities: &[CreateIdentity<'_>],
+    ) -> Result<Vec<Result<CreateInspection>>> {
+        if identities.is_empty() {
+            return Ok(Vec::new());
+        }
+        for identity in identities
+            .iter()
+            .filter(|identity| !identity.request.is_empty())
+        {
+            self.create_receipts
+                .remember(self.receipt_hint_key(identity.tenant, identity.request)?);
+        }
+        let fields: Vec<_> = identities
+            .iter()
+            .map(|identity| format!("environment:{}", identity.environment))
+            .collect();
+        let keys = identities
+            .iter()
+            .map(|identity| self.receipt_key(identity.tenant, identity.request))
+            .collect::<Result<Vec<_>>>()?;
+        let transport::CreateInspectionFacts { control, receipts } =
+            self.store.create_inspection_facts(&fields, &keys).await?;
+        if control.len() != identities.len() + 1 || receipts.len() != identities.len() {
+            return Err(Error::Unavailable(
+                "invalid Redis create inspection response".into(),
+            ));
+        }
+        let mut control = control.into_iter();
+        self.header(&control.next().flatten())?;
+        Ok(control
+            .zip(receipts)
+            .map(|(environment, receipt)| {
+                if let Some(receipt) = receipt? {
+                    let receipt: StoredEnvironment = decode(&receipt)?;
+                    receipt.validate()?;
+                    return Ok(CreateInspection::Replay(receipt));
+                }
+                let environment = environment
+                    .as_deref()
+                    .map(decode::<StoredEnvironment>)
+                    .transpose()?;
+                if let Some(environment) = &environment {
+                    environment.validate()?;
+                }
+                Ok(CreateInspection::Current(environment))
+            })
+            .collect())
+    }
+
     async fn request_receipt(
         &self,
         tenant: &str,
@@ -45,17 +167,18 @@ impl Session {
         if request.is_empty() {
             return Ok(None);
         }
-        let [header] = self.store.fields([HEADER.into()]).await?;
+        self.create_receipts
+            .remember(self.receipt_hint_key(tenant, request)?);
+        let key = self.receipt_key(tenant, request)?;
+        let (header, raw) = self.store.request_receipt_facts(&key).await?;
         self.header(&header)?;
-        let mut command = redis::cmd("GET");
-        command.arg(self.receipt_key(tenant, request)?);
-        let Some(raw) = self.store.query::<Option<String>>(command).await? else {
-            return Ok(None);
-        };
-        decode(&raw).map(Some)
+        raw.as_deref().map(decode).transpose()
     }
 
-    async fn resolve_receipt(&self, mut receipt: StoredEnvironment) -> Result<StoredEnvironment> {
+    pub(crate) async fn resolve_receipt(
+        &self,
+        mut receipt: StoredEnvironment,
+    ) -> Result<StoredEnvironment> {
         receipt.validate()?;
         match self.get(&receipt.spec.id).await {
             Ok(current) if current.spec.tenant_id == receipt.spec.tenant_id => Ok(current),
@@ -130,6 +253,7 @@ impl Session {
     ) -> Result<EnvironmentRecord> {
         self.publish_initial_observed(record, requests, node_session, None)
             .await
+            .map(|stored| stored.effective_record())
     }
 
     pub(crate) async fn publish_initial_observed(
@@ -138,10 +262,9 @@ impl Session {
         requests: &[String],
         node_session: &str,
         creation: Option<CreationSummary>,
-    ) -> Result<EnvironmentRecord> {
+    ) -> Result<StoredEnvironment> {
         self.publish_success(record, requests, node_session, false, creation)
             .await
-            .map(|stored| stored.effective_record())
     }
 
     pub(crate) async fn publish_existing(
@@ -154,6 +277,27 @@ impl Session {
     }
 
     async fn publish_success(
+        &self,
+        record: EnvironmentRecord,
+        requests: &[String],
+        node_session: &str,
+        require_existing: bool,
+        creation: Option<CreationSummary>,
+    ) -> Result<StoredEnvironment> {
+        let keys = requests
+            .iter()
+            .filter(|request| !request.is_empty())
+            .map(|request| self.receipt_hint_key(&record.spec.tenant_id, request))
+            .collect::<Result<Vec<_>>>()?;
+        let receipt_write = self.create_receipts.begin_write(keys);
+        let result = self
+            .publish_success_inner(record, requests, node_session, require_existing, creation)
+            .await;
+        receipt_write.finish(result.is_ok());
+        result
+    }
+
+    async fn publish_success_inner(
         &self,
         record: EnvironmentRecord,
         requests: &[String],
@@ -194,7 +338,10 @@ impl Session {
         let _access = self
             .store
             .lock_artifacts(&artifacts::record_references(&record))?;
-        for _ in 0..ATTEMPTS {
+        let mut attempts = ATTEMPTS;
+        let mut try_cache = !attaches_artifacts && ordinary_lifecycle_record(&record);
+        while attempts != 0 {
+            attempts -= 1;
             // Match artifact -> object publication -> inspection ordering used
             // by failure recovery. Header comparisons must be read after joining
             // the metadata queue, rather than racing every restored execution.
@@ -215,7 +362,26 @@ impl Session {
             } else {
                 None
             };
-            let [header, old] = self.store.fields([HEADER.into(), field.clone()]).await?;
+            // Absence is only a comparison candidate. Lua still checks request
+            // receipts before the name/counter CAS, including cached misses.
+            let cached = if try_cache {
+                self.cached_lifecycle_facts(&record.spec.id, !require_existing)
+            } else {
+                None
+            };
+            try_cache = false;
+            if cached.is_some() {
+                // A speculative mismatch must not consume authoritative retries.
+                attempts += 1;
+            }
+            let cached_transport = cached.as_ref().map(|facts| facts.transport);
+            let ([header, old], counter) = match cached {
+                Some(facts) => (
+                    [Some(facts.header.clone()), facts.environment.clone()],
+                    facts.counter.clone(),
+                ),
+                None => self.lifecycle_commit_facts(&field).await?,
+            };
             if catalog
                 .as_ref()
                 .is_some_and(|catalog| catalog.control.get(&field) != old.as_ref())
@@ -223,7 +389,7 @@ impl Session {
                 write.finish(false, vec![]);
                 continue;
             }
-            let mut counters = CounterUpdate::load(&self.store, field.clone()).await?;
+            let mut counters = CounterUpdate::new(field.clone(), counter)?;
             let current_header = self.header(&header)?;
             let previous = old
                 .as_deref()
@@ -275,6 +441,23 @@ impl Session {
                 _ => Vec::new(),
             };
             next.result = Some(record.clone());
+            let next_value = encode(&next)?;
+            let facts =
+                if !attaches_artifacts && catalog.is_none() && record.spec.snapshot_id.is_none() {
+                    header
+                        .as_ref()
+                        .map(|header| -> Result<_> {
+                            Ok(catalog::LifecycleFacts {
+                                header: header.clone(),
+                                environment: None,
+                                counter: Some(encode(&counters.value)?),
+                                transport: self.transport_generation(),
+                            })
+                        })
+                        .transpose()?
+                } else {
+                    None
+                };
             let mut command = redis::cmd("EVAL");
             command.arg(r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return {-1,''} end
@@ -321,7 +504,7 @@ impl Session {
                 .arg(self.snapshot_templates_key())
                 .arg(&request_keys)
                 .arg(self.epoch.to_string()).arg(&field).arg(old.as_deref().unwrap_or(""))
-                .arg(encode(&next)?).arg(CREATE_RECEIPT_TTL.as_secs())
+                .arg(&next_value).arg(CREATE_RECEIPT_TTL.as_secs())
                 .arg(if published { "published" } else if pending_conflict { "conflict" } else { "initial" }).arg(node_session)
                 .arg(format!("node-session:{}", record.assignment.node_id))
                 .arg(counters.argument()?)
@@ -346,19 +529,43 @@ impl Session {
                     .arg(artifacts::artifact_key(artifact))
                     .arg(encode(artifact)?);
             }
+            let facts = facts.map(|mut facts| {
+                facts.environment = Some(next_value);
+                facts
+            });
             let values = vec![PublicationValue::Environment(
                 record.spec.id.clone(),
-                Some(Arc::new(next.clone())),
+                Some(Arc::new(next)),
             )];
-            write.begin_write();
-            let (code, raw): (i8, String) = self.store.query(command).await?;
-            write.finish_with_fields(
+            if catalog.is_some() || attaches_artifacts {
+                write.begin_write();
+            } else {
+                write.begin_object_write();
+            }
+            let outcome: Result<(i8, String)> = self.store.query(command).await;
+            let (code, raw) = match outcome {
+                Ok(outcome) => outcome,
+                Err(_)
+                    if cached_transport
+                        .is_some_and(|generation| self.store.transport_invalidated(generation)) =>
+                {
+                    // Never replay an uncertain EVAL using cached absence. Drop
+                    // the object guard so repair can fence/read its exact result.
+                    drop(write);
+                    drop(inspection);
+                    self.repair_publication().await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            write.finish_with_facts(
                 code == 1,
                 values,
                 catalog
                     .iter()
                     .flat_map(volumes::Catalog::change_fields)
                     .collect(),
+                facts,
             );
             drop(inspection);
             match code {
@@ -376,5 +583,175 @@ impl Session {
         Err(Error::Unavailable(
             "initial result publication contended; retry original request".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn fresh_publication_uses_absent_facts_and_receipt_replay_still_wins() {
+        let redis = transport_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        session.publication_applied(0);
+        let make = |id: &str| -> EnvironmentRecord {
+            serde_json::from_value(serde_json::json!({
+                "spec":{"id":id,"tenant_id":"tenant","image":"image","runtime_class":"runsc",
+                    "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}},
+                "assignment":{"environment_id":id,"node_id":"node","shard_id":0,"generation":1,"devices":[]},
+                "state":"Running","revision":1,"runtime":{"id":format!("{id}-1"),"ip":"10.0.0.1"},
+                "resources_held":true,"restart_attempts":0,"restart_pending":false
+            })).unwrap()
+        };
+        async fn hmget_calls(store: &RedisStore) -> u64 {
+            let mut command = redis::cmd("INFO");
+            command.arg("commandstats");
+            let stats: String = store.query(command).await.unwrap();
+            stats
+                .lines()
+                .find_map(|line| line.strip_prefix("cmdstat_hmget:calls="))
+                .and_then(|line| line.split(',').next())
+                .map(|calls| calls.parse().unwrap())
+                .unwrap_or(0)
+        }
+        let original = make("fresh");
+        let receipt_key = session.receipt_hint_key("tenant", "request").unwrap();
+        assert!(session
+            .create_receipts
+            .is_missing(receipt_key, session.transport_generation()));
+        let before = hmget_calls(&session.store).await;
+        assert_eq!(
+            session
+                .publish_initial(original.clone(), "request", "")
+                .await
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            hmget_calls(&session.store).await,
+            before,
+            "fresh publication must not read facts"
+        );
+        // A new name is locally absent, but the original request receipt wins
+        // inside Lua before absence/CAS checks. No second identity is created.
+        assert_eq!(
+            session
+                .publish_initial(make("loser"), "request", "")
+                .await
+                .unwrap(),
+            original
+        );
+        assert!(matches!(session.get("loser").await, Err(Error::NotFound)));
+        assert_eq!(session.get("fresh").await.unwrap().result, Some(original));
+        assert!(!session
+            .create_receipts
+            .is_missing(receipt_key, session.transport_generation()));
+    }
+
+    // The in-memory membership starts empty on every Coordinator start. A
+    // Request ID whose receipt is retained only in Redis must still be known,
+    // so a replay of that ID is inspected authoritatively instead of being
+    // treated as a fresh create.
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn request_receipt_membership_is_seeded_from_redis_after_restart() {
+        let redis = transport_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let retained = session.receipt_hint_key("tenant", "retained").unwrap();
+        assert!(session
+            .create_receipts
+            .is_missing(retained, session.transport_generation()));
+        // Same key and TTL that a successful publication writes.
+        let mut command = redis::cmd("SET");
+        command
+            .arg(session.receipt_key("tenant", "retained").unwrap())
+            .arg("retained")
+            .arg("EX")
+            .arg(CREATE_RECEIPT_TTL.as_secs());
+        let _: String = session.store.query(command).await.unwrap();
+
+        let restarted = session.store.begin(1).await.unwrap();
+        assert!(!restarted
+            .create_receipts
+            .is_missing(retained, restarted.transport_generation(),));
+        let unseen = restarted.receipt_hint_key("tenant", "unseen").unwrap();
+        assert!(restarted
+            .create_receipts
+            .is_missing(unseen, restarted.transport_generation(),));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn central_create_inspection_batches_facts_and_fences_primary_epoch() {
+        let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
+        let store = redis.store().await;
+        let session = store.begin(1).await.unwrap();
+        let mut command = redis::cmd("HSET");
+        command
+            .arg(&store.key)
+            .arg("environment:malformed")
+            .arg("{");
+        store.query::<u64>(command).await.unwrap();
+        let identities = [
+            CreateIdentity {
+                tenant: "tenant",
+                request: "request-a",
+                environment: "fresh",
+            },
+            CreateIdentity {
+                tenant: "tenant",
+                request: "request-b",
+                environment: "malformed",
+            },
+            CreateIdentity {
+                tenant: "tenant",
+                request: "request-c",
+                environment: "other",
+            },
+            CreateIdentity {
+                tenant: "tenant",
+                request: "wrong-type",
+                environment: "absent",
+            },
+        ];
+        let mut command = redis::cmd("HSET");
+        command
+            .arg(session.receipt_key("tenant", "wrong-type").unwrap())
+            .arg("field")
+            .arg("value");
+        store.query::<u64>(command).await.unwrap();
+        let commandstats = || async {
+            let mut command = redis::cmd("INFO");
+            command.arg("commandstats");
+            store.query::<String>(command).await.unwrap()
+        };
+        fn exec_calls(stats: &str) -> u64 {
+            stats
+                .lines()
+                .find_map(|line| line.strip_prefix("cmdstat_exec:calls="))
+                .and_then(|line| line.split(',').next())
+                .map(|calls| calls.parse().unwrap())
+                .unwrap_or(0)
+        }
+        let before = exec_calls(&commandstats().await);
+        let results = session.inspect_create_batch(&identities).await.unwrap();
+        assert_eq!(results.len(), identities.len());
+        assert!(matches!(results[0], Ok(CreateInspection::Current(None))));
+        assert!(results[1].is_err());
+        assert!(matches!(results[2], Ok(CreateInspection::Current(None))));
+        assert!(results[3].is_err());
+        assert_eq!(exec_calls(&commandstats().await) - before, 1);
+
+        // Restore the object hash before starting a new authority epoch.
+        let mut command = redis::cmd("HDEL");
+        command.arg(&store.key).arg("environment:malformed");
+        store.query::<u64>(command).await.unwrap();
+        let _replacement = store.begin(1).await.unwrap();
+        assert!(matches!(
+            session.inspect_create_batch(&identities).await,
+            Err(Error::Conflict)
+        ));
     }
 }

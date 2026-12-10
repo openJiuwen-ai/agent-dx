@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
-import http.client
 import importlib.util
 import json
 import os
@@ -23,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-NODE_C_IP = "127.0.0.4"
+NODE_C_IP = "10.203.0.42"
 PAYLOAD_SIZE = 64 * 1024
 GENERATIONS = 3
 
@@ -38,10 +37,6 @@ def load_owner_helpers(repo: Path) -> Any:
     return module
 
 
-def rewrite_trusted_line(text: str, trusted: str) -> str:
-    return "\n".join(trusted if line.startswith("trusted_node_certs =") else line for line in text.splitlines()) + "\n"
-
-
 def read_with_oracle(path: Path, expected_sha: str) -> subprocess.CompletedProcess[str]:
     code = (
         "import hashlib, sys\nd = open(sys.argv[1], 'rb').read()\nif not "
@@ -50,7 +45,11 @@ def read_with_oracle(path: Path, expected_sha: str) -> subprocess.CompletedProce
         "AssertionError('hashlib.sha256(d).hexdigest() == sys.argv[2]')\n"
     )
     return subprocess.run(
-        ["python3", "-c", code, str(path), expected_sha], capture_output=True, text=True, timeout=30, check=False
+        [sys.executable, "-c", code, str(path), expected_sha],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
 
 
@@ -69,8 +68,12 @@ class DfsCoreRun:
                     return
                 log = open(self.root / f"node-c-{len(self.receipts)}.log", "ab")
                 self.logs.append(log)
+                command = self.network.wrap(
+                    "node-c",
+                    [self.binary_dir / "afs-node", "--config", self.root / "etc/node-c.toml"],
+                )
                 proc = subprocess.Popen(
-                    [str(self.binary_dir / "afs-node"), "--config", str(self.root / "etc/node-c.toml")],
+                    command,
                     stdout=log,
                     stderr=log,
                     start_new_session=True,
@@ -82,13 +85,8 @@ class DfsCoreRun:
                     if proc.poll() is not None:
                         raise AssertionError(("node-c early exit", proc.returncode))
                     try:
-                        conn = http.client.HTTPConnection(NODE_C_IP, owner.NODE_REST, timeout=1)
-                        conn.request("GET", "/health")
-                        response = conn.getresponse()
-                        ready, last = owner.health_ready(
-                            response.status, response.read().decode("utf-8", errors="replace")
-                        )
-                        conn.close()
+                        status, body = self.network.http("node-c", owner.NODE_REST, "/health", timeout=1)
+                        ready, last = owner.health_ready(status, body)
                         if ready:
                             self.check("node-c healthy", True, {"pid": proc.pid, "health": last})
                             return
@@ -100,13 +98,10 @@ class DfsCoreRun:
         return Run(repo.resolve(), binary_dir.resolve(), work_root.resolve(), False)
 
     def prepare(self) -> None:
-        owner = self.owner
         run = self.run
         run.preflight()
         run.check("/dev/fuse available", Path("/dev/fuse").exists())
-        for port in [owner.NODE_GRPC, owner.NODE_REST]:
-            with owner.socket.socket() as sock:
-                sock.bind((NODE_C_IP, port))
+        run.network.add("node-c", NODE_C_IP)
         run.write_identity()
         run.generate_tls()
         self._generate_node_c_tls()
@@ -132,7 +127,7 @@ class DfsCoreRun:
             check_name="generate node-c csr",
         )
         (tls / "node-c.ext").write_text(
-            f"subjectAltName=DNS:afs-meta,DNS:node-c,IP:{NODE_C_IP}\nextendedKeyUsage=serverAuth,clientAuth\n",
+            f"subjectAltName=IP:{NODE_C_IP}\nextendedKeyUsage=serverAuth,clientAuth\n",
             encoding="utf-8",
         )
         run.command(
@@ -166,13 +161,12 @@ class DfsCoreRun:
         )
 
     def _rewrite_configs(self) -> None:
-        owner = self.owner
         run = self.run
-        tls = run.root / "tls"
+        cluster_ips = [self.owner.META_IP, self.owner.NODE_A_IP, self.owner.NODE_B_IP, NODE_C_IP]
         for name in ["meta", "node-a", "node-b"]:
             cfg = run.root / "etc" / f"{name}.toml"
             text = cfg.read_text(encoding="utf-8")
-            text = text.replace("trusted_node_certs = {", f'trusted_node_certs = {{ node-c = "{tls / "node-c.pem"}",')
+            text = self.owner.replace_cluster_nodes(text, cluster_ips)
             if name != "meta":
                 text = text.replace('fs = "ownerfs"', 'fs = "dfs"')
                 text = "\n".join(line for line in text.splitlines() if not line.startswith("ownerfs_mount =")) + "\n"
@@ -180,9 +174,14 @@ class DfsCoreRun:
                 text += f'dfs_mount = "{run.root / name / "mount/dfs"}"\n'
             cfg.write_text(text, encoding="utf-8")
         node_b = (run.root / "etc/node-b.toml").read_text(encoding="utf-8")
-        trusted = next(line for line in node_b.splitlines() if line.startswith("trusted_node_certs ="))
-        node_c = node_b.replace("node-b", "node-c").replace(owner.NODE_B_IP, NODE_C_IP)
-        node_c = rewrite_trusted_line(node_c, trusted)
+        node_c_lines = []
+        for line in node_b.splitlines():
+            if line.startswith("id ="):
+                line = f'id = "{self.owner.node_id_for_ip(NODE_C_IP)}"'
+            elif not line.startswith("cluster_nodes ="):
+                line = line.replace("node-b", "node-c").replace(self.owner.NODE_B_IP, NODE_C_IP)
+            node_c_lines.append(line)
+        node_c = "\n".join(node_c_lines) + "\n"
         for rel in ["state", "run", "mount/dfs"]:
             (run.root / "node-c" / rel).mkdir(parents=True, exist_ok=True)
         (run.root / "etc/node-c.toml").write_text(node_c, encoding="utf-8")
@@ -195,7 +194,6 @@ class DfsCoreRun:
 
     def run_scenario(self) -> None:
         run = self.run
-        owner = self.owner
         try:
             for name in ["meta", "node-a", "node-b", "node-c"]:
                 run.start(name)
@@ -240,6 +238,9 @@ class DfsCoreRun:
             finally:
                 os.close(descriptor)
             for root in roots[1:]:
+                deadline = time.monotonic() + 5
+                while (root / writer.name).exists() and time.monotonic() < deadline:
+                    time.sleep(0.1)
                 run.check(f"remote deletion visible {root}", not (root / writer.name).exists())
             for name in ["node-c", "node-b", "node-a", "meta"]:
                 run.stop(name)
@@ -278,6 +279,7 @@ class DfsCoreRun:
                 run.stop("meta")
             for log in run.logs:
                 log.close()
+            run.network.cleanup()
 
 
 def parse_args() -> argparse.Namespace:
@@ -294,8 +296,11 @@ def main() -> int:
     args = parse_args()
     owner = load_owner_helpers(args.repo.resolve())
     run = DfsCoreRun(owner, args.repo, args.binary_dir, args.work_root)
-    run.prepare()
-    run.run_scenario()
+    try:
+        run.prepare()
+        run.run_scenario()
+    finally:
+        run.run.network.cleanup()
     print(run.run.root / "result.json")
     return 0
 

@@ -216,15 +216,19 @@ fn retry_preparation_error(error: &Error) -> bool {
 
 impl CoordinatorRpc {
     async fn preparation_session(&self) -> Result<Session> {
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
+        let state = self.0.recovered_state().await?;
         state.healthy()?;
         Ok(state.session.clone())
     }
 
     #[allow(clippy::result_large_err)] // Preserve tonic Status at the RPC authentication boundary.
     fn preparation_caller<T>(&self, request: &Request<T>) -> std::result::Result<(), Status> {
-        if self.0.peers.authenticate(request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server identity required"));
         }
         Ok(())
@@ -1070,7 +1074,7 @@ impl SnapshotPreparationService for CoordinatorRpc {
                 .collect();
             {
                 let state = self.0.state.lock().await;
-                if state.environments.values().any(|stored| {
+                if state.lifecycle.environments.values().any(|stored| {
                     stored
                         .spec
                         .snapshot_id
@@ -1382,6 +1386,7 @@ mod tests {
                     backend_id: "test-backend".into(),
                     dynamic_nodes: true,
                     node_roots: Default::default(),
+                    base_path: None,
                     tenant_paths: [("tenant".into(), "test/workspaces".into())].into(),
                 },
             )]

@@ -27,11 +27,11 @@ AFS 使用自有 TOML 的 `trace_enabled`、`trace_endpoint`、`trace_sample_rat
 Meta 后端（`meta_store`）：
 
 1. `memory`：测试专用，重启不保留状态；
-2. `local-file`：默认与可靠性基线，中心节点可正常重启恢复；
+2. `local-file`：可靠性基线，需显式选择，中心节点可正常重启恢复；
 3. `redis`／`etcd`：只把操作日志与 checkpoint 存在外部服务里，Meta 仍是单进程，不提供高可用或多 Meta；
    持久性与性能边界见[Meta 操作日志的 Redis／etcd 后端](#meta-操作日志的-redisetcd-后端)。
 
-当前默认使用 `local-file`。发布包内 `etc/examples/afs/meta.toml` 已显式设置 `meta_store = "local-file"`，并把 Meta 状态放在 `/opt/adx/data/afs/meta`，固定可恢复路径身份。使用 `memory` 时，验收报告必须明确“Meta 重启后不保留状态”。
+当前默认使用 `etcd`，必须配置 `meta_etcd_endpoints`。需要 `local-file` 时显式设置 `meta_store = "local-file"`，此时 Meta 状态放在 `/opt/adx/data/afs/meta`，固定可恢复路径身份。发布包内 `etc/examples/afs/meta.toml` 的单机示例显式使用 `meta_store = "local-file"`，etcd endpoint 以注释形式给出。使用 `memory` 时，验收报告必须明确“Meta 重启后不保留状态”。
 
 ### Meta 操作日志与数据目录
 
@@ -158,33 +158,41 @@ LocalLog锁绑定创建进程，不能把fork继承的对象当成新写者；�
 旧快照后端（整份快照单 key 的 etcd／Redis 适配）已移除；当前 redis／etcd 后端是操作日志后端，格式不同，不导入旧数据；不保留双写、旧格式导入或兼容feature。
 这些改动不表示已有 FUSE、物理掉电或性能验收自动适用于新格式。
 
-单机试用前先准备配置、数据、运行时、挂载目录和本机临时证书：
+单机试用前先准备配置、数据、运行时、挂载目录和本机临时证书。发布包提供
+`meta.toml`/`node.toml` 加密 mTLS 示例和 `meta-plain.toml`/`node-plain.toml`
+无证书 Plain 示例，部署时必须选择其中一种：
 
 ```sh
 sudo install -d -m 0755 /opt/adx/config/afs /opt/adx/run/afs /mnt/adx/ownerfs /mnt/adx/dfs
 sudo install -d -m 0700 /opt/adx/data/afs/meta /opt/adx/data/afs/node-a
 sudo cp /opt/adx/current/etc/examples/afs/meta.toml /opt/adx/config/afs/meta.toml
 sudo cp /opt/adx/current/etc/examples/afs/node.toml /opt/adx/config/afs/node.toml
-sudo /opt/adx/current/etc/examples/afs/prepare-local-tls.sh
 sudo cp /opt/adx/current/etc/examples/afs/deployment-ownerfs-local.yaml \
   /opt/adx/config/deployment.yaml
 sudo adxctl validate
 ```
 
-证书脚本只创建 30 天有效的本机隔离试用 CA、Meta 和 `node-a` 身份，并在已有
-任一目标文件时拒绝覆盖；它不分发固定私钥，也不适用于生产或多主机扩容。生产部署
-必须由自己的 CA 为每个 Node 签发独立身份，并在 Meta 和 peer 的
-`trusted_node_certs` 中把证书精确映射到该 Node ID。不要复制 Node 私钥到其他主机。
-证书绑定表不能替代 TLS 配置；启用 OwnerFs 或 DFS 权威的 Meta 缺少 mTLS 时，
-必须在监听端口和打开持久后端前拒绝启动。
+AFS 不签发、解密或分发证书。跨节点部署必须在 Meta 与 Node 配置中提供完整
+`cluster_nodes`，节点 ID 必须等于本机 IP 按 `node-<ip>` 规则生成的值。
+`auth_mode` 默认 `mtls`。没有证书且未显式设置 `auth_mode="plain"` 时启动失败。
+Plain 必须显式选择。
+证书准备、解密、开机恢复和续签属于 enterprise 部署证书生命周期；AFS 只消费
+部署侧在启动前放到配置路径的材料。
+配置完整证书时，证书必须包含实际节点 IP 的 IP SAN。OwnerFs 或 DFS 权威的 Meta
+可以运行无证书 Plain、证书认证后 Plain 或加密 mTLS 三种模式。无认证模式依据
+实际 TCP 对端 IP 和 `cluster_nodes` 绑定 Node ID，不提供密码学身份认证、
+机密性或完整性保护。任何能够以 `cluster_nodes` 中节点 IP 作为源地址访问 AFS
+的主体，包括同机 hostNetwork 工作负载，都会获得该节点的 AFS 权限；Plain 只应
+用于节点内工作负载可信、网络源地址受控的环境。
 
-**Meta 读授权模型（M0，单一信任域）**：一个 AFS 集群就是一个信任域，任何受信 Node
-（证书能映射到 `trusted_node_certs` 中某个 Node）都可以读全部 DFS 元数据。
-Meta 的每个 gRPC 都要求这样的证书：写类与授权类 RPC 还校验请求中声明的
-caller／holder／owner 等于证书对应的 Node；DFS 读 RPC（`Lookup`、`ReadDir`、`ReadLink`、
-`GetInode`、`GetFileVersion`、`GetXattr`、`ListXattr`）以及 `Ping`、`LookupNode` 只校验证书
-属于受信 Node，不绑定请求里的调用者或会话，也不按 namespace 授权。同一 CA 签发但不在
-该表中的证书会收到 permission denied（单测 `meta_read_authz`）。`GetXattr`／`ListXattr`
+**Meta 读授权模型（M0，单一信任域）**：一个 AFS 集群就是一个信任域，任何
+`cluster_nodes` 中的 Node 都可以读全部 DFS 元数据。证书模式还要求实际 TCP 对端 IP
+同时出现在证书 IP SAN 中。
+Meta 的每个 gRPC 都要求已认证的 Node 身份：写类与授权类 RPC 还校验请求中声明的
+caller／holder／owner 等于连接上下文中的 Node；DFS 读 RPC（`Lookup`、`ReadDir`、`ReadLink`、
+`GetInode`、`GetFileVersion`、`GetXattr`、`ListXattr`）以及 `Ping`、`LookupNode` 只校验
+Node 身份，不绑定请求里的调用者或会话，也不按 namespace 授权。证书模式中同一 CA 签发但不在
+`cluster_nodes` 中的节点会收到 permission denied（单测 `meta_read_authz`）。`GetXattr`／`ListXattr`
 按请求中的 uid／gid 做 POSIX 权限判断，这些值由调用 Node 自报，Meta 不能验证，节点内用户身份
 由 Node 负责。多租户（按 Node／会话或 namespace 授权）不在当前范围，引入前必须另行设计。
 
@@ -192,18 +200,31 @@ Meta 与 Node 的 REST 端口（`rest_listen`，默认 `127.0.0.1:7401`／`127.0
 明文 HTTP、无鉴权，暴露健康、指标、Store 统计、root 位置与 chunk 副本状态等只读信息。
 **只应监听回环地址**；确需从其他主机访问时，须在前面放置有鉴权的代理，不能直接监听公网或集群网段。
 
-组件间持续传输加密统一由顶层 `tls_encryption_enabled` 控制，Node／Meta默认均为
-false；可在TOML或CLI（`--tls-encryption-enabled true|false`）覆盖。false仍需要
-原CA、证书、私钥、服务端名称及受信节点映射：连接先完成双向证书认证，再按AFS1
-协议切换明文；true持续使用标准TLS。读、写、副本、Meta、控制和内部诊断使用同一
-公共策略；UDS、RDMA及原REST入口不因该开关新增TLS。
+组件间 TCP/gRPC 支持三种模式。`auth_mode="plain"` 禁止证书字段并要求
+`tls_encryption_enabled=false`，连接为 Plain，Node ID 来自实际 TCP 对端 IP。
+`auth_mode="mtls"` 要求完整证书；省略 `tls_encryption_enabled` 时默认持续加密，
+显式 `false` 时才选择 mTLS 认证后 Plain。客户端在三种模式下都拒绝
+`cluster_nodes` 之外的目标地址。
 
-关闭加密后，后续正文、请求头和Meta／控制消息不受链路保密及密码学防篡改保护。
+| `auth_mode` | `tls_encryption_enabled` | 证书配置 | 最终传输 |
+| --- | --- | --- | --- |
+| `"mtls"` 或省略 | 省略 | 三项完整 | 全程加密 mTLS，安全默认 |
+| `"mtls"` | `true` | 三项完整 | 全程加密 mTLS |
+| `"mtls"` | `false` | 三项完整 | mTLS 认证后 Plain，必须显式选择 |
+| `"mtls"` | 任意 | 缺失或不完整 | 启动失败 |
+| `"plain"` | 省略或 `false` | 必须为空 | 无证书 Plain |
+| `"plain"` | `true` | 任意 | 启动失败 |
+
+读、写、副本、Meta、控制和内部诊断使用同一公共策略；UDS、RDMA及原REST入口
+不因该开关新增TLS。
+
+证书模式关闭加密后，后续正文、请求头和Meta／控制消息不受链路保密及密码学防篡改保护。
 初始证书认证和CRC不能替代持续保护。受控且无主动攻击者的网络可使用默认模式，
 其他网络应统一开启加密。模式不兼容明确失败，不自动降级，修改配置后重启生效。
 
-与旧节点或grpcurl等标准TLS客户端互通时，新节点显式开启加密；旧版仍沿用原TLS
-配置，不向旧版下发它不认识的新字段。全部升级后再统一切换为false并重启。
+AFS 不支持新旧版本混跑，也不支持滚动切换认证模型。升级或更换证书模式时，必须
+停止全部 Node 和 Meta，使用同一版本的二进制、完整 `cluster_nodes` 和匹配证书后
+再启动。外部标准 TLS 客户端只连接显式开启加密的新节点。
 
 示例 Node 配置使用 mTLS `https://` endpoint、`/opt/adx/data/afs/node-a` 和
 `/opt/adx/run/afs/node-a.sock`。前台运行 `sudo adxctl run` 后，在另一终端用
@@ -258,13 +279,17 @@ Redis 7.2.5 在本机 ext4 上）：持续 `fsync` 写小文件时 `kill -9` Red
   Meta 启动时读取 etcd 的配额，低于“两份镜像 + 日志上限 + 1GiB”时打 WARN `meta.log.etcd_quota_low`（不拒绝启动）。
   后端不自行 compact，因为 compact 作用于整个 etcd，会影响共用它的其他应用；
 - 建议独占的 etcd；共用时用不同的 `meta_store_prefix`。
+- 生产部署中 AFS Meta 使用本机 mTLS 身份连接共享 etcd，因此 etcd 必须已开启 TLS 和客户端证书认证，双方 CA 可互信。已有明文 etcd 需由平台侧先完成 TLS 迁移并保留原 `data-dir` 和 `meta_store_prefix`，再把 `meta_etcd_endpoints` 配为 `https://`。AFS 不提供明文回退。
+- `meta_store_prefix` 只是 key 命名空间，不是权限边界；etcd 必须为 AFS Meta 的客户端身份仅授予该 prefix 的读写权限（不含管理员权限），共享 CA 不替代 etcd RBAC。
+- Meta 启动时会探测配置的 etcd endpoint，只使用可达地址；启动后新恢复的地址需要重启 Meta 才会重新参与。
+- `meta_etcd_endpoints` 目前使用 IPv4 地址或 DNS 名称；带方括号的 IPv6 字面量尚未支持。
 
 **性能边界**（adx-runtime 单 Node、native、4 线程，Redis／etcd 与 Meta 同机、同一块 ext4 盘、回环连接，3 轮中位数）：
 Redis 与 `local-file` 持平（create、rename、unlink、小文件写、txn fsync 为其 1.02–1.04 倍）；etcd 为其 0.84–0.88 倍
 （stat、readdir 持平）。每次追加是一次服务端请求（Redis 脚本或 etcd 事务）加服务端 fsync；跨机部署还要加一次网络往返，
 写延迟随之增加。这些数字只表示支持边界，不是性能承诺。
 
-两个后端当前都使用明文连接、不带认证配置（Redis URL 可带口令，打印配置时隐去），只应部署在受信网络中。
+Redis 使用明文连接、不带认证配置（URL 可带口令，打印配置时隐去），只应部署在受信网络中。etcd 在 Meta 配置了 mTLS 身份时以同一身份连接，endpoint 必须为 `https://`；没有配置身份时为明文 `http://`。
 
 ## 配置分类
 
@@ -282,21 +307,21 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 |---|---|---|---|---|
 | `config` | 产品差异 | 两者 | 无 | TOML 配置文件路径；不传则全部用默认值。仅 CLI |
 | `id` | 产品差异 | 两者 | Meta `meta`；Node `node` | 进程身份；1..128 个字母、数字、`_`、`-` |
-| `grpc_listen` | 产品差异 | 两者 | Meta `127.0.0.1:7400`；Node `127.0.0.1:7500` | gRPC 监听地址 |
+| `grpc_listen` | 产品差异 | 两者 | Meta `127.0.0.1:7400`；Node `127.0.0.1:7500` | gRPC 监听地址；Meta 使用具体地址时必须等于 `AFS_NODE_ID` 对应的节点身份 IP，Node 监听通配地址时必须配置 `advertise_endpoint` |
 | `rest_listen` | 产品差异 | 两者 | Meta `127.0.0.1:7401`；Node `127.0.0.1:7501` | REST 监听地址（健康、指标、诊断） |
 | `meta_endpoint` | 产品差异 | Node | 无 | Meta 的 gRPC URI；Node 启用文件系统时需要 |
-| `meta_store` | 产品差异 | Meta | `local-file` | Meta 权威存储：`local-file`、`redis`、`etcd` 或 `memory`；`memory` 属测试专用取值，见表后说明 |
+| `meta_store` | 产品差异 | Meta | `etcd` | Meta 权威存储：`local-file`、`redis`、`etcd` 或 `memory`；`memory` 属测试专用取值，见表后说明 |
 | `meta_redis_url` | 产品差异 | Meta | 无 | `redis` 后端的 Redis URL，仅且必须与 `meta_store = "redis"` 同用；打印配置时隐去 URL 中的口令 |
 | `meta_etcd_endpoints` | 产品差异 | Meta | 无 | `etcd` 后端的 endpoint 列表（CLI 逗号分隔），仅且必须与 `meta_store = "etcd"` 同用 |
 | `meta_etcd_max_request_bytes` | 产品差异 | Meta | `1572864` | 与 etcd 服务端 `--max-request-bytes` 一致；限制单次原子追加、checkpoint 分块与大记录分段，256KiB..=1GiB |
 | `meta_store_prefix` | 产品差异 | Meta | `afs/meta` | `redis`／`etcd` 后端的 key 前缀，1..=128 个可打印 ASCII，不含空格、`*?[]\\`，不以 `/` 结尾 |
-| `advertise_endpoint` | 产品差异 | Node | 无 | 对外发布的本 Node gRPC URI，必须带 scheme。开启 `tls_encryption_enabled` 时用 `https://`：对端按这个地址拨号，而 scheme 决定是否真的握手；未设时由 `grpc_listen` 推导，监听 `0.0.0.0` 时必须显式指定 |
-| `tls_encryption_enabled` | 产品差异 | 两者 | `false` | mTLS 认证之后是否加密内部流量 |
-| `tls_ca_certificate` | 产品差异 | 两者 | 无 | 内部 mTLS 的 CA 证书路径 |
-| `tls_identity_certificate` | 产品差异 | 两者 | 无 | 本进程身份证书路径 |
-| `tls_identity_private_key` | 产品差异 | 两者 | 无 | 本进程身份私钥路径 |
-| `tls_server_name` | 产品差异 | 两者 | 无 | 校验对端证书用的服务名 |
-| `trusted_node_certs` | 产品差异 | 两者 | `{}` | Node ID 到证书的绑定表。仅 TOML |
+| `advertise_endpoint` | 产品差异 | Node | 无 | 对外发布的本 Node gRPC URI；未配置时从具体 `grpc_listen` 推导并在 `--print-config` 与注册前校验。无证书 Plain 使用 `http://`，加密 mTLS 使用 `https://` |
+| `auth_mode` | 产品差异 | 两者 | `mtls` | `plain` 必须显式选择并禁止证书字段；`mtls` 要求完整证书 |
+| `tls_encryption_enabled` | 产品差异 | 两者 | 条件默认：mTLS `true`，Plain `false` | 证书认证之后是否持续加密内部流量；mTLS 省略时为 `true`，认证后 Plain 必须显式 `false` |
+| `tls_ca_certificate` | 产品差异 | 两者 | 无 | 证书模式下统一 Root CA 路径；无证书 Plain 不配置 |
+| `tls_identity_certificate` | 产品差异 | 两者 | 无 | 证书模式下的本进程证书链路径；无证书 Plain 不配置 |
+| `tls_identity_private_key` | 产品差异 | 两者 | 无 | 证书模式下的本进程私钥路径；无证书 Plain 不配置 |
+| `cluster_nodes` | 产品差异 | 两者 | 无 | 运行时必须非空的非回环节点 IPv4 列表；三种模式均按实际 TCP 对端 IP 绑定 Node ID |
 | `fs` | 产品差异 | 两者 | 全部已编译后端 | `ownerfs`、`dfs` 或 `all`；`--print-config` 把它展开成 `ownerfs`、`dfs` 两个布尔值 |
 | `data_mode` | 产品差异 | Node | `grpc` | Node 间正文通道，取值 `grpc`、`rdma`、`hixl`、`auto`。显式设备模式要求对应的编译 feature |
 | `rdma_device` | 产品差异 | Node | 无 | RDMA 设备名；OwnerFs 的 `rdma` 模式必填 |
@@ -384,7 +409,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `ownerfs_workspace_bind` | 测试专用 | Node | 无 | workspace 名，只校验不读取。仅 TOML |
 | `peer_endpoint` | 诊断 | Node | 无 | REST `diagnose` 探测的对端，数据面不读；不在 `--help` 中显示，设置时打 WARN |
 | `dfs_read_diagnostics_enabled` | 诊断 | Node | `false` | [原生读粗粒度诊断](#原生读粗粒度诊断)开关；不在 `--help` 中显示，启用时打 WARN |
-| `print_config` | 诊断 | 两者 | `false` | 打印合并后的配置并退出，不创建监听或挂载。CLI 写作 `--print-config`，仅 CLI |
+| `print_config` | 诊断 | 两者 | `false` | 打印合并后的配置并退出，不创建监听或挂载。mTLS 模式还会执行与启动相同的证书链、EKU、私钥匹配和本机 IP SAN 校验。CLI 写作 `--print-config`，仅 CLI |
 <!-- afs-config-table:end -->
 
 **启动时的 WARN**。下列选项启用时，进程在日志初始化后为每个选项打一条 `config.test_only_option_enabled`，字段 `option` 是选项名，`category` 是 `test-only` 或 `diagnostic`；`--print-config` 不打：
@@ -423,7 +448,7 @@ OwnerFs workspace bind 的 3 个键目前没有启动 WARN。
 | Meta 被 fence（另一个 Meta 打开了同一份日志）或日志写结果未知 | Meta 失败关闭但进程不退出：在途请求得到 `META_LOG_FENCED`（应用 `EBUSY`），之后的请求得到 `IO_UNAVAILABLE`（应用 `EHOSTUNREACH`），`/health` 返回 503；追加失败时 `afs_meta_wal_failures_total` 加一。没有单独的日志事件 | 确认只有一个 Meta 应该运行，**重启它**；它服务的 Node 按上一行退出后重启 | `afs/src/meta/store/engine.rs`（`ensure_available`、`group_failure`）；`afs/src/error.rs` |
 | `local-file` Meta 目录 | 文件锁（`flock`）是写者互斥手段，term 只是兜底 | **目录必须在本机独占盘上**：不放 NFS 等网络文件系统，不让两台主机挂同一块盘或同一目录，运行中不删 `LOCK`。锁失效会丢失已确认的写，见上文"local-file 的写者互斥合同" | `afs/src/meta/store/local_log.rs` |
 | `redis` 后端 | Meta 启动时检查 `appendonly yes`、`appendfsync always`、`no-appendfsync-on-rewrite no`、`maxmemory-policy noeviction`，不满足拒绝启动 | 单实例 Redis 按上述配置；连接无 TLS 与认证，只部署在受信网络 | 见上文"Meta 操作日志的 Redis／etcd 后端" |
-| `etcd` 后端 | 配额低于"两份镜像 + 日志上限 + 1GiB"时 WARN `meta.log.etcd_quota_low`（读不到配额时 `meta.log.etcd_quota_unknown`），不拒绝启动；后端不自行 compact | `--quota-backend-bytes` 建议 8GiB，开启 `--auto-compaction-*`；`meta_etcd_max_request_bytes` 与服务端 `--max-request-bytes` 一致；连接无 TLS 与认证 | 同上 |
+| `etcd` 后端 | 配额低于"两份镜像 + 日志上限 + 1GiB"时 WARN `meta.log.etcd_quota_low`（读不到配额时 `meta.log.etcd_quota_unknown`），不拒绝启动；后端不自行 compact | `--quota-backend-bytes` 建议 8GiB，开启 `--auto-compaction-*`；`meta_etcd_max_request_bytes` 与服务端 `--max-request-bytes` 一致；配置了 mTLS 身份时 Meta 以同一身份连接 etcd，endpoint 必须为 `https://`；未配置身份时 endpoint 必须为 `http://`，只部署在受信网络 | 同上 |
 | GC 停滞 | 删除后空间不回收 | 告警 `afs_meta_dfs_gc_generation_age_seconds` 持续增长（一代一直不结束）与 `afs_meta_dfs_gc_stalled_seconds`（有死 key 却没有进展，越过 60 秒打 `dfs.gc_stalled`）；见[架构文档的观测一节](../architecture/afs.md#观测) | `afs/src/meta/dfs/gc/metrics.rs` |
 
 ### 协议与格式不兼容时的停机替换
@@ -432,6 +457,8 @@ AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集�
 
 - **集群线协议**：Node 注册带 `protocol_version`（当前 13，`afs_protocol::CLUSTER_PROTOCOL_VERSION`），Meta 严格比较，不符（含旧 Node 缺省的 0）返回 `META_NODE_PROTOCOL_VERSION`，Node 直接启动失败；Node 之间的通道不握手，依赖经 Meta 准入的同版本部署。
 - **持久格式**：Meta 数据目录（`CURRENT`、WAL 信封、记录决策、状态 image 等）、Redis／etcd key 布局、Node catalog、外部对象 key 前缀，版本不符一律 `STORAGE_FORMAT_INCOMPATIBLE`，不迁移、不自动删除（[规则](../architecture/afs.md#持久格式与协议版本规则)）。
+
+从默认值为 `local-file` 的旧版本升级时，如果部署没有显式写 `meta_store`，新版本会按默认选择 `etcd`，并在缺少 `meta_etcd_endpoints` 时拒绝启动。继续使用本地文件的部署必须在升级前显式设置 `meta_store = "local-file"`；改用 etcd 的部署需要提供 endpoint，并按下面的步骤新建元数据，旧的本地日志不会自动迁移。
 
 步骤：
 
@@ -562,7 +589,7 @@ credentials_file = "/opt/adx/config/afs/s3-credentials.json"
 权限、数据同步落盘及数据库持久配置由管理员在服务端保证；HTTP 成功本身
 不能证明物理持久性。产品包不部署或打包 SeaweedFS、PostgreSQL 或 JuiceFS。
 
-Meta 的 `meta_store` 是独立配置：默认 `local-file`，也可选择 `redis`、`etcd` 或易失的 `memory`。
+Meta 的 `meta_store` 是独立配置：默认 `etcd`，需要 `meta_etcd_endpoints`；也可显式选择 `local-file`、`redis` 或易失的 `memory`。
 本接入不增加 PostgreSQL Meta。旧的 `etcd_endpoint`／`redis_endpoint` 字段已退役，不再接受；旧数据需保留原二进制与原目录。
 对象 key 身份不允许变更后重新使用同一 Meta 数据目录；配置错误及 GET/PUT
 错误向调用方传播。正常停机仍需先排空工作负载和 FUSE 引用。
@@ -1020,7 +1047,7 @@ resource_exhausted，停止后不允许等待结果生成新的响应。RPC许�
 
 ## Meta 操作日志有限策略
 
-`meta_store` 默认 `local-file`；`memory` 仅用于可丢弃状态；`redis`／`etcd` 见上文专节。
+`meta_store` 默认 `etcd`，未配置 `meta_etcd_endpoints` 时 Meta 启动失败；`local-file` 需显式选择；`memory` 仅用于可丢弃状态；`redis`／`etcd` 见上文专节。
 旧字段 `etcd_endpoint`、`redis_endpoint` 不再接受，不静默回退。新二进制只打开新格式的
 `data_dir/meta-store`；旧快照目录不自动导入。回滚使用原二进制和匹配的原目录，
 不得让旧二进制打开新操作日志目录，也不得覆盖旧数据。
@@ -1338,10 +1365,10 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 | `auto` | 符合文件策略时优先 HIXL，其后为 RDMA、gRPC | 默认 RDMA、gRPC。两端启用缓冲写且达到阈值时优先 HIXL | RDMA、gRPC |
 
 `rdma` 需要 `rdma` feature 和 `rdma_device`。`hixl` 需要 `hixl` feature、`fs = "ownerfs"`
-和显式的 `[hixl].engine_id`。HIXL 要求 mTLS，并要求在 `[hixl].trusted_peers` 中列出
-允许使用同一注册内存池的节点 ID。每个 ID 都须出现在 `trusted_node_certs`。两端分别配置对端，
+和至少一个 `[[hixl.devices]]` 条目。HIXL 要求加密 mTLS，并要求在 `[hixl].trusted_peers` 中列出
+允许使用同一注册内存池的节点 ID。每个 ID 都必须由 `cluster_nodes` 中的 IP 推导，两端分别配置对端。
 设备网络只向这些受信节点开放。普通 Release 只释放软件槽位占用，native 注册仍在。
-在双机验证超时隔绝、保留与槽复用前保持生产 HIXL 关闭。`auto` 仅尝试配置了设备且支持对应文件操作的候选。
+在双机验证超时隔绝、保留与槽复用前保持生产 HIXL 关闭。`auto` 在设备列表为空时不启用 HIXL；列表非空时，也只在 HIXL 支持对应文件操作时尝试。
 本地或对端明确报告不支持时可以选择下一候选。鉴权、协议、校验失败、临时资源不足和提交结果未知
 返回错误。显式 HIXL 的 OPEN 不携带 gRPC 文件正文。`auto` 回落到普通 gRPC 且本机没有 HIXL 适配器时，
 保留 gRPC 的只读 OPEN 预取。配置了 HIXL 适配器时，仅在启用 `ownerfs_snapshot_reads` 且 gRPC 是
@@ -1389,6 +1416,8 @@ native 清理和 C/C++ 退出处理器，阻塞耗尽预算时以 `124` 退出�
 
 两种 HCCS 模式均要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。两端须匹配链路、内存模式、中转池开关，以及启用中转池时的 `buffer_pool_count` 和 `buffer_pool_size_mib`。启动后用 Node 健康状态核对实际窗口内存模式。
 
+RoCE 直传启动出现 `roce:device Initialize failed` 时，先保留 SDK 状态码和 CANN 日志，再核对配套的 CS 设备内核及其交付方式。`roce:device Connect failed` 时核对对端 NPU 链路和设备地址族；`engine_ip` 是主机地址，不证明设备使用 IPv6。这些提示不是对 SDK 错误原因的判定，不适用于中转池或 FabricMem。
+
 FabricMem 的最低条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。HDK 25.5.x 不支持外部 Host 分配所需的 `aclrtMemRetainAllocationHandle`，必须由 ADXL 的 `MallocMem` / `FreeMem` 管理 Host Fabric 内存；缺少这对接口时，该版本无法使用 FabricMem。HDK 26.0 起可继续使用 ADXL，也支持将直接 ACL VMM 分配的 Host 内存交给 HIXL 注册。AFS 优先使用 ADXL，仅在缺少分配接口时探测外部 VMM 能力。A3 双机已在 CANN 9.2.0、HDK 25.5.1 下验证 ADXL 分配、`MEM_HOST` 注册及非零窗口偏移读写；该组合强制直接 VMM 时在地址范围查询阶段返回不支持。HDK 26.0 的直接 VMM 路径待双机验证。参见[上游 FabricMem 说明](https://gitcode.com/cann/hixl/blob/60dbe9d1d7d9a7eef04bc3dbf84edbad2188230a/docs/zh/FabricMem.md)。见 [验收说明](../testing/afs.md#ownerfs-正文选择与-hixl-契约)。
 
 以下 SDK 参数只在 `fabric_mem = true` 时可设置，省略时沿用实际加载库的默认值。表中区分上游源码能识别的参数和已实测的发行包：A3 双机记录使用 CANN 9.2.0、HDK 25.5.1；没有据此认定较早发行包已通过同样的实测。
@@ -1405,7 +1434,18 @@ FabricMem 的最低条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。HDK 25.5.x 不支�
 
 OwnerFs HIXL v1 要求双方显式提供 `memory_kind`；不要混部未上线的旧协议原型。切换前先排空并停止双方 Node，再同步更新配置和进程环境后重启。回退 Fabric 时按同样顺序操作，恢复原 RoCE 配置，或将两端恢复为 `transport = "hccs"`、`buffer_pool = true`、`fabric_mem = false`，并移除所有显式的 `fabric_mem_*` 调优字段。如同时回退二进制，恢复与该版本配套的模块及配置（旧版本使用 `export_slots`）。
 
-启用中转池时，只设置 `buffer_pool = true` 即可使用默认规格。`buffer_pool_count` 是每个设备池的块数，`buffer_pool_size_mib` 是每块的 MiB 数。每条 lane 有两个池，默认 `4 × 8 MiB × 2 = 64 MiB` HBM；Host 收发槽另算。
+[A3 双卡 FabricMem 远端读模板](../../build/config/examples/afs/node-a3-fabricmem-read.toml)是可选的完整 Node 配置，
+适用于同一 super-pod 内的 A3 双卡 OwnerFs 节点。模板使用 `fs = "ownerfs"`、`data_mode = "hixl"`、
+HCCS（`transport = "hccs"`）和 `fabric_mem = true`，关闭中转池（`buffer_pool = false`）。
+每条 lane 对同一 Home 复用一条控制会话；模板关闭远端缓冲写（`ownerfs_buffered_writes = false`）。
+每个 Reader 到同一 Home 的所有 lane 共用 8 个在途读窗口名额（`ownerfs_sessions_per_home = 8`），
+默认最多同时预热两条 lane。这里的只读仅指该远端 HIXL 数据路径，不表示整个文件系统只读。
+
+模板以 `node-192-0-2-10` 为例，Node 和 Meta 的示例地址分别为 `192.0.2.10` 和 `192.0.2.20`，ACL 可见设备号为 `0`、`1`。
+两端及 Meta 使用一致的 `cluster_nodes` 成员列表。各 Node 按本机 IP 设置身份、发布地址和证书，并在 `[hixl].trusted_peers` 中填写由对端 IP 推导的节点 ID。
+模板中的 `tls_encryption_enabled = true` 需与 Meta 和另一端一致。已有部署按需合并 `fs`、`data_mode` 和 `[hixl]`，保留现场身份、地址和一致的 TLS 策略。
+
+启用中转池时，只设置 `buffer_pool = true` 即可使用默认规格。`buffer_pool_count` 是每个设备池的块数，`buffer_pool_size_mib` 是每块的 MiB 数。每条 lane 有两个池，默认 `4 × 8 MiB × 2 = 64 MiB` HBM。每池块数和每块 MiB 数均为 1..=64，两池合计每条 lane 不超过 512 MiB；Host 收发槽另算。
 
 RoCE 启用中转池时，在两端启动 Node 前都设置以下环境变量，显式选择 RoCE 链路：
 
@@ -1417,15 +1457,15 @@ export HCCL_INTER_HCCS_DISABLE=TRUE
 
 HCCS 中转池要求 `HCCL_INTER_HCCS_DISABLE` 未设置或为 `FALSE`，且 `HCCL_INTRA_ROCE_ENABLE` 未设置或为 `0`。使用服务管理器启动 Node 时，将变量设置在服务进程环境中。
 
-以下示例在已配置 mTLS 和 `trusted_node_certs` 的 Node 上设置 Auto。将 `engine_id` 替换为本 Node
-可达地址。
+以下示例在已配置加密 mTLS 和 `cluster_nodes`的 Node 上设置双卡 Auto。将 `advertise_endpoint` 的示例 IP 换成对端可达的本机 IP；若 gRPC 和 HIXL 使用不同网络，可另设 `[hixl].engine_ip`。
+单卡部署只保留一个设备条目；共用参数写在 `[hixl]` 下、首个 `[[hixl.devices]]` 之前。
 
 ```toml
 data_mode = "auto"
+advertise_endpoint = "https://192.0.2.10:7500"
 
 [hixl]
-engine_id = "192.0.2.10:7920"
-trusted_peers = ["node-b"] # 已登记证书的对端 ID
+trusted_peers = ["node-10-0-0-12"] # 由 cluster_nodes 推导的对端 ID
 transport = "roce"
 buffer_pool = false
 window_bytes = 4194304
@@ -1439,20 +1479,30 @@ ownerfs_min_write_bytes = 524288
 ownerfs_sessions_per_home = 8
 ownerfs_batch_read = true
 ownerfs_batch_max_file_bytes = 4194304
+
+[[hixl.devices]]
+device_id = 0
+
+[[hixl.devices]]
+device_id = 1
 ```
 
+上例的引擎地址为 `192.0.2.10:20000` 和 `192.0.2.10:20001`，SDK 设备监听端口分别为 `30000` 和 `30001`。
+
 - `ownerfs_read_group_bytes`：单次取回的目标字节数，`window_bytes` 的整数倍，默认 32 MiB（八个
-  4 MiB 窗口）。配置和 Home Prepare 统一接受最多 128 MiB。实际容量取
-  `min(两端 window_bytes) × min(本地 receive_slots, 对端 export_slots_per_session, 64)`。
+  4 MiB 窗口）。配置和 Home Prepare 统一接受最多 128 MiB，每次最多 64 个描述符。实际取回还受
+  两端较小的 `window_bytes`、本地接收槽和所选对端 lane 的协商导出槽容量约束。
   每个打开最多占用 `组 × ownerfs_read_group_max_inflight` 的在途窗口，默认 1 GiB 预算支持约
   16 个并发打开；并发更多时按需调大预算或缩小组。
 - `receive_slots`（1..=4096，默认 256）和 `export_slots_per_session`（默认 32，每 lane 乘以会话数后为 1..=4096）是每条 lane 的接收槽数和每会话导出槽数；不再使用 `export_slots` 配置键。各模式共用默认值。每条 lane 的逻辑窗口容量为
   `window_bytes × (receive_slots + export_slots_per_session × ownerfs_sessions_per_home)`，默认 2 GiB。启动前检查全部 lane 的窗口总量：`node_host_pool_budget_bytes` 默认为 16 GiB，正好容纳 8 条默认 lane；更多 lane 需显式提高预算或缩小槽池。只有启用 Buffer Pool 才使用 HBM 中转池，沿用每条 lane 的 512 MiB 上限；HBM 和 OwnerFs 预读缓存均不计入节点 Host 窗口预算。普通 RoCE 直传的接收槽与导出槽合计不超过 4000 个；内存有限时显式调低容量并核对读组大小。
+  各 lane 的池相互独立，同一 lane 上的多个 Home 和会话共享槽位。
 - `ownerfs_snapshot_reads` 默认关闭。只有数据在打开期间保持不可变、授权持续有效的部署可开启。默认按需读，即使另一个节点更新文件，同一个 fd 也会再次从 Home 取数。窗口预读和目录批量仅在该选项开启时生效。
 - `ownerfs_buffered_writes` 默认关闭。两端确认该能力后，才启用窗口写和下一窗口复用。
 - `ownerfs_read_group_max_inflight` 为 1 或 2，默认 2。启用快照读时，2 在消费当前窗口时预取下一个。
 - `ownerfs_read_group_host_budget_bytes`：缓存窗口、在途预取和目录批量共用的进程级预算，默认
-  1 GiB。共享切片和 FUSE 回复持有的分配计费到最后一个引用释放。批量索引另受
+  1 GiB。预算必须覆盖所有配置的在途窗口，不再设固定 4 GiB 上限；此预算与 Host 槽池分开计量。
+  共享切片和 FUSE 回复持有的分配计费到最后一个引用释放。批量索引另受
   `max(4 × ownerfs_read_group_bytes, 预算 / 2)` 限制。预算不足时按需单次取回仍可服务当前请求。
 - `ownerfs_min_file_bytes`：`auto` 下打开时文件大小达到该值才选 HIXL 窗口读取，默认 1 MiB。启用快照读时，更小的文件可使用
   目录批量，普通读路径按 RDMA、gRPC 选择。
@@ -1460,20 +1510,33 @@ ownerfs_batch_max_file_bytes = 4194304
   有效范围 `0..=1048576`。在发送 `PrepareWriteHixl` 或复用已授予的写槽之前比较；达到阈值才尝试 HIXL，
   小于阈值沿用普通 RDMA/gRPC 策略。`0` 对所有非空缓冲写尝试 HIXL。默认从 512 KiB 到单次写上限 1 MiB 均符合大小条件。
   显式 `data_mode = "hixl"` 不受此写阈值限制。
-- `ownerfs_sessions_per_home`：每个访问节点到同一 Home 的控制会话数，1..=8，默认 8。每个会话同时只准入一次
-  取回；成功取回的释放由同一会话的下一次 Prepare 携带，空闲 10 ms 后才单独发送。调大会话数会增加本节点每条 lane 的导出池总容量。访问端配置的会话数不得超过 Home 任一 lane 公布的导出槽数，否则在设备建链前拒绝协商。
+- `ownerfs_sessions_per_home` 默认 `8`，限制本节点到同一 Home 跨所有 lane 的在途读窗口与缓冲写窗口总数，范围为 `1..=128`；启用 HIXL 时不得小于本地设备数。每张卡对每个 Home 复用一条控制会话；启用 `ownerfs_buffered_writes` 时，缓冲写与读共用该会话，各自持有独立票据。
+  例如，四卡设为 `32` 时，本节点到同一 Home 最多四条控制会话，共用 32 个在途窗口名额。一次 32 MiB 满组取回消耗一个窗口名额，但需要所选 lane 的本地接收池和对端导出池各提供八个 4 MiB 槽。导出池仍按上述公式配置，实际并发还受可用槽数约束。
+  Reader 获得 Home 和访问授权后在后台预建链。对同一 Home 最多同时预热两条 lane：一条建链较慢时，另一条就绪后即可服务前台。所有 lane 共用本轮截止时间；Home 明确报告不支持后不再发起新的协商，已发出的操作会收尾。预热使用现有同步 SDK 接口，无需 `ConnectAsync`。预热命中缓存不会给 Home 续期；会话复用时间以 Home 确认的协商、Prepare 或 Release 为准。前台扫描会跳过正在预热的 lane，并给其他 lane 留出时间，不会一直等待首条 lane 补发 Release。
+  Prepare 应答丢失且尚未提交 DMA 时，Reader 用原票据补发 `NotSubmitted`；对端确认释放或确认该会话已排空退役后，同一 Reader 可以继续读。原生 READ 完成状态不明，或会话过期仍有未确认的导出槽时，保留故障 lane 的资源，其他健康 lane 可继续读。隔离覆盖该设备上的所有用户；进程停机排空失败仍隔离整组。Home 明确答复不支持时，预建链与按需读取按 Home 代际共用 60 秒负缓存。
 - `session_idle_ms`：reader 复用空闲会话的期限，默认 20000，范围 1..=20000。Home 会话过期仍为 30 秒。
 - `ownerfs_batch_read`：默认 `true`，把只读打开的小文件按目录批量取回；`ownerfs_batch_max_file_bytes`
   是单文件上限（4097..=4194304，默认 4 MiB），文件不跨槽。连续翻页可复用有序文件名；Home 最多保留 8 个目录快照，每个快照的名字分配不超过 1 MiB。枚举时最多收集 4096 项；超过项数或字节预算即停止，不排序部分清单。该目录跳过批量预读，文件仍可单独读取。每页重新验证读授权，每个文件仍检查当前身份和版本。
-- 其余 HIXL runtime 设置包括 `device_id`、`engine_id`、
-  `[[hixl.additional_devices]]`（最多 15 个额外设备，含主设备共 16 个）、`window_bytes`
-  （1..=4 MiB）。中转池参数为 `buffer_pool_count` 和 `buffer_pool_size_mib`。
+- `[[hixl.devices]]`：每张卡一个条目，最多 16 项。唯一必填项是 `device_id`（ACL 可见设备号）。
+  可选的 `engine_id` 覆盖该卡的完整引擎地址（对端可达的 `IP:port`），`device_listen_port` 覆盖 SDK 设备监听端口。
+- 引擎 IP 优先使用 `[hixl].engine_ip`。未设置时，从 `advertise_endpoint` 提取字面 IP（IPv4 或方括号 IPv6，URI 可省略端口）；只有未配置
+  `advertise_endpoint` 时才从 `grpc_listen` 取 IP。关闭 HIXL 时可保留未解析的设备地址；启用 HIXL 且无法从发布地址或监听地址推导可达 IP 时，请显式配置 `engine_ip` 或该卡的 `engine_id`。
+- 未覆盖 `engine_id` 时，引擎端口为 `[hixl].engine_base_port`（默认 `20000`）加 `device_id`。
+  结果必须在 `1..=65535` 内，超出范围时拒绝配置。
+- Fabric 模式只使用引擎地址，不配置独立的 SDK 监听端口。其他模式未覆盖 `device_listen_port` 时，SDK 设备监听端口为实际引擎端口加 `10000`；若结果超过 `65535`，
+  则从实际引擎端口减 `10000`。例如，引擎端口 `60000` 对应 SDK 监听端口 `50000`。单卡和多卡
+  都使用这个规则；推导值和显式值一样参与冲突检查，端口冲突会被拒绝。
+- 中转池参数 `buffer_pool_count` 和 `buffer_pool_size_mib` 放在共用的 `[hixl]` 表中。
 
-单卡部署仍使用原有的 `device_id`，无需新增 TOML 配置，也不会自动绑核。普通 Host 槽使用下述 NUMA 策略；Fabric 优先用 ADXL；仅缺少其分配接口时，才在支持外部注册的 HDK 26.0 及以上环境中通过 ACL VMM 按 A3 物理设备选择 NUMA 和页型。普通 Host 模式下，每条 lane 在启动时把 ACL 可见设备号转换成驱动逻辑号，通过 Host 驱动的 DSMI 查询 PCI 总线、设备和功能号，优先从 sysfs 中唯一匹配的 PCI 设备读取 `numa_node`。
+普通 Host 模式不自动绑核。在此模式下，每条 lane 在启动时把 ACL 可见设备号转换成驱动逻辑号，通过 Host 驱动的 DSMI 查询 PCI 总线、设备和功能号，优先从 sysfs 中唯一匹配的 PCI 设备读取 `numa_node`。
 
 如果无法确定 PCI NUMA 节点（例如驱动未提供拓扑、PCI 地址跨域重名或 `numa_node` 未知），就在实际分配接收槽和导出槽的 owner 线程上调用 `sched_getaffinity`。只有 CPU 掩码非空，且其中所有允许 CPU 都能确认属于同一个 NUMA 节点时，才用该节点作为回退。若没有可信节点、线程已有非默认内存策略或内核拒绝设置优先策略，则沿用原策略；否则仅在 `aclrtMallocHost` 和首次触页期间使用 Linux `MPOL_PREFERRED`，随后恢复原策略。优先节点内存不足时 Linux 可从其他节点分配，因此不保证页落点。
 
 启动日志 `AFS_HIXL_NUMA` 的 `device` 是 ACL 可见设备号。`source=pci` 表示选用 PCI 节点，`source=worker_cpu` 表示选用 owner 线程允许 CPU 共同所属的节点，`source=unknown` 和 `node=-1` 表示未选出节点。独立的 `policy=preferred|inherited` 记录首个接收槽分配时是采用临时优先策略还是沿用原策略；节点来源不代表策略已应用，也不代表实际页落点。
+
+A3 Fabric 模式优先使用 ADXL。每条 lane 启动时，owner 线程在分配接收和导出两块 slab、首次清零及注册期间，尝试把 CPU 掩码暂时收窄为该线程原允许 CPU 与本卡已知 PCI NUMA 节点 CPU 的交集。无法取得所需拓扑或原掩码、交集为空、或无法设置亲和时，沿用原亲和继续初始化。临时设置成功后必须恢复原掩码；初始化中途报错也会尝试恢复，恢复失败则启动失败。此行为无需新增配置。ACL VMM 回退仍按 A3 物理设备选择 NUMA 和页型，不使用此临时绑核。
+
+Fabric 的 `AFS_HIXL_NUMA` 启动日志保留 `source=sdk-managed|acl-vmm`，新增 `cpu_affinity=local|inherited` 和 `pci_node`。`local` 表示上述阶段对 owner 线程应用了 CPU 亲和，`inherited` 表示沿用原亲和；`pci_node=-1` 表示 PCI 节点未知或使用 ACL VMM。`local` 只报告绑核结果，不测量或保证 slab 的物理页落点。
 
 Home 在窗口和目录批量 Prepare 时，使用普通缓冲定位读，按文件偏移经页缓存填充导出槽。
 reader 仍通过 HIXL 拉取导出槽中的数据并校验槽摘要。

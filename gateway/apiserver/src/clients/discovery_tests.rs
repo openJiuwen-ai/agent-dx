@@ -116,8 +116,9 @@ impl Fixture {
         tokio::time::timeout(Duration::from_secs(1), async {
             while clients
                 .environments
-                .lock()
+                .read()
                 .await
+                .unwrap()
                 .get("absent")
                 .unwrap_err()
                 .code()
@@ -140,7 +141,11 @@ impl Fixture {
     async fn expire_endpoint(&self) {
         // Force the same endpoint-cache miss as an idle request, without a real
         // sleep that would let the background watcher warm discovery first.
-        *self.clients.endpoint.lock().await = Cache::new(1);
+        self.clients
+            .endpoint
+            .with(|cache| *cache = Cache::new(1))
+            .await
+            .unwrap();
     }
 
     async fn request(&self, key: &str) -> hyper::Response<Vec<u8>> {
@@ -203,14 +208,44 @@ async fn hanging_discovery_preserves_http_503_and_never_calls_verify_key() {
     fixture.expire_endpoint().await;
     *fixture.peer.state.reply.lock().unwrap() = redis_peer::Reply::Delay(Duration::from_secs(10));
     let before = fixture.auth.calls.load(Ordering::SeqCst);
-    let started = tokio::time::Instant::now();
+    // Keep the real HTTP mapping check independent of socket and OS scheduling.
+    // The authentication deadline is checked with a controlled clock below.
     let response = fixture.request(&"a".repeat(40)).await;
     assert_eq!(response.status(), 503);
     let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
     assert_eq!(body["error"]["code"], "UNAVAILABLE");
     assert_eq!(body["error"]["retry"], "after_backoff");
     assert_eq!(fixture.auth.calls.load(Ordering::SeqCst), before);
-    assert!(started.elapsed() < Duration::from_millis(1500));
+}
+
+#[tokio::test]
+async fn hanging_discovery_exhausts_the_authentication_budget() {
+    let fixture = Fixture::new().await;
+    fixture.expire_endpoint().await;
+    *fixture.peer.state.reply.lock().unwrap() = redis_peer::Reply::Delay(Duration::from_secs(10));
+    let before = fixture.auth.calls.load(Ordering::SeqCst);
+
+    // Warm the real transports before pausing time. Poll the authentication
+    // future directly so socket delivery cannot advance the test clock.
+    tokio::time::pause();
+    let key = "a".repeat(40);
+    let authentication = fixture.clients.authenticate_fresh(&key);
+    tokio::pin!(authentication);
+    assert!(futures_util::poll!(&mut authentication).is_pending());
+    tokio::time::advance(Duration::from_millis(999)).await;
+    assert!(futures_util::poll!(&mut authentication).is_pending());
+    // Cross the one-second budget, including Tokio's millisecond timer tick.
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut authentication) else {
+        panic!("hanging discovery must exhaust the original authentication budget");
+    };
+    // Either the discovery deadline or its enclosing authentication deadline
+    // can fire first; both must retain the retryable HTTP 503 mapping.
+    assert!(matches!(
+        error.code(),
+        Code::Unavailable | Code::DeadlineExceeded
+    ));
+    assert_eq!(fixture.auth.calls.load(Ordering::SeqCst), before);
 }
 
 #[tokio::test]

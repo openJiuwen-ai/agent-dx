@@ -30,6 +30,7 @@ struct State {
     deadlines: Mutex<Vec<u64>>,
     timeout_phase: Mutex<Option<String>>,
     snapshot: Mutex<Option<pb::ReusableSnapshot>>,
+    snapshot_resource_policies: Mutex<Vec<Option<pb::ResourceOversubscription>>>,
     snapshot_calls: AtomicUsize,
     snapshot_error: AtomicUsize,
     snapshot_requests: Mutex<Vec<(String, String)>>,
@@ -118,6 +119,12 @@ macro_rules! service_impl {
 }
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
     type WatchNodesStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::NodeDirectory, Status>> + Send>>;
+    type WatchHostPathPolicyStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::HostPathPolicyFrame, Status>> + Send>>;
+    async fn watch_host_path_policy(&self, _: Request<pb::WatchHostPathPolicyRequest>) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+        // Withhold every frame: this fixture exercises create semantics, so
+        // admission stays in its unsynchronized (fail-open) state.
+        Ok(Response::new(Box::pin(futures_util::stream::pending())))
+    }
     async fn watch_nodes(&self, _: Request<pb::WatchNodesRequest>) -> Result<Response<Self::WatchNodesStream>, Status> {
         let node = self.0.entry_node.lock().unwrap().clone().ok_or_else(|| Status::unimplemented("central create fixture"))?;
         Ok(Response::new(Box::pin(futures_util::stream::once(async move {
@@ -136,7 +143,10 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
         self.0.deadlines.lock().unwrap().push(request.get_ref().create_deadline_unix_millis);
         self.0.create_calls.fetch_add(1, Ordering::SeqCst);
         let request = request.into_inner();
-        let spec = request.spec.unwrap();
+        let mut spec = request.spec.unwrap();
+        // Observe the create-only handoff; resource normalization itself is
+        // covered by Coordinator tests, not this transport fixture.
+        self.0.snapshot_resource_policies.lock().unwrap().push(spec.snapshot_oversubscription.take());
         // The coordinator validates and canonicalizes E2B Environment specs
         // through the core model before publishing them.
         let mut spec = if spec.compatibility.is_some() {
@@ -203,7 +213,7 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
             failed.resources_held = false;
             failed.failure = Some(Box::new(adx_core::RuntimeFailure {
                 reason: adx_core::RuntimeFailureReason::DeadlineExceeded,
-                message: message.clone(), exit_code: None, probe_failure: None,
+                message: message.clone(), exit_code: None, probe_failure: None, quota: None,
             }.into()));
             let id = failed.spec.as_ref().unwrap().id.clone();
             self.0.owners.lock().unwrap().get_mut(&id).unwrap().record = Some(failed);
@@ -307,7 +317,10 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
     inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
-    retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
+    remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
+    list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
 ]);
 
 #[tonic::async_trait]
@@ -420,6 +433,7 @@ service_impl!(
             assert_eq!(r.caller.unwrap().tenant_id, "tenant");
             let view = pb::SnapshotPreparationView {
                 name: r.name,
+                resources: r.resources,
                 template_id: id.clone(),
                 preparation_id: id,
                 phase: pb::SnapshotPreparationPhase::Registered as i32,
@@ -618,6 +632,9 @@ impl Fixture {
         Self::with_claim_mode(retention, local_first, None).await
     }
     async fn with_claim_mode(retention: u64, local_first: bool, persist: Option<bool>) -> Self {
+        Self::with_resources(retention, local_first, persist, Value::Null).await
+    }
+    async fn with_resources(retention: u64, local_first: bool, persist: Option<bool>, ratios: Value) -> Self {
         adx_transport::install_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -668,6 +685,9 @@ impl Fixture {
                 "env":{"ADX_ENVD_PATH":"/usr/local/bin/envd","ADX_ENVD_SHA256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","ADX_ENVD_DEFAULT_USER":"user","ADX_ENVD_DEFAULT_WORKDIR":"/workspace"}
             }
         });
+        if !ratios.is_null() {
+            config["oversubscription"] = ratios;
+        }
         if let Some(persist) = persist {
             config["persist_local_claim"] = json!(persist);
         }
@@ -838,6 +858,7 @@ service_impl!(pb::node_service_server::NodeService, {
     update_environment_control(NodeUpdateEnvironmentControlRequest) -> EnvironmentControlRecord,
     apply_node_upgrade_control(NodeUpgradeControl) -> NodeUpgradeInspection,
     inspect_node_upgrade(NodeUpgradeInspectRequest) -> NodeUpgradeInspection,
+    check_node_recovery_admission(NodeRecoveryAdmissionRequest) -> NodeRecoveryAdmissionResponse,
     wake_node_reconciliation(WakeNodeReconciliationRequest) -> WakeNodeReconciliationResponse,
     recover_environment(RecoverEnvironmentRequest) -> EnvironmentResult,
     get_session(GetNodeSessionRequest) -> GetNodeSessionResponse,

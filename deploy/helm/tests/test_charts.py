@@ -1,0 +1,559 @@
+import json
+import posixpath
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+import tomllib
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[3]
+CORE_CHART = ROOT / "deploy/helm"
+PAYLOAD_PATH = posixpath.join("/opt/adx/runtime", ("0" * 64) + ".erofs")
+
+
+def _helm(args):
+    helm = shutil.which("helm")
+    if helm is None:
+        raise FileNotFoundError("helm is required")
+    return subprocess.run(
+        [str(Path(helm).absolute()), *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _render_core(mode="standalone", extra=None, extra_json=None):
+    args = [
+        "template",
+        "adx",
+        str(CORE_CHART),
+        "--set",
+        "images.control=example.invalid/adx-control:v1",
+        "--set",
+        "images.node=example.invalid/adx-node:v1",
+        "--set",
+        f"runtime_payload_path={PAYLOAD_PATH}",
+        "--set",
+        "sfs.server=nfs.example.internal",
+        "--set",
+        f"ingress.mode={mode}",
+    ]
+    for item in extra or []:
+        args.extend(["--set", item])
+    for item in extra_json or []:
+        args.extend(["--set-json", item])
+    result = _helm(args)
+    if result.returncode != 0:
+        raise AssertionError(result.stderr or result.stdout)
+    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+
+def _by_kind_name(docs):
+    return {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+
+
+def _apiserver_configs(docs):
+    configs = []
+    for doc in docs:
+        if doc["kind"] != "ConfigMap" or "deployment.yaml" not in doc.get("data", {}):
+            continue
+        deployment = json.loads(doc["data"]["deployment.yaml"])
+        for service in deployment["services"]:
+            if service["role"] == "apiserver":
+                configs.append(service["config"])
+    return configs
+
+
+class CoreHelmChartTests(unittest.TestCase):
+    def test_coordinator_mounts_configured_ingress_peer_key(self):
+        objects = _render_core(
+            mode="disabled", extra=["secrets.ingress_der_key=run-ingress.der"]
+        )
+        coordinator = _by_kind_name(objects)[("Deployment", "coordinator")]
+        volumes = coordinator["spec"]["template"]["spec"]["volumes"]
+        credentials = next(volume for volume in volumes if volume["name"] == "credentials")
+        self.assertIn(
+            {"key": "run-ingress.der", "path": "ingress.der"}, credentials["secret"]["items"]
+        )
+
+    def test_helm_show_values_includes_workload_defaults_and_public_redis_image(self):
+        result = _helm(["show", "values", str(CORE_CHART)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        defaults = yaml.safe_load(result.stdout)
+        self.assertEqual(defaults["components"]["apiserver"]["replicas"], 1)
+        self.assertIn("cpu", defaults["components"]["apiserver"]["resources"]["requests"])
+        self.assertNotIn("tenant", defaults)
+        self.assertEqual(defaults["managed_dependencies"]["redis"]["image"], "redis:7.2.5-alpine")
+
+    def test_cluster_oversubscription_reaches_each_apiserver_mode(self):
+        for mode in ["standalone", "embedded", "disabled"]:
+            docs = _render_core(mode=mode, extra=[
+                "components.apiserver.replicas=2",
+            ], extra_json=['oversubscription={"cpu":4,"memory":2.5,"disk":8}'])
+            apis = _apiserver_configs(docs)
+            self.assertEqual(len(apis), 1)
+            self.assertEqual(apis[0]["oversubscription"],
+                             {"cpu": 4, "memory": 2.5, "disk": 8})
+        for field in ["cpu", "memory", "disk"]:
+            with self.assertRaisesRegex(AssertionError, "oversubscription"):
+                _render_core(extra_json=[f"oversubscription.{field}=0.5"])
+
+    def test_oversubscription_policy_is_opt_in(self):
+        for mode in ["standalone", "embedded", "disabled"]:
+            for override, expected in [
+                (None, None), ("null", None), ("{}", {}),
+                ('{"cpu":1,"memory":1,"disk":1}', {"cpu": 1, "memory": 1, "disk": 1}),
+            ]:
+                with self.subTest(mode=mode, override=override):
+                    docs = _render_core(mode=mode, extra_json=(
+                        [] if override is None else [f"oversubscription={override}"]))
+                    apis = _apiserver_configs(docs)
+                    self.assertEqual(len(apis), 1)
+                    api = apis[0]
+                    if expected is None:
+                        self.assertNotIn("oversubscription", api)
+                    else:
+                        self.assertEqual(api["oversubscription"], expected)
+
+    def test_partial_values_override_preserves_component_defaults(self):
+        core = _by_kind_name(_render_core(extra=["components.apiserver.replicas=2"]))
+        api = core[("Deployment", "apiserver")]["spec"]
+        self.assertEqual(api["replicas"], 2)
+        self.assertEqual(api["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"], "50m")
+
+    def test_node_only_renders_static_config_without_an_init_image(self):
+        core = _by_kind_name(_render_core(extra=[
+            "deployment_component=adx-node", "images.control=", "node.dns_address=10.0.0.53",
+        ]))
+        node = core[("StatefulSet", "adx-node")]
+        pod = node["spec"]["template"]["spec"]
+        self.assertNotIn("initContainers", pod)
+        self.assertEqual(pod["containers"][0]["image"], "example.invalid/adx-node:v1")
+        self.assertIn({"name": "POD_UID", "valueFrom": {
+            "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"},
+        }}, pod["containers"][0]["env"])
+        bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
+        files = core[("ConfigMap", bootstrap)]["data"]
+        self.assertTrue(files["resolv.conf"].startswith("nameserver 10.0.0.53\n"))
+        sandboxd = tomllib.loads(files["config.toml"])
+        self.assertEqual(sandboxd["rootDir"], "/work/sandboxd/root")
+        self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], "/opt/adx/backend/runsc")
+        deployment = json.loads(files["deployment.yaml"])
+        self.assertEqual(deployment["redis_url"], "${ADX_NODE_REDIS_URL}")
+        self.assertEqual(deployment["services"][0]["config"]["node_id"], "${POD_NAME}")
+        self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
+        self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
+        self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
+
+    def test_node_renders_checkpoint_recovery_settings(self):
+        runsc_path = "/usr/local/bin/runsc"
+        core = _by_kind_name(_render_core(extra=[
+            f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
+            "node.max_concurrent_checkpoints=4",
+        ]))
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
+        files = core[("ConfigMap", bootstrap)]["data"]
+        deployment = json.loads(files["deployment.yaml"])
+        node_config = deployment["services"][0]["config"]
+        self.assertEqual(node_config["checkpoint_runtime_binaries"], {"runsc": runsc_path})
+        self.assertEqual(node_config["max_concurrent_checkpoints"], 4)
+        sandboxd = tomllib.loads(files["config.toml"])
+        self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], runsc_path)
+
+    def test_node_rejects_ambiguous_checkpoint_runtime_binary_paths(self):
+        for path in ("usr/bin/runsc", "/usr//bin/runsc", "/usr/bin/./runsc", "/usr/bin/../runsc", "/usr/bin/runsc/"):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
+                _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
+
+    def test_node_workload_is_independent_of_control_image_updates(self):
+        original = _by_kind_name(_render_core())
+        updated = _by_kind_name(_render_core(extra=["images.control=example.invalid/adx-control:v2"]))
+        self.assertEqual(original[("StatefulSet", "adx-node")], updated[("StatefulSet", "adx-node")])
+
+    def test_helm_lint_passes(self):
+        res = _helm(["lint", "--strict", str(CORE_CHART), "-f", str(CORE_CHART / "examples/minimal/values.yaml")])
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+
+    def test_sandbox_network_public_egress_renders_without_nil_panic(self):
+        docs = _render_core(extra=[
+            "sandbox_network.enabled=true",
+            "sandbox_network.public_egress=true",
+            "node.dns_address=10.0.0.53",
+        ])
+        index = _by_kind_name(docs)
+        public_egress = index[("NetworkPolicy", "adx-node-public-egress")]
+        except_cidrs = public_egress["spec"]["egress"][0]["to"][0]["ipBlock"]["except"]
+        self.assertIn("10.233.16.0/20", except_cidrs)
+        self.assertIn("127.0.0.0/8", except_cidrs)
+
+        control_egress = index[("NetworkPolicy", "adx-node-control-egress")]
+        dns_rule = control_egress["spec"]["egress"][-1]
+        self.assertEqual(
+            dns_rule["ports"],
+            [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+        )
+        self.assertEqual(
+            dns_rule["to"],
+            [
+                {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}},
+                {"ipBlock": {"cidr": "10.0.0.53/32"}},
+            ],
+        )
+
+    def test_node_pod_egress_policies_can_be_set_independently_of_sandbox_acl(self):
+        cases = (
+            (False, None, False),
+            (True, None, True),
+            (True, False, False),
+            (False, True, True),
+        )
+        for sandbox_acl, policy_override, expected_policy in cases:
+            with self.subTest(sandbox_acl=sandbox_acl, policy_override=policy_override):
+                values = [f"sandbox_network.enabled={str(sandbox_acl).lower()}"]
+                if policy_override is not None:
+                    values.append(
+                        f"sandbox_network.pod_egress_policy_enabled={str(policy_override).lower()}"
+                    )
+                docs = _render_core(extra=values)
+                index = _by_kind_name(docs)
+                for name in ("adx-node-control-egress", "adx-node-public-egress"):
+                    self.assertIs(("NetworkPolicy", name) in index, expected_policy)
+                sandboxd = next(
+                    d["data"]["config.toml"] for d in docs if "config.toml" in d.get("data", {})
+                )
+                network = tomllib.loads(sandboxd)["plugin"]["network"]
+                self.assertIs(network["enable_network_acl"], sandbox_acl)
+
+    def test_core_standalone_mode_is_clean_and_has_no_static_tenant(self):
+        docs = _render_core("standalone")
+        rendered_text = yaml.safe_dump_all(docs)
+        for forbidden in (
+            "agent_namespace",
+            "agent.json",
+            "ADX_AGENT_CONFIG",
+            "tenant-key",
+            "ADX_PLATFORM_TENANT_API_KEY",
+            "api_key_envs",
+            "unauthenticated_tenant",
+            "gomplate",
+            "initContainers",
+        ):
+            self.assertNotIn(forbidden, rendered_text)
+        index = _by_kind_name(docs)
+        self.assertIn(("Deployment", "ingress"), index)
+        self.assertIn(("ServiceAccount", "adx-ingress"), index)
+        self.assertIn(("Service", "ingress"), index)
+        self.assertEqual(index[("Service", "ingress")]["spec"]["selector"], {"app": "ingress"})
+        self.assertEqual(index[("Service", "ingress")]["spec"]["ports"][0]["port"], 8443)
+
+        coord_cm = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
+        )
+        coord_deployment = json.loads(coord_cm["data"]["deployment.yaml"])
+        self.assertEqual(coord_deployment["redis_url"], "redis://redis:6379/")
+        self.assertEqual(coord_deployment["redis_password_env"], "ADX_REDIS_PASSWORD")
+        self.assertEqual(coord_deployment["state_dir"], "/work/supervisor-${POD_UID}")
+        self.assertEqual(coord_deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
+        coord_cfg = coord_deployment["services"][0]["config"]
+        self.assertEqual([c["tenant_id"] for c in coord_cfg["bootstrap_credentials"]], ["admin"])
+        self.assertEqual(coord_cfg["storage_domains"]["sfs"]["base_path"], "default/workspaces")
+        self.assertEqual(coord_cfg["storage_domains"]["sfs"]["tenant_paths"], {})
+
+        api_deploy = index[("Deployment", "apiserver")]
+        api_container = api_deploy["spec"]["template"]["spec"]["containers"][0]
+        api_env_names = {e["name"] for e in api_container.get("env", [])}
+        self.assertTrue({"POD_UID", "ADX_REDIS_PASSWORD", "ADX_EXECD_HTTP_TOKEN"}.issubset(api_env_names))
+        self.assertEqual(api_container["args"], ["run", "--config", "/etc/adx-iac/deployment.yaml"])
+        self.assertIn({"containerPort": 18888, "protocol": "TCP"}, api_container["ports"])
+        self.assertEqual(
+            api_container["readinessProbe"]["httpGet"],
+            {"path": "/readyz", "port": 18888, "scheme": "HTTP"},
+        )
+        self.assertEqual(
+            api_container["startupProbe"]["httpGet"],
+            {"path": "/healthz", "port": 18888, "scheme": "HTTP"},
+        )
+        api_cm = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-apiserver-")
+        )
+        deployment_cfg = json.loads(api_cm["data"]["deployment.yaml"])
+        self.assertEqual([svc["role"] for svc in deployment_cfg["services"]], ["apiserver"])
+        self.assertEqual(deployment_cfg["services"][0]["config"]["ingress_mode"], "standalone")
+        self.assertEqual(deployment_cfg["services"][0]["config"]["readiness_listen"], "0.0.0.0:18888")
+
+        ingress_cm = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-ingress-")
+        )
+        file_config = json.loads(ingress_cm["data"]["environment-files.json"])
+        self.assertEqual(file_config, {"port": 50090, "token_env": "ADX_EXECD_HTTP_TOKEN"})
+
+    def test_control_rolling_upgrade_wiring_uses_per_pod_addressing_and_http_probes(self):
+        docs = _render_core("standalone")
+        index = _by_kind_name(docs)
+
+        coord_deploy = index[("Deployment", "coordinator")]
+        coord_container = coord_deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"containerPort": 17091, "protocol": "TCP"}, coord_container["ports"])
+        self.assertEqual(
+            coord_container["livenessProbe"]["httpGet"],
+            {"path": "/healthz", "port": 17091, "scheme": "HTTP"},
+        )
+        self.assertEqual(
+            coord_container["readinessProbe"]["httpGet"],
+            {"path": "/readyz", "port": 17091, "scheme": "HTTP"},
+        )
+        self.assertEqual(
+            coord_container["startupProbe"]["httpGet"],
+            {"path": "/healthz", "port": 17091, "scheme": "HTTP"},
+        )
+        # A throttled primary misses the lease deadline and flips ownership
+        # without any Kubernetes-visible signal; the limit must leave headroom,
+        # and requests are the only CPU floor under node contention, so the
+        # lease holder keeps renewing on a busy node.
+        self.assertEqual(coord_container["resources"]["requests"]["cpu"], "500m")
+        self.assertEqual(coord_container["resources"]["limits"]["cpu"], "2")
+        # The replacement pod becomes primary before the old one exits.
+        self.assertEqual(
+            coord_deploy["spec"]["strategy"]["rollingUpdate"],
+            {"maxSurge": 1, "maxUnavailable": 0},
+        )
+
+        coord_cm = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
+        )
+        coord_cfg = json.loads(coord_cm["data"]["deployment.yaml"])["services"][0]["config"]
+        self.assertEqual(coord_cfg["advertised_address"], "auto")
+        self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
+
+        ingress_deploy = index[("Deployment", "ingress")]
+        self.assertEqual(
+            ingress_deploy["spec"]["strategy"]["rollingUpdate"],
+            {"maxSurge": 1, "maxUnavailable": 0},
+        )
+        ingress_container = ingress_deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"containerPort": 18080, "protocol": "TCP"}, ingress_container["ports"])
+
+        # Clients follow the per-Pod advertise key from discovery; the static
+        # Service address must not leak back into any rendered configuration.
+        self.assertNotIn("https://coordinator:17000", yaml.safe_dump_all(docs))
+
+    def test_core_embedded_mode_merges_logical_ingress_into_apiserver(self):
+        docs = _render_core("embedded")
+        index = _by_kind_name(docs)
+        self.assertNotIn(("Deployment", "ingress"), index)
+        self.assertNotIn(("ServiceAccount", "adx-ingress"), index)
+        self.assertIn(("Service", "ingress"), index)
+        self.assertEqual(index[("Service", "ingress")]["spec"]["selector"], {"app": "apiserver"})
+        self.assertEqual(index[("Service", "ingress")]["spec"]["ports"][0]["port"], 8443)
+
+        api_deploy = index[("Deployment", "apiserver")]
+        self.assertNotIn("initContainers", api_deploy["spec"]["template"]["spec"])
+        container = api_deploy["spec"]["template"]["spec"]["containers"][0]
+        ports = {p["containerPort"] for p in container["ports"]}
+        self.assertTrue({8888, 8080, 8443, 18080}.issubset(ports))
+        env_names = {e["name"] for e in container.get("env", [])}
+        self.assertNotIn("ADX_PLATFORM_TENANT_API_KEY", env_names)
+        cred_vol = next(
+            v for v in api_deploy["spec"]["template"]["spec"]["volumes"] if v["name"] == "credentials"
+        )
+        cred_keys = {item["key"] for item in cred_vol["secret"]["items"]}
+        self.assertTrue({"ingress.pem", "ingress.key", "coordinator.der"}.issubset(cred_keys))
+        self.assertNotIn("tenant-key", cred_keys)
+
+        api_cm = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-apiserver-")
+        )
+        file_config = json.loads(api_cm["data"]["environment-files.json"])
+        self.assertEqual(file_config, {"port": 50090, "token_env": "ADX_EXECD_HTTP_TOKEN"})
+        deployment_cfg = json.loads(api_cm["data"]["deployment.yaml"])
+        services = {svc["role"]: svc for svc in deployment_cfg["services"]}
+        self.assertEqual(set(services), {"apiserver", "ingress"})
+        self.assertEqual(services["apiserver"]["config"]["ingress_mode"], "embedded")
+
+    def test_core_disabled_mode_omits_ingress_resources_and_image_requirement(self):
+        res = _helm([
+            "template",
+            "adx",
+            str(CORE_CHART),
+            "--set",
+            "images.coordinator=example.invalid/adx-coord:v1",
+            "--set",
+            "images.apiserver=example.invalid/adx-api:v1",
+            "--set",
+            "images.node=example.invalid/adx-node:v1",
+            "--set",
+            f"runtime_payload_path={PAYLOAD_PATH}",
+            "--set",
+            "sfs.server=nfs.example.internal",
+            "--set",
+            "ingress.mode=disabled",
+        ])
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        docs = [doc for doc in yaml.safe_load_all(res.stdout) if doc]
+        index = _by_kind_name(docs)
+        self.assertNotIn(("Deployment", "ingress"), index)
+        self.assertNotIn(("Service", "ingress"), index)
+        self.assertNotIn(("ServiceAccount", "adx-ingress"), index)
+        api_deploy = index[("Deployment", "apiserver")]
+        api_container = api_deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"containerPort": 18888, "protocol": "TCP"}, api_container["ports"])
+        self.assertEqual(
+            api_container["readinessProbe"]["httpGet"],
+            {"path": "/readyz", "port": 18888, "scheme": "HTTP"},
+        )
+        self.assertEqual(
+            api_container["startupProbe"]["httpGet"],
+            {"path": "/healthz", "port": 18888, "scheme": "HTTP"},
+        )
+        api_cm = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-apiserver-")
+        )
+        deployment_cfg = json.loads(api_cm["data"]["deployment.yaml"])
+        self.assertEqual([svc["role"] for svc in deployment_cfg["services"]], ["apiserver"])
+        self.assertEqual(deployment_cfg["services"][0]["config"]["ingress_mode"], "standalone")
+        self.assertEqual(deployment_cfg["services"][0]["config"]["readiness_listen"], "0.0.0.0:18888")
+
+    def test_core_invalid_ingress_mode_is_rejected_by_schema(self):
+        res = _helm([
+            "template",
+            "adx",
+            str(CORE_CHART),
+            "--set",
+            "images.control=example.invalid/adx-control:v1",
+            "--set",
+            "images.node=example.invalid/adx-node:v1",
+            "--set",
+            f"runtime_payload_path={PAYLOAD_PATH}",
+            "--set",
+            "sfs.server=nfs.example.internal",
+            "--set",
+            "ingress.mode=invalid",
+        ])
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_network_mode_renders_http_and_no_pki(self):
+        for mode in ("standalone", "embedded", "disabled"):
+            with self.subTest(mode=mode):
+                docs = _render_core(mode, extra=[
+                    "internal_security=network",
+                    "auth.unauthenticated_tenant=demo",
+                ])
+                index = _by_kind_name(docs)
+                services = {}
+                for doc in docs:
+                    if doc["kind"] != "ConfigMap":
+                        continue
+                    deployment = doc["data"].get("deployment.yaml")
+                    if deployment is None:
+                        continue
+                    for service in json.loads(deployment)["services"]:
+                        services[service["role"]] = service
+                coordinator = services.get("coordinator", {}).get("config")
+                self.assertIsNotNone(coordinator, "Coordinator configuration is missing")
+                self.assertEqual(coordinator["tls"], {"mode": "network"})
+                self.assertEqual(coordinator["advertised_address"], "http://${POD_IP}:17000")
+                coord_container = index[("Deployment", "coordinator")]["spec"]["template"]["spec"]["containers"][0]
+                self.assertIn({"name": "POD_IP", "valueFrom": {
+                    "fieldRef": {"apiVersion": "v1", "fieldPath": "status.podIP"},
+                }}, coord_container["env"])
+                self.assertEqual(coordinator["bootstrap_credentials"], [])
+                api = services.get("apiserver", {}).get("config")
+                self.assertIsNotNone(api, "API Server configuration is missing")
+                self.assertEqual(api["internal_security"], "network")
+                self.assertTrue(api["allow_http_credentials"])
+                self.assertNotIn("certificate", api)
+                self.assertEqual(index[("Service", "apiserver")]["spec"]["ports"][0]["name"], "http")
+                node = services.get("adxlet")
+                self.assertIsNotNone(node, "adxlet service is missing")
+                self.assertEqual(node["config"]["tls"], {"mode": "network"})
+                self.assertEqual(node["env"]["ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE"], "network")
+                self.assertNotIn("ADX_DATA_PLANE_RELAY_TLS_CERT", node["env"])
+                if mode == "disabled":
+                    self.assertNotIn("ingress", services)
+                    self.assertNotIn(("Service", "ingress"), index)
+                else:
+                    ingress = services.get("ingress")
+                    self.assertIsNotNone(ingress, "Ingress service is missing")
+                    self.assertEqual(ingress["config"]["tls"], {"mode": "network"})
+                    self.assertEqual(ingress["config"]["unauthenticated_tenant"], "demo")
+                    self.assertEqual(ingress["env"]["ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE"], "network")
+                    self.assertEqual(
+                        ingress["env"]["ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS"], "http://apiserver:8888",
+                    )
+                    self.assertEqual(json.loads(ingress["env"]["ADX_DATA_PLANE_INGRESS_LISTENERS"]), [
+                        {"listen": "0.0.0.0:8080", "tls": False, "allow_http_credentials": True},
+                    ])
+                    self.assertNotIn("ADX_DATA_PLANE_INGRESS_PLAIN_BIND", ingress["env"])
+                    self.assertEqual(index[("Service", "ingress")]["spec"]["ports"], [
+                        {"name": "http", "port": 8080, "protocol": "TCP", "targetPort": 8080},
+                    ])
+                self.assertNotIn(("Secret", "adx-node-identities-v1"), index)
+                self.assertNotIn(("Secret", "adx-node-peers-v1"), index)
+                runtime = index[("Secret", "runtime-credentials")]["data"]
+                self.assertNotIn("ca.pem", runtime)
+                self.assertIn("service-token", runtime)
+                for doc in docs:
+                    if doc["kind"] not in ("Deployment", "StatefulSet"):
+                        continue
+                    for volume in doc["spec"]["template"]["spec"]["volumes"]:
+                        if volume["name"] == "credentials":
+                            for item in volume["secret"].get("items", []):
+                                self.assertIn(item["key"], runtime)
+                        self.assertNotIn(volume["name"], ("node-identity", "node-peers"))
+
+    def test_single_tenant_unauthenticated_mode_standalone_and_embedded(self):
+        standalone = _render_core("standalone", extra=["auth.unauthenticated_tenant=default"])
+        coord_cm = next(
+            d
+            for d in standalone
+            if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
+        )
+        coord_cfg = json.loads(coord_cm["data"]["deployment.yaml"])["services"][0]["config"]
+        self.assertEqual(coord_cfg["unauthenticated_tenant"], "default")
+        self.assertEqual(coord_cfg["bootstrap_credentials"], [])
+
+        api_cm = next(
+            d for d in standalone if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-apiserver-")
+        )
+        api_cfg = json.loads(api_cm["data"]["deployment.yaml"])["services"][0]["config"]
+        self.assertEqual(api_cfg["unauthenticated_tenant"], "default")
+
+        ing_cm = next(
+            d for d in standalone if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-ingress-")
+        )
+        ing_cfg = json.loads(ing_cm["data"]["deployment.yaml"])["services"][0]["config"]
+        self.assertEqual(ing_cfg["unauthenticated_tenant"], "default")
+
+        embedded = _render_core("embedded", extra=["auth.unauthenticated_tenant=default"])
+        emb_cm = next(
+            d for d in embedded if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-apiserver-")
+        )
+        services = {
+            svc["role"]: svc["config"]
+            for svc in json.loads(emb_cm["data"]["deployment.yaml"])["services"]
+        }
+        self.assertEqual(services["apiserver"]["unauthenticated_tenant"], "default")
+        self.assertEqual(services["ingress"]["unauthenticated_tenant"], "default")
+
+        for bad in ("..", ".", " default", "a/b"):
+            res = _helm([
+                "template",
+                "adx",
+                str(CORE_CHART),
+                "--set",
+                "images.control=example.invalid/adx-control:v1",
+                "--set",
+                "images.node=example.invalid/adx-node:v1",
+                "--set",
+                f"runtime_payload_path={PAYLOAD_PATH}",
+                "--set",
+                "sfs.server=nfs.example.internal",
+                "--set-string",
+                f"auth.unauthenticated_tenant={bad}",
+            ])
+            self.assertNotEqual(res.returncode, 0, bad)

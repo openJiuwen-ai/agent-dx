@@ -1,0 +1,41 @@
+{{- $v := include "adx.config" . | fromYaml -}}
+{{- if and (has $v.deployment_component (list "all" "adx-node")) (dig "sfs" "enabled" true $v.node) -}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ printf "%s-sfs-workspaces" $v.namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  capacity:
+    storage: {{ $v.node.sfs.claim_size | quote }}
+  volumeMode: Filesystem
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: {{ $v.namespace }}
+    name: sfs-workspaces
+  mountOptions: {{ $v.node.sfs.mount_options | toJson }}
+  nfs:
+    server: {{ $v.node.sfs.server | quote }}
+    path: {{ $v.node.sfs.export_path | quote }}
+    readOnly: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: sfs-workspaces
+  namespace: {{ $v.namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteMany]
+  volumeMode: Filesystem
+  storageClassName: ""
+  volumeName: {{ printf "%s-sfs-workspaces" $v.namespace }}
+  resources:
+    requests:
+      storage: {{ $v.node.sfs.claim_size | quote }}
+{{- end -}}

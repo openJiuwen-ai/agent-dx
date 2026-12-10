@@ -9,7 +9,7 @@ same change.
   schedulable node resources, scheduler compatibility operations and
   administrator-only tenant API Key management. API Server serves these routes
   through Ingress. Agent components use the same Environment capability; Agent
-  business routes are documented separately under `agent/`.
+  business routes are documented separately under `recipes/adx-run/`.
 - [`data-plane.yaml`](data-plane.yaml) describes the typed runtime data API
   forwarded by Ingress and Relay to EXECD: health, invocation, resumable upload,
   download, PTY and command-watch WebSocket setup.
@@ -60,12 +60,12 @@ auto-resume flag is required. See the
 ```sh
 python3 -m venv out/docs-venv
 out/docs-venv/bin/python -m pip install -r build/docs/requirements.txt
-out/docs-venv/bin/python build/docs/openapi_check.py
-out/docs-venv/bin/python -m unittest discover -s build/docs/tests -v
-python3 build/docs/check.py
+make docs-check PYTHON=out/docs-venv/bin/python
 ```
 
-The basic CI source gate runs the OpenAPI checks. They compare the implemented
+`make test` includes this documentation gate. The basic CI source gate runs the
+same OpenAPI checks, including strict YAML parsing that rejects duplicate keys.
+They compare the implemented
 Environment/scheduler/admin routes, create JSON fields and all public
 `process.*`/`file.*`/`shell.*`/`entrypoint.*` dispatch aliases with the contracts;
 validate schema syntax, local references, operation IDs and schema examples;

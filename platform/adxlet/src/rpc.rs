@@ -80,6 +80,18 @@ impl NodeRpc {
         }
     }
 }
+/// Node-level certificates do not distinguish components. Resolve the caller's
+/// configured role from the endpoint semantics and request shape: coordinator
+/// requests carry coordinator fencing fields, API Server requests carry a
+/// validated caller context. The node identity itself is already trusted.
+fn effective_component_role(principal: Principal, coordinator: bool) -> Principal {
+    match principal {
+        Principal::Node(_) if coordinator => Principal::Coordinator,
+        Principal::Node(_) => Principal::ApiServer,
+        other => other,
+    }
+}
+
 fn delete_fence(
     principal: Principal,
     failed_revision: Option<u64>,
@@ -143,10 +155,12 @@ fn creation_error(handle: &crate::EnvironmentHandle, error: Error) -> Status {
 fn create_response(
     result: crate::OperationResult,
     creation_request_id: String,
+    creation_generation: u64,
 ) -> Result<Response<pb::EnvironmentResult>> {
     let mut response = response(result)?;
     if let Some(record) = response.get_mut().record.as_mut() {
         record.creation_request_id = creation_request_id;
+        record.creation_generation = creation_generation;
     }
     Ok(response)
 }
@@ -170,7 +184,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         &self,
         request: Request<pb::NodeGetEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentControlRecord>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Coordinator {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
             return Err(Status::permission_denied("Coordinator required"));
         }
         let request = request.into_inner();
@@ -191,7 +209,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         &self,
         request: Request<pb::NodeBatchGetEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::BatchGetEnvironmentControlResponse>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Coordinator {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
             return Err(Status::permission_denied("Coordinator required"));
         }
         let gate = self.manager.lifecycle_ready.read().await;
@@ -229,7 +251,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         &self,
         request: Request<pb::NodeUpdateEnvironmentControlRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentControlRecord>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Coordinator {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
             return Err(Status::permission_denied("Coordinator required"));
         }
         let gate = self.manager.lifecycle_ready.read().await;
@@ -255,7 +281,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         &self,
         request: Request<pb::NodeUpgradeControl>,
     ) -> std::result::Result<Response<pb::NodeUpgradeInspection>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Coordinator {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
             return Err(Status::permission_denied("Coordinator identity required"));
         }
         let control = request.into_inner();
@@ -274,7 +304,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         &self,
         request: Request<pb::NodeUpgradeInspectRequest>,
     ) -> std::result::Result<Response<pb::NodeUpgradeInspection>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Coordinator {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
             return Err(Status::permission_denied("Coordinator identity required"));
         }
         let request = request.into_inner();
@@ -324,11 +358,37 @@ impl pb::node_service_server::NodeService for NodeRpc {
         Ok(Response::new(actual))
     }
 
+    async fn check_node_recovery_admission(
+        &self,
+        request: Request<pb::NodeRecoveryAdmissionRequest>,
+    ) -> std::result::Result<Response<pb::NodeRecoveryAdmissionResponse>, Status> {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
+            return Err(Status::permission_denied("Coordinator identity required"));
+        }
+        let request = request.into_inner();
+        if self.session_id.is_empty() || request.node_session_id != self.session_id {
+            return Err(Status::failed_precondition("node process session changed"));
+        }
+        self.manager
+            .check_node_recovery_admission(request)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(pb::NodeRecoveryAdmissionResponse {}))
+    }
+
     async fn wake_node_reconciliation(
         &self,
         request: Request<pb::WakeNodeReconciliationRequest>,
     ) -> std::result::Result<Response<pb::WakeNodeReconciliationResponse>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Coordinator {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
             return Err(Status::permission_denied("Coordinator identity required"));
         }
         if self.session_id.is_empty() || request.into_inner().node_session_id != self.session_id {
@@ -342,7 +402,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         &self,
         request: Request<pb::EnsureEnvironmentRunningRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
-        if self.peers.authenticate(&request)? != Principal::Coordinator {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::Coordinator)
+        {
             return Err(Status::permission_denied("Coordinator identity required"));
         }
         let r = request.into_inner();
@@ -412,7 +476,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         {
             trace.attribute("environment.id", environment_id);
         }
-        if self.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         let service = self.clone();
@@ -464,7 +532,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         let trace = adx_observability::trace::Trace::rpc("node.recover_environment", &request);
         trace
             .run_result(async {
-                if self.peers.authenticate(&request)? != Principal::Coordinator {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::Coordinator)
+                {
                     return Err(Status::permission_denied("Coordinator identity required"));
                 }
                 let r = request.into_inner();
@@ -495,7 +567,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         let trace = adx_observability::trace::Trace::rpc("node.get_session", &request);
         trace
             .run_result(async {
-                if self.peers.authenticate(&request)? != Principal::Coordinator {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::Coordinator)
+                {
                     return Err(Status::permission_denied("Coordinator identity required"));
                 }
                 Ok(Response::new(pb::GetNodeSessionResponse {
@@ -514,7 +590,10 @@ impl pb::node_service_server::NodeService for NodeRpc {
         trace
             .run_result(async {
                 let principal = self.peers.authenticate(&request)?;
-                if !matches!(principal, Principal::ApiServer | Principal::Coordinator) {
+                if !matches!(
+                    principal,
+                    Principal::ApiServer | Principal::Coordinator | Principal::Node(_)
+                ) {
                     return Err(Status::permission_denied(
                         "validated Frontend caller required",
                     ));
@@ -524,6 +603,10 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
+                let principal = effective_component_role(
+                    principal,
+                    r.coordinator_epoch != 0 || !r.node_session_id.is_empty(),
+                );
                 if principal == Principal::Coordinator
                     && (self.session_id.is_empty() || r.node_session_id != self.session_id)
                 {
@@ -559,7 +642,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         let trace = adx_observability::trace::Trace::rpc("node.collect_snapshot", &request);
         trace
             .run_result(async {
-                if self.peers.authenticate(&request)? != Principal::Coordinator {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::Coordinator)
+                {
                     return Err(Status::permission_denied("Coordinator identity required"));
                 }
                 let gate = self.manager.lifecycle_ready.read().await;
@@ -595,7 +682,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
             adx_observability::trace::Trace::rpc("node.collect_checkpoint_cleanup", &request);
         trace
             .run_result(async {
-                if self.peers.authenticate(&request)? != Principal::Coordinator {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::Coordinator)
+                {
                     return Err(Status::permission_denied("Coordinator identity required"));
                 }
                 let gate = self.manager.lifecycle_ready.read().await;
@@ -634,7 +725,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         }
         trace
             .run_result(async {
-                if self.peers.authenticate(&request)? != Principal::Coordinator {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::Coordinator)
+                {
                     return Err(Status::permission_denied(
                         "only Coordinator may assign environments",
                     ));
@@ -693,6 +788,8 @@ impl pb::node_service_server::NodeService for NodeRpc {
                 create_response(
                     result.map_err(|error| creation_error(&handle, error))?,
                     r.creation_request_id,
+                    // The central Coordinator fills its authoritative value on return.
+                    0,
                 )
                 .map_err(status)
             })
@@ -706,7 +803,10 @@ impl pb::node_service_server::NodeService for NodeRpc {
         trace
             .run_result(async {
                 let principal = self.peers.authenticate(&request)?;
-                if principal != Principal::ApiServer && principal != Principal::Coordinator {
+                if !matches!(
+                    principal,
+                    Principal::ApiServer | Principal::Coordinator | Principal::Node(_)
+                ) {
                     return Err(Status::permission_denied(
                         "API Server or Coordinator required",
                     ));
@@ -716,6 +816,8 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
+                let principal =
+                    effective_component_role(principal, r.operation_id.starts_with("task:"));
                 if principal == Principal::Coordinator {
                     if !r.operation_id.starts_with("task:") {
                         return Err(Status::permission_denied(
@@ -769,7 +871,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         let trace = adx_observability::trace::Trace::rpc("node.resume_environment", &request);
         trace
             .run_result(async {
-                if self.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied(
                         "validated Frontend caller required",
                     ));
@@ -804,7 +910,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         let trace = adx_observability::trace::Trace::rpc("node.update_network_policy", &request);
         trace
             .run_result(async {
-                if self.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied(
                         "validated API Server caller required",
                     ));
@@ -849,7 +959,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
         let trace = adx_observability::trace::Trace::rpc("node.reload_environment", &request);
         trace
             .run_result(async {
-                if self.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied(
                         "validated API Server caller required",
                     ));
@@ -878,7 +992,10 @@ impl pb::node_service_server::NodeService for NodeRpc {
         trace
             .run_result(async {
                 let principal = self.peers.authenticate(&request)?;
-                if !matches!(principal, Principal::ApiServer | Principal::Coordinator) {
+                if !matches!(
+                    principal,
+                    Principal::ApiServer | Principal::Coordinator | Principal::Node(_)
+                ) {
                     return Err(Status::permission_denied(
                         "validated Frontend caller required",
                     ));
@@ -889,6 +1006,12 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     return Err(Status::unavailable("node is reconciling"));
                 }
                 let r = request.into_inner();
+                // Coordinator requests must carry coordinator fencing fields;
+                // never infer the role from a missing caller context.
+                let principal = effective_component_role(
+                    principal,
+                    r.coordinator_epoch != 0 || !r.node_session_id.is_empty(),
+                );
                 let fence = delete_fence(principal.clone(), r.failed_revision, r.expected_revision)
                     .map_err(status)?;
                 if principal == Principal::Coordinator
@@ -920,7 +1043,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     let result = retired
                         .result
                         .ok_or_else(|| Status::not_found("environment not managed on this node"))?;
-                    if principal == Principal::ApiServer {
+                    if principal == Principal::ApiServer || r.caller.is_some() {
                         tenant(r.caller.as_ref(), &result.record.spec.tenant_id)?;
                     }
                     if result.record.assignment != assignment {
@@ -933,7 +1056,7 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     }
                     return response(result).map_err(status);
                 };
-                if principal == Principal::ApiServer {
+                if principal == Principal::ApiServer || r.caller.is_some() {
                     tenant(r.caller.as_ref(), &spec.tenant_id)?;
                 }
                 if owner != assignment {
@@ -958,7 +1081,11 @@ impl pb::node_service_server::NodeService for NodeRpc {
                     .await
                     .map_err(|_| Status::internal("Coordinator deletion task failed"))?
                 } else {
-                    handle.delete().await
+                    match r.termination.map(TryInto::try_into).transpose() {
+                        Ok(Some(failure)) => handle.terminate(failure).await,
+                        Ok(None) => handle.delete().await,
+                        Err(error) => Err(error),
+                    }
                 }
                 .map_err(status)?;
                 if principal == Principal::ApiServer {

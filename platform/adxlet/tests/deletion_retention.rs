@@ -137,6 +137,7 @@ fn delete_request() -> Request<pb::DeleteEnvironmentRequest> {
             administrator: false,
         }),
         coordinator_epoch: 0,
+        termination: None,
     });
     request.metadata_mut().insert(
         "adx-component",
@@ -157,6 +158,7 @@ fn coordinator_delete_request(
         assignment: Some(assignment().try_into().expect("test assignment is valid")),
         caller: None,
         coordinator_epoch: 0,
+        termination: None,
     });
     request.metadata_mut().insert(
         "adx-component",

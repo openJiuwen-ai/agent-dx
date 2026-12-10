@@ -87,7 +87,16 @@ async fn coordinator_shutdown_finishes_with_live_directory_subscriptions() {
         .unwrap()
         .into_inner();
     assert!(routes.message().await.unwrap().unwrap().reset);
-    assert!(directory.message().await.unwrap().unwrap().reset);
+    let mut assembly = adx_protocol::directory::Assembly::default();
+    loop {
+        if let Some(full) = assembly
+            .push(directory.message().await.unwrap().unwrap())
+            .unwrap()
+        {
+            assert!(full.reset);
+            break;
+        }
+    }
     stop.send(()).unwrap();
     // Keep all three clients alive. Shutdown must end their infinite streams instead
     // of waiting for the deployment supervisor to kill/restart the old epoch.
@@ -114,7 +123,8 @@ async fn coordinator_shutdown_finishes_with_live_directory_subscriptions() {
         publisher
             .watch_environments(directory_request())
             .await
-            .unwrap_err()
+            .err()
+            .expect("retired publisher must reject new environment subscriptions")
             .code(),
         tonic::Code::Unavailable
     );

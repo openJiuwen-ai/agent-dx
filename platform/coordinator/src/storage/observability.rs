@@ -4,15 +4,86 @@ use adx_core::observation::{
     now_millis, EvidenceSource, InterruptionEvidence, InterruptionReason, OperationIntent,
 };
 
+#[cfg(test)]
+mod tests;
+
+const PENDING_RETIREMENT_PREFIX: &str = "retired-pending:";
+const RETIREMENT_SCAN_COUNT: usize = 512;
+
+fn retirement_bucket(field: &str) -> String {
+    format!("retired:{:02x}", Sha256::digest(field.as_bytes())[0] % 64)
+}
+
+// A group can race an older writer that still folds synchronously. Leave that
+// group intact on mismatch and keep progressing the rest of the scan.
+const COMPACT_PENDING_RETIREMENT: &str = r#"
+if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
+local groups = cjson.decode(ARGV[2])
+for _,group in ipairs(groups) do
+  local matches = (redis.call('HGET',KEYS[2],group[1]) or '') == group[2]
+  if matches then
+    for _,source in ipairs(group[4]) do
+      if redis.call('HGET',KEYS[2],source[1]) ~= source[2] then
+        matches = false
+        break
+      end
+    end
+  end
+  if matches then
+    redis.call('HSET',KEYS[2],group[1],group[3])
+    for _,source in ipairs(group[4]) do redis.call('HDEL',KEYS[2],source[1]) end
+  end
+end
+return 1
+"#;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BusinessCounters {
     #[serde(default)]
     pub started_at_unix_millis: u64,
     pub creations: [u64; 3],
-    pub interruptions: [[u64; 7]; 4],
+    #[serde(deserialize_with = "deserialize_interruptions")]
+    pub interruptions: [[u64; InterruptionReason::ALL.len()]; 4],
     pub worker_incidents: u64,
     pub recoveries: [u64; 3],
 }
+
+fn deserialize_interruptions<'de, D>(
+    deserializer: D,
+) -> std::result::Result<[[u64; InterruptionReason::ALL.len()]; 4], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Encoded {
+        Current([[u64; InterruptionReason::ALL.len()]; 4]),
+        Legacy([[u64; 7]; 4]),
+    }
+    let legacy = match Encoded::deserialize(deserializer)? {
+        Encoded::Current(current) => return Ok(current),
+        Encoded::Legacy(legacy) => legacy,
+    };
+    // RuntimeStopped was inserted between RuntimeExit and ProbeFailed. Preserve
+    // the original persisted labels instead of shifting historical counts.
+    let reasons = [
+        InterruptionReason::Oom,
+        InterruptionReason::RuntimeExit,
+        InterruptionReason::ProbeFailed,
+        InterruptionReason::ExecutionMissing,
+        InterruptionReason::NodeUnreachable,
+        InterruptionReason::ControlUnhealthy,
+        InterruptionReason::Unknown,
+    ];
+    let mut current = [[0; InterruptionReason::ALL.len()]; 4];
+    for (row, values) in current.iter_mut().zip(legacy) {
+        for (reason, value) in reasons.into_iter().zip(values) {
+            row[reason as usize] = value;
+        }
+    }
+    Ok(current)
+}
+
 fn increment(counter: &mut u64) -> Result<()> {
     *counter = counter.checked_add(1).ok_or(Error::Conflict)?;
     Ok(())
@@ -333,8 +404,69 @@ impl StoredEnvironment {
     }
 }
 impl Session {
+    /// Fold one bounded cursor page. The per-generation facts remain durable
+    /// and visible in business totals until the fold and removals commit together.
+    pub async fn compact_pending_retirement(&self, cursor: u64) -> Result<(u64, usize)> {
+        let business = format!("{}:business", self.store.key);
+        let mut scan = redis::cmd("HSCAN");
+        scan.arg(&business)
+            .arg(cursor)
+            .arg("MATCH")
+            .arg(format!("{PENDING_RETIREMENT_PREFIX}*"))
+            .arg("COUNT")
+            .arg(RETIREMENT_SCAN_COUNT);
+        let (next, entries): (u64, Vec<(String, String)>) = self.store.query(scan).await?;
+        for page in entries.chunks(RETIREMENT_SCAN_COUNT) {
+            let mut grouped = BTreeMap::new();
+            for (field, value) in page {
+                grouped
+                    .entry(retirement_bucket(field))
+                    .or_insert_with(BTreeMap::new)
+                    .insert(field, value);
+            }
+            let fields: Vec<_> = grouped.keys().cloned().collect();
+            let mut read = redis::cmd("HMGET");
+            read.arg(&business).arg(&fields);
+            let old: Vec<Option<String>> = self.store.query(read).await?;
+            if old.len() != fields.len() {
+                return Err(Error::Unavailable(
+                    "Redis returned unexpected retirement buckets".into(),
+                ));
+            }
+            let mut groups = Vec::with_capacity(fields.len());
+            for ((field, sources), old) in grouped.into_iter().zip(old) {
+                let mut total: BusinessCounters =
+                    old.as_deref().map(decode).transpose()?.unwrap_or_default();
+                for value in sources.values() {
+                    total.add(&decode(value)?)?;
+                }
+                groups.push((
+                    field,
+                    old.unwrap_or_default(),
+                    encode(&total)?,
+                    sources.into_iter().collect::<Vec<_>>(),
+                ));
+            }
+            let mut compact = redis::cmd("EVAL");
+            compact
+                .arg(COMPACT_PENDING_RETIREMENT)
+                .arg(2)
+                .arg(&self.store.key)
+                .arg(&business)
+                .arg(self.epoch.to_string())
+                .arg(encode(&groups)?);
+            if self.store.query::<u8>(compact).await? != 1 {
+                return Err(Error::Conflict);
+            }
+        }
+        if entries.is_empty() && next == 0 {
+            self.revision().await?;
+        }
+        Ok((next, entries.len()))
+    }
+
     /// Fold historical orphan fields once at startup, fenced by the new epoch.
-    /// Runtime retirement performs the same fold in its lifecycle transaction.
+    /// Per-generation pending fields are already durable and are folded by the normal background pass.
     pub(super) async fn compact_retired_counters(
         &self,
         active: &BTreeMap<String, String>,
@@ -489,10 +621,7 @@ impl CounterUpdate {
     }
     pub async fn prepare_retirement(&mut self, store: &RedisStore) -> Result<()> {
         // Independent retirement buckets avoid a global control-header CAS.
-        let field = format!(
-            "retired:{:02x}",
-            Sha256::digest(self.field.as_bytes())[0] % 64
-        );
+        let field = retirement_bucket(&self.field);
         let mut total = Self::load(store, field.clone()).await?;
         total.value.add(&self.value)?;
         self.retired = Some(RetiredCounters {
@@ -501,6 +630,13 @@ impl CounterUpdate {
             value: total.value,
         });
         Ok(())
+    }
+    pub fn defer_retirement(&mut self, generation: u64) {
+        self.retired = Some(RetiredCounters {
+            field: format!("{PENDING_RETIREMENT_PREFIX}{generation}:{}", self.field),
+            old: None,
+            value: self.value.clone(),
+        });
     }
     pub fn argument(&self) -> Result<String> {
         let (retired_field, retired_old, retired_value) = match &self.retired {

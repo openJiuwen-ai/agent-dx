@@ -689,6 +689,7 @@ impl Sandboxd {
                     reason: RuntimeFailureReason::Missing,
                     exit_code: None,
                     message: "backend execution is absent".into(),
+                    quota: None,
                 }),
             });
         };
@@ -706,8 +707,7 @@ impl Sandboxd {
                     .clone()
                     .wait(self.request(proto::WaitRequest { id: physical }))
                     .await
-                    .map_err(unavailable)?
-                    .into_inner();
+                    .map_err(unavailable)?;
                 Ok(crate::RuntimeStatus {
                     running: false,
                     failure: Some(runtime_failure(result)),
@@ -889,6 +889,9 @@ pub(crate) fn build_start_request(
     if let Some(port) = options.tunnel_http_port {
         envs.insert("EXECD_TUNNEL_HTTP_PORT".into(), port.to_string());
         envs.insert("EXECD_TUNNEL_WS_PORT".into(), (port - 1).to_string());
+    }
+    if let Some(limit) = options.tunnel_max_inflight {
+        envs.insert("ADX_TUNNEL_MAX_INFLIGHT".into(), limit.to_string());
     }
     if let Some(seconds) = options.tunnel_http_timeout_seconds {
         envs.insert("ADX_TUNNEL_HTTP_TIMEOUT".into(), seconds.to_string());
@@ -1607,8 +1610,7 @@ impl RuntimeDriver for Sandboxd {
             .clone()
             .wait(Request::new(proto::WaitRequest { id }))
             .await
-            .map_err(unavailable)?
-            .into_inner();
+            .map_err(unavailable)?;
         Ok(runtime_failure(result))
     }
     async fn observe(&self, runtime_id: &str) -> Result<crate::RuntimeStatus> {
@@ -1793,23 +1795,28 @@ impl Sandboxd {
     }
 }
 
-fn runtime_failure(result: proto::WaitResponse) -> adx_core::RuntimeFailure {
-    let oom = result
-        .message
-        .contains("sandbox was oom-killed by the kernel");
+fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::RuntimeFailure {
+    use adx_core::RuntimeFailureReason::{Exited, OomKilled, RuntimeStopped};
+    let result = response.get_ref();
+    let (reason, message) = match response.metadata().get("sandboxd-exit-reason") {
+        Some(value) if value == "runtime_stopped" => (
+            RuntimeStopped,
+            "environment backend stopped before reporting the workload exit status",
+        ),
+        Some(value) if value == "oom_killed" => (OomKilled, "environment backend was OOM-killed"),
+        None if result.message
+            == "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)" =>
+        {
+            (OomKilled, "environment backend was OOM-killed")
+        }
+        _ => (Exited, "environment backend exited"),
+    };
     adx_core::RuntimeFailure {
         probe_failure: None,
-        reason: if oom {
-            adx_core::RuntimeFailureReason::OomKilled
-        } else {
-            adx_core::RuntimeFailureReason::Exited
-        },
+        reason,
         exit_code: Some(result.exit_code),
-        message: if oom {
-            "environment backend was OOM-killed".into()
-        } else {
-            "environment backend exited".into()
-        },
+        message: message.into(),
+        quota: None,
     }
 }
 
@@ -2080,6 +2087,12 @@ mod tests {
         tunneled.execution.tunnel_http_timeout_seconds = Some(3600);
         let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
         assert_eq!(explicit.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "3600");
+        tunneled.execution.tunnel_max_inflight = Some(32);
+        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        assert_eq!(explicit.envs["ADX_TUNNEL_MAX_INFLIGHT"], "32");
+        tunneled.execution.tunnel_max_inflight = Some(65);
+        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
+        tunneled.execution.tunnel_max_inflight = Some(32);
         tunneled.execution.tunnel_http_timeout_seconds = Some(0);
         assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
         assert!(request.sandbox_id.is_empty());

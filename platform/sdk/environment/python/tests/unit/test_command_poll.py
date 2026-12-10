@@ -3,7 +3,7 @@
 import asyncio
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call as mock_call
 
 import httpx
 import pytest
@@ -278,15 +278,22 @@ def test_local_deadline_after_noop_kill_returns_authoritative_result(clock, runn
     terminal = CommandResult("done", "", 0, status=CommandStatus.SUCCEEDED)
 
     def wait(timeout):
-        if timeout:
+        if clock.now < 3:
             clock.now += 3
             return CommandResult("", "", None, status=CommandStatus.RUNNING, error_code="WAIT_TIMEOUT")
+        # Capture publishes just after the execution deadline. A zero wait
+        # would return the intermediate state instead of the final output.
+        if timeout < 0.02:
+            return CommandResult("", "", None, status=CommandStatus.RUNNING, error_code="WAIT_TIMEOUT")
+        clock.now += 0.02
         return terminal
 
     handle.wait.side_effect = wait
     handle.kill.return_value = False
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
     handle.kill.assert_called_once_with()
+    assert handle.wait.call_args_list == [mock_call(3), mock_call(10)]
+    assert clock.now == pytest.approx(3.02)
 
 
 @pytest.mark.parametrize(
@@ -305,7 +312,6 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
         if len(waits) == 1:
             clock.now += 3
             raise TimeoutError("notification wait expired")
-        assert timeout == 0
         return terminal
 
     handle.wait.side_effect = wait
@@ -316,7 +322,7 @@ def test_local_deadline_racing_remote_completion_returns_terminal_result(clock, 
     )
     assert collection._run_with_poll("sleep 3", None, None, 3) is terminal
     handle.kill.assert_called_once_with()
-    assert len(waits) == 2
+    assert waits == [3, 10]
 
 
 @pytest.mark.parametrize("code,payload", [(401, {}), (400, {"error_code": "INVALID_COMMAND_ID"})])

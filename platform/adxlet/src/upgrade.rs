@@ -462,6 +462,48 @@ impl crate::Adxlet {
         self.inspect_upgrade_environment(None).await
     }
 
+    pub(crate) async fn check_node_recovery_admission(
+        &self,
+        request: adx_protocol::control::NodeRecoveryAdmissionRequest,
+    ) -> Result<()> {
+        let resources = request
+            .resources
+            .ok_or_else(|| Error::Invalid("recovery resources required".into()))?;
+        let resources = adx_core::Resources {
+            cpu_millis: resources.cpu_millis,
+            memory_bytes: resources.memory_bytes,
+            disk_bytes: resources.disk_bytes,
+        };
+        resources.validate()?;
+        if request.runtime_class.trim().is_empty() {
+            return Err(Error::Invalid("recovery runtime class required".into()));
+        }
+        let ready = self.lifecycle_ready.read().await;
+        if !*ready || self.is_draining() || self.authority_reconciling.load(Ordering::Acquire) {
+            return Err(Error::NoCapacity);
+        }
+        let control = self.services.upgrade.control()?.ok_or(Error::Conflict)?;
+        if control.task_id != request.task_id
+            || control.epoch != request.epoch
+            || control.node_session_id != request.node_session_id
+            || control.revision != request.control_revision
+            || control.phase != "draining"
+        {
+            return Err(Error::Conflict);
+        }
+        let admission = self
+            .services
+            .admission
+            .lock()
+            .map_err(|_| Error::Unavailable("node admission state unavailable".into()))?;
+        if admission.check_runtime(&request.runtime_class).is_err()
+            || !resources.fits(&admission.ledger.available())
+        {
+            return Err(Error::NoCapacity);
+        }
+        Ok(())
+    }
+
     pub(crate) async fn inspect_upgrade_environment(
         &self,
         environment: Option<&str>,
@@ -583,3 +625,7 @@ fn scoped_count<K: Ord, V>(
             .count(),
     )
 }
+
+#[cfg(test)]
+#[path = "upgrade_heartbeat_tests.rs"]
+mod heartbeat_tests;

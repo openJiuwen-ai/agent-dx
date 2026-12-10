@@ -19,13 +19,20 @@ pub struct Authority {
     pub departures: Arc<Mutex<Vec<pb::UnregisterNodeRequest>>>,
     pub stall_unregister: Arc<AtomicBool>,
     pub reports: Arc<Mutex<Vec<pb::RegisterNodeRequest>>>,
+    pub report_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    pub report_received: Arc<tokio::sync::Notify>,
     pub records: Arc<Mutex<Vec<pb::EnvironmentRecord>>>,
     pub unavailable: Arc<AtomicBool>,
     pub reject_ready: Arc<AtomicBool>,
     pub stall_report: Arc<AtomicBool>,
+    pub block_next_report: Arc<AtomicBool>,
+    pub report_entered: Arc<tokio::sync::Notify>,
+    pub report_release: Arc<tokio::sync::Notify>,
     pub requires_handshake: Arc<AtomicBool>,
     pub block_inspect: Arc<AtomicBool>,
+    pub reject_inspect: Arc<AtomicBool>,
     pub epoch: Arc<AtomicU64>,
+    pub upgrade_control: Arc<Mutex<Option<pb::NodeUpgradeControl>>>,
     pub inspect_entered: Arc<tokio::sync::Notify>,
     pub inspect_release: Arc<tokio::sync::Notify>,
 }
@@ -58,11 +65,21 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         }
         let rejected = !report.reconciling && self.reject_ready.load(Ordering::SeqCst);
         self.reports.lock().unwrap().push(report);
+        self.report_times
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        self.report_received.notify_one();
+        if self.block_next_report.swap(false, Ordering::SeqCst) {
+            self.report_entered.notify_one();
+            self.report_release.notified().await;
+        }
         if rejected {
             return Err(Status::unavailable("ready report rejected"));
         }
         Ok(Response::new(pb::RegisterNodeResponse {
             coordinator_epoch: self.epoch.load(Ordering::SeqCst),
+            upgrade_control: self.upgrade_control.lock().unwrap().clone(),
             ..Default::default()
         }))
     }
@@ -75,16 +92,22 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             let latest = reports.last().unwrap();
             assert!(!latest.reconciling || !latest.accepting_allocations);
         }
+        if self.reject_inspect.load(Ordering::SeqCst) {
+            return Err(Status::failed_precondition(
+                "node session changed during inspection",
+            ));
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(Status::unavailable("authority unavailable"));
         }
+        let coordinator_epoch = self.epoch.load(Ordering::SeqCst);
         if self.block_inspect.load(Ordering::SeqCst) {
             self.inspect_entered.notify_one();
             self.inspect_release.notified().await;
         }
         Ok(Response::new(pb::InspectNodeResponse {
             records: self.records.lock().unwrap().clone(),
-            coordinator_epoch: self.epoch.load(Ordering::SeqCst),
+            coordinator_epoch,
             ..Default::default()
         }))
     }
@@ -99,6 +122,31 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         &self,
         _: Request<pb::GetSchedulingQueueRequest>,
     ) -> Result<Response<pb::GetSchedulingQueueResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    async fn add_denied_host_path(
+        &self,
+        _: Request<pb::AddDeniedHostPathRequest>,
+    ) -> Result<Response<pb::AddDeniedHostPathResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    async fn remove_denied_host_path(
+        &self,
+        _: Request<pb::RemoveDeniedHostPathRequest>,
+    ) -> Result<Response<pb::RemoveDeniedHostPathResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    async fn list_denied_host_paths(
+        &self,
+        _: Request<pb::ListDeniedHostPathsRequest>,
+    ) -> Result<Response<pb::ListDeniedHostPathsResponse>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
+    type WatchHostPathPolicyStream = tokio_stream::Empty<Result<pb::HostPathPolicyFrame, Status>>;
+    async fn watch_host_path_policy(
+        &self,
+        _: Request<pb::WatchHostPathPolicyRequest>,
+    ) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
     async fn set_node_scheduling(
@@ -169,7 +217,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
     }
     async fn retire_dormant(
         &self,
-        _: Request<pb::GetEnvironmentRequest>,
+        _: Request<pb::RetireDormantRequest>,
     ) -> Result<Response<pb::EnvironmentResult>, Status> {
         Err(Status::unimplemented("unused test RPC"))
     }
@@ -187,6 +235,9 @@ pub struct Fixture {
         pb::coordinator_service_client::CoordinatorServiceClient<adx_transport::rpc::RpcChannel>,
     pub registration: pb::RegisterNodeRequest,
     task: JoinHandle<()>,
+    pub reporting: Option<adxlet::node_reconciliation::NodeReporter>,
+    reporting_task: Option<JoinHandle<Result<(), Status>>>,
+    samples: Option<tokio::sync::watch::Sender<pb::RegisterNodeRequest>>,
 }
 impl Fixture {
     pub async fn new() -> Self {
@@ -222,7 +273,49 @@ impl Fixture {
                 ..Default::default()
             },
             task,
+            reporting: None,
+            reporting_task: None,
+            samples: None,
         }
+    }
+    pub fn start_reporting(&mut self, manager: &Adxlet, timeout: Duration, interval: Duration) {
+        if let Some(samples) = &self.samples {
+            samples.send_replace(self.registration.clone());
+            return;
+        }
+        let (reporting, task) = adxlet::node_reconciliation::NodeReporting::new(
+            manager.clone(),
+            self.client.clone(),
+            self.registration.clone(),
+            timeout,
+            interval,
+        )
+        .unwrap();
+        let (samples, latest) = tokio::sync::watch::channel(self.registration.clone());
+        self.samples = Some(samples);
+        self.reporting = Some(reporting);
+        self.reporting_task = Some(tokio::spawn(task.run(move |registration| {
+            let latest = latest.borrow();
+            registration.capacity.clone_from(&latest.capacity);
+            registration.devices.clone_from(&latest.devices);
+            registration
+                .storage_mounts
+                .clone_from(&latest.storage_mounts);
+            registration
+                .runtime_classes
+                .clone_from(&latest.runtime_classes);
+        })));
+    }
+    pub fn stop_reporting(&mut self) -> Option<JoinHandle<Result<(), Status>>> {
+        let task = self.reporting_task.take();
+        if let Some(task) = &task {
+            task.abort();
+        }
+        self.samples = None;
+        if let Some(reporting) = self.reporting.take() {
+            self.registration = reporting.state().registration;
+        }
+        task
     }
     pub async fn cycle(&mut self, manager: &Adxlet) -> Result<(), Status> {
         self.cycle_with_journal(manager, None).await
@@ -232,20 +325,42 @@ impl Fixture {
         manager: &Adxlet,
         journal: Option<&adxlet::journal::JournalSink>,
     ) -> Result<(), Status> {
-        adxlet::node_reconciliation::reconcile_node(
+        // Recovery scenarios explicitly hand a reconciling session to a new
+        // reporter. Endpoint replacement itself preserves the live session.
+        if self.registration.reconciling
+            && self
+                .reporting
+                .as_ref()
+                .is_some_and(|reporting| !reporting.state().registration.reconciling)
+        {
+            let mut registration = self.registration.clone();
+            if let Some(task) = self.stop_reporting() {
+                let _ = task.await;
+            }
+            registration.heartbeat_sequence = registration
+                .heartbeat_sequence
+                .max(self.registration.heartbeat_sequence);
+            self.registration = registration;
+        }
+        self.start_reporting(manager, Duration::from_secs(2), Duration::from_millis(10));
+        let reporting = self.reporting.as_ref().unwrap();
+        let result = adxlet::node_reconciliation::reconcile_node(
             &mut self.client,
-            &mut self.registration,
+            reporting,
             manager,
             journal,
             Duration::from_secs(2),
             Duration::from_millis(10),
         )
-        .await
+        .await;
+        self.registration = reporting.state().registration;
+        result
     }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.task.abort();
+        self.stop_reporting();
     }
 }
 

@@ -28,6 +28,46 @@ use tonic::{Request, Response, Status};
 include!("support/create_fixture.rs");
 
 #[tokio::test]
+async fn native_and_e2b_snapshot_creates_forward_deployment_resource_policy() {
+    for local_first in [false, true] {
+        let fixture =
+            Fixture::with_resources(600, local_first, None, json!({"cpu":4,"memory":2,"disk":8}))
+                .await;
+        let headers = [
+            ("Authorization", format!("Bearer {}", "k".repeat(32))),
+            ("Content-Type", "application/json".into()),
+            ("X-API-Key", "k".repeat(32)),
+        ];
+        for (path, body) in [
+            (
+                "/api/environment/v1/environments",
+                json!({"name":"resource-clone","snapshotId":"base-snapshot"}),
+            ),
+            (
+                "/sandboxes",
+                json!({"templateID":"base-snapshot","timeout":60}),
+            ),
+        ] {
+            let response = http::request(
+                fixture.api.clone(),
+                "POST",
+                path,
+                &headers,
+                &body.to_string(),
+            )
+            .await;
+            assert!(response.status().is_success(), "{:?}", response.body());
+        }
+        let policies = fixture.state.snapshot_resource_policies.lock().unwrap();
+        assert_eq!(policies.len(), 2);
+        for policy in policies.iter() {
+            let policy = policy.as_ref().unwrap();
+            assert_eq!((policy.cpu, policy.memory, policy.disk), (4.0, 2.0, 8.0));
+        }
+    }
+}
+
+#[tokio::test]
 async fn unsupported_runtime_create_options_return_not_started_without_submission() {
     let fixture = Fixture::new().await;
     let headers = [
@@ -104,9 +144,55 @@ async fn http_create_returns_the_persisted_tunnel_timeout_on_reuse() {
 }
 
 #[tokio::test]
-async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
+async fn http_create_returns_the_persisted_tunnel_concurrency_on_reuse() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     let fixture = Fixture::new().await;
+    let headers = [
+        ("Authorization", format!("Bearer {}", "k".repeat(32))),
+        ("Content-Type", "application/json".into()),
+    ];
+    for (requested, newly_created) in [(32, true), (64, false)] {
+        let response = http::request(
+            fixture.api.clone(),
+            "POST",
+            "/api/environment/v1/environments",
+            &headers,
+            &json!({
+                "name":"tunneled", "image":"tools:1",
+                "tunnel":{"enabled":true,"maxInflight":requested}
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), 200, "{:?}", response.body());
+        let envelope: Value = serde_json::from_slice(response.body()).unwrap();
+        let result: Value =
+            serde_json::from_slice(&STANDARD.decode(envelope["data"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(result["newlyCreated"], newly_created);
+        assert_eq!(result["tunnel"]["maxInflight"], 32);
+        let environments = fixture.state.owners.lock().unwrap();
+        let spec = environments[result["environmentId"].as_str().unwrap()]
+            .record
+            .as_ref()
+            .unwrap()
+            .spec
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            spec.execution.as_ref().unwrap().tunnel_max_inflight,
+            Some(32)
+        );
+        assert!(!spec.env.contains_key("ADX_TUNNEL_MAX_INFLIGHT"));
+    }
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_ready() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let fixture =
+        Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
     let id = "8ae5d16d-545e-4a25-9773-2f51464003b5";
     let path = format!("/api/environment/v1/snapshot-preparations/{id}");
     let volume_id = format!("adx-agent-seed-{id}");
@@ -156,6 +242,21 @@ async fn native_preparation_forwards_seed_volume_and_reads_the_same_job_until_re
         let request = &requests[0];
         assert_eq!(request.preparation_id, id);
         let spec: adx_core::EnvironmentSpec = request.spec.clone().unwrap().try_into().unwrap();
+        assert_eq!(spec.resources.cpu_millis, 500);
+        assert_eq!(spec.resources.memory_bytes, 2048 << 20);
+        assert_eq!(spec.execution.limits.cpu_millis, 2000);
+        assert_eq!(spec.execution.limits.memory_bytes, 4096 << 20);
+        let registered = fixture.state.native_preparation.lock().unwrap();
+        assert_eq!(
+            registered
+                .as_ref()
+                .unwrap()
+                .resources
+                .as_ref()
+                .unwrap()
+                .cpu_millis,
+            500
+        );
         let adx_core::execution::MountSource::Volume(target) = &spec.execution.mounts[0].source
         else {
             panic!("expected a managed volume");
@@ -642,7 +743,8 @@ async fn completed_cache_capacity_never_rejects_new_creates() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn e2b_create_through_http_listener_completes_on_default_worker_stack() {
-    let fixture = Fixture::new().await;
+    let fixture =
+        Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let api = fixture.api.clone();
@@ -1326,6 +1428,74 @@ async fn registered_family_cannot_create_for_a_different_tenant() {
     .await;
     assert_eq!(response.status().as_u16(), 404);
     assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn native_create_identity_replay_preserves_the_original_environment_and_configuration() {
+    let fixture = Fixture::new().await;
+    let mut original = spec("identity-owner");
+    original.image = "original-image".into();
+    let first = fixture
+        .service
+        .create(
+            original.clone(),
+            json!({"name":"identity-owner", "image":"original-image"}),
+            "identity-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    let mut changed = spec("different-name");
+    changed.image = "different-image".into();
+    let replay = fixture
+        .service
+        .create(
+            changed.clone(),
+            json!({"name":"different-name", "image":"different-image"}),
+            "identity-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["environmentId"], first["environmentId"]);
+    assert_eq!(replay["requestId"], "identity-request");
+    assert_eq!(replay["newlyCreated"], true);
+    assert_eq!(fixture.state.create_calls.load(Ordering::SeqCst), 1);
+    assert!(!fixture
+        .state
+        .owners
+        .lock()
+        .unwrap()
+        .contains_key("different-name"));
+
+    // A distinct request for the already-running name reuses the current Env.
+    // It does not rewrite its image or claim ownership of initialization.
+    changed.id = original.id.clone();
+    let reused = fixture
+        .service
+        .create(
+            changed,
+            json!({"name":"identity-owner", "image":"different-image"}),
+            "another-request",
+            &caller(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reused["environmentId"], first["environmentId"]);
+    assert_eq!(reused["requestId"], "identity-request");
+    assert_eq!(reused["newlyCreated"], false);
+    assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fixture.state.owners.lock().unwrap()["identity-owner"]
+            .record
+            .as_ref()
+            .unwrap()
+            .spec
+            .as_ref()
+            .unwrap()
+            .image,
+        "original-image"
+    );
 }
 
 #[tokio::test]
@@ -2542,41 +2712,32 @@ async fn traced_create(
     });
     let before = exporter.get_finished_spans().unwrap().len();
     let input = json!({"name":"trace-create", "image":"image", "runtimeClass":"runsc"});
-    let embedded = mode == "embedded";
-    let service = api.environment_service.clone();
     let mode = mode.to_owned();
     let request = tokio::spawn(async move {
-        if embedded {
-            let result = adx_observability::trace::Trace::child("test.embedded_create")
-                .run(service.create_request(input, "trace-create", &caller()))
-                .await;
-            assert_eq!(result.is_err(), failure);
-        } else {
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
-            let response = client
-                .post(format!("http://{address}/api/environment/v1/environments"))
-                .header(
-                    "authorization",
-                    format!("Bearer {}", "trace-test".repeat(4)),
-                )
-                .header(
-                    "accept",
-                    if mode == "sse" {
-                        "text/event-stream"
-                    } else {
-                        "application/json"
-                    },
-                )
-                .body(input.to_string())
-                .send()
-                .await
-                .unwrap();
-            let text = response.text().await.unwrap();
-            if mode == "sse" {
-                assert!(text.contains("event: final"), "{text}");
-            }
-            assert_eq!(text.contains("error"), failure, "{text}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client
+            .post(format!("http://{address}/api/environment/v1/environments"))
+            .header(
+                "authorization",
+                format!("Bearer {}", "trace-test".repeat(4)),
+            )
+            .header(
+                "accept",
+                if mode == "sse" {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .body(input.to_string())
+            .send()
+            .await
+            .unwrap();
+        let text = response.text().await.unwrap();
+        if mode == "sse" {
+            assert!(text.contains("event: final"), "{text}");
         }
+        assert_eq!(text.contains("error"), failure, "{text}");
     });
     fixture.wait_starts(1).await;
     let in_progress = exporter.get_finished_spans().unwrap();
@@ -2617,14 +2778,14 @@ async fn traced_create(
 }
 
 #[tokio::test]
-async fn create_total_span_matches_metric_boundary_for_json_sse_and_embedded() {
+async fn create_total_span_matches_metric_boundary_for_json_and_sse() {
     let _serial = TRACE_TEST_LOCK.lock().await;
     let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
     opentelemetry::global::set_tracer_provider(provider.clone());
-    for mode in ["json", "sse", "embedded"] {
+    for mode in ["json", "sse"] {
         let (spans, metrics) = traced_create(&exporter, mode, false, false).await;
         let creates: Vec<_> = spans
             .iter()
@@ -2682,14 +2843,7 @@ async fn create_total_span_matches_metric_boundary_for_json_sse_and_embedded() {
             parent.span_context.trace_id(),
             create.span_context.trace_id()
         );
-        assert_eq!(
-            parent.name,
-            if mode == "embedded" {
-                "test.embedded_create"
-            } else {
-                "POST /api/environment/v1/environments"
-            }
-        );
+        assert_eq!(parent.name, "POST /api/environment/v1/environments");
         if mode == "sse" {
             assert!(parent.end_time < create.end_time);
         }
@@ -2765,14 +2919,14 @@ async fn local_first_create_propagates_trace_into_node_rpc() {
 }
 
 #[tokio::test]
-async fn create_total_span_records_errors_for_json_sse_and_embedded() {
+async fn create_total_span_records_errors_for_json_and_sse() {
     let _serial = TRACE_TEST_LOCK.lock().await;
     let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
     opentelemetry::global::set_tracer_provider(provider.clone());
-    for mode in ["json", "sse", "embedded"] {
+    for mode in ["json", "sse"] {
         let (spans, _) = traced_create(&exporter, mode, true, false).await;
         let create = spans
             .iter()
@@ -2815,12 +2969,10 @@ async fn cancelled_create_ends_total_span_without_losing_its_parent() {
     let service = fixture.service.clone();
     let request = tokio::spawn(
         adx_observability::trace::Trace::child("test.cancelled_create").run(async move {
+            let input = json!({"name":"cancelled-create","image":"image"});
+            let spec = service.prepare_create(input.clone(), &caller()).unwrap();
             service
-                .create_request(
-                    json!({"name":"cancelled-create","image":"image"}),
-                    "cancelled-create",
-                    &caller(),
-                )
+                .create(spec, input, "cancelled-create", &caller())
                 .await
         }),
     );
@@ -3016,4 +3168,143 @@ async fn busy_template_delete_uses_e2b_bad_request_without_snapshot_fallback() {
     .await;
     assert_eq!(response.status().as_u16(), 400);
     assert_eq!(fixture.state.snapshot_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn http_oversubscription_reaches_central_and_local_first_rpc_without_changing_limits() {
+    for local_first in [false, true] {
+        let fixture =
+            Fixture::with_resources(600, local_first, None, json!({"cpu":4,"memory":2,"disk":8}))
+                .await;
+        if local_first {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fixture.clients.nodes().await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        for (i, mut body) in [
+            json!({"cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
+            json!({"cpu":9000,"memory":8192,"storageMb":800,
+                   "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80}),
+            json!({"cpu":2000,"memory":1024,"storageMb":80}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body["image"] = json!("tools:1");
+            body["name"] = json!(format!("ratio-{i}"));
+            for _ in 0..2 {
+                let response = http::request(
+                    fixture.api.clone(),
+                    "POST",
+                    "/api/environment/v1/environments",
+                    &[
+                        ("Authorization", format!("Bearer {}", "k".repeat(32))),
+                        ("Content-Type", "application/json".into()),
+                        ("X-Request-Id", format!("ratio-{i}")),
+                    ],
+                    &body.to_string(),
+                )
+                .await;
+                assert_eq!(response.status(), 200, "{:?}", response.body());
+            }
+        }
+        let owners = fixture.state.owners.lock().unwrap();
+        assert_eq!(owners.len(), 3);
+        for owner in owners.values() {
+            let spec = owner.record.as_ref().unwrap().spec.as_ref().unwrap();
+            let requests = spec.resources.as_ref().unwrap();
+            let limits = spec.execution.as_ref().unwrap().limits.as_ref().unwrap();
+            assert_eq!(
+                (
+                    requests.cpu_millis,
+                    requests.memory_bytes,
+                    requests.disk_bytes
+                ),
+                (500, 512 << 20, 10 << 20)
+            );
+            assert_eq!(
+                (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),
+                (2000, 1024 << 20, 80 << 20)
+            );
+        }
+        assert_eq!(fixture.state.starts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            fixture.state.local_persistence.lock().unwrap().len(),
+            if local_first { 3 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_resource_policy_preserves_default_requests_and_applies_explicit_ratio_one() {
+    for local_first in [false, true] {
+        for (policy, expected) in [
+            (Value::Null, (500, 256 << 20, 10 << 20)),
+            (json!({}), (2000, 1024 << 20, 80 << 20)),
+            (
+                json!({"cpu":1,"memory":1,"disk":1}),
+                (2000, 1024 << 20, 80 << 20),
+            ),
+        ] {
+            let fixture = Fixture::with_resources(600, local_first, None, policy).await;
+            if local_first {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while fixture.clients.nodes().await.is_err() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let response = http::request(
+                fixture.api.clone(),
+                "POST",
+                "/api/environment/v1/environments",
+                &[
+                    ("Authorization", format!("Bearer {}", "k".repeat(32))),
+                    ("Content-Type", "application/json".into()),
+                ],
+                &json!({"name":"policy", "image":"tools:1",
+                    "cpu":500,"memory":256,"storageMb":10,
+                    "cpu_limit":2000,"mem_limit":1024,"storage_limit_mb":80})
+                .to_string(),
+            )
+            .await;
+            assert_eq!(response.status(), 200, "{:?}", response.body());
+            let owners = fixture.state.owners.lock().unwrap();
+            assert_eq!(owners.len(), 1);
+            let spec = owners
+                .values()
+                .next()
+                .unwrap()
+                .record
+                .as_ref()
+                .unwrap()
+                .spec
+                .as_ref()
+                .unwrap();
+            let requests = spec.resources.as_ref().unwrap();
+            let limits = spec.execution.as_ref().unwrap().limits.as_ref().unwrap();
+            assert_eq!(
+                (
+                    requests.cpu_millis,
+                    requests.memory_bytes,
+                    requests.disk_bytes
+                ),
+                expected
+            );
+            assert_eq!(
+                (limits.cpu_millis, limits.memory_bytes, limits.disk_bytes),
+                (2000, 1024 << 20, 80 << 20)
+            );
+            assert_eq!(
+                fixture.state.local_persistence.lock().unwrap().len(),
+                usize::from(local_first)
+            );
+        }
+    }
 }

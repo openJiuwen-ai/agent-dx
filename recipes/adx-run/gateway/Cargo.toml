@@ -1,0 +1,58 @@
+[package]
+name = "adx-agent-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Official adx-run ingress composing data-plane-gateway with Agent v2 routes and SSH"
+
+[lints]
+workspace = true
+
+[lib]
+name = "adx_agent_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "adx-run-ingress"
+path = "src/bin/run_ingress.rs"
+
+[dependencies]
+adx-agent-api = { path = "../api" }
+adx-agent-core = { path = "../crates/core" }
+adx-observability = { path = "../../../crates/observability" }
+adx-process = { path = "../../../crates/process" }
+adx-transport = { path = "../../../crates/transport" }
+data-plane-gateway = { path = "../../../gateway" }
+async-trait = "0.1"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1.13.0", features = ["client", "server", "http1", "http2"] }
+percent-encoding = "2"
+russh = { version = "0.63.3", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "io-util", "io-std", "time", "signal", "sync", "fs"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+adx-activator = { path = "../activator" }
+adx-agent-store = { path = "../crates/store", features = ["test-memory"] }
+adx-apiserver = { path = "../../../gateway/apiserver" }
+adx-protocol = { path = "../../../platform/crates/protocol" }
+axum = { version = "0.7", default-features = false, features = ["http1", "json", "tokio"] }
+data-plane-gateway = { path = "../../../gateway", features = ["mock-e2e"] }
+futures-util = "0.3"
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "server-auto"] }
+rand = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tonic = "0.12"
