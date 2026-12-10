@@ -630,10 +630,9 @@ impl Engine {
             let failure = json!({"code":"UpgradeFailed", "message":error.to_string()});
             let persistence_failed = self.persistence_failed;
             let entry = self.current_mut()?;
-            // Only an actually spawned candidate can authorize automatic rollback.
-            let candidate_failed = !entry.view["candidate_pid"].is_null()
-                && !entry.rollback_spawned
-                && entry.view["target_error"].is_null();
+            // The spawn budget is consumed after reaping the old child, even if spawn fails.
+            let candidate_failed =
+                entry.spawned && !entry.rollback_spawned && entry.view["target_error"].is_null();
             if candidate_failed {
                 entry.view["target_error"] = failure.clone();
             }
@@ -648,7 +647,10 @@ impl Engine {
             if !persistence_failed {
                 if candidate_failed {
                     let index = self.node_index.ok_or("adxlet index missing")?;
-                    if self.current_mut()?.view["candidate_reaped"] == true {
+                    let entry = self.current_mut()?;
+                    if entry.view["candidate_pid"].is_null()
+                        || entry.view["candidate_reaped"] == true
+                    {
                         self.stage = Some(self.rollback()?);
                     } else {
                         let node = &mut children[index];
@@ -679,8 +681,10 @@ impl Engine {
 
     fn rollback(&mut self) -> Result<Stage> {
         let entry = self.current_mut()?;
-        if entry.view["candidate_reaped"] != true || entry.rollback_spawned {
-            return Err("rollback requires a reaped candidate and unconsumed budget".into());
+        if (!entry.view["candidate_pid"].is_null() && entry.view["candidate_reaped"] != true)
+            || entry.rollback_spawned
+        {
+            return Err("rollback requires no live candidate and unconsumed budget".into());
         }
         let artifact = PathBuf::from(
             entry.view["old_binary"]

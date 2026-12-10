@@ -55,7 +55,10 @@ running adxlet. With a nonempty `ADX_POD_UID`, the successful version is also
 recorded in `upgrade-adxlet/task.json` for supervisor restarts within that Pod.
 Startup verifies and selects that cached executable before selecting the
 manifest's adxlet; a missing or corrupt committed artifact fails startup.
-Successful rollback records the restored version. Later failed attempts retain
+After the old adxlet exits successfully, a candidate startup failure (including
+failure to create its process) attempts one rollback to the pinned original.
+An existing candidate must be reaped before rollback starts. Successful rollback
+records the restored version. Later failed attempts retain
 the last committed version. Old task results still report `unknown` after a
 supervisor restart; the startup selection does not replay an old task.
 
