@@ -94,7 +94,7 @@ call_probe probe/release --data ''
 curl_probe http://127.0.0.1:18081/api/instances > out/helm-quickstart/probe/released.json
 ```
 
-创建和复用均应返回 `exit_code: 0`，stdout 中含 `adx-tool-ok`。释放应返回 `{"released":true}`。对照实例 ID 验证两次工具调用使用同一个额外的 Environment，且释放后只剩下启动工具前的实例。
+创建和复用均应返回 `exit_code: 0`，标准输出中含 `adx-tool-ok`。释放应返回 `{"released":true}`。对照实例 ID 验证两次工具调用使用同一个额外的 Environment，且释放后只剩下启动工具前的实例。
 
 ```bash
 python3 - <<'PY'
@@ -128,4 +128,4 @@ curl_probe -X DELETE "$binding_url"
 
 最后一条命令删除本案例创建的 Agent Binding 和对应的 Agent Environment。
 
-原 IaC 案例记录了北京测试环境中的 shell 调用、工具 Environment 复用和主动释放。该记录使用 HTTPS 和租户 Key。 [原始案例](https://atomgit.com/neatline/agent-dx-iac/blob/codex%2Fadx-core-deployment/docs/agent-core-probe.md) · [固定版本 Provider 源码](https://atomgit.com/openJiuwen/agent-core/blob/3a02b271f8b9270e16a8604e6f951a74258186b0/openjiuwen/extensions/sys_operation/sandbox/providers/adx.py)
+[固定版本的 Provider 源码](https://atomgit.com/openJiuwen/agent-core/blob/3a02b271f8b9270e16a8604e6f951a74258186b0/openjiuwen/extensions/sys_operation/sandbox/providers/adx.py)

@@ -6,7 +6,7 @@
 
 <p align="center"><strong>English</strong> | <a href="README.zh.md">Chinese</a></p>
 
-Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate for openJiuwen Agent Runtime. Its core platform provides a public Environment API and SDK, distributed scheduling, isolated execution, shared Gateway data-plane forwarding, runtime operations, checkpoint recovery, and deployment tooling, while keeping the execution backend replaceable. An official optional Agent recipe in [`recipes/adx-run/`](recipes/adx-run/README.md) layers Template/AgentBinding management, stateless `adx-activator` processes, and `adx-run-ingress` (composing `data-plane-gateway` in-process) on top of the Environment API without modifying the platform core.
+Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate for openJiuwen Agent Runtime. Its core platform provides a public Environment API and SDK, distributed scheduling, isolated execution, shared Gateway data-plane forwarding, runtime operations, checkpoint recovery, and deployment tooling, while keeping the execution backend replaceable. Optional Agent capabilities include publishing templates, managing bindings, and starting Agents on first access. [Agent guide](recipes/adx-run/README.md)
 
 <p align="center">
   <a href="#-quick-start">🚀 Quick start</a> ·

@@ -4,7 +4,7 @@
 
 ## 安装 adx-run
 
-准备在 `/opt/adx/bin` 包含 `adx-activator` 和 `adx-run-ingress` 的镜像。二进制的构建与打包入口见 [Agent 部署说明](README.md#building-the-adx-run-recipe)。
+准备在 `/opt/adx/bin` 包含 `adx-activator` 和 `adx-run-ingress` 的镜像。[构建与打包](README.md#构建与打包)
 
 在主仓根目录，将下面的配置保存为 `out/helm-quickstart/run-values.yaml`，替换镜像地址。两份 values 中的通信模式和租户名必须相同。按 Core 快速开始的默认配置，Agent release 复用同一命名空间的 `runtime-credentials`、镜像拉取 Secret、API Server 和 Redis。
 
@@ -103,6 +103,6 @@ curl --fail-with-body --silent --show-error -X DELETE \
   "http://127.0.0.1:18081/api/agent/v2/templates/hello-http/versions/$template_version/bindings/first-demo"
 ```
 
-更多模板、别名和转发参数见 [Agent API 使用说明](../README.md)。
+更多模板、别名和转发参数见 [接口与配置参考](../reference.md)。
 
-接下来可以运行 [Agent Core 探针案例](agent-core-probe.md)，验证 Agent 按需创建、复用和释放独立的工具 Environment。
+继续尝试业务网关或工具沙箱，见 [adx-run 快速开始](../quickstart.md)。
