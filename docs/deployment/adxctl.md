@@ -82,6 +82,10 @@ adxctl -c /srv/adx/node.yaml validate
 
 `run` 不转入后台。systemd、Pod 或其他进程管理器应直接托管它。supervisor 在 `state_dir` 创建锁和 `supervisor.sock`，同一目录只能运行一个部署。日志写入 `state_dir/logs/<service-id>.log`。
 
+每次 `run` 将组件配置写入 `state_dir/config-<Unix 毫秒时间戳>-<随机串>`，运行期间保留，供组件启动和自动重启使用。通过 `stop` 或 SIGTERM/SIGINT 成功停止全部受管组件后，supervisor 删除本次生成的配置目录。
+
+同一部署及其受管组件使用同一个 Unix 用户运行。Linux 上，下次 `run` 取得当前部署的状态目录锁后，检查该用户进程的启动参数和环境变量，回收无人引用的旧配置目录；其他用户的进程不参与检查。同用户进程的信息无法确认时，保留旧目录并记录日志，本次启动仍使用独立的新目录。回收只处理自动生成格式的真实目录，也识别以前生成的 `config-<PID>` 目录。显式 `render --output` 的审查目录应使用其他名称。
+
 `status` 返回子进程 PID、角色、重启次数、当前退出／启动失败标记和日志状态。进程退出或启动失败后，按 `restart_delay_ms` 持续重试，成功启动后清除失败标记。PID 存在只代表进程存活，不代表集群已经可以创建 Environment。AFS 服务配置了 `health_url` 时，supervisor 会查询 HTTP `/health`，只有返回 JSON 且 `status` 为 `ready` 才报告 ready；HTTP 200 但状态仍是 `starting` 或 `degraded` 不算 ready。
 
 `shutdown_mode` 控制退出策略，可选 `preserve`（默认）或 `drain`。`stop` 未传 `--mode` 时，以及 supervisor 收到 SIGTERM/SIGINT 时，都使用 supervisor 启动时加载的策略；`stop --mode preserve|drain` 只覆盖本次停止。运行中修改 YAML 不会改变已加载策略。`status` 输出 `shutdown_mode`，成功停止响应输出本次实际使用的模式。
