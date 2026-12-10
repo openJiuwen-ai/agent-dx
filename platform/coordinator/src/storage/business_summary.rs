@@ -1,10 +1,22 @@
-//! Fixed-dimension cumulative summary. Lifecycle Lua scripts apply exact decimal
-//! deltas with the object CAS; no extra round trip or summary CAS on writers.
+//! Fixed-dimension cumulative summary maintained in the lifecycle object CAS.
+//! Reconciliation copies bounded pages while writers mirror changed records,
+//! then sums the frozen copy and includes increments committed during summing.
 use super::observability::BusinessCounters;
 use super::*;
 
-// Decimal strings preserve the full u64 range (Lua numbers lose precision above
-// 2^53, Redis HINCRBY is signed). Compute all values before performing any writes.
+// A cancelled/failed auditor must not retain ownership or temporary records.
+// Only auditor progress renews this lease; writers inherit its remaining TTL.
+const AUDIT_LEASE_MILLIS: u64 = 60_000;
+
+#[cfg(test)]
+mod tests;
+
+// Decimal strings preserve full u64 precision, unlike Lua numbers or HINCRBY.
+// The record copy, delta buffer and ownership are temporary computation state;
+// suppress their AOF/replication traffic and restore REPL_ALL before durable
+// object/summary writes. The pending copy stays durable because INSTALL renames
+// it into the authoritative pending index. RDB may still capture temporary keys,
+// so Redis process identity also fences restart. See redis.set_repl in Redis Lua API.
 pub(super) const APPLY: &str = r#"
 local function decimal_add(a,b)
   local carry=0; local out=''; local i=#a; local j=#b
@@ -16,27 +28,202 @@ local function decimal_add(a,b)
   if #out>20 or (#out==20 and out>'18446744073709551615') then return nil end
   return out
 end
-local function business_apply(key,facts)
-  if facts[1]=='' then return end
-  local summary=key..':summary'; local writes={}; local valid=true
-  for _,delta in ipairs(facts[7]) do
-    local old=redis.call('HGET',summary,delta[1]) or '0'
-    local next=decimal_add(old,delta[2])
-    if not next then valid=false; break end
+local function business_add(key,deltas)
+  local writes={}
+  for _,delta in ipairs(deltas) do
+    local next=decimal_add(redis.call('HGET',key,delta[1]) or '0',delta[2])
+    if not next then return false end
     table.insert(writes,{delta[1],next})
   end
-  if valid then
-    for _,value in ipairs(writes) do redis.call('HSET',summary,value[1],value[2]) end
-  else
-    redis.call('HSET',summary,'ready','0')
+  for _,value in ipairs(writes) do redis.call('HSET',key,value[1],value[2]) end
+  return true
+end
+local function business_audit(key)
+  local marker=key..':audit'
+  local owner=redis.call('HGET',marker,'id')
+  if not owner then return nil end
+  local ttl=redis.call('PTTL',marker)
+  if ttl<=0 then return nil end
+  local prefix=marker..':'..owner
+  return {phase=redis.call('HGET',marker,'phase'),ttl=ttl,records=prefix..':records',pending=prefix..':pending',deltas=prefix..':deltas'}
+end
+local function business_record(audit,field,value)
+  if not audit then return end
+  if audit.phase=='copy' then
+    redis.set_repl(redis.REPL_NONE)
+    if value then redis.call('HSET',audit.records,field,value)
+    else redis.call('HDEL',audit.records,field) end
+    redis.call('PEXPIRE',audit.records,audit.ttl)
+    redis.set_repl(redis.REPL_ALL)
   end
+  if string.sub(field,1,16)=='retired-pending:' then
+    if value then redis.call('HSET',audit.pending,field,value)
+    else redis.call('HDEL',audit.pending,field) end
+    redis.call('PEXPIRE',audit.pending,audit.ttl)
+  end
+end
+local function business_apply(key,facts)
+  if facts[1]=='' then return end
+  local summary=key..':summary'
+  if not business_add(summary,facts[7]) then redis.call('HSET',summary,'ready','0') end
   redis.call('HINCRBY',summary,'revision',1)
+  local audit=business_audit(key)
+  if audit and audit.phase=='sum' and #facts[7]~=0 then
+    redis.set_repl(redis.REPL_NONE)
+    if not business_add(audit.deltas,facts[7]) then redis.call('HSET',audit.deltas,'overflow','1') end
+    redis.call('PEXPIRE',audit.deltas,audit.ttl)
+    redis.set_repl(redis.REPL_ALL)
+  end
+  if facts[4] and facts[4]~='' then
+    business_record(audit,facts[1],nil)
+    business_record(audit,facts[4],facts[6])
+  else
+    business_record(audit,facts[1],facts[3])
+  end
   if facts[4] and string.sub(facts[4],1,16)=='retired-pending:' then
     redis.call('HSET',key..':pending',facts[4],facts[6])
   end
 end
 "#;
 
+// All scripts fence the epoch and the unique auditor. No lifecycle writer waits
+// for the auditor. Page copies and write mirroring use the same Redis ordering.
+// Redis process identity fences cursors across restart; a connection change alone
+// does not invalidate a live server's cursor. INFO SERVER is already required by
+// the existing transport lease and runs only in auditor scripts.
+const BEGIN: &str = r#"
+redis.set_repl(redis.REPL_NONE)
+if redis.call('HGET',KEYS[1],'epoch')~=ARGV[1] then return {-1,''} end
+local server=string.match(redis.call('INFO','SERVER'),'run_id:(%w+)')
+if redis.call('HGET',KEYS[4],'epoch')==ARGV[1] and redis.call('HGET',KEYS[4],'server')==server then return {0,''} end
+redis.call('HSET',KEYS[4],'id',ARGV[2],'epoch',ARGV[1],'phase','copy','server',server)
+redis.call('PEXPIRE',KEYS[4],ARGV[3])
+return {1,redis.call('HGET',KEYS[1],'header')}
+"#;
+const PAGE: &str = r#"
+redis.set_repl(redis.REPL_NONE)
+if redis.call('HGET',KEYS[1],'epoch')~=ARGV[1] then return {-1,'0',{}} end
+if redis.call('HGET',KEYS[4],'id')~=ARGV[2] or redis.call('HGET',KEYS[4],'phase')~=ARGV[4]
+  or redis.call('HGET',KEYS[4],'server')~=string.match(redis.call('INFO','SERVER'),'run_id:(%w+)') then return {0,'0',{}} end
+local source=ARGV[4]=='copy' and KEYS[2] or KEYS[5]
+local page=redis.call('HSCAN',source,ARGV[5],'COUNT',512)
+local values={}
+if ARGV[4]=='copy' then
+  for i=1,#page[2],2 do
+    redis.call('HSET',KEYS[5],page[2][i],page[2][i+1])
+    if string.sub(page[2][i],1,16)=='retired-pending:' then
+      redis.set_repl(redis.REPL_ALL)
+      redis.call('HSET',KEYS[6],page[2][i],page[2][i+1])
+      redis.set_repl(redis.REPL_NONE)
+    end
+  end
+else values=page[2] end
+for i=4,7 do if i~=6 then redis.call('PEXPIRE',KEYS[i],ARGV[3]) end end
+redis.set_repl(redis.REPL_ALL)
+redis.call('PEXPIRE',KEYS[6],ARGV[3])
+return {1,page[1],values}
+"#;
+const FREEZE: &str = r#"
+redis.set_repl(redis.REPL_NONE)
+if redis.call('HGET',KEYS[1],'epoch')~=ARGV[1] then return -1 end
+if redis.call('HGET',KEYS[4],'id')~=ARGV[2] or redis.call('HGET',KEYS[4],'phase')~='copy'
+  or redis.call('HGET',KEYS[4],'server')~=string.match(redis.call('INFO','SERVER'),'run_id:(%w+)') then return 0 end
+redis.call('HSET',KEYS[4],'phase','sum')
+for i=4,7 do if i~=6 then redis.call('PEXPIRE',KEYS[i],ARGV[3]) end end
+redis.set_repl(redis.REPL_ALL)
+redis.call('PEXPIRE',KEYS[6],ARGV[3])
+return 1
+"#;
+const INSTALL: &str = r#"
+if redis.call('HGET',KEYS[1],'epoch')~=ARGV[1] then return {-1,{}} end
+if redis.call('HGET',KEYS[4],'id')~=ARGV[2] or redis.call('HGET',KEYS[4],'phase')~='sum'
+  or redis.call('HGET',KEYS[4],'server')~=string.match(redis.call('INFO','SERVER'),'run_id:(%w+)') then return {-3,{}} end
+if ARGV[6]~='' and redis.call('HGET',KEYS[1],'header')~=ARGV[6] then return {0,{}} end
+if redis.call('HGET',KEYS[7],'overflow')=='1' then return {-2,{}} end
+local values={}
+for i,value in ipairs(cjson.decode(ARGV[4])) do
+  local next=decimal_add(value,redis.call('HGET',KEYS[7],tostring(i-1)) or '0')
+  if not next then return {-2,{}} end
+  values[i]=next
+end
+for i,value in ipairs(values) do redis.call('HSET',KEYS[3],tostring(i-1),value) end
+redis.call('HSET',KEYS[3],'ready','1','started',ARGV[5],'epoch',ARGV[1])
+redis.call('HSETNX',KEYS[3],'revision','0')
+if ARGV[6]~='' then redis.call('HSET',KEYS[1],'header',ARGV[7]) end
+-- The pending copy stays live during summing; its rename includes every move.
+redis.call('UNLINK',KEYS[8])
+if redis.call('EXISTS',KEYS[6])==1 then
+  redis.call('RENAME',KEYS[6],KEYS[8]); redis.call('PERSIST',KEYS[8])
+end
+redis.call('UNLINK',KEYS[4],KEYS[5],KEYS[7])
+return {1,values}
+"#;
+const RELEASE: &str = r#"
+if redis.call('HGET',KEYS[4],'id')==ARGV[2] then redis.call('UNLINK',KEYS[4]) end
+redis.call('UNLINK',KEYS[5],KEYS[6],KEYS[7])
+return 1
+"#;
+
+struct Audit {
+    epoch: u64,
+    id: String,
+    keys: [String; 8],
+}
+impl Audit {
+    fn new(session: &Session) -> Self {
+        let business = format!("{}:business", session.store.key);
+        let marker = format!("{business}:audit");
+        let id = uuid::Uuid::new_v4().to_string();
+        let prefix = format!("{marker}:{id}");
+        Self {
+            epoch: session.epoch,
+            id,
+            keys: [
+                session.store.key.clone(),
+                business.clone(),
+                format!("{business}:summary"),
+                marker,
+                format!("{prefix}:records"),
+                format!("{prefix}:pending"),
+                format!("{prefix}:deltas"),
+                format!("{business}:pending"),
+            ],
+        }
+    }
+    fn command(&self, script: &str) -> redis::Cmd {
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(script)
+            .arg(self.keys.len())
+            .arg(&self.keys)
+            .arg(self.epoch.to_string())
+            .arg(&self.id)
+            .arg(AUDIT_LEASE_MILLIS);
+        command
+    }
+    fn check(status: i8) -> Result<()> {
+        match status {
+            1 => Ok(()),
+            -1 => Err(Error::Conflict),
+            _ => Err(Error::Unavailable(
+                "business reconciliation ownership expired".into(),
+            )),
+        }
+    }
+    async fn page(
+        &self,
+        session: &Session,
+        phase: &str,
+        cursor: u64,
+    ) -> Result<(u64, BTreeMap<String, String>)> {
+        let mut command = self.command(PAGE);
+        command.arg(phase).arg(cursor);
+        let (status, next, page): (i8, u64, BTreeMap<String, String>) =
+            session.store.query(command).await?;
+        Self::check(status)?;
+        Ok((next, page))
+    }
+}
 impl BusinessCounters {
     pub(super) fn scalars(&self) -> impl Iterator<Item = u64> + '_ {
         self.creations
@@ -66,92 +253,126 @@ impl BusinessCounters {
         Ok(result)
     }
 }
+
 impl Session {
-    /// Explicit authoritative reconciliation, used on startup and infrequently
-    /// thereafter. A revision fence prevents overwriting intervening commits.
+    /// Copy and sum each business hash once, with concurrent changes included.
+    /// Another live auditor returns Unavailable; an obsolete epoch returns Conflict.
     pub async fn reconcile_business_counters(&self) -> Result<BusinessCounters> {
-        let business = format!("{}:business", self.store.key);
-        let summary = format!("{business}:summary");
-        for _ in 0..ATTEMPTS {
-            let mut read = redis::cmd("EVAL");
-            read.arg(r#"
-                if redis.call('HGET',KEYS[1],'epoch')~=ARGV[1] then return nil end
-                return {redis.call('HGET',KEYS[1],'header'),redis.call('HGET',KEYS[3],'revision') or '0'}
-            "#).arg(3).arg(&self.store.key).arg(&business).arg(&summary).arg(self.epoch.to_string());
-            let (header, revision): (String, String) = self
-                .store
-                .query::<Option<_>>(read)
-                .await?
-                .ok_or(Error::Conflict)?;
-            let mut fields = BTreeMap::new();
-            let mut cursor = 0u64;
-            loop {
-                let mut scan = redis::cmd("HSCAN");
-                scan.arg(&business).arg(cursor).arg("COUNT").arg(512);
-                let (next, page): (u64, BTreeMap<String, String>) = self.store.query(scan).await?;
-                fields.extend(page); // HSCAN may repeat entries, even without mutations.
-                cursor = next;
-                if cursor == 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
+        let audit = Audit::new(self);
+        let (status, header): (i8, String) = self.store.query(audit.command(BEGIN)).await?;
+        if status == 0 {
+            return Err(Error::Unavailable(
+                "business reconciliation already running".into(),
+            ));
+        }
+        Audit::check(status)?;
+        let result = match self.header(&Some(header)) {
+            Ok(header) => self.reconcile_business_copy(&audit, header).await,
+            Err(error) => Err(error),
+        };
+        // The lease also recovers cancellation or a failed cleanup connection.
+        let _ = self.store.query::<u8>(audit.command(RELEASE)).await;
+        result
+    }
+
+    async fn reconcile_business_copy(
+        &self,
+        audit: &Audit,
+        header: Header,
+    ) -> Result<BusinessCounters> {
+        let mut cursor = 0;
+        loop {
+            cursor = audit.page(self, "copy", cursor).await?.0;
+            if cursor == 0 {
+                break;
             }
-            let mut header_value = self.header(&Some(header.clone()))?;
-            let (header_value, total, pending) =
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let mut total = header_value.observability.clone();
-                    let mut pending = BTreeMap::new();
-                    for (field, value) in fields {
-                        total
-                            .add(&decode::<BusinessCounters>(&value)?)
-                            .map_err(|_| {
-                                Error::Unavailable("business cumulative counters exceed u64".into())
-                            })?;
-                        if field.starts_with("retired-pending:") {
-                            pending.insert(field, value);
-                        }
-                    }
-                    if total.started_at_unix_millis == 0 {
-                        total.started_at_unix_millis = adx_core::observation::now_millis()?;
-                    }
-                    // Header retains only historical base facts and coverage start.
-                    if header_value.observability.started_at_unix_millis == 0 {
-                        header_value.observability.started_at_unix_millis =
-                            total.started_at_unix_millis;
-                        header_value.advance().map_err(|_| {
-                            Error::Unavailable("business coverage revision exhausted".into())
-                        })?;
-                    }
-                    Ok((header_value, total, pending))
-                })
-                .await
-                .map_err(|_| Error::Unavailable("business reconciliation task failed".into()))??;
-            let values: Vec<_> = total
-                .scalars()
-                .enumerate()
-                .map(|(i, v)| (i.to_string(), v.to_string()))
-                .collect();
-            let mut install = redis::cmd("EVAL");
-            install.arg(r#"
-                if redis.call('HGET',KEYS[1],'epoch')~=ARGV[1] then return -1 end
-                if redis.call('HGET',KEYS[1],'header')~=ARGV[2] or (redis.call('HGET',KEYS[3],'revision') or '0')~=ARGV[3] then return 0 end
-                for _,v in ipairs(cjson.decode(ARGV[4])) do redis.call('HSET',KEYS[3],v[1],v[2]) end
-                redis.call('HSET',KEYS[3],'ready','1','started',ARGV[5],'epoch',ARGV[1])
-                redis.call('HSET',KEYS[1],'header',ARGV[6])
-                redis.call('DEL',KEYS[4])
-                for k,v in pairs(cjson.decode(ARGV[7])) do redis.call('HSET',KEYS[4],k,v) end
-                return 1
-            "#).arg(4).arg(&self.store.key).arg(&business).arg(&summary).arg(format!("{business}:pending"))
-                .arg(self.epoch.to_string()).arg(&header).arg(revision).arg(encode(&values)?)
-                .arg(total.started_at_unix_millis.to_string()).arg(encode(&header_value)?).arg(encode(&pending)?);
-            match self.store.query::<i8>(install).await? {
-                1 => return Ok(total),
-                -1 => return Err(Error::Conflict),
-                _ => (),
+            tokio::task::yield_now().await;
+        }
+        Audit::check(self.store.query(audit.command(FREEZE)).await?)?;
+        self.sum_business_copy(audit, header).await
+    }
+
+    async fn sum_business_copy(&self, audit: &Audit, header: Header) -> Result<BusinessCounters> {
+        let mut cursor = 0;
+        let mut fields = BTreeMap::new();
+        loop {
+            let (next, page) = audit.page(self, "sum", cursor).await?;
+            fields.extend(page); // Deduplicate HSCAN repeats before exact summation.
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let initialize_coverage = header.observability.started_at_unix_millis == 0;
+        let mut total = tokio::task::spawn_blocking(move || -> Result<BusinessCounters> {
+            let mut total = header.observability;
+            for value in fields.into_values() {
+                total
+                    .add(&decode::<BusinessCounters>(&value)?)
+                    .map_err(|_| {
+                        Error::Unavailable("business cumulative counters exceed u64".into())
+                    })?;
+            }
+            if total.started_at_unix_millis == 0 {
+                total.started_at_unix_millis = adx_core::observation::now_millis()?;
+            }
+            Ok(total)
+        })
+        .await
+        .map_err(|_| Error::Unavailable("business reconciliation task failed".into()))??;
+        let values: Vec<_> = total.scalars().map(|v| v.to_string()).collect();
+        // Only first-time coverage initialization needs a header CAS. A racing
+        // metadata change retries this small install, never the directory scan.
+        for _ in 0..ATTEMPTS {
+            let mut expected = String::new();
+            let mut next = String::new();
+            if initialize_coverage {
+                let [encoded] = self.store.fields([HEADER.into()]).await?;
+                let mut current = self.header(&encoded)?;
+                if current.observability.started_at_unix_millis == 0 {
+                    current.observability.started_at_unix_millis = total.started_at_unix_millis;
+                    current.advance().map_err(|_| {
+                        Error::Unavailable("business coverage revision exhausted".into())
+                    })?;
+                    expected = encoded.ok_or(Error::Conflict)?;
+                    next = encode(&current)?;
+                } else {
+                    total.started_at_unix_millis = current.observability.started_at_unix_millis;
+                }
+            }
+            let mut install = audit.command(&format!("{APPLY}{INSTALL}"));
+            install
+                .arg(encode(&values)?)
+                .arg(total.started_at_unix_millis.to_string())
+                .arg(expected)
+                .arg(next);
+            let (status, values): (i8, Vec<String>) = self.store.query(install).await?;
+            match status {
+                1 => {
+                    return BusinessCounters::from_scalars(
+                        values
+                            .into_iter()
+                            .map(|value| {
+                                value.parse::<u64>().map_err(|_| {
+                                    Error::Unavailable("invalid business summary".into())
+                                })
+                            })
+                            .collect::<Result<_>>()?,
+                        total.started_at_unix_millis,
+                    )
+                }
+                0 => (),
+                -2 => {
+                    return Err(Error::Unavailable(
+                        "business cumulative counters exceed u64".into(),
+                    ))
+                }
+                _ => Audit::check(status)?,
             }
         }
         Err(Error::Unavailable(
-            "business summary reconciliation changed; retry".into(),
+            "business coverage initialization changed; retry".into(),
         ))
     }
     pub async fn business_counters(&self) -> Result<BusinessCounters> {

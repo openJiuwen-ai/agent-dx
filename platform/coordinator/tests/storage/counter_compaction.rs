@@ -727,3 +727,123 @@ async fn scale08_compare_redis_read_volume() {
         .unwrap();
     eprintln!("scale08_compare pending_empty_active=100000 pages={pages} returned_entries={entries} elapsed_us={} stats={stats}",start.elapsed().as_micros());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn scale08_reconciliation_progresses_while_lifecycle_commits_continue() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let rig = common::Redis::new().await;
+    let session = counter_store(&rig).await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let mut live = create(&session, "live", 1).await;
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let mut admin = client.get_multiplexed_async_connection().await.unwrap();
+    let business = "adx:{test}:control:v1:business";
+    let value = serde_json::to_string(&BusinessCounters {
+        creations: [1, 0, 0],
+        ..Default::default()
+    })
+    .unwrap();
+    for chunk in 0..100 {
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for i in chunk * 1000..(chunk + 1) * 1000 {
+            pipe.cmd("HSET")
+                .arg(business)
+                .arg(format!("environment:scale-{i}"))
+                .arg(&value)
+                .ignore();
+        }
+        pipe.query_async::<()>(&mut admin).await.unwrap();
+    }
+    assert_eq!(
+        session
+            .reconcile_business_counters()
+            .await
+            .unwrap()
+            .creations[0],
+        100001
+    );
+    redis::cmd("HSET")
+        .arg(format!("{business}:summary"))
+        .arg("0")
+        .arg("0")
+        .query_async::<()>(&mut admin)
+        .await
+        .unwrap();
+    redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query_async::<()>(&mut admin)
+        .await
+        .unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = running.clone();
+    let writer = session.clone();
+    let commits = tokio::spawn(async move {
+        let mut clock = tokio::time::interval(Duration::from_millis(20));
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut writes = 0;
+        let mut creations = 0;
+        let mut latencies = Vec::new();
+        while flag.load(Ordering::Relaxed) {
+            clock.tick().await;
+            live.revision += 1;
+            let started = std::time::Instant::now();
+            writer.commit(live.clone()).await.unwrap();
+            latencies.push(started.elapsed().as_micros());
+            writes += 1;
+            if writes % 8 == 0 {
+                creations += 1;
+                let record = create(&writer, &format!("churn-{creations}"), creations + 1).await;
+                // A replay and retirement are not another creation.
+                writer.commit(record.clone()).await.unwrap();
+                writer
+                    .commit_releasing(deletion(record), "boot", &[])
+                    .await
+                    .unwrap();
+                writer.compact_pending_retirement(0).await.unwrap();
+            }
+        }
+        latencies.sort_unstable();
+        let p95 = latencies[(latencies.len() * 95).div_ceil(100) - 1];
+        let p50 = latencies[latencies.len() / 2];
+        (writes, creations, p50, p95)
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let start = std::time::Instant::now();
+    let repaired = session.reconcile_business_counters().await;
+    let elapsed_ms = start.elapsed().as_millis();
+    running.store(false, Ordering::Relaxed);
+    let (writes, creations, commit_p50_us, commit_p95_us) = commits.await.unwrap();
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    let scan_stats = stats
+        .lines()
+        .find(|line| line.starts_with("cmdstat_hscan:"))
+        .unwrap();
+    let scans: usize = scan_stats
+        .split("calls=")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    eprintln!("scale08_reconcile_contended elapsed_ms={elapsed_ms} commits={writes} creations={creations} scans={scans} commit_p50_us={commit_p50_us} commit_p95_us={commit_p95_us} result={repaired:?}");
+    assert!(writes > 0);
+    repaired.unwrap();
+    // A fixed number of passes, not up to 32 rescans of 100k facts.
+    assert!(scans <= 600, "{scan_stats}");
+    let current = session.business_counters().await.unwrap();
+    assert_eq!(current.creations[0], 100001 + creations);
+    let authoritative = session.reconcile_business_counters().await.unwrap();
+    assert_eq!(current, authoritative);
+    assert_eq!(session.compact_pending_retirement(0).await.unwrap().1, 0);
+}

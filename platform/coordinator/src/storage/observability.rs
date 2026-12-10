@@ -19,6 +19,7 @@ fn retirement_bucket(field: &str) -> String {
 const COMPACT_PENDING_RETIREMENT: &str = r#"
 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
 local groups = cjson.decode(ARGV[2])
+local audit = business_audit(KEYS[2])
 for _,group in ipairs(groups) do
   local matches = (redis.call('HGET',KEYS[2],group[1]) or '') == group[2]
   if matches then
@@ -31,7 +32,11 @@ for _,group in ipairs(groups) do
   end
   if matches then
     redis.call('HSET',KEYS[2],group[1],group[3])
-    for _,source in ipairs(group[4]) do redis.call('HDEL',KEYS[2],source[1]); redis.call('HDEL',KEYS[2]..':pending',source[1]) end
+    business_record(audit,group[1],group[3])
+    for _,source in ipairs(group[4]) do
+      redis.call('HDEL',KEYS[2],source[1]); redis.call('HDEL',KEYS[2]..':pending',source[1])
+      business_record(audit,source[1],nil)
+    end
     redis.call('HINCRBY',KEYS[2]..':summary','revision',1)
   end
 end
@@ -448,7 +453,11 @@ impl Session {
             }
             let mut compact = redis::cmd("EVAL");
             compact
-                .arg(COMPACT_PENDING_RETIREMENT)
+                .arg(format!(
+                    "{}{}",
+                    business_summary::APPLY,
+                    COMPACT_PENDING_RETIREMENT
+                ))
                 .arg(2)
                 .arg(&self.store.key)
                 .arg(&business)
@@ -507,7 +516,9 @@ impl Session {
             counters.prepare_retirement(&self.store).await?;
             let mut command = redis::cmd("EVAL");
             command
-                .arg(
+                .arg(format!(
+                    "{}{}",
+                    business_summary::APPLY,
                     r#"
                     if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 3 end
                     local facts = cjson.decode(ARGV[2])
@@ -515,9 +526,12 @@ impl Session {
                     if (redis.call('HGET',KEYS[2],facts[1]) or '') ~= facts[2] then return 0 end
                     if (redis.call('HGET',KEYS[2],facts[4]) or '') ~= facts[5] then return 0 end
                     redis.call('HSET',KEYS[2],facts[4],facts[6])
-                    redis.call('HDEL',KEYS[2],facts[1]); redis.call('HINCRBY',KEYS[2]..':summary','revision',1); return 1
-                    "#,
-                )
+                    redis.call('HDEL',KEYS[2],facts[1])
+                    local audit=business_audit(KEYS[2])
+                    business_record(audit,facts[1],nil); business_record(audit,facts[4],facts[6])
+                    redis.call('HINCRBY',KEYS[2]..':summary','revision',1); return 1
+                    "#
+                ))
                 .arg(2)
                 .arg(&self.store.key)
                 .arg(format!("{}:business", self.store.key))
