@@ -33,11 +33,5 @@ files: []
 
 全局设计文档（overview / architecture）尚未建立；架构事实以根 AGENTS.md、docs/ 与代码为准，建立后在此登记入口。
 
-从仓库根目录生成索引（复用含 PyYAML 的 Python 环境）：
-
-```bash
-python .agents/skills/jw-design/scripts/generate_index.py --root .agents/agent-docs/designs
-```
-
 specs 是当前契约（`specs/<module>/`），features 是特性落地记忆，bugfix 是故障档案（`bugfix/<module>/`），
 分别位于 `../specs/`、`../features/`、`../bugfix/`。设计状态不替代代码事实与验证结果。

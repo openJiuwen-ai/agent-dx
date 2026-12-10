@@ -104,11 +104,8 @@ Use conventional commit subjects and a single CLA-compatible Signed-off-by trail
 
 受管文档（含说明与生成索引）必须有 YAML frontmatter。author 使用创建时仓库有效的 Git user.name，author_email 使用对应 user.email；后续普通修改不覆盖原作者；作者未确认前保持 null，不猜测署名。
 F/B 必须显式声明 designs；有 D 填完整标识列表，无独立 D 填 [] 并写 design_note，历史待核实用 null 并说明。
-写作、修改、迁移文档后在本任务中自动执行：
-
-```bash
-python .agents/skills/jw-design/scripts/sync_documents.py --document <本次新建文档路径>
-```
-
-执行 Python 前初始化含 PyYAML 的环境；仅刷新索引时省略 --document。工具维护根总索引及 D/F/B/S 分类索引，不手工改索引。
+写作、修改、迁移文档后在本任务中同步更新受影响索引。本仓不随仓分发同步脚本；
+agent-protocol / agent-gateway 仓库的 `.agents/skills/jw-design/scripts/sync_documents.py`（依赖 PyYAML）
+可对本仓执行同步，没有脚本环境时按
+`.agents/skills/jw-design/references/document-metadata.md` 的规则手工维护索引。
 这项同步是写作收尾，不安装 watcher/Git hook，不授权提交；检视阶段保持候选只读。转测资料继续由 jw-testing 独立管理，不进入正式索引。

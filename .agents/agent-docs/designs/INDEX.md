@@ -1,10 +1,10 @@
 ---
 title: 设计文档索引
-author: sync_documents.py
+author: null
 generated: true
 ---
 
-<!-- 本文件由 .agents/skills/jw-design/scripts/generate_index.py 自动生成，请勿手改。重新生成：python .agents/skills/jw-design/scripts/generate_index.py -->
+<!-- 人工维护的设计索引；按源文档 frontmatter 更新对应条目 -->
 
 # 设计文档索引 (INDEX)
 

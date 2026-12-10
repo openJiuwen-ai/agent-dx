@@ -84,6 +84,7 @@
 开发计划维护依赖、进展与交付条件。相互引用，不复制多份状态或契约。
 所有新文档以分钟时间标识为准，模板中的历史编号示例不构成新取号要求。
 
-索引生成器在 `.agents/skills/jw-design/scripts/generate_index.py`，支持显式 `--root`。
-复用本仓的 `.venv` 与 PyYAML，不安装钩子或增加 CI 门禁。
+本仓不随仓分发索引生成脚本；agent-protocol / agent-gateway 仓库的 `.agents/skills/jw-design/scripts/generate_index.py`
+可对本仓文档执行索引生成（支持显式 `--root`，依赖 PyYAML）。没有脚本环境时按
+[document-metadata](document-metadata.md) 的规则手工维护索引。
 可选 frontmatter 工具保留为参考，不要求自动执行；禁止静态检查时不执行。

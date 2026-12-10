@@ -54,16 +54,17 @@ description: 在 agent-dx 各模块中分析需求、制定架构或特性方案
 - 草稿和被否决设计不是生产实现依据；已归档设计属于历史证据，当前行为仍须核对代码和 specs。
   按稳定标识引用设计，通过索引定位当前路径。
 
-## 索引工具
+## 索引维护
 
-激活任一含 PyYAML 的项目 `.venv` 后执行：
+本仓不随仓分发索引生成脚本。agent-protocol / agent-gateway 仓库的
+`.agents/skills/jw-design/scripts/generate_index.py`（依赖 PyYAML）可对本仓文档执行索引生成：
 
 ```bash
-python .agents/skills/jw-design/scripts/generate_index.py --root .agents/agent-docs/designs
+python <protocol-or-gateway-checkout>/.agents/skills/jw-design/scripts/generate_index.py --root .agents/agent-docs/designs
 ```
 
-工具依赖 PyYAML，可复用任一 Python 项目的 `.venv`，不创建独立虚拟环境。迁入的 `validate_frontmatter.py` 为可选文档工具，
-不作为流程门禁；仓库禁止静态检查时不执行。旧格式资料仍保留原路径，见 designs 的 README。
+没有脚本环境时按 [document-metadata](references/document-metadata.md) 的规则手工维护索引。
+旧格式资料仍保留原路径，见 designs 的 README。
 遵循仓库的提交与权限规则，设计确认不授权提交或创建 PR。
 
 ## 文档元数据与索引
