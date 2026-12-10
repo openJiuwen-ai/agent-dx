@@ -94,4 +94,4 @@ SSH 参数用例覆盖显式/自动 AgentBinding、身份文件路径及 IPv6 �
 
 组件测试另覆盖 HTTP CLI 的自动 AgentBinding 通知、原 ID 重试、流式响应、文件/stdin 请求体和 Ctrl-C 退出。
 
-首次冷启动仍可能遇到 Platform 就绪或路由发布延迟，需要按上文使用原 ID 重试。完整范围和限制见[Agent 验证说明](../README.md#验证)。
+首次冷启动仍可能遇到平台就绪或路由发布延迟，需要按上文使用原 ID 重试。[Agent 验证说明](../reference.md#验证)
