@@ -922,7 +922,7 @@ impl Controller {
             }
             request.expected_revision = operation.expected_revision;
         }
-        let attempt = self.resume_attempt(request).await;
+        let attempt = self.resume_attempt(request, true).await;
         let retry_admission = attempt
             .as_ref()
             .is_err_and(|failure| failure.retry_admission);
@@ -956,7 +956,16 @@ impl Controller {
         result
     }
     pub(super) async fn resume(&mut self, request: ResumeRequest) -> Result<OperationResult> {
-        self.resume_attempt(request)
+        self.resume_attempt(request, false)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    pub(super) async fn resume_admitted(
+        &mut self,
+        request: ResumeRequest,
+    ) -> Result<OperationResult> {
+        self.resume_attempt(request, true)
             .await
             .map_err(|failure| failure.error)
     }
@@ -964,6 +973,7 @@ impl Controller {
     async fn resume_attempt(
         &mut self,
         mut request: ResumeRequest,
+        admitted: bool,
     ) -> std::result::Result<OperationResult, ResumeFailure> {
         // Pinning a restore input advances the record before publication. A
         // retry may confirm that revision while the same resume is still pending.
@@ -1010,7 +1020,7 @@ impl Controller {
             .clone()
             .or_else(|| self.record.snapshot_source.clone())
             .ok_or(Error::Conflict)?;
-        if cp.expired(now()?) {
+        if !admitted && cp.expired(now()?) {
             return Err(Error::Invalid("checkpoint expired".into()).into());
         }
         let transferred = cp.origin.as_ref().is_some_and(|origin| {

@@ -664,7 +664,12 @@ impl pb::volume_service_server::VolumeService for CoordinatorRpc {
                 let volume = self
                     .volume_session()
                     .await?
-                    .ensure_volume_for_owner(spec, &domains, &request.owner_id)
+                    .ensure_volume_for_owner_checked(
+                        spec,
+                        &domains,
+                        &request.owner_id,
+                        (!request.expected_uid.is_empty()).then_some(request.expected_uid.as_str()),
+                    )
                     .await
                     .map_err(status)?;
                 Ok(Response::new(volume.into()))

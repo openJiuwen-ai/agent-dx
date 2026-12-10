@@ -115,6 +115,7 @@ fn start_with_local_workload(config: ProbeConfig, local: bool) -> Process {
         snapshot_source: None,
         failure: None,
         spec: EnvironmentSpec {
+            allocation_owner: None,
             envd: None,
             run_policy: None,
             compatibility: None,

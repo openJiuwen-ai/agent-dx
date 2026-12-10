@@ -45,6 +45,7 @@ use std::time::Duration;
 
 fn spec(id: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

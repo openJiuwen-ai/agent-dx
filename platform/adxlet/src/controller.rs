@@ -74,7 +74,7 @@ enum Command {
     ),
     Pause(PauseRequest),
     Resume(ResumeRequest),
-    EnsureRunning(String, Option<u64>),
+    EnsureRunning(String, Option<u64>, bool),
     Network {
         policy: Option<adx_core::execution::NetworkPolicy>,
         operation_id: String,
@@ -241,13 +241,33 @@ impl EnvironmentHandle {
         operation_id: String,
         run_timeout_seconds: Option<u64>,
     ) -> Result<OperationResult> {
+        self.ensure_running_admission(operation_id, run_timeout_seconds, false)
+            .await
+    }
+
+    /// Only the authenticated Coordinator's persisted Resume intent grants this hold.
+    pub(crate) async fn ensure_admitted_running(
+        &self,
+        operation_id: String,
+        run_timeout_seconds: Option<u64>,
+    ) -> Result<OperationResult> {
+        self.ensure_running_admission(operation_id, run_timeout_seconds, true)
+            .await
+    }
+
+    async fn ensure_running_admission(
+        &self,
+        operation_id: String,
+        run_timeout_seconds: Option<u64>,
+        admitted: bool,
+    ) -> Result<OperationResult> {
         self.demand
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.submissions
             .restore(
                 &self.tx,
                 RestoreKey::Ensure,
-                Command::EnsureRunning(operation_id, run_timeout_seconds),
+                Command::EnsureRunning(operation_id, run_timeout_seconds, admitted),
             )
             .await
     }
@@ -1015,12 +1035,12 @@ impl Controller {
                 result
             }
             Command::Resume(request) => self.resume(request).await,
-            Command::EnsureRunning(operation_id, run_timeout_seconds) => {
+            Command::EnsureRunning(operation_id, run_timeout_seconds, admitted) => {
                 self.idle = None;
                 if self.record.state == EnvironmentState::Running {
                     self.sync().await
                 } else {
-                    self.resume(ResumeRequest {
+                    let request = ResumeRequest {
                         run_timeout_seconds,
                         operation_id,
                         expected_revision: self
@@ -1028,8 +1048,12 @@ impl Controller {
                             .as_ref()
                             .filter(|(op, _)| op.kind == adx_core::LifecycleKind::Resume)
                             .map_or(self.record.revision, |(op, _)| op.expected_revision),
-                    })
-                    .await
+                    };
+                    if admitted {
+                        self.resume_admitted(request).await
+                    } else {
+                        self.resume(request).await
+                    }
                 }
             }
             Command::Network {
@@ -1622,7 +1646,20 @@ impl Controller {
             // Coordinator has atomically retained the cleanup task with the
             // Deleted record. Shared objects stay in the existing registry;
             // the outbox retains local or unregistered objects until collection.
-            self.obsolete_checkpoints.clear();
+            // Release only shared node-private copies here: the shared reclaimer
+            // never visits this cache, and quota trimming can retain it forever.
+            // A restarted node may have disabled checkpoint storage. Published
+            // deletion must still replay; its private copies are reconciled at
+            // startup when the backend is configured again.
+            if let Some(services) = &self.services.checkpoint {
+                for artifact in &self.obsolete_checkpoints {
+                    if artifact.storage != "local" {
+                        services.store.release(artifact).await?;
+                    }
+                }
+            }
+            // Keep the exact retirement payload for replay, including after a
+            // partial cache-release failure. Releases themselves are idempotent.
             return Ok(());
         }
         if let (Some(cp), Some(services)) = (&self.record.checkpoint, &self.services.checkpoint) {
@@ -2082,6 +2119,17 @@ impl Controller {
         user_delete: bool,
         termination: Option<adx_core::RuntimeFailure>,
     ) -> Result<OperationResult> {
+        let expiry_now = super::checkpoint::now()?;
+        if !user_delete
+            && self.record.state == EnvironmentState::Paused
+            && self
+                .record
+                .checkpoint
+                .as_ref()
+                .is_some_and(|cp| cp.expired(expiry_now))
+        {
+            self.services.sink.claim_pause_expiry(&self.record).await?;
+        }
         if let Err(error) = self.publish_operation_intent().await {
             if user_delete {
                 self.submissions.reject_delete();

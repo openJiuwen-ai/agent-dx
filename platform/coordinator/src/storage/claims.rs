@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const CLAIM_BATCH: &str = r#"
 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
 if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[4] then return 0 end
+for key,value in pairs(cjson.decode(ARGV[#ARGV])) do if (redis.call('GET',key) or '') ~= value then return 2 end end
 local cursor=5
 for _=1,tonumber(ARGV[3]) do
   if redis.call('HGET',KEYS[2],ARGV[cursor]) ~= ARGV[cursor+1] then return 0 end
@@ -21,6 +22,7 @@ cursor=cursor+1
 local first=cursor
 for _=1,tonumber(ARGV[2]) do
   if redis.call('HEXISTS',KEYS[1],ARGV[cursor]) == 1 then return 0 end
+  if redis.call('HEXISTS',KEYS[4],string.sub(ARGV[cursor],13)) ~= 0 then return 2 end
   cursor=cursor+2
 end
 local nodes=tonumber(ARGV[cursor]); cursor=cursor+1
@@ -181,8 +183,10 @@ impl Session {
             } else {
                 None
             };
+            let observation = self.store.allocation_observation(&spec).await?;
             let generation = self.next_generation()?;
             let record = StoredEnvironment {
+                expiring_checkpoint: None,
                 creation_generation: generation,
                 creation: Some(CreationSummary::new(&candidate.request_id)?),
                 last_interruption: None,
@@ -211,17 +215,22 @@ impl Session {
                 if redis.call('HGET',KEYS[1],ARGV[8]) ~= ARGV[9] then return 0 end
                 if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[10] then return 0 end
                 if redis.call('HEXISTS',KEYS[1],ARGV[3]) == 1 then return 0 end
+                if redis.call('HEXISTS',KEYS[3],string.sub(ARGV[3],13)) ~= 0 then return 2 end
+                for key,value in pairs(cjson.decode(ARGV[11])) do
+                    if (redis.call('GET',key) or '') ~= value then return 2 end
+                end
                 redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
                 redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[8],14),1); return 1
             "#)
-                .arg(2).arg(&self.store.key).arg(self.snapshots_key())
+                .arg(3).arg(&self.store.key).arg(self.snapshots_key()).arg(format!("{}:retired-allocations", self.store.key))
                 .arg(self.epoch.to_string())
                 .arg(encode(&header)?).arg(&field).arg(encode(&record)?)
                 .arg(spec.snapshot_id.as_deref().unwrap_or(""))
                 .arg(snapshot.as_deref().unwrap_or(""))
                 .arg(claim_fence.as_deref().unwrap_or("0"))
                 .arg(format!("node-session:{}", candidate.node_id))
-                .arg(&candidate.node_session_id).arg(upgrade_value.as_deref().unwrap_or(""));
+                .arg(&candidate.node_session_id).arg(upgrade_value.as_deref().unwrap_or(""))
+                .arg(encode(&observation.into_iter().collect::<BTreeMap<_, _>>())?);
             let values = vec![PublicationValue::Environment(
                 record.spec.id.clone(),
                 Some(Arc::new(record.clone())),
@@ -230,9 +239,12 @@ impl Session {
                 .store
                 .publication_write(self.epoch, vec![field.clone()])
                 .await;
-            let applied = self.store.query::<u8>(command).await? == 1;
-            write.finish(applied, values);
-            if applied {
+            let result = self.store.query::<u8>(command).await?;
+            write.finish(result == 1, values);
+            if result == 2 {
+                return Err(Error::Conflict);
+            }
+            if result == 1 {
                 return Ok(ClaimOutcome::Owned(record));
             }
         }
@@ -243,7 +255,8 @@ impl Session {
 
     /// Commit independent optional local ownership requests in one epoch-fenced batch. The
     /// returned vector preserves request order; a conflict in one entry does not
-    /// discard other valid claims in the same batch.
+    /// discard other valid claims in the same batch. A durable allocation fence
+    /// or changed observation at the atomic write rejects the batch with Conflict.
     pub async fn claim_batch(
         &self,
         claims: Vec<(EnvironmentSpec, LocalClaim)>,
@@ -345,6 +358,17 @@ impl Session {
                 snapshots.insert(id.clone(), (raw, snapshot));
             }
 
+            let mut observations = BTreeMap::new();
+            let mut observation_checks = BTreeMap::new();
+            for (spec, _) in &claims {
+                if !environments.contains_key(&spec.id) {
+                    let result = self.store.allocation_observation(spec).await;
+                    if let Ok(Some((key, raw))) = &result {
+                        observation_checks.insert(key.clone(), raw.clone());
+                    }
+                    observations.insert(spec.id.clone(), result);
+                }
+            }
             let mut results = Vec::with_capacity(claims.len());
             let mut writes = Vec::new();
             let mut writing_nodes = BTreeMap::new();
@@ -378,6 +402,7 @@ impl Session {
                         return Ok(ClaimOutcome::Owned(existing.clone()));
                     }
                     claim_admission(node)?;
+                    observations.get(&spec.id).ok_or(Error::Conflict)?.clone()?;
                     pinned.clone()?;
                     if let Some(id) = &spec.snapshot_id {
                         let (_, snapshot) = snapshots.get(id).ok_or(Error::NotFound)?;
@@ -392,6 +417,7 @@ impl Session {
                     let generation = self.next_generation()?;
 
                     let record = StoredEnvironment {
+                        expiring_checkpoint: None,
                         creation_generation: generation,
                         creation: Some(CreationSummary::new(&candidate.request_id)?),
                         last_interruption: None,
@@ -435,10 +461,11 @@ impl Session {
             let mut command = redis::cmd("EVAL");
             command
                 .arg(CLAIM_BATCH)
-                .arg(3)
+                .arg(4)
                 .arg(&self.store.key)
                 .arg(self.snapshots_key())
                 .arg(self.volumes_key())
+                .arg(format!("{}:retired-allocations", self.store.key))
                 .arg(self.epoch.to_string())
                 .arg(writes.len())
                 .arg(snapshot_ids.len())
@@ -462,6 +489,7 @@ impl Session {
             } else {
                 command.arg("").arg("").arg(0);
             }
+            command.arg(encode(&observation_checks)?);
             let values = RedisStore::publication_values(
                 writes
                     .iter()
@@ -474,16 +502,19 @@ impl Session {
                     writes.iter().map(|(f, _, _)| f.clone()).collect(),
                 )
                 .await;
-            let applied = self.store.query::<u8>(command).await? == 1;
+            let result = self.store.query::<u8>(command).await?;
             write.finish_with_fields(
-                applied,
+                result == 1,
                 values,
                 catalog
                     .iter()
                     .flat_map(volumes::Catalog::change_fields)
                     .collect(),
             );
-            if applied {
+            if result == 2 {
+                return Err(Error::Conflict);
+            }
+            if result == 1 {
                 return Ok(results);
             }
         }

@@ -4,9 +4,32 @@ use super::*;
 impl CoordinatorRpc {
     /// Attempt at most sixteen durable tasks; no scheduler lock spans a node RPC.
     pub async fn collect_checkpoint_cleanups(&self) -> Result<usize> {
+        let (observation_session, observation_cursor) = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            (state.session.clone(), state.observation_cleanup_cursor)
+        };
+        let next_observation_cursor = match observation_session
+            .collect_retired_observations(observation_cursor)
+            .await
+        {
+            Ok(next) => Some(next),
+            Err(error) => {
+                adx_observability::warn!(
+                    "Environment observation GC failed; continuing checkpoint cleanup: {error}"
+                );
+                None
+            }
+        };
         let (session, candidates) = {
             let mut state = self.0.recovered_state().await?;
             state.healthy()?;
+            if let Some(next) = next_observation_cursor.filter(|_| {
+                state.session.epoch() == observation_session.epoch()
+                    && state.observation_cleanup_cursor == observation_cursor
+            }) {
+                state.observation_cleanup_cursor = next;
+            }
             let tasks = state.session.checkpoint_cleanups().await?;
             let cursor = state.checkpoint_cleanup_cursor.clone().unwrap_or_default();
             let tasks: Vec<_> = tasks

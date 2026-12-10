@@ -73,6 +73,8 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    claim_pause_expiry(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
+    observe_environment(ObserveEnvironmentRequest) -> EnvironmentLifecycleView,
 ]);
 
 #[tonic::async_trait]

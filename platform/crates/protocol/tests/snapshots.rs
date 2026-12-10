@@ -4,6 +4,7 @@ use adx_core::{
 };
 fn snapshot() -> Snapshot {
     let spec = EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

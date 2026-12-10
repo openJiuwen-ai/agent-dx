@@ -346,6 +346,7 @@ async fn running_runsc_retains_input_after_restore_acknowledgement() {
 }
 fn spec() -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         run_policy: None,
         compatibility: None,

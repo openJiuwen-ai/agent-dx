@@ -57,6 +57,7 @@ fn record(generation: u64) -> EnvironmentRecord {
         restart_attempts: 0,
         restart_pending: false,
         spec: EnvironmentSpec {
+            allocation_owner: None,
             envd: None,
             run_policy: None,
             compatibility: None,

@@ -342,3 +342,19 @@ async fn every_e2b_request_revalidates_after_a_cached_admin_key_is_revoked() {
         401
     );
 }
+
+#[tokio::test]
+async fn environment_observation_requires_service_identity_in_addition_to_tenant_key() {
+    let fixture = Fixture::new().await;
+    for operation in ["query", "retain", "release"] {
+        let reply = fixture
+            .request(
+                "POST",
+                "/api/environment/v1/environment-observations/owned-environment",
+                &[("Authorization", format!("Bearer {}", "u".repeat(32)))],
+                &json!({"owner":"binding-generation","operation":operation}).to_string(),
+            )
+            .await;
+        assert_eq!(reply.status().as_u16(), 403, "{operation}");
+    }
+}

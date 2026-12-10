@@ -41,6 +41,7 @@ fn volume(id: &str, path: &str) -> VolumeSpec {
 
 fn environment(id: &str, reference: &str) -> EnvironmentSpec {
     EnvironmentSpec {
+        allocation_owner: None,
         envd: None,
         compatibility: None,
         run_policy: None,
@@ -970,6 +971,77 @@ async fn owner_associations_are_idempotent_and_only_the_last_release_deletes_the
         .release_volume_owner("tenant", "binding-b")
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn paused_rebuild_fixed_volume_retention_never_creates_or_replaces_the_original_uid() {
+    let rig = common::Redis::new().await;
+    let session = store(&rig).await.begin(1).await.unwrap();
+    let spec = volume("workspace", "workspaces/tenant/user");
+    assert!(matches!(
+        session
+            .ensure_volume_for_owner_checked(
+                spec.clone(),
+                &domains(),
+                "binding",
+                Some("missing-uid")
+            )
+            .await,
+        Err(adx_core::Error::NotFound)
+    ));
+    assert!(matches!(
+        session.get_volume("tenant", "workspace").await,
+        Err(adx_core::Error::NotFound)
+    ));
+    let original = session
+        .ensure_volume_for_owner(spec.clone(), &domains(), "old-environment")
+        .await
+        .unwrap();
+    assert!(matches!(
+        session
+            .ensure_volume_for_owner_checked(
+                spec.clone(),
+                &domains(),
+                "binding",
+                Some("different-uid")
+            )
+            .await,
+        Err(adx_core::Error::Conflict)
+    ));
+    session
+        .ensure_volume_for_owner_checked(spec.clone(), &domains(), "binding", Some(&original.uid))
+        .await
+        .unwrap();
+    session
+        .release_volume_owner("tenant", "old-environment")
+        .await
+        .unwrap();
+    let retained = session.get_volume("tenant", "workspace").await.unwrap();
+    assert_eq!(retained.volume.uid, original.uid);
+    assert_eq!(retained.owner_ids, ["binding".into()].into());
+    session
+        .ensure_volume_for_owner(spec.clone(), &domains(), "other-binding")
+        .await
+        .unwrap();
+    session
+        .release_volume_owner("tenant", "binding")
+        .await
+        .unwrap();
+    assert!(matches!(
+        session
+            .ensure_volume_for_owner_checked(spec, &domains(), "binding", Some(&original.uid))
+            .await,
+        Err(adx_core::Error::Conflict)
+    ));
+    assert_eq!(
+        session
+            .get_volume("tenant", "workspace")
+            .await
+            .unwrap()
+            .owner_ids,
+        ["other-binding".into()].into()
+    );
 }
 
 fn reusable_snapshot(id: &str, spec: EnvironmentSpec) -> adx_core::snapshots::Snapshot {

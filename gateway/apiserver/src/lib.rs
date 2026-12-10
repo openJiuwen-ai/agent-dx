@@ -20,6 +20,7 @@ pub mod workspace_affinity;
 
 mod directory;
 mod environment_directory;
+mod environment_lifecycle;
 mod host_path_lookup;
 
 mod snapshot_preparation;

@@ -12,6 +12,7 @@ fn environment_identity_survives_runtime_replacement() {
         snapshot_source: None,
         failure: None,
         spec: EnvironmentSpec {
+            allocation_owner: None,
             envd: None,
             run_policy: None,
             compatibility: None,

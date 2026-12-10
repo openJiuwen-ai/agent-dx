@@ -315,6 +315,7 @@ mod tests {
             spec,
             creation_generation: 1,
             creation: None,
+            expiring_checkpoint: None,
             last_interruption: None,
             volume_execution: None,
             resume: None,

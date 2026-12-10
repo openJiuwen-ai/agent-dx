@@ -308,6 +308,7 @@ async fn missing_candidate_template_retires_before_clearing_and_does_not_recreat
     let candidate = prepared.secondary.as_ref().unwrap().environment.clone();
     platform
         .create(&CreateEnvironment {
+            allocation_owner: None,
             id: candidate.environment_id.clone(),
             tenant: "tenant".into(),
             execution: (&candidate_template).into(),
@@ -342,7 +343,13 @@ async fn missing_candidate_template_retires_before_clearing_and_does_not_recreat
     let retained = recovered.binding(&scope).await.unwrap().unwrap();
     assert_eq!(retained.current, original.current);
     let secondary = retained.secondary.unwrap();
-    assert_eq!(secondary.environment, candidate);
+    assert_eq!(
+        secondary.environment,
+        adx_agent_core::EnvironmentRef {
+            observation_pending: false,
+            ..candidate.clone()
+        }
+    );
     assert_eq!(secondary.intent, SecondaryIntent::Retiring);
     assert!(platform
         .0

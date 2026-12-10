@@ -11,6 +11,7 @@ pub use checkpoint::{
 };
 pub mod envd;
 pub mod environment_control;
+pub mod environment_lifecycle;
 pub mod execution;
 pub mod observation;
 pub mod oversubscription;
@@ -239,6 +240,9 @@ impl Resources {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvironmentSpec {
+    /// A registered client observation fences delayed managed CREATE requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocation_owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envd: Option<envd::EnvdServiceConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -281,6 +285,12 @@ impl EnvironmentSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.allocation_owner.as_ref().is_some_and(|owner| {
+            owner.is_empty() || owner.len() > 1024 || owner.chars().any(char::is_control)
+        }) {
+            return Err(Error::Invalid("invalid allocation owner".into()));
+        }
+
         if let Some(envd) = &self.envd {
             envd.validate()?;
             envd.validate_execution(&self.execution)?;

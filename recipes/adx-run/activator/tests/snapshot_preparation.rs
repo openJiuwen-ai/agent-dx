@@ -898,7 +898,13 @@ async fn digitalmate_binding_history(inner: Arc<dyn Repository>) {
     request.activation.bypass_cache = false;
     let deadline = adx_agent_core::unix_time_millis() + 30_000;
     let target = activator.resolve(&request, deadline).await.unwrap().target;
-    assert_eq!(target.binding.current, existing.current);
+    assert_eq!(
+        target.binding.current,
+        adx_agent_core::EnvironmentRef {
+            observation_pending: false,
+            ..existing.current.clone()
+        }
+    );
     assert_eq!(target.binding.scope, existing.scope);
     assert!(state.binding(&third).await.unwrap().is_none());
 
