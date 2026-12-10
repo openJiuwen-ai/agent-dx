@@ -259,30 +259,27 @@ impl Api {
                 .unwrap_or("")
                 .trim()
         };
-        let delegated_agent = self.clients.config.unauthenticated_tenant.is_none()
-            && !e2b_route
-            && api_key.is_empty()
-            && header(&request, "x-adx-agent-authorization").is_some();
-        let caller = if let Some(caller) = if self.clients.config.unauthenticated_tenant.is_none()
-            && !e2b_route
+        let delegated_agent = !e2b_route
             && !crate::e2b::keys::route(request.uri().path())
             && api_key.is_empty()
-        {
+            && header(&request, "x-adx-agent-authorization").is_some();
+        let caller = if delegated_agent {
             match authenticate_delegated_service(
                 request.uri().path(),
                 header(&request, "x-adx-agent-authorization"),
                 single_header_bytes(&request, "x-adx-tenant"),
             ) {
-                Ok(caller) => caller,
+                Ok(Some(caller)) => caller,
+                Ok(None) => {
+                    let status = Status::unauthenticated("authentication failed");
+                    rejection.status(&status);
+                    return error_response(status, &request_id, None, None, false);
+                }
                 Err(status) => {
                     rejection.status(&status);
                     return error_response(status, &request_id, None, None, false);
                 }
             }
-        } else {
-            None
-        } {
-            caller
         } else {
             let authentication = async {
                 if e2b_route {

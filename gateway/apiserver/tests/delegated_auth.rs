@@ -258,6 +258,77 @@ fn delegated_http_headers_preserve_unicode_and_reject_invalid_tenants() {
         assert_eq!(admin_route.status().as_u16(), 401);
         assert!(seen.lock().unwrap().is_empty());
 
+        let single_tenant_config: Config = serde_json::from_value(json!({
+            "listen": "127.0.0.1:0",
+            "coordinator_address": coordinator_address,
+            "internal_security": "network",
+            "ingress_mode": "standalone",
+            "unauthenticated_tenant": "single-tenant",
+            "rpc_timeout_seconds": 2,
+            "cache_entries": 8,
+            "auth_cache_ttl_seconds": 60,
+            "create_unknown_retention_seconds": 600,
+            "runtime_profile": {
+                "rootfs": {"runtime_class": "runsc", "type": "local", "path": "/rootfs", "readonly": true},
+                "bootstrap": {"type": "erofs", "root": "/rootfs", "target": "/rootfs", "entrypoint": ["/rootfs/init"]},
+                "env": {
+                    "ADX_ENVD_PATH": "/usr/local/bin/envd",
+                    "ADX_ENVD_SHA256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "ADX_ENVD_DEFAULT_USER": "user",
+                    "ADX_ENVD_DEFAULT_WORKDIR": "/workspace"
+                }
+            }
+        }))
+        .unwrap();
+        let single_tenant_api =
+            Api::new(Clients::new(single_tenant_config).unwrap()).unwrap();
+        let single_tenant_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let single_tenant_addr = single_tenant_listener.local_addr().unwrap();
+        let single_tenant_server = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = single_tenant_listener.accept().await else {
+                    break;
+                };
+                let api = single_tenant_api.clone();
+                tokio::spawn(async move {
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            TokioIo::new(socket),
+                            service_fn(move |request| api.clone().serve(request)),
+                        )
+                        .await;
+                });
+            }
+        });
+        let delegated_tenant = adx_core::encode_delegated_tenant_header("delegated").unwrap();
+        let delegated_response = client
+            .get(format!(
+                "http://{single_tenant_addr}/api/environment/v1/volumes"
+            ))
+            .header("x-adx-agent-authorization", &auth)
+            .header("x-adx-tenant", delegated_tenant)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(delegated_response.status().as_u16(), 200);
+        let recorded = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(recorded.0, "delegated");
+        assert_eq!(recorded.1.tenant_id, "delegated");
+        assert!(!recorded.1.administrator);
+
+        let rejected_response = client
+            .get(format!(
+                "http://{single_tenant_addr}/api/environment/v1/volumes"
+            ))
+            .header("x-adx-agent-authorization", "Bearer wrong-token")
+            .header("x-adx-tenant", "delegated")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected_response.status().as_u16(), 401);
+        assert!(seen.lock().unwrap().is_empty());
+
+        single_tenant_server.abort();
         server.abort();
         coordinator.abort();
     });
