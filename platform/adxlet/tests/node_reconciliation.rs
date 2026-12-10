@@ -17,8 +17,14 @@ async fn shutdown_reports_keep_advancing_without_reopening_admission_or_unregist
     let mut authority = authority::Fixture::new().await;
     authority.cycle(&node).await.unwrap();
     assert!(node.accepting_allocations());
-    let before = authority.authority.reports.lock().unwrap().len();
     node.begin_shutdown().unwrap();
+    let last_live_sequence = authority
+        .reporting
+        .as_ref()
+        .unwrap()
+        .state()
+        .registration
+        .heartbeat_sequence;
     // A periodic capacity/maintenance update must not reopen process shutdown.
     node.set_maintenance(false);
     for _ in 0..3 {
@@ -27,8 +33,12 @@ async fn shutdown_reports_keep_advancing_without_reopening_admission_or_unregist
         assert!(node.reserve_local(&creating_spec()).is_err());
     }
     let reports = authority.authority.reports.lock().unwrap();
-    assert!(reports.len() >= before + 3);
-    assert!(reports[before..]
+    let shutdown_reports: Vec<_> = reports
+        .iter()
+        .filter(|report| report.heartbeat_sequence > last_live_sequence)
+        .collect();
+    assert!(shutdown_reports.len() >= 3);
+    assert!(shutdown_reports
         .iter()
         .all(|report| !report.accepting_allocations));
     assert!(reports.windows(2).all(|pair| {
@@ -604,13 +614,34 @@ async fn reporting_continues_without_reconciliation_and_stops_before_departure()
         let node = authority::manager(Arc::new(Runtime::default()));
         let mut fixture = authority::Fixture::new().await;
         fixture.cycle(&node).await.unwrap();
+        fixture
+            .authority
+            .block_next_report_before_recording
+            .store(true, Ordering::SeqCst);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            fixture.authority.report_entered.notified(),
+        )
+        .await
+        .expect("a live heartbeat must reach the delivery gate");
         node.begin_shutdown().unwrap();
-        let before = fixture.authority.reports.lock().unwrap().len();
-        reports_while_blocked(&fixture.authority, before).await;
-        assert!(fixture.authority.reports.lock().unwrap()[before..]
-            .iter()
-            .all(|r| !r.accepting_allocations));
         let reporting = fixture.reporting.as_ref().unwrap().clone();
+        let last_live_sequence = reporting.state().registration.heartbeat_sequence;
+        let before = fixture.authority.reports.lock().unwrap().len();
+        fixture.authority.report_release.notify_one();
+        reports_while_blocked(&fixture.authority, before).await;
+        {
+            let reports = fixture.authority.reports.lock().unwrap();
+            // This heartbeat was sampled before shutdown but delivered afterwards.
+            assert_eq!(reports[before].heartbeat_sequence, last_live_sequence);
+            assert!(reports[before].accepting_allocations);
+            let shutdown_reports: Vec<_> = reports
+                .iter()
+                .filter(|report| report.heartbeat_sequence > last_live_sequence)
+                .collect();
+            assert!(shutdown_reports.len() >= 5);
+            assert!(shutdown_reports.iter().all(|r| !r.accepting_allocations));
+        }
         let _ = fixture.stop_reporting().unwrap().await;
         adxlet::node_reconciliation::finish_shutdown(
             mode,
