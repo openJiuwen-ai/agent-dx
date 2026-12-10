@@ -371,6 +371,53 @@ async fn inspection_same_reference_version_sends_no_global_set() {
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; run control-rpc suite"]
+async fn inspection_stream_reuses_validation_after_one_directory_change() {
+    use futures_util::StreamExt;
+    for replace_owner in [false, true] {
+        let (_redis, rpc) = fixture(false).await;
+        let mut own = environment("own", "node", 1, false);
+        own.spec
+            .env
+            .insert("PAYLOAD".into(), "x".repeat(1024 * 1024));
+        own.result.as_mut().unwrap().spec = own.spec.clone();
+        rpc.0.lifecycle.environments.insert("own".into(), own);
+        let mut stream = rpc.inspect_node(request()).await.unwrap().into_inner();
+        let first = stream.next().await.unwrap().unwrap();
+        let captured_version = first.node_directory_version;
+        assert!(!first.complete);
+        let before = rpc.0.lifecycle.environments.owner_scan_count();
+        rpc.0
+            .lifecycle
+            .environments
+            .insert("later".into(), environment("later", "node", 1, false));
+        let next = stream.next().await.unwrap().unwrap();
+        assert_eq!(next.node_directory_version, captured_version);
+        assert_eq!(rpc.0.lifecycle.environments.owner_scan_count(), before + 1);
+        if replace_owner {
+            rpc.0.lifecycle.environments.update("own", |own| {
+                Arc::make_mut(own.unwrap()).invalidated = true;
+            });
+            assert_eq!(
+                stream.next().await.unwrap().unwrap_err().code(),
+                tonic::Code::FailedPrecondition
+            );
+            assert!(!rpc.0.state.lock().await.live["node"].inspected);
+        } else {
+            while let Some(frame) = stream.next().await {
+                assert_eq!(frame.unwrap().node_directory_version, captured_version);
+            }
+            assert_eq!(
+                rpc.0.lifecycle.environments.owner_scan_count(),
+                before + 1,
+                "unchanged continuation chunks repeated the complete owner walk"
+            );
+            assert!(rpc.0.state.lock().await.live["node"].inspected);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; run control-rpc suite"]
 async fn large_node_stream_fences_recovery_and_publishes_only_its_complete_view() {
     use futures_util::StreamExt;
     for recovery_change in [false, true] {

@@ -20,11 +20,14 @@ struct Nodes {
 struct Directory {
     records: Catalog<StoredEnvironment>,
     nodes: [RwLock<Nodes>; SHARDS],
+    #[cfg(test)]
+    owner_scans: std::sync::atomic::AtomicUsize,
 }
 
 /// A publication change token, not an Environment business version. Ownership
 /// ordering continues to use creation/assignment generation and result revision.
 /// Holding the directory identity prevents a rebuild from passing an ABA check.
+#[derive(Clone)]
 pub(in super::super) struct NodeVersion {
     directory: Arc<Directory>,
     revision: u64,
@@ -296,8 +299,12 @@ impl EnvironmentCatalog {
         let nodes = read(&directory.nodes[directory.node_shard(node)]);
         let members = nodes.members.get(node);
         let revision = members.map_or(0, |m| m.revision);
-        if revision != version.revision
-            && !records.iter().all(|previous| {
+        if revision != version.revision {
+            #[cfg(test)]
+            directory
+                .owner_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !records.iter().all(|previous| {
                 members
                     .and_then(|members| members.records.get(&previous.spec.id))
                     .is_some_and(|current| {
@@ -305,14 +312,21 @@ impl EnvironmentCatalog {
                             && current.assignment == previous.assignment
                             && current.invalidated == previous.invalidated
                     })
-            })
-        {
-            return None;
+            }) {
+                return None;
+            }
         }
         Some(NodeVersion {
             directory: Arc::clone(&directory),
             revision,
         })
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn owner_scan_count(&self) -> usize {
+        read(&self.directory)
+            .owner_scans
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]

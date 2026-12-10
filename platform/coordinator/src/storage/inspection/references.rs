@@ -113,6 +113,12 @@ impl References {
                     variants.insert(metadata, count);
                 }
             }
+            if key.0 == "local" {
+                if variants.is_empty() {
+                    self.counts.remove(&key);
+                }
+                continue;
+            }
             let previous = artifacts.get(&key);
             let next = variants.last_key_value().map(|((size, scope), _)| {
                 // Keep an equally sized representative only while it is still referenced.
@@ -134,7 +140,7 @@ impl References {
             if variants.is_empty() {
                 self.counts.remove(&key);
             }
-            if key.0 == "local" || previous == next.as_ref() {
+            if previous == next.as_ref() {
                 continue;
             }
             if let Some(a) = next {

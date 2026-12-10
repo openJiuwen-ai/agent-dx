@@ -2450,7 +2450,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::InspectNodeRequest>,
     ) -> std::result::Result<Response<Self::InspectNodeStream>, Status> {
-        let trace = request
+        let mut trace = request
             .metadata()
             .contains_key("traceparent")
             .then(|| adx_observability::trace::Trace::rpc("coordinator.inspect_node", &request));
@@ -2544,17 +2544,37 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             .map_err(|_| Status::internal("node inspection response task failed"))?
             .map_err(status)?;
             let first = view.response(0).map_err(status)?;
-            self.authorize_inspection(&r, &view, first.complete).await?;
-            let next = (!first.complete).then_some(1_u32);
-            let rest = futures_util::stream::try_unfold(
-                (self.clone(), r, view, next),
-                |(service, r, view, next)| async move {
-                    let Some(index) = next else {
-                        return Ok(None);
-                    };
+            let version = self
+                .authorize_inspection(&r, &view, view.node_version.clone(), first.complete)
+                .await?;
+            Ok((r, view, version, first))
+        };
+        let result = if let Some(trace) = trace.as_ref() {
+            trace.scope_future(observation).await
+        } else {
+            observation.await
+        };
+        let (r, view, version, first) = match result {
+            Ok(captured) => captured,
+            Err(error) => {
+                inspection_sync::finish_trace(trace.take(), true);
+                return Err(error);
+            }
+        };
+        if first.complete {
+            inspection_sync::finish_trace(trace.take(), false);
+        }
+        let next = (!first.complete).then_some(1_u32);
+        let rest = futures_util::stream::try_unfold(
+            (self.clone(), r, view, version, next, trace),
+            |(service, r, view, version, next, mut trace)| async move {
+                let Some(index) = next else {
+                    return Ok(None);
+                };
+                let observation = async {
                     let frame = view.response(index).map_err(status)?;
-                    service
-                        .authorize_inspection(&r, &view, frame.complete)
+                    let version = service
+                        .authorize_inspection(&r, &view, version, frame.complete)
                         .await?;
                     let next = if frame.complete {
                         None
@@ -2563,24 +2583,30 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                             Status::resource_exhausted("inspection chunk index exhausted")
                         })?)
                     };
-                    Ok(Some((frame, (service, r, view, next))))
-                },
-            );
-            use futures_util::StreamExt;
-            let stream: Self::InspectNodeStream =
-                Box::pin(futures_util::stream::once(async { Ok(first) }).chain(rest));
-            Ok(Response::new(stream))
-        };
-        if let Some(trace) = trace {
-            trace.run_result(observation).await
-        } else {
-            let result = observation.await;
-            if result.is_err() {
-                let trace = adx_observability::trace::Trace::child("coordinator.inspect_node");
-                trace.scope(adx_observability::trace::error);
-            }
-            result
-        }
+                    Ok::<_, Status>((frame, version, next))
+                };
+                let result = if let Some(trace) = trace.as_ref() {
+                    trace.scope_future(observation).await
+                } else {
+                    observation.await
+                };
+                let (frame, version, next) = match result {
+                    Ok(validated) => validated,
+                    Err(error) => {
+                        inspection_sync::finish_trace(trace.take(), true);
+                        return Err(error);
+                    }
+                };
+                if frame.complete {
+                    inspection_sync::finish_trace(trace.take(), false);
+                }
+                Ok(Some((frame, (service, r, view, version, next, trace))))
+            },
+        );
+        use futures_util::StreamExt;
+        let stream: Self::InspectNodeStream =
+            Box::pin(futures_util::stream::once(async { Ok(first) }).chain(rest));
+        Ok(Response::new(stream))
     }
 
     async fn unregister_node(

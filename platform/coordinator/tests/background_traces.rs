@@ -31,7 +31,7 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
     let mut redis = common::Redis::new().await;
     let session = redis.store().await.begin(1).await.unwrap();
     let rpc = CoordinatorRpc::new(
-        session,
+        session.clone(),
         Placement::Pack,
         Peers::network(),
         RpcClient::network(Principal::Coordinator),
@@ -200,6 +200,128 @@ async fn routine_reports_and_inspection_are_silent_but_failures_and_requests_kee
     );
     assert_eq!(create.parent_span_id.to_string(), "2222222222222222");
     assert!(spans.iter().any(|s| s.name == "coordinator.create"));
+    let source: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+        "id":"stream-source", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
+        "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0},
+        "env":{"PAYLOAD":"x".repeat(1024 * 1024)}
+    }))
+    .unwrap();
+    session
+        .publish_snapshot(
+            adx_core::snapshots::Snapshot::new(
+                "large-stream".into(),
+                vec![],
+                source,
+                "node".into(),
+                "source-1".into(),
+                adx_core::CheckpointArtifact {
+                    storage: "shared".into(),
+                    scope: String::new(),
+                    location: "stream-point".into(),
+                    size_bytes: 1,
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    use futures_util::StreamExt;
+    rpc.unregister_node(node_request(pb::UnregisterNodeRequest {
+        node_id: "node".into(),
+        session_id: report.session_id.clone(),
+    }))
+    .await
+    .unwrap();
+    for (index, (outcome, diagnostic)) in [
+        ("complete", true),
+        ("cancel", true),
+        ("fail", true),
+        ("complete", false),
+        ("fail", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        report.session_id = format!("stream-{index}");
+        report.heartbeat_sequence = 1;
+        report.reconciling = true;
+        report.accepting_allocations = false;
+        rpc.register_node(node_request(report.clone()))
+            .await
+            .unwrap();
+        let count = || {
+            exporter
+                .get_finished_spans()
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.name == "coordinator.inspect_node")
+                .count()
+        };
+        let before = count();
+        let mut request = node_request(pb::InspectNodeRequest {
+            node_id: "node".into(),
+            session_id: report.session_id.clone(),
+            ..Default::default()
+        });
+        if diagnostic {
+            request.metadata_mut().insert(
+                "traceparent",
+                "00-33333333333333333333333333333333-4444444444444444-01"
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        let mut stream = rpc.inspect_node(request).await.unwrap().into_inner();
+        assert!(!stream.next().await.unwrap().unwrap().complete);
+        provider.force_flush().unwrap();
+        assert_eq!(
+            count(),
+            before,
+            "inspection span ended before its stream completed"
+        );
+        if outcome == "fail" {
+            rpc.unregister_node(node_request(pb::UnregisterNodeRequest {
+                node_id: "node".into(),
+                session_id: report.session_id.clone(),
+            }))
+            .await
+            .unwrap();
+            assert!(stream.next().await.unwrap().is_err());
+        } else if outcome == "complete" {
+            while let Some(frame) = stream.next().await {
+                frame.unwrap();
+            }
+        }
+        drop(stream);
+        provider.force_flush().unwrap();
+        assert_eq!(
+            count(),
+            before + usize::from(diagnostic || outcome == "fail")
+        );
+        if outcome == "fail" {
+            let spans = exporter.get_finished_spans().unwrap();
+            let span = spans
+                .iter()
+                .rev()
+                .find(|s| s.name == "coordinator.inspect_node")
+                .unwrap();
+            assert!(matches!(
+                span.status,
+                opentelemetry::trace::Status::Error { .. }
+            ));
+            if diagnostic {
+                assert_eq!(span.parent_span_id.to_string(), "4444444444444444");
+            }
+        }
+        if outcome != "fail" {
+            rpc.unregister_node(node_request(pb::UnregisterNodeRequest {
+                node_id: "node".into(),
+                session_id: report.session_id.clone(),
+            }))
+            .await
+            .unwrap();
+        }
+    }
     provider.shutdown().unwrap();
     redis.crash();
 }

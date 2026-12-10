@@ -138,14 +138,15 @@ impl CoordinatorRpc {
         &self,
         request: &pb::InspectNodeRequest,
         view: &Arc<View>,
+        previous: lifecycle::node_index::NodeVersion,
         complete: bool,
-    ) -> std::result::Result<(), Status> {
+    ) -> std::result::Result<lifecycle::node_index::NodeVersion, Status> {
         let captured = view.clone();
         let node_id = request.node_id.clone();
         let version = tokio::task::spawn_blocking(move || {
             captured.lifecycle.environments.revalidated_node_version(
                 &node_id,
-                &captured.node_version,
+                &previous,
                 &captured.owners,
             )
         })
@@ -187,7 +188,20 @@ impl CoordinatorRpc {
                 .inspected = true;
             state.observe_live(&request.node_id);
         }
-        Ok(())
+        Ok(version)
+    }
+}
+
+/// A silent periodic inspection creates a span only on failure.
+pub(super) fn finish_trace(trace: Option<adx_observability::trace::Trace>, failed: bool) {
+    let trace = trace.or_else(|| {
+        failed.then(|| adx_observability::trace::Trace::child("coordinator.inspect_node"))
+    });
+    if let Some(trace) = trace {
+        if failed {
+            trace.error_with("operation failed");
+        }
+        trace.end();
     }
 }
 
