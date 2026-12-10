@@ -34,7 +34,6 @@ pub struct Relay {
     activity: Option<Arc<ActivityTracker>>,
     draining: Arc<std::sync::atomic::AtomicBool>,
     drain_notify: watch::Sender<bool>,
-    drain_request: watch::Sender<Option<Duration>>,
     metrics: Arc<NodeMetrics>,
     transfer_monitor: crate::common::transfer::TransferMonitor,
 }
@@ -146,7 +145,6 @@ impl Relay {
             activity: None,
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             drain_notify: watch::channel(false).0,
-            drain_request: watch::channel(None).0,
             metrics: Arc::new(NodeMetrics::default()),
             transfer_monitor: crate::common::transfer::TransferMonitor::default(),
         }
@@ -191,22 +189,6 @@ impl Relay {
     pub fn start_drain(&self) {
         self.draining.store(true, Ordering::Release);
         self.drain_notify.send_replace(true);
-    }
-
-    pub(super) fn request_drain(&self, timeout: Duration) {
-        // First request wins, including concurrent/replayed control RPCs.
-        self.drain_request.send_if_modified(|requested| {
-            if requested.is_some() {
-                return false;
-            }
-            *requested = Some(timeout);
-            true
-        });
-        self.start_drain();
-    }
-
-    pub(super) fn drain_requests(&self) -> watch::Receiver<Option<Duration>> {
-        self.drain_request.subscribe()
     }
 
     pub fn with_max_active_streams(mut self, max: usize) -> Self {

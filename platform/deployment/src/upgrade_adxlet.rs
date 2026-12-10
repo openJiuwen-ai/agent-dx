@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -163,6 +163,16 @@ fn inspect_json(node: pb::InspectResponse) -> Value {
     })
 }
 
+fn relay_running(children: &mut [ManagedService]) -> bool {
+    children.iter_mut().any(|service| {
+        service.config.role == Role::Relay
+            && service
+                .child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    })
+}
+
 fn eligible(node: &pb::InspectResponse) -> bool {
     node.proxy_mode == "standalone"
         && !node.bootstrap_isolated
@@ -213,10 +223,18 @@ struct Attempt {
     view: Value,
 }
 
+#[derive(Deserialize, Serialize)]
+struct Committed {
+    pod_uid: String,
+    sha256: String,
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct Ledger {
     supervisor_instance: String,
     pod_uid: String,
+    #[serde(default)]
+    committed: Option<Committed>,
     current: Option<(String, String)>,
     attempts: BTreeMap<String, Attempt>,
     history: BTreeMap<String, BTreeMap<String, Attempt>>,
@@ -279,7 +297,7 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    pub(super) fn new(root: &Path, instance: &str, store: Store) -> Result<Self> {
+    pub(super) fn new(root: &Path, instance: &str, pod_uid: String, store: Store) -> Result<Self> {
         let path = root.join("upgrade-adxlet/task.json");
         let ledger = if path.try_exists()? {
             serde_json::from_slice(&fs::read(path)?)?
@@ -290,13 +308,21 @@ impl Engine {
             root: root.to_owned(),
             store,
             instance: instance.to_owned(),
-            pod_uid: std::env::var("ADX_POD_UID").unwrap_or_default(),
+            pod_uid,
             ledger,
             stage: None,
             node_index: None,
             persistence_failed: false,
             log_jobs: Vec::new(),
         })
+    }
+
+    pub(super) fn committed_sha256(&self) -> Option<&str> {
+        self.ledger
+            .committed
+            .as_ref()
+            .filter(|committed| !self.pod_uid.is_empty() && committed.pod_uid == self.pod_uid)
+            .map(|committed| committed.sha256.as_str())
     }
 
     fn current(&self) -> Option<&Attempt> {
@@ -325,7 +351,8 @@ impl Engine {
         })
     }
 
-    fn finish_logs(&mut self, index: usize, node: &mut ManagedService) {
+    fn finish_reaped(&mut self, index: usize, node: &mut ManagedService) {
+        node.child = None;
         if let Some(mut capture) = node.capture.take() {
             self.log_jobs.push((
                 index,
@@ -380,12 +407,31 @@ impl Engine {
         self.stage.is_some() || !self.log_jobs.is_empty()
     }
 
-    pub(super) fn busy(&self) -> bool {
-        self.stage.is_some()
-            || (self.continuous()
-                && self
-                    .current()
-                    .is_some_and(|entry| entry.view["status"] == "failed"))
+    pub(super) fn gc_roots(&self) -> Option<BTreeSet<String>> {
+        for entry in self
+            .ledger
+            .attempts
+            .values()
+            .chain(self.ledger.history.values().flat_map(BTreeMap::values))
+        {
+            if !matches!(
+                entry.view["status"].as_str(),
+                Some("succeeded" | "rolled_back")
+            ) {
+                return None;
+            }
+        }
+        let mut roots = BTreeSet::new();
+        if let Some(sha256) = self.committed_sha256() {
+            roots.insert(normalize_sha256(sha256).ok()?);
+        }
+        if let Some((_, attempt)) = &self.ledger.current {
+            let entry = self.ledger.attempts.get(attempt)?;
+            roots.insert(normalize_sha256(entry.view["old_sha256"].as_str()?).ok()?);
+        } else if !self.ledger.attempts.is_empty() {
+            return None;
+        }
+        Some(roots)
     }
 
     pub(super) fn apply(
@@ -424,14 +470,7 @@ impl Engine {
         {
             return Err("task/attempt and timeouts (1..86400 seconds) required".into());
         }
-        let relay = children.iter_mut().any(|service| {
-            service.config.role == Role::Relay
-                && service
-                    .child
-                    .as_mut()
-                    .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-        });
-        if !relay {
+        if !relay_running(children) {
             return Err("standalone running Relay required".into());
         }
         let index = children
@@ -451,13 +490,13 @@ impl Engine {
         {
             return Err("running old adxlet required".into());
         }
+        let old_pid = node.child.as_ref().ok_or("old process missing")?.id();
         let mut view = self.empty_view("in_progress");
         view["task_id"] = json!(args.task_id);
         view["attempt"] = json!(args.attempt);
-        view["old_pid"] = json!(node.child.as_ref().map(Child::id));
+        view["old_pid"] = json!(old_pid);
         view["target_sha256"] = json!(args.sha256);
         let old_binary = node.config.binary.clone();
-        let old_pid = node.child.as_ref().ok_or("old process missing")?.id();
         let store = self.store.clone();
         let writer = store.writer();
         let request = args.clone();
@@ -498,8 +537,7 @@ impl Engine {
             tokio::task::spawn_blocking(move || {
                 let _writer = writer;
                 let artifact = store.fetch(Role::Adxlet, &source, &request.sha256)?;
-                let (old_binary, old_sha256) =
-                    store.pin_running(Role::Adxlet, &old_binary, old_pid)?;
+                let (old_binary, old_sha256) = store.pin_running(&old_binary, old_pid)?;
                 Ok(Validated {
                     artifact,
                     old_binary,
@@ -523,43 +561,24 @@ impl Engine {
             if !self.continuous() {
                 return self.unknown(task_id);
             }
-            if let Some(task) = self.task_attempts(task_id) {
-                if let Some((_, attempt)) = self
-                    .ledger
-                    .current
-                    .as_ref()
-                    .filter(|(task, _)| task == task_id)
-                {
-                    if let Some(entry) = task.get(attempt) {
-                        return if self.entry_continuous(entry) {
-                            entry.view.clone()
-                        } else {
-                            self.unknown(task_id)
-                        };
-                    }
-                }
-                return task
-                    .values()
-                    .next_back()
-                    .map(|entry| {
-                        if self.entry_continuous(entry) {
-                            entry.view.clone()
-                        } else {
-                            self.unknown(task_id)
-                        }
-                    })
-                    .unwrap_or_else(|| self.unknown(task_id));
-            }
-            return self.unknown(task_id);
+            return self
+                .task_attempts(task_id)
+                .and_then(|task| {
+                    self.ledger
+                        .current
+                        .as_ref()
+                        .filter(|(current_task, _)| current_task == task_id)
+                        .and_then(|(_, attempt)| task.get(attempt))
+                        .or_else(|| task.values().next_back())
+                })
+                .filter(|entry| self.entry_continuous(entry))
+                .map(|entry| entry.view.clone())
+                .unwrap_or_else(|| self.unknown(task_id));
         }
-        if self.continuous() {
-            if let Some(entry) = self.current() {
-                if entry.view["status"] != "succeeded" {
-                    return entry.view.clone();
-                }
-            }
-        }
-        self.empty_view("idle")
+        self.current()
+            .filter(|entry| self.continuous() && entry.view["status"] != "succeeded")
+            .map(|entry| entry.view.clone())
+            .unwrap_or_else(|| self.empty_view("idle"))
     }
 
     pub(super) async fn tick(
@@ -589,13 +608,7 @@ impl Engine {
         {
             if let Some(index) = self.node_index.filter(|&i| children[i].restart_suppressed) {
                 let node = &mut children[index];
-                if let Some(exit) = node
-                    .child
-                    .as_mut()
-                    .map(|child| child.try_wait())
-                    .transpose()?
-                    .flatten()
-                {
+                if let Some(exit) = node.child.as_mut().map_or(Ok(None), Child::try_wait)? {
                     let entry = self.current_mut()?;
                     if entry.rollback_spawned {
                         entry.view["rollback_alive"] = json!(false);
@@ -607,8 +620,7 @@ impl Engine {
                     } else {
                         entry.view["old_reaped"] = json!(true);
                     }
-                    node.child = None;
-                    self.finish_logs(index, node);
+                    self.finish_reaped(index, node);
                     self.stage = Some(self.commit(None)?);
                 }
             }
@@ -698,15 +710,7 @@ impl Engine {
         let Some(stage) = self.stage.take() else {
             return Ok(());
         };
-        if !matches!(stage, Stage::Commit { .. })
-            && !children.iter_mut().any(|service| {
-                service.config.role == Role::Relay
-                    && service
-                        .child
-                        .as_mut()
-                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-            })
-        {
+        if !matches!(stage, Stage::Commit { .. }) && !relay_running(children) {
             return Err("Relay exited during replacement".into());
         }
         let node = &mut children[index];
@@ -738,13 +742,14 @@ impl Engine {
                 Some(self.commit(Some(Stage::BeginExitStart))?)
             }
             Stage::BeginExitStart => {
-                let timeout_seconds = self.current_mut()?.request.exit_timeout_secs;
+                let entry = self.current_mut()?;
+                let timeout_seconds = entry.request.exit_timeout_secs;
+                let old_pid = entry.view["old_pid"].as_u64();
                 let socket = node
                     .config
                     .admin_socket
                     .clone()
                     .ok_or("admin socket missing")?;
-                let old_pid = self.current_mut()?.view["old_pid"].as_u64();
                 if node.child.as_mut().is_none_or(|child| {
                     Some(u64::from(child.id())) != old_pid || !matches!(child.try_wait(), Ok(None))
                 }) {
@@ -803,15 +808,8 @@ impl Engine {
                 ))
             }
             Stage::Reaping(deadline) => {
-                if let Some(status) = node
-                    .child
-                    .as_mut()
-                    .map(|child| child.try_wait())
-                    .transpose()?
-                    .flatten()
-                {
-                    node.child = None;
-                    self.finish_logs(index, node);
+                if let Some(status) = node.child.as_mut().map_or(Ok(None), Child::try_wait)? {
+                    self.finish_reaped(index, node);
                     let entry = self.current_mut()?;
                     entry.view["old_reaped"] = json!(true);
                     if !status.success() {
@@ -844,19 +842,12 @@ impl Engine {
                 }
             }
             Stage::CandidateReaping(deadline) => {
-                if let Some(exit) = node
-                    .child
-                    .as_mut()
-                    .map(|child| child.try_wait())
-                    .transpose()?
-                    .flatten()
-                {
+                if let Some(exit) = node.child.as_mut().map_or(Ok(None), Child::try_wait)? {
                     let entry = self.current_mut()?;
                     entry.view["candidate_alive"] = json!(false);
                     entry.view["candidate_reaped"] = json!(true);
                     entry.view["candidate_exit_code"] = json!(exit.code());
-                    node.child = None;
-                    self.finish_logs(index, node);
+                    self.finish_reaped(index, node);
                     Some(self.rollback()?)
                 } else if Instant::now() >= deadline {
                     return Err("candidate Preserve exit deadline exceeded; reap unconfirmed; rollback forbidden".into());
@@ -870,8 +861,7 @@ impl Engine {
                 rollback,
             } => {
                 node.config.binary = artifact.clone();
-                let started = node.start(logs, policy);
-                started?;
+                node.start(logs, policy)?;
                 // Preserve descendants on subsequent failure/teardown as well.
                 node.signal_target = SignalTarget::Process;
                 let entry = self.current_mut()?;
@@ -918,13 +908,7 @@ impl Engine {
                             json!(inspected.session_id);
                     }
                 }
-                if let Some(status) = node
-                    .child
-                    .as_mut()
-                    .map(|child| child.try_wait())
-                    .transpose()?
-                    .flatten()
-                {
+                if let Some(status) = node.child.as_mut().map_or(Ok(None), Child::try_wait)? {
                     let entry = self.current_mut()?;
                     let prefix = if rollback { "rollback" } else { "candidate" };
                     entry.view[format!("{prefix}_alive")] = json!(false);
@@ -932,8 +916,7 @@ impl Engine {
                     if !rollback {
                         entry.view["candidate_reaped"] = json!(true);
                     }
-                    node.child = None;
-                    self.finish_logs(index, node);
+                    self.finish_reaped(index, node);
                     return Err(if rollback {
                         "rollback exited before readiness"
                     } else {
@@ -946,21 +929,18 @@ impl Engine {
                     running_sha,
                 }) = observed
                 {
-                    let old = self.current_mut()?.view["old_session_id"].clone();
-                    let expected_node_id = self.current_mut()?.view["adxlet"]["node_id"].clone();
-                    if ready(&inspected, &old, &self.pod_uid)
-                        && expected_node_id == inspected.node_id
+                    let entry = self.current_mut()?;
+                    let old = entry.view["old_session_id"].clone();
+                    let identity_matches = entry.view["adxlet"]["node_id"] == inspected.node_id
                         && if rollback {
-                            self.current_mut()?.view["old_sha256"].as_str()
-                                == running_sha.as_deref()
+                            entry.view["old_sha256"].as_str() == running_sha.as_deref()
                                 && running_sha.is_some()
-                                && self.current_mut()?.view["candidate_session_id"].as_str()
+                                && entry.view["candidate_session_id"].as_str()
                                     != Some(&inspected.session_id)
                         } else {
-                            Some(self.current_mut()?.request.sha256.as_str())
-                                == running_sha.as_deref()
-                        }
-                    {
+                            Some(entry.request.sha256.as_str()) == running_sha.as_deref()
+                        };
+                    if ready(&inspected, &old, &self.pod_uid) && identity_matches {
                         let entry = self.current_mut()?;
                         let artifact = PathBuf::from(
                             entry.view["running_binary"]
@@ -971,6 +951,10 @@ impl Engine {
                             json!(if rollback { "rolled_back" } else { "succeeded" });
                         entry.view["running_sha256"] = json!(running_sha);
                         entry.view["adxlet"] = inspect_json(inspected);
+                        self.ledger.committed = running_sha.map(|sha256| Committed {
+                            pod_uid: self.pod_uid.clone(),
+                            sha256,
+                        });
                         self.stage =
                             Some(self.commit(Some(Stage::Succeeded { artifact, rollback }))?);
                         self.current_mut()?.view["status"] = json!("in_progress");
@@ -1056,16 +1040,12 @@ pub(super) async fn observe(
             binary
         };
         view["running_binary"] = json!(binary);
-        if pid.is_some() {
-            view["running_sha256"] = match tokio::task::spawn_blocking(move || match pid {
-                Some(pid) => running_digest(&binary, pid),
-                None => Err("process unavailable".into()),
-            })
-            .await
-            {
-                Ok(Ok(sha)) => json!(sha),
-                _ => Value::Null,
-            };
+        if let Some(pid) = pid {
+            view["running_sha256"] =
+                match tokio::task::spawn_blocking(move || running_digest(&binary, pid)).await {
+                    Ok(Ok(sha)) => json!(sha),
+                    _ => Value::Null,
+                };
             if let Some(socket) = socket {
                 view["adxlet"] = match inspect(socket).await {
                     Ok(node) => inspect_json(node),

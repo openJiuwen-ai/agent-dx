@@ -7,6 +7,15 @@
       "type": "string",
       "pattern": "^/[^/]+(/[^/]+)*$",
       "not": {"pattern": "(^|/)\\.{1,2}(/|$)"}
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url", "sha256"],
+      "properties": {
+        "url": {"type": "string"},
+        "sha256": {"type": "string"}
+      }
     }
   },
   "properties": {
@@ -37,7 +46,7 @@
         },
         "adx-node": {
           "type": "string",
-          "pattern": "^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+          "pattern": "^[^\\s@]+(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-fA-F]{64})$"
         },
         "control": {
           "type": "string",
@@ -45,7 +54,7 @@
         },
         "node": {
           "type": "string",
-          "pattern": "^$|^[^\\s@]+:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+          "pattern": "^$|^[^\\s@]+(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-fA-F]{64})$"
         }
       }
     },
@@ -79,6 +88,15 @@
     },
     "components": {
       "type": "object"
+    },
+    "coordinator": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autoscaling_listen": {
+          "type": "string"
+        }
+      }
     },
     "secrets": {
       "type": "object",
@@ -117,6 +135,22 @@
     "node": {
       "type": "object",
       "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["embedded", "standalone"]
+        },
+        "update_strategy": {
+          "type": "string",
+          "enum": ["RollingUpdate", "OnDelete"]
+        },
+        "artifacts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "adxlet": {"$ref": "#/definitions/artifact"},
+            "relay": {"$ref": "#/definitions/artifact"}
+          }
+        },
         "shutdown_mode": {
           "type": "string",
           "enum": [

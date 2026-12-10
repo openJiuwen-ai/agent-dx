@@ -24,18 +24,14 @@ use tokio::{
 };
 use tower::service_fn;
 
-#[path = "artifact_boot.rs"]
-mod artifact_boot;
 #[path = "upgrade_adxlet.rs"]
 pub mod upgrade_adxlet;
-#[path = "upgrade_relay.rs"]
-pub mod upgrade_relay;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Status,
-    ArtifactsGc { dry_run: bool },
     Stop { mode: Option<ShutdownMode> },
+    ArtifactsGc { dry_run: bool },
 }
 
 impl Request {
@@ -118,49 +114,9 @@ struct ManagedService {
     finished_log: Option<crate::logging::Status>,
     signal_target: SignalTarget,
     restart_suppressed: bool,
-    generation: u64,
-    actual: Option<(u32, u64, String)>,
-    hash_job: Option<(u32, u64, tokio::task::JoinHandle<Result<String>>)>,
 }
 impl ManagedService {
-    fn exit_pending(&self) -> Result<bool> {
-        let Some(child) = &self.child else {
-            return Ok(true);
-        };
-        // SAFETY: siginfo_t is a C data record whose zero representation is valid.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: info is writable for the call; WNOWAIT leaves the owned Child
-        // unreaped, retaining its PID while we signal any remaining group members.
-        if unsafe {
-            libc::waitid(
-                libc::P_PID,
-                child.id(),
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: waitid initialized this SIGCHLD record (or left its zero PID).
-        Ok(unsafe { info.si_pid() } != 0)
-    }
-    fn signal_owned_group(&self, signal: i32) -> Result<()> {
-        if let Some(child) = &self.child {
-            self.exit_pending()?;
-            let pid = i32::try_from(child.id())?;
-            // SAFETY: boot never reaps this Child before this call. Its PID and
-            // process-group identifier cannot be reused while it remains unreaped.
-            if unsafe { libc::kill(-pid, signal) } != 0 {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error.into());
-                }
-            }
-        }
-        Ok(())
-    }
-    fn new(config: Process, restart_suppressed: bool) -> Self {
+    fn new(config: Process) -> Self {
         Self {
             config,
             child: None,
@@ -170,47 +126,7 @@ impl ManagedService {
             capture: None,
             finished_log: None,
             signal_target: SignalTarget::ProcessGroup,
-            restart_suppressed,
-            generation: 0,
-            actual: None,
-            hash_job: None,
-        }
-    }
-    fn actual_sha(&self) -> Option<&str> {
-        let (pid, generation, sha) = self.actual.as_ref()?;
-        (Some(*pid) == self.child.as_ref().map(Child::id)
-            && *generation == self.generation
-            && !self.exit_pending().unwrap_or(true))
-        .then_some(sha.as_str())
-    }
-    async fn sample_identity(&mut self) {
-        if self
-            .hash_job
-            .as_ref()
-            .is_some_and(|(_, _, job)| job.is_finished())
-        {
-            if let Some((pid, generation, job)) = self.hash_job.take() {
-                if let Ok(Ok(sha)) = job.await {
-                    if self.child.as_ref().map(Child::id) == Some(pid)
-                        && self.generation == generation
-                    {
-                        self.actual = Some((pid, generation, sha));
-                    }
-                }
-            }
-        }
-        if self.hash_job.is_none() && self.actual_sha().is_none() {
-            if let Some(child) = &self.child {
-                let pid = child.id();
-                let binary = self.config.binary.clone();
-                self.hash_job = Some((
-                    pid,
-                    self.generation,
-                    tokio::task::spawn_blocking(move || {
-                        crate::artifacts::running_digest(&binary, pid)
-                    }),
-                ));
-            }
+            restart_suppressed: false,
         }
     }
     fn is_afs(&self) -> bool {
@@ -242,8 +158,6 @@ impl ManagedService {
             None
         };
         self.child = Some(command.spawn()?);
-        self.generation = self.generation.wrapping_add(1);
-        self.actual = None;
         self.signal_target = SignalTarget::ProcessGroup;
         self.capture = capture;
         self.failed = false;
@@ -570,27 +484,72 @@ fn stopped_status(children: &[ManagedService]) -> Value {
         .collect::<Vec<_>>();
     json!({"ok": true, "services": services})
 }
+fn retention_roots(
+    upgrade: &upgrade_adxlet::Engine,
+    children: &[ManagedService],
+    state: &Path,
+) -> Option<std::collections::BTreeSet<String>> {
+    let mut roots = upgrade.gc_roots()?;
+    let cache = state.join("artifacts");
+    for service in children {
+        let running = service
+            .child
+            .as_ref()
+            .map(|child| fs::read_link(format!("/proc/{}/exe", child.id())))
+            .transpose()
+            .ok()?;
+        for binary in std::iter::once(service.config.binary.as_path()).chain(running.as_deref()) {
+            if let Ok(relative) = binary.strip_prefix(&cache) {
+                let sha = relative.components().next()?.as_os_str().to_str()?;
+                roots.insert(crate::artifacts::normalize_sha256(sha).ok()?);
+            }
+        }
+    }
+    Some(roots)
+}
+
 pub async fn run(deployment: Deployment) -> Result<()> {
+    run_with_pod_uid(deployment, std::env::var("ADX_POD_UID").ok()).await
+}
+
+pub(crate) async fn run_with_pod_uid(
+    deployment: Deployment,
+    pod_uid: Option<String>,
+) -> Result<()> {
     deployment.validate()?;
     let guard = acquire_lock(&deployment.state_dir)?;
     let instance = uuid::Uuid::new_v4().to_string();
-    let pod_uid = std::env::var("ADX_POD_UID").ok();
     let store = crate::artifacts::Store::new(&deployment.state_dir).with_lock(guard.file.clone());
-    store.cleanup_parts()?;
-    store.references(Some(Default::default()));
+    let mut upgrade = upgrade_adxlet::Engine::new(
+        &deployment.state_dir,
+        &instance,
+        pod_uid.clone().unwrap_or_default(),
+        store.clone(),
+    )?;
+    let committed_adxlet = upgrade.committed_sha256().map(str::to_owned);
     let logs = deployment.state_dir.join("logs");
     fs::create_dir_all(&logs)?;
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
-    let mut boot = artifact_boot::Boot::new(&deployment, store.clone());
-    let process_specs = if boot.external() {
-        Vec::new()
-    } else {
-        deployment.render(
-            &deployment
-                .state_dir
-                .join(format!("config-{}", uuid::Uuid::new_v4())),
-        )?
+    let process_specs = deployment.render(
+        &deployment
+            .state_dir
+            .join(format!("config-{}", uuid::Uuid::new_v4())),
+    )?;
+    let process_specs = {
+        let path = deployment.artifacts_file.clone();
+        let store = store.clone();
+        let writer = store.writer();
+        tokio::task::spawn_blocking(move || {
+            let _writer = writer;
+            crate::artifact_boot::prepare(
+                path.as_deref(),
+                &store,
+                process_specs,
+                committed_adxlet.as_deref(),
+            )
+        })
+        .await??
     };
     // Validate the complete executable set before starting anything.
     for process in &process_specs {
@@ -608,7 +567,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
 
     let mut children = Vec::new();
     for config in process_specs {
-        let mut service = ManagedService::new(config, false);
+        let mut service = ManagedService::new(config);
         if let Err(error) = service.start(&logs, &deployment.logging) {
             service.failed = true;
             eprintln!("service {} spawn failed: {error}", service.config.id);
@@ -618,15 +577,6 @@ pub async fn run(deployment: Deployment) -> Result<()> {
         children.push(service);
     }
     let mut tick = tokio::time::interval(Duration::from_millis(50));
-    let mut upgrade = upgrade_adxlet::Engine::new(&deployment.state_dir, &instance, store.clone())?;
-    let mut relay_upgrade =
-        upgrade_relay::Engine::new(&deployment.state_dir, &instance, store.clone())?;
-    let mut gc_job: Option<(
-        tokio::task::JoinHandle<crate::artifacts::GcResult>,
-        Option<UnixStream>,
-    )> = None;
-    let mut auto_gc = false;
-    let mut deferred = std::collections::VecDeque::new();
     let (requests, mut incoming) = tokio::sync::mpsc::channel(32);
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -643,62 +593,13 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                     }
                 });
             }
-            Some((request_line, mut stream)) = async {
-                if gc_job.is_none() {
-                    if let Some(request) = deferred.pop_front() { return Some(request); }
-                }
-                incoming.recv().await
-            } => {
-                store.references(cache_references(&children, &deployment.state_dir));
+            Some((request_line, mut stream)) = incoming.recv() => {
                 if request_line.starts_with('{') {
-                    let applying = serde_json::from_str::<Value>(&request_line).ok().is_some_and(|v| v["op"].as_str().is_some_and(|op| op.ends_with("_apply")));
-                    if applying && gc_job.is_some() && deferred.len() < 32 {
-                        deferred.push_back((request_line, stream));
-                        continue;
-                    }
-                    if applying && (boot.state != "ready" || gc_job.is_some() || (store.busy() && !upgrade.gc_busy() && !relay_upgrade.gc_busy())) {
-                        let relay = serde_json::from_str::<Value>(&request_line).ok().is_some_and(|v| v["op"] == "upgrade_relay_apply");
-                        let mut response = if relay { relay_upgrade.failure("Busy", "boot selection or artifact GC prevents apply".into()) } else { upgrade.failure("Busy", "boot selection or artifact GC prevents apply".into()) };
-                        response["boot_fallback_active"] = json!(boot.fallback_active);
-                        let _ = stream.write_all(format!("{response}\n").as_bytes()).await;
-                        let _ = stream.shutdown().await;
-                        continue;
-                    }
-                    if serde_json::from_str::<Value>(&request_line).ok().and_then(|v| v["op"].as_str().map(str::to_owned)).is_some_and(|op| op.starts_with("upgrade_relay_")) {
-                        let mut response = match serde_json::from_str::<upgrade_relay::Request>(&request_line) {
-                            Ok(upgrade_relay::Request::Apply(args)) if upgrade.busy() => {
-                                let mut view = relay_upgrade.failure("Conflict", "adxlet upgrade requires completion or operator recovery".into());
-                                view["task_id"] = json!(args.task_id); view["attempt"] = json!(args.attempt); view
-                            }
-                            Ok(upgrade_relay::Request::Apply(args)) => match relay_upgrade.apply(args.clone(), &mut children) {
-                                Ok(view) => view,
-                                Err(error) => {
-                                    let mut view = relay_upgrade.failure("ApplyRejected", error.to_string());
-                                    view["task_id"] = json!(args.task_id); view["attempt"] = json!(args.attempt); view
-                                }
-                            },
-                            Ok(upgrade_relay::Request::Query { task_id }) => relay_upgrade.query(task_id.as_deref()),
-                            Err(_) => relay_upgrade.failure("InvalidRequest", "invalid Relay upgrade request".into()),
-                        };
-                        response["boot_fallback_active"] = json!(boot.fallback_active);
-                        let mut relay = None;
-                        for service in &mut children {
-                            if service.config.role == Role::Relay {
-                                let pid = if service.child.as_mut().is_some_and(|child| boot.busy() || matches!(child.try_wait(), Ok(None))) { service.child.as_ref().map(Child::id) } else { None };
-                                let socket = service.config.env.get("ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR").map(|directory| PathBuf::from(directory).join("route.sock"));
-                                if let Some(socket) = socket { relay = Some((service.config.binary.clone(), socket, pid)); }
-                            }
-                        }
-                        tokio::spawn(async move {
-                            let response = upgrade_relay::observe(response, relay).await;
-                            let _ = stream.write_all(format!("{response}\n").as_bytes()).await;
-                            let _ = stream.shutdown().await;
-                        });
-                        continue;
-                    }
                     // Child operations stay in this loop; slow inspection and hashing do not.
                     let mut response = match serde_json::from_str::<upgrade_adxlet::Request>(&request_line) {
-                        Ok(upgrade_adxlet::Request::Apply(_)) if relay_upgrade.busy() => upgrade.failure("Conflict", "Relay upgrade requires completion or operator recovery".into()),
+                        Ok(upgrade_adxlet::Request::Apply(_)) if store.busy() && !upgrade.gc_busy() => {
+                            upgrade.failure("Busy", "artifact writer active".into())
+                        },
                         Ok(upgrade_adxlet::Request::Apply(args)) => match upgrade.apply(args.clone(), &mut children) {
                             Ok(view) => view,
                             Err(error) => {
@@ -714,12 +615,11 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                             upgrade.failure("InvalidRequest", "invalid adxlet upgrade request".into())
                         }
                     };
-                    response["boot_fallback_active"] = json!(boot.fallback_active);
                     let mut relay = false;
                     let mut node = None;
                     response["deployment_mode"] = json!(if children.iter().any(|service| service.config.role == Role::Relay) { "standalone" } else { "embedded" });
                     for service in &mut children {
-                        let exit = if boot.busy() { None } else { service.child.as_mut().map(|child| child.try_wait()).transpose()?.flatten() };
+                        let exit = service.child.as_mut().map(Child::try_wait).transpose()?.flatten();
                         let pid = if exit.is_none() { service.child.as_ref().map(Child::id) } else { None };
                         if service.config.role == Role::Relay { relay = pid.is_some(); }
                         if service.config.role == Role::Adxlet {
@@ -741,22 +641,30 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 }
 
                 let request = Request::parse(request_line.trim());
-                store.references(cache_references(&children, &deployment.state_dir));
                 let response = match request {
                     Some(Request::Status) => {
                         let mut response = status(&children, deployment.shutdown_mode).await;
                         response["pod_uid"] = json!(pod_uid);
                         response["supervisor_instance"] = json!(instance);
-                        response["artifacts"] = boot.status(&children);
                         response
                     },
                     Some(Request::ArtifactsGc { dry_run }) => {
-                        if boot.busy() || upgrade.gc_busy() || relay_upgrade.gc_busy() || store.busy() || gc_job.is_some() {
-                            json!({"ok":false,"error":{"code":"Busy","message":"boot, upgrade, or artifact writer active"}})
+                        if upgrade.gc_busy() || store.busy() {
+                            json!({"ok":false,"error":{"code":"Busy","message":"upgrade or artifact writer active"}})
                         } else {
-                            let roots = retention_roots(&boot, &children, &deployment.state_dir);
+                            let roots = retention_roots(&upgrade, &children, &deployment.state_dir);
                             let gc_store = store.clone();
-                            gc_job = Some((tokio::task::spawn_blocking(move || gc_store.gc(roots, dry_run)), Some(stream)));
+                            let writer = store.writer();
+                            tokio::spawn(async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    let _writer = writer;
+                                    gc_store.gc(roots, dry_run)
+                                }).await.unwrap_or_else(|_| crate::artifacts::GcResult::skipped(dry_run, "artifact GC worker failed"));
+                                let mut response = json!(result);
+                                response["ok"] = json!(true);
+                                let _ = stream.write_all(format!("{response}\n").as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                            });
                             continue;
                         }
                     },
@@ -796,7 +704,6 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 let _ = stream.shutdown().await;
                 if should_exit {
                     store.wait_idle().await;
-                    if let Some((job, _)) = gc_job.take() { let _ = job.await; }
                     return Ok(());
                 }
             }
@@ -810,7 +717,6 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 {
                     Ok(()) => {
                         store.wait_idle().await;
-                        if let Some((job, _)) = gc_job.take() { let _ = job.await; }
                         return Ok(());
                     },
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
@@ -826,41 +732,13 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 {
                     Ok(()) => {
                         store.wait_idle().await;
-                        if let Some((job, _)) = gc_job.take() { let _ = job.await; }
                         return Ok(());
                     },
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
                 }
             }
             _ = tick.tick() => {
-                for service in &mut children { service.sample_identity().await; }
-                store.references(cache_references(&children, &deployment.state_dir));
-                if gc_job.as_ref().is_some_and(|(job, _)| job.is_finished()) {
-                    if let Some((job, stream)) = gc_job.take() {
-                        let result = job.await.unwrap_or_else(|_| crate::artifacts::GcResult::skipped(false, "artifact GC worker failed"));
-                        if let Some(mut stream) = stream {
-                            let mut response = serde_json::to_value(&result)?;
-                            response["ok"] = json!(true);
-                            let _ = stream.write_all(format!("{response}\n").as_bytes()).await;
-                            let _ = stream.shutdown().await;
-                        } else if result.skipped || !result.errors.is_empty() {
-                            eprintln!("artifact GC warning: {result:?}");
-                        }
-                    }
-                }
-                if gc_job.is_some() { continue; }
-                boot.tick(&mut children, &logs).await?;
-                let adxlet_before = upgrade.query(None);
-                let relay_before = relay_upgrade.query(None);
-                let adxlet_active = upgrade.gc_busy();
-                let relay_active = relay_upgrade.gc_busy();
                 upgrade.tick(&mut children, &logs, &deployment.logging).await?;
-                relay_upgrade.tick(&mut children, &logs, &deployment.logging).await?;
-                let adxlet_after = upgrade.query(None);
-                let relay_after = relay_upgrade.query(None);
-                auto_gc |= std::mem::take(&mut boot.gc_pending)
-                    || (adxlet_active && !upgrade.gc_busy() && (adxlet_after["status"] == "idle" || adxlet_after["status"] == "rolled_back") && adxlet_before["status"] != "failed")
-                    || (relay_active && !relay_upgrade.gc_busy() && matches!(relay_after["status"].as_str(), Some("succeeded" | "rolled_back")) && relay_before["status"] != "failed");
                 for service in &mut children {
                     if service.restart_suppressed { continue; }
                     if let Some(child) = &mut service.child {
@@ -892,55 +770,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                         }
                     }
                 }
-                store.references(cache_references(&children, &deployment.state_dir));
-                if auto_gc && !boot.busy() && !upgrade.gc_busy() && !relay_upgrade.gc_busy() && !store.busy() && children.iter().all(|s| s.child.is_none() || s.actual_sha().is_some()) {
-                    auto_gc = false;
-                    let roots = retention_roots(&boot, &children, &deployment.state_dir); let gc_store = store.clone();
-                    gc_job = Some((tokio::task::spawn_blocking(move || gc_store.gc(roots, false)), None));
-                }
             }
         }
     }
-}
-
-fn live_roots(children: &[ManagedService]) -> Option<std::collections::BTreeSet<String>> {
-    children
-        .iter()
-        .filter(|s| s.child.is_some())
-        .map(|s| s.actual_sha().map(str::to_owned))
-        .collect()
-}
-fn retention_roots(
-    boot: &artifact_boot::Boot,
-    children: &[ManagedService],
-    state: &Path,
-) -> Option<std::collections::BTreeSet<String>> {
-    let mut roots = boot.roots()?;
-    roots.extend(cache_references(children, state)?);
-    roots.extend(live_roots(children)?);
-    Some(roots)
-}
-
-fn cache_references(
-    children: &[ManagedService],
-    state: &Path,
-) -> Option<std::collections::BTreeSet<String>> {
-    let root = state.join("artifacts");
-    let mut references = std::collections::BTreeSet::new();
-    let mut protect = |path: &Path| {
-        if let Ok(relative) = path.strip_prefix(&root) {
-            let digest = relative.components().next()?.as_os_str().to_str()?;
-            references.insert(crate::artifacts::normalize_sha256(digest).ok()?);
-        }
-        Some(())
-    };
-    for service in children {
-        protect(&service.config.binary)?;
-        if let Some(child) = &service.child {
-            service.actual_sha()?;
-            let running = fs::read_link(format!("/proc/{}/exe", child.id())).ok()?;
-            protect(&running)?;
-        }
-    }
-    Some(references)
 }

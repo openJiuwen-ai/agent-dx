@@ -1,6 +1,10 @@
 # Supply the Control and Node images, the matching EROFS payload, and the SFS server for your environment.
 deployment_component: all
 
+# Direct loopback HTTP listener for the external autoscaler and node rollout.
+coordinator:
+  autoscaling_listen: 127.0.0.1:19092
+
 kubernetes_scheduling:
   node_names: []
 
@@ -63,6 +67,9 @@ auth:
   unauthenticated_tenant: ''
 
 node:
+  mode: embedded
+  update_strategy: RollingUpdate
+  artifacts: {}
   shutdown_mode: preserve
   max_sandboxes: 4
   sandbox_rootfs_size: 1G

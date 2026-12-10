@@ -52,7 +52,6 @@ impl BindingService {
             sync_epoch: s.epoch,
             ready: s.ready && self.proxy.ready(),
             controller_session_id: s.owner.clone(),
-            active_streams: self.proxy.active_streams() as u64,
         }
     }
     pub async fn inspect(&self) -> proto::BindingState {
@@ -343,20 +342,6 @@ fn ack(request: &UpdateBindingRequest) -> UpdateBindingResponse {
 }
 #[tonic::async_trait]
 impl RelayService for BindingService {
-    async fn begin_relay_drain(
-        &self,
-        request: Request<proto::BeginRelayDrainRequest>,
-    ) -> Result<Response<proto::BindingState>, Status> {
-        let request = request.into_inner();
-        let timeout = if request.immediate {
-            std::time::Duration::ZERO
-        } else {
-            std::time::Duration::from_secs(request.drain_timeout_seconds.min(300))
-        };
-        self.proxy.request_drain(timeout);
-        Ok(Response::new(self.inspect().await))
-    }
-
     type WatchActivityStream =
         tokio_stream::wrappers::ReceiverStream<Result<proto::ProxyActivitySnapshot, Status>>;
 
@@ -617,31 +602,6 @@ pub async fn serve_route_control_until(
 mod takeover_tests {
     use super::*;
     use crate::{common::protocol::GatewayPolicy, node::ActivityTracker};
-
-    #[tokio::test]
-    async fn relay_drain_is_idempotent_and_clamps_timeout() {
-        for (immediate, seconds, expected) in
-            [(true, 100, 0), (false, 1, 1), (false, u64::MAX, 300)]
-        {
-            let proxy = Arc::new(Relay::new(GatewayPolicy::new(vec![])));
-            let service = BindingService::new(proxy.clone());
-            let requested = proxy.drain_requests();
-            for seconds in [seconds, 99] {
-                service
-                    .begin_relay_drain(Request::new(proto::BeginRelayDrainRequest {
-                        drain_timeout_seconds: seconds,
-                        immediate,
-                    }))
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    *requested.borrow(),
-                    Some(std::time::Duration::from_secs(expected))
-                );
-                assert!(!proxy.ready());
-            }
-        }
-    }
 
     async fn initialized() -> (BindingService, UpdateBindingRequest, proto::BindingState) {
         let proxy = Relay::new(GatewayPolicy::new(vec![]))

@@ -18,7 +18,6 @@ pub(crate) struct AdminState {
     proxy_mode: crate::proxy::ProxyMode,
     handoff_path: Option<PathBuf>,
     exiting: std::sync::atomic::AtomicBool,
-    barrier: tokio::sync::Mutex<()>,
     response: tokio::sync::Mutex<Option<pb::BeginExitResponse>>,
     exit_requested: tokio::sync::Notify,
     exit_ready: tokio::sync::Notify,
@@ -123,8 +122,8 @@ impl Adxlet {
             timeout_seconds
         };
         let work = async {
-            let _barrier = self.admin_state.barrier.lock().await;
-            if let Some(response) = self.admin_state.response.lock().await.clone() {
+            let mut cached = self.admin_state.response.lock().await;
+            if let Some(response) = cached.clone() {
                 return Ok(response);
             }
             let _recovery = self.recovery.lock().await;
@@ -151,7 +150,7 @@ impl Adxlet {
                 entries.push(entry);
             }
             let preserved = self.preserved_environment_count()?;
-            let handed_off = if let Some(path) = &self.admin_state.handoff_path {
+            if let Some(path) = &self.admin_state.handoff_path {
                 write_handoff(
                     path,
                     &crate::controller::run_timer::TimerHandoff {
@@ -160,22 +159,16 @@ impl Adxlet {
                         entries,
                     },
                 )?;
-                true
-            } else {
-                false
-            };
-            let complete = handed_off || self.admin_state.handoff_path.is_none();
+            }
             let response = pb::BeginExitResponse {
                 node_id: self.node_id.clone(),
                 session_id: self.admin_state.session_id.clone(),
-                accepted: complete,
+                accepted: true,
                 in_flight_drained: true,
-                run_timers_handed_off: handed_off,
+                run_timers_handed_off: self.admin_state.handoff_path.is_some(),
                 preserved_environments: preserved,
             };
-            if complete {
-                *self.admin_state.response.lock().await = Some(response.clone());
-            }
+            *cached = Some(response.clone());
             Ok(response)
         };
         match tokio::time::timeout(std::time::Duration::from_secs(seconds), work).await {
@@ -326,31 +319,6 @@ impl Adxlet {
 pub struct NodeAdmin(pub Arc<Adxlet>);
 #[tonic::async_trait]
 impl pb::node_admin_service_server::NodeAdminService for NodeAdmin {
-    async fn sync_relay(
-        &self,
-        _: tonic::Request<pb::SyncRelayRequest>,
-    ) -> std::result::Result<tonic::Response<pb::SyncRelayResponse>, tonic::Status> {
-        if self.0.admin_state.proxy_mode != crate::proxy::ProxyMode::Standalone {
-            return Err(tonic::Status::failed_precondition(
-                "SyncRelay requires standalone proxy mode",
-            ));
-        }
-        if self.0.is_stopping() {
-            return Err(tonic::Status::unavailable("node is exiting"));
-        }
-        let (proxy_session_id, sync_epoch, ready) = self
-            .0
-            .services
-            .routes
-            .sync_relay_now()
-            .await
-            .map_err(adx_protocol::status)?;
-        Ok(tonic::Response::new(pb::SyncRelayResponse {
-            proxy_session_id,
-            sync_epoch,
-            ready,
-        }))
-    }
     async fn inspect(
         &self,
         _: tonic::Request<pb::InspectRequest>,
@@ -374,10 +342,7 @@ impl pb::node_admin_service_server::NodeAdminService for NodeAdmin {
             .preserve_exit(request.timeout_seconds)
             .await
             .map_err(adx_protocol::status)?;
-        let complete = response.accepted
-            && response.in_flight_drained
-            && (self.0.admin_state.handoff_path.is_none() || response.run_timers_handed_off);
-        if complete {
+        if response.accepted {
             // The admin server drains this RPC before notifying the process loop.
             self.0.admin_state.exit_requested.notify_one();
         }

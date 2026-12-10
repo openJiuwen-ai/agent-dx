@@ -82,10 +82,11 @@ agent-dx/
 │   │   ├── proto/runtime_control.proto # Execd 主动控制连接
 │   │   └── http/runtime-control.md
 │   ├── runtime/execd/            # HTTP 数据操作与双向控制流
-│   ├── deployment/                # adxctl / supervisor；制品存储/GC 与整组启动选择
-│   │   ├── src/artifacts.rs        # 共享制品获取、校验、原子发布与 GC
-│   │   ├── src/artifact_boot.rs    # target / ready 整组启动、身份就绪与回退
-│   │   └── tests/                 # 本地 HTTP 制品获取与受管进程启动验证
+│   ├── deployment/                # adxctl / supervisor；配置启动与 adxlet 进程升级
+│   │   ├── src/artifacts.rs        # 二进制获取、校验、回滚副本与手动清理
+│   │   ├── src/artifact_boot.rs    # 启动时按配置选取二进制
+│   │   ├── src/upgrade_adxlet.rs   # adxlet 进程替换、状态查询与回滚
+│   │   └── tests/                 # 部署配置、监督与进程升级验证
 │   └── sdk/environment/python/        # adx-environment / adx_environment
 ├── gateway/
 │   ├── apiserver/                # Rust HTTP、认证缓存和 Environment RPC
@@ -119,7 +120,7 @@ agent-dx/
 
 此树只展示主要已存在路径。语言构建输出与测试证据放在 `out/` 或显式外部缓存，`build/` 保存源码脚本。运行时数据库、日志与 checkpoint 使用部署配置的数据目录。
 
-`platform/deployment` 的制品清单、启动状态、热替换与 GC 契约见 [Deployment artifacts](../../platform/deployment/README.md)。
+Pod 由 Kubernetes 按既有部署配置启动，发布脚本负责排空、替换与就绪确认。Core Helm Chart 通过 `node.artifacts` 把二进制 HTTP(S) 地址和 SHA-256 写入既有 ConfigMap，供启动时下载以及 adxlet 进程升级创建计划时读取；发布计划保存选定目标，继续执行时复用。受控升级选择 `node.update_strategy: OnDelete`，进程升级还需 `node.mode: standalone`。具有非空 `ADX_POD_UID` 的 adxlet 升级与成功回滚将已确认版本写入现有升级日志，同 Pod 内 supervisor 重启从已校验缓存恢复该版本；新 Pod 仍按部署配置启动，旧任务身份不被继承。`platform/deployment` 提供获取、校验、回滚副本和手动清理，见 [Deployment upgrades](../../platform/deployment/README.md)。
 
 ## 控制面内部模块
 
@@ -198,7 +199,7 @@ adxlet 使用 `CheckpointAccess` 捕获和取得恢复目录；Coordinator 使�
 
 E2B 入口复用 Platform Environment、可靠 fromImage → Golden Snapshot 准备和原生 Snapshot 查询，不经过 Agent Template/Activator。公共准备目录只保留单个 current preparation 与 latest-success 指针，同名准备串行；不保存多 build 历史或 tag 目录。E2B 仅接受 default tag，旧 buildID 不再是当前准备或 latest-success 时返回 404；`GET /v2/templates` 明确不支持，Golden 使用原生 Snapshot 列表。
 
-运行策略默认值保存在 EnvironmentSpec.run_policy，动态 timer 只属于当前 owner adxlet。Connect 只延长、setTimeout 替换（0 到期），由 owner 串行接受；crash 重启后成功接管现存 Runtime 时按默认时长重建 timer，而计划内 Preserve 热替换通过本地交接文件保留剩余期限与序列并扣减切换耗时。非维护期 preserve 须在心跳期限内通过同节点身份和地址复核，独立进程维护期（`/v1/node-process-maintenance/*`）在 Redis 持久化保护既有执行所有权并允许授权同地址热接替，同时保留既有已发布路由。独立 Relay 替换由本机 `adxctl upgrade-relay apply/query` 编排：通过 `RelayService.BeginRelayDrain` 执行可配短排空后停旧启新、立即调 `NodeAdminService.SyncRelay` 恢复全量路由，并在目标失败时单次自动回滚原版固化二进制；跨节点批量发布经 `node_rollout.py apply-relay`（零 Coordinator 依赖，冻结 `pod_uid` / `supervisor_instance` / 超时参数，支持 `--confirm`/`--proceed` 灰度暂停、丢回复按任务查询续跑及回滚/失败立即停批）；Ingress 在 `CONNECT 200` 之前提供可配写前退避预算（`ADX_DATA_PLANE_INGRESS_RELAY_RETRY_BUDGET_MS`，默认 3000ms）且耗尽后以结构化 503 短路、不误唤醒休眠环境。显式 drain 计划退役会使旧 owner 会话失效。节点计划升级默认等待自然空闲后再 Pause 并确认恢复点／结果持久化，亦可按任务配置 `disconnect_streams_after_seconds`（`node_rollout.py apply-pod --disconnect-streams-after`）在宽限到期后断开残留 Relay 流并照常完成 checkpoint 迁移与排空；升级后通过 Connect 恢复，恢复节点须保留匹配原 Spec 的 profile/bootstrap，必要时沿原生恢复调度重新分配。Pause 停 timer，Resume 新周期；暂停态更新仅影响下一周期一次，Snapshot 源流程保留原 deadline 并计入拍摄时间。Coordinator 转发读写到 owner，不保存动态 control、不扫描或 claim 运行到期；Gateway 只负责鉴权、执行身份和正常路由撤销，不承担运行 deadline 准入或逐流 expiry guard。`startedAt` 来自原生首次成功 Running，运行态 `endAt` 为估计，暂停态来自真实恢复点保留期限。
+运行策略默认值保存在 EnvironmentSpec.run_policy，动态 timer 只属于当前 owner adxlet。Connect 只延长、setTimeout 替换（0 到期），由 owner 串行接受；crash 重启后成功接管现存 Runtime 时按默认时长重建 timer，而计划内 Preserve 热替换通过本地交接文件保留剩余期限与序列并扣减切换耗时。非维护期 preserve 须在心跳期限内通过同节点身份和地址复核，独立进程维护期（`/v1/node-process-maintenance/*`）在 Redis 持久化保护既有执行所有权并允许授权同地址热接替，同时保留既有已发布路由。Ingress 在建立 CONNECT 时仅对失效的池连接立即重连一次，整个建链复用连接超时；Relay 不可用时返回 503，不等待同地址进程替换，也不误唤醒休眠环境。H2 连接排空或关闭后，HTTP 连接池淘汰旧隧道；已转发请求不因断流而自动重放。显式 drain 计划退役会使旧 owner 会话失效。节点计划升级默认等待自然空闲后再 Pause 并确认恢复点／结果持久化，亦可按任务配置 `disconnect_streams_after_seconds`（`node_rollout.py apply-pod --disconnect-streams-after`）在宽限到期后断开残留 Relay 流并照常完成 checkpoint 迁移与排空；升级后通过 Connect 恢复，恢复节点须保留匹配原 Spec 的 profile/bootstrap，必要时沿原生恢复调度重新分配。Pause 停 timer，Resume 新周期；暂停态更新仅影响下一周期一次，Snapshot 源流程保留原 deadline 并计入拍摄时间。Coordinator 转发读写到 owner，不保存动态 control、不扫描或 claim 运行到期；Gateway 只负责鉴权、执行身份和正常路由撤销，不承担运行 deadline 准入或逐流 expiry guard。`startedAt` 来自原生首次成功 Running，运行态 `endAt` 为估计，暂停态来自真实恢复点保留期限。
 
 E2B 列表沿 EnvironmentDirectory 的现有分页，在分页前过滤租户、兼容范围、状态和 labels；时间字段批量查询公共 control 摘要，专用 DTO 直接返回列表字段。目录未同步时失败，游标绑定查询条件；metadata 继续复用原生 labels。
 

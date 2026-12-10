@@ -169,7 +169,7 @@ fn running_route(relay: String) -> RouteInfo {
 }
 
 #[tokio::test]
-async fn exhausted_relay_budget_returns_503_without_wake_for_every_access_kind() {
+async fn unavailable_relay_returns_503_without_wake_for_every_access_kind() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     drop(listener);
@@ -188,10 +188,7 @@ async fn exhausted_relay_budget_returns_503_without_wake_for_every_access_kind()
     );
     let ingress = Ingress::new(
         resolver.clone(),
-        DataPlaneL4Connector::new(H2PoolConfig {
-            relay_retry_budget: Duration::from_millis(80),
-            ..Default::default()
-        }),
+        DataPlaneL4Connector::new(H2PoolConfig::default()),
         IngressAuthenticator::disabled(),
         50090,
         8765,

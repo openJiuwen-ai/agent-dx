@@ -713,18 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn unmanaged_observed_pod_uid_is_trimmed_or_empty() {
-        for (input, expected) in [
-            (Some("  pod-current\n"), "pod-current"),
-            (Some(" \t"), ""),
-            (None, ""),
-        ] {
-            let gate = UpgradeGate::unmanaged_with_pod_uid(input);
-            assert_eq!(gate.observed_pod_uid, expected);
-        }
-    }
-
-    #[test]
     fn reopened_observed_pod_uid_comes_from_current_process_not_storage() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("upgrade.json");
@@ -747,64 +735,10 @@ mod tests {
         assert!(missing.observed_pod_uid.is_empty());
     }
 
-    struct InspectionServices;
-
-    #[async_trait::async_trait]
-    impl crate::RuntimeDriver for InspectionServices {
-        async fn start(
-            &self,
-            _: &adx_core::EnvironmentSpec,
-            _: &str,
-            _: u64,
-            _: &[adx_core::scheduling::DeviceAllocation],
-        ) -> Result<std::net::IpAddr> {
-            Err(Error::Unavailable("test runtime does not start".into()))
-        }
-
-        async fn is_running(&self, _: &str) -> Result<bool> {
-            Ok(false)
-        }
-
-        async fn remove(&self, _: &str) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::Readiness for InspectionServices {
-        async fn wait_ready(&self, _: &adx_core::EnvironmentRecord) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::Routes for InspectionServices {
-        async fn activate(&self, _: &adx_core::EnvironmentRecord) -> Result<()> {
-            Ok(())
-        }
-
-        async fn retire(&self, _: &adx_core::EnvironmentRecord) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl crate::StateSink for InspectionServices {
-        async fn commit(&self, _: &adx_core::EnvironmentRecord) -> Result<crate::Durability> {
-            Ok(crate::Durability::Published)
-        }
-    }
-
     #[tokio::test]
     async fn inspection_reports_observed_pod_uid_without_task_authority() {
-        let services = Arc::new(InspectionServices);
-        let mut node = crate::Adxlet::new(
-            "node".into(),
-            services.clone(),
-            services.clone(),
-            services.clone(),
-            services,
-        );
+        let hooks = Arc::new(crate::admin::tests::Hooks::default());
+        let mut node = crate::admin::tests::manager(hooks.clone(), hooks);
         for input in [Some(" pod-current "), None] {
             Arc::get_mut(&mut node.services).unwrap().upgrade =
                 Arc::new(UpgradeGate::unmanaged_with_pod_uid(input));

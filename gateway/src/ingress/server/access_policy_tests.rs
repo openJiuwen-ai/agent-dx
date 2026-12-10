@@ -52,11 +52,7 @@ fn configured_named_ingress(
     Arc::new(
         Ingress::new(
             Arc::new(IngressRouteResolver::new(store)),
-            DataPlaneL4Connector::new(H2PoolConfig {
-                // Authorization fixtures use an absent Relay; retry timing is tested separately.
-                relay_retry_budget: Duration::ZERO,
-                ..Default::default()
-            }),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
             IngressAuthenticator::with_verifier(Arc::new(NativeKeys)),
             50090,
             8765,

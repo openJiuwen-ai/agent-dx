@@ -126,16 +126,24 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(api["template"]["spec"]["containers"][0]["resources"]["requests"]["cpu"], "50m")
 
     def test_node_only_renders_static_config_without_an_init_image(self):
+        image = "example.invalid/adx-node@sha256:" + "3" * 64
+        artifacts = {
+            "adxlet": {"url": "https://artifacts.example/adxlet", "sha256": "1" * 64},
+            "relay": {"url": "https://artifacts.example/adx-relay", "sha256": "2" * 64},
+        }
         core = _by_kind_name(_render_core(extra=[
             "deployment_component=adx-node", "images.control=", "node.dns_address=10.0.0.53",
-        ]))
+            "node.mode=standalone", "node.update_strategy=OnDelete", f"images.node={image}",
+        ], extra_json=[f"node.artifacts={json.dumps(artifacts)}"]))
         node = core[("StatefulSet", "adx-node")]
         pod = node["spec"]["template"]["spec"]
         self.assertNotIn("initContainers", pod)
-        self.assertEqual(pod["containers"][0]["image"], "example.invalid/adx-node:v1")
-        self.assertIn({"name": "POD_UID", "valueFrom": {
-            "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"},
-        }}, pod["containers"][0]["env"])
+        self.assertEqual((pod["containers"][0]["image"], node["spec"]["updateStrategy"]),
+                         (image, {"type": "OnDelete"}))
+        for name in ("POD_UID", "ADX_POD_UID"):
+            self.assertIn({"name": name, "valueFrom": {
+                "fieldRef": {"apiVersion": "v1", "fieldPath": "metadata.uid"},
+            }}, pod["containers"][0]["env"])
         bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
         files = core[("ConfigMap", bootstrap)]["data"]
         self.assertTrue(files["resolv.conf"].startswith("nameserver 10.0.0.53\n"))
@@ -143,8 +151,13 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertEqual(sandboxd["rootDir"], "/work/sandboxd/root")
         self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], "/opt/adx/backend/runsc")
         deployment = json.loads(files["deployment.yaml"])
-        self.assertEqual(deployment["redis_url"], "${ADX_NODE_REDIS_URL}")
-        self.assertEqual(deployment["services"][0]["config"]["node_id"], "${POD_NAME}")
+        self.assertEqual((deployment["redis_url"], deployment["artifacts_file"],
+                          yaml.safe_load(files["artifacts.yaml"])),
+                         ("${ADX_NODE_REDIS_URL}", "/etc/adx-iac/artifacts.yaml", {"components": artifacts}))
+        self.assertEqual((deployment["services"][0]["config"]["node_id"],
+                          deployment["services"][0]["config"]["proxy_mode"],
+                          [service["role"] for service in deployment["services"]]),
+                         ("${POD_NAME}", "standalone", ["adxlet", "relay"]))
         self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
         self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
         self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)

@@ -11,7 +11,6 @@ use clap::Parser;
 #[tokio::test]
 async fn http_adxlet_upgrade_stages_into_shared_cache_and_keeps_status_responsive() {
     let mut fixture = Fixture::new(0, false, true).await;
-    let canary = crate::artifacts::tests::gc_canary(&fixture.state());
     let bytes = fs::read(fixture.args.binary.as_ref().unwrap()).unwrap();
     let (url, server) =
         crate::artifacts::tests::server(crate::artifacts::tests::response("200 OK", &bytes));
@@ -22,11 +21,9 @@ async fn http_adxlet_upgrade_stages_into_shared_cache_and_keeps_status_responsiv
     let view = fixture.terminal().await;
     server.join().unwrap();
     assert_eq!(view["status"], "succeeded", "{view}");
-    assert_eq!(view["boot_fallback_active"], false);
     assert!(Path::new(view["running_binary"].as_str().unwrap())
         .starts_with(fixture.state().join("artifacts")));
     assert_eq!(view["target_sha256"], fixture.args.sha256.to_lowercase());
-    crate::artifacts::tests::assert_collected(canary).await;
     fixture.stop().await;
 }
 
@@ -57,43 +54,6 @@ fn upgrade_cli_has_only_apply_and_query() {
     assert!(crate::cli::Cli::try_parse_from(["adxctl", "upgrade-adxlet", "start"]).is_err());
 }
 
-#[tokio::test]
-async fn corrupted_unreferenced_rollback_copy_is_repaired_from_the_live_image() {
-    let fixture = Fixture::new(0, false, true).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let view = supervisor::request(
-                &fixture.state(),
-                supervisor::Request::Status,
-                Duration::from_secs(1),
-            )
-            .await
-            .unwrap();
-            if ["adxlet", "relay"]
-                .iter()
-                .all(|role| view["artifacts"]["components"][role]["actual_sha256"].is_string())
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let original = fixture.root.path().join("bin/adxlet");
-    let sha = digest(&original).unwrap();
-    let directory = fixture.state().join("artifacts").join(&sha);
-    fs::create_dir_all(&directory).unwrap();
-    let cached = directory.join("adxlet");
-    executable(&cached, "corrupt");
-    fixture.apply().await;
-    let view = fixture.terminal().await;
-    assert_eq!(view["status"], "succeeded", "{view}");
-    assert_eq!(digest(&cached).unwrap(), sha);
-    assert_eq!(digest(&original).unwrap(), sha);
-    fixture.stop().await;
-}
-
 #[test]
 fn artifact_is_private_verified_and_original_is_untouched() {
     let root = tempfile::tempdir().unwrap();
@@ -119,6 +79,8 @@ use std::sync::{
 };
 use tokio_stream::wrappers::UnixListenerStream;
 
+const POD_UID: &str = "upgrade-test-pod";
+
 struct Admin {
     root: PathBuf,
     exits: Arc<AtomicUsize>,
@@ -132,13 +94,6 @@ impl pb::node_admin_service_server::NodeAdminService for Admin {
         _: tonic::Request<pb::DrainRequest>,
     ) -> std::result::Result<tonic::Response<pb::DrainResponse>, tonic::Status> {
         panic!("upgrade must never Drain");
-    }
-
-    async fn sync_relay(
-        &self,
-        _: tonic::Request<pb::SyncRelayRequest>,
-    ) -> std::result::Result<tonic::Response<pb::SyncRelayResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("fixture sync_relay"))
     }
 
     async fn inspect(
@@ -161,7 +116,7 @@ impl pb::node_admin_service_server::NodeAdminService for Admin {
                 "old"
             }
             .into(),
-            observed_pod_uid: std::env::var("ADX_POD_UID").unwrap_or_default(),
+            observed_pod_uid: POD_UID.into(),
             authority_initialized: true,
             authority_reconciling: false,
             lifecycle_ready: true,
@@ -332,7 +287,10 @@ impl Fixture {
             "stop_timeout_seconds":1,"shutdown_mode":"preserve","services":services}))
         .unwrap();
         let deployment_json = serde_json::to_value(&deployment).unwrap();
-        let supervisor = tokio::spawn(supervisor::run(deployment));
+        let supervisor = tokio::spawn(supervisor::run_with_pod_uid(
+            deployment,
+            Some(POD_UID.into()),
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             while !root.path().join("old.ready").exists() {
                 assert!(!supervisor.is_finished(), "supervisor startup failed");
@@ -451,11 +409,9 @@ async fn invalid_candidate_keeps_old_adxlet_supervised() {
 #[tokio::test]
 async fn gc_keeps_upgraded_binary_while_adxlet_waits_for_restart() {
     let fixture = Fixture::with_restart_delay(0, false, true, 2000).await;
-    let canary = crate::artifacts::tests::gc_canary(&fixture.state());
     fixture.apply().await;
     let view = fixture.terminal().await;
     assert_eq!(view["status"], "succeeded", "{view}");
-    crate::artifacts::tests::assert_collected(canary).await;
     let cached = Path::new(view["running_binary"].as_str().unwrap());
     assert!(cached.starts_with(fixture.state().join("artifacts")));
     let pid = i32::try_from(view["candidate_pid"].as_u64().unwrap()).unwrap();
@@ -491,14 +447,9 @@ async fn gc_keeps_upgraded_binary_while_adxlet_waits_for_restart() {
     )
     .await
     .unwrap();
-    assert_eq!(gc["skipped"], false, "{gc}");
-    assert!(
-        gc["kept_sha256"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(fixture.args.sha256)),
-        "{gc}"
-    );
+    for sha in [&json!(fixture.args.sha256), &view["old_sha256"]] {
+        assert!(gc["kept_sha256"].as_array().unwrap().contains(sha), "{gc}");
+    }
     assert!(cached.is_file());
     wait_for_new_pid(&fixture.root.path().join("candidate.ready"), pid).await;
     fixture.stop().await;
@@ -552,6 +503,7 @@ async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
     let restarted = Engine::new(
         &fixture.state(),
         "test-instance",
+        POD_UID.into(),
         crate::artifacts::Store::new(&fixture.state()),
     )
     .unwrap();
@@ -562,7 +514,6 @@ async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
 #[tokio::test]
 async fn candidate_exit_rolls_back_once_and_preserves_original() {
     let fixture = Fixture::new(0, true, true).await;
-    let canary = crate::artifacts::tests::gc_canary(&fixture.state());
     fixture.apply().await;
     let view = fixture.terminal().await;
     assert_eq!(view["status"], "rolled_back", "{view}");
@@ -606,13 +557,13 @@ async fn candidate_exit_rolls_back_once_and_preserves_original() {
         Engine::new(
             &fixture.state(),
             "test-instance",
+            POD_UID.into(),
             crate::artifacts::Store::new(&fixture.state())
         )
         .unwrap()
         .query(Some("task"))["status"],
         "unknown"
     );
-    crate::artifacts::tests::assert_collected(canary).await;
     fixture.stop().await;
 }
 
@@ -711,11 +662,12 @@ async fn supervisor_recreation_reports_unknown_over_the_socket() {
     assert_eq!(old_directories.len(), 1);
     fs::remove_file(fixture.root.path().join("candidate.ready")).unwrap();
     fs::remove_file(fixture.root.path().join("old.ready")).unwrap();
-    fixture.supervisor = tokio::spawn(supervisor::run(
+    fixture.supervisor = tokio::spawn(supervisor::run_with_pod_uid(
         serde_json::from_value(fixture.deployment.clone()).unwrap(),
+        Some(POD_UID.into()),
     ));
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !fixture.root.path().join("old.ready").exists() {
+        while !fixture.root.path().join("candidate.ready").exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -778,6 +730,7 @@ async fn interleaved_task_reuse_preserves_historical_attempt_budget() {
     let mut engine = Engine::new(
         &fixture.state(),
         "test-instance",
+        POD_UID.into(),
         crate::artifacts::Store::new(&fixture.state()),
     )
     .unwrap();
@@ -973,50 +926,15 @@ async fn healthy_rollback_restores_ordinary_supervision_of_pinned_original() {
     fixture.stop().await;
 }
 
-#[tokio::test]
-async fn adxlet_upgrade_excludes_relay_upgrade() {
-    let mut fixture = Fixture::new(2, false, true).await;
-    // This tests mutual exclusion, so leave startup margin under shared build load.
-    fixture.args.ready_timeout_secs = 5;
-    assert_eq!(fixture.apply().await["status"], "in_progress");
-    let response = crate::upgrade_relay::request(
-        &fixture.state(),
-        crate::upgrade_relay::Command::Apply(crate::upgrade_relay::Apply {
-            task_id: "relay".into(),
-            attempt: "1".into(),
-            binary: fixture.args.binary.clone(),
-            binary_url: None,
-            sha256: fixture.args.sha256.clone(),
-            drain_timeout_secs: 0,
-            ready_timeout_secs: 1,
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(response["error"]["code"], "Conflict", "{response}");
-    let terminal = fixture.terminal().await;
-    assert_eq!(terminal["status"], "succeeded", "{terminal}");
-    fixture.stop().await;
-}
-
-#[tokio::test]
-async fn relay_upgrade_requires_supervised_standalone_relay() {
-    let fixture = Fixture::new(0, false, false).await;
-    let response = crate::upgrade_relay::request(
-        &fixture.state(),
-        crate::upgrade_relay::Command::Apply(crate::upgrade_relay::Apply {
-            task_id: "relay".into(),
-            attempt: "1".into(),
-            binary: fixture.args.binary.clone(),
-            binary_url: None,
-            sha256: fixture.args.sha256.clone(),
-            drain_timeout_secs: 0,
-            ready_timeout_secs: 1,
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(response["error"]["code"], "ApplyRejected", "{response}");
-    assert_eq!(response["spawn_count"], 0);
-    fixture.stop().await;
+#[test]
+fn writer_keeps_the_supervisor_lock_until_blocking_work_really_finishes() {
+    let root = tempfile::tempdir().unwrap();
+    let guard = crate::supervisor::acquire_lock(root.path()).unwrap();
+    let store = Store::new(root.path()).with_lock(guard.file.clone());
+    let writer = store.writer();
+    drop(store);
+    drop(guard);
+    assert!(crate::supervisor::acquire_lock(root.path()).is_err());
+    drop(writer);
+    assert!(crate::supervisor::acquire_lock(root.path()).is_ok());
 }

@@ -162,9 +162,18 @@ def main():
             time.sleep(1)
         else:
             raise RuntimeError('sandboxd startup timeout')
+        deployment_path = W / 'deployment.yaml'
+        supervisor_env = {**os.environ, **supervisor_env}
+        config_fd = os.open(deployment_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(config_fd, 'w') as config_file:
+            os.fchmod(config_file.fileno(), 0o600)
+            subprocess.run(
+                ['/opt/adx/bin/adxctl', '--config', str(BOOTSTRAP / 'deployment.yaml'), 'config', 'dump'],
+                env=supervisor_env, stdout=config_file, check=True,
+            )
         supervisor = subprocess.Popen(
-            ['/opt/adx/bin/adxctl', 'run', '--config', str(BOOTSTRAP / 'deployment.yaml')],
-            env={**os.environ, **supervisor_env},
+            ['/opt/adx/bin/adxctl', 'run', '--config', str(deployment_path)],
+            env=supervisor_env,
         )
 
         def stop(*_):

@@ -362,7 +362,6 @@ mod tests {
             node_tls_client_key: String::new(),
             connections_per_node: 1,
             max_connections_per_node: 1,
-            relay_retry_budget: Duration::from_secs(3),
             backend_http_max_connections_per_endpoint: 1,
             backend_http_max_idle_connections: 1,
             backend_http_max_idle_connections_per_endpoint: 1,

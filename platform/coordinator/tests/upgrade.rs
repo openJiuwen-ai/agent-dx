@@ -205,6 +205,12 @@ impl pb::node_service_server::NodeService for SourceNode {
             ..Default::default()
         }))
     }
+    async fn check_node_recovery_admission(
+        &self,
+        _: Request<pb::NodeRecoveryAdmissionRequest>,
+    ) -> Result<Response<pb::NodeRecoveryAdmissionResponse>, Status> {
+        Err(Status::unimplemented("unused upgrade fixture RPC"))
+    }
     async fn wake_node_reconciliation(
         &self,
         _: Request<pb::WakeNodeReconciliationRequest>,
@@ -515,6 +521,7 @@ async fn migrate_forwards_persisted_disconnect_policy_to_source_pause_rpc() {
                 source_generation: 1,
                 source_revision: 2,
                 source_stopped_revision: None,
+                retry_target_admission: false,
                 source_session_id: "boot".into(),
                 target_session_id: "boot".into(),
                 was_running: true,
@@ -619,6 +626,7 @@ async fn abort_freeze_revokes_inflight_gentle_pause_and_restores_racing_checkpoi
                 source_generation: 1,
                 source_revision: 2,
                 source_stopped_revision: None,
+                retry_target_admission: false,
                 source_session_id: "boot".into(),
                 target_session_id: "boot".into(),
                 was_running: true,

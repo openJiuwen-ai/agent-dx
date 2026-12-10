@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::Duration,
 };
@@ -128,7 +128,6 @@ fn http_reader(input: &str, token: Option<&str>) -> Result<reqwest::blocking::Re
 pub(crate) struct Store {
     root: PathBuf,
     writers: Arc<AtomicUsize>,
-    references: Arc<Mutex<Option<BTreeSet<String>>>>,
     lock: Option<Arc<File>>,
 }
 pub(crate) struct Writer {
@@ -145,7 +144,6 @@ impl Store {
         Self {
             root: state.join("artifacts"),
             writers: Arc::default(),
-            references: Arc::new(Mutex::new(None)),
             lock: None,
         }
     }
@@ -168,22 +166,35 @@ impl Store {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    pub(crate) fn references(&self, references: Option<BTreeSet<String>>) {
-        if let Ok(mut slot) = self.references.lock() {
-            *slot = references;
-        }
-    }
     pub(crate) fn fetch(
         &self,
         role: Role,
         source: &ArtifactSource,
         expected: &str,
     ) -> Result<PathBuf> {
+        self.fetch_bounded(role, source, expected, MAX_BYTES)
+    }
+    pub(crate) fn resolve_cached(&self, role: Role, expected: &str) -> Result<PathBuf> {
+        let sha = normalize_sha256(expected)?;
+        let (_, target) = self.destination(role, &sha)?;
+        if self.cached(&target, &sha)? {
+            Ok(target)
+        } else {
+            Err(error("CacheMissing", "committed artifact missing"))
+        }
+    }
+    fn fetch_bounded(
+        &self,
+        role: Role,
+        source: &ArtifactSource,
+        expected: &str,
+        limit: u64,
+    ) -> Result<PathBuf> {
         if let ArtifactSource::Http(url) = source {
             validate_url(url)?;
         }
         let sha = normalize_sha256(expected)?;
-        let (_, target) = self.destination(role, &sha)?;
+        let (directory, target) = self.destination(role, &sha)?;
         if self.cached(&target, &sha)? {
             return Ok(target);
         }
@@ -200,31 +211,13 @@ impl Store {
             }
             _ => None,
         };
-        self.fetch_bounded(role, source, expected, MAX_BYTES, token.as_deref())
-    }
-    fn fetch_bounded(
-        &self,
-        role: Role,
-        source: &ArtifactSource,
-        expected: &str,
-        limit: u64,
-        token: Option<&str>,
-    ) -> Result<PathBuf> {
-        let sha = normalize_sha256(expected)?;
-        let (directory, target) = self.destination(role, &sha)?;
-        if self.cached(&target, &sha)? {
-            return Ok(target);
-        }
         let reader: Box<dyn Read> = match source {
             ArtifactSource::Local(path) => Box::new(regular(path)?),
-            ArtifactSource::Http(url) => Box::new(http_reader(url, token)?),
+            ArtifactSource::Http(url) => Box::new(http_reader(url, token.as_deref())?),
         };
         self.publish(reader, &directory, &target, &sha, limit)
     }
     fn destination(&self, role: Role, sha: &str) -> Result<(PathBuf, PathBuf)> {
-        if !matches!(role, Role::Adxlet | Role::Relay) {
-            return Err(error("InvalidRole", "unsupported artifact component"));
-        }
         private_directory(&self.root)?;
         let directory = self.root.join(sha);
         private_directory(&directory)?;
@@ -239,7 +232,7 @@ impl Store {
                 return Err(error(
                     "CacheType",
                     "artifact cache entry must be a regular file",
-                ))
+                ));
             }
             Ok(_) => {}
         }
@@ -247,17 +240,7 @@ impl Store {
         if file.metadata()?.permissions().mode() & 0o111 != 0 && digest_file(file)? == sha {
             return Ok(true);
         }
-        let references = self
-            .references
-            .lock()
-            .map_err(|_| error("CacheInUse", "artifact references unknown"))?;
-        if references.as_ref().is_none_or(|r| r.contains(sha)) {
-            return Err(error(
-                "CacheInUse",
-                "corrupted artifact has live or unknown references",
-            ));
-        }
-        Ok(false)
+        Err(error("CacheInUse", "corrupted artifact cache entry"))
     }
     fn publish(
         &self,
@@ -314,16 +297,11 @@ impl Store {
             }
         })
     }
-    pub(crate) fn pin_running(
-        &self,
-        role: Role,
-        binary: &Path,
-        pid: u32,
-    ) -> Result<(PathBuf, String)> {
+    pub(crate) fn pin_running(&self, binary: &Path, pid: u32) -> Result<(PathBuf, String)> {
         let mut file = running_file(binary, pid)?;
         let sha = digest_file(file.try_clone()?)?;
         file.rewind()?;
-        let (directory, target) = self.destination(role, &sha)?;
+        let (directory, target) = self.destination(Role::Adxlet, &sha)?;
         if !self.cached(&target, &sha)? {
             self.publish(file, &directory, &target, &sha, MAX_BYTES)?;
         }
@@ -401,7 +379,7 @@ pub(crate) fn running_digest(binary: &Path, pid: u32) -> Result<String> {
     digest_file(running_file(binary, pid)?)
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Default, serde::Serialize)]
 pub(crate) struct GcResult {
     pub dry_run: bool,
     pub skipped: bool,
@@ -416,61 +394,20 @@ impl GcResult {
             dry_run,
             skipped: true,
             skip_reason: Some(reason.into()),
-            kept_sha256: Vec::new(),
-            removed_sha256: Vec::new(),
-            errors: Vec::new(),
+            ..Self::default()
         }
     }
 }
-
 impl Store {
-    /// Only called with the supervisor lock held, before submitting any writer.
-    pub(crate) fn cleanup_parts(&self) -> Result<()> {
-        if self.busy() {
-            return Err("artifact writer active at startup safe-point".into());
-        }
-        if !self.root.try_exists()? {
-            return Ok(());
-        }
-        check_directory(&self.root)?;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if canonical_directory(&entry.path()).is_none() {
-                continue;
-            }
-            for file in fs::read_dir(entry.path())? {
-                let file = file?;
-                let name = file.file_name();
-                if own_part(&name.to_string_lossy()) && fs::symlink_metadata(file.path())?.is_file()
-                {
-                    fs::remove_file(file.path())?;
-                }
-            }
-            File::open(entry.path())?.sync_all()?;
-        }
-        Ok(())
-    }
+    /// Caller excludes upgrades and holds a writer guard until this sweep completes.
     pub(crate) fn gc(&self, roots: Option<BTreeSet<String>>, dry_run: bool) -> GcResult {
-        let Some(mut roots) = roots else {
-            return GcResult::skipped(dry_run, "artifact identities or manifest unknown");
+        let Some(roots) = roots else {
+            return GcResult::skipped(dry_run, "artifact identities or upgrade outcome unknown");
         };
-        if self.busy() {
-            return GcResult::skipped(dry_run, "artifact writer active");
-        }
-        let state = match self.root.parent() {
-            Some(p) => p,
-            None => return GcResult::skipped(dry_run, "artifact state directory unknown"),
-        };
-        if journal_roots(state, &mut roots).is_err() {
-            return GcResult::skipped(dry_run, "upgrade journal unreadable or outcome unknown");
-        }
         let mut result = GcResult {
             dry_run,
-            skipped: false,
-            skip_reason: None,
             kept_sha256: roots.iter().cloned().collect(),
-            removed_sha256: Vec::new(),
-            errors: Vec::new(),
+            ..GcResult::default()
         };
         let sweep = (|| -> Result<()> {
             if !self.root.try_exists()? {
@@ -533,7 +470,7 @@ impl Store {
 fn check_directory(path: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err("unsafe artifact directory".into());
+        return Err(error("CacheDirectory", "unsafe artifact directory"));
     }
     Ok(())
 }
@@ -545,97 +482,12 @@ fn canonical_directory(path: &Path) -> Option<String> {
     }
     Some(sha)
 }
-fn own_part(name: &str) -> bool {
-    name.strip_prefix('.')
-        .and_then(|s| s.strip_suffix(".part"))
-        .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok())
-}
 fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
-}
-fn journal_roots(state: &Path, roots: &mut BTreeSet<String>) -> Result<()> {
-    use serde_json::Value;
-    for (path, relay) in [
-        ("upgrade-adxlet/task.json", false),
-        ("upgrade-relay/state.json", true),
-    ] {
-        let path = state.join(path);
-        if !path.try_exists()? {
-            continue;
-        }
-        let ledger: Value = serde_json::from_reader(regular(&path)?)?;
-        let mut views = Vec::new();
-        let latest;
-        if relay {
-            let attempts = ledger["attempts"]
-                .as_array()
-                .ok_or("invalid Relay journal")?;
-            latest = attempts.last().map(|v| &v["view"]);
-            views.extend(attempts.iter().map(|v| &v["view"]));
-        } else {
-            let attempts = ledger["attempts"]
-                .as_object()
-                .ok_or("invalid adxlet journal")?;
-            latest = match ledger["current"].as_array() {
-                Some(current) => Some(
-                    &attempts
-                        .get(
-                            current
-                                .get(1)
-                                .and_then(Value::as_str)
-                                .ok_or("invalid current attempt")?,
-                        )
-                        .ok_or("current attempt missing")?["view"],
-                ),
-                None if ledger["current"].is_null() && attempts.is_empty() => None,
-                _ => return Err("invalid current upgrade".into()),
-            };
-            views.extend(attempts.values().map(|v| &v["view"]));
-            for history in ledger["history"]
-                .as_object()
-                .ok_or("invalid upgrade history")?
-                .values()
-            {
-                views.extend(
-                    history
-                        .as_object()
-                        .ok_or("invalid task history")?
-                        .values()
-                        .map(|v| &v["view"]),
-                );
-            }
-        }
-        for view in &views {
-            match view["status"].as_str() {
-                Some("succeeded" | "rolled_back") => {}
-                Some("in_progress" | "failed" | "unknown") => {
-                    for field in ["target_sha256", "old_sha256"] {
-                        roots.insert(normalize_sha256(
-                            view[field]
-                                .as_str()
-                                .ok_or("pending upgrade identity unknown")?,
-                        )?);
-                    }
-                    // Restored nonterminal journals cannot establish that old
-                    // processes were reaped. Preserve the entire store.
-                    return Err("upgrade process ownership or outcome unknown".into());
-                }
-                _ => return Err("upgrade journal outcome unreadable".into()),
-            }
-        }
-        if let Some(latest) = latest {
-            roots.insert(normalize_sha256(
-                latest["old_sha256"]
-                    .as_str()
-                    .ok_or("rollback identity unknown")?,
-            )?);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

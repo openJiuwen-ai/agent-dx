@@ -207,14 +207,10 @@ impl Session {
         let field = format!("node:{node_id}");
         for _ in 0..ATTEMPTS {
             let values = self.store.raw().await?;
-            let [header_value, node_value, upgrade_value] = self
-                .store
-                .fields([HEADER.into(), field.clone(), UPGRADE.into()])
-                .await?;
+            let header_value = values.get(HEADER).cloned();
+            let node_value = values.get(&field).cloned();
+            let upgrade_value = values.get(UPGRADE).cloned();
             let header = self.header(&header_value)?;
-            if values.get(HEADER) != header_value.as_ref() {
-                continue;
-            }
             for (key, value) in &values {
                 if key.starts_with("node:") && key != &field {
                     let other: StoredNode = decode(value)?;

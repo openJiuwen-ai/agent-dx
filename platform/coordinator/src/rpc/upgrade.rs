@@ -3269,11 +3269,6 @@ impl CoordinatorRpc {
                     {
                         return Err(Error::Conflict);
                     }
-                    op = task
-                        .operations
-                        .get(&r.operation_id)
-                        .ok_or(Error::Conflict)?
-                        .clone();
                     stored = session.get(&r.environment_id).await?;
                     drop(flight);
                 }

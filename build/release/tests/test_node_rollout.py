@@ -1,7 +1,6 @@
 """Black-box rollout contracts with one shared Kubernetes/HTTP fixture."""
 import contextlib
 import copy
-import hashlib
 import importlib.util
 import io
 import json
@@ -68,10 +67,6 @@ class Cluster:
         self.isolated_not_ready = False
         self.readiness_after_verify = {}
         self.registration_polls = 0
-        self.configmaps = {}
-        self.artifact_statuses = []
-        self.status_overrides = {}
-        self.inspect_timeouts = []
 
     def reply(self, action, result):
         if action in self.lost:
@@ -105,20 +100,6 @@ class Cluster:
             return copy.deepcopy(self.sts)
         if args[:2] == ["get", "pods"]:
             return {"items": copy.deepcopy(list(self.pods.values()))}
-        if args[:2] == ["get", "configmap"]:
-            return copy.deepcopy(self.configmaps[args[2]])
-        if args[0] == "exec":
-            assert args[2:] == ["-c", "runtime", "--", "/opt/adx/bin/adxctl",
-                                "--config", "/work/deployment.yaml", "status"]
-            artifacts = {"state": "ready", "fallback_active": False, "external_declared": True,
-                         "components": {"adxlet": {"actual_sha256": "a" * 64},
-                                        "relay": {"actual_sha256": "c" * 64}}}
-            if self.artifact_statuses:
-                artifacts.update(self.artifact_statuses.pop(0))
-            result = {"pod_uid": self.pods[args[1]]["metadata"]["uid"], "artifacts": artifacts,
-                      "supervisor_instance": "supervisor-" + args[1]}
-            result.update(self.status_overrides)
-            return result
         if args[:2] == ["get", "pod"]:
             if args[2] not in self.pods:
                 raise rollout.RemoteError(404, "NotFound", "Pod absent")
@@ -194,7 +175,6 @@ class Cluster:
         if path.endswith("/capabilities"):
             return {"version": 2, "node_protocol_version": 3, "migrate_deferral": True}
         if path.endswith("/inspect"):
-            self.inspect_timeouts.append(timeout)
             name = path.split("/")[-2]
             pod = self.pods[name]
             new = pod["metadata"]["uid"].endswith("-new")
@@ -529,6 +509,59 @@ class AdxletRolloutTests(unittest.TestCase):
     def releases(self):
         return self.maintenance_posts("release")
 
+    def test_configmap_target_is_frozen_for_adxlet_plan(self):
+        spec = self.cluster.sts["spec"]["template"]["spec"]
+        spec["containers"][0]["volumeMounts"] = [{"name": "iac", "mountPath": "/etc/adx-iac"}]
+        spec["volumes"] = [{"name": "iac", "configMap": {"name": "adx-iac-123"}}]
+        original = self.cluster.kubectl
+
+        def configured(args, **kwargs):
+            if args[:2] == ["get", "configmap"]:
+                return {"data": {"artifacts.yaml": 'components:\n  adxlet:\n'
+                                '    url: https://example/adxlet\n    sha256: "' + "A" * 64 + '"\n'}}
+            return original(args, **kwargs)
+
+        with patch.object(rollout, "kubectl", configured):
+            self.assertEqual(rollout.main(["apply-adxlet", "--coordinator", "http://coordinator",
+                                          "--dry-run"]), 0)
+        plan = json.loads(self.output.getvalue())
+        self.assertEqual(plan["binary_source"], "url")
+        self.assertEqual(plan["binary_ref"], "https://example/adxlet")
+        self.assertEqual(plan["target_sha256"], "a" * 64)
+
+    def test_source_validation_is_shared_by_process_commands(self):
+        base = ["apply-adxlet", "--sha256", "A" * 64, "--coordinator", "http://coordinator"]
+        argv = [sys.executable, str(SCRIPT), *base, "--binary", "/work/bin",
+                "--binary-url", "https://example/bin"]
+        result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=30)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("not allowed with argument", result.stderr)
+        self.assertEqual(rollout.main(base), 1)
+        missing_sha = ["apply-adxlet", "--binary-url", "https://example/bin",
+                       "--coordinator", "http://coordinator"]
+        self.assertEqual(rollout.main(missing_sha), 1)
+        for url in ("file:///work/bin", "http:///bin", "https://user:secret@example/bin",
+                    "https://user@example/bin", "https://:secret@example/bin", "https://[bad"):
+            self.assertEqual(rollout.main([*base, "--binary-url", url]), 1)
+        for sha in ("a" * 63, "a" * 65, "g" * 64, "a" * 63 + " "):
+            self.assertEqual(rollout.main([*base, "--binary", "/work/bin", "--sha256", sha]), 1)
+        self.assertEqual(self.cluster.calls, [])
+        self.assertFalse(self.path.exists())
+
+    def test_sha_normalizer_and_frozen_source_validation(self):
+        self.assertEqual(rollout.normalize_sha256("Ab" * 32), "ab" * 32)
+        for value in (None, 1, "", "a" * 63, "g" * 64):
+            with self.assertRaises(rollout.RolloutError):
+                rollout.normalize_sha256(value)
+        self.assertEqual(self.create("--binary-url", "https://example/bin", "--dry-run"), 0)
+        plan = json.loads(self.output.getvalue())
+        plan["target_sha256"] = "A" * 64
+        rollout.validate_plan(plan)
+        self.assertEqual(plan["target_sha256"], "a" * 64)
+        plan["binary_ref"] = "https://user:secret@example/bin"
+        with self.assertRaises(rollout.RolloutError):
+            rollout.validate_plan(plan)
+
     def test_url_source_normalizes_sha_and_freezes_replay_arguments(self):
         url = "https://artifacts.example/adxlet?version=4"
         self.assertEqual(self.create("--binary-url", url, "--sha256", "A" * 64, "--confirm"), 0)
@@ -564,13 +597,6 @@ class AdxletRolloutTests(unittest.TestCase):
             module.adxctl(plan, "adx-node-2", "apply")
         self.assertGreaterEqual(run.call_args.kwargs["timeout"], 240)
 
-    def test_boot_fallback_stops_adxlet_batch_without_release(self):
-        self.cluster.overrides["boot_fallback_active"] = True
-        self.assertEqual(self.create(), 1)
-        self.assertEqual(len(self.cluster.applies), 1)
-        self.assertEqual(self.releases(), [])
-        self.assertIn("active cold-start fallback", self.output.getvalue())
-
     def test_adxlet_timeout_records_only_redacted_transport_error(self):
         original = self.cluster.kubectl
 
@@ -586,23 +612,10 @@ class AdxletRolloutTests(unittest.TestCase):
         self.assertNotIn("private-value", self.output.getvalue())
         self.assertEqual(self.releases(), [])
 
-    def test_adxlet_discovery_rejects_fallback_and_status_sha_is_case_insensitive(self):
-        original = self.cluster.kubectl
-
-        def fallback(args, **kwargs):
-            result = original(args, **kwargs)
-            if args[0] == "exec":
-                result["boot_fallback_active"] = True
-            return result
-
-        with patch.object(rollout, "kubectl", fallback):
-            self.assertEqual(self.create(), 1)
-        self.assertEqual(self.cluster.applies, [])
-        self.assertEqual(self.releases(), [])
-        self.assertIn("active cold-start fallback", self.output.getvalue())
+    def test_adxlet_status_sha_is_case_insensitive(self):
         self.cluster.overrides.update(running_sha256="A" * 64, target_sha256="A" * 64)
         self.assertEqual(self.create("--sha256", "A" * 64), 0)
-        self.assertEqual(json.loads(self.path.read_text())["binary"], "/work/adxlet")
+        self.assertEqual(json.loads(self.path.read_text())["binary_ref"], "/work/adxlet")
 
     def test_rollback_releases_healthy_original_but_stops_batch_and_preserves_pause(self):
         for paused in (False, True):
@@ -775,8 +788,7 @@ class AdxletRolloutTests(unittest.TestCase):
         self.assertEqual(plan["journal"]["phase"], "completed")
         self.assertEqual(len(self.cluster.applies), 2)
         for entry in plan["journal"]["nodes"].values():
-            self.assertEqual(set(entry), {"owner", "task_id", "attempt", "pod_uid",
-                                          "supervisor_instance", "target_sha256", "node_binary", "state"})
+            self.assertEqual(set(entry), {"task_id", "attempt", "pod_uid", "supervisor_instance"})
 
     def test_apply_lost_reply_resumes_same_attempt(self):
         self.cluster.lost.add("apply")
@@ -900,254 +912,6 @@ class AdxletRolloutTests(unittest.TestCase):
                                          "--config", "/custom/config"] for args in calls))
 
 
-class RelayRolloutTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[3])
-        self.addCleanup(self.temp.cleanup)
-        self.path = Path(self.temp.name) / "relay.json"
-        self.cluster = Cluster()
-        self.views = {}
-        self.applies = []
-        self.mode = "success"
-        self.output = io.StringIO()
-        stack = contextlib.ExitStack()
-        self.addCleanup(stack.close)
-        stack.enter_context(patch.object(rollout, "kubectl", self.cluster.kubectl))
-        self.real_relayctl = rollout.relayctl
-        stack.enter_context(patch.object(rollout, "relayctl", self.relayctl))
-        stack.enter_context(patch.object(rollout, "http", side_effect=AssertionError("Coordinator accessed")))
-        stack.enter_context(patch.object(rollout.time, "sleep"))
-        stack.enter_context(contextlib.redirect_stdout(self.output))
-        stack.enter_context(contextlib.redirect_stderr(self.output))
-
-    def relayctl(self, plan, name, operation, *args):
-        view = self.views.setdefault(name, {"status": "idle", "pod_uid": name + "-old",
-            "supervisor_instance": "supervisor-" + name, "task_id": None, "attempt": None,
-            "relay": {"running": True, "ready": True, "sha256": "b" * 64,
-                      "proxy_session_id": "old-" + name}})
-        if operation == "query":
-            result = copy.deepcopy(view)
-            if args and args[1] != view["task_id"]:
-                result["status"] = "unknown"
-            elif result["status"] == "in_progress":
-                view["status"] = "succeeded"
-            return result
-        self.applies.append((name, args))
-        view.update(task_id=args[1], attempt=args[3], target_sha256=args[7])
-        if self.mode == "rollback":
-            view.update(status="rolled_back", rollback_spawn_count=1, candidate_reaped=True,
-                        old_sha256="b" * 64, target_error={"message": "candidate crashed"})
-        elif self.mode == "failed":
-            view.update(status="failed", error="failed")
-        else:
-            view.update(status="in_progress" if self.mode == "lost" else "succeeded")
-            view["relay"].update(sha256=args[7], proxy_session_id="new-" + name)
-            if self.mode == "lost":
-                self.mode = "success"
-                raise OSError("lost reply")
-        return copy.deepcopy(view)
-
-    def create(self, *args):
-        with patch.object(rollout, "default_plan_path", return_value=self.path):
-            return rollout.main(["apply-relay",
-                                 *([] if "--binary-url" in args else ["--binary", "/work/relay"]),
-                                 "--sha256", "a" * 64, *args])
-
-    def resume(self, *args):
-        return rollout.main(["apply-relay", "--plan", str(self.path), *args])
-
-    def test_url_source_normalizes_sha_and_preserves_local_plan_contract(self):
-        url = "http://artifacts.example/relay"
-        self.assertEqual(self.create("--binary-url", url, "--sha256", "A" * 64, "--confirm"), 0)
-        plan = json.loads(self.path.read_text())
-        self.assertEqual((plan["binary_source"], plan["binary_ref"]), ("url", url))
-        self.assertEqual(plan["target_sha256"], "a" * 64)
-        self.assertEqual(self.resume("--proceed"), 0)
-        for _, args in self.applies:
-            self.assertNotIn("--binary", args)
-            self.assertEqual(args[args.index("--binary-url") + 1], url)
-            self.assertEqual(args[args.index("--sha256") + 1], "a" * 64)
-        self.path.unlink()
-        self.views.clear()
-        self.assertEqual(self.create(), 0)
-        self.assertEqual(json.loads(self.path.read_text())["binary"], "/work/relay")
-
-    def test_url_relay_subprocess_and_query_budgets_cover_fetch(self):
-        self.assertEqual(self.create("--binary-url", "https://example/relay", "--dry-run"), 0)
-        plan = json.loads(self.output.getvalue())
-        response = {"status": "in_progress"}
-        with patch.object(rollout.subprocess, "run", return_value=SimpleNamespace(
-                returncode=0, stdout=json.dumps(response), stderr="")) as run:
-            self.assertEqual(self.real_relayctl(plan, "adx-node-2", "apply"), response)
-        self.assertEqual(run.call_args.kwargs["timeout"], 251)
-        original = self.relayctl
-        polls = []
-
-        def progressing(plan, name, operation, *args):
-            result = original(plan, name, operation, *args)
-            if result.get("task_id"):
-                result["status"] = "in_progress"
-                polls.append(operation)
-            return result
-
-        with patch.object(rollout, "relayctl", progressing), \
-                patch.object(rollout.time, "monotonic", side_effect=[0, 140, 252]):
-            self.assertEqual(self.create("--binary-url", "https://example/relay"), 1)
-        self.assertEqual(polls, ["apply", "query"])
-        self.assertIn("deadline", self.output.getvalue())
-
-    def test_relay_timeout_records_only_redacted_transport_error(self):
-        original = self.relayctl
-
-        def real_apply(plan, name, operation, *args):
-            if operation == "apply":
-                return self.real_relayctl(plan, name, operation, *args)
-            return original(plan, name, operation, *args)
-
-        def timeout(command, **kwargs):
-            raise rollout.subprocess.TimeoutExpired(command, kwargs["timeout"])
-
-        with patch.object(rollout, "relayctl", real_apply), patch.object(rollout.subprocess, "run", timeout):
-            self.assertEqual(self.create("--binary-url", "https://example/binary?token=private-value"), 1)
-        journal = json.loads(self.path.read_text())["journal"]
-        self.assertEqual(journal["last_error"], "adxctl upgrade-relay timed out on adx-node-2")
-        self.assertNotIn("private-value", self.output.getvalue())
-
-    def test_boot_fallback_stops_relay_batch(self):
-        original = self.relayctl
-
-        def fallback(plan, name, operation, *args):
-            result = original(plan, name, operation, *args)
-            if result.get("task_id"):
-                result["boot_fallback_active"] = True
-            return result
-
-        with patch.object(rollout, "relayctl", fallback):
-            self.assertEqual(self.create(), 1)
-        self.assertEqual(len(self.applies), 1)
-        self.assertIn("active cold-start fallback", self.output.getvalue())
-
-    def test_relay_discovery_rejects_fallback_and_status_sha_is_case_insensitive(self):
-        original = self.relayctl
-
-        def fallback(plan, name, operation, *args):
-            return dict(original(plan, name, operation, *args), boot_fallback_active=True)
-
-        with patch.object(rollout, "relayctl", fallback):
-            self.assertEqual(self.create(), 1)
-        self.assertEqual(self.applies, [])
-        self.assertIn("active cold-start fallback", self.output.getvalue())
-
-        def uppercase(plan, name, operation, *args):
-            result = original(plan, name, operation, *args)
-            if result.get("target_sha256"):
-                result["target_sha256"] = result["target_sha256"].upper()
-                result["relay"]["sha256"] = result["relay"]["sha256"].upper()
-            return result
-
-        with patch.object(rollout, "relayctl", uppercase):
-            self.assertEqual(self.create("--sha256", "A" * 64), 0)
-
-    def test_source_validation_is_shared_by_process_commands(self):
-        for command in ("apply-adxlet", "apply-relay"):
-            base = [command, "--sha256", "A" * 64]
-            if command == "apply-adxlet":
-                base += ["--coordinator", "http://coordinator"]
-            with self.subTest(command=command):
-                argv = [sys.executable, str(SCRIPT), *base, "--binary", "/work/bin",
-                        "--binary-url", "https://example/bin"]
-                result = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=30)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn("not allowed with argument", result.stderr)
-                self.assertEqual(rollout.main(base), 1)
-                missing_sha = [command, "--binary-url", "https://example/bin"]
-                if command == "apply-adxlet":
-                    missing_sha += ["--coordinator", "http://coordinator"]
-                self.assertEqual(rollout.main(missing_sha), 1)
-                for url in ("file:///work/bin", "http:///bin", "https://user:secret@example/bin",
-                            "https://user@example/bin", "https://:secret@example/bin", "https://[bad"):
-                    self.assertEqual(rollout.main([*base, "--binary-url", url]), 1)
-                for sha in ("a" * 63, "a" * 65, "g" * 64, "a" * 63 + " "):
-                    self.assertEqual(rollout.main([*base, "--binary", "/work/bin", "--sha256", sha]), 1)
-        self.assertEqual(self.cluster.calls, [])
-        self.assertFalse(self.path.exists())
-
-    def test_sha_normalizer_and_frozen_source_validation(self):
-        self.assertEqual(rollout.normalize_sha256("Ab" * 32), "ab" * 32)
-        for value in (None, 1, "", "a" * 63, "g" * 64):
-            with self.assertRaises(rollout.RolloutError):
-                rollout.normalize_sha256(value)
-        self.assertEqual(self.create("--binary-url", "https://example/bin", "--dry-run"), 0)
-        plan = json.loads(self.output.getvalue())
-        plan["target_sha256"] = "A" * 64
-        for entry in plan["journal"]["nodes"].values():
-            entry["target_sha256"] = "A" * 64
-        rollout.validate_plan(plan)
-        self.assertEqual(plan["target_sha256"], "a" * 64)
-        plan["binary_ref"] = "https://user:secret@example/bin"
-        with self.assertRaises(rollout.RolloutError):
-            rollout.validate_plan(plan)
-
-    def test_batches_status_dry_run_and_confirmation(self):
-        self.assertEqual(self.create("--dry-run"), 0)
-        self.assertFalse(self.path.exists())
-        self.assertEqual(self.create("--confirm", "--batch-size", "2"), 0)
-        self.assertEqual(len(self.applies), 1)
-        self.assertEqual(rollout.main(["status", "--plan", str(self.path)]), 0)
-        self.assertEqual(self.resume("--proceed"), 0)
-        self.assertEqual(len(self.applies), 2)
-        self.assertEqual(json.loads(self.path.read_text())["journal"]["phase"], "completed")
-
-    def test_timeouts_and_drift(self):
-        for option, value in (("--drain-timeout-secs", "-1"), ("--drain-timeout-secs", "31"),
-                              ("--ready-timeout-secs", "0"), ("--ready-timeout-secs", "86401")):
-            self.assertEqual(self.create(option, value), 1)
-        self.assertEqual(self.create("--confirm", "--drain-timeout-secs", "0",
-                                     "--ready-timeout-secs", "86400"), 0)
-        self.assertIn("0", self.applies[0][1])
-        self.assertEqual(self.resume("--drain-timeout-secs", "1"), 1)
-        self.assertEqual(self.resume("--ready-timeout-secs", "30"), 1)
-        self.assertEqual(self.resume("--proceed"), 0)
-
-    def test_lost_reply_and_rollback(self):
-        self.mode = "lost"
-        self.assertEqual(self.create(), 1)
-        self.assertEqual(self.resume(), 0)
-        self.assertEqual(len(self.applies), 2)
-        self.path.unlink()
-        self.views.clear()
-        self.applies.clear()
-        self.mode = "rollback"
-        self.assertEqual(self.create(), 1)
-        self.assertEqual(self.resume(), 1)
-        self.assertEqual(len(self.applies), 1)
-        self.assertIn("candidate crashed", self.output.getvalue())
-
-    def test_failed_identity_and_kind(self):
-        self.mode = "failed"
-        self.assertEqual(self.create(), 1)
-        self.assertEqual(self.resume(), 1)
-        self.assertEqual(len(self.applies), 1)
-        for command in ("apply-pod", "apply-adxlet", "abort-pod"):
-            self.assertEqual(rollout.main([command, "--plan", str(self.path)]), 1)
-        self.views["adx-node-2"]["supervisor_instance"] = "different"
-        self.assertEqual(self.resume(), 1)
-
-    def test_apply_nonzero_json_and_transport_failure(self):
-        plan = {"context": "ctx", "namespace": "ns", "container": "runtime",
-                "adxctl_bin": "/opt/adx/bin/adxctl", "config_path": "/work/deployment.yaml",
-                "drain_timeout_secs": 0, "ready_timeout_secs": 86400}
-        response = {"status": "rolled_back", "target_error": "candidate crashed"}
-        with patch.object(rollout.subprocess, "run", return_value=SimpleNamespace(
-                returncode=1, stdout=json.dumps(response), stderr="failed")) as run:
-            self.assertEqual(self.real_relayctl(plan, "adx-node-2", "apply"), response)
-            self.assertEqual(run.call_args.kwargs["timeout"], 172840)
-        with patch.object(rollout.subprocess, "run", return_value=SimpleNamespace(
-                returncode=1, stdout="disconnected", stderr="transport")):
-            with self.assertRaises(rollout.RolloutError):
-                self.real_relayctl(plan, "adx-node-2", "apply")
-
-
 class RolloutTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1173,317 +937,7 @@ class RolloutTests(unittest.TestCase):
         with patch.object(rollout, "default_plan_path", return_value=self.path):
             return self.cli("apply-pod", "--coordinator", "http://coordinator", *args)
 
-    def external_manifest(self, raw=None, *, mounted=False):
-        raw = raw if raw is not None else (
-            'future: ignored\ncomponents:\n'
-            '  adxlet: {url: "https://example/adxlet", sha256: "' + "A" * 64 + '", future: 1}\n'
-            '  relay: {url: "http://example/relay", sha256: "' + "C" * 64 + '"}\n'
-            '  future: {unrecognized: true}\nready: {future: ignored}\n')
-        spec = self.cluster.sts["spec"]["template"]["spec"]
-        spec["volumes"] = [{"name": "configuration" if mounted else "adx-iac-config",
-                            "configMap": {"name": "adx-iac-123"}}]
-        if mounted:
-            spec["containers"][0]["volumeMounts"] = [
-                {"name": "configuration", "mountPath": "/etc/adx-iac"}]
-        self.cluster.configmaps["adx-iac-123"] = {"metadata": {"name": "adx-iac-123"},
-                                                  "data": {"artifacts.yaml": raw}}
-        return raw
-
-    def test_external_manifest_freezes_raw_hash_and_normalized_targets(self):
-        raw = self.external_manifest(mounted=True)
-        self.assertEqual(self.create("--dry-run"), 0)
-        plan = json.loads(self.output.getvalue())
-        self.assertEqual(plan["artifacts_mode"], "external")
-        self.assertEqual(plan["artifacts_configmap"], "adx-iac-123")
-        self.assertEqual(plan["artifacts_sha256"], hashlib.sha256(raw.encode()).hexdigest())
-        self.assertEqual(plan["artifact_targets"], {"adxlet": "a" * 64, "relay": "c" * 64})
-        self.assertFalse(any(call[0] == "POST" for call in self.cluster.calls))
-        self.assert_no_patch()
-
-    def test_external_empty_components_and_unknown_fields_are_allowed(self):
-        for raw in ("future: true\n", "components: {}\n", "components: {future: null}\n",
-                    '{"components": {}, "future": []}'):
-            with self.subTest(raw=raw):
-                self.fresh_cluster()
-                self.external_manifest(raw)
-                self.assertEqual(self.create(), 0)
-                plan = json.loads(self.path.read_text())
-                self.assertEqual(plan["artifacts_mode"], "external")
-                self.assertEqual(plan["artifact_targets"], {})
-
-    def test_invalid_manifest_fails_before_any_delete(self):
-        for raw in ("components: [", "components: null", "[]", "", "components: {adxlet: {}}",
-                    "components: {adxlet: {url: https://example/bin, sha256: invalid}}",
-                    'components: {relay: {sha256: "' + "a" * 64 + '"}}',
-                    'components: {adxlet: {url: "file:///bin", sha256: "' + "a" * 64 + '"}}'):
-            with self.subTest(raw=raw):
-                self.fresh_cluster()
-                self.external_manifest(raw)
-                self.assertEqual(self.create(), 1)
-                self.assertFalse(any(call[0] == "delete_pod" for call in self.cluster.calls))
-                self.assertFalse(self.actions("prepare-node"))
-
-    def test_artifact_manifest_drift_guard_runs_immediately_before_delete(self):
-        for change in ("bytes", "name", "removed", "appeared"):
-            with self.subTest(change=change):
-                self.check_manifest_drift_before_delete(change)
-
-    def check_manifest_drift_before_delete(self, change):
-        self.fresh_cluster()
-        self.external_manifest()
-        if change == "appeared":
-            self.cluster.configmaps["adx-iac-123"]["data"] = {}
-        original = self.cluster.http
-
-        def drift(origin, method, path, body=None, **kwargs):
-            result = original(origin, method, path, body, **kwargs)
-            if body and body.get("delete_intent"):
-                if change == "name":
-                    spec = self.cluster.sts["spec"]["template"]["spec"]
-                    spec["volumes"][0]["configMap"]["name"] = "adx-iac-other"
-                    self.cluster.configmaps["adx-iac-other"] = {"data": {"artifacts.yaml": "{}"}}
-                elif change == "removed":
-                    self.cluster.configmaps["adx-iac-123"]["data"] = {}
-                else:
-                    self.cluster.configmaps["adx-iac-123"]["data"]["artifacts.yaml"] = "{}\n"
-            return result
-
-        with patch.object(rollout, "http", drift):
-            self.assertEqual(self.create(), 1)
-        self.assertFalse(any(call[0] == "delete_pod" for call in self.cluster.calls))
-        self.assertIn("artifact", self.journal()["last_error"].lower())
-
-    def test_image_only_freeze_skips_status_and_unreferenced_configmap_reads(self):
-        self.assertEqual(self.create(), 0)
-        self.assertEqual(json.loads(self.path.read_text())["artifacts_mode"], "image-only")
-        self.assertFalse(any(call[0] == "kubectl" and
-                             (call[1][0] == "exec" or call[1][:2] == ["get", "configmap"])
-                             for call in self.cluster.calls))
-
-    def test_referenced_configmap_without_manifest_preserves_image_only_behavior(self):
-        self.external_manifest()
-        self.cluster.configmaps["adx-iac-123"]["data"] = {"config.json": "{}"}
-        self.assertEqual(self.create(), 0)
-        self.assertEqual(json.loads(self.path.read_text())["artifacts_mode"], "image-only")
-        self.assertFalse(any(call[0] == "kubectl" and call[1][0] == "exec"
-                             for call in self.cluster.calls))
-
-    def test_unrelated_configmaps_preserve_image_only_without_reads(self):
-        for count in (1, 2):
-            with self.subTest(count=count):
-                self.fresh_cluster()
-                spec = self.cluster.sts["spec"]["template"]["spec"]
-                spec["volumes"] = [{"name": f"ordinary-{i}", "configMap": {"name": f"settings-{i}"}}
-                                   for i in range(count)]
-                self.assertEqual(self.create(), 0)
-                self.assertEqual(json.loads(self.path.read_text())["artifacts_mode"], "image-only")
-                self.assertFalse(any(call[0] == "kubectl" and
-                                     (call[1][0] == "exec" or call[1][:2] == ["get", "configmap"])
-                                     for call in self.cluster.calls))
-
-    def test_pending_target_identity_waits_within_startup_budget(self):
-        for role in ("adxlet", "relay"):
-            with self.subTest(role=role):
-                self.fresh_cluster()
-                self.external_manifest()
-                components = {"adxlet": {"actual_sha256": "a" * 64}, "relay": {"actual_sha256": "c" * 64}}
-                components[role] = {"actual_sha256": None}
-                self.cluster.artifact_statuses = [{"components": components}]
-                with patch.object(rollout.time, "time", return_value=1000), \
-                        patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-                    self.assertEqual(self.create(), 130)
-                self.assertFalse(self.actions("verify-node"))
-                with patch.object(rollout.time, "time", return_value=1001):
-                    self.assertEqual(self.resume(), 0)
-                self.assertEqual(self.journal()["phase"], "completed")
-
-    def test_pending_identity_expires_cleanly_on_resume(self):
-        self.external_manifest()
-        self.cluster.status_overrides = {"artifacts": {
-            "state": "ready", "fallback_active": False, "external_declared": True,
-            "components": {"adxlet": {"actual_sha256": None}, "relay": {"actual_sha256": "c" * 64}}}}
-        with patch.object(rollout.time, "time", return_value=1000), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.create(), 130)
-        with patch.object(rollout.time, "time", return_value=1900):
-            self.assertEqual(self.resume(), 1)
-        self.assertIn("900s budget", self.journal()["last_error"])
-        self.assertFalse(self.actions("verify-node"))
-
-    def test_external_verified_wait_and_batch_recheck_gate_before_inspect(self):
-        for phase, observation in (("first", 1), ("waiting", 2), ("batch", 2)):
-            for change in ("sha", "fallback", "supervisor"):
-                with self.subTest(phase=phase, change=change):
-                    self.check_external_status_before_inspect(phase, observation, change)
-
-    def check_external_status_before_inspect(self, phase, observation, change):
-        self.fresh_cluster()
-        self.external_manifest()
-        self.cluster.isolated_not_ready = phase == "waiting"
-        original = self.cluster.kubectl
-        verified_statuses = []
-
-        def changed_status(args, **kwargs):
-            result = original(args, **kwargs)
-            if args[0] == "exec" and self.cluster.task["nodes"][args[1]]["phase"] == "verified":
-                verified_statuses.append(args[1])
-                if len(verified_statuses) == observation:
-                    if change == "sha":
-                        result["artifacts"]["components"]["relay"]["actual_sha256"] = "d" * 64
-                    elif change == "fallback":
-                        result["artifacts"]["fallback_active"] = True
-                    else:
-                        result["supervisor_instance"] = "restarted"
-            return result
-
-        with patch.object(rollout, "kubectl", changed_status):
-            self.assertEqual(self.create(), 1)
-        self.assertEqual(len(verified_statuses), observation)
-        # The failing status must stop before the next Coordinator inspect.
-        self.assertEqual(self.cluster.calls[-1][0], "kubectl")
-        self.assertEqual(self.cluster.calls[-1][1][0], "exec")
-        self.assertEqual(len(self.actions("prepare-node")), 1)
-
-    def test_external_requires_and_persists_supervisor_instance(self):
-        for instance in (None, "", "  ", 3):
-            with self.subTest(instance=instance):
-                self.fresh_cluster()
-                self.external_manifest()
-                self.cluster.status_overrides = {"supervisor_instance": instance}
-                self.assertEqual(self.create(), 1)
-                self.assertFalse(self.actions("verify-node"))
-        self.fresh_cluster()
-        self.external_manifest()
-        self.assertEqual(self.create(), 0)
-        for name, state in self.journal()["nodes"].items():
-            self.assertEqual(state["binding"]["supervisor_instance"], "supervisor-" + name)
-
-    def test_external_rejects_missing_supervisor_instance(self):
-        self.external_manifest()
-        original = self.cluster.kubectl
-
-        def missing_instance(args, **kwargs):
-            result = original(args, **kwargs)
-            if args[0] == "exec":
-                result.pop("supervisor_instance")
-            return result
-
-        with patch.object(rollout, "kubectl", missing_instance):
-            self.assertEqual(self.create(), 1)
-        self.assertFalse(self.actions("verify-node"))
-
-    def test_external_supervisor_change_during_registration_stops_on_resume(self):
-        self.external_manifest()
-        self.cluster.registration_polls = 1
-        with patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.create(), 130)
-        self.cluster.status_overrides = {"supervisor_instance": "restarted"}
-        self.assertEqual(self.resume(), 1)
-        self.assertFalse(self.actions("verify-node"))
-
-    def test_verified_readiness_deadline_survives_resume_and_bounds_inspect(self):
-        self.external_manifest()
-        self.cluster.isolated_not_ready = True
-        with patch.object(rollout.time, "time", return_value=1000), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.create(), 130)
-        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["phase"], "verified")
-        self.assertNotIn("replacement_ready_at", self.journal()["nodes"]["adx-node-2"])
-        self.cluster.inspect_timeouts.clear()
-        with patch.object(rollout.time, "time", return_value=1898), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.resume(), 130)
-        self.assertEqual(self.cluster.inspect_timeouts, [2])
-        with patch.object(rollout.time, "time", return_value=1900), \
-                patch.object(rollout.time, "sleep", side_effect=AssertionError("expired readiness must fail")):
-            self.assertEqual(self.resume(), 1)
-        self.assertIn("900s budget", self.journal()["last_error"])
-        self.assertEqual(len(self.actions("prepare-node")), 1)
-
-    def test_replacement_inspect_uses_remaining_startup_budget(self):
-        self.external_manifest()
-        self.cluster.registration_polls = 1
-        with patch.object(rollout.time, "time", return_value=1000), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.create(), 130)
-        original = self.cluster.http
-        timeouts = []
-
-        def slow_inspect(origin, method, path, body=None, **kwargs):
-            if path.endswith("/inspect"):
-                timeouts.append(kwargs.get("timeout"))
-                raise TimeoutError("Coordinator unavailable")
-            return original(origin, method, path, body, **kwargs)
-
-        with patch.object(rollout, "http", slow_inspect), \
-                patch.object(rollout.time, "time", return_value=1899.5), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.resume(), 130)
-        self.assertEqual(timeouts, [0.5])
-        self.assertFalse(self.actions("verify-node"))
-
-    def test_verified_inspect_timeout_rechecks_artifacts_before_retry(self):
-        self.external_manifest()
-        original = self.cluster.http
-        slow_reads = []
-
-        def slow_inspect(origin, method, path, body=None, **kwargs):
-            result = original(origin, method, path, body, **kwargs)
-            if path.endswith("/inspect") and result["phase"] == "verified":
-                slow_reads.append(kwargs.get("timeout"))
-                self.cluster.artifact_statuses = [{"fallback_active": True}]
-                raise TimeoutError("Coordinator unavailable")
-            return result
-
-        with patch.object(rollout, "http", slow_inspect):
-            self.assertEqual(self.create(), 1)
-        self.assertEqual(slow_reads, [5])
-        self.assertEqual(self.cluster.calls[-1][0], "kubectl")
-        self.assertEqual(self.cluster.calls[-1][1][0], "exec")
-        self.assertEqual(len(self.actions("prepare-node")), 1)
-
-    def test_first_ready_observation_after_slow_inspect_cannot_exceed_deadline(self):
-        self.external_manifest()
-        clock = [1000]
-        original = self.cluster.http
-
-        def slow_verified_inspect(origin, method, path, body=None, **kwargs):
-            result = original(origin, method, path, body, **kwargs)
-            if path.endswith("/inspect") and result["phase"] == "verified":
-                clock[0] = 1901
-            return result
-
-        with patch.object(rollout, "http", slow_verified_inspect), \
-                patch.object(rollout.time, "time", side_effect=lambda: clock[0]):
-            self.assertEqual(self.create(), 1)
-        self.assertIn("900s budget", self.journal()["last_error"])
-        self.assertNotIn("replacement_ready_at", self.journal()["nodes"]["adx-node-2"])
-
-    def test_readiness_budget_ends_after_first_successful_ready_observation(self):
-        self.external_manifest()
-        self.cluster.isolated_not_ready = True
-        with patch.object(rollout.time, "time", return_value=1000), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.create(), 130)
-        self.cluster.isolated_not_ready = False
-        clock = [1001]
-        original = self.cluster.http
-
-        def advance_after_ready(origin, method, path, body=None, **kwargs):
-            result = original(origin, method, path, body, **kwargs)
-            if path.endswith("/inspect") and result["phase"] == "verified":
-                saved = self.journal()["nodes"]["adx-node-2"]
-                if "replacement_ready_at" in saved:
-                    clock[0] = 3000
-            return result
-
-        with patch.object(rollout, "http", advance_after_ready), \
-                patch.object(rollout.time, "time", side_effect=lambda: clock[0]):
-            self.assertEqual(self.resume(), 0)
-        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["replacement_ready_at"], 1001)
-
     def test_pod_ready_condition_gates_first_ready_and_batch_recheck(self):
-        self.external_manifest()
         original = self.cluster.kubectl
 
         def gated_pod(args, **kwargs):
@@ -1492,97 +946,25 @@ class RolloutTests(unittest.TestCase):
                 result["status"]["conditions"] = [{"type": "Ready", "status": "False"}]
             return result
 
-        with patch.object(rollout.time, "time", return_value=1000), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
+        with patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
             with patch.object(rollout, "kubectl", gated_pod):
                 self.assertEqual(self.create(), 130)
             state = self.journal()["nodes"]["adx-node-2"]
             self.assertEqual(state["phase"], "verified")
-            self.assertNotIn("replacement_ready_at", state)
             self.assertEqual(len(self.actions("prepare-node")), 1)
+            ready_checks = 0
 
             def gated_after_first_ready(args, **kwargs):
-                if "replacement_ready_at" in self.journal()["nodes"]["adx-node-2"]:
-                    return gated_pod(args, **kwargs)
+                nonlocal ready_checks
+                if args[:2] == ["get", "pod"]:
+                    ready_checks += 1
+                    if ready_checks > 1:
+                        return gated_pod(args, **kwargs)
                 return original(args, **kwargs)
 
             with patch.object(rollout, "kubectl", gated_after_first_ready):
                 self.assertEqual(self.resume(), 130)
-        self.assertIn("replacement_ready_at", self.journal()["nodes"]["adx-node-2"])
         self.assertEqual(len(self.actions("prepare-node")), 1)
-
-    def test_batch_unreadable_status_expires_with_original_startup_budget(self):
-        self.external_manifest()
-        original = self.cluster.kubectl
-        clock = [1000]
-        failures = []
-
-        def unreadable_on_recheck(args, **kwargs):
-            if args[0] == "exec" and self.cluster.task["nodes"][args[1]]["phase"] == "verified":
-                clock[0] = max(clock[0], 1001)
-                if "replacement_ready_at" in self.journal()["nodes"][args[1]]:
-                    failures.append(clock[0])
-                    raise OSError("status unavailable")
-            return original(args, **kwargs)
-
-        def expire(_):
-            if clock[0] == 3000:
-                raise AssertionError("retried unreadable artifacts after deadline")
-            clock[0] = 3000
-
-        with patch.object(rollout, "kubectl", unreadable_on_recheck), \
-                patch.object(rollout.time, "time", side_effect=lambda: clock[0]), \
-                patch.object(rollout.time, "sleep", side_effect=expire):
-            self.assertEqual(self.create(), 1)
-        state = self.journal()["nodes"]["adx-node-2"]
-        self.assertEqual((state["replacement_started_at"], state["replacement_ready_at"]), (1000, 1001))
-        self.assertEqual(failures, [1001, 3000])
-        self.assertIn("900s budget", self.journal()["last_error"])
-        self.assertEqual(len(self.actions("prepare-node")), 1)
-
-    def test_batch_pending_identity_waits_only_within_original_startup_budget(self):
-        self.external_manifest()
-        original = self.cluster.kubectl
-        clock = [1000]
-        verified_statuses = []
-        waits = []
-
-        def pending_batch_identity(args, **kwargs):
-            result = original(args, **kwargs)
-            if args[0] == "exec" and self.cluster.task["nodes"][args[1]]["phase"] == "verified":
-                verified_statuses.append(args[1])
-                if len(verified_statuses) >= 2:
-                    result["artifacts"]["components"]["relay"]["actual_sha256"] = None
-            return result
-
-        def expire(_):
-            waits.append(clock[0])
-            if len(waits) > 1:
-                raise KeyboardInterrupt
-            clock[0] = 1900
-
-        with patch.object(rollout, "kubectl", pending_batch_identity), \
-                patch.object(rollout.time, "time", side_effect=lambda: clock[0]), \
-                patch.object(rollout.time, "sleep", side_effect=expire):
-            self.assertEqual(self.create(), 1)
-        self.assertEqual(waits, [1000])
-        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["replacement_ready_at"], 1000)
-        self.assertIn("900s budget", self.journal()["last_error"])
-        self.assertEqual(len(self.actions("prepare-node")), 1)
-
-    def test_image_only_startup_policy_remains_unchanged_on_resume(self):
-        self.cluster.boot_polls = 1
-        with patch.object(rollout.time, "time", side_effect=AssertionError("image-only must not read clock")), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.create(), 130)
-        plan = json.loads(self.path.read_text())
-        state = plan["journal"]["nodes"]["adx-node-2"]
-        self.assertNotIn("replacement_started_at", state)
-        state.update(replacement_started_at=0, replacement_pod_uid="stale")
-        rollout.save(self.path, plan)
-        with patch.object(rollout.time, "time", side_effect=AssertionError("image-only must ignore old deadline")):
-            self.assertEqual(self.resume(), 0)
-        self.assertNotIn("replacement_ready_at", self.journal()["nodes"]["adx-node-2"])
 
     def test_process_transport_timeouts_redact_subprocess_arguments(self):
         spec = importlib.util.spec_from_file_location("timeout_rollout", SCRIPT)
@@ -1590,153 +972,17 @@ class RolloutTests(unittest.TestCase):
         spec.loader.exec_module(module)
         plan = {"context": "context", "namespace": "namespace", "container": "runtime",
                 "adxctl_bin": "/opt/adx/bin/adxctl", "config_path": "/work/deployment.yaml",
-                "binary_source": "url", "drain_timeout_secs": 1, "ready_timeout_secs": 1}
+                "binary_source": "url"}
         secret_url = "https://example/binary?token=private-value"
 
         def timeout(command, **kwargs):
             raise module.subprocess.TimeoutExpired(command, kwargs["timeout"])
 
-        for command, message in ((module.adxctl, "adxctl command timed out on adx-node-2"),
-                                 (module.relayctl, "adxctl upgrade-relay timed out on adx-node-2")):
-            with self.subTest(command=command.__name__), patch.object(module.subprocess, "run", timeout):
-                with self.assertRaises(module.RolloutError) as error:
-                    command(plan, "adx-node-2", "apply", "--binary-url", secret_url)
-                self.assertEqual(str(error.exception), message)
-                self.assertTrue(error.exception.__suppress_context__)
-
-    def test_manifest_json_fallback_without_pyyaml(self):
-        with patch.dict("sys.modules", {"yaml": None}):
-            self.assertEqual(rollout.artifact_targets('{"components": {}}'), {})
-            with self.assertRaisesRegex(rollout.RolloutError, "PyYAML"):
-                rollout.artifact_targets("components: {}")
-
-    def test_failed_or_fallback_status_stops_before_coordinator_registration(self):
-        for status in ({"state": "failed"}, {"fallback_active": True}):
-            with self.subTest(status=status):
-                self.fresh_cluster()
-                self.external_manifest()
-                self.cluster.registration_polls = 100
-                target_error = {"code": "ArtifactFetch", "message": "target download failed"}
-                self.cluster.artifact_statuses = [dict(status, target_error=target_error)]
-                self.assertEqual(self.create(), 1)
-                state = self.journal()["nodes"]["adx-node-2"]
-                self.assertEqual(state["target_error"], target_error)
-                self.assertIn("components", state["artifacts"])
-                self.assertEqual(self.cluster.registration_polls, 100)
-                self.assertFalse(self.actions("verify-node"))
-                self.assertEqual(len(self.actions("prepare-node")), 1)
-                self.assertEqual(len([call for call in self.cluster.calls if call[0] == "delete_pod"]), 1)
-
-    def test_starting_then_ready_checks_sha_before_verify_with_short_inspect_timeout(self):
-        self.external_manifest()
-        self.cluster.isolated_not_ready = True
-        self.cluster.registration_polls = 1
-        self.cluster.artifact_statuses = [
-            {"state": "starting"}, {"components": {"adxlet": {"actual_sha256": "A" * 64},
-                                                  "relay": {"actual_sha256": "C" * 64}}}]
-        self.assertEqual(self.create(), 0)
-        calls = self.cluster.calls
-        statuses = [i for i, call in enumerate(calls) if call[0] == "kubectl" and call[1][0] == "exec"]
-        verify_call = self.actions("verify-node")[0]
-        first_verify = calls.index(verify_call)
-        self.assertGreaterEqual(len([i for i in statuses if i < first_verify]), 3)
-        self.assertIn(5, self.cluster.inspect_timeouts)
-        self.assertTrue(self.journal()["nodes"]["adx-node-2"]["binding"].get("supervisor_instance"))
-        self.assertFalse(any("supervisor_instance" in (call[2] or {})
-                             for call in calls if call[0] == "POST"))
-        self.assertEqual(self.journal()["phase"], "completed")
-
-    def test_status_is_rechecked_before_retrying_a_slow_coordinator_read(self):
-        self.external_manifest()
-        target_error = {"message": "candidate exited while Coordinator unavailable"}
-        self.cluster.artifact_statuses = [{"state": "ready"},
-                                          {"state": "failed", "target_error": target_error}]
-        original = self.cluster.http
-        slow_reads = []
-
-        def slow_inspect(origin, method, path, body=None, **kwargs):
-            if path.endswith("/inspect") and kwargs.get("timeout") == 5:
-                slow_reads.append(path)
-                raise TimeoutError("Coordinator read timed out")
-            return original(origin, method, path, body, **kwargs)
-
-        with patch.object(rollout, "http", slow_inspect):
-            self.assertEqual(self.create(), 1)
-        self.assertEqual(len(slow_reads), 1)
-        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["target_error"], target_error)
-        self.assertFalse(self.actions("verify-node"))
-
-    def test_external_status_contract_and_target_sha_fail_closed(self):
-        cases = [{"artifacts": None}, {"artifacts": {}}, {"pod_uid": "stale"}]
-        required = {"state": "ready", "fallback_active": False, "external_declared": True, "components": {}}
-        for missing in required:
-            cases.append({"artifacts": {k: v for k, v in required.items() if k != missing}})
-        changes = (
-            {"external_declared": False}, {"external_declared": 1}, {"fallback_active": None},
-            {"state": "unknown"}, {"components": {"adxlet": {"actual_sha256": "b" * 64}}},
-            {"components": {"adxlet": {}}})
-        cases += [{"artifacts": dict(required, **change)} for change in changes]
-        for overrides in cases:
-            with self.subTest(overrides=overrides):
-                self.fresh_cluster()
-                self.external_manifest()
-                self.cluster.status_overrides = overrides
-                self.cluster.registration_polls = 100
-                self.assertEqual(self.create(), 1)
-                self.assertEqual(self.cluster.registration_polls, 100)
-                self.assertFalse(self.actions("verify-node"))
-
-    def test_new_pod_startup_deadline_survives_resume_without_capping_migration(self):
-        self.external_manifest()
-        self.cluster.artifact_statuses = [{"state": "starting"}]
-        with patch.object(rollout.time, "time", return_value=1000), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.create(), 130)
-        started = self.journal()["nodes"]["adx-node-2"]["replacement_started_at"]
-        self.assertEqual(started, 1000)
-        with patch.object(rollout.time, "time", return_value=1901):
-            self.assertEqual(self.resume(), 1)
-        self.assertEqual(self.journal()["nodes"]["adx-node-2"]["replacement_started_at"], started)
-        self.assertIn("900", self.journal()["last_error"])
-        self.assertFalse(self.actions("verify-node"))
-        self.fresh_cluster()
-        self.cluster.instances["adx-node-2"] = [row("running", "running")]
-        self.cluster.busy = 3
-        with patch.object(rollout.time, "time", side_effect=AssertionError("source wait must have no clock")), \
-                patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
-            self.assertEqual(self.create(), 130)
-        self.assertNotIn("replacement_started_at", self.journal()["nodes"]["adx-node-2"])
-
-    def test_startup_deadline_covers_container_boot_and_coordinator_read_timeouts(self):
-        for phase in ("container", "inspect"):
-            with self.subTest(phase=phase):
-                self.check_startup_deadline(phase)
-
-    def check_startup_deadline(self, phase):
-        self.fresh_cluster()
-        self.external_manifest()
-        if phase == "container":
-            self.cluster.boot_polls = 100
-        original = self.cluster.http
-        clock = [1000]
-        timed_out = []
-
-        def slow_inspect(origin, method, path, body=None, **kwargs):
-            if path.endswith("/inspect") and kwargs.get("timeout") == 5:
-                timed_out.append(path)
-                raise TimeoutError("slow Coordinator")
-            return original(origin, method, path, body, **kwargs)
-
-        def expire(_):
-            clock[0] = 1901
-
-        with patch.object(rollout, "http", slow_inspect), \
-                patch.object(rollout.time, "time", side_effect=lambda: clock[0]), \
-                patch.object(rollout.time, "sleep", side_effect=expire):
-            self.assertEqual(self.create(), 1)
-        self.assertEqual(len(timed_out), 1 if phase == "inspect" else 0)
-        self.assertFalse(self.actions("verify-node"))
-        self.assertIn("900", self.journal()["last_error"])
+        with patch.object(module.subprocess, "run", timeout):
+            with self.assertRaises(module.RolloutError) as error:
+                module.adxctl(plan, "adx-node-2", "apply", "--binary-url", secret_url)
+            self.assertEqual(str(error.exception), "adxctl command timed out on adx-node-2")
+            self.assertTrue(error.exception.__suppress_context__)
 
     def test_disconnect_streams_option(self):
         for value in (None, 0, 30):

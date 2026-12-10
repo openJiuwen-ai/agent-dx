@@ -12,11 +12,6 @@ service RelayService {
   rpc GetEnvironmentActivity(GetEnvironmentActivityRequest) returns (EnvironmentActivityState);
   rpc WatchActivity(GetBindingStateRequest) returns (stream ProxyActivitySnapshot);
   rpc SetEnvironmentAdmission(EnvironmentAdmissionRequest) returns (EnvironmentAdmissionResponse);
-  rpc BeginRelayDrain(BeginRelayDrainRequest) returns (BindingState);
-}
-message BeginRelayDrainRequest {
-  uint64 drain_timeout_seconds = 1;
-  bool immediate = 2;
 }
 message EnvironmentAdmissionRequest {
   string environment_id = 1; string runtime_id = 2; string proxy_session_id = 3;
@@ -37,7 +32,7 @@ message RuntimeTarget {
 }
 message Retired {}
 message GetBindingStateRequest {}
-message BindingState { string proxy_session_id = 1; uint64 sync_epoch = 2; bool ready = 3; string controller_session_id = 4; uint64 active_streams = 5; }
+message BindingState { string proxy_session_id = 1; uint64 sync_epoch = 2; bool ready = 3; string controller_session_id = 4; }
 message BindingSnapshot { string proxy_session_id = 1; uint64 sync_epoch = 2; repeated UpdateBindingRequest bindings = 3; }
 message TakeoverBindingsRequest {
   string proxy_session_id = 1;
@@ -96,13 +91,6 @@ service NodeAdminService {
   rpc Drain(DrainRequest) returns (DrainResponse);
   rpc Inspect(InspectRequest) returns (InspectResponse);
   rpc BeginExit(BeginExitRequest) returns (BeginExitResponse);
-  rpc SyncRelay(SyncRelayRequest) returns (SyncRelayResponse);
-}
-message SyncRelayRequest {}
-message SyncRelayResponse {
-  string proxy_session_id = 1;
-  uint64 sync_epoch = 2;
-  bool ready = 3;
 }
 message DrainRequest {}
 message DrainResponse { uint64 deleted_environments = 1; }

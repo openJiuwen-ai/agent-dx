@@ -288,6 +288,7 @@ service_overrides:
         certificate: /etc/adx/tls/custom-node.pem
     env:
       ADX_DATA_PLANE_RELAY_BIND: 192.0.2.10:19002
+      EXECD_HTTP_TOKEN: 'token-$${literal}-$$$$'
 "#,
     )
     .unwrap();
@@ -324,7 +325,10 @@ service_overrides:
     std::fs::write(&effective_path, deployment.effective_yaml().unwrap()).unwrap();
     let reloaded = Deployment::load(&effective_path).unwrap();
     assert_eq!(reloaded.services.len(), deployment.services.len());
-    assert_eq!(reloaded.namespace, deployment.namespace);
+    assert_eq!(
+        (reloaded.namespace, &reloaded.services[0].env),
+        (deployment.namespace, &deployment.services[0].env)
+    );
 }
 
 #[test]

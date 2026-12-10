@@ -835,7 +835,6 @@ impl Ingress {
             Err(error) => error,
         };
         if self.draining.load(Ordering::Acquire)
-            || super::pool::is_relay_unavailable(&error)
             || !matches!(
                 error.kind(),
                 io::ErrorKind::InvalidData | io::ErrorKind::NotConnected
@@ -4659,9 +4658,6 @@ mod route_recovery_tests;
 
 #[cfg(all(test, feature = "mock-e2e"))]
 mod goaway_drain_tests;
-
-#[cfg(all(test, feature = "mock-e2e"))]
-mod relay_drain_tests;
 
 pub fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {
     Response::builder()

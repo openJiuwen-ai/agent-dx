@@ -34,11 +34,7 @@ fn gateway(allow_http: bool, frontend: String, public: bool) -> Arc<Ingress> {
     Arc::new(
         Ingress::new(
             Arc::new(IngressRouteResolver::new(store)),
-            DataPlaneL4Connector::new(H2PoolConfig {
-                // Authorization fixtures use an absent Relay; retry timing is tested separately.
-                relay_retry_budget: Duration::ZERO,
-                ..Default::default()
-            }),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
             IngressAuthenticator::disabled(),
             50_090,
             8765,

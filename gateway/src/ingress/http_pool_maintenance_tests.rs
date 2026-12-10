@@ -77,7 +77,7 @@ async fn idle_transport() -> (
     let task = tokio::spawn(async move {
         let _ = connection.await;
     });
-    (sender, DriverWatch::new(task), peer)
+    (sender, DriverWatch::new(task, None), peer)
 }
 
 #[tokio::test]
@@ -93,7 +93,7 @@ async fn reaper_bounds_connection_work_and_return_after_invalidation_is_discarde
         let (sender, driver, peer) = idle_transport().await;
         peers.push(peer);
         pool.inner
-            .return_idle(&endpoint, sender, driver, Instant::now(), None, None);
+            .return_idle(&endpoint, sender, driver, Instant::now(), None);
     }
     {
         let mut idle = endpoint.idle.lock().unwrap();
@@ -108,7 +108,7 @@ async fn reaper_bounds_connection_work_and_return_after_invalidation_is_discarde
     peers.push(peer);
     pool.invalidate_instance(&key.instance_id, 2);
     pool.inner
-        .return_idle(&endpoint, sender, driver, Instant::now(), None, None);
+        .return_idle(&endpoint, sender, driver, Instant::now(), None);
     assert_eq!(pool.metrics().idle_connections, 0);
     assert_eq!(
         pool.metrics().discarded_total,
@@ -131,7 +131,7 @@ async fn borrowed_connection_and_concurrent_return_are_fenced_by_invalidation() 
         (pool.inner.clone(), endpoint.clone(), barrier.clone());
     let task = std::thread::spawn(move || {
         rendezvous.wait();
-        returning.return_idle(&returned_to, sender, driver, Instant::now(), None, None);
+        returning.return_idle(&returned_to, sender, driver, Instant::now(), None);
     });
     barrier.wait();
     pool.invalidate_instance(&key.instance_id, 2);
@@ -162,7 +162,7 @@ async fn reaping_sweep_closes_returned_connection_under_constant_churn() {
     assert!(oldest.is_valid());
     let (sender, driver, mut peer) = idle_transport().await;
     pool.inner
-        .return_idle(&oldest, sender, driver, Instant::now(), None, None);
+        .return_idle(&oldest, sender, driver, Instant::now(), None);
     drop(permit);
     oldest.idle.lock().unwrap()[0].idle_since = Instant::now() - Duration::from_secs(2);
     assert_eq!(pool.metrics().idle_connections, 1);

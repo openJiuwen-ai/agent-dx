@@ -250,6 +250,12 @@ mod tests {
         ) -> std::result::Result<Response<pb::NodeUpgradeInspection>, Status> {
             Err(Status::unimplemented("fixture"))
         }
+        async fn check_node_recovery_admission(
+            &self,
+            _: Request<pb::NodeRecoveryAdmissionRequest>,
+        ) -> std::result::Result<Response<pb::NodeRecoveryAdmissionResponse>, Status> {
+            Err(Status::unimplemented("fixture"))
+        }
         async fn wake_node_reconciliation(
             &self,
             _: Request<pb::WakeNodeReconciliationRequest>,
@@ -661,7 +667,7 @@ impl CoordinatorRpc {
         let owner = if method == hyper::Method::POST && suffix == "prepare" {
             let request: Prepare = serde_json::from_value(body)
                 .map_err(|_| Error::Invalid("invalid maintenance prepare request".into()))?;
-            state
+            let node = state
                 .session
                 .prepare_process_maintenance(
                     request.owner.clone(),
@@ -670,7 +676,6 @@ impl CoordinatorRpc {
                     request.expected_session_id.as_deref(),
                 )
                 .await?;
-            let node = state.session.get_node(&request.node_id).await?;
             state
                 .scheduler
                 .register_at(node.node.clone(), node.shard_id)?;

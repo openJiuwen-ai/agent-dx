@@ -89,7 +89,6 @@ impl RelayService {
         let (stop, stopped) = watch::channel(false);
         let (health_stop, health_stopping) = watch::channel(false);
         let (health_done, health_stopped) = tokio::sync::oneshot::channel();
-        let mut drain_request = gateway.drain_requests();
         let mut services = JoinSet::<Result<(), ServiceError>>::new();
         let route_gateway = gateway.clone();
         let mut route_stop = stopped.clone();
@@ -124,15 +123,9 @@ impl RelayService {
         let mut connections = JoinSet::new();
         tokio::pin!(shutdown);
         tracing::info!(bind=%listener.local_addr()?,health=%config.health_bind,"Relay serving");
-        let mut drain_timeout = config.drain_timeout;
         let failure = loop {
-            if let Some(timeout) = *drain_request.borrow_and_update() {
-                drain_timeout = timeout;
-                break None;
-            }
             tokio::select! {
                 biased;
-                _=drain_request.changed()=>continue,
                 _=&mut shutdown=>break None,
                 ended=services.join_next()=>break Some(format!("Relay background service stopped: {ended:?}")),
                 // Reap finished connection tasks while the service is running.
@@ -160,7 +153,7 @@ impl RelayService {
         drop(listener);
         let _ = health_stop.send(true);
         gateway.start_drain();
-        let deadline = tokio::time::Instant::now() + drain_timeout;
+        let deadline = tokio::time::Instant::now() + config.drain_timeout;
         let _ = health_stopped.await;
         while gateway.active_streams() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep_until(
@@ -212,7 +205,8 @@ mod tests {
     use tokio::net::{TcpStream, UnixStream};
     use tokio::time::{timeout, Duration, Instant};
 
-    async fn drain_case(immediate: bool, natural_finish: bool, external_shutdown: bool) {
+    #[tokio::test]
+    async fn external_shutdown_preserves_configured_drain_timeout() {
         let root = tempfile::Builder::new()
             .prefix("adx-drain-")
             .tempdir_in("/tmp")
@@ -268,7 +262,6 @@ mod tests {
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(state.active_streams, 0);
         let state = client.begin_bindings(state).await.unwrap().into_inner();
         client
             .replace_bindings(pb::BindingSnapshot {
@@ -312,16 +305,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (mut backend_stream, _) = backend.accept().await.unwrap();
-        assert_eq!(
-            client
-                .get_binding_state(pb::GetBindingStateRequest {})
-                .await
-                .unwrap()
-                .into_inner()
-                .active_streams,
-            1
-        );
+        let (_backend_stream, _) = backend.accept().await.unwrap();
         let mut health_stream = TcpStream::connect(health).await.unwrap();
         health_stream
             .write_all(b"GET /readyz HTTP/1.1\r\nHost: local\r\n\r\n")
@@ -330,19 +314,7 @@ mod tests {
         let mut response = vec![0; 512];
         assert!(health_stream.read(&mut response).await.unwrap() > 0);
         let started = Instant::now();
-        if external_shutdown {
-            stop.send(()).unwrap();
-        } else {
-            let draining = client
-                .begin_relay_drain(pb::BeginRelayDrainRequest {
-                    drain_timeout_seconds: 1,
-                    immediate,
-                })
-                .await
-                .unwrap()
-                .into_inner();
-            assert!(!draining.ready);
-        }
+        stop.send(()).unwrap();
         // Rebinding proves early release while an existing stream is still active.
         let rebound = timeout(Duration::from_millis(200), async {
             loop {
@@ -364,32 +336,12 @@ mod tests {
         .await
         .expect("health keep-alive survived drain")
         .unwrap();
-        if natural_finish {
-            assert!(!task.is_finished());
-            stream.write_all(b"tail").await.unwrap();
-            let mut bytes = [0; 4];
-            backend_stream.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(&bytes, b"tail");
-            backend_stream.write_all(b"done").await.unwrap();
-            backend_stream.shutdown().await.unwrap();
-            stream.shutdown().await.unwrap();
-            stream.read_exact(&mut bytes).await.unwrap();
-            assert_eq!(&bytes, b"done");
-            stream.read_to_end(&mut Vec::new()).await.unwrap();
-        }
         timeout(Duration::from_secs(2), task)
             .await
             .expect("Relay failed to exit")
             .unwrap()
             .unwrap();
-        if immediate || natural_finish {
-            assert!(started.elapsed() < Duration::from_millis(800));
-        } else if external_shutdown {
-            assert!(started.elapsed() >= Duration::from_millis(250));
-        } else {
-            assert!(started.elapsed() >= Duration::from_secs(1));
-            assert!(started.elapsed() < Duration::from_millis(1600));
-        }
+        assert!(started.elapsed() >= Duration::from_millis(250));
         timeout(Duration::from_millis(200), async {
             while gateway.active_streams() != 0 {
                 tokio::task::yield_now().await;
@@ -402,22 +354,5 @@ mod tests {
             Ok(0) | Err(_)
         ));
         drop(rebound);
-    }
-
-    #[tokio::test]
-    async fn immediate_rpc_drain_releases_ports_and_disconnects_streams() {
-        drain_case(true, false, false).await;
-    }
-    #[tokio::test]
-    async fn one_second_rpc_drain_exits_early_when_stream_finishes() {
-        drain_case(false, true, false).await;
-    }
-    #[tokio::test]
-    async fn one_second_rpc_drain_forces_remaining_stream_closed() {
-        drain_case(false, false, false).await;
-    }
-    #[tokio::test]
-    async fn external_shutdown_preserves_configured_drain_timeout() {
-        drain_case(false, false, true).await;
     }
 }

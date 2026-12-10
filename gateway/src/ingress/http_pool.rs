@@ -125,7 +125,6 @@ impl EndpointPool {
 struct IdleConnection {
     sender: SendRequest<super::server::ProxyBody>,
     driver: DriverWatch,
-    transport_health: Option<H2TransportHealth>,
     idle_since: Instant,
     opened_at: Instant,
     observation: Option<Arc<crate::common::transfer::H2Observation>>,
@@ -134,13 +133,15 @@ struct IdleConnection {
 struct DriverWatch {
     task: JoinHandle<()>,
     finished: bool,
+    transport_health: Option<H2TransportHealth>,
 }
 
 impl DriverWatch {
-    fn new(task: JoinHandle<()>) -> Self {
+    fn new(task: JoinHandle<()>, transport_health: Option<H2TransportHealth>) -> Self {
         Self {
             task,
             finished: false,
+            transport_health,
         }
     }
 
@@ -300,7 +301,7 @@ impl BackendHttpPool {
                 return Err(BackendHttpPoolError::Closed);
             }
 
-            let (sender, driver, transport_health, opened_at, reused, observation) = loop {
+            let (sender, driver, opened_at, reused, observation) = loop {
                 let Some(mut idle) = self.inner.take_idle(&endpoint) else {
                     let (stream, observation) =
                         open().await.map_err(BackendHttpPoolError::Connect)?;
@@ -315,15 +316,14 @@ impl BackendHttpPool {
                             tracing::debug!(%error, "pooled environment HTTP connection closed");
                         }
                     }));
-                    break (sender, DriverWatch::new(task), transport_health, Instant::now(), false, observation);
+                    break (sender, DriverWatch::new(task, transport_health), Instant::now(), false, observation);
                 };
                 if idle.driver.while_alive(idle.sender.ready()).await.is_ok()
-                    && idle.transport_health.as_ref().is_none_or(H2TransportHealth::is_healthy)
+                    && idle.driver.transport_health.as_ref().is_none_or(H2TransportHealth::is_healthy)
                 {
                     break (
                         idle.sender,
                         idle.driver,
-                        idle.transport_health,
                         idle.opened_at,
                         true,
                         idle.observation,
@@ -335,7 +335,6 @@ impl BackendHttpPool {
             Ok::<_, BackendHttpPoolError>((
                 sender,
                 driver,
-                transport_health,
                 opened_at,
                 endpoint,
                 permit,
@@ -344,19 +343,11 @@ impl BackendHttpPool {
             ))
         }
         .await;
-        let (
-            mut sender,
-            mut driver,
-            transport_health,
-            opened_at,
-            endpoint,
-            permit,
-            reused,
-            observation,
-        ) = match prepared {
-            Ok(value) => value,
-            Err(error) => return Err((error, Some(request))),
-        };
+        let (mut sender, mut driver, opened_at, endpoint, permit, reused, observation) =
+            match prepared {
+                Ok(value) => value,
+                Err(error) => return Err((error, Some(request))),
+            };
         if !endpoint.is_valid() {
             return Err((BackendHttpPoolError::Closed, Some(request)));
         }
@@ -389,7 +380,6 @@ impl BackendHttpPool {
         let lease = ConnectionLease {
             sender: Some(sender),
             driver,
-            transport_health,
             opened_at,
             endpoint,
             pool: Arc::downgrade(&self.inner),
@@ -512,6 +502,7 @@ impl PoolInner {
                 && connection.opened_at.elapsed() < self.config.max_connection_lifetime
                 && !connection.sender.is_closed()
                 && connection
+                    .driver
                     .transport_health
                     .as_ref()
                     .is_none_or(H2TransportHealth::is_healthy)
@@ -531,14 +522,14 @@ impl PoolInner {
         driver: DriverWatch,
         opened_at: Instant,
         observation: Option<Arc<crate::common::transfer::H2Observation>>,
-        transport_health: Option<H2TransportHealth>,
     ) {
         // Serialize the validity check and insertion with invalidation's queue drain.
         let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
         if !endpoint.is_valid()
             || sender.is_closed()
             || driver.finished
-            || !transport_health
+            || !driver
+                .transport_health
                 .as_ref()
                 .is_none_or(H2TransportHealth::is_healthy)
             || opened_at.elapsed() >= self.config.max_connection_lifetime
@@ -560,7 +551,6 @@ impl PoolInner {
         idle.push_back(IdleConnection {
             sender,
             driver,
-            transport_health,
             idle_since: Instant::now(),
             opened_at,
             observation,
@@ -594,6 +584,7 @@ impl PoolInner {
                         < self.config.max_connection_lifetime
                     && !connection.sender.is_closed()
                     && connection
+                        .driver
                         .transport_health
                         .as_ref()
                         .is_none_or(H2TransportHealth::is_healthy)
@@ -699,7 +690,6 @@ impl PoolInner {
 struct ConnectionLease {
     sender: Option<SendRequest<super::server::ProxyBody>>,
     driver: DriverWatch,
-    transport_health: Option<H2TransportHealth>,
     opened_at: Instant,
     endpoint: Arc<EndpointPool>,
     pool: std::sync::Weak<PoolInner>,
@@ -724,7 +714,6 @@ impl ConnectionLease {
                     self.driver,
                     self.opened_at,
                     self.observation.take(),
-                    self.transport_health,
                 );
             }
         } else if let Some(pool) = self.pool.upgrade() {
@@ -840,7 +829,7 @@ mod driver_tests {
         while !task.is_finished() {
             tokio::task::yield_now().await;
         }
-        DriverWatch::new(task)
+        DriverWatch::new(task, None)
     }
 
     #[tokio::test(start_paused = true)]
@@ -849,7 +838,7 @@ mod driver_tests {
             let mut driver = if aborted {
                 let task = tokio::spawn(std::future::pending::<()>());
                 task.abort();
-                DriverWatch::new(task)
+                DriverWatch::new(task, None)
             } else {
                 ended_driver().await
             };
@@ -931,7 +920,6 @@ mod driver_tests {
             lease: Some(ConnectionLease {
                 sender: Some(sender),
                 driver,
-                transport_health: None,
                 opened_at: Instant::now(),
                 endpoint: endpoint.clone(),
                 pool: Arc::downgrade(&pool.inner),
@@ -957,7 +945,7 @@ mod driver_tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_live_driver_does_not_impose_a_new_response_timeout() {
-        let mut driver = DriverWatch::new(tokio::spawn(std::future::pending::<()>()));
+        let mut driver = DriverWatch::new(tokio::spawn(std::future::pending::<()>()), None);
         let result = driver
             .while_alive(async {
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -1178,10 +1166,9 @@ mod retry_tests {
             pool.inner.return_idle(
                 &endpoint,
                 sender,
-                DriverWatch::new(task),
+                DriverWatch::new(task, transport_health),
                 Instant::now(),
                 None,
-                transport_health,
             );
         }
         assert_eq!(pool.metrics().idle_connections, 2);

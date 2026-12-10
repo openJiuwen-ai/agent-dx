@@ -1493,10 +1493,7 @@ async fn agent_http_and_ws_short_circuit_relay_unavailable_without_retrying_acti
         managed: managed.clone(),
         request_timeout: std::time::Duration::from_secs(2),
     });
-    let pool = H2PoolConfig {
-        relay_retry_budget: std::time::Duration::from_millis(40),
-        ..Default::default()
-    };
+    let pool = H2PoolConfig::default();
     let gateway = Arc::new(
         Ingress::new(
             Arc::new(IngressRouteResolver::new(store.clone())),
@@ -1573,7 +1570,7 @@ async fn agent_http_and_ws_short_circuit_relay_unavailable_without_retrying_acti
         .uri("/agent/http/ping?target=urn:adx:template:demo:1&port=8080")
         .header("x-adx-binding-id", "binding")
         .header("x-trace-id", "trace-relay-unavailable-http")
-        .header("authorization", "Bearer tenant")
+        .header("x-adx-auth", "Bearer tenant")
         .body(Full::new(Bytes::new()))
         .unwrap();
     let resp = sender.send_request(http_req).await.unwrap();

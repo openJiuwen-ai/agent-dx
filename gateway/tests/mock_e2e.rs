@@ -311,16 +311,13 @@ async fn assert_node_drain(
     assert_eq!(echoed, b"during-drain");
 
     let (_new_cancel, new_cancelled) = watch::channel(false);
-    let budget = H2PoolConfig::default().relay_retry_budget;
-    let started = tokio::time::Instant::now();
     let result = timeout(
-        budget + Duration::from_secs(1),
+        Duration::from_secs(1),
         connector.connect_stream(&node.to_string(), &make_target("drain-new"), new_cancelled),
     )
     .await
     .expect("new stream admission did not terminate while Node was draining");
     let error = result.expect_err("draining Relay admitted a new stream");
-    assert!(started.elapsed() >= budget);
     assert!(error.get_ref().is_some_and(|source| {
         source.is::<data_plane_gateway::ingress::pool::RelayUnavailable>()
     }));
