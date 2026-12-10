@@ -4,11 +4,22 @@ set -euo pipefail
 source /etc/os-release
 [[ $ID == ubuntu && $VERSION_ID == 20.04 ]]
 
-for command in autoconf automake libtoolize pkg-config musl-gcc readelf curl busybox \
+for command in autoconf automake libtoolize pkg-config musl-gcc readelf curl busybox clang \
   rustc cargo rustup rustfmt clippy-driver go protoc protoc-gen-go protoc-gen-go-grpc \
   mkfs.erofs fsck.erofs redis-server redis-cli python3 strace; do
   command -v "$command" >/dev/null || { echo "missing build command: $command" >&2; exit 1; }
 done
+
+pkg-config --exists libibverbs
+# Use the same single include argument as bindgen in this image. Check the
+# zoned-block ABI before a long all-feature build reaches libublk-rs-sys.
+clang "$BINDGEN_EXTRA_CLANG_ARGS" -x c -fsyntax-only - <<'C'
+#include <stddef.h>
+#include <linux/blkzoned.h>
+_Static_assert(sizeof(struct blk_zone) == 64, "blk_zone ABI size");
+_Static_assert(offsetof(struct blk_zone, capacity) == 32, "blk_zone capacity ABI");
+_Static_assert(sizeof(((struct blk_zone *)0)->reserved) == 24, "blk_zone Serde array size");
+C
 
 # Durability regression tests trace child syscalls and inject sync failures.
 strace -qq -o /dev/null /bin/true
