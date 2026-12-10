@@ -1,5 +1,6 @@
 //! Real loopback gRPC checks for the actor's snapshot publication budget.
 use super::*;
+use adx_protocol::auth::Principal;
 use adx_protocol::control as pb;
 use adxlet::{checkpoint::SnapshotRequest, rpc::CoordinatorStateSink};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -80,9 +81,13 @@ impl CatalogServer {
             .connect()
             .await
             .unwrap();
-        let sink = CoordinatorStateSink::new(channel, Duration::from_millis(10))
-            .unwrap()
-            .with_session("node-session".into());
+        let sink = CoordinatorStateSink::new(
+            channel,
+            Principal::Node("node".into()),
+            Duration::from_millis(10),
+        )
+        .unwrap()
+        .with_session("node-session".into());
         (Self { service, task }, sink)
     }
 }

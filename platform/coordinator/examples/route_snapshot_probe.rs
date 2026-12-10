@@ -30,7 +30,7 @@ async fn run() -> ProbeResult<()> {
             .ca_certificate(Certificate::from_pem(fs::read(&args[1])?))
             .identity(Identity::from_pem(fs::read(&args[2])?, fs::read(&args[3])?))
             .domain_name(&args[4]);
-        RpcClient::from(tls)
+        RpcClient::tls(tls, Principal::Ingress)
     } else {
         RpcClient::network(Principal::Ingress)
     };

@@ -1114,8 +1114,8 @@ pub struct CoordinatorStateSink {
 }
 impl CoordinatorStateSink {
     /// Channel carries the node's deployment-provided client certificate.
-    pub fn new(channel: Channel, timeout: Duration) -> Result<Self> {
-        Self::with_rpc_channel(authenticated_channel(channel), timeout)
+    pub fn new(channel: Channel, principal: Principal, timeout: Duration) -> Result<Self> {
+        Self::with_rpc_channel(authenticated_channel(channel, principal), timeout)
     }
     pub fn with_rpc_channel(channel: RpcChannel, timeout: Duration) -> Result<Self> {
         if timeout.is_zero() {

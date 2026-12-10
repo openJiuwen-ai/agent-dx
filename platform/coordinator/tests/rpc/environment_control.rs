@@ -115,7 +115,7 @@ async fn paused_controls_use_native_creation_and_retention_when_owner_is_offline
         session,
         Placement::Pack,
         Peers::network(),
-        ClientTlsConfig::new(),
+        adx_transport::rpc::RpcClient::network(Principal::ApiServer),
         Duration::from_millis(50),
     )
     .await
