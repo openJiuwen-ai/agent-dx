@@ -36,7 +36,12 @@ Coordinator epoch, recovery generation and Redis transport generation. Each
 chunk revalidates authority before returning. A new assignment after capture is
 permitted; a moved or replaced captured owner requires a fresh inspection.
 The stream reuses its latest validated ownership token between chunks, while the
-captured directory versions in its responses stay fixed. Diagnostic traces span
+captured directory versions in its responses stay fixed. The final short check
+uses a separate ownership revision: ordinary result updates or new assignments
+cannot invalidate previously checked owners between validation and publication.
+Replacement, removal, invalidation and directory rebuild still fence captured
+owners. The ordinary directory revision retains its existing strict meaning.
+Diagnostic traces span
 the stream through completion, failure or cancellation; routine successful
 inspections remain silent, while failures retain an error trace.
 The node runs final decoding and reference-map construction on blocking workers.

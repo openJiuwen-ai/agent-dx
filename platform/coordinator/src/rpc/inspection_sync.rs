@@ -169,10 +169,11 @@ impl CoordinatorRpc {
             || live.session != request.session_id
             || live.expired
             || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-            || !view
-                .lifecycle
-                .environments
-                .node_is_current(&request.node_id, &version)
+            || !view.lifecycle.environments.node_owners_are_current(
+                &request.node_id,
+                &version,
+                &view.owners,
+            )
             || !state.session.publication_ready()
             || !state.session.inspection_ready().await
         {

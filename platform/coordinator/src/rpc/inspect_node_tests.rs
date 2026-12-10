@@ -392,7 +392,7 @@ async fn inspection_stream_reuses_validation_after_one_directory_change() {
             .insert("later".into(), environment("later", "node", 1, false));
         let next = stream.next().await.unwrap().unwrap();
         assert_eq!(next.node_directory_version, captured_version);
-        assert_eq!(rpc.0.lifecycle.environments.owner_scan_count(), before + 1);
+        assert_eq!(rpc.0.lifecycle.environments.owner_scan_count(), before);
         if replace_owner {
             rpc.0.lifecycle.environments.update("own", |own| {
                 Arc::make_mut(own.unwrap()).invalidated = true;
@@ -408,8 +408,8 @@ async fn inspection_stream_reuses_validation_after_one_directory_change() {
             }
             assert_eq!(
                 rpc.0.lifecycle.environments.owner_scan_count(),
-                before + 1,
-                "unchanged continuation chunks repeated the complete owner walk"
+                before,
+                "benign additions or unchanged continuation chunks repeated the owner walk"
             );
             assert!(rpc.0.state.lock().await.live["node"].inspected);
         }
