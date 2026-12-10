@@ -39,7 +39,10 @@ The stream reuses its latest validated ownership token between chunks, while the
 captured directory versions in its responses stay fixed. Diagnostic traces span
 the stream through completion, failure or cancellation; routine successful
 inspections remain silent, while failures retain an error trace.
-The node uses a progress timeout for opening the stream and receiving each
+The node runs final decoding and reference-map construction on blocking workers.
+After construction it checks the observed epoch and the published base again
+before swapping views, so CPU work leaves its single-thread event loop available
+for reports. The node uses a progress timeout for opening the stream and receiving each
 chunk; its heartbeat reporter continues independently. Journal assignment checks
 also retain their total RPC timeout, even when chunks keep arriving.
 
