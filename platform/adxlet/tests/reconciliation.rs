@@ -38,6 +38,7 @@ struct Backend {
     remove_entered: tokio::sync::Notify,
     remove_release: tokio::sync::Notify,
     events: Mutex<Vec<String>>,
+    stopped_runtimes: Mutex<Vec<Vec<String>>>,
     block_restore: std::sync::atomic::AtomicBool,
     restore_entered: tokio::sync::Notify,
     restore_release: tokio::sync::Notify,
@@ -230,6 +231,21 @@ impl Routes for Backend {
 }
 #[async_trait]
 impl StateSink for Backend {
+    async fn commit_releasing(
+        &self,
+        record: &EnvironmentRecord,
+        stopped_runtime_ids: &[String],
+    ) -> Result<Durability> {
+        let durability = self.commit(record).await?;
+        if !stopped_runtime_ids.is_empty() {
+            self.stopped_runtimes
+                .lock()
+                .unwrap()
+                .push(stopped_runtime_ids.to_vec());
+        }
+        Ok(durability)
+    }
+
     async fn commit(&self, r: &EnvironmentRecord) -> Result<Durability> {
         self.recovery_fault(&r.spec.id, "commit")?;
         if r.state == EnvironmentState::Running {
@@ -1059,6 +1075,8 @@ async fn periodic_stale_pending_catalog_preserves_lifecycle_without_restarting_h
 
 #[tokio::test]
 async fn periodic_current_authority_retires_expired_execution_and_releases_resources() {
+    use std::sync::atomic::Ordering;
+
     let backend = Arc::new(Backend::default());
     *backend.actual.lock().unwrap() = vec![observed("kept")];
     let node = manager(&backend);
@@ -1078,7 +1096,26 @@ async fn periodic_current_authority_retires_expired_execution_and_releases_resou
     authority.cycle(&node).await.unwrap();
     assert!(backend.actual.lock().unwrap().is_empty());
     assert_eq!(node.used(), Resources::default());
-    assert_no_recovery_effects(&backend);
+    {
+        let events = backend.events.lock().unwrap();
+        assert!(events.starts_with(&[
+            "retire:kept-7".into(),
+            "remove:kept-7".into(),
+            "commit:Failed".into()
+        ]));
+        assert!(!events.iter().any(|event| event.starts_with("bind:")));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with("commit:"))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(*backend.stopped_runtimes.lock().unwrap(), [vec!["kept-7"]]);
+    assert_eq!(backend.readiness_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.binding_syncs.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.observations.load(Ordering::SeqCst), 0);
     reset_recovery_effects(&backend);
     authority.cycle(&node).await.unwrap();
     assert!(backend.events.lock().unwrap().is_empty());
