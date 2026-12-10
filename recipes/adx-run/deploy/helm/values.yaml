@@ -25,6 +25,7 @@ run:
     route_probe_allow_plaintext: false
     secret: ''
     prometheus_url: ''
+    prometheus_allow_plaintext: false
     prometheus_token: false
     service_only_ingress: false
 

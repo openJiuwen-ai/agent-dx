@@ -33,10 +33,11 @@ run:
     route_probe_url: https://run-ingress.internal.example:8443
     secret: agent-pool-credentials
     prometheus_url: https://prometheus.internal.example
+    prometheus_allow_plaintext: false
     prometheus_token: false
     service_only_ingress: false
 ```
 
 自行预置 Secret `agent-pool-credentials`。`route-probe-token` 供 Ingress 与 Activator 共享。私有管理入口可额外读取 `pool-operator-token`。启用 `prometheus_token` 时提供 `prometheus-token`。Prometheus URL 应使用 Activator 受信的 CA，探针 URL 使用 Core CA 签发且包含所用地址的证书。业务专用入口可设置 `service_only_ingress: true`，管理请求走保留管理路由的私有入口。
 
-可信内网的单租户无 TLS 部署使用 HTTP Run Ingress 时，将 `run.shared_pool.route_probe_url` 指向该入口的 HTTP origin，并显式设置 `run.shared_pool.route_probe_allow_plaintext: true`。HTTP 探针仍使用 `route-probe-token`，和业务入口使用的租户认证分别配置。该选项默认关闭。完整的无 TLS 部署同时需要把 Core、Run Ingress 和 Relay 按 [network 模式](../../../../docs/deployment/no-tls.md) 配置。
+可信内网的单租户无 TLS 部署使用 HTTP Run Ingress 时，将 `run.shared_pool.route_probe_url` 指向该入口的 HTTP origin，并显式设置 `run.shared_pool.route_probe_allow_plaintext: true`。HTTP 探针仍使用 `route-probe-token`，和业务入口使用的租户认证分别配置。使用明文 Prometheus 查询端时，将 `run.shared_pool.prometheus_url` 设为 HTTP origin，并显式设置 `run.shared_pool.prometheus_allow_plaintext: true`。两个允许明文的选项默认关闭。完整的无 TLS 部署同时需要把 Core、Run Ingress 和 Relay 按 [network 模式](../../../../docs/deployment/no-tls.md) 配置。

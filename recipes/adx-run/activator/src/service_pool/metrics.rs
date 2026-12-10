@@ -21,6 +21,8 @@ pub struct PrometheusConfig {
     pub url: String,
     pub ca_file: Option<PathBuf>,
     pub token_env: Option<String>,
+    #[serde(default)]
+    pub allow_plaintext: bool,
 }
 
 pub struct PrometheusSource {
@@ -69,7 +71,8 @@ pub(super) struct Sample {
 
 impl PrometheusSource {
     pub fn new(config: PrometheusConfig) -> Result<Self> {
-        let mut url = service_origin(&config.url, false).map_err(Error::Invalid)?;
+        let mut url =
+            service_origin(&config.url, config.allow_plaintext).map_err(Error::Invalid)?;
         url.set_path("/api/v1/query");
         let mut client = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))

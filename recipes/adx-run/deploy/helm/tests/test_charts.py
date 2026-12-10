@@ -99,6 +99,33 @@ class AdxRunHelmChartTests(unittest.TestCase):
                 "run.shared_pool.route_probe_url=http://run-ingress:8080",
             ])
 
+    def test_shared_pool_prometheus_requires_explicit_plaintext(self):
+        docs = _render_run([
+            "core.internal_security=network",
+            "run.shared_pool.secret=pool-credentials",
+            "run.shared_pool.route_probe_url=http://run-ingress:8080",
+            "run.shared_pool.route_probe_allow_plaintext=true",
+            "run.shared_pool.prometheus_url=http://adx-prometheus:9090",
+            "run.shared_pool.prometheus_allow_plaintext=true",
+        ])
+        config = next(
+            doc["data"]["activator.json"]
+            for doc in docs
+            if doc["kind"] == "ConfigMap" and "activator.json" in doc["data"]
+        )
+        metrics = json.loads(config)["service_metrics"]
+        self.assertEqual(metrics["url"], "http://adx-prometheus:9090")
+        self.assertTrue(metrics["allow_plaintext"])
+
+        with self.assertRaisesRegex(AssertionError, "prometheus_allow_plaintext=true"):
+            _render_run([
+                "core.internal_security=network",
+                "run.shared_pool.secret=pool-credentials",
+                "run.shared_pool.route_probe_url=http://run-ingress:8080",
+                "run.shared_pool.route_probe_allow_plaintext=true",
+                "run.shared_pool.prometheus_url=http://adx-prometheus:9090",
+            ])
+
     def test_run_ingress_mounts_configured_certificate_keys(self):
         objects = _render_run(extra=[
             "secrets.ingress_cert_key=run-ingress.pem",

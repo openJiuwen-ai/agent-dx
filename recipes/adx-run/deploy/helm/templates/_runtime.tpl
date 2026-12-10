@@ -15,7 +15,11 @@
 {{- if and (not $plain) (ne $v.core.internal_security "network") }}{{ $_ := set $probe "ca_file" "/secrets/ca.pem" }}{{ end -}}
 {{- $_ := set $activator "service_route_probe" $probe -}}
 {{- if $shared.prometheus_url -}}
-{{- $metrics := dict "url" $shared.prometheus_url -}}
+{{- $prometheusPlain := hasPrefix "http://" $shared.prometheus_url -}}
+{{- if and $prometheusPlain (not $shared.prometheus_allow_plaintext) -}}
+{{- fail "HTTP Prometheus requires run.shared_pool.prometheus_allow_plaintext=true" -}}
+{{- end -}}
+{{- $metrics := dict "url" $shared.prometheus_url "allow_plaintext" $shared.prometheus_allow_plaintext -}}
 {{- if $shared.prometheus_token -}}{{- $_ := set $metrics "token_env" "ADX_RUN_PROMETHEUS_TOKEN" -}}{{- end -}}
 {{- $_ := set $activator "service_metrics" $metrics -}}
 {{- end -}}
