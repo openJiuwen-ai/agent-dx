@@ -1,28 +1,34 @@
-# Agent Recipe Single-Hop Deployment
+# adx-run 部署
 
-`recipes/adx-run/gateway` provides `adx-run-ingress`, which embeds `data-plane-gateway` in-process via `IngressExtension` and connects directly to Worker `adx-relay` instances over HTTP/2 CONNECT. The Agent recipe can use its own ingress endpoint alongside any Core Ingress mode.
+`adx-run-ingress` 通过 `IngressExtension` 在进程内接入 `data-plane-gateway`，使用 HTTP/2 CONNECT 直连工作节点上的 `adx-relay`。`adx-run` 使用独立入口，可与 Core 的各类入口模式配合部署。
 
-## Process Topology
+## 进程拓扑
 
-1. **`adx-apiserver`** (`gateway/apiserver`) provides the public `/api/environment/v1/environments` APIs, `RuntimeProfile` injection, snapshot/volume preparation, and authentication validation. Use the Core release's selected Ingress mode. The Activator calls this API directly.
-2. **`adx-activator`** (`recipes/adx-run/activator`): Runs standalone, stores Templates/Bindings in Redis (`adx-agent-store`), and calls `adx-apiserver` Environment APIs over HTTP.
-3. **`adx-run-ingress`** (`recipes/adx-run/gateway`): Embeds `data-plane-gateway` (`Ingress` / `IngressService`) with `AgentExtension`, handles `/api/agent/v2/*`, `/agent/*`, and optional SSH terminal sessions (`ADX_SSH_CONFIG`), and forwards data-plane traffic directly to Worker `adx-relay`.
+| 进程 | 职责 |
+| --- | --- |
+| `adx-apiserver` | 提供公开的 `/api/environment/v1/environments` 接口，负责注入 `RuntimeProfile`、准备快照与卷以及鉴权。Activator 直接访问该接口。Core 继续使用其部署配置指定的入口模式。 |
+| `adx-activator` | 独立运行，通过 `adx-agent-store` 把模板和绑定保存到 Redis，并调用 Environment HTTP 接口。 |
+| `adx-run-ingress` | 在共享数据面中装配 `AgentExtension`，处理 `/api/agent/v2/*`、`/agent/*` 和可选的 SSH 终端连接，并将业务流量转发至工作节点。设置 `ADX_SSH_CONFIG` 后启用 SSH。 |
 
-## Connecting a Business Gateway
+## 业务网关接入
 
-From the same namespace, use `https://run-ingress:8443` with the configured CA and a serving certificate that covers `run-ingress`. Check the SAN in the actual runtime Secret before changing the origin of an existing deployment. The chart reuses existing credentials.
+同一命名空间内的网关可使用 `https://run-ingress:8443`。客户端需要配置可信 CA，服务证书的 SAN 需要包含 `run-ingress`。更改现有部署的入口地址前，先核对运行时 Secret 中证书的 SAN。Helm Chart 复用已有凭据。
 
-With tenant key validation enabled, Agent v2 management and data requests use `X-ADX-AUTH`. For a trusted single-tenant deployment, set the same `unauthenticated_tenant` on Run Ingress and Core API Server. Agent v2 management, HTTP, and WebSocket requests then use that tenant without a key. For `/agent/http` and `/agent/ws`, pass any Harness credential in `Authorization`. The Ingress consumes the platform key and routing selectors and forwards `Authorization` and the remaining query to the Harness unchanged. Use a stable Binding ID for template requests. See the [Agent HTTP/WS contract](../README.md#统一-httpws-访问).
+启用租户密钥鉴权时，Agent v2 管理和业务请求使用 `X-ADX-AUTH`。可信单租户部署可在 `adx-run-ingress` 和 Core API Server 上配置相同的 `unauthenticated_tenant`，此时管理、HTTP 和 WebSocket 请求均使用该租户，无需发送密钥。
 
-## Environment Variables for `adx-run-ingress`
+访问 `/agent/http` 和 `/agent/ws` 时，在 `Authorization` 中携带业务服务所需的凭据。入口处理平台密钥和路由参数后，将 `Authorization` 和其余查询参数原样传给业务服务。访问模板时使用稳定的绑定 ID。[HTTP 与 WebSocket 接口](../reference.md#统一-httpws-访问)
 
-`adx-run-ingress` loads the standard `data-plane-gateway` ingress environment configuration (`IngressConfig::from_env()`) plus:
+## `adx-run-ingress` 环境变量
 
-- `ADX_INGRESS_CONTROL_CONFIG`: Path to JSON control configuration (`coordinator_routes::ControlConfig`) for Coordinator route synchronization and API Server metadata/auth validation.
-- `ADX_AGENT_CONFIG`: Path to JSON `AgentConfig` pointing at one or more standalone `adx-activator` endpoints (or Redis discovery).
-- `ADX_SSH_CONFIG` *(optional)*: Path to JSON `SshConfig` to enable SSH terminal forwarding into Agent environments.
+`adx-run-ingress` 通过 `IngressConfig::from_env()` 加载共享数据面入口的环境变量，并读取以下配置文件：
 
-### Example `ADX_AGENT_CONFIG`
+| 环境变量 | 配置 |
+| --- | --- |
+| `ADX_INGRESS_CONTROL_CONFIG` | `coordinator_routes::ControlConfig` 的 JSON 文件路径，用于同步 Coordinator 路由以及从 API Server 查询元数据和校验凭据。 |
+| `ADX_AGENT_CONFIG` | `AgentConfig` 的 JSON 文件路径，指定一个或多个独立的 `adx-activator` 地址，或使用 Redis 发现。 |
+| `ADX_SSH_CONFIG` | 可选的 `SshConfig` JSON 文件路径，用于启用 Agent 环境的 SSH 终端转发。 |
+
+### `ADX_AGENT_CONFIG` 示例
 
 ```json
 {
@@ -35,9 +41,9 @@ With tenant key validation enabled, Agent v2 management and data requests use `X
 }
 ```
 
-`adx-activator` listens over private-network HTTP (`0.0.0.0:18091`). If TLS is required between `adx-run-ingress` and `adx-activator`, place a TLS reverse proxy in front of `adx-activator` and configure `"ca_path"` with `"allow_plaintext": false`.
+`adx-activator` 在私有网络上监听 HTTP（`0.0.0.0:18091`）。如果入口和 Activator 之间需要 TLS，可在 Activator 前配置 TLS 反向代理，并设置 `ca_path` 和 `allow_plaintext: false`。
 
-### Example `ADX_ACTIVATOR_CONFIG`
+### `ADX_ACTIVATOR_CONFIG` 示例
 
 ```json
 {
@@ -57,17 +63,17 @@ With tenant key validation enabled, Agent v2 management and data requests use `X
 }
 ```
 
-## Helm Deployment
+## Helm 部署
 
-Install the `adx-run` release in the same namespace as Core, using matching transport and tenant settings. [Core Helm quickstart](../../../docs/deployment/helm-quickstart.md) · [Agent quickstart](quickstart.md) · [Agent Chart reference](helm/README.md)
+在 Core 所在的命名空间安装 `adx-run`，两者的内部通信模式和租户配置须匹配。[Core 快速部署](../../../docs/deployment/helm-quickstart.md)、[adx-run 快速开始与案例](../quickstart.md)、[Helm 配置](helm/README.md)
 
-## Building the `adx-run` Recipe
+## 构建与打包
 
-The `adx-run` recipe maintains an independent Cargo workspace, Makefile, release packager, and E2E suite with zero dependency from the outer repository build:
+`adx-run` 有独立的 Cargo 工作区、Makefile、打包脚本和端到端测试，可单独构建和验证。以下命令从仓库根目录执行。
 
 ```bash
 make -C recipes/adx-run check JOBS=4
-# Or build a standalone release bundle in an isolated target directory:
+# 在独立输出目录打包发布产物
 CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 ```
 

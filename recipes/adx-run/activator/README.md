@@ -1,8 +1,8 @@
-# Activator
+# Activator 进程
 
-Activator 是无状态独立控制进程 `adx-activator`。多个副本连接相同 ADX Redis namespace，通过条件写提交唯一 AgentBinding 身份，并调用 API Server 的现有 Environment HTTP 管理接口。可通过 Redis 注册成员租约；启用别名目标态收敛后按 Rendezvous Hash 分工，无选主或逐 Binding 排他工作锁，不承担 Environment 健康恢复。
+`adx-activator` 是独立运行的无状态控制进程。多个副本连接同一个 Redis 命名空间，通过条件写提交唯一的 AgentBinding 身份，并调用 API Server 的 Environment HTTP 管理接口。副本可通过 Redis 注册成员租约，启用别名收敛后按 Rendezvous Hash 分工。运行环境的健康恢复由平台负责。
 
-Agent Gateway 通过 `ActivatorClient` 向独立 `adx-activator` 发起 HTTP 请求。公开认证与业务流量转发留在 Gateway；Activator 管理 Template/AgentBinding 状态。配置见[Agent 进程配置](../README.md#进程配置)。
+Agent 网关通过 `ActivatorClient` 向独立的 `adx-activator` 发起 HTTP 请求。网关负责公开入口的认证和业务流量转发，Activator 管理模板和绑定状态。[Agent 进程配置](../reference.md#进程配置)
 
 Agent 的 `CreateEnvironment`/`ExecutionSpec` 在本 crate 的 `environment_request` 转成通用 Environment 创建请求；`HttpEnvironment` 统一处理请求映射、操作 ID 和响应解释。API Server 负责将 Environment 请求转为 Platform EnvironmentSpec 并注入 runtime。创建预算取 `request_timeout_seconds`，默认 60 秒；HTTP 调用等待仍受请求剩余期限约束，提交后超时保留原 ID 并返回 OutcomeUnknown。
 
@@ -14,9 +14,9 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 
 可信单租户部署可以省略 `environment_api_key_envs`，并在 Run Ingress 和 Core API Server 上配置相同的 `unauthenticated_tenant`。Agent v2 请求使用该租户，无需发送 `X-ADX-AUTH`。Activator 和 Run Ingress 的服务间请求使用 `ADX_ACTIVATOR_SERVICE_TOKEN`。
 
-模板发布者通过 `auto_prepare_snapshot: true` 启动 Golden 制备。Activator 基于不可变模板版本构造匿名制备任务，通过原生 Environment HTTP 接口提交给 API Server 和 Coordinator。版本与入队使用同一事务，后台扫描持久任务并沿原 UUID 重试，取得 Platform 制品保护后回填对应版本。新 Environment 的 Golden 选择按版本和已提交的决议执行。部署需同步更新使用 Agent 模板类型的 Gateway 和 Activator。业务镜像须遵守模板声明的就绪契约，并在首次认证连接后绑定真实工作区。新制备的版本 3 契约不注入 `GOLDEN_PHASE`，且 `restore_env` 必须为空；版本 2 配方不用于新分配，已有 Binding 的固定决议仍保留原配方环境。升级前在途任务完成时仍先取得制品保护。使用版本 3 Golden 需发布新模板版本。模板发布者负责可进入种子和快照的环境配置，Activator 不按变量名或内容实施 Golden 专属过滤。
+模板发布者通过 `auto_prepare_snapshot: true` 启动 Golden Snapshot 制备。Activator 基于不可变模板版本构造匿名制备任务，通过原生 Environment HTTP 接口提交给 API Server 和 Coordinator。版本与入队使用同一事务，后台扫描持久任务并沿原 UUID 重试，取得 Platform 制品保护后回填对应版本。新 Environment 的 Golden Snapshot 选择按版本和已提交的决议执行。部署需同步更新使用 Agent 模板类型的 Gateway 和 Activator。业务镜像须遵守模板声明的就绪契约，并在首次认证连接后绑定真实工作区。新制备的版本 3 契约不注入 `GOLDEN_PHASE`，且 `restore_env` 必须为空；版本 2 的预热配置不用于新分配，已有 Binding 的固定决议仍保留原预热配置中的环境变量。升级前在途任务完成时仍先取得制品保护。使用契约版本 3 的 Golden Snapshot 需发布新模板版本。模板发布者负责可进入种子和快照的环境配置，Activator 不按变量名或内容实施 Golden Snapshot 专属过滤。
 
-模板版本的 `prefer_golden_snapshot_source: false` 仅在新建 Environment 使用 Golden 时生效。共用请求构造保留 `snapshotId`，并通过现有 `scheduleAffinities` 提交 `ADX_CHECKPOINT_STORAGE Exists` 软节点亲和；共享快照的合格节点获得相同加分，Coordinator 跳过默认源节点偏好。发布含 `false` 的模板之前，先更新所有读取 Agent 模板的 Gateway 和 Activator。
+模板版本的 `prefer_golden_snapshot_source: false` 仅在新建 Environment 使用 Golden Snapshot 时生效。共用请求构造保留 `snapshotId`，并通过现有 `scheduleAffinities` 提交 `ADX_CHECKPOINT_STORAGE Exists` 软节点亲和；共享快照的合格节点获得相同加分，Coordinator 跳过默认源节点偏好。发布含 `false` 的模板之前，先更新所有读取 Agent 模板的 Gateway 和 Activator。
 
 内部端点统一为 POST `/internal/adx/v1/`：
 
@@ -43,7 +43,7 @@ Activator 创建请求统一携带内置 `restartPolicy`：最多重启 3 次，
 
 发布文件使用 TemplateDraft，不含 version。不带发布幂等键时每次成功发布生成新数字版本（即使内容相同）。有 `Idempotency-Key` 时沿原键重放返回原版本；没有键的超时应查询权威记录。序列按 tenant/template 隔离，并与快照原子提交；旧数据必须先经运维转换，服务不会自动编号旧字符串版本。
 
-对私有 OCI 镜像，可在共用配置添加 `"image_registry_auth_file": "/registry/.dockerconfigjson"`，并为 Activator 只读挂载 Docker auth 文件。仅在发布时查询文件 `auths` 中匹配的 registry。凭据键可用仓库主机名和端口，也可带 HTTPS scheme 或 `/v1/`、`/v2/` 后缀。registry 和 Bearer 鉴权地址须同源且使用 HTTPS。查询成功时，镜像的 digest 引用作为模板版本记录的内部字段保存，公开模板继续显示原 tag。查询失败或未配置时，模板沿用原引用。自动 Golden 制备与恢复使用相同的有效镜像。解析成功时配方记录 `image_digest`，沿用 tag 时省略该字段。新 Binding 遇到与有效镜像不兼容的历史配方时使用冷启动，模板仍可查询。建议为生产 registry 配置认证文件，以固定可变 tag 在发布时指向的内容。Activator 创建 Env 时使用版本已保存的引用，历史模板缺少 digest 时也继续使用原引用。创建和恢复过程沿用运行时自己的镜像拉取与缓存机制。
+对私有 OCI 镜像，可在共用配置添加 `"image_registry_auth_file": "/registry/.dockerconfigjson"`，并为 Activator 只读挂载 Docker auth 文件。仅在发布时查询文件 `auths` 中匹配的 registry。凭据键可用仓库主机名和端口，也可带 HTTPS scheme 或 `/v1/`、`/v2/` 后缀。registry 和 Bearer 鉴权地址须同源且使用 HTTPS。查询成功时，镜像的 digest 引用作为模板版本记录的内部字段保存，公开模板继续显示原 tag。查询失败或未配置时，模板沿用原引用。自动制备和恢复 Golden Snapshot 使用相同的有效镜像。解析成功时预热配置记录 `image_digest`，沿用 tag 时省略该字段。新 Binding 遇到与有效镜像不兼容的历史预热配置时使用冷启动，模板仍可查询。建议为生产 registry 配置认证文件，以固定可变 tag 在发布时指向的内容。Activator 创建 Env 时使用版本已保存的引用，历史模板缺少 digest 时也继续使用原引用。创建和恢复过程沿用运行时自己的镜像拉取与缓存机制。
 
 启用镜像解析前先完成所有 Activator 副本的滚动升级。旧版 Activator 读取带内部字段的新模板会失败。
 
@@ -127,17 +127,13 @@ incarnation 在进程生命周期内保持稳定：初始化重试复用同一�
 
 ## 休眠实例的解析
 
-模板 lifecycle 的空闲窗口、pause retention/timeout/storage 映射到 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`；默认策略不额外写入请求字段。生命周期状态只作为 Platform 观察值，不持久化到 AgentBinding。暂停相关状态返回稳定 Target，ready 仍为 false；真正的鉴权业务流由 Gateway EnsureRunning 唤醒。该行为对热缓存、冷缓存及 bypass 一致，不增加 Agent 自己的恢复控制器。配置与边界见 [自动暂停与按需恢复](../README.md#自动暂停与按需恢复)。
+模板 `lifecycle` 的空闲窗口、暂停保留期、超时和存储设置映射到 `idleTimeoutSeconds`、`idleAction`、`pauseOptions`。默认策略不额外写入请求字段。生命周期状态只作为平台观察值，不持久化到 `AgentBinding`。暂停相关状态返回稳定的目标身份，`ready` 仍为 `false`。业务请求通过鉴权后，由网关发起 `EnsureRunning` 唤醒环境。缓存命中、缓存未命中和显式绕过缓存时均使用这一流程。[自动暂停与按需恢复](../reference.md#自动暂停与按需恢复)
 
 激活请求的 parameters 为原始 URL 表单字节，由共享激活流程仅在 Binding 缺失时解析。已有 Binding 完全忽略输入；并发创建复用成功落库的参数。Template.env 与 mounts.host_path 使用持久化参数渲染。参数当前明文存储，无独立 prepare 或模型专用 launch 配置。
 
-Volume 定义、固定 UID、Binding 关联及迟到激活补偿见 [Agent 受管卷](../README.md#受管卷)。创建连接断开在原请求期限内查询原身份并退避重试；不增加持久化创建等待队列。
+创建连接断开后，Activator 在原请求期限内查询原身份并退避重试。受管卷的定义、固定 UID、绑定关联和迟到激活补偿详见 [受管卷](../reference.md#受管卷)。
 
-Volume management retries preserve the saved Binding and original deadline.
-Explicit credential/request refusals, missing resources and returned identity
-conflicts fail immediately; transport ambiguity or a missing UID in an ensure
-success remains an unknown outcome. Volume IDs use 1–256 ASCII letters, digits,
-dots, underscores or hyphens, excluding the URL-normalized `.` and `..` segments.
+卷管理操作重试时沿用已保存的绑定和原请求期限。凭据或请求被明确拒绝、资源缺失、返回的身份冲突时立即失败。连接异常导致结果不明，或 `ensure` 返回成功但缺少 UID 时，结果仍视为未知。卷 ID 可以包含 1 至 256 个 ASCII 字母、数字、点、下划线或连字符，排除 URL 规范化使用的 `.` 和 `..`。
 
 ## 别名收敛配置
 
