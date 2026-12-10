@@ -648,18 +648,6 @@ async fn supervisor_recreation_reports_unknown_over_the_socket() {
     .await
     .unwrap();
     (&mut fixture.supervisor).await.unwrap().unwrap();
-    // UUID render directories can coexist across supervisor runs.
-    let old_directories = fs::read_dir(fixture.state())
-        .unwrap()
-        .filter_map(|entry| {
-            let path = entry.ok()?.path();
-            path.file_name()?
-                .to_str()?
-                .starts_with("config-")
-                .then_some(path)
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(old_directories.len(), 1);
     fs::remove_file(fixture.root.path().join("candidate.ready")).unwrap();
     fs::remove_file(fixture.root.path().join("old.ready")).unwrap();
     fixture.supervisor = tokio::spawn(supervisor::run_with_pod_uid(

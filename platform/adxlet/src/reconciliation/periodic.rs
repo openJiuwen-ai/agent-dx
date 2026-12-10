@@ -175,11 +175,15 @@ impl Adxlet {
         basis: ComparisonBasis,
         records: Vec<EnvironmentRecord>,
         snapshots: Vec<Snapshot>,
-        retained: Vec<adx_core::CheckpointArtifact>,
+        retained: controller::CheckpointReferences,
         wait: std::time::Duration,
     ) -> Result<ReconciliationOutcome> {
         let _recovery = self.recovery.lock().await;
-        let catalog = match Catalog::new(&self.node_id, records, snapshots, Some(retained)) {
+        let catalog = match Catalog::build(self.node_id.clone(), records, snapshots, move || {
+            Some(retained)
+        })
+        .await
+        {
             Ok(catalog) => catalog,
             Err(error) => {
                 self.authority_reconciling.store(true, Ordering::Release);

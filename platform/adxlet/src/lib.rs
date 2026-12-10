@@ -641,6 +641,7 @@ pub struct Adxlet {
     preserve_actions: Arc<tokio::sync::RwLock<()>>,
     authority_reconciling: Arc<std::sync::atomic::AtomicBool>,
     authority_initialized: Arc<std::sync::atomic::AtomicBool>,
+    inspection_references: Arc<Mutex<Arc<node_reconciliation::references::Published>>>,
     reporting_fenced: Arc<std::sync::atomic::AtomicBool>,
     /// Set once at startup when node pressure sampling is configured; the
     /// metrics gauge family exists exactly when this is set.
@@ -695,6 +696,7 @@ impl Adxlet {
             preserve_actions: Arc::default(),
             authority_reconciling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             authority_initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inspection_references: Arc::default(),
             reporting_fenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pressure_configured: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             coordinator_epoch: Arc::new(CoordinatorEpochFence::default()),

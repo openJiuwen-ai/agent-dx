@@ -532,3 +532,27 @@ fn driver_error(error: UblkError) -> io::Error {
         other => io::Error::other(other),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::sys;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn generated_zone_preserves_kernel_layout_and_serde_fields() {
+        assert_eq!(size_of::<sys::blk_zone>(), 64);
+        assert_eq!(offset_of!(sys::blk_zone, capacity), 32);
+        let mut zone = sys::blk_zone {
+            capacity: 4096,
+            ..Default::default()
+        };
+        assert_eq!(zone.reserved.len(), 24);
+        zone.reserved[23] = 0xa5;
+        let encoded = serde_json::to_value(zone).unwrap();
+        assert_eq!(encoded["capacity"], 4096);
+        assert_eq!(encoded["reserved"][23], 0xa5);
+        let decoded: sys::blk_zone = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.capacity, zone.capacity);
+        assert_eq!(decoded.reserved, zone.reserved);
+    }
+}

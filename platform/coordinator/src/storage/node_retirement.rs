@@ -96,7 +96,9 @@ impl Session {
             let mut counters = CounterUpdate::load(&self.store, field.clone()).await?;
             counters.prepare_retirement(&self.store).await?;
             let mut cmd = redis::cmd("EVAL");
-            cmd.arg(
+            cmd.arg(format!(
+                "{}{}",
+                business_summary::APPLY,
                 r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
                 if redis.call('HGET',KEYS[1],ARGV[2]) ~= ARGV[3] then return 0 end
@@ -105,11 +107,12 @@ impl Session {
                 local facts=cjson.decode(ARGV[8])
                 if (redis.call('HGET',KEYS[2],facts[1]) or '') ~= facts[2] then return 0 end
                 if (redis.call('HGET',KEYS[2],facts[4]) or '') ~= facts[5] then return 0 end
+                business_apply(KEYS[2],facts)
                 redis.call('HSET',KEYS[2],facts[4],facts[6]); redis.call('HDEL',KEYS[2],facts[1])
                 redis.call('HDEL',KEYS[1],ARGV[2],ARGV[4],'node-session:' .. ARGV[6])
                 redis.call('HSET',KEYS[1],'retired-node:' .. ARGV[6],ARGV[7]); return 1
-            "#,
-            )
+            "#
+            ))
             .arg(2)
             .arg(&self.store.key)
             .arg(format!("{}:business", self.store.key))

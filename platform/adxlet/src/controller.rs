@@ -3,7 +3,7 @@ use adx_core::{
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Event, LifecycleKind,
     Result,
 };
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -20,7 +20,7 @@ use submission::{RestoreKey, Submissions};
 mod workload_checkpoint;
 use super::checkpoint::{PauseRequest, ResumeRequest};
 
-pub(super) type CheckpointReferences = BTreeSet<(String, String)>;
+pub(super) type CheckpointReferences = im::OrdMap<(String, String), adx_core::CheckpointArtifact>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthorityComparison {
@@ -1375,14 +1375,14 @@ impl Controller {
         };
         if let Some(cp) = self.record.checkpoint.as_ref() {
             let key = (cp.artifact.storage.clone(), cp.artifact.location.clone());
-            if !references.contains(&key) {
+            if !references.contains_key(&key) {
                 checkpoint.store.release(&cp.artifact).await?;
                 self.record.checkpoint = None;
             }
         }
         while let Some(artifact) = self.obsolete_checkpoints.last() {
             let key = (artifact.storage.clone(), artifact.location.clone());
-            if !references.contains(&key) {
+            if !references.contains_key(&key) {
                 checkpoint.store.release(artifact).await?;
             }
             self.obsolete_checkpoints.pop();

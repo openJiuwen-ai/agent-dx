@@ -35,19 +35,6 @@ impl<T> PublishedMap<T> {
         drop(retired);
     }
 
-    pub(crate) fn insert_if_absent(&self, id: String, value: T) {
-        let mut entries = self
-            .entries
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(id) {
-            entry.insert(Arc::new(value));
-            #[cfg(test)]
-            self.changes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
     pub(crate) fn remove(&self, id: &str) {
         let retired = self
             .entries
@@ -75,13 +62,6 @@ impl<T> PublishedMap<T> {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.entries
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
     }
 
     pub(crate) fn snapshot(&self) -> Vec<(String, Arc<T>)> {
@@ -163,11 +143,20 @@ mod tests {
             "priority": 0, "resources": {"cpu_millis": 1, "memory_bytes": 1, "disk_bytes": 0}
         }))
         .unwrap();
-        scheduler.submit(spec).unwrap();
+        scheduler.submit(spec.clone()).unwrap();
         let times = published.pending_times();
         assert_eq!(times.len(), 1);
         assert_eq!(times[0].0, "queued");
         assert!(times[0].1 > 0);
+        assert_eq!(published.pending_summary().0, 1);
+        scheduler.submit_recovery(spec).unwrap();
+        assert_eq!(
+            published.pending_summary().0,
+            0,
+            "recovery is not a first creation"
+        );
+        assert_eq!(published.pending_times().len(), 1);
+
         let assignment = scheduler.schedule(0).unwrap().unwrap();
         assert!(published.pending_times().is_empty());
         let text = published
@@ -222,5 +211,135 @@ mod tests {
         assert!(values
             .iter()
             .any(|(id, time)| id == "new-queued" && **time == 10_000));
+    }
+}
+
+/// Queue membership and oldest time update together, independently of scrapers.
+#[derive(Default)]
+pub(crate) struct PublishedQueue {
+    entries: RwLock<QueueEntries>,
+    #[cfg(test)]
+    changes: std::sync::atomic::AtomicUsize,
+}
+#[derive(Default)]
+struct QueueEntries {
+    ids: BTreeMap<String, (u64, bool)>,
+    times: std::collections::BTreeSet<(u64, String)>,
+    unknown: usize,
+}
+impl PublishedQueue {
+    #[cfg(test)]
+    pub(crate) fn insert(&self, id: String, time: u64) {
+        self.insert_kind(id, time, false);
+    }
+    pub(crate) fn insert_kind(&self, id: String, time: u64, recovery: bool) {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((old, false)) = entries.ids.insert(id.clone(), (time, recovery)) {
+            entries.times.remove(&(old, id.clone()));
+            entries.unknown -= usize::from(old == 0);
+        }
+        if !recovery {
+            entries.unknown += usize::from(time == 0);
+            entries.times.insert((time, id));
+        }
+        #[cfg(test)]
+        self.changes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn insert_if_absent(&self, id: String, time: u64, recovery: bool) {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !entries.ids.contains_key(&id) {
+            entries.ids.insert(id.clone(), (time, recovery));
+            if !recovery {
+                entries.times.insert((time, id));
+                entries.unknown += usize::from(time == 0);
+            }
+            #[cfg(test)]
+            self.changes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn remove(&self, id: &str) {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((time, recovery)) = entries.ids.remove(id) {
+            if !recovery {
+                entries.times.remove(&(time, id.into()));
+                entries.unknown -= usize::from(time == 0);
+            }
+            #[cfg(test)]
+            self.changes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn summary(&self) -> (usize, Option<u64>, Option<u64>, usize) {
+        let entries = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            entries.times.len(),
+            entries.times.first().map(|v| v.0),
+            entries.times.last().map(|v| v.0),
+            entries.unknown,
+        )
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ids
+            .len()
+    }
+    pub(crate) fn mark_recovery(&self, id: &str) {
+        let mut entries = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((time, false)) = entries.ids.get(id).copied() {
+            entries.ids.insert(id.into(), (time, true));
+            entries.times.remove(&(time, id.into()));
+            entries.unknown -= usize::from(time == 0);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn snapshot(&self) -> Vec<(String, Arc<u64>)> {
+        self.entries
+            .read()
+            .unwrap()
+            .ids
+            .iter()
+            .map(|(id, (time, _))| (id.clone(), Arc::new(*time)))
+            .collect()
+    }
+    #[cfg(test)]
+    pub(crate) fn changes(&self) -> usize {
+        self.changes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod queue_summary_tests {
+    use super::*;
+    #[test]
+    fn queue_summary_preserves_unknown_count_and_duplicate_time() {
+        let queue = PublishedQueue::default();
+        queue.insert("a".into(), 0);
+        queue.insert("b".into(), 0);
+        assert_eq!(queue.summary(), (2, Some(0), Some(0), 2));
+        queue.insert("a".into(), 30);
+        queue.insert_if_absent("a".into(), 10, false);
+        assert_eq!(queue.summary(), (2, Some(0), Some(30), 1));
+        queue.remove("b");
+        assert_eq!(queue.summary(), (1, Some(30), Some(30), 0));
     }
 }

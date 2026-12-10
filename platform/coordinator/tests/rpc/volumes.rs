@@ -329,14 +329,18 @@ async fn inspection_reports_latest_authorized_volume_execution() {
         channel(address, "node").await,
     );
     client.register_node(report).await.unwrap();
-    let inspected = client
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "boot".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let inspected = receive_inspection(
+        client
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert_eq!(inspected.records.len(), 1);
     assert_eq!(
         inspected.records[0].runtime.as_ref().unwrap().id,
@@ -656,10 +660,14 @@ async fn drained_coordinator_still_grants_volume_authorization_for_an_admitted_c
         channel(address, "node").await,
     );
     node.register_node(report).await.unwrap();
-    node.inspect_node(pb::InspectNodeRequest {
-        node_id: "node".into(),
-        session_id: "boot".into(),
-    })
+    receive_inspection(
+        node.inspect_node(pb::InspectNodeRequest {
+            node_id: "node".into(),
+            session_id: "boot".into(),
+            ..Default::default()
+        })
+        .await,
+    )
     .await
     .unwrap();
     // SIGTERM lands between the create's allocation and the node's volume

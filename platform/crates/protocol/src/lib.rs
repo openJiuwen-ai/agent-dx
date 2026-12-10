@@ -4,6 +4,7 @@ mod checkpoint_cleanup;
 pub mod directory;
 mod envd;
 mod environment_control;
+pub mod inspection;
 pub use admission::{scheduling_deadline, scheduling_failure};
 mod runtime_profile;
 mod snapshots;

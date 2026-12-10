@@ -49,7 +49,7 @@ async fn orphan_scan_does_not_retire_a_generation_waiting_for_its_controller() {
                 basis,
                 vec![record.clone()],
                 vec![],
-                vec![],
+                Default::default(),
                 std::time::Duration::from_secs(1),
             )
             .await
@@ -199,7 +199,7 @@ async fn periodic_comparison_keeps_a_published_pause_without_recommitting() {
                 basis,
                 vec![published.clone()],
                 vec![],
-                vec![],
+                Default::default(),
                 std::time::Duration::from_secs(1),
             )
             .await

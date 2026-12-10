@@ -1,0 +1,310 @@
+use super::references::*;
+use adx_core::CheckpointArtifact;
+
+fn artifact(id: usize) -> CheckpointArtifact {
+    CheckpointArtifact {
+        storage: "shared".into(),
+        scope: String::new(),
+        location: format!("point-{id}"),
+        size_bytes: 1,
+    }
+}
+
+#[test]
+fn hundred_thousand_references_reuse_versions_and_apply_bounded_changes() {
+    let mut index = References::default();
+    index.replace([], (0..100_000).map(artifact));
+    let first = index.view();
+    assert_eq!(first.artifacts.len(), 100_000);
+    assert!(std::sync::Arc::ptr_eq(&first, &index.view()));
+    index.replace([artifact(0)], [artifact(100_000)]);
+    let delta = index.changes_since(first.version).unwrap();
+    assert_eq!(delta.len(), 2);
+    assert_eq!(
+        first.artifacts.len(),
+        100_000,
+        "fixed view changed during sync"
+    );
+    assert!(first.artifacts.contains_key(&identity(&artifact(0))));
+}
+
+#[test]
+fn cross_node_and_hold_references_never_produce_a_false_zero() {
+    let mut index = References::default();
+    let a = artifact(1);
+    index.replace([], [a.clone()]); // environment on node A
+    let version = index.view().version;
+    index.replace([], [a.clone()]); // environment on node B or execution hold
+    assert_eq!(
+        index.view().version,
+        version,
+        "reference multiplicity does not change the wire view"
+    );
+    index.replace([a.clone()], []);
+    assert!(index.referenced(&a));
+    index.replace([a.clone()], []);
+    assert!(!index.referenced(&a));
+}
+
+#[test]
+fn reference_metadata_follows_the_remaining_live_owners() {
+    let mut index = References::default();
+    let mut small = artifact(1);
+    small.size_bytes = 10;
+    small.scope = "remaining".into();
+    let mut large = small.clone();
+    large.size_bytes = 20;
+    large.scope = "departing".into();
+    index.replace([], [small.clone(), large.clone(), large.clone()]);
+    let initial = index.view();
+    index.replace([large.clone()], []);
+    assert!(std::sync::Arc::ptr_eq(&initial, &index.view()));
+    index.replace([large], []);
+    let current = index.view();
+    assert_eq!(current.artifacts[&identity(&small)].as_ref(), &small);
+    assert_eq!(index.count(&small), 1);
+    assert_eq!(
+        index.changes_since(initial.version).unwrap(),
+        vec![identity(&small)]
+    );
+    assert_eq!(
+        initial.artifacts[&identity(&small)].size_bytes,
+        20,
+        "captured view changed"
+    );
+}
+
+#[test]
+fn reference_metadata_does_not_keep_a_retired_scope_at_the_same_size() {
+    let mut index = References::default();
+    let mut a = artifact(1);
+    a.scope = "a".into();
+    let mut b = a.clone();
+    b.scope = "b".into();
+    index.replace([], [a.clone(), b.clone()]);
+    let chosen = index.view().artifacts[&identity(&a)].as_ref().clone();
+    let remaining = if chosen.scope == "a" { b } else { a };
+    index.replace([chosen], []);
+    assert_eq!(
+        index.view().artifacts[&identity(&remaining)].as_ref(),
+        &remaining
+    );
+}
+
+#[test]
+fn local_references_protect_deletion_without_entering_the_global_wire_view() {
+    let mut index = References::default();
+    let mut local = artifact(1);
+    local.storage = "local".into();
+    let before = index.view();
+    index.replace([], [local.clone()]);
+    assert_eq!(index.count(&local), 1);
+    assert!(std::sync::Arc::ptr_eq(&before, &index.view()));
+    assert!(!index.view().artifacts.contains_key(&identity(&local)));
+    index.replace([local.clone()], []);
+    assert_eq!(index.count(&local), 0);
+}
+
+#[test]
+fn duplicate_committed_snapshot_and_hold_events_keep_counts_balanced() {
+    use super::*;
+    let spec = serde_json::from_value(serde_json::json!({
+        "id":"source", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
+        "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+    }))
+    .unwrap();
+    let mut inventory = InspectionInventory::default();
+    let mut snapshot = Snapshot::new(
+        "snapshot".into(),
+        vec![],
+        spec,
+        "node".into(),
+        "source-1".into(),
+        artifact(1),
+    )
+    .unwrap();
+    drop(inventory.put_snapshot(snapshot.clone()));
+    drop(inventory.put_snapshot(snapshot.clone()));
+    assert_eq!(inventory.references.count(&artifact(1)), 1);
+    snapshot.state = adx_core::snapshots::SnapshotState::Deleted;
+    snapshot.revision += 1;
+    drop(inventory.put_snapshot(snapshot.clone()));
+    drop(inventory.put_snapshot(snapshot));
+    assert_eq!(inventory.references.count(&artifact(1)), 0);
+    let hold = artifacts::ExecutionHold {
+        assignment: Assignment {
+            node_id: "node".into(),
+            environment_id: "source".into(),
+            generation: 1,
+            shard_id: 0,
+            devices: vec![],
+        },
+        artifacts: vec![artifact(1), artifact(1)],
+    };
+    drop(inventory.put_hold("hold".into(), hold.clone()));
+    drop(inventory.put_hold("hold".into(), hold));
+    assert_eq!(inventory.references.count(&artifact(1)), 2);
+    drop(inventory.release_holds("node"));
+    drop(inventory.release_holds("node"));
+    assert_eq!(inventory.references.count(&artifact(1)), 0);
+}
+
+#[test]
+fn history_gap_requires_full_sync_and_aliases_keep_existing_identity() {
+    let mut index = References::default();
+    let a = artifact(1);
+    let mut alias = a.clone();
+    alias.scope = "configured-scope".into();
+    index.replace([], [a.clone(), alias.clone()]);
+    assert_eq!(index.view().artifacts.len(), 1);
+    index.replace([a], []);
+    assert!(index.referenced(&alias));
+    let before = index.view().version;
+    for id in 0..5000 {
+        index.replace([], [artifact(id + 10)]);
+    }
+    assert!(index.changes_since(before).is_none());
+}
+
+#[test]
+fn hundred_thousand_snapshots_and_holds_read_only_the_source_node() {
+    use super::*;
+    let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+        "id":"source", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
+        "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+    }))
+    .unwrap();
+    let mut inventory = InspectionInventory::default();
+    for id in 0..100_000 {
+        let snapshot = Snapshot::new(
+            format!("snapshot-{id}"),
+            vec![],
+            spec.clone(),
+            format!("node-{}", id % 1000),
+            "source-1".into(),
+            artifact(id),
+        )
+        .unwrap();
+        drop(inventory.put_snapshot(snapshot));
+        drop(inventory.put_hold(
+            format!("hold-{id}"),
+            artifacts::ExecutionHold {
+                assignment: Assignment {
+                    node_id: format!("node-{}", id % 1000),
+                    environment_id: format!("source-{id}"),
+                    generation: 1,
+                    shard_id: 0,
+                    devices: vec![],
+                },
+                artifacts: vec![artifact(id)],
+            },
+        ));
+    }
+    let before = inventory.references.view();
+    let baseline_start = std::time::Instant::now();
+    let baseline_snapshots: Vec<_> = inventory
+        .snapshots
+        .values()
+        .filter(|s| s.source_node_id == "node-0")
+        .map(|s| s.as_ref().clone())
+        .collect();
+    let baseline_holds: Vec<_> = inventory
+        .holds
+        .values()
+        .map(|h| h.as_ref().clone())
+        .collect();
+    let baseline_us = baseline_start.elapsed().as_micros();
+    let baseline_hold_bytes: usize = baseline_holds
+        .iter()
+        .map(|h| {
+            std::mem::size_of_val(h)
+                + h.assignment.node_id.capacity()
+                + h.assignment.environment_id.capacity()
+                + h.artifacts
+                    .iter()
+                    .map(|a| {
+                        std::mem::size_of_val(a)
+                            + a.storage.capacity()
+                            + a.scope.capacity()
+                            + a.location.capacity()
+                    })
+                    .sum::<usize>()
+        })
+        .sum();
+    assert_eq!(baseline_snapshots.len(), 100);
+    assert_eq!(baseline_holds.len(), 100_000);
+    let index_payload_bytes: usize = before
+        .artifacts
+        .iter()
+        .map(|((storage, location), a)| {
+            std::mem::size_of_val(a.as_ref())
+                + std::mem::size_of::<Identity>()
+                + storage.capacity()
+                + location.capacity()
+                + a.storage.capacity()
+                + a.scope.capacity()
+                + a.location.capacity()
+        })
+        .sum();
+    eprintln!("same-fixture old algorithm: snapshot_visits=100000 hold_copies=100000 elapsed_us={baseline_us} hold_clone_logical_bytes={baseline_hold_bytes}; reference_wire_index_logical_bytes={index_payload_bytes} (excludes tree/allocator overhead and count/source indexes)");
+    drop((baseline_snapshots, baseline_holds));
+    let start = std::time::Instant::now();
+    let snapshots = inventory.node_snapshots("node-0");
+    let elapsed = start.elapsed();
+    assert_eq!(snapshots.len(), 100);
+    assert!(snapshots
+        .iter()
+        .all(|s| std::sync::Arc::ptr_eq(s, &inventory.snapshots[&s.id])));
+    assert!(std::sync::Arc::ptr_eq(
+        &before,
+        &inventory.references.view()
+    ));
+    assert_eq!(before.artifacts.len(), 100_000);
+    let own_version = inventory.source_versions["node-0"];
+    let mut unrelated = inventory.snapshots["snapshot-1"].as_ref().clone();
+    unrelated.revision += 1;
+    drop(inventory.put_snapshot(unrelated));
+    assert_eq!(inventory.source_versions["node-0"], own_version);
+    assert!(
+        std::sync::Arc::ptr_eq(&before, &inventory.references.view()),
+        "Snapshot metadata does not change shared artifact identity"
+    );
+    eprintln!("snapshot/hold scale: snapshots=100000 holds=100000 nodes=1000 returned=100 snapshot_payload_copies=0 hold_copies=0 query_us={} references={}", elapsed.as_micros(), before.artifacts.len());
+    let retired = inventory.release_holds("node-0");
+    assert_eq!(retired.len(), 100);
+    assert_eq!(inventory.holds.len(), 99_900);
+    assert_eq!(
+        inventory.references.view().version,
+        before.version,
+        "snapshots still retain every held artifact"
+    );
+    for snapshot in snapshots {
+        let mut deleted = snapshot.as_ref().clone();
+        deleted.state = adx_core::snapshots::SnapshotState::Deleted;
+        deleted.revision += 1;
+        drop(inventory.put_snapshot(deleted));
+    }
+    assert_eq!(inventory.references.view().artifacts.len(), 99_900);
+}
+
+#[tokio::test]
+async fn independent_writes_and_reads_do_not_wait_for_a_slow_snapshot_transaction() {
+    use super::*;
+    let cache = InspectionCache::default();
+    cache
+        .publish(InspectionInventory::default(), 0, cache.invalidate())
+        .await
+        .unwrap();
+    let mut slow = cache.begin("snapshot:slow".into()).await;
+    slow.begin_write();
+    let other = cache.begin("snapshot:other".into()).await;
+    other.finish(true, |_| {}).await;
+    assert!(cache.read(|_| Ok(())).await.is_ok());
+    assert!(cache.is_ready());
+    drop(slow); // cancelled after an ambiguous durable write
+    assert!(!cache.is_ready());
+    assert!(
+        cache.read(|_| Ok(())).await.is_err(),
+        "unknown is never zero references"
+    );
+}

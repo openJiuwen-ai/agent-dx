@@ -1,5 +1,7 @@
 //! Upgrade management through real HTTP, Redis, and source-node gRPC boundaries.
 mod common;
+#[path = "common/inspection.rs"]
+mod inspection;
 use adx_coordinator::{rpc::CoordinatorRpc, storage::Session, Placement};
 use adx_core::{Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Resources};
 use adx_protocol::{
@@ -317,13 +319,17 @@ async fn register(rpc: &CoordinatorRpc, id: &str, address: SocketAddr) {
     rpc.register_node(node_request(id, value.clone()))
         .await
         .unwrap();
-    rpc.inspect_node(node_request(
-        id,
-        pb::InspectNodeRequest {
-            node_id: id.into(),
-            session_id: "boot".into(),
-        },
-    ))
+    inspection::inspect(
+        rpc.inspect_node(node_request(
+            id,
+            pb::InspectNodeRequest {
+                node_id: id.into(),
+                session_id: "boot".into(),
+                ..Default::default()
+            },
+        ))
+        .await,
+    )
     .await
     .unwrap();
     value.heartbeat_sequence = 2;

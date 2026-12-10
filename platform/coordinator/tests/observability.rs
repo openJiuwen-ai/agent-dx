@@ -75,7 +75,10 @@ async fn coordinator(store: &RedisStore) -> CoordinatorRpc {
         adx_protocol::auth::Peers::new(
             std::iter::empty::<(Vec<u8>, adx_protocol::auth::Principal)>(),
         ),
-        tonic::transport::ClientTlsConfig::new(),
+        adx_transport::rpc::RpcClient::tls(
+            tonic::transport::ClientTlsConfig::new(),
+            adx_protocol::auth::Principal::Node("node".into()),
+        ),
         Duration::from_secs(2),
     )
     .await

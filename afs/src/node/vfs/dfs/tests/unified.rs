@@ -71,8 +71,7 @@ async fn unified_reply(
         .read_reply_async(
             context(),
             handle,
-            offset,
-            size,
+            ReadRequest::new(offset, size),
             Instant::now() + Duration::from_secs(3),
             Arc::new(()),
         )?

@@ -19,6 +19,7 @@ fn retirement_bucket(field: &str) -> String {
 const COMPACT_PENDING_RETIREMENT: &str = r#"
 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
 local groups = cjson.decode(ARGV[2])
+local audit = business_audit(KEYS[2])
 for _,group in ipairs(groups) do
   local matches = (redis.call('HGET',KEYS[2],group[1]) or '') == group[2]
   if matches then
@@ -31,7 +32,12 @@ for _,group in ipairs(groups) do
   end
   if matches then
     redis.call('HSET',KEYS[2],group[1],group[3])
-    for _,source in ipairs(group[4]) do redis.call('HDEL',KEYS[2],source[1]) end
+    business_record(audit,group[1],group[3])
+    for _,source in ipairs(group[4]) do
+      redis.call('HDEL',KEYS[2],source[1]); redis.call('HDEL',KEYS[2]..':pending',source[1])
+      business_record(audit,source[1],nil)
+    end
+    redis.call('HINCRBY',KEYS[2]..':summary','revision',1)
   end
 end
 return 1
@@ -409,10 +415,8 @@ impl Session {
     pub async fn compact_pending_retirement(&self, cursor: u64) -> Result<(u64, usize)> {
         let business = format!("{}:business", self.store.key);
         let mut scan = redis::cmd("HSCAN");
-        scan.arg(&business)
+        scan.arg(format!("{business}:pending"))
             .arg(cursor)
-            .arg("MATCH")
-            .arg(format!("{PENDING_RETIREMENT_PREFIX}*"))
             .arg("COUNT")
             .arg(RETIREMENT_SCAN_COUNT);
         let (next, entries): (u64, Vec<(String, String)>) = self.store.query(scan).await?;
@@ -449,7 +453,11 @@ impl Session {
             }
             let mut compact = redis::cmd("EVAL");
             compact
-                .arg(COMPACT_PENDING_RETIREMENT)
+                .arg(format!(
+                    "{}{}",
+                    business_summary::APPLY,
+                    COMPACT_PENDING_RETIREMENT
+                ))
                 .arg(2)
                 .arg(&self.store.key)
                 .arg(&business)
@@ -508,7 +516,9 @@ impl Session {
             counters.prepare_retirement(&self.store).await?;
             let mut command = redis::cmd("EVAL");
             command
-                .arg(
+                .arg(format!(
+                    "{}{}",
+                    business_summary::APPLY,
                     r#"
                     if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 3 end
                     local facts = cjson.decode(ARGV[2])
@@ -516,9 +526,12 @@ impl Session {
                     if (redis.call('HGET',KEYS[2],facts[1]) or '') ~= facts[2] then return 0 end
                     if (redis.call('HGET',KEYS[2],facts[4]) or '') ~= facts[5] then return 0 end
                     redis.call('HSET',KEYS[2],facts[4],facts[6])
-                    redis.call('HDEL',KEYS[2],facts[1]); return 1
-                    "#,
-                )
+                    redis.call('HDEL',KEYS[2],facts[1])
+                    local audit=business_audit(KEYS[2])
+                    business_record(audit,facts[1],nil); business_record(audit,facts[4],facts[6])
+                    redis.call('HINCRBY',KEYS[2]..':summary','revision',1); return 1
+                    "#
+                ))
                 .arg(2)
                 .arg(&self.store.key)
                 .arg(format!("{}:business", self.store.key))
@@ -537,40 +550,10 @@ impl Session {
         }
         Ok(true)
     }
-
-    pub async fn business_counters(&self) -> Result<BusinessCounters> {
-        let [encoded] = self.store.fields([HEADER.into()]).await?;
-        let mut header = self.header(&encoded)?;
-        let mut total = header.observability.clone();
-        let mut command = redis::cmd("HVALS");
-        command.arg(format!("{}:business", self.store.key));
-        for value in self.store.query::<Vec<String>>(command).await? {
-            total.add(&decode::<BusinessCounters>(&value)?)?;
-        }
-        if total.started_at_unix_millis == 0 {
-            // Coverage begins now, after a complete valid read, without backfilling history.
-            // Preserve the header's base counts; the aggregated total must not be persisted.
-            header.observability.started_at_unix_millis = now_millis()?;
-            header.advance().map_err(|_| {
-                Error::Unavailable("business history coverage revision exhausted".into())
-            })?;
-            if !self
-                .store
-                .cas(encoded.as_deref().ok_or(Error::Conflict)?, &header, None)
-                .await?
-            {
-                return Err(Error::Unavailable(
-                    "concurrent business history coverage initialization; retry later".into(),
-                ));
-            }
-            total.started_at_unix_millis = header.observability.started_at_unix_millis;
-        }
-        Ok(total)
-    }
 }
 
 impl BusinessCounters {
-    fn add(&mut self, other: &Self) -> Result<()> {
+    pub(super) fn add(&mut self, other: &Self) -> Result<()> {
         for (a, b) in self.creations.iter_mut().zip(other.creations) {
             *a = a.checked_add(b).ok_or(Error::Conflict)?;
         }
@@ -596,6 +579,7 @@ pub(super) struct CounterUpdate {
     pub field: String,
     pub old: Option<String>,
     pub value: BusinessCounters,
+    original: BusinessCounters,
     retired: Option<RetiredCounters>,
 }
 struct RetiredCounters {
@@ -611,10 +595,11 @@ impl CounterUpdate {
         Self::new(field, old)
     }
     pub fn new(field: String, old: Option<String>) -> Result<Self> {
-        let value = old.as_deref().map(decode).transpose()?.unwrap_or_default();
+        let value: BusinessCounters = old.as_deref().map(decode).transpose()?.unwrap_or_default();
         Ok(Self {
             field,
             old,
+            original: value.clone(),
             value,
             retired: None,
         })
@@ -647,6 +632,19 @@ impl CounterUpdate {
             ),
             None => ("", "", String::new()),
         };
+        let deltas: Vec<_> = self
+            .value
+            .scalars()
+            .zip(self.original.scalars())
+            .enumerate()
+            .map(|(i, (new, old))| {
+                let delta = new.checked_sub(old).ok_or(Error::Conflict)?;
+                Ok((delta != 0).then(|| (i.to_string(), delta.to_string())))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         encode(&(
             &self.field,
             self.old.as_deref().unwrap_or(""),
@@ -654,6 +652,7 @@ impl CounterUpdate {
             retired_field,
             retired_old,
             retired_value,
+            deltas,
         ))
     }
 }

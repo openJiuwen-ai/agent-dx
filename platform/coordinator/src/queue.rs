@@ -9,6 +9,7 @@ use std::{
 pub(crate) struct Entry {
     pub sequence: u64,
     pub enqueue_time_millis: u64,
+    pub recovery: bool,
     pub spec: EnvironmentSpec,
 }
 impl Entry {
@@ -16,6 +17,7 @@ impl Entry {
         Self {
             sequence,
             enqueue_time_millis: unix_millis(),
+            recovery: false,
             spec,
         }
     }
@@ -138,6 +140,19 @@ impl TenantQueue {
     }
     pub fn pop(&mut self) -> Option<EnvironmentSpec> {
         self.pop_entry().map(|e| e.spec)
+    }
+    pub(crate) fn mark_recovery(&mut self, id: &str) {
+        if let Some(locations) = self.locations.get(id) {
+            for (tenant, key) in locations {
+                if let Some(entry) = self
+                    .queues
+                    .get_mut(tenant)
+                    .and_then(|queue| queue.get_mut(key))
+                {
+                    entry.recovery = true;
+                }
+            }
+        }
     }
     pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.queues.values().flat_map(BTreeMap::values)

@@ -16,7 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -518,6 +518,7 @@ pub(crate) async fn run_with_pod_uid(
 ) -> Result<()> {
     deployment.validate()?;
     let guard = acquire_lock(&deployment.state_dir)?;
+    crate::config_cleanup::reclaim(&deployment.state_dir);
     let instance = uuid::Uuid::new_v4().to_string();
     let store = crate::artifacts::Store::new(&deployment.state_dir).with_lock(guard.file.clone());
     let mut upgrade = upgrade_adxlet::Engine::new(
@@ -531,11 +532,12 @@ pub(crate) async fn run_with_pod_uid(
     fs::create_dir_all(&logs)?;
     let listener = UnixListener::bind(&guard.socket)?;
     fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
-    let process_specs = deployment.render(
-        &deployment
-            .state_dir
-            .join(format!("config-{}", uuid::Uuid::new_v4())),
-    )?;
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let config_directory = deployment.state_dir.join(format!(
+        "config-{timestamp}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let process_specs = deployment.render(&config_directory)?;
     let process_specs = {
         let path = deployment.artifacts_file.clone();
         let store = store.clone();
@@ -678,6 +680,7 @@ pub(crate) async fn run_with_pod_uid(
                         .await
                         {
                             Ok(()) => {
+                                crate::config_cleanup::remove(&config_directory);
                                 let service_status = stopped_status(&children)
                                     .get("services")
                                     .cloned()
@@ -717,6 +720,7 @@ pub(crate) async fn run_with_pod_uid(
                 {
                     Ok(()) => {
                         store.wait_idle().await;
+                        crate::config_cleanup::remove(&config_directory);
                         return Ok(());
                     },
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
@@ -732,6 +736,7 @@ pub(crate) async fn run_with_pod_uid(
                 {
                     Ok(()) => {
                         store.wait_idle().await;
+                        crate::config_cleanup::remove(&config_directory);
                         return Ok(());
                     },
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),

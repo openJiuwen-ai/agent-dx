@@ -195,7 +195,7 @@ impl Session {
             let mut command = redis::cmd("EVAL");
             command
                 .arg(
-                    r#"
+                    format!("{}{}", business_summary::APPLY, r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
                 local tail=tonumber(ARGV[5])
                 if ARGV[6] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[6] then return 0 end
@@ -204,6 +204,7 @@ impl Session {
                 local facts=cjson.decode(ARGV[3])
                 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
                 if (redis.call('HGET',KEYS[3],facts[4]) or '') ~= facts[5] then return 0 end
+                business_apply(KEYS[3],facts)
                 redis.call('HSET',KEYS[3],facts[4],facts[6])
                 redis.call('HDEL',KEYS[3],facts[1])
                 local count=tonumber(ARGV[4]); for i=8,7+count*2,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
@@ -217,7 +218,7 @@ impl Session {
                 end
                 if ARGV[6] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[7]) end
                 redis.call('HDEL',KEYS[1],ARGV[cursor]); return 1
-            "#,
+            "#),
                 )
                 .arg(4)
                 .arg(&self.store.key)
@@ -263,29 +264,32 @@ impl Session {
             }
             command.arg(format!("node-session:{id}"));
             let write = self.store.publication_write(self.epoch, fields).await;
-            let mut inventory = self.inspection.lock().await;
-            let mut committed = inventory.take();
+            let mut inventory_write = self.inspection.begin(format!("holds:{id}")).await;
+            inventory_write.begin_write();
             let applied = match self.store.query::<u8>(command).await {
                 Ok(applied) => applied,
                 Err(error) => {
-                    *inventory = None;
                     return Err(error);
                 }
             };
-            write.finish_with_fields(
-                applied == 1,
-                values,
-                catalog
-                    .iter()
-                    .flat_map(volumes::Catalog::change_fields)
-                    .collect(),
-            );
             if applied == 1 {
-                if let Some(inventory) = committed.as_mut() {
-                    inventory.holds.extend(cached_holds);
-                }
-                *inventory = committed;
+                inventory_write
+                    .finish(true, |inventory| {
+                        cached_holds
+                            .into_iter()
+                            .filter_map(|(id, hold)| inventory.put_hold(id, hold))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
 
+                write.finish_with_fields(
+                    applied == 1,
+                    values,
+                    catalog
+                        .iter()
+                        .flat_map(volumes::Catalog::change_fields)
+                        .collect(),
+                );
                 saved.revision = self
                     .store
                     .connection
@@ -303,7 +307,8 @@ impl Session {
                 }
                 return Ok(saved);
             }
-            *inventory = committed;
+            write.finish_with_fields(false, values, vec![]);
+            inventory_write.finish(false, |_| {}).await;
         }
         Err(Error::Unavailable(
             "concurrent node invalidation; retry request".into(),

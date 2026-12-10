@@ -418,13 +418,17 @@ mod tests {
         ))
         .await
         .unwrap();
-        rpc.inspect_node(node_request(
-            "node",
-            pb::InspectNodeRequest {
-                node_id: "node".into(),
-                session_id: "old".into(),
-            },
-        ))
+        inspection::inspect(
+            rpc.inspect_node(node_request(
+                "node",
+                pb::InspectNodeRequest {
+                    node_id: "node".into(),
+                    session_id: "old".into(),
+                    ..Default::default()
+                },
+            ))
+            .await,
+        )
         .await
         .unwrap();
         rpc.register_node(node_request(
@@ -576,13 +580,17 @@ mod tests {
         assert_eq!(replayed_prepare["accepting_allocations"], false);
 
         // Finish reconciling (InspectNode + RegisterNode reconciling=false) and release maintenance.
-        rpc.inspect_node(node_request(
-            "node",
-            pb::InspectNodeRequest {
-                node_id: "node".into(),
-                session_id: "new".into(),
-            },
-        ))
+        inspection::inspect(
+            rpc.inspect_node(node_request(
+                "node",
+                pb::InspectNodeRequest {
+                    node_id: "node".into(),
+                    session_id: "new".into(),
+                    ..Default::default()
+                },
+            ))
+            .await,
+        )
         .await
         .unwrap();
         rpc.register_node(node_request(

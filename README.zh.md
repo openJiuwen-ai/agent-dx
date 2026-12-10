@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">English</a> | <strong>中文</strong></p>
 
-Agent DX（**Agent Distributed eXecutor**）是 openJiuwen Agent Runtime 的分布式执行底座。核心平台提供公开 Environment API 与 SDK、分布式调度、隔离执行、共享 Gateway 数据面转发、运行时操作、Checkpoint 恢复与部署工具，并保持执行后端可替换。官方可选 Agent 配方位于 [`recipes/adx-run/`](recipes/adx-run/README.md)，通过 `adx-activator` 与组合 `data-plane-gateway` 的 `adx-run-ingress` 在公开 Environment API 之上提供 Template 与 AgentBinding 按需激活，而不侵入核心平台或 Gateway。
+Agent DX（**Agent Distributed eXecutor**）是 openJiuwen Agent Runtime 的分布式执行底座。核心平台提供公开 Environment API 与 SDK、分布式调度、隔离执行、共享 Gateway 数据面转发、运行时操作、Checkpoint 恢复与部署工具，并保持执行后端可替换。可选的 Agent 能力支持发布模板、管理绑定，以及在首次访问时启动 Agent。[Agent 使用说明](recipes/adx-run/README.md)
 
 <p align="center">
   <a href="#-快速开始">🚀 快速开始</a> ·
@@ -209,7 +209,7 @@ SDK 发布名为 `adx-environment`，Python 导入名为 `adx_environment`，CLI
 ## 📚 深入了解
 
 - [架构与仓库目录](docs/architecture/repository-layout.md)
-- [Agent 配方](recipes/adx-run/README.md)
+- [Agent recipe](recipes/adx-run/README.md)
 - [Environment API](gateway/apiserver/docs/environment-lifecycle-api.md)与 [OpenAPI](platform/api/openapi/environment.yaml)
 - [数据面 OpenAPI](platform/api/openapi/data-plane.yaml)
 - [运行时 HTTP 操作与错误](platform/api/http/runtime-data.md)

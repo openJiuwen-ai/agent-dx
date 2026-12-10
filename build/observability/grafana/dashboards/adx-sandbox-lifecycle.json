@@ -259,9 +259,9 @@
     },
     {
       "id": 7,
-      "title": "Unknown Wait Age",
+      "title": "Wait Age Validity",
       "type": "timeseries",
-      "description": "",
+      "description": "Unknown-age count is unavailable while a future creation timestamp exists. Clock skew is a separate 0/1 signal; absent counts must not be treated as zero.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -284,7 +284,13 @@
           "refId": "A",
           "expr": "adx_environment_create_wait_age_unknown{cluster=~\"$cluster\",adx_env=~\"$adx_env\"}",
           "instant": false,
-          "legendFormat": "{{cluster}} / {{adx_env}} {{outcome}} {{state}} {{stage}} {{reason}} {{result}}"
+          "legendFormat": "{{cluster}} / {{adx_env}} unknown / {{state}}"
+        },
+        {
+          "refId": "B",
+          "expr": "adx_environment_create_wait_clock_skew{cluster=~\"$cluster\",adx_env=~\"$adx_env\"}",
+          "instant": false,
+          "legendFormat": "{{cluster}} / {{adx_env}} clock skew / {{state}}"
         }
       ],
       "options": {
@@ -749,7 +755,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Query the private Coordinator `/observability/environments` endpoint for current unique env/worker totals, details and incident filters. Default: unresolved latest summaries. `include_resolved=true` includes recovery; `operation_unknown=true` lists node loss during a normal operation.\n\nCoverage is **current retained env, latest interruption only**. Deletion or a later interruption replaces earlier coverage. This dashboard does not provide complete arbitrary-window historical unique env/worker counts. Missing metrics or a low P95 alone do not establish healthy creation."
+        "content": "Query the private Coordinator `/observability/environments` endpoint for details and incident filters. Read totals only when totals_exact=true; compound/time filters may return null totals. Follow next_cursor even after an empty page. Default: unresolved latest summaries. `include_resolved=true` includes recovery; `operation_unknown=true` lists node loss during a normal operation.\n\nCoverage is **current retained env, latest interruption only**. Deletion or a later interruption replaces earlier coverage. This dashboard does not provide complete arbitrary-window historical unique env/worker counts. Missing metrics or a low P95 alone do not establish healthy creation."
       }
     }
   ],

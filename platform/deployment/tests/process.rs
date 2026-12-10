@@ -26,6 +26,41 @@ fn install_test_binary(root: &Path, name: &str, script: &str) {
     std::fs::rename(&temporary_path, binary_path).unwrap();
 }
 
+fn configuration_directory(state: &Path) -> std::path::PathBuf {
+    std::fs::read_dir(state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("coordinator.json").is_file())
+        .expect("running supervisor must have its generated component configuration")
+}
+
+#[tokio::test]
+async fn repeated_starts_use_distinct_configuration_directories() {
+    let root = tempfile::Builder::new()
+        .prefix("adx-unique-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    install_test_binary(root.path(), "adx-coordinator", graceful_service_script());
+    let mut directories = Vec::new();
+    for _ in 0..2 {
+        let deployment = test_deployment(
+            root.path(),
+            json!([{"id":"coordinator","role":"coordinator"}]),
+        );
+        let state = deployment.state_dir.clone();
+        let task = tokio::spawn(supervisor::run(deployment));
+        wait_until_ready(&state).await;
+        let directory = configuration_directory(&state);
+        supervisor::request(&state, Request::Stop { mode: None }, Duration::from_secs(5))
+            .await
+            .unwrap();
+        task.await.unwrap().unwrap();
+        assert!(!directory.exists());
+        directories.push(directory);
+    }
+    assert_ne!(directories[0], directories[1]);
+}
+
 #[test]
 fn install_test_binary_replaces_busy_fixture_atomically() {
     let temp_directory = tempfile::Builder::new()
@@ -343,6 +378,8 @@ async fn failed_environment_cleanup_keeps_dependencies_running_then_retries() {
     .is_err());
     let after = wait_until_ready(&state_directory).await;
     assert_eq!(before.get("services"), after.get("services"));
+    let config_directory = configuration_directory(&state_directory);
+    assert!(config_directory.join("node.json").is_file());
     allow_drain.store(true, Ordering::Release);
     supervisor::request(
         &state_directory,
@@ -352,7 +389,113 @@ async fn failed_environment_cleanup_keeps_dependencies_running_then_retries() {
     .await
     .unwrap();
     supervisor_task.await.unwrap().unwrap();
+    assert!(!config_directory.exists());
     rpc_task.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn startup_reclaims_only_unused_config_directories() {
+    use std::os::unix::fs::symlink;
+
+    struct Process(std::process::Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = tempfile::Builder::new()
+        .prefix("adx-config-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    install_test_binary(root.path(), "adx-coordinator", graceful_service_script());
+    let deployment = test_deployment(
+        root.path(),
+        json!([{"id":"coordinator","role":"coordinator"}]),
+    );
+    let state = deployment.state_dir.clone();
+    std::fs::create_dir(&state).unwrap();
+    let unused = state.join("config-2147483647");
+    let timestamped = state.join("config-1700000000000-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let argument = state.join("config-2147483646");
+    let environment = state.join("config-2147483645");
+    let reused = state.join(format!("config-{}", std::process::id()));
+    let external = root.path().join("external");
+    for directory in [
+        &unused,
+        &timestamped,
+        &argument,
+        &environment,
+        &reused,
+        &external,
+    ] {
+        std::fs::create_dir(directory).unwrap();
+        std::fs::write(directory.join("service.json"), "{}").unwrap();
+    }
+    let argument_process = Process(
+        Command::new("sh")
+            .args(["-c", "read line", "--config"])
+            .arg(argument.join("service.json"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let environment_process = Process(
+        Command::new("sleep")
+            .arg("100")
+            .env(
+                "ADX_INGRESS_CONTROL_CONFIG",
+                environment.join("service.json"),
+            )
+            .spawn()
+            .unwrap(),
+    );
+    let owner = state.join(format!("config-{}", environment_process.0.id()));
+    std::fs::create_dir(&owner).unwrap();
+    let review = state.join("config-review");
+    std::fs::create_dir(&review).unwrap();
+    symlink(&external, state.join("config-2147483644")).unwrap();
+
+    let task = tokio::spawn(supervisor::run(deployment));
+    wait_until_ready(&state).await;
+    wait_for_graceful_services(root.path(), &["adx-coordinator"]).await;
+    let first_directory = configuration_directory(&state);
+    assert!(!unused.exists());
+    assert!(!timestamped.exists());
+    assert!(!reused.join("service.json").exists());
+    assert!(!owner.exists());
+    assert!(first_directory.join("coordinator.json").is_file());
+    supervisor::request(&state, Request::Stop { mode: None }, Duration::from_secs(5))
+        .await
+        .unwrap();
+    task.await.unwrap().unwrap();
+
+    assert!(!unused.exists());
+    for directory in [&argument, &environment, &review, &external] {
+        assert!(directory.is_dir(), "{}", directory.display());
+    }
+    assert!(state.join("config-2147483644").is_symlink());
+    drop(argument_process);
+    drop(environment_process);
+
+    let deployment = test_deployment(
+        root.path(),
+        json!([{"id":"coordinator","role":"coordinator"}]),
+    );
+    let task = tokio::spawn(supervisor::run(deployment));
+    wait_until_ready(&state).await;
+    let second_directory = configuration_directory(&state);
+    assert_ne!(first_directory, second_directory);
+    assert!(!reused.join("service.json").exists());
+    supervisor::request(&state, Request::Stop { mode: None }, Duration::from_secs(5))
+        .await
+        .unwrap();
+    task.await.unwrap().unwrap();
+    for directory in [&argument, &environment, &owner, &reused] {
+        assert!(!directory.exists(), "{}", directory.display());
+    }
 }
 
 #[tokio::test]

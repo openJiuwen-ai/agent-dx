@@ -462,11 +462,16 @@ impl ObjectCheckpointStore {
     }
 
     pub(super) async fn reconcile_cache(&self, retained: &[CheckpointArtifact]) -> Result<()> {
-        let keep: BTreeSet<_> = retained
-            .iter()
-            .filter(|a| a.storage == self.alias)
-            .map(|a| a.location.as_str())
-            .collect();
+        let mut keep = BTreeSet::new();
+        for batch in retained.chunks(256) {
+            keep.extend(
+                batch
+                    .iter()
+                    .filter(|a| a.storage == self.alias)
+                    .map(|a| a.location.as_str()),
+            );
+            tokio::task::yield_now().await;
+        }
         let ids: Vec<_> = self.cache.lock().await.entries.keys().cloned().collect();
         let was_recovering = self.cache.lock().await.recovering;
         self.cache
@@ -475,9 +480,13 @@ impl ObjectCheckpointStore {
             .garbage
             .extend(ids.iter().filter(|id| !keep.contains(id.as_str())).cloned());
         let mut failure = self.maintain().await.err();
-        let (local, known) = {
+        let mut local = Vec::with_capacity(retained.len());
+        for batch in retained.chunks(256) {
+            local.extend_from_slice(batch);
+            tokio::task::yield_now().await;
+        }
+        let known = {
             let cache = self.cache.lock().await;
-            let mut local = retained.to_vec();
             local.extend(
                 cache
                     .entries
@@ -490,10 +499,7 @@ impl ObjectCheckpointStore {
                         size_bytes: entry.record.manifest.size,
                     }),
             );
-            (
-                local,
-                cache.entries.keys().cloned().collect::<BTreeSet<_>>(),
-            )
+            cache.entries.keys().cloned().collect::<BTreeSet<_>>()
         };
         for (root, directories) in [(&self.cache_root, true), (&self.index_root, false)] {
             let mut files = tokio::fs::read_dir(root).await.map_err(io_error)?;
