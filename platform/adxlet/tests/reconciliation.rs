@@ -698,10 +698,10 @@ async fn periodic_current_spec_conflict_remains_fenced_until_authority_matches()
 async fn periodic_network_update_must_publish_before_dismissing_stale_authority() {
     use std::sync::atomic::Ordering;
     let backend = Arc::new(Backend::default());
-    *backend.actual.lock().unwrap() = vec![observed("kept")];
+    *backend.actual.lock().unwrap() = vec![observed("busy")];
     let node = manager(&backend);
     let mut authority = authority::Fixture::new().await;
-    let initial = record("kept", EnvironmentState::Running);
+    let initial = record("busy", EnvironmentState::Running);
     authority
         .authority
         .records
@@ -712,6 +712,7 @@ async fn periodic_network_update_must_publish_before_dismissing_stale_authority(
     let handle = node.environment(initial.spec, initial.assignment).unwrap();
     let current = handle.sync().await.unwrap().record;
     *authority.authority.records.lock().unwrap() = vec![current.clone().try_into().unwrap()];
+    backend.events.lock().unwrap().clear();
     backend.journal_only.store(true, Ordering::SeqCst);
     let updated = handle
         .update_network_policy(Some(Default::default()), "update".into(), current.revision)
@@ -723,15 +724,37 @@ async fn periodic_network_update_must_publish_before_dismissing_stale_authority(
         handle.delete().await,
         Err(adx_core::Error::Unavailable(_))
     ));
-    assert_eq!(*backend.actual.lock().unwrap(), vec![observed("kept")]);
+    assert_eq!(*backend.actual.lock().unwrap(), vec![observed("busy")]);
     backend.journal_only.store(false, Ordering::SeqCst);
-    assert!(
-        authority.cycle(&node).await.is_err(),
-        "the old catalog still needs a refresh"
-    );
+    *backend.recovery_fault.lock().unwrap() = Some("route");
+    assert!(authority.cycle(&node).await.is_err());
+    assert!(matches!(
+        handle.create().await,
+        Err(adx_core::Error::Unavailable(_))
+    ));
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.starts_with("bind:")));
+
+    *backend.recovery_fault.lock().unwrap() = None;
+    *authority.authority.records.lock().unwrap() = vec![updated.record.clone().try_into().unwrap()];
+    authority.cycle(&node).await.unwrap();
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e == "bind:busy-7"));
     let published = handle.sync().await.unwrap();
     assert_eq!(published.durability, Durability::Published);
     assert_eq!(published.record, updated.record);
+    assert_eq!(handle.create().await.unwrap().record, updated.record);
+    reset_recovery_effects(&backend);
+    authority.cycle(&node).await.unwrap();
+    assert_no_recovery_effects(&backend);
     assert_eq!(
         handle.delete().await.unwrap().record.state,
         EnvironmentState::Deleted
