@@ -8,7 +8,15 @@
 {{- end -}}
 {{- if hasKey $n "storage_mounts" }}{{ $_ := set $node "storage_mounts" $n.storage_mounts }}{{ end -}}
 {{- if and (hasKey $n "checkpoint_storage") (dig "checkpoint_storage" "enabled" true $n) }}{{ $_ := set $node "checkpoint_storage" (omit $n.checkpoint_storage "enabled") }}{{ end -}}
+{{- range $key := list "checkpoint_runtime_binaries" "max_concurrent_checkpoints" -}}
+{{- if hasKey $n $key }}{{ $_ := set $node $key (index $n $key) }}{{ end -}}
+{{- end -}}
 {{- $env := dict "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "mtls" "ADX_DATA_PLANE_RELAY_BIND" "0.0.0.0:18443" "ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS" "${ADX_NODE_HOST}:18443" "ADX_DATA_PLANE_RELAY_HEALTH_BIND" "0.0.0.0:19443" "ADX_DATA_PLANE_ALLOWED_TARGET_CIDRS" $n.sandbox_target_cidr "ADX_DATA_PLANE_ALLOWED_INGRESS_CIDRS" "0.0.0.0/0" "ADX_DATA_PLANE_RELAY_TLS_CERT" "/node-identity/tls.pem" "ADX_DATA_PLANE_RELAY_TLS_KEY" "/node-identity/tls.key" "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA" "/secrets/ca.pem" "ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR" "/work/proxy" -}}
+{{- if eq $v.internal_security "network" -}}
+{{- $_ := set $node "tls" (dict "mode" "network") -}}
+{{- $_ := set $env "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "network" -}}
+{{- $env = omit $env "ADX_DATA_PLANE_RELAY_TLS_CERT" "ADX_DATA_PLANE_RELAY_TLS_KEY" "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA" -}}
+{{- end -}}
 {{- $profile := include "adx.runtime.profile" (dict "payload" $v.runtime_payload_path "execdToken" $execdToken) | fromJson -}}
 {{- $deployment := dict "schema_version" 1 "package_dir" "/opt/adx" "state_dir" "/work/supervisor-${POD_UID}" "redis_url" "${ADX_NODE_REDIS_URL}" "namespace" $v.platform_namespace "restart_delay_ms" 1000 "stop_timeout_seconds" 90 "shutdown_mode" $n.shutdown_mode "runtime_profile" $profile "services" (list (dict "id" "node" "role" "adxlet" "config" $node "env" $env)) -}}
 {{- dict "deployment.yaml" ($deployment | toPrettyJson) "config.toml" (include "adx.runtime.sandboxdConfig" $v) "resolv.conf" (include "adx.runtime.nodeResolver" $v) | toJson -}}

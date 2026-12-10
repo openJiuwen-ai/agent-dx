@@ -6,7 +6,7 @@
 
 <p align="center"><a href="README.md">English</a> | <strong>中文</strong></p>
 
-Agent DX（**Agent Distributed eXecutor**）是 openJiuwen Agent Runtime 的分布式执行底座。核心平台提供公开 Environment API 与 SDK、分布式调度、隔离执行、共享 Gateway 数据面转发、运行时操作、Checkpoint 恢复与部署工具，并保持执行后端可替换。官方可选 Agent 配方位于 [`recipes/adx-run/`](recipes/adx-run/README.md)，通过 `adx-activator` 与组合 `data-plane-gateway` 的 `adx-run-ingress` 在公开 Environment API 之上提供 Template 与 AgentBinding 按需激活，而不侵入核心平台或 Gateway。
+Agent DX（**Agent Distributed eXecutor**）是 openJiuwen Agent Runtime 的分布式执行底座。核心平台提供公开 Environment API 与 SDK、分布式调度、隔离执行、共享 Gateway 数据面转发、运行时操作、Checkpoint 恢复与部署工具，并保持执行后端可替换。可选的 Agent 能力支持发布模板、管理绑定，以及在首次访问时启动 Agent。[Agent 使用说明](recipes/adx-run/README.md)
 
 <p align="center">
   <a href="#-快速开始">🚀 快速开始</a> ·
@@ -63,6 +63,8 @@ sudo ./adx-release/install.sh
 安装器校验清单、文件摘要和主机架构，将版本写入 `/opt/adx/releases/<commit>` 并原子切换 `/opt/adx/current`。升级会保留 `/opt/adx/config`、`/opt/adx/data` 和 `/opt/adx/run`，同时通过 `/usr/local/bin` 提供 `adxctl` 命令。
 
 ## 🔧 快速开始
+
+在 Kubernetes 上部署时，查看 [Helm 单租户 HTTP 快速部署](docs/deployment/helm-quickstart.md)。部署 Core 后，可按 [Agent 快速启动](recipes/adx-run/deploy/quickstart.md) 发布模板并启动第一个 HTTP 服务。
 
 默认 `standalone` profile 在一台主机启动托管 Redis、Coordinator、内嵌 Relay 的 adxlet，以及内嵌 Ingress 的 API Server。开始前先准备 sandboxd、网络、证书和初始管理员密钥。
 
@@ -207,7 +209,7 @@ SDK 发布名为 `adx-environment`，Python 导入名为 `adx_environment`，CLI
 ## 📚 深入了解
 
 - [架构与仓库目录](docs/architecture/repository-layout.md)
-- [Agent 配方](recipes/adx-run/README.md)
+- [Agent recipe](recipes/adx-run/README.md)
 - [Environment API](gateway/apiserver/docs/environment-lifecycle-api.md)与 [OpenAPI](platform/api/openapi/environment.yaml)
 - [数据面 OpenAPI](platform/api/openapi/data-plane.yaml)
 - [运行时 HTTP 操作与错误](platform/api/http/runtime-data.md)
@@ -225,4 +227,4 @@ SDK 发布名为 `adx-environment`，Python 导入名为 `adx_environment`，CLI
 
 Agent DX 使用 [Apache License 2.0](LICENSE)。
 
-实验性的 [E2B 兼容入口](docs/deployment/e2b-compatibility.md) 可显式启用管理协议适配、固定 envd、凭据路由和绝对运行期限；部署、支持范围与验证入口见该能力文档。Kubernetes Helm 部署可使用 Core Chart [deploy/helm/](deploy/helm/README.md) 与可选 Agent Chart [recipes/adx-run/deploy/helm/](recipes/adx-run/deploy/helm/README.md)。
+实验性的 [E2B 兼容入口](docs/deployment/e2b-compatibility.md) 可显式启用管理协议适配、固定 envd、凭据路由和绝对运行期限；部署、支持范围与验证入口见该能力文档。

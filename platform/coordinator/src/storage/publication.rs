@@ -453,7 +453,7 @@ impl Session {
                     None
                 };
             let mut command = redis::cmd("EVAL");
-            command.arg(r#"
+            command.arg(format!("{}{}", business_summary::APPLY, r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return {-1,''} end
                 local function aliases(value)
                     for i=6,#KEYS do
@@ -481,6 +481,7 @@ impl Session {
                 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return {0,''} end
                 local family = cjson.decode(ARGV[10])
                 if #family ~= 0 and (redis.call('HGET',KEYS[5],family[1]) or '') ~= family[2] then return {0,''} end
+                business_apply(KEYS[3],facts)
                 redis.call('HSET',KEYS[3],facts[1],facts[3])
                 if #family ~= 0 then redis.call('HSET',KEYS[5],family[1],family[3]) end
                 redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
@@ -491,7 +492,7 @@ impl Session {
                 if ARGV[11] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[12]) end
                 for i=cursor,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
                 return {1,ARGV[4]}
-            "#).arg(5 + request_keys.len()).arg(&self.store.key)
+            "#)).arg(5 + request_keys.len()).arg(&self.store.key)
                 .arg(format!("{}:artifacts", self.store.key))
                 .arg(format!("{}:business", self.store.key))
                 .arg(self.volumes_key())

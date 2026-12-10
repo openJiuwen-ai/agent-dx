@@ -69,6 +69,17 @@ def _apiserver_configs(docs):
 
 
 class CoreHelmChartTests(unittest.TestCase):
+    def test_coordinator_mounts_configured_ingress_peer_key(self):
+        objects = _render_core(
+            mode="disabled", extra=["secrets.ingress_der_key=run-ingress.der"]
+        )
+        coordinator = _by_kind_name(objects)[("Deployment", "coordinator")]
+        volumes = coordinator["spec"]["template"]["spec"]["volumes"]
+        credentials = next(volume for volume in volumes if volume["name"] == "credentials")
+        self.assertIn(
+            {"key": "run-ingress.der", "path": "ingress.der"}, credentials["secret"]["items"]
+        )
+
     def test_helm_show_values_includes_workload_defaults_and_public_redis_image(self):
         result = _helm(["show", "values", str(CORE_CHART)])
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -128,11 +139,36 @@ class CoreHelmChartTests(unittest.TestCase):
         bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
         files = core[("ConfigMap", bootstrap)]["data"]
         self.assertTrue(files["resolv.conf"].startswith("nameserver 10.0.0.53\n"))
-        self.assertEqual(tomllib.loads(files["config.toml"])["rootDir"], "/work/sandboxd/root")
+        sandboxd = tomllib.loads(files["config.toml"])
+        self.assertEqual(sandboxd["rootDir"], "/work/sandboxd/root")
+        self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], "/opt/adx/backend/runsc")
         deployment = json.loads(files["deployment.yaml"])
         self.assertEqual(deployment["redis_url"], "${ADX_NODE_REDIS_URL}")
         self.assertEqual(deployment["services"][0]["config"]["node_id"], "${POD_NAME}")
+        self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
+        self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
         self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
+
+    def test_node_renders_checkpoint_recovery_settings(self):
+        runsc_path = "/usr/local/bin/runsc"
+        core = _by_kind_name(_render_core(extra=[
+            f"node.checkpoint_runtime_binaries.runsc={runsc_path}",
+            "node.max_concurrent_checkpoints=4",
+        ]))
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap")
+        files = core[("ConfigMap", bootstrap)]["data"]
+        deployment = json.loads(files["deployment.yaml"])
+        node_config = deployment["services"][0]["config"]
+        self.assertEqual(node_config["checkpoint_runtime_binaries"], {"runsc": runsc_path})
+        self.assertEqual(node_config["max_concurrent_checkpoints"], 4)
+        sandboxd = tomllib.loads(files["config.toml"])
+        self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], runsc_path)
+
+    def test_node_rejects_ambiguous_checkpoint_runtime_binary_paths(self):
+        for path in ("usr/bin/runsc", "/usr//bin/runsc", "/usr/bin/./runsc", "/usr/bin/../runsc", "/usr/bin/runsc/"):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, r"checkpoint_runtime_binaries\.runsc"):
+                _render_core(extra=[f"node.checkpoint_runtime_binaries.runsc={path}"])
 
     def test_node_workload_is_independent_of_control_image_updates(self):
         original = _by_kind_name(_render_core())
@@ -256,6 +292,56 @@ class CoreHelmChartTests(unittest.TestCase):
         file_config = json.loads(ingress_cm["data"]["environment-files.json"])
         self.assertEqual(file_config, {"port": 50090, "token_env": "ADX_EXECD_HTTP_TOKEN"})
 
+    def test_control_rolling_upgrade_wiring_uses_per_pod_addressing_and_http_probes(self):
+        docs = _render_core("standalone")
+        index = _by_kind_name(docs)
+
+        coord_deploy = index[("Deployment", "coordinator")]
+        coord_container = coord_deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"containerPort": 17091, "protocol": "TCP"}, coord_container["ports"])
+        self.assertEqual(
+            coord_container["livenessProbe"]["httpGet"],
+            {"path": "/healthz", "port": 17091, "scheme": "HTTP"},
+        )
+        self.assertEqual(
+            coord_container["readinessProbe"]["httpGet"],
+            {"path": "/readyz", "port": 17091, "scheme": "HTTP"},
+        )
+        self.assertEqual(
+            coord_container["startupProbe"]["httpGet"],
+            {"path": "/healthz", "port": 17091, "scheme": "HTTP"},
+        )
+        # A throttled primary misses the lease deadline and flips ownership
+        # without any Kubernetes-visible signal; the limit must leave headroom,
+        # and requests are the only CPU floor under node contention, so the
+        # lease holder keeps renewing on a busy node.
+        self.assertEqual(coord_container["resources"]["requests"]["cpu"], "500m")
+        self.assertEqual(coord_container["resources"]["limits"]["cpu"], "2")
+        # The replacement pod becomes primary before the old one exits.
+        self.assertEqual(
+            coord_deploy["spec"]["strategy"]["rollingUpdate"],
+            {"maxSurge": 1, "maxUnavailable": 0},
+        )
+
+        coord_cm = next(
+            d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("adx-iac-coordinator-")
+        )
+        coord_cfg = json.loads(coord_cm["data"]["deployment.yaml"])["services"][0]["config"]
+        self.assertEqual(coord_cfg["advertised_address"], "auto")
+        self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
+
+        ingress_deploy = index[("Deployment", "ingress")]
+        self.assertEqual(
+            ingress_deploy["spec"]["strategy"]["rollingUpdate"],
+            {"maxSurge": 1, "maxUnavailable": 0},
+        )
+        ingress_container = ingress_deploy["spec"]["template"]["spec"]["containers"][0]
+        self.assertIn({"containerPort": 18080, "protocol": "TCP"}, ingress_container["ports"])
+
+        # Clients follow the per-Pod advertise key from discovery; the static
+        # Service address must not leak back into any rendered configuration.
+        self.assertNotIn("https://coordinator:17000", yaml.safe_dump_all(docs))
+
     def test_core_embedded_mode_merges_logical_ingress_into_apiserver(self):
         docs = _render_core("embedded")
         index = _by_kind_name(docs)
@@ -349,6 +435,76 @@ class CoreHelmChartTests(unittest.TestCase):
             "ingress.mode=invalid",
         ])
         self.assertNotEqual(res.returncode, 0)
+
+    def test_network_mode_renders_http_and_no_pki(self):
+        for mode in ("standalone", "embedded", "disabled"):
+            with self.subTest(mode=mode):
+                docs = _render_core(mode, extra=[
+                    "internal_security=network",
+                    "auth.unauthenticated_tenant=demo",
+                ])
+                index = _by_kind_name(docs)
+                services = {}
+                for doc in docs:
+                    if doc["kind"] != "ConfigMap":
+                        continue
+                    deployment = doc["data"].get("deployment.yaml")
+                    if deployment is None:
+                        continue
+                    for service in json.loads(deployment)["services"]:
+                        services[service["role"]] = service
+                coordinator = services.get("coordinator", {}).get("config")
+                self.assertIsNotNone(coordinator, "Coordinator configuration is missing")
+                self.assertEqual(coordinator["tls"], {"mode": "network"})
+                self.assertEqual(coordinator["advertised_address"], "http://${POD_IP}:17000")
+                coord_container = index[("Deployment", "coordinator")]["spec"]["template"]["spec"]["containers"][0]
+                self.assertIn({"name": "POD_IP", "valueFrom": {
+                    "fieldRef": {"apiVersion": "v1", "fieldPath": "status.podIP"},
+                }}, coord_container["env"])
+                self.assertEqual(coordinator["bootstrap_credentials"], [])
+                api = services.get("apiserver", {}).get("config")
+                self.assertIsNotNone(api, "API Server configuration is missing")
+                self.assertEqual(api["internal_security"], "network")
+                self.assertTrue(api["allow_http_credentials"])
+                self.assertNotIn("certificate", api)
+                self.assertEqual(index[("Service", "apiserver")]["spec"]["ports"][0]["name"], "http")
+                node = services.get("adxlet")
+                self.assertIsNotNone(node, "adxlet service is missing")
+                self.assertEqual(node["config"]["tls"], {"mode": "network"})
+                self.assertEqual(node["env"]["ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE"], "network")
+                self.assertNotIn("ADX_DATA_PLANE_RELAY_TLS_CERT", node["env"])
+                if mode == "disabled":
+                    self.assertNotIn("ingress", services)
+                    self.assertNotIn(("Service", "ingress"), index)
+                else:
+                    ingress = services.get("ingress")
+                    self.assertIsNotNone(ingress, "Ingress service is missing")
+                    self.assertEqual(ingress["config"]["tls"], {"mode": "network"})
+                    self.assertEqual(ingress["config"]["unauthenticated_tenant"], "demo")
+                    self.assertEqual(ingress["env"]["ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE"], "network")
+                    self.assertEqual(
+                        ingress["env"]["ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS"], "http://apiserver:8888",
+                    )
+                    self.assertEqual(json.loads(ingress["env"]["ADX_DATA_PLANE_INGRESS_LISTENERS"]), [
+                        {"listen": "0.0.0.0:8080", "tls": False, "allow_http_credentials": True},
+                    ])
+                    self.assertNotIn("ADX_DATA_PLANE_INGRESS_PLAIN_BIND", ingress["env"])
+                    self.assertEqual(index[("Service", "ingress")]["spec"]["ports"], [
+                        {"name": "http", "port": 8080, "protocol": "TCP", "targetPort": 8080},
+                    ])
+                self.assertNotIn(("Secret", "adx-node-identities-v1"), index)
+                self.assertNotIn(("Secret", "adx-node-peers-v1"), index)
+                runtime = index[("Secret", "runtime-credentials")]["data"]
+                self.assertNotIn("ca.pem", runtime)
+                self.assertIn("service-token", runtime)
+                for doc in docs:
+                    if doc["kind"] not in ("Deployment", "StatefulSet"):
+                        continue
+                    for volume in doc["spec"]["template"]["spec"]["volumes"]:
+                        if volume["name"] == "credentials":
+                            for item in volume["secret"].get("items", []):
+                                self.assertIn(item["key"], runtime)
+                        self.assertNotIn(volume["name"], ("node-identity", "node-peers"))
 
     def test_single_tenant_unauthenticated_mode_standalone_and_embedded(self):
         standalone = _render_core("standalone", extra=["auth.unauthenticated_tenant=default"])

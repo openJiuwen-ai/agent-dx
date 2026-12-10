@@ -27,6 +27,7 @@ pub struct Authority {
     pub reject_ready: Arc<AtomicBool>,
     pub stall_report: Arc<AtomicBool>,
     pub block_next_report: Arc<AtomicBool>,
+    pub block_next_report_before_recording: Arc<AtomicBool>,
     pub report_entered: Arc<tokio::sync::Notify>,
     pub report_release: Arc<tokio::sync::Notify>,
     pub requires_handshake: Arc<AtomicBool>,
@@ -70,6 +71,13 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             self.requires_handshake.store(false, Ordering::SeqCst);
         }
         let rejected = !report.reconciling && self.reject_ready.load(Ordering::SeqCst);
+        if self
+            .block_next_report_before_recording
+            .swap(false, Ordering::SeqCst)
+        {
+            self.report_entered.notify_one();
+            self.report_release.notified().await;
+        }
         self.reports.lock().unwrap().push(report);
         self.report_times
             .lock()

@@ -28,6 +28,56 @@ use tonic::{Request, Response, Status};
 include!("support/create_fixture.rs");
 
 #[tokio::test]
+async fn e2b_queries_report_runtime_sizes_for_oversubscribed_records() {
+    let fixture =
+        Fixture::with_resources(600, false, None, json!({"cpu":4,"memory":2,"disk":8})).await;
+    {
+        // Supply the persisted shape after Coordinator normalization. This HTTP
+        // fixture observes policy handoff; Coordinator tests own ratio derivation.
+        let mut snapshot = fixture.state.snapshot.lock().unwrap();
+        let spec = snapshot.as_mut().unwrap().template.as_mut().unwrap();
+        spec.resources = Some(pb::Resources {
+            cpu_millis: 250,
+            memory_bytes: 256 << 20,
+            disk_bytes: 128 << 20,
+        });
+        spec.execution.as_mut().unwrap().limits = Some(pb::ResourceLimits {
+            cpu_millis: 1000,
+            memory_bytes: 512 << 20,
+            disk_bytes: 1024 << 20,
+        });
+    }
+    let headers = [
+        ("X-API-Key", "k".repeat(32)),
+        ("Content-Type", "application/json".into()),
+    ];
+    let created = http::request(
+        fixture.api.clone(),
+        "POST",
+        "/v2/sandboxes",
+        &headers,
+        r#"{"templateID":"base"}"#,
+    )
+    .await;
+    assert_eq!(created.status().as_u16(), 201, "{:?}", created.body());
+    let created: Value = serde_json::from_slice(created.body()).unwrap();
+    let id = created["sandboxID"].as_str().unwrap();
+    for path in [format!("/sandboxes/{id}"), "/v2/sandboxes".into()] {
+        let response = http::request(fixture.api.clone(), "GET", &path, &headers, "").await;
+        assert_eq!(response.status().as_u16(), 200, "{:?}", response.body());
+        let value: Value = serde_json::from_slice(response.body()).unwrap();
+        let value = if value.is_array() { &value[0] } else { &value };
+        assert_eq!(value["sandboxID"], id);
+        assert_eq!(value["cpuCount"], 1);
+        assert_eq!(value["memoryMB"], 512);
+        assert_eq!(value["diskSizeMB"], 1024);
+    }
+    let policies = fixture.state.snapshot_resource_policies.lock().unwrap();
+    let policy = policies[0].as_ref().unwrap();
+    assert_eq!((policy.cpu, policy.memory, policy.disk), (4.0, 2.0, 8.0));
+}
+
+#[tokio::test]
 async fn native_and_e2b_snapshot_creates_forward_deployment_resource_policy() {
     for local_first in [false, true] {
         let fixture =

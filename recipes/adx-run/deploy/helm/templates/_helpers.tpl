@@ -2,6 +2,7 @@
 {{- $root := .root -}}
 {{- $v := .config -}}
 {{- $role := .role -}}
+{{- $network := eq $v.core.internal_security "network" -}}
 {{- $objects := .objects -}}
 {{- $data := dict -}}
 {{- if eq $role "activator" -}}
@@ -71,13 +72,26 @@ data: {{ $data | toJson }}
   (dict "name" "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS" "value" $v.core.apiserver_url)
   (dict "name" "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_CA_FILE" "value" "/secrets/ca.pem")
   (dict "name" "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ROUTES" "value" "prefix:/api/environment,exact:/api/instances,exact:/global-scheduler/resources")
-  (dict "name" "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "value" "mtls")
+  (dict "name" "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "value" $v.core.internal_security)
   (dict "name" "ADX_DATA_PLANE_INGRESS_NODE_TLS_CA" "value" "/secrets/ca.pem")
   (dict "name" "ADX_DATA_PLANE_INGRESS_NODE_TLS_SERVER_NAME" "value" "adx.internal")
   (dict "name" "ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_CERT" "value" "/secrets/ingress.pem")
   (dict "name" "ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_KEY" "value" "/secrets/ingress.key")
   (dict "name" "ADX_EXECD_HTTP_TOKEN" "valueFrom" (dict "secretKeyRef" (dict "name" $v.secrets.core "key" "execd-token")))
   (dict "name" "ADX_ACTIVATOR_SERVICE_TOKEN" "valueFrom" (dict "secretKeyRef" (dict "name" $v.secrets.activator "key" "service-token"))) -}}
+{{- if $network -}}
+{{- $listeners := list (dict "listen" "0.0.0.0:8080" "tls" false "allow_http_credentials" true) -}}
+{{- $httpEnv := list (dict "name" "ADX_DATA_PLANE_INGRESS_LISTENERS" "value" ($listeners | toJson)) -}}
+{{- range $entry := $ingressEnv -}}
+{{- if not (or
+  (hasPrefix "ADX_DATA_PLANE_INGRESS_TLS_" $entry.name)
+  (hasPrefix "ADX_DATA_PLANE_INGRESS_NODE_TLS_" $entry.name)
+  (has $entry.name (list "ADX_DATA_PLANE_INGRESS_PLAIN_BIND" "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_CA_FILE"))) -}}
+{{- $httpEnv = append $httpEnv $entry -}}
+{{- end -}}
+{{- end -}}
+{{- $ingressEnv = $httpEnv -}}
+{{- end -}}
 {{- if $v.ssh.enabled -}}
 {{- $ingressEnv = append $ingressEnv (dict "name" "ADX_SSH_CONFIG" "value" "/etc/adx/ssh/ssh.json") -}}
 {{- $_ := set $c "ports" (append $c.ports (dict "containerPort" ($v.ssh.port | int) "protocol" "TCP")) -}}
@@ -89,7 +103,14 @@ data: {{ $data | toJson }}
 {{- $boot := "" -}}
 {{- range $vol := $pod.volumes -}}
 {{- if hasKey $vol "configMap" }}{{ $_ := set $vol.configMap "name" $cm }}{{ $boot = $vol.name }}{{ end -}}
-{{- if and (hasKey $vol "secret") (eq $vol.name "credentials") }}{{ $_ := set $vol.secret "secretName" $v.secrets.core }}{{ end -}}
+{{- if and (hasKey $vol "secret") (eq $vol.name "credentials") -}}
+{{- $_ := set $vol.secret "secretName" $v.secrets.core -}}
+{{- if $network -}}
+{{- $items := list -}}
+{{- range $item := $vol.secret.items }}{{ if has $item.key (list "redis-key" "execd-token") }}{{ $items = append $items $item }}{{ end }}{{ end -}}
+{{- $_ := set $vol.secret "items" $items -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- range $mount := $c.volumeMounts }}{{ if eq $mount.name "credentials" }}{{ $_ := set $mount "readOnly" true }}{{ end }}{{ end -}}
 {{- $mounts := list -}}

@@ -6,7 +6,7 @@
 
 <p align="center"><strong>English</strong> | <a href="README.zh.md">Chinese</a></p>
 
-Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate for openJiuwen Agent Runtime. Its core platform provides a public Environment API and SDK, distributed scheduling, isolated execution, shared Gateway data-plane forwarding, runtime operations, checkpoint recovery, and deployment tooling, while keeping the execution backend replaceable. An official optional Agent recipe in [`recipes/adx-run/`](recipes/adx-run/README.md) layers Template/AgentBinding management, stateless `adx-activator` processes, and `adx-run-ingress` (composing `data-plane-gateway` in-process) on top of the Environment API without modifying the platform core.
+Agent DX (**Agent Distributed eXecutor**) is a distributed execution substrate for openJiuwen Agent Runtime. Its core platform provides a public Environment API and SDK, distributed scheduling, isolated execution, shared Gateway data-plane forwarding, runtime operations, checkpoint recovery, and deployment tooling, while keeping the execution backend replaceable. Optional Agent capabilities include publishing templates, managing bindings, and starting Agents on first access. [Agent guide](recipes/adx-run/README.md)
 
 <p align="center">
   <a href="#-quick-start">🚀 Quick start</a> ·
@@ -67,6 +67,8 @@ sudo ./adx-release/install.sh
 The installer verifies the manifest, file digests, and host architecture. It installs the release under `/opt/adx/releases/<commit>`, atomically switches `/opt/adx/current`, preserves `/opt/adx/config`, `/opt/adx/data`, and `/opt/adx/run` across upgrades, and exposes `adxctl` through `/usr/local/bin`.
 
 ## 🔧 Quick start
+
+For Kubernetes, start with the [single-tenant HTTP Helm quickstart](docs/deployment/helm-quickstart.md) (Chinese). To launch an HTTP service from a template, follow the [Agent quickstart](recipes/adx-run/deploy/quickstart.md) (Chinese).
 
 The default `standalone` profile starts managed Redis, Coordinator, adxlet with embedded Relay, and API Server with embedded Ingress on one host. Prepare sandboxd, networking, certificates, and the initial administrator key first.
 

@@ -403,11 +403,11 @@ sudo adxctl deploy --config /opt/adx/config/deployment.yaml
 API Key。生产 profile 必须由部署环境提供证书、密钥、网络、持久目录和外部依赖，
 不能在无提示的情况下生成生产凭据。
 
-Kubernetes 一键部署使用 chart：
+Kubernetes 可使用主仓的 Core Helm Chart，按需安装独立的 Agent Chart。镜像、运行载荷、单租户配置和启动验证见 [Helm 快速部署](../deployment/helm-quickstart.md)。
 
 ```sh
-helm upgrade --install adx deploy/kubernetes/adx \
-  --namespace adx --create-namespace -f deployment-values.yaml
+helm upgrade --install agent-dx deploy/helm \
+  --namespace adx-demo -f out/helm-quickstart/core-values.yaml
 ```
 
 chart 只组织现有进程、Secret、Service、持久卷和外部 sandboxd Runtime Pack，保持

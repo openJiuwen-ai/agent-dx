@@ -1777,7 +1777,7 @@ async fn pressure_sampling_failure_is_published_to_coordinator() {
 #[tokio::test]
 async fn periodic_catalog_retry_reports_current_admission_without_closing_on_transport_failure() {
     use std::sync::atomic::Ordering;
-    for mode in ["ready", "unavailable", "fenced"] {
+    for mode in ["ready", "unavailable", "fenced", "heartbeat-fenced"] {
         let backend = Arc::new(Backend::default());
         *backend.actual.lock().unwrap() = vec![observed("kept")];
         let node = Arc::new(manager(&backend));
@@ -1799,6 +1799,8 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
             state: adxlet::resources::NodePressureState::default(),
         });
         let control = fixture.authority.clone();
+        let reporting = fixture.reporting.as_ref().unwrap().clone();
+        let generation = reporting.state().generation;
         control.block_inspect.store(true, Ordering::SeqCst);
         let cycle = tokio::spawn({
             let node = node.clone();
@@ -1815,13 +1817,32 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
         if mode == "unavailable" {
             control.reject_ready.store(true, Ordering::SeqCst);
         }
-        if mode == "fenced" {
+        if matches!(mode, "fenced" | "heartbeat-fenced") {
             control.requires_handshake.store(true, Ordering::SeqCst);
+        }
+        if mode == "heartbeat-fenced" {
+            // Hold InspectNode until the independent heartbeat invalidates the session.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while reporting.state().generation == generation {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("heartbeat must invalidate the old session");
         }
         control.inspect_release.notify_one();
         let (fixture, result) = cycle.await.unwrap();
-        assert_eq!(result.unwrap_err().code(), tonic::Code::Aborted);
-        if mode == "fenced" {
+        let code = result.unwrap_err().code();
+        match mode {
+            "heartbeat-fenced" => assert_eq!(code, tonic::Code::FailedPrecondition),
+            // The stale catalog and independent heartbeat can detect the fence in either order.
+            "fenced" => assert!(matches!(
+                code,
+                tonic::Code::Aborted | tonic::Code::FailedPrecondition
+            )),
+            _ => assert_eq!(code, tonic::Code::Aborted),
+        }
+        if matches!(mode, "fenced" | "heartbeat-fenced") {
             assert!(!node.accepting_allocations());
             assert!(fixture.registration.reconciling);
         } else {

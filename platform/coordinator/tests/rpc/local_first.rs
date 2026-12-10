@@ -88,7 +88,10 @@ async fn live_catalog_keeps_a_durable_claim_pending_until_the_create_rpc() {
         devices: vec![],
     };
     let mut authority = pb::coordinator_service_client::CoordinatorServiceClient::new(
-        adx_transport::rpc::authenticated_channel(channel(rig.address, "node").await),
+        adx_transport::rpc::authenticated_channel(
+            channel(rig.address, "node").await,
+            Principal::Node("node".into()),
+        ),
     );
     node_reporting::reconcile(
         &mut authority,
@@ -127,7 +130,10 @@ async fn independent_reporter_preserves_live_admission_across_primary_change() {
     manager.reconcile(vec![]).await.unwrap();
     manager.observe_coordinator_epoch(rig.session.epoch());
     let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
-        adx_transport::rpc::authenticated_channel(channel(rig.address, "node").await),
+        adx_transport::rpc::authenticated_channel(
+            channel(rig.address, "node").await,
+            Principal::Node("node".into()),
+        ),
     );
     let (reporting, task) = NodeReporting::new(
         (*manager).clone(),
@@ -176,7 +182,10 @@ async fn independent_reporter_preserves_live_admission_across_primary_change() {
             .await
             .unwrap();
     }));
-    let channel = adx_transport::rpc::authenticated_channel(channel(address, "node").await);
+    let channel = adx_transport::rpc::authenticated_channel(
+        channel(address, "node").await,
+        Principal::Node("node".into()),
+    );
     rig.sinks[0].reconnect(channel.clone()).unwrap();
     reporting
         .reconnect(pb::coordinator_service_client::CoordinatorServiceClient::new(channel))
@@ -348,9 +357,13 @@ impl Rig {
     async fn add_node(&mut self, id: &str, cert: &'static str) {
         let client = channel(self.address, cert).await;
         let sink = Arc::new(
-            CoordinatorStateSink::new(client.clone(), Duration::from_secs(2))
-                .unwrap()
-                .with_session(format!("boot-{id}")),
+            CoordinatorStateSink::new(
+                client.clone(),
+                Principal::Node(id.into()),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .with_session(format!("boot-{id}")),
         );
         let backend = Arc::new(Backend {
             pause_writes_after_remove: Mutex::new(None),
@@ -2644,10 +2657,13 @@ async fn coordinator_restart_reclaims_unconfirmed_runtime_before_reassignment() 
     for (index, id, cert) in [(0, "a", "node"), (1, "b", "ingress")] {
         let channel = channel(address, cert).await;
         rig.sinks[index]
-            .reconnect(adx_transport::rpc::authenticated_channel(channel.clone()))
+            .reconnect(adx_transport::rpc::authenticated_channel(
+                channel.clone(),
+                Principal::Node("node".into()),
+            ))
             .unwrap();
         let mut authority = pb::coordinator_service_client::CoordinatorServiceClient::new(
-            adx_transport::rpc::authenticated_channel(channel),
+            adx_transport::rpc::authenticated_channel(channel, Principal::Node("node".into())),
         );
         let node = &saved.nodes[id];
         let mut report = pb::RegisterNodeRequest {

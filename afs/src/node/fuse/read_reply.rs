@@ -163,8 +163,7 @@ impl AfsFuse {
                             .read_reply_async(
                                 context.clone(),
                                 file.handle,
-                                offset,
-                                size as usize,
+                                crate::node::vfs::types::ReadRequest::new(offset, size as usize),
                                 deadline,
                                 completion.hold(),
                             )

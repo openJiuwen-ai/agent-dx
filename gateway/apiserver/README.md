@@ -123,3 +123,8 @@ resumes keep their persisted resources. New snapshot-based Environments resolve
 source defaults and apply the current creation policy before admission. See the
 [create contract](../../platform/api/http/environment-create.md) for resource
 precedence and the [Helm configuration](../../deploy/helm/README.md).
+
+E2B sandbox list and detail fields `cpuCount`, `memoryMB` and `diskSizeMB`
+report effective runtime limits, including when scheduling reservations are
+reduced by oversubscription. Each absent or zero execution limit falls back to
+the recorded request, matching adxlet's backend resource selection.

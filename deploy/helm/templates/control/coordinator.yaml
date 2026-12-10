@@ -17,6 +17,9 @@ spec:
     matchLabels:
       app: coordinator
   strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
     type: RollingUpdate
   template:
     metadata:
@@ -27,18 +30,48 @@ spec:
       containers:
       - env:
         - name: ADX_RUNTIME_PAYLOAD
+        {{- if eq .Values.internal_security "network" }}
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: status.podIP
+        {{- end }}
         imagePullPolicy: IfNotPresent
         name: coordinator
         ports:
         - containerPort: 17000
           protocol: TCP
+        - containerPort: 17091
+          protocol: TCP
+        livenessProbe:
+          failureThreshold: 6
+          httpGet:
+            path: /healthz
+            port: 17091
+            scheme: HTTP
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          successThreshold: 1
+          timeoutSeconds: 2
         readinessProbe:
           failureThreshold: 3
+          httpGet:
+            path: /readyz
+            port: 17091
+            scheme: HTTP
           initialDelaySeconds: 5
           periodSeconds: 5
           successThreshold: 1
-          tcpSocket:
-            port: 17000
+          timeoutSeconds: 1
+        startupProbe:
+          failureThreshold: 36
+          httpGet:
+            path: /healthz
+            port: 17091
+            scheme: HTTP
+          periodSeconds: 5
+          successThreshold: 1
           timeoutSeconds: 1
         securityContext:
           allowPrivilegeEscalation: false
@@ -80,7 +113,7 @@ spec:
             path: coordinator.key
           - key: apiserver.der
             path: apiserver.der
-          - key: ingress.der
+          - key: {{ .Values.secrets.ingress_der_key | quote }}
             path: ingress.der
           - key: node.der
             path: node.der

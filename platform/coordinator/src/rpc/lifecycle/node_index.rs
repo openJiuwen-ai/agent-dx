@@ -3,6 +3,9 @@
 //! Node readers never take a record shard. A move changes both memberships
 //! before releasing either node shard; unrelated nodes do not share a workflow lock.
 use super::*;
+#[path = "observation_index.rs"]
+mod observation_index;
+pub(in super::super) use observation_index::Summary as ObservationSummary;
 
 #[derive(Default)]
 struct Members {
@@ -22,6 +25,7 @@ struct Directory {
     nodes: [RwLock<Nodes>; SHARDS],
     #[cfg(test)]
     owner_scans: std::sync::atomic::AtomicUsize,
+    observations: observation_index::Observations,
 }
 
 /// A publication change token, not an Environment business version. Ownership
@@ -81,6 +85,11 @@ impl Directory {
             }
             return;
         }
+        self.observations.publish(
+            (self.records.hash.hash_one(id) % SHARDS as u64) as usize,
+            old.map(Arc::as_ref),
+            new.map(Arc::as_ref),
+        );
         let old_node = old.map(|record| record.assignment.node_id.as_str());
         let new_node = new.map(|record| record.assignment.node_id.as_str());
         let old_shard = old_node.map(|node| self.node_shard(node));

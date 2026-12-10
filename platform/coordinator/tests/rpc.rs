@@ -22,6 +22,7 @@ use adx_protocol::{
     auth::{Peers, Principal},
     control as pb,
 };
+use adx_transport::rpc::RpcClient;
 use adxlet::{
     rpc::{CoordinatorStateSink, NodeRpc},
     Adxlet, Readiness, Routes, RuntimeDriver,
@@ -78,11 +79,14 @@ fn file(name: &str) -> Vec<u8> {
 fn identity(name: &str) -> Identity {
     Identity::from_pem(file(&format!("{name}.pem")), file(&format!("{name}.key")))
 }
-fn client_tls(name: &str) -> ClientTlsConfig {
+fn client_tls_config(name: &str) -> ClientTlsConfig {
     ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(file("ca.pem")))
         .identity(identity(name))
         .domain_name("localhost")
+}
+fn client_tls(name: &str) -> RpcClient {
+    RpcClient::tls(client_tls_config(name), Principal::Coordinator)
 }
 fn server_tls(name: &str) -> ServerTlsConfig {
     ServerTlsConfig::new()
@@ -103,7 +107,7 @@ fn peers() -> Peers {
 async fn channel(address: std::net::SocketAddr, name: &str) -> Channel {
     tonic::transport::Endpoint::from_shared(format!("https://{address}"))
         .unwrap()
-        .tls_config(client_tls(name))
+        .tls_config(client_tls_config(name))
         .unwrap()
         .connect_timeout(Duration::from_secs(2))
         .connect()
@@ -480,9 +484,13 @@ async fn lifecycle_rpc_scenario() {
         running: Mutex::default(),
     });
     let sink = Arc::new(
-        CoordinatorStateSink::new(channel(ma, "node").await, Duration::from_secs(2))
-            .unwrap()
-            .with_session("boot-1".into()),
+        CoordinatorStateSink::new(
+            channel(ma, "node").await,
+            Principal::Node("node".into()),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .with_session("boot-1".into()),
     );
     let checkpoint_root = tempfile::tempdir().unwrap();
     let checkpoint_store = Arc::new(
@@ -1292,7 +1300,7 @@ async fn coordinator_process_loads_configuration_and_restores_bootstrap_credenti
                 let endpoint =
                     tonic::transport::Endpoint::from_shared(format!("https://{address}"))
                         .unwrap()
-                        .tls_config(client_tls("apiserver"))
+                        .tls_config(client_tls_config("apiserver"))
                         .unwrap();
                 if let Ok(channel) = endpoint.connect().await {
                     break channel;
@@ -1566,9 +1574,13 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
         Arc::new(LocalChecks),
         Arc::new(LocalChecks),
         Arc::new(
-            CoordinatorStateSink::new(channel(address, "node").await, Duration::from_secs(2))
-                .unwrap()
-                .with_session("second-boot".into()),
+            CoordinatorStateSink::new(
+                channel(address, "node").await,
+                Principal::Node("node".into()),
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .with_session("second-boot".into()),
         ),
     );
     manager
@@ -1681,9 +1693,13 @@ async fn node_restart_before_expiry_requires_new_session_at_registered_endpoint(
             Arc::new(LocalChecks),
             Arc::new(LocalChecks),
             Arc::new(
-                CoordinatorStateSink::new(channel, Duration::from_secs(2))
-                    .unwrap()
-                    .with_session(boot.into()),
+                CoordinatorStateSink::new(
+                    channel,
+                    Principal::Node("node".into()),
+                    Duration::from_secs(2),
+                )
+                .unwrap()
+                .with_session(boot.into()),
             ),
         ))
     };
@@ -3152,9 +3168,13 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         running: Mutex::default(),
     });
     let sink = Arc::new(
-        CoordinatorStateSink::new(channel(ma, "node").await, Duration::from_secs(2))
-            .unwrap()
-            .with_session("gc-boot".into()),
+        CoordinatorStateSink::new(
+            channel(ma, "node").await,
+            Principal::Node("node".into()),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .with_session("gc-boot".into()),
     );
     let manager = Arc::new(
         Adxlet::new(
@@ -4066,9 +4086,13 @@ async fn shared_checkpoint_recovery(
             Arc::new(LocalChecks),
             Arc::new(LocalChecks),
             Arc::new(
-                CoordinatorStateSink::new(channel(ma, "apiserver").await, Duration::from_secs(3))
-                    .unwrap()
-                    .with_session("target-boot".into()),
+                CoordinatorStateSink::new(
+                    channel(ma, "apiserver").await,
+                    Principal::ApiServer,
+                    Duration::from_secs(3),
+                )
+                .unwrap()
+                .with_session("target-boot".into()),
             ),
         )
         .with_checkpointing(target_store.clone(), Arc::new(LocalChecks))
@@ -4382,9 +4406,13 @@ async fn shared_checkpoint_recovery(
         Arc::new(LocalChecks),
         Arc::new(LocalChecks),
         Arc::new(
-            CoordinatorStateSink::new(channel(ma, "node").await, Duration::from_secs(3))
-                .unwrap()
-                .with_session("source-boot".into()),
+            CoordinatorStateSink::new(
+                channel(ma, "node").await,
+                Principal::Node("node".into()),
+                Duration::from_secs(3),
+            )
+            .unwrap()
+            .with_session("source-boot".into()),
         ),
     )
     .with_checkpointing(returned_store.clone(), Arc::new(LocalChecks))

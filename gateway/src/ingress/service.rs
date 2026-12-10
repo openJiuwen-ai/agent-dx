@@ -389,6 +389,7 @@ mod tests {
             namespace: "ingress-service-test".into(),
             tls: TlsFiles {
                 mode: Default::default(),
+                peer_mode: Default::default(),
                 ca: internal_ca,
                 certificate: internal_certificate,
                 private_key: internal_private_key,

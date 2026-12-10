@@ -1,6 +1,6 @@
 //! Cached aggregation and private queries over each env's most recent interruption.
 use super::*;
-use crate::storage::{BusinessCounters, CreationResult, RecoveryState};
+use crate::storage::{BusinessCounters, RecoveryState};
 use adx_core::observation::{now_millis, InterruptionReason};
 
 pub(super) struct BusinessSnapshot {
@@ -8,19 +8,11 @@ pub(super) struct BusinessSnapshot {
     pub refreshed: std::time::Instant,
 }
 
-fn operation_unknown(env: &StoredEnvironment) -> bool {
-    env.invalidated
-        && env
-            .result
-            .as_ref()
-            .is_some_and(|r| r.observation.as_ref().is_some_and(|o| o.intent.is_some()))
-}
-
 impl CoordinatorRpc {
     pub(super) fn business_metrics(
         &self,
-        queued: &[(String, u64)],
-        lifecycle: &lifecycle::Lifecycle,
+        queued: (usize, Option<u64>, Option<u64>, usize),
+        summary: &lifecycle::ObservationSummary,
     ) -> Result<String> {
         if self
             .0
@@ -72,45 +64,36 @@ impl CoordinatorRpc {
         }
         output.push_str(&format!("# TYPE adx_observability_snapshot_age_seconds gauge\nadx_observability_snapshot_age_seconds {}\n", snapshot.refreshed.elapsed().as_secs_f64()));
         let now = now_millis()?;
-        let queued_ages: Vec<_> = queued
-            .iter()
-            .filter(|item| !lifecycle.environments.contains_key(&item.0))
-            .map(|item| Some(item.1))
-            .collect();
-        let starting_ages: Vec<_> = lifecycle
-            .environments
-            .values()
-            .filter(|env| {
-                !env.invalidated
-                    && env.creation.as_ref().map_or_else(
-                        || env.result.is_none(),
-                        |c| c.result == CreationResult::Unsettled,
-                    )
-            })
-            .map(|env| env.creation.as_ref().map(|c| c.started_at_unix_millis))
-            .collect();
+        output.push_str(&format!("# TYPE adx_observability_directory_updated_timestamp_seconds gauge\nadx_observability_directory_updated_timestamp_seconds {}\n", summary.updated as f64 / 1000.0));
         for name in [
             "adx_environment_creating",
             "adx_environment_create_oldest_wait_seconds",
             "adx_environment_create_wait_age_unknown",
+            "adx_environment_create_wait_clock_skew",
         ] {
             output.push_str(&format!("# TYPE {name} gauge\n"));
         }
-        for (name, ages) in [("queued", queued_ages), ("starting", starting_ages)] {
-            let unknown = ages
-                .iter()
-                .filter(|age| age.is_none_or(|value| value == 0 || value > now))
-                .count();
-            output.push_str(&format!("adx_environment_creating{{state=\"{name}\"}} {}\nadx_environment_create_wait_age_unknown{{state=\"{name}\"}} {unknown}\n", ages.len()));
-            if unknown == 0 {
-                let oldest = ages
-                    .into_iter()
-                    .flatten()
-                    .min()
-                    .map_or(0, |start| now.saturating_sub(start));
+        for (name, count, oldest, newest, unknown) in [
+            ("queued", queued.0, queued.1, queued.2, queued.3),
+            (
+                "starting",
+                summary.starting,
+                summary.oldest,
+                summary.newest,
+                summary.unknown_ages,
+            ),
+        ] {
+            let skewed = newest.is_some_and(|v| v > now);
+            output.push_str(&format!("adx_environment_creating{{state=\"{name}\"}} {count}\nadx_environment_create_wait_clock_skew{{state=\"{name}\"}} {}\n",u8::from(skewed)));
+            if !skewed {
+                output.push_str(&format!(
+                    "adx_environment_create_wait_age_unknown{{state=\"{name}\"}} {unknown}\n"
+                ));
+            }
+            if unknown == 0 && !skewed {
                 output.push_str(&format!(
                     "adx_environment_create_oldest_wait_seconds{{state=\"{name}\"}} {}\n",
-                    oldest as f64 / 1000.0
+                    oldest.map_or(0, |v| now.saturating_sub(v)) as f64 / 1000.0
                 ));
             }
         }
@@ -120,25 +103,17 @@ impl CoordinatorRpc {
             RecoveryState::Recovering,
             RecoveryState::Unrecoverable,
         ] {
-            let count = lifecycle
-                .environments
-                .values()
-                .filter(|e| {
-                    e.last_interruption
-                        .as_ref()
-                        .is_some_and(|last| last.recovery_state == status)
-                })
-                .count();
+            let count = summary
+                .unrecovered
+                .get(status.as_str())
+                .copied()
+                .unwrap_or(0);
             output.push_str(&format!(
                 "adx_environment_unrecovered{{state=\"{}\"}} {count}\n",
                 status.as_str()
             ));
         }
-        let unknown = lifecycle
-            .environments
-            .values()
-            .filter(|env| operation_unknown(env))
-            .count();
+        let unknown = summary.unknown_operations;
         output.push_str(&format!("# TYPE adx_environment_operation_unknown gauge\nadx_environment_operation_unknown {unknown}\n"));
         Ok(output)
     }
@@ -229,12 +204,9 @@ impl CoordinatorRpc {
                 "operation_unknown supports worker_id and pagination only".into(),
             ));
         }
-        let state = self
-            .0
-            .state
-            .try_lock()
-            .map_err(|_| Error::Unavailable("Coordinator state busy".into()))?;
-        state.healthy()?;
+        let lifecycle = &self.0.lifecycle;
+        let recovery = lifecycle.recovery_view()?;
+        super::metrics::verify_recovery(lifecycle, recovery.epoch, recovery.generation)?;
         if self
             .0
             .business_fenced
@@ -242,66 +214,120 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
-        let matching: Vec<_> = state
-            .lifecycle
-            .environments
-            .values()
-            .filter(|env| {
-                if unknown_operations {
-                    return operation_unknown(env)
-                        && filters
-                            .get("worker_id")
-                            .is_none_or(|wanted| wanted == &env.assignment.node_id);
-                }
-                let Some(last) = &env.last_interruption else {
-                    return false;
-                };
-                let eq = |name: &str, actual: &str| {
-                    filters.get(name).is_none_or(|wanted| wanted == actual)
-                };
-                (resolved
-                    || filters.contains_key("recovery_state")
-                    || last.recovery_state.unresolved())
-                    && eq("reason", last.evidence.reason.as_str())
-                    && eq("worker_id", &last.evidence.worker_id)
-                    && eq("recovery_state", last.recovery_state.as_str())
-                    && eq("incident_id", last.incident_id.as_deref().unwrap_or(""))
-                    && last.evidence.detected_at_unix_millis >= since
-                    && last.evidence.detected_at_unix_millis <= until
-            })
-            .collect();
-        let workers: BTreeSet<_> = matching
-            .iter()
-            .map(|env| {
-                if unknown_operations {
-                    &env.assignment.node_id
-                } else {
-                    env.last_interruption
-                        .as_ref()
-                        .map_or(&env.assignment.node_id, |last| &last.evidence.worker_id)
-                }
-            })
-            .collect();
-        let after = filters.get("cursor").map(String::as_str).unwrap_or("");
-        let mut page: Vec<_> = matching
-            .iter()
-            .filter(|env| env.spec.id.as_str() > after)
-            .take(limit as usize + 1)
-            .collect();
-        let more = page.len() > limit as usize;
-        if more {
-            page.pop();
+        let base = if unknown_operations {
+            "unknown"
+        } else if resolved || filters.contains_key("recovery_state") {
+            "all"
+        } else {
+            "unresolved"
+        };
+        let mut choices = vec![(base.to_owned(), String::new())];
+        for name in ["worker_id", "reason", "recovery_state", "incident_id"] {
+            if let Some(value) = filters.get(name) {
+                choices.push((
+                    (if unknown_operations {
+                        "unknown_worker"
+                    } else {
+                        name
+                    })
+                    .to_owned(),
+                    value.clone(),
+                ));
+            }
         }
-        let cursor = more
-            .then(|| page.last().map(|env| env.spec.id.clone()))
-            .flatten();
-        let items: Vec<_> = page.into_iter().map(|env| serde_json::json!({"environment_id":env.spec.id,
-            "current_worker_id":env.assignment.node_id,"current_state":env.result.as_ref().map(|r| format!("{:?}",r.state)),
-            "last_interruption":env.last_interruption,"operation_intent":env.result.as_ref().and_then(|r| r.observation.as_ref().and_then(|o| o.intent))})).collect();
+        let mut selections: Vec<_> = choices
+            .into_iter()
+            .map(|key| {
+                let totals = lifecycle.environments.observation_totals(&key);
+                (key, totals)
+            })
+            .collect();
+        selections.sort_by_key(|(_, totals)| totals.0);
+        let (mut shard, mut after, cursor_key): (usize, String, Option<(String, String)>) = filters
+            .get("cursor")
+            .map_or(Ok((0, String::new(), None)), |value| {
+                serde_json::from_str::<(usize, String, (String, String))>(value)
+                    .map(|(shard, after, key)| (shard, after, Some(key)))
+                    .map_err(|_| Error::Invalid("invalid observation cursor".into()))
+            })?;
+        if shard >= 16 {
+            return Err(Error::Invalid("invalid observation cursor".into()));
+        }
+        // Keep the chosen index across pages even if candidate sizes change.
+        let (key, totals) = match cursor_key {
+            Some(key) => selections
+                .iter()
+                .find(|selection| selection.0 == key)
+                .ok_or_else(|| Error::Invalid("observation cursor filters changed".into()))?,
+            None => &selections[0],
+        };
+        // One index provides exact totals only when no other predicate narrows it.
+        let exact = (unknown_operations || base == "all" || key.0 == base)
+            && filters
+                .keys()
+                .filter(|k| {
+                    ["worker_id", "reason", "recovery_state", "incident_id"].contains(&k.as_str())
+                })
+                .count()
+                <= usize::from(key.0 != base)
+            && since == 0
+            && until == u64::MAX;
+        // At most 1024 candidates are copied/examined, including sparse queries.
+        const SCAN_LIMIT: usize = 1024;
+        let mut scanned = 0;
+        let mut page = Vec::new();
+        while shard < 16 && scanned < SCAN_LIMIT && page.len() < limit as usize {
+            let batch = lifecycle.environments.observation_page(
+                shard,
+                key,
+                &after,
+                (SCAN_LIMIT - scanned).min(64),
+            );
+            if batch.is_empty() {
+                shard += 1;
+                after.clear();
+                continue;
+            }
+            for detail in batch {
+                scanned += 1;
+                after = detail.id.clone();
+                let matches = if unknown_operations {
+                    detail.unknown && filters.get("worker_id").is_none_or(|w| w == &detail.worker)
+                } else if let Some(last) = &detail.last {
+                    let eq =
+                        |name: &str, actual: &str| filters.get(name).is_none_or(|w| w == actual);
+                    (resolved
+                        || filters.contains_key("recovery_state")
+                        || last.recovery_state.unresolved())
+                        && eq("reason", last.evidence.reason.as_str())
+                        && eq("worker_id", &last.evidence.worker_id)
+                        && eq("recovery_state", last.recovery_state.as_str())
+                        && eq("incident_id", last.incident_id.as_deref().unwrap_or(""))
+                        && last.evidence.detected_at_unix_millis >= since
+                        && last.evidence.detected_at_unix_millis <= until
+                } else {
+                    false
+                };
+                if matches {
+                    page.push(detail);
+                }
+                if page.len() == limit as usize {
+                    break;
+                }
+            }
+        }
+        let cursor = (shard < 16)
+            .then(|| serde_json::to_string(&(shard, &after, key)))
+            .transpose()
+            .map_err(|_| Error::Unavailable("observation cursor encoding failed".into()))?;
+        let items: Vec<_> = page.into_iter().map(|env| serde_json::json!({"environment_id":env.id,
+            "current_worker_id":env.worker,"current_state":env.state,"last_interruption":env.last,"operation_intent":env.intent})).collect();
+        super::metrics::verify_recovery(lifecycle, recovery.epoch, recovery.generation)?;
         Ok(
-            serde_json::json!({"snapshot_at_unix_millis":now_millis()?, "coordinator_epoch":state.session.epoch(),
-            "coverage":if unknown_operations {"current_env_operation_unknown"} else {"current_env_latest_interruption"}, "pagination":"live_current_snapshot",
-            "total_environments":matching.len(), "total_workers":workers.len(), "next_cursor":cursor, "items":items}),
+            serde_json::json!({"snapshot_at_unix_millis":now_millis()?, "directory_updated_at_unix_millis":lifecycle.environments.observation_updated(),
+            "coordinator_epoch":recovery.epoch, "coverage":if unknown_operations {"current_env_operation_unknown"} else {"current_env_latest_interruption"},
+            "pagination":"live_sharded_cursor", "scanned_candidates":scanned,"scan_limit":SCAN_LIMIT,
+            "totals_exact":exact, "total_environments":exact.then_some(totals.0), "total_workers":exact.then_some(totals.1), "next_cursor":cursor,"items":items}),
         )
     }
 }
