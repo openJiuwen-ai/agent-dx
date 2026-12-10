@@ -33,8 +33,13 @@ Rust 构建、Cargo metadata、格式、Clippy、单元测试、FUSE 运行、mo
 `pkg-config`、`libibverbs` 开发文件、Clang／libclang，以及带 `blk_zone.capacity` 的
 Linux zoned-block UAPI（例如 [Linux v6.6 的 blkzoned.h](https://github.com/torvalds/linux/blob/v6.6/include/uapi/linux/blkzoned.h)）。
 Ubuntu 20.04 原始头文件中的 `reserved[36]` 会使固定版本 `libublk-rs-sys` 生成的
-Serde 派生失败。保留旧 glibc 构建基线时，可用 `BINDGEN_EXTRA_CLANG_ARGS=-I<新版 UAPI 根目录>`
-提供该头文件；更换 UAPI 后使用独立 `CARGO_TARGET_DIR`，确保重新生成绑定。
+Serde 派生失败。[构建镜像配方](../../build/images/Dockerfile.ci) 安装 Clang/libclang、
+libibverbs 开发文件及 SHA256 固定的 Linux v6.6 `linux/blkzoned.h`，通过
+`BINDGEN_EXTRA_CLANG_ARGS=-I/opt/adx-build-tools/linux-uapi-6.6` 提供该头文件。
+镜像校验会编译检查 64 B 结构体、capacity 偏移及 24 B 保留数组；不替换系统 glibc。
+已发布镜像只有在重新构建、验证并更新配置中的 digest 后才包含这些依赖。
+镜像外构建可用 `BINDGEN_EXTRA_CLANG_ARGS=-I<新版 UAPI 根目录>` 提供该头文件；
+更换 UAPI 后使用独立 `CARGO_TARGET_DIR`，确保重新生成绑定。
 这些是可选特性的编译依赖；RDMA／ublk 硬件运行仍需单独验收。
 
 旧 `build/e2e/afs/acceptance/runner.py` 的 ARM64 guard 是其现有探针、rootfs、LTP 和实验环境合同，不代表
