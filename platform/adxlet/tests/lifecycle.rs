@@ -11,6 +11,7 @@ struct Dependencies {
     events: Mutex<Vec<String>>,
     probe_failure: Mutex<Option<adx_core::probes::ProbeFailure>>,
     records: Mutex<Vec<EnvironmentRecord>>,
+    stopped_runtimes: Mutex<Vec<Vec<String>>>,
     traces: Mutex<Vec<(String, Option<String>)>>,
     fail_at: Mutex<Option<String>>,
     missing_at: Mutex<Option<String>>,
@@ -31,6 +32,7 @@ impl Dependencies {
             events: Mutex::default(),
             probe_failure: Mutex::default(),
             records: Mutex::default(),
+            stopped_runtimes: Mutex::default(),
             traces: Mutex::default(),
             fail_at: Mutex::default(),
             missing_at: Mutex::default(),
@@ -163,6 +165,21 @@ impl Routes for Dependencies {
 }
 #[async_trait]
 impl StateSink for Dependencies {
+    async fn commit_releasing(
+        &self,
+        record: &EnvironmentRecord,
+        stopped_runtime_ids: &[String],
+    ) -> Result<Durability> {
+        let durability = self.commit(record).await?;
+        if !stopped_runtime_ids.is_empty() {
+            self.stopped_runtimes
+                .lock()
+                .unwrap()
+                .push(stopped_runtime_ids.to_vec());
+        }
+        Ok(durability)
+    }
+
     async fn commit(&self, record: &EnvironmentRecord) -> Result<Durability> {
         self.event(&format!("commit:{:?}", record.state))?;
         self.records.lock().unwrap().push(record.clone());
@@ -647,8 +664,16 @@ async fn failed_readiness_is_cleaned_before_resources_are_reused() {
     assert!(environment.create().await.is_err());
     assert_eq!(
         *deps.events.lock().unwrap(),
-        ["start", "ready", "commit:Failed", "retire", "remove"]
+        [
+            "start",
+            "ready",
+            "commit:Failed",
+            "retire",
+            "remove",
+            "commit:Failed"
+        ]
     );
+    assert_eq!(*deps.stopped_runtimes.lock().unwrap(), [vec!["a-1"]]);
     assert_eq!(node.used(), Resources::default());
 }
 
@@ -682,9 +707,14 @@ async fn failed_create_cleans_late_runtime_after_reservation_was_released() {
     *deps.fail_at.lock().unwrap() = None;
     deps.actual.store(true, std::sync::atomic::Ordering::SeqCst);
     deps.events.lock().unwrap().clear();
+    deps.stopped_runtimes.lock().unwrap().clear();
     environment.tick().await.unwrap();
     assert!(!deps.actual.load(std::sync::atomic::Ordering::SeqCst));
-    assert_eq!(*deps.events.lock().unwrap(), ["retire", "remove"]);
+    assert_eq!(
+        *deps.events.lock().unwrap(),
+        ["retire", "remove", "commit:Failed"]
+    );
+    assert_eq!(*deps.stopped_runtimes.lock().unwrap(), [vec!["a-1"]]);
     assert_eq!(
         environment.sync().await.unwrap().record.state,
         EnvironmentState::Failed
@@ -719,6 +749,7 @@ async fn failed_create_releases_reservation_even_when_cleanup_and_commit_fail() 
     let failed = environment.sync().await.unwrap().record;
     assert_eq!(failed.state, EnvironmentState::Failed);
     assert!(!failed.resources_held);
+    assert!(deps.stopped_runtimes.lock().unwrap().is_empty());
     assert_eq!(node.used(), Resources::default());
 }
 
@@ -829,8 +860,15 @@ async fn timed_out_start_releases_capacity_before_cleanup() {
     assert!(task.await.unwrap().is_err());
     assert_eq!(
         *deps.events.lock().unwrap(),
-        ["start", "commit:Failed", "retire", "remove"]
+        [
+            "start",
+            "commit:Failed",
+            "retire",
+            "remove",
+            "commit:Failed"
+        ]
     );
+    assert_eq!(*deps.stopped_runtimes.lock().unwrap(), [vec!["a-1"]]);
     assert_eq!(node.used(), Resources::default());
 }
 
