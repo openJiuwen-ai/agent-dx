@@ -192,7 +192,7 @@ impl Session {
             let mut command = redis::cmd("EVAL");
             command
                 .arg(
-                    r#"
+                    format!("{}{}", business_summary::APPLY, r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
                 local tail=tonumber(ARGV[5])
                 if ARGV[6] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[6] then return 0 end
@@ -201,6 +201,7 @@ impl Session {
                 local facts=cjson.decode(ARGV[3])
                 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
                 if (redis.call('HGET',KEYS[3],facts[4]) or '') ~= facts[5] then return 0 end
+                business_apply(KEYS[3],facts)
                 redis.call('HSET',KEYS[3],facts[4],facts[6])
                 redis.call('HDEL',KEYS[3],facts[1])
                 local count=tonumber(ARGV[4]); for i=8,7+count*2,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
@@ -214,7 +215,7 @@ impl Session {
                 end
                 if ARGV[6] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[7]) end
                 redis.call('HDEL',KEYS[1],ARGV[cursor]); return 1
-            "#,
+            "#),
                 )
                 .arg(4)
                 .arg(&self.store.key)

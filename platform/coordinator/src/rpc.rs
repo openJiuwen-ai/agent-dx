@@ -28,6 +28,10 @@ mod maintenance;
 mod metrics;
 mod node_directory;
 mod node_retirement;
+#[cfg(test)]
+mod observability_latency_tests;
+#[cfg(test)]
+mod observability_load_tests;
 mod observation;
 mod recovery;
 mod resume;
@@ -945,7 +949,7 @@ impl CoordinatorRpc {
         tokio::spawn(run_claim_batches(session.clone(), claim_requests));
         let volume_changes = session.committed_changes();
         let monitoring = session.clone();
-        let business = match monitoring.business_counters().await {
+        let business = match monitoring.reconcile_business_counters().await {
             Ok(counters) => Some(observation::BusinessSnapshot {
                 counters,
                 refreshed: std::time::Instant::now(),
@@ -1088,6 +1092,32 @@ impl CoordinatorRpc {
                         cursor = 0;
                         found = false;
                         tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+        // Reconciliation can span many bounded pages while writes continue.
+        // Keep it independent of the one-second scalar-cache reader, and let
+        // only that reader publish snapshots so an older audit result cannot
+        // overwrite a newer read.
+        let audit_owner = weak.clone();
+        let audit = monitoring.clone();
+        tokio::spawn(async move {
+            let mut reconciled = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if audit_owner.strong_count() == 0 {
+                    break;
+                }
+                if reconciled.elapsed() < Duration::from_secs(300) {
+                    continue;
+                }
+                reconciled = std::time::Instant::now();
+                match audit.reconcile_business_counters().await {
+                    Ok(_) => (),
+                    Err(Error::Conflict) => break,
+                    Err(error) => {
+                        adx_observability::warn!(%error, "business summary reconciliation deferred")
                     }
                 }
             }
