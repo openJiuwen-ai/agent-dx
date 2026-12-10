@@ -47,6 +47,51 @@ fn cross_node_and_hold_references_never_produce_a_false_zero() {
 }
 
 #[test]
+fn reference_metadata_follows_the_remaining_live_owners() {
+    let mut index = References::default();
+    let mut small = artifact(1);
+    small.size_bytes = 10;
+    small.scope = "remaining".into();
+    let mut large = small.clone();
+    large.size_bytes = 20;
+    large.scope = "departing".into();
+    index.replace([], [small.clone(), large.clone(), large.clone()]);
+    let initial = index.view();
+    index.replace([large.clone()], []);
+    assert!(std::sync::Arc::ptr_eq(&initial, &index.view()));
+    index.replace([large], []);
+    let current = index.view();
+    assert_eq!(current.artifacts[&identity(&small)].as_ref(), &small);
+    assert_eq!(index.count(&small), 1);
+    assert_eq!(
+        index.changes_since(initial.version).unwrap(),
+        vec![identity(&small)]
+    );
+    assert_eq!(
+        initial.artifacts[&identity(&small)].size_bytes,
+        20,
+        "captured view changed"
+    );
+}
+
+#[test]
+fn reference_metadata_does_not_keep_a_retired_scope_at_the_same_size() {
+    let mut index = References::default();
+    let mut a = artifact(1);
+    a.scope = "a".into();
+    let mut b = a.clone();
+    b.scope = "b".into();
+    index.replace([], [a.clone(), b.clone()]);
+    let chosen = index.view().artifacts[&identity(&a)].as_ref().clone();
+    let remaining = if chosen.scope == "a" { b } else { a };
+    index.replace([chosen], []);
+    assert_eq!(
+        index.view().artifacts[&identity(&remaining)].as_ref(),
+        &remaining
+    );
+}
+
+#[test]
 fn local_references_protect_deletion_without_entering_the_global_wire_view() {
     let mut index = References::default();
     let mut local = artifact(1);
@@ -247,7 +292,7 @@ async fn independent_writes_and_reads_do_not_wait_for_a_slow_snapshot_transactio
     use super::*;
     let cache = InspectionCache::default();
     cache
-        .publish(InspectionInventory::default(), 0)
+        .publish(InspectionInventory::default(), 0, cache.invalidate())
         .await
         .unwrap();
     let mut slow = cache.begin("snapshot:slow".into()).await;

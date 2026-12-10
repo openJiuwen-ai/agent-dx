@@ -11,11 +11,38 @@ pub(super) struct InspectionCache {
     ready: AtomicBool,
     generation: AtomicU64,
     transport_generation: Arc<AtomicU64>,
-    recovery: tokio::sync::RwLock<()>,
+    recovery: std::sync::Mutex<RecoveryState>,
     writers: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
+    #[cfg(test)]
+    recovery_pause: std::sync::Mutex<Option<(bool, Arc<catalog::RecoveryPause>)>>,
+}
+
+/// A rebuild publishes only if no write crossed its captured revision.
+#[derive(Default)]
+struct RecoveryState {
+    revision: u64,
+    pending: usize,
 }
 
 impl InspectionCache {
+    #[cfg(test)]
+    async fn pause_recovery(&self, after_read: bool) {
+        let pause = {
+            let mut pause = self.recovery_pause.lock().unwrap();
+            if pause
+                .as_ref()
+                .is_some_and(|(stage, _)| *stage == after_read)
+            {
+                pause.take().map(|(_, pause)| pause)
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            pause.read.notify_one();
+            pause.resume.notified().await;
+        }
+    }
     pub(super) fn new(transport_generation: Arc<AtomicU64>) -> Self {
         Self {
             generation: AtomicU64::new(transport_generation.load(Ordering::Acquire)),
@@ -24,8 +51,14 @@ impl InspectionCache {
         }
     }
 
-    pub(super) fn invalidate(&self) {
+    pub(super) fn invalidate(&self) -> u64 {
+        let mut recovery = self
+            .recovery
+            .lock()
+            .expect("inspection recovery state poisoned");
+        recovery.revision += 1;
         self.ready.store(false, Ordering::Release);
+        recovery.revision
     }
 
     pub(super) async fn read<T>(
@@ -56,24 +89,37 @@ impl InspectionCache {
         }
     }
 
-    async fn publish(&self, rebuilt: InspectionInventory, generation: u64) -> Result<()> {
+    async fn publish(
+        &self,
+        rebuilt: InspectionInventory,
+        generation: u64,
+        revision: u64,
+    ) -> Result<()> {
         let mut value = self.value.lock().await;
-        if generation != self.transport_generation.load(Ordering::Acquire) {
-            self.invalidate();
+        let recovery = self
+            .recovery
+            .lock()
+            .expect("inspection recovery state poisoned");
+        if generation != self.transport_generation.load(Ordering::Acquire)
+            || recovery.revision != revision
+            || recovery.pending != 0
+        {
+            drop(recovery);
+            drop(value);
             return Err(Error::Unavailable(
-                "inspection transport changed before publication".into(),
+                "inspection changed during recovery; retry".into(),
             ));
         }
         let retired = value.replace(rebuilt);
         self.generation.store(generation, Ordering::Release);
         self.ready.store(true, Ordering::Release);
+        drop(recovery);
         drop(value);
         drop(retired);
         Ok(())
     }
 
     pub(super) async fn begin(&self, key: String) -> InspectionWrite<'_> {
-        let recovery = self.recovery.read().await;
         let lock = {
             let mut writers = self
                 .writers
@@ -93,9 +139,8 @@ impl InspectionCache {
         InspectionWrite {
             cache: self,
             generation: self.transport_generation.load(Ordering::Acquire),
-            completed: true,
+            started: false,
             _object: object,
-            _recovery: recovery,
         }
     }
 
@@ -111,13 +156,18 @@ impl InspectionCache {
 pub(super) struct InspectionWrite<'a> {
     cache: &'a InspectionCache,
     generation: u64,
-    completed: bool,
+    started: bool,
     _object: tokio::sync::OwnedMutexGuard<()>,
-    _recovery: tokio::sync::RwLockReadGuard<'a, ()>,
 }
 impl InspectionWrite<'_> {
     pub(super) fn begin_write(&mut self) {
-        self.completed = false;
+        let mut recovery = self
+            .cache
+            .recovery
+            .lock()
+            .expect("inspection recovery state poisoned");
+        recovery.pending += 1;
+        self.started = true;
     }
 
     pub(super) async fn finish<R>(
@@ -141,13 +191,31 @@ impl InspectionWrite<'_> {
                 self.cache.invalidate();
             }
         }
-        self.completed = true;
+        if self.started {
+            let mut recovery = self
+                .cache
+                .recovery
+                .lock()
+                .expect("inspection recovery state poisoned");
+            recovery.pending -= 1;
+            if applied {
+                recovery.revision += 1;
+            }
+            self.started = false;
+        }
     }
 }
 impl Drop for InspectionWrite<'_> {
     fn drop(&mut self) {
-        if !self.completed {
-            self.cache.invalidate();
+        if self.started {
+            let mut recovery = self
+                .cache
+                .recovery
+                .lock()
+                .expect("inspection recovery state poisoned");
+            recovery.pending -= 1;
+            recovery.revision += 1;
+            self.cache.ready.store(false, Ordering::Release);
         }
     }
 }
@@ -269,9 +337,10 @@ pub(crate) struct SharedReferences {
 impl Session {
     /// Run at startup or after an ambiguous write, before serving cached catalogs.
     pub async fn refresh_inspection_inventory(&self) -> Result<()> {
-        let _recovery = self.inspection.recovery.write().await;
         let generation = self.transport_generation();
-        self.inspection.invalidate();
+        let revision = self.inspection.invalidate();
+        #[cfg(test)]
+        self.inspection.pause_recovery(false).await;
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
         let mut command = redis::cmd("HGETALL");
@@ -280,26 +349,23 @@ impl Session {
         let mut command = redis::cmd("HGETALL");
         command.arg(format!("{}:input-holds", self.store.key));
         let holds: BTreeMap<String, String> = self.store.query(command).await?;
-        let snapshots: BTreeMap<String, Snapshot> = snapshots
-            .into_iter()
-            .map(|(id, raw)| {
+        #[cfg(test)]
+        self.inspection.pause_recovery(true).await;
+        let rebuilt = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut rebuilt = InspectionInventory::default();
+            for (_, raw) in snapshots {
                 let snapshot: Snapshot = decode(&raw)?;
                 snapshot.validate()?;
-                Ok((id, snapshot))
-            })
-            .collect::<Result<_>>()?;
-        let holds: BTreeMap<String, artifacts::ExecutionHold> = holds
-            .into_iter()
-            .map(|(id, raw)| Ok((id, decode(&raw)?)))
-            .collect::<Result<_>>()?;
-        let mut rebuilt = InspectionInventory::default();
-        for (_, snapshot) in snapshots {
-            drop(rebuilt.put_snapshot(snapshot));
-        }
-        for (id, hold) in holds {
-            drop(rebuilt.put_hold(id, hold));
-        }
-        self.inspection.publish(rebuilt, generation).await
+                drop(rebuilt.put_snapshot(snapshot));
+            }
+            for (id, raw) in holds {
+                drop(rebuilt.put_hold(id, decode(&raw)?));
+            }
+            Ok(rebuilt)
+        })
+        .await
+        .map_err(|_| Error::Unavailable("inspection recovery builder failed".into()))??;
+        self.inspection.publish(rebuilt, generation, revision).await
     }
 
     pub async fn inspection_inventory(
@@ -391,28 +457,122 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn recovery_rejects_pending_cancelled_and_superseded_work() {
+        let cache = InspectionCache::default();
+        let mut writer = cache.begin("snapshot:pending".into()).await;
+        writer.begin_write();
+        let revision = cache.invalidate();
+        assert!(cache
+            .publish(InspectionInventory::default(), 0, revision)
+            .await
+            .is_err());
+        drop(writer); // Redis may have committed before cancellation.
+        assert!(cache
+            .publish(InspectionInventory::default(), 0, revision)
+            .await
+            .is_err());
+        assert!(!cache.is_ready());
+        let old = cache.invalidate();
+        let current = cache.invalidate();
+        cache
+            .publish(InspectionInventory::default(), 0, current)
+            .await
+            .unwrap();
+        assert!(cache
+            .publish(InspectionInventory::default(), 0, old)
+            .await
+            .is_err());
+        assert!(
+            cache.is_ready(),
+            "an older rebuild invalidated the completed replacement"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated real Redis"]
+    async fn inventory_recovery_allows_commits_during_reads_and_construction() {
+        for after_read in [false, true] {
+            let rig = crate::rpc::cancellation_test_redis::Redis::new().await;
+            let session = rig.store().await.begin(1).await.unwrap();
+            session.refresh_inspection_inventory().await.unwrap();
+            let pause = Arc::new(catalog::RecoveryPause {
+                read: tokio::sync::Notify::new(),
+                resume: tokio::sync::Notify::new(),
+            });
+            *session.inspection.recovery_pause.lock().unwrap() = Some((after_read, pause.clone()));
+            let recovering = tokio::spawn({
+                let session = session.clone();
+                async move { session.refresh_inspection_inventory().await }
+            });
+            pause.read.notified().await;
+            let spec = serde_json::from_value(serde_json::json!({
+                "id":"source", "tenant_id":"tenant", "image":"image", "runtime_class":"runsc",
+                "priority":0,"resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+            }))
+            .unwrap();
+            let snapshot = Snapshot::new(
+                "concurrent".into(),
+                vec![],
+                spec,
+                "node".into(),
+                "source-1".into(),
+                adx_core::CheckpointArtifact {
+                    storage: "shared".into(),
+                    scope: String::new(),
+                    location: "point".into(),
+                    size_bytes: 10,
+                },
+            )
+            .unwrap();
+            let committed =
+                tokio::time::timeout(Duration::from_secs(2), session.publish_snapshot(snapshot))
+                    .await;
+            pause.resume.notify_one();
+            let recovered = recovering.await.unwrap();
+            committed
+                .expect("recovery blocked an independent durable commit")
+                .unwrap();
+            assert!(
+                matches!(recovered, Err(Error::Unavailable(_))),
+                "a concurrent commit must fence the old rebuild"
+            );
+            assert!(!session.inspection_ready().await);
+            session.refresh_inspection_inventory().await.unwrap();
+            assert_eq!(session.node_snapshot_view("node").await.unwrap().0.len(), 1);
+            assert!(session
+                .snapshot_artifact_owned(&adx_core::CheckpointArtifact {
+                    storage: "shared".into(),
+                    scope: String::new(),
+                    location: "point".into(),
+                    size_bytes: 10,
+                })
+                .await
+                .unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn transport_replacement_fences_an_in_flight_inventory_writer() {
         let cache = InspectionCache::default();
         cache
-            .publish(InspectionInventory::default(), 0)
+            .publish(InspectionInventory::default(), 0, cache.invalidate())
             .await
             .unwrap();
         let mut writer = cache.begin("snapshot:old".into()).await;
         writer.begin_write();
         cache.transport_generation.fetch_add(1, Ordering::AcqRel);
         assert!(!cache.is_ready());
-        // Even a freshly published view cannot accept a previous transport's result.
-        cache
-            .publish(InspectionInventory::default(), 1)
+        assert!(cache
+            .publish(InspectionInventory::default(), 1, cache.invalidate())
             .await
-            .unwrap();
+            .is_err());
         writer
             .finish(true, |_| panic!("old writer applied to a replacement view"))
             .await;
         assert!(!cache.is_ready());
         assert!(cache.read(|_| Ok(())).await.is_err());
         cache
-            .publish(InspectionInventory::default(), 1)
+            .publish(InspectionInventory::default(), 1, cache.invalidate())
             .await
             .unwrap();
         assert!(cache.is_ready());
@@ -566,7 +726,7 @@ mod tests {
         let cache = Arc::new(InspectionCache::default());
         assert!(!cache.is_ready());
         cache
-            .publish(InspectionInventory::default(), 0)
+            .publish(InspectionInventory::default(), 0, cache.invalidate())
             .await
             .unwrap();
         assert!(cache.is_ready());
@@ -592,7 +752,7 @@ mod tests {
             "a cancelled write must force authoritative recovery"
         );
         cache
-            .publish(InspectionInventory::default(), 0)
+            .publish(InspectionInventory::default(), 0, cache.invalidate())
             .await
             .unwrap();
         assert!(cache.is_ready());

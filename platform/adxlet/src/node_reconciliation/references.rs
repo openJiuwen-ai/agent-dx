@@ -1,7 +1,6 @@
 //! Publish a persistent reference view only after the inspection stream completes.
 use super::*;
 use adx_core::CheckpointArtifact;
-use std::collections::BTreeSet;
 
 #[derive(Default)]
 pub(crate) struct Published {
@@ -62,10 +61,9 @@ pub(super) async fn inspect(
             "initial references require full synchronization",
         ));
     }
-    let mut touched = BTreeSet::new();
     for identity in complete.delta.removed {
         let key = (identity.storage, identity.location);
-        if !touched.insert(key.clone()) || complete.references_reset {
+        if complete.references_reset {
             return Err(Status::data_loss("invalid reference removal"));
         }
         artifacts.remove(&key);
@@ -73,9 +71,6 @@ pub(super) async fn inspect(
     for raw in complete.delta.upsert {
         let artifact: CheckpointArtifact = raw.try_into().map_err(status)?;
         let key = (artifact.storage.clone(), artifact.location.clone());
-        if !touched.insert(key.clone()) {
-            return Err(Status::data_loss("duplicate artifact reference"));
-        }
         artifacts.insert(key, artifact);
     }
     let records = complete.records;

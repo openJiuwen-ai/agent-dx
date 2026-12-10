@@ -53,8 +53,15 @@ after Redis confirms the write. Invalidation installs holds before publishing
 Environment removals, preserving references across that handoff.
 
 Snapshot transactions serialize by Snapshot ID; hold transactions serialize by
-node. They share a read barrier only against inventory recovery. Neither waits
-for Redis with the committed inventory mutex held. A cancelled/ambiguous durable
+node. Recovery captures an invalidation revision, reads Redis, and constructs the
+complete inventory on a blocking worker. Publication briefly checks that revision,
+the transport generation and the number of pending durable writes. Intervening
+commits, ambiguous cancellations or another recovery reject that build with
+`Unavailable`; the existing recovery path retries. Writers keep progressing during
+Redis reads and construction. Sustained Snapshot/hold changes may require repeated
+rebuild attempts; recovery completion latency under that load is not established.
+Neither Redis waits nor full construction hold an inventory or recovery lock.
+A cancelled/ambiguous durable
 write or transport replacement makes the inventory unavailable until recovery.
 Reads only check readiness and capture committed data. Only an authoritative
 rebuild can publish readiness again; a committed result from an obsolete
@@ -74,7 +81,11 @@ ordered maps. Stable reads clone an `Arc`;
 a changed reference copies only tree paths for affected identities. Counts retain
 the existing conservative `(storage, location)` identity, including unscoped
 aliases; local artifacts participate in deletion exclusion but are not sent in
-the shared reference set. Each index retains at most 4096 changed identities and
+the shared reference set. Counts track the currently referenced `(size, scope)`
+variants for each identity. The published representative has the greatest current
+size and a still-referenced scope. Removing the last owner of that variant falls
+back to the remaining maximum and advances the reference version. Equal-size
+representatives are reused while still referenced. Each index retains at most 4096 changed identities and
 4 MiB of identity strings. A history gap triggers a full sync. Versions include
 the epoch and unique index revisions, so rebuilding cannot reuse a prior view's
 identity. Full/delta encoding happens outside State and inventory; concurrent

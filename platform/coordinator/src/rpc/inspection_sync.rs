@@ -204,6 +204,40 @@ mod tests {
         }
     }
     #[test]
+    fn removing_a_snapshot_owner_sends_the_remaining_environment_metadata() {
+        let mut env = References::default();
+        let mut inventory = References::default();
+        let mut small = artifact(1);
+        small.size_bytes = 10;
+        small.scope = "environment".into();
+        let mut large = small.clone();
+        large.size_bytes = 20;
+        large.scope = "snapshot".into();
+        env.replace([], [small.clone()]);
+        inventory.replace([], [large.clone()]);
+        let full = encode_references(&env.view(), &inventory.view(), None);
+        assert_eq!(
+            pb::ArtifactReferenceDelta::decode(full.as_slice())
+                .unwrap()
+                .upsert[0]
+                .size_bytes,
+            20
+        );
+        let before = inventory.view();
+        inventory.replace([large], []);
+        let delta = encode_references(
+            &env.view(),
+            &inventory.view(),
+            inventory.changes_since(before.version),
+        );
+        let delta = pb::ArtifactReferenceDelta::decode(delta.as_slice()).unwrap();
+        assert!(
+            delta.removed.is_empty(),
+            "another node's environment still retains the identity"
+        );
+        assert_eq!(delta.upsert, vec![small.into()]);
+    }
+    #[test]
     fn encoded_view_is_shared_and_delta_preserves_other_reference_owners() {
         let mut env = References::default();
         let mut inventory = References::default();
