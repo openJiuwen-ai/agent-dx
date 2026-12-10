@@ -31,6 +31,26 @@ pub struct BackendInode {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct FileHandle(pub u64);
 
+/// One internal file read. Backends may ignore the expected contiguous range.
+/// The hint is metadata-only, in file bytes, and applies only to this call;
+/// it neither enlarges `size` nor conveys authority or changes the file version.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadRequest {
+    pub offset: u64,
+    pub size: usize,
+    pub expected_range: Option<std::ops::Range<u64>>,
+}
+
+impl ReadRequest {
+    pub fn new(offset: u64, size: usize) -> Self {
+        Self {
+            offset,
+            size,
+            expected_range: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CopyFileRange {
     pub source: FileHandle,

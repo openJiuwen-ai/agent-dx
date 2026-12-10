@@ -345,19 +345,6 @@ pub trait Backend: Send + Sync {
         Ok(out)
     }
 
-    /// Install a per-handle metadata-only range hint. This neither reads body
-    /// bytes nor grants access; backends without source caching keep a no-op.
-    /// Invalid handles/ranges or an expired deadline may return an error.
-    fn set_read_source_range(
-        &self,
-        _ctx: &types::RequestContext,
-        _handle: types::FileHandle,
-        _range: std::ops::Range<u64>,
-        _deadline: std::time::Instant,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     fn supports_async_reads(&self) -> bool {
         false
     }
@@ -369,8 +356,7 @@ pub trait Backend: Send + Sync {
         self: std::sync::Arc<Self>,
         _ctx: types::RequestContext,
         _handle: types::FileHandle,
-        _offset: u64,
-        _size: usize,
+        _read: types::ReadRequest,
         _deadline: std::time::Instant,
         _lifetime: crate::node::read::admission::ReadLifetime,
     ) -> Result<Option<crate::node::read::admission::ReadReplyFuture>> {
@@ -383,10 +369,10 @@ pub trait Backend: Send + Sync {
         &self,
         ctx: &types::RequestContext,
         handle: types::FileHandle,
-        offset: u64,
-        size: usize,
+        read: types::ReadRequest,
     ) -> Result<prost::bytes::Bytes> {
-        self.read_owned(ctx, handle, offset, size).map(Into::into)
+        self.read_owned(ctx, handle, read.offset, read.size)
+            .map(Into::into)
     }
 
     /// 返回底层确认的实际字节数；不能把部分成功或未知结果报成整笔成功。
