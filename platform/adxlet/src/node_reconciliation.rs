@@ -144,19 +144,23 @@ pub async fn reconcile_node(
             catalog_retry = true;
             status(error)
         };
-        let records = catalog
-            .records
-            .into_iter()
-            .map(TryInto::try_into)
-            .collect::<adx_core::Result<Vec<_>>>()
-            .map_err(&mut invalid_catalog)?;
-        let snapshots = catalog
-            .snapshots
-            .into_iter()
-            .map(TryInto::try_into)
-            .collect::<adx_core::Result<Vec<_>>>()
-            .map_err(&mut invalid_catalog)?;
-        let retained = catalog.retained;
+        let (records, snapshots, retained) = tokio::task::spawn_blocking(move || {
+            let records = catalog
+                .records
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<adx_core::Result<Vec<_>>>()?;
+            let snapshots = catalog
+                .snapshots
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<adx_core::Result<Vec<_>>>()?;
+            Ok::<_, adx_core::Error>((records, snapshots, catalog.retained))
+        })
+        .await
+        .map_err(|_| adx_core::Error::Unavailable("node catalog conversion failed".into()))
+        .and_then(|converted| converted)
+        .map_err(&mut invalid_catalog)?;
         reporting.begin_recovery(generation, true).await?;
         let recovery = async {
             if let Some(basis) = basis {
@@ -184,12 +188,7 @@ pub async fn reconcile_node(
                 Ok(())
             } else {
                 let result = manager
-                    .reconcile_recovery(
-                        records,
-                        snapshots,
-                        retained.artifacts.values().cloned().collect(),
-                        journal,
-                    )
+                    .reconcile_recovery(records, snapshots, retained.artifacts.clone(), journal)
                     .await
                     .map_err(status);
                 // Complete authority/inventory and the resource ledger are

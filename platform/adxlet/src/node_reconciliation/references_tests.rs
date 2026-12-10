@@ -103,3 +103,41 @@ async fn full_reference_build_keeps_the_event_loop_responsive() {
     assert_eq!(catalog.retained.version, "1/2/3");
     assert_eq!(catalog.retained.session, "boot");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn journal_assignment_scan_keeps_the_event_loop_responsive() {
+    let record: adx_core::EnvironmentRecord = serde_json::from_value(serde_json::json!({
+        "spec":{"id":"source","tenant_id":"t","image":"image","runtime_class":"runc","priority":0,"resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0}},
+        "assignment":{"environment_id":"source","node_id":"n","shard_id":0,"generation":1,"devices":[]},
+        "runtime":{"id":"source-1","ip":"10.0.0.2"},"state":"Running","revision":1,"resources_held":true,
+        "restart_attempts":0,"restart_pending":false,"execution_artifacts":[]
+    })).unwrap();
+    let expected = record.assignment.clone();
+    let template: pb::EnvironmentRecord = record.try_into().unwrap();
+    let records = (0..100_000)
+        .map(|i| {
+            let mut record = template.clone();
+            let id = format!("environment-{i}");
+            record.spec.as_mut().unwrap().id = id.clone();
+            record.assignment.as_mut().unwrap().environment_id = id.clone();
+            record.runtime.as_mut().unwrap().id = format!("{id}-1");
+            record
+        })
+        .collect();
+    let catalog = adx_protocol::inspection::Complete {
+        records,
+        snapshots: vec![],
+        delta: Default::default(),
+        coordinator_epoch: 1,
+        references_version: "1/2/3".into(),
+        references_reset: true,
+        node_directory_version: 0,
+        snapshot_directory_version: 0,
+        recovery_generation: 0,
+    };
+    let (found, version) = responsive(lookup_assignment(catalog, expected))
+        .await
+        .unwrap();
+    assert!(!found);
+    assert_eq!(version, "1/2/3");
+}

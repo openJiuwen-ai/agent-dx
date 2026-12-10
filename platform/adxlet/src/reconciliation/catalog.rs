@@ -7,6 +7,18 @@ pub(super) struct Catalog {
     pub references: Option<Arc<controller::CheckpointReferences>>,
 }
 impl Catalog {
+    pub async fn build(
+        node_id: String,
+        records: Vec<EnvironmentRecord>,
+        snapshots: Vec<Snapshot>,
+        retained: impl FnOnce() -> Option<controller::CheckpointReferences> + Send + 'static,
+    ) -> Result<Self> {
+        // Vec callers build their map only after accepted lifecycle work is fenced.
+        tokio::task::spawn_blocking(move || Self::new(&node_id, records, snapshots, retained()))
+            .await
+            .map_err(|_| Error::Unavailable("node catalog builder failed".into()))?
+    }
+
     pub fn new(
         node_id: &str,
         records: Vec<EnvironmentRecord>,

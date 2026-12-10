@@ -48,6 +48,7 @@ pub(super) async fn inspect(
     )
     .await?;
     if epoch != manager.observed_coordinator_epoch() {
+        drop(tokio::task::spawn_blocking(move || drop((base, catalog))));
         return Err(Status::failed_precondition("inspection epoch changed"));
     }
     {
@@ -56,11 +57,17 @@ pub(super) async fn inspect(
             .lock()
             .expect("inspection references poisoned");
         if !std::sync::Arc::ptr_eq(&view, &base) {
+            drop(view);
+            drop(tokio::task::spawn_blocking(move || drop((base, catalog))));
             return Err(Status::aborted("reference view advanced"));
         }
         let retired = std::mem::replace(&mut *view, catalog.retained.clone());
         drop(view);
         drop(retired);
+    }
+    if !std::sync::Arc::ptr_eq(&base, &catalog.retained) {
+        // A reset can retire a whole map; its final release must not occupy the event loop.
+        drop(tokio::task::spawn_blocking(move || drop(base)));
     }
     Ok(catalog)
 }
@@ -160,6 +167,24 @@ async fn decode(
     .await
     .map_err(|_| Status::internal("inspection decoder failed"))?
     .map_err(|error| *error)
+}
+
+/// Scan a completed directory without publishing a journal lookup's version yet.
+pub(crate) async fn lookup_assignment(
+    catalog: adx_protocol::inspection::Complete,
+    expected: adx_core::Assignment,
+) -> adx_core::Result<(bool, String)> {
+    tokio::task::spawn_blocking(move || {
+        for current in catalog.records {
+            let current: adx_core::EnvironmentRecord = current.try_into()?;
+            if current.assignment == expected {
+                return Ok((true, catalog.references_version));
+            }
+        }
+        Ok((false, catalog.references_version))
+    })
+    .await
+    .map_err(|_| adx_core::Error::Unavailable("assignment scan failed".into()))?
 }
 
 #[cfg(test)]

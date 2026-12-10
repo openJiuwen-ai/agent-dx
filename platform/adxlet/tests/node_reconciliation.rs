@@ -1,5 +1,7 @@
 #[path = "common/authority.rs"]
 mod authority;
+#[path = "node_reconciliation/reference_recovery.rs"]
+mod reference_recovery;
 use adx_core::{EnvironmentSpec, Error, Result};
 use adxlet::{RuntimeDriver, RuntimeObservation};
 use async_trait::async_trait;

@@ -1181,25 +1181,21 @@ impl StateSink for CoordinatorStateSink {
         };
         let mut request = Request::new(query);
         adx_observability::trace::inject_metadata(request.metadata_mut());
-        let catalog = tokio::time::timeout(
-            self.timeout,
-            crate::node_reconciliation::references::fetch(&mut client, request, self.timeout),
-        )
+        let expected = record.assignment.clone();
+        let (found, version) = tokio::time::timeout(self.timeout, async {
+            let catalog =
+                crate::node_reconciliation::references::fetch(&mut client, request, self.timeout)
+                    .await
+                    .map_err(dependency_status)?;
+            crate::node_reconciliation::references::lookup_assignment(catalog, expected).await
+        })
         .await
-        .map_err(|_| Error::Unavailable("assignment lookup RPC timed out".into()))?
-        .map_err(dependency_status)?;
+        .map_err(|_| Error::Unavailable("assignment lookup RPC timed out".into()))??;
         *self
             .inspection_version
             .lock()
-            .map_err(|_| Error::Unavailable("inspection version poisoned".into()))? =
-            catalog.references_version;
-        for current in catalog.records {
-            let current: EnvironmentRecord = current.try_into()?;
-            if current.assignment == record.assignment {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+            .map_err(|_| Error::Unavailable("inspection version poisoned".into()))? = version;
+        Ok(found)
     }
 
     async fn prepare_execution(

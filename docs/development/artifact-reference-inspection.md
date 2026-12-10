@@ -43,8 +43,16 @@ The node runs final decoding and reference-map construction on blocking workers.
 After construction it checks the observed epoch and the published base again
 before swapping views, so CPU work leaves its single-thread event loop available
 for reports. The node uses a progress timeout for opening the stream and receiving each
-chunk; its heartbeat reporter continues independently. Journal assignment checks
-also retain their total RPC timeout, even when chunks keep arriving.
+chunk; its heartbeat reporter continues independently. Startup recovery takes the
+completed persistent map directly. Typed record conversion and recovery/live
+catalog construction run on blocking workers after the existing lifecycle fence.
+The existing Vec-based Rust entry builds its input map in that same worker.
+Only an actual startup cache sweep materializes the full global retention Vec; local/object
+stores process large retention lists in small batches, outside cache locks, while
+their asynchronous filesystem work keeps its existing cancellation behavior.
+Retired published reference maps are released outside the event loop. Journal assignment checks
+also run their record scan on a blocking worker and retain one total timeout
+covering reception, decoding and scanning, even when chunks keep arriving.
 
 ## Committed indexes and locking
 
