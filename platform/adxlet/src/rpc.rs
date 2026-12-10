@@ -1109,6 +1109,7 @@ pub struct CoordinatorStateSink {
     client: Arc<
         std::sync::RwLock<pb::coordinator_service_client::CoordinatorServiceClient<RpcChannel>>,
     >,
+    inspection_version: Arc<std::sync::Mutex<String>>,
     session_id: String,
     timeout: Duration,
 }
@@ -1133,6 +1134,7 @@ impl CoordinatorStateSink {
             client: Arc::new(std::sync::RwLock::new(
                 pb::coordinator_service_client::CoordinatorServiceClient::new(channel),
             )),
+            inspection_version: Arc::default(),
             session_id: String::new(),
             timeout,
         })
@@ -1168,24 +1170,32 @@ impl StateSink for CoordinatorStateSink {
             .read()
             .expect("shared state lock poisoned")
             .clone();
-        let mut request = Request::new(pb::InspectNodeRequest {
+        let query = pb::InspectNodeRequest {
             node_id: record.assignment.node_id.clone(),
             session_id: self.session_id.clone(),
-        });
+            references_version: self
+                .inspection_version
+                .lock()
+                .map_err(|_| Error::Unavailable("inspection version poisoned".into()))?
+                .clone(),
+        };
+        let mut request = Request::new(query);
         adx_observability::trace::inject_metadata(request.metadata_mut());
-        request.set_timeout(self.timeout);
-        let catalog = tokio::time::timeout(self.timeout, client.inspect_node(request))
-            .await
-            .map_err(|_| Error::Unavailable("assignment lookup RPC timed out".into()))?
-            .map_err(dependency_status)?
-            .into_inner();
-        for current in catalog.records {
-            let current: EnvironmentRecord = current.try_into()?;
-            if current.assignment == record.assignment {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let expected = record.assignment.clone();
+        let (found, version) = tokio::time::timeout(self.timeout, async {
+            let catalog =
+                crate::node_reconciliation::references::fetch(&mut client, request, self.timeout)
+                    .await
+                    .map_err(dependency_status)?;
+            crate::node_reconciliation::references::lookup_assignment(catalog, expected).await
+        })
+        .await
+        .map_err(|_| Error::Unavailable("assignment lookup RPC timed out".into()))??;
+        *self
+            .inspection_version
+            .lock()
+            .map_err(|_| Error::Unavailable("inspection version poisoned".into()))? = version;
+        Ok(found)
     }
 
     async fn prepare_execution(

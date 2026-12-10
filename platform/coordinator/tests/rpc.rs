@@ -1,3 +1,6 @@
+#[path = "common/inspection.rs"]
+mod inspection;
+use inspection::inspect as receive_inspection;
 mod common;
 #[path = "rpc/environment_control.rs"]
 mod environment_control;
@@ -553,13 +556,17 @@ async fn lifecycle_rpc_scenario() {
         .register_node(register.clone())
         .await
         .unwrap();
-    node_coordinator
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "boot-1".into(),
-        })
-        .await
-        .unwrap();
+    receive_inspection(
+        node_coordinator
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot-1".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap();
     register.heartbeat_sequence += 1;
     register.reconciling = false;
     register.accepting_allocations = true;
@@ -1408,21 +1415,27 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
     report.accepting_allocations = false;
     report.reconciling = true;
     node.register_node(report.clone()).await.unwrap();
-    assert!(node
-        .inspect_node(pb::InspectNodeRequest {
+    assert!(receive_inspection(
+        node.inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
-            session_id: "wrong".into()
+            session_id: "wrong".into(),
+            ..Default::default()
         })
         .await
-        .is_err());
-    let catalog = node
-        .inspect_node(pb::InspectNodeRequest {
+    )
+    .await
+    .is_err());
+    let catalog = receive_inspection(
+        node.inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: report.session_id.clone(),
+            ..Default::default()
         })
-        .await
-        .unwrap()
-        .into_inner();
+        .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert!(catalog.records.is_empty());
     assert_eq!(catalog.coordinator_epoch, session.epoch());
     report.heartbeat_sequence = 2;
@@ -1468,26 +1481,32 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
     .await
     .unwrap();
     assert_eq!(session.snapshot().await.unwrap().routes().unwrap().len(), 1);
-    let live_catalog = node
-        .inspect_node(pb::InspectNodeRequest {
+    let live_catalog = receive_inspection(
+        node.inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: report.session_id.clone(),
+            ..Default::default()
         })
-        .await
-        .unwrap()
-        .into_inner();
+        .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert_eq!(live_catalog.records.len(), 1);
     report.heartbeat_sequence = 3;
     report.accepting_allocations = false;
     node.register_node(report.clone()).await.unwrap();
-    let catalog = node
-        .inspect_node(pb::InspectNodeRequest {
+    let catalog = receive_inspection(
+        node.inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: report.session_id.clone(),
+            ..Default::default()
         })
-        .await
-        .unwrap()
-        .into_inner();
+        .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert_eq!(catalog.records.len(), 1);
     assert_eq!(session.snapshot().await.unwrap().routes().unwrap().len(), 1);
     report.heartbeat_sequence = 4;
@@ -1524,14 +1543,17 @@ async fn heartbeat_expiry_reconciliation_and_old_session_fencing() {
     report.accepting_allocations = false;
     report.reconciling = true;
     node.register_node(report.clone()).await.unwrap();
-    let snapshot = node
-        .inspect_node(pb::InspectNodeRequest {
+    let snapshot = receive_inspection(
+        node.inspect_node(pb::InspectNodeRequest {
             node_id: "node".into(),
             session_id: report.session_id.clone(),
+            ..Default::default()
         })
-        .await
-        .unwrap()
-        .into_inner();
+        .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert_eq!(snapshot.records.len(), 1);
     assert_eq!(
         snapshot.records[0].state,
@@ -1735,13 +1757,17 @@ async fn node_restart_before_expiry_requires_new_session_at_registered_endpoint(
         .register_node(report.clone())
         .await
         .unwrap();
-    node_coordinator
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "boot-1".into(),
-        })
-        .await
-        .unwrap();
+    receive_inspection(
+        node_coordinator
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot-1".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap();
     report.heartbeat_sequence = 2;
     report.reconciling = false;
     report.accepting_allocations = true;
@@ -1834,14 +1860,18 @@ async fn node_restart_before_expiry_requires_new_session_at_registered_endpoint(
             .code(),
         tonic::Code::FailedPrecondition
     );
-    let catalog = node_coordinator
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "boot-2".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let catalog = receive_inspection(
+        node_coordinator
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot-2".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert_eq!(catalog.records, vec![running.clone()]);
     second
         .reconcile(
@@ -1994,14 +2024,17 @@ async fn coordinator_restart_retains_silent_nodes_until_a_probe_declares_them_lo
                 .is_empty());
         }
         node.register_node(report).await.unwrap();
-        let catalog = node
-            .inspect_node(pb::InspectNodeRequest {
+        let catalog = receive_inspection(
+            node.inspect_node(pb::InspectNodeRequest {
                 node_id: "node".into(),
                 session_id: "boot".into(),
+                ..Default::default()
             })
-            .await
-            .unwrap()
-            .into_inner();
+            .await,
+        )
+        .await
+        .unwrap()
+        .into_inner();
         let stored = session.get("held").await.unwrap();
         // Both a timely and a late registration confirm the recovered node
         // (relay-01): only probe evidence of a dead address invalidates.
@@ -2506,13 +2539,17 @@ async fn snapshot_rpc_enforces_tenant_and_rejects_busy_deletion() {
         .register_node(register.clone())
         .await
         .unwrap();
-    node_coordinator
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "boot-1".into(),
-        })
-        .await
-        .unwrap();
+    receive_inspection(
+        node_coordinator
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot-1".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap();
     register.heartbeat_sequence += 1;
     register.reconciling = false;
     register.accepting_allocations = true;
@@ -3195,14 +3232,18 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         devices: vec![],
     };
     client.register_node(report.clone()).await.unwrap();
-    let catalog = client
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "gc-boot".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let catalog = receive_inspection(
+        client
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "gc-boot".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert!(catalog.records.is_empty());
     assert_eq!(catalog.snapshots.len(), 1);
     manager
@@ -4117,13 +4158,17 @@ async fn shared_checkpoint_recovery(
         (&mut target, &mut target_report),
     ] {
         client.register_node(report.clone()).await.unwrap();
-        client
-            .inspect_node(pb::InspectNodeRequest {
-                node_id: report.node_id.clone(),
-                session_id: report.session_id.clone(),
-            })
-            .await
-            .unwrap();
+        receive_inspection(
+            client
+                .inspect_node(pb::InspectNodeRequest {
+                    node_id: report.node_id.clone(),
+                    session_id: report.session_id.clone(),
+                    ..Default::default()
+                })
+                .await,
+        )
+        .await
+        .unwrap();
         report.heartbeat_sequence = 2;
         report.reconciling = false;
         report.accepting_allocations = true;
@@ -4195,13 +4240,17 @@ async fn shared_checkpoint_recovery(
     target_report.reconciling = true;
     target_report.accepting_allocations = false;
     target.register_node(target_report.clone()).await.unwrap();
-    target
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "target".into(),
-            session_id: "target-boot".into(),
-        })
-        .await
-        .unwrap();
+    receive_inspection(
+        target
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "target".into(),
+                session_id: "target-boot".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap();
     target_report.heartbeat_sequence += 1;
     target_report.reconciling = false;
     target_report.accepting_allocations = true;
@@ -4316,16 +4365,20 @@ async fn shared_checkpoint_recovery(
     source_report.reconciling = true;
     source_report.accepting_allocations = false;
     source.register_node(source_report).await.unwrap();
-    let catalog = source
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "source".into(),
-            session_id: "source-boot".into(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let catalog = receive_inspection(
+        source
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "source".into(),
+                session_id: "source-boot".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     assert!(catalog.records.is_empty());
-    assert_eq!(catalog.retained_artifacts.len(), 1);
+    assert_eq!(catalog.delta.upsert.len(), 1);
     let returned_dir = tempfile::tempdir().unwrap();
     let returned_store = Arc::new(
         ObjectCheckpointStore::new_scoped(
@@ -4365,7 +4418,8 @@ async fn shared_checkpoint_recovery(
     .with_checkpointing(returned_store.clone(), Arc::new(LocalChecks))
     .unwrap();
     let retained = catalog
-        .retained_artifacts
+        .delta
+        .upsert
         .into_iter()
         .map(|cp| adx_core::CheckpointArtifact::try_from(cp).unwrap())
         .collect();
@@ -4432,15 +4486,21 @@ async fn inspect_node_uses_committed_cache_when_redis_is_unavailable() {
     let request = pb::InspectNodeRequest {
         node_id: "node".into(),
         session_id: "cache-session".into(),
+        ..Default::default()
     };
-    let before = node
-        .inspect_node(request.clone())
+    let before = receive_inspection(node.inspect_node(request.clone()).await)
         .await
         .unwrap()
         .into_inner();
     redis.crash();
-    let after = node.inspect_node(request).await.unwrap().into_inner();
-    assert_eq!(after, before);
+    let after = receive_inspection(node.inspect_node(request).await)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        after, before,
+        "committed directory and reference versions must be reused"
+    );
     // Empty background sweeps use the same committed inventory; neither a
     // recovery check nor dormant expiration needs a fresh durable catalog.
     assert_eq!(rpc.resume_pending().await.unwrap(), 0);
@@ -4707,10 +4767,14 @@ async fn a_real_two_step_registration_survives_a_primary_change_without_reconcil
         ..Default::default()
     };
     node.register_node(first.clone()).await.unwrap();
-    node.inspect_node(pb::InspectNodeRequest {
-        node_id: "node".into(),
-        session_id: "boot".into(),
-    })
+    receive_inspection(
+        node.inspect_node(pb::InspectNodeRequest {
+            node_id: "node".into(),
+            session_id: "boot".into(),
+            ..Default::default()
+        })
+        .await,
+    )
     .await
     .unwrap();
     let mut second = first.clone();

@@ -76,13 +76,17 @@ async fn terminal_seed_create_failure_scenario() {
         ..Default::default()
     };
     node_client.register_node(register.clone()).await.unwrap();
-    node_client
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "golden-boot".into(),
-        })
-        .await
-        .unwrap();
+    receive_inspection(
+        node_client
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "golden-boot".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap();
     register.heartbeat_sequence += 1;
     register.reconciling = false;
     register.accepting_allocations = true;

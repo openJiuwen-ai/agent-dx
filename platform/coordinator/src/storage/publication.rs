@@ -342,18 +342,12 @@ impl Session {
         let mut try_cache = !attaches_artifacts && ordinary_lifecycle_record(&record);
         while attempts != 0 {
             attempts -= 1;
-            // Match artifact -> object publication -> inspection ordering used
-            // by failure recovery. Header comparisons must be read after joining
-            // the metadata queue, rather than racing every restored execution.
+            // Artifact exclusion and this object's publication queue fence its
+            // references. Only Volume catalog changes compare the shared header.
             let mut write = self
                 .store
                 .publication_prepare(self.epoch, vec![field.clone()])
                 .await;
-            let inspection = if attaches_artifacts || volumes::has_volumes(&record.spec) {
-                Some(self.inspection.lock().await)
-            } else {
-                None
-            };
             let catalog = if volumes::has_volumes(&record.spec) {
                 Some(
                     self.volume_slice([&record.spec], [record.assignment.node_id.as_str()])
@@ -390,7 +384,7 @@ impl Session {
                 continue;
             }
             let mut counters = CounterUpdate::new(field.clone(), counter)?;
-            let current_header = self.header(&header)?;
+            self.header(&header)?;
             let previous = old
                 .as_deref()
                 .map(decode::<StoredEnvironment>)
@@ -515,13 +509,6 @@ impl Session {
                     .arg(&catalog.header_value)
                     .arg(encode(&catalog.advanced_header()?)?);
                 catalog.append_writes(&mut command)?;
-            } else if attaches_artifacts {
-                let mut advanced = current_header.clone();
-                advanced.advance()?;
-                command
-                    .arg(header.as_deref().ok_or(Error::Conflict)?)
-                    .arg(encode(&advanced)?)
-                    .arg(0);
             } else {
                 command.arg("").arg("").arg(0);
             }
@@ -538,7 +525,7 @@ impl Session {
                 record.spec.id.clone(),
                 Some(Arc::new(next)),
             )];
-            if catalog.is_some() || attaches_artifacts {
+            if catalog.is_some() {
                 write.begin_write();
             } else {
                 write.begin_object_write();
@@ -553,7 +540,6 @@ impl Session {
                     // Never replay an uncertain EVAL using cached absence. Drop
                     // the object guard so repair can fence/read its exact result.
                     drop(write);
-                    drop(inspection);
                     self.repair_publication().await?;
                     continue;
                 }
@@ -568,7 +554,6 @@ impl Session {
                     .collect(),
                 facts,
             );
-            drop(inspection);
             match code {
                 1 | 2 => {
                     let winner: StoredEnvironment = decode(&raw)?;

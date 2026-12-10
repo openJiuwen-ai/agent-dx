@@ -1787,9 +1787,14 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
                 .try_into()
                 .unwrap(),
         );
-        // Keep background heartbeats out of this explicit retry. An automatic
-        // report could fence the session before the stale catalog is compared.
-        fixture.start_reporting(&node, Duration::from_secs(2), Duration::from_secs(60));
+        // Explicit retry scenarios keep automatic reports out; the heartbeat
+        // fencing scenario needs its independent reporter to run while blocked.
+        let interval = if mode == "heartbeat-fenced" {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_secs(60)
+        };
+        fixture.start_reporting(&node, Duration::from_secs(2), interval);
         fixture.cycle(&node).await.unwrap();
         let mut stale = record("kept", EnvironmentState::Pending);
         stale.runtime.ip = None;

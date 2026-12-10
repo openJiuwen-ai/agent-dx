@@ -23,6 +23,7 @@ mod environment_control;
 mod host_path_policy;
 #[cfg(test)]
 mod inspect_node_tests;
+mod inspection_sync;
 mod lifecycle;
 mod maintenance;
 mod metrics;
@@ -630,6 +631,7 @@ struct Inner {
     maintenance_cursors: maintenance::Cursors,
     create_locks: std::sync::Mutex<CreateLocks>,
     create_inspections: create_inspection::Inspections,
+    inspection_sync: inspection_sync::SyncCache,
     claim_sender: mpsc::Sender<PendingClaim>,
     central_admissions: mpsc::Sender<central_batch::Pending>,
     commit_preflights: mpsc::Sender<commit_preflight::Pending>,
@@ -986,6 +988,7 @@ impl CoordinatorRpc {
             created: Default::default(),
             create_locks: Default::default(),
             create_inspections: create_inspection::Inspections::start(session.clone()),
+            inspection_sync: Default::default(),
             reclaimers: Default::default(),
             resume_admission: Arc::new(tokio::sync::Semaphore::new(1024)),
             resume_locks: std::sync::Mutex::new(BTreeMap::new()),
@@ -2471,11 +2474,13 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         .map_err(|_| Status::internal("forwarded creation task failed"))?
     }
 
+    type InspectNodeStream = inspection_sync::Stream;
+
     async fn inspect_node(
         &self,
         request: Request<pb::InspectNodeRequest>,
-    ) -> std::result::Result<Response<pb::InspectNodeResponse>, Status> {
-        let trace = request
+    ) -> std::result::Result<Response<Self::InspectNodeStream>, Status> {
+        let mut trace = request
             .metadata()
             .contains_key("traceparent")
             .then(|| adx_observability::trace::Trace::rpc("coordinator.inspect_node", &request));
@@ -2499,147 +2504,139 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 ));
             }
             let session = state.session.clone();
-            let recovery_generation = state.recovery_generation;
+            let recovery = state.recovery_generation;
             let lifecycle = state.lifecycle.clone();
             let channel = live.create_channel.clone();
-            let transport_generation = session.transport_generation();
+            let transport = session.transport_generation();
             drop(state);
-            let (cached_snapshots, holds) = session
-                .node_inspection_inventory(&r.node_id)
+            let (snapshots, snapshot_version) = session
+                .node_snapshot_view(&r.node_id)
                 .await
                 .map_err(status)?;
-            let state = self.0.state.lock().await;
-            state.healthy().map_err(status)?;
-            let live = state.live.get(&r.node_id).ok_or_else(|| {
-                Status::failed_precondition("node session changed during inspection")
-            })?;
-            if state.session.epoch() != session.epoch()
-                || state.recovery_generation != recovery_generation
-                || !Arc::ptr_eq(&state.lifecycle, &lifecycle)
-                || !Arc::ptr_eq(&live.create_channel, &channel)
-                || session.transport_generation() != transport_generation
-                || live.session != r.session_id
-                || live.expired
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-            {
-                return Err(Status::failed_precondition(
-                    "node session changed during inspection",
-                ));
-            }
-            // Capture only this node's shared records under the identity fence.
-            // The change token is checked again before authorizing inspection.
-            let node_records = state.lifecycle.environments.node_records(&r.node_id);
-            let node_version = node_records.version;
-            let captured_owners = node_records.records.clone();
-            let artifact_catalog = Arc::clone(&lifecycle);
-            let coordinator_epoch = session.epoch();
-            drop(state);
-            // Periodic Worker reconciliation fixes its controller/runtime basis
-            // before InspectNode; post-snapshot creates are not orphan candidates.
-            let response =
-                tokio::task::spawn_blocking(move || -> Result<pb::InspectNodeResponse> {
-                    let mut retained = BTreeMap::new();
-                    let mut retain = |artifact: &adx_core::CheckpointArtifact| {
-                        if artifact.storage == "local" {
-                            return;
-                        }
-                        let key = (artifact.storage.clone(), artifact.location.clone());
-                        let entry = retained.entry(key).or_insert_with(|| artifact.clone());
-                        if artifact.size_bytes > entry.size_bytes {
-                            *entry = artifact.clone();
-                        }
-                    };
-                    // Shared artifact retention still needs the global view.
-                    // Task 03 replaces this scan; it must not run under State.
-                    for environment in artifact_catalog
-                        .environments
-                        .values()
-                        .chain(node_records.records.iter().cloned())
-                    {
-                        if let Some(record) = &environment.result {
-                            for point in record
-                                .checkpoint
-                                .iter()
-                                .chain(record.snapshot_source.iter())
-                            {
-                                retain(&point.artifact);
-                            }
-                            for artifact in &record.execution_artifacts {
-                                retain(artifact);
-                            }
-                        }
-                    }
-                    for hold in holds {
-                        for artifact in hold.artifacts {
-                            retain(&artifact);
-                        }
-                    }
-                    let retained_artifacts = retained.into_values().map(Into::into).collect();
-                    let records = node_records
-                        .records
-                        .iter()
-                        .filter(|i| requires_node_reconciliation(i))
-                        .map(|stored| stored.as_ref().try_into())
-                        .collect::<Result<Vec<_>>>()?;
-                    let snapshots = cached_snapshots
-                        .into_iter()
-                        .map(TryInto::try_into)
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(pb::InspectNodeResponse {
-                        records,
-                        snapshots,
-                        retained_artifacts,
-                        coordinator_epoch,
-                    })
-                })
+            let node = lifecycle.environments.node_records(&r.node_id);
+            let shared = session
+                .inspection_reference_views(inspection_sync::parse_version(
+                    &r.references_version,
+                    session.epoch(),
+                ))
                 .await
-                .map_err(|_| Status::internal("node inspection response task failed"))?
                 .map_err(status)?;
-            let mut state = self.0.state.lock().await;
-            state.healthy().map_err(status)?;
-            let live = state.live.get(&r.node_id).ok_or_else(|| {
-                Status::failed_precondition("node session changed during inspection")
-            })?;
-            if state.session.epoch() != session.epoch()
-                || state.recovery_generation != recovery_generation
-                || !Arc::ptr_eq(&state.lifecycle, &lifecycle)
-                || !Arc::ptr_eq(&live.create_channel, &channel)
-                || session.transport_generation() != transport_generation
-                || live.session != r.session_id
-                || live.expired
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-            {
-                return Err(Status::failed_precondition(
-                    "node session changed during inspection",
-                ));
-            }
-            if !lifecycle.environments.node_owners_current(
-                &r.node_id,
-                &node_version,
-                &captured_owners,
-            ) {
-                return Err(Status::failed_precondition(
-                    "node environments changed during inspection",
-                ));
-            }
-            state
-                .live
-                .get_mut(&r.node_id)
-                .ok_or_else(|| Status::unavailable("node heartbeat state disappeared"))?
-                .inspected = true;
-            state.observe_live(&r.node_id);
-            Ok(Response::new(response))
+            let references_version = inspection_sync::version(
+                session.epoch(),
+                shared.environments.version,
+                shared.inventory.version,
+            );
+            let reset = shared.changes.is_none();
+            let key = (
+                references_version.clone(),
+                if reset {
+                    String::new()
+                } else {
+                    r.references_version.clone()
+                },
+            );
+            let inner = self.0.clone();
+            let view = tokio::task::spawn_blocking(move || -> Result<_> {
+                use prost::Message;
+                let references = inner.inspection_sync.references(key, || {
+                    inspection_sync::encode_references(
+                        &shared.environments,
+                        &shared.inventory,
+                        shared.changes,
+                    )
+                });
+                let records = node
+                    .records
+                    .iter()
+                    .filter(|i| requires_node_reconciliation(i))
+                    .map(|s| s.as_ref().try_into())
+                    .collect::<Result<Vec<_>>>()?;
+                let snapshots = snapshots
+                    .into_iter()
+                    .map(|s| s.as_ref().clone().try_into())
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(inspection_sync::View {
+                    epoch: session.epoch(),
+                    recovery,
+                    transport,
+                    channel,
+                    lifecycle,
+                    owners: node.records,
+                    node_version: node.version,
+                    snapshot_version,
+                    references_version,
+                    reset,
+                    references,
+                    catalog: pb::NodeInspectionRecords { records, snapshots }.encode_to_vec(),
+                }))
+            })
+            .await
+            .map_err(|_| Status::internal("node inspection response task failed"))?
+            .map_err(status)?;
+            let first = view.response(0).map_err(status)?;
+            let version = self
+                .authorize_inspection(&r, &view, view.node_version.clone(), first.complete)
+                .await?;
+            Ok((r, view, version, first))
         };
-        if let Some(trace) = trace {
-            trace.run_result(observation).await
+        let result = if let Some(trace) = trace.as_ref() {
+            trace.scope_future(observation).await
         } else {
-            let result = observation.await;
-            if result.is_err() {
-                let trace = adx_observability::trace::Trace::child("coordinator.inspect_node");
-                trace.scope(adx_observability::trace::error);
+            observation.await
+        };
+        let (r, view, version, first) = match result {
+            Ok(captured) => captured,
+            Err(error) => {
+                inspection_sync::finish_trace(trace.take(), true);
+                return Err(error);
             }
-            result
+        };
+        if first.complete {
+            inspection_sync::finish_trace(trace.take(), false);
         }
+        let next = (!first.complete).then_some(1_u32);
+        let rest = futures_util::stream::try_unfold(
+            (self.clone(), r, view, version, next, trace),
+            |(service, r, view, version, next, mut trace)| async move {
+                let Some(index) = next else {
+                    return Ok(None);
+                };
+                let observation = async {
+                    let frame = view.response(index).map_err(status)?;
+                    let version = service
+                        .authorize_inspection(&r, &view, version, frame.complete)
+                        .await?;
+                    let next = if frame.complete {
+                        None
+                    } else {
+                        Some(index.checked_add(1).ok_or_else(|| {
+                            Status::resource_exhausted("inspection chunk index exhausted")
+                        })?)
+                    };
+                    Ok::<_, Status>((frame, version, next))
+                };
+                let result = if let Some(trace) = trace.as_ref() {
+                    trace.scope_future(observation).await
+                } else {
+                    observation.await
+                };
+                let (frame, version, next) = match result {
+                    Ok(validated) => validated,
+                    Err(error) => {
+                        inspection_sync::finish_trace(trace.take(), true);
+                        return Err(error);
+                    }
+                };
+                if frame.complete {
+                    inspection_sync::finish_trace(trace.take(), false);
+                }
+                Ok(Some((frame, (service, r, view, version, next, trace))))
+            },
+        );
+        use futures_util::StreamExt;
+        let stream: Self::InspectNodeStream =
+            Box::pin(futures_util::stream::once(async { Ok(first) }).chain(rest));
+        Ok(Response::new(stream))
     }
 
     async fn unregister_node(
