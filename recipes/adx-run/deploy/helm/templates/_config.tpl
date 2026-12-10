@@ -1,6 +1,14 @@
 {{- define "adxrun.config" -}}
 {{- $v := deepCopy .Values -}}
 {{- $_ := set $v "namespace" .Release.Namespace -}}
+{{- $_ := set $v.core "internal_security" (default "mtls" $v.core.internal_security) -}}
+{{- $network := eq $v.core.internal_security "network" -}}
+{{- $apiDefault := ternary "http://apiserver:8888" "https://apiserver:8888" $network -}}
+{{- $apiURL := default $apiDefault $v.core.apiserver_url -}}
+{{- if and $network (not (hasPrefix "http://" $apiURL)) -}}
+{{- fail "core.apiserver_url must use http:// when core.internal_security is network" -}}
+{{- end -}}
+{{- $_ := set $v.core "apiserver_url" $apiURL -}}
 {{- $platformNs := default (printf "%s-platform" .Release.Namespace) $v.core.platform_namespace -}}
 {{- $_ := set $v.core "platform_namespace" $platformNs -}}
 {{- $agentNs := default (printf "%s-run" .Release.Namespace) $v.run.namespace -}}

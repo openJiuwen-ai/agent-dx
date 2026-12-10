@@ -1,7 +1,10 @@
 {{- define "adxrun.runtime.activatorFiles" -}}
 {{- $v := .config -}}
 {{- $registration := dict "instance_id_env" "POD_NAME" "advertise_ip_env" "POD_IP" "advertise_port" 8091 "lease_seconds" 15 "heartbeat_seconds" 5 -}}
-{{- $activator := dict "listen" "0.0.0.0:8091" "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "environment_url" $v.core.apiserver_url "allow_plaintext_transport" true "environment_ca_file" "/secrets/ca.pem" "request_timeout_seconds" ($v.run.timeout_seconds | int) "registration" $registration -}}
+{{- $activator := dict "listen" "0.0.0.0:8091" "redis_url" (printf "redis://%s/%v" $v.run.redis_host $v.run.redis_db) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.run.namespace "environment_url" $v.core.apiserver_url "allow_plaintext_transport" true "request_timeout_seconds" ($v.run.timeout_seconds | int) "registration" $registration -}}
+{{- if ne $v.core.internal_security "network" -}}
+{{- $_ := set $activator "environment_ca_file" "/secrets/ca.pem" -}}
+{{- end -}}
 {{- $shared := $v.run.shared_pool -}}
 {{- if $shared.route_probe_url -}}
 {{- $plain := hasPrefix "http://" $shared.route_probe_url -}}
@@ -9,7 +12,7 @@
 {{- fail "HTTP shared-pool route probe requires run.shared_pool.route_probe_allow_plaintext=true" -}}
 {{- end -}}
 {{- $probe := dict "url" $shared.route_probe_url "allow_plaintext" $shared.route_probe_allow_plaintext -}}
-{{- if not $plain }}{{ $_ := set $probe "ca_file" "/secrets/ca.pem" }}{{ end -}}
+{{- if and (not $plain) (ne $v.core.internal_security "network") }}{{ $_ := set $probe "ca_file" "/secrets/ca.pem" }}{{ end -}}
 {{- $_ := set $activator "service_route_probe" $probe -}}
 {{- if $shared.prometheus_url -}}
 {{- $metrics := dict "url" $shared.prometheus_url -}}
@@ -45,6 +48,7 @@
 {{- define "adxrun.runtime.ingressFiles" -}}
 {{- $v := .config -}}
 {{- $tls := dict "ca" "/secrets/ca.pem" "certificate" "/secrets/ingress.pem" "private_key" "/secrets/ingress.key" "server_name" "adx.internal" "peers" (dict "coordinator" "/secrets/coordinator.der") -}}
+{{- if eq $v.core.internal_security "network" -}}{{- $tls = dict "mode" "network" -}}{{- end -}}
 {{- $control := dict "redis_url" (printf "redis://%s/0" $v.core.redis_host) "redis_password_env" "ADX_REDIS_PASSWORD" "namespace" $v.core.platform_namespace "tls" $tls "rpc_timeout_seconds" 10 "refresh_seconds" 2 "auth_cache_seconds" 10 "auth_cache_entries" 1000 -}}
 {{- $unauth := dig "core" "unauthenticated_tenant" "" $v -}}
 {{- if ne $unauth "" }}{{ $_ := set $control "unauthenticated_tenant" $unauth }}{{ end -}}

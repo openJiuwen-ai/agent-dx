@@ -1,0 +1,13 @@
+{
+  "name": "agent-core-provider-smoke",
+  "image": "registry.example.com/your-project/agent-core-probe:develop-3a02b271-r1",
+  "isolation_runtime": "runsc",
+  "resources": {"cpu_millis": 400, "memory_mib": 384},
+  "service": [{"protocol": "http", "port": 8080}],
+  "readiness_probe": {
+    "tcp_socket": {"port": 8080},
+    "initial_delay_seconds": 0,
+    "period_seconds": 2,
+    "timeout_seconds": 1
+  }
+}

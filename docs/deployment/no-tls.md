@@ -2,6 +2,8 @@
 
 可信内网的单租户部署可使用 HTTP/WS 和内部 `network` 模式，无需证书或 API Key。组件角色和 Node ID 由请求声明，内部端口依靠网络隔离；节点会话、Relay 来源网段和路由绑定检查继续执行。默认部署仍使用 TLS 和 API Key 鉴权。
 
+Kubernetes 使用 [Helm 单租户 HTTP 快速部署](helm-quickstart.md)。下面的配置适用于使用 `adxctl` 的进程部署。
+
 ## 配置
 
 源码提供 [deployment-no-tls.yaml](../../build/config/examples/deployment-no-tls.yaml)，发布包中的对应文件为 `etc/examples/deployment-no-tls.yaml`：

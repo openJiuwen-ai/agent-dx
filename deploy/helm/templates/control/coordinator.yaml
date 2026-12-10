@@ -30,6 +30,13 @@ spec:
       containers:
       - env:
         - name: ADX_RUNTIME_PAYLOAD
+        {{- if eq .Values.internal_security "network" }}
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              apiVersion: v1
+              fieldPath: status.podIP
+        {{- end }}
         imagePullPolicy: IfNotPresent
         name: coordinator
         ports:

@@ -59,14 +59,7 @@ With tenant key validation enabled, Agent v2 management and data requests use `X
 
 ## Helm Deployment
 
-Install the standalone `adx-run` chart (`adx-run`, located at [helm/](helm/Chart.yaml)) alongside an existing Core release (`agent-dx`, located at [deploy/helm/](../../../deploy/helm/Chart.yaml)):
-
-```bash
-helm install adx deploy/helm -f core-values.yaml
-helm install adx-run recipes/adx-run/deploy/helm -f agent-values.yaml
-```
-
-See [deploy/helm/README.md](../../../deploy/helm/README.md) and [recipes/adx-run/deploy/helm/README.md](helm/README.md) for Core `ingress.mode` options (`standalone`, `embedded`, `disabled`) and Agent values.
+Install the `adx-run` release in the same namespace as Core, using matching transport and tenant settings. [Core Helm quickstart](../../../docs/deployment/helm-quickstart.md) · [Agent quickstart](quickstart.md) · [Agent Chart reference](helm/README.md)
 
 ## Building the `adx-run` Recipe
 
@@ -83,7 +76,7 @@ CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 
 启动配置见 [共享别名成员就绪](../activator/README.md#共享别名成员就绪)。
 
-- Run Ingress 与 Activator 通过同一份 `ADX_RUN_ROUTE_PROBE_TOKEN` 在私有 HTTPS 地址执行只读路由探针。证书名称须匹配地址。
+- Run Ingress 与 Activator 使用同一份 `ADX_RUN_ROUTE_PROBE_TOKEN` 执行只读路由探针。默认使用私有 HTTPS 地址，证书名称须匹配地址。可信内网的无 TLS 部署可显式设置 `service_route_probe.allow_plaintext: true`，Helm 对应值为 `run.shared_pool.route_probe_allow_plaintext`。
 - 受信业务入口只暴露共享会话业务路径。专用 Run Ingress 可用 `ADX_RUN_SERVICE_ONLY=true` 禁用原生直连、CONNECT、SSH 和管理路由。运营者使用独立的私有管理入口。通过网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
 - 最终用户的 Session 访问授权由受信业务入口处理，Harness 按会话隔离请求上下文、工作区与业务凭据。转发可以携带 Harness 所需的业务 Authorization。
 - 可在 Activator 配置 `service_metrics.url` 指向私有 HTTPS Prometheus 查询端。必要时设置 `ca_file` 和 `token_env`。adxlet 抓取端需要提供 `/metrics/environments` 和三个 Environment 明细指标。缺少新鲜 CPU 或内存证据时，完整的缩容窗口无法形成。
