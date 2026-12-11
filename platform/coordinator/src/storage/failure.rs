@@ -1,8 +1,135 @@
-//! Persist node expiry and all retired execution results in one Redis script.
+//! Close admission before reading bounded durable member pages.
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFailure {
+    pub node: StoredNode,
+    pub environments: BTreeMap<String, StoredEnvironment>,
+    pub revision: u64,
+    pub generation: u64,
+    pub after: Option<String>,
+}
+
 impl Session {
-    pub async fn invalidate_node(&self, id: &str, session_id: &str) -> Result<StoredSnapshot> {
+    /// Close old-session admission before enumerating members. The node bytes
+    /// and session token are compared and changed in one atomic commit.
+    pub async fn close_node_session(
+        &self,
+        id: &str,
+        session_id: &str,
+        unregistered: bool,
+    ) -> Result<StoredNode> {
+        let field = format!("node:{id}");
+        let observed_sequence = self
+            .get_node(id)
+            .await?
+            .session
+            .as_ref()
+            .map_or(0, |session| session.sequence);
+        for _ in 0..ATTEMPTS {
+            let [raw_header, old, token] = self
+                .store
+                .fields([HEADER.into(), field.clone(), format!("node-session:{id}")])
+                .await?;
+            let header = self.header(&raw_header)?;
+            let old = old.ok_or(Error::NotFound)?;
+            let mut node: StoredNode = decode(&old)?;
+            if node.session.as_ref().is_none_or(|s| s.id != session_id) {
+                return Err(Error::Conflict);
+            }
+            if node
+                .retirement
+                .as_ref()
+                .is_some_and(|r| !unregistered || r.unregistered)
+                && token.is_none()
+            {
+                return Ok(node);
+            }
+            let mut counters = CounterUpdate::load(&self.store, field.clone()).await?;
+            if node.last_incident_id.is_none() {
+                node.last_incident_id = Some(format!(
+                    "node:{id}:{session_id}:{}",
+                    self.next_generation()?
+                ));
+                if !unregistered {
+                    counters.value.worker_incidents = counters
+                        .value
+                        .worker_incidents
+                        .checked_add(1)
+                        .ok_or(Error::Conflict)?;
+                }
+            }
+            node.retirement = Some(NodeRetirement {
+                since_unix_seconds: node
+                    .retirement
+                    .as_ref()
+                    .map_or_else(collection::now, |r| Ok(r.since_unix_seconds))?,
+                unregistered: unregistered
+                    || node.retirement.as_ref().is_some_and(|r| r.unregistered),
+            });
+            node.node.available = false;
+            let session = node.session.as_mut().ok_or(Error::Conflict)?;
+            session.routable = false;
+            session.sequence = session.sequence.max(observed_sequence);
+            node.checkpoint_gc_fenced = true;
+            counters.prepare_retirement(&self.store).await?;
+            let mut command = redis::cmd("EVAL");
+            command
+                .arg(format!(
+                    "{}{}",
+                    business_summary::APPLY,
+                    r#"
+                if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
+                if redis.call('HGET',KEYS[1],ARGV[2]) ~= ARGV[3] then return 0 end
+                if (redis.call('HGET',KEYS[1],ARGV[5]) or '') ~= ARGV[6] then return 0 end
+                local facts=cjson.decode(ARGV[7])
+                if (redis.call('HGET',KEYS[2],facts[1]) or '') ~= facts[2] then return 0 end
+                if (redis.call('HGET',KEYS[2],facts[4]) or '') ~= facts[5] then return 0 end
+                business_apply(KEYS[2],facts)
+                redis.call('HSET',KEYS[2],facts[4],facts[6])
+                redis.call('HDEL',KEYS[2],facts[1])
+                redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
+                redis.call('HDEL',KEYS[1],ARGV[5])
+                if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],ARGV[8],ARGV[9]) end
+                return 1
+            "#
+                ))
+                .arg(2)
+                .arg(&self.store.key)
+                .arg(format!("{}:business", self.store.key))
+                .arg(header.epoch.to_string())
+                .arg(&field)
+                .arg(&old)
+                .arg(encode(&node)?)
+                .arg(format!("node-session:{id}"))
+                .arg(token.as_deref().unwrap_or(""))
+                .arg(counters.argument()?)
+                .arg(if unregistered {
+                    node_retirement::departure_field(id, session_id)
+                } else {
+                    String::new()
+                })
+                .arg(encode(&(id, session_id))?);
+            let write = self
+                .store
+                .publication_write(self.epoch, vec![field.clone()])
+                .await;
+            let applied = self.store.query::<u8>(command).await? == 1;
+            write.finish(
+                applied,
+                vec![PublicationValue::Node(
+                    id.into(),
+                    Some(Arc::new(node.clone())),
+                )],
+            );
+            if applied {
+                return Ok(node);
+            }
+        }
+        Err(Error::Unavailable("node admission changed; retry".into()))
+    }
+
+    pub async fn invalidate_node(&self, id: &str, session_id: &str) -> Result<NodeFailure> {
         self.invalidate_node_with_departure(id, session_id, false)
             .await
     }
@@ -11,32 +138,85 @@ impl Session {
         id: &str,
         session_id: &str,
         unregistered: bool,
-    ) -> Result<StoredSnapshot> {
-        let observed_sequence = self
-            .get_node(id)
-            .await?
-            .session
-            .as_ref()
-            .map_or(0, |s| s.sequence);
+    ) -> Result<NodeFailure> {
+        self.close_node_session(id, session_id, unregistered)
+            .await?;
+        let mut result = self.invalidate_node_page(id, session_id, None).await?;
+        while let Some(after) = result.after.take() {
+            let page = self
+                .invalidate_node_page(id, session_id, Some(&after))
+                .await?;
+            result.environments.extend(page.environments);
+            result.node = page.node;
+            result.revision = page.revision;
+            result.generation = result.generation.max(page.generation);
+            result.after = page.after;
+        }
+        Ok(result)
+    }
+
+    /// Invalidate at most 128 members, returning only this page's confirmed records.
+    /// Call close_node_session first. Unknown commits leave publication dirty and
+    /// must be resolved through the existing authoritative recovery path.
+    pub async fn invalidate_node_page(
+        &self,
+        id: &str,
+        session_id: &str,
+        after: Option<&str>,
+    ) -> Result<NodeFailure> {
+        let ids = self.node_member_page(id, after, 128).await?;
+        let next = ids.last().cloned();
         for _ in 0..ATTEMPTS {
-            let snapshots = self.retained_snapshots().await?;
-            let raw = self.store.raw().await?;
+            let fields: Vec<_> = [
+                HEADER.into(),
+                format!("node:{id}"),
+                format!("node-session:{id}"),
+            ]
+            .into_iter()
+            .chain(ids.iter().map(|id| format!("environment:{id}")))
+            .collect();
+            let values = self.store.fields_vec(&fields).await?;
+            let raw: BTreeMap<_, _> = fields
+                .into_iter()
+                .zip(values)
+                .filter_map(|(f, v)| v.map(|v| (f, v)))
+                .collect();
             let header = self.header(&raw.get(HEADER).cloned())?;
+            if raw.contains_key(&format!("node-session:{id}")) {
+                return Err(Error::Conflict);
+            }
             let mut counters = CounterUpdate::load(&self.store, format!("node:{id}")).await?;
-            let mut saved = snapshot(&raw)?;
-            saved.revision = self
-                .store
-                .connection
-                .publication_sequence
-                .load(Ordering::Acquire);
+            let node: StoredNode = decode(raw.get(&format!("node:{id}")).ok_or(Error::NotFound)?)?;
+            if node.session.as_ref().is_none_or(|s| s.id != session_id) || node.retirement.is_none()
+            {
+                return Err(Error::Conflict);
+            }
+            let environments = ids
+                .iter()
+                .filter_map(|id| {
+                    raw.get(&format!("environment:{id}"))
+                        .map(|raw| decode::<StoredEnvironment>(raw))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|e| e.assignment.node_id == id)
+                .map(|e| (e.spec.id.clone(), e))
+                .collect();
+            let mut saved = NodeFailure {
+                node,
+                environments,
+                revision: self
+                    .store
+                    .connection
+                    .publication_sequence
+                    .load(Ordering::Acquire),
+                generation: header.generation,
+                after: next.clone(),
+            };
             let affected: Vec<_> = saved
                 .environments
                 .values()
-                .filter(|record| {
-                    record.assignment.node_id == id
-                        && !record.invalidated
-                        && volumes::has_volumes(&record.spec)
-                })
+                .filter(|record| !record.invalidated && volumes::has_volumes(&record.spec))
                 .map(|record| &record.spec)
                 .collect();
             let mut catalog = if affected.is_empty() {
@@ -49,50 +229,17 @@ impl Session {
                 catalog.control = raw.clone();
                 Some(catalog)
             };
-            let node = saved.nodes.get_mut(id).ok_or(Error::NotFound)?;
-            if node.session.as_ref().is_none_or(|s| s.id != session_id) {
-                return Err(Error::Conflict);
-            }
-            let incident_id = match &node.last_incident_id {
-                Some(incident) => incident.clone(),
-                None => format!("node:{id}:{session_id}:{}", self.next_generation()?),
-            };
-            if node.last_incident_id.is_none() {
-                if !unregistered {
-                    counters.value.worker_incidents = counters
-                        .value
-                        .worker_incidents
-                        .checked_add(1)
-                        .ok_or(Error::Conflict)?;
-                }
-                node.last_incident_id = Some(incident_id.clone());
-            }
-            let since = node
+            let node = &saved.node;
+            let incident_id = node.last_incident_id.clone().ok_or(Error::Conflict)?;
+            let unregistered = node
                 .retirement
                 .as_ref()
-                .map_or_else(collection::now, |r| Ok(r.since_unix_seconds))?;
-            node.retirement = Some(NodeRetirement {
-                since_unix_seconds: since,
-                unregistered: unregistered
-                    || node.retirement.as_ref().is_some_and(|r| r.unregistered),
-            });
-            if let Some(session) = node.session.as_mut() {
-                session.sequence = session.sequence.max(observed_sequence);
-            }
-            node.node.available = false;
-            node.session.as_mut().ok_or(Error::Conflict)?.routable = false;
-            node.checkpoint_gc_fenced = true;
+                .ok_or(Error::Conflict)?
+                .unregistered;
             let mut holds = Vec::new();
             let mut writes = vec![(format!("node:{id}"), encode(node)?)];
-            if unregistered {
-                writes.push((
-                    node_retirement::departure_field(id, session_id),
-                    encode(&(id, session_id))?,
-                ));
-            }
             for (environment_id, environment) in &mut saved.environments {
-                if environment.assignment.node_id != id
-                    || environment.invalidated
+                if environment.invalidated
                     || environment
                         .result
                         .as_ref()
@@ -115,12 +262,20 @@ impl Session {
                 }
                 let mut inputs = result.execution_artifacts.clone();
                 if result.resources_held {
-                    if let Some(snapshot) = snapshots
-                        .iter()
-                        .find(|s| environment.spec.snapshot_id.as_deref() == Some(s.id.as_str()))
-                    {
-                        if !inputs.contains(&snapshot.artifact) {
-                            inputs.push(snapshot.artifact.clone());
+                    if let Some(snapshot_id) = &environment.spec.snapshot_id {
+                        match self.get_snapshot(snapshot_id).await {
+                            Ok(snapshot)
+                                if snapshot.state
+                                    != adx_core::snapshots::SnapshotState::Deleted =>
+                            {
+                                if !inputs.contains(&snapshot.artifact) {
+                                    inputs.push(snapshot.artifact);
+                                }
+                            }
+                            // Match retained_snapshots: absent/deleted catalog
+                            // entries cannot add a hold or block node retirement.
+                            Ok(_) | Err(Error::NotFound) => {}
+                            Err(error) => return Err(error),
                         }
                     }
                     for point in result
@@ -170,29 +325,30 @@ impl Session {
             if writes
                 .iter()
                 .all(|(field, value)| raw.get(field) == Some(value))
-                && !raw.contains_key(&format!("node-session:{id}"))
             {
                 return Ok(saved);
             }
-            saved.revision = header.revision;
-            saved.validate()?;
+            saved.generation = saved
+                .environments
+                .values()
+                .map(|e| e.assignment.generation)
+                .max()
+                .unwrap_or(header.generation);
+
             // Validate/encode all data before the script. No fallible decoding or
             // floating point version comparisons occur between its writes.
             let mut expected: BTreeMap<_, _> = writes
                 .iter()
                 .map(|(field, _)| (field.clone(), raw.get(field).cloned().unwrap_or_default()))
                 .collect();
-            // Fence new assignments to this node that were absent from the scan.
-            let membership = format!("node-ownership:{id}");
-            expected.insert(
-                membership.clone(),
-                raw.get(&membership).cloned().unwrap_or_default(),
-            );
+            expected.insert(format!("node-session:{id}"), String::new());
+            // Exact node/session and per-record CAS fence this page. A node-wide
+            // membership version would also reject unrelated migrations or GC.
             counters.prepare_retirement(&self.store).await?;
             let mut command = redis::cmd("EVAL");
             command
                 .arg(
-                    format!("{}{}", business_summary::APPLY, r#"
+                    format!("{}{}{}", membership::LUA, business_summary::APPLY, r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
                 local tail=tonumber(ARGV[5])
                 if ARGV[6] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[6] then return 0 end
@@ -204,7 +360,7 @@ impl Session {
                 business_apply(KEYS[3],facts)
                 redis.call('HSET',KEYS[3],facts[4],facts[6])
                 redis.call('HDEL',KEYS[3],facts[1])
-                local count=tonumber(ARGV[4]); for i=8,7+count*2,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
+                local count=tonumber(ARGV[4]); for i=8,7+count*2,2 do environment_put(ARGV[i],ARGV[i+1]) end
                 for i=8+count*2,7+(count+tail)*2,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
                 local cursor=8+(count+tail)*2
                 local volumes=tonumber(ARGV[cursor]); cursor=cursor+1
@@ -263,12 +419,7 @@ impl Session {
             let write = self.store.publication_write(self.epoch, fields).await;
             let mut inventory_write = self.inspection.begin(format!("holds:{id}")).await;
             inventory_write.begin_write();
-            let applied = match self.store.query::<u8>(command).await {
-                Ok(applied) => applied,
-                Err(error) => {
-                    return Err(error);
-                }
-            };
+            let applied = self.store.query::<u8>(command).await?;
             if applied == 1 {
                 inventory_write
                     .finish(true, |inventory| {

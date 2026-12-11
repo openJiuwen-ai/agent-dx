@@ -331,11 +331,17 @@ impl CoordinatorRpc {
         record: &EnvironmentRecord,
         session: &str,
     ) -> Result<Session> {
-        let mut state = self.0.recovered_state().await?;
-        state.healthy()?;
         let node = &record.assignment.node_id;
-        if state.heartbeat_expired(node, self.0.heartbeat_timeout) {
-            state.invalidate_node(node).await?;
+        let state = self.0.recovered_state().await?;
+        state.healthy()?;
+        if state.heartbeat_expired(node, self.0.heartbeat_timeout)
+            || state
+                .pending_failures
+                .get(node)
+                .is_some_and(|pending| pending == session)
+        {
+            state.lifecycle.revoke(node);
+            return Err(Error::Conflict);
         }
         if state
             .live

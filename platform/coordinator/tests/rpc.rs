@@ -6,6 +6,8 @@ mod common;
 mod environment_control;
 #[path = "common/mounts.rs"]
 mod mounts;
+#[path = "rpc/node_failure_process.rs"]
+mod node_failure_process;
 #[path = "rpc/node_retirement.rs"]
 mod node_retirement;
 #[path = "support/recovery_profile.rs"]
@@ -43,27 +45,48 @@ use tonic::{
     Request,
 };
 
-async fn scrape_metrics(address: std::net::SocketAddr) -> String {
+// A single attempt also serves process-startup polling, before the listener exists.
+async fn try_scrape_metrics(address: std::net::SocketAddr) -> Option<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut socket = tokio::net::TcpStream::connect(address).await.ok()?;
+        socket
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.ok()?;
+        let response = String::from_utf8(response).ok()?;
+        response.starts_with("HTTP/1.1 200").then_some(response)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn scrape_metrics(address: std::net::SocketAddr) -> String {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-            socket
-                .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .await
-                .unwrap();
-            let mut response = Vec::new();
-            socket.read_to_end(&mut response).await.unwrap();
-            let response = String::from_utf8(response).unwrap();
-            if response.starts_with("HTTP/1.1 200") {
+            if let Some(response) = try_scrape_metrics(address).await {
                 return response;
             }
-            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap()
+}
+
+fn spawn_coordinator(config: &std::path::Path, output: &std::path::Path) -> tokio::process::Child {
+    let log = std::fs::File::create(output).unwrap();
+    tokio::process::Command::new(env!("CARGO_BIN_EXE_adx-coordinator"))
+        .arg("--config")
+        .arg(config)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
 }
 
 fn file(name: &str) -> Vec<u8> {
@@ -1279,18 +1302,9 @@ async fn coordinator_process_loads_configuration_and_restores_bootstrap_credenti
             key.clone()
         };
         std::fs::write(&key_file, &active_key).unwrap();
-        let log = std::fs::File::create(
-            PathBuf::from(std::env::var("ADX_TEST_EVIDENCE").unwrap())
-                .join(format!("coordinator-process-{index}.log")),
-        )
-        .unwrap();
-        let mut process = tokio::process::Command::new(env!("CARGO_BIN_EXE_adx-coordinator"))
-            .args(["--config", path.to_str().unwrap()])
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let output = PathBuf::from(std::env::var("ADX_TEST_EVIDENCE").unwrap())
+            .join(format!("coordinator-process-{index}.log"));
+        let mut process = spawn_coordinator(&path, &output);
         let connection = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 assert!(

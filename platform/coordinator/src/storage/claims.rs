@@ -31,7 +31,7 @@ for _=1,nodes do
 end
 if ARGV[cursor] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[cursor] then return 0 end
 local next_header=ARGV[cursor+1]; cursor=cursor+2
-for i=first,first+tonumber(ARGV[2])*2-1,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
+for i=first,first+tonumber(ARGV[2])*2-1,2 do environment_put(ARGV[i],ARGV[i+1]) end
 for i=node_start,node_start+nodes*2-1,2 do redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[i],14),1) end
 local count=tonumber(ARGV[cursor]); cursor=cursor+1
 for _=1,count do
@@ -204,16 +204,16 @@ impl Session {
             record.validate()?;
 
             let mut command = redis::cmd("EVAL");
-            command.arg(r#"
+            command.arg(membership::script(r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
                 if ARGV[5] ~= '' and redis.call('HGET', KEYS[2], ARGV[5]) ~= ARGV[6] then return 0 end
                 if (redis.call('HGET',KEYS[1],'claim-fence') or '0') ~= ARGV[7] then return 0 end
                 if redis.call('HGET',KEYS[1],ARGV[8]) ~= ARGV[9] then return 0 end
                 if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[10] then return 0 end
                 if redis.call('HEXISTS',KEYS[1],ARGV[3]) == 1 then return 0 end
-                redis.call('HSET', KEYS[1], ARGV[3], ARGV[4])
+                environment_put(ARGV[3],ARGV[4])
                 redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[8],14),1); return 1
-            "#)
+            "#))
                 .arg(2).arg(&self.store.key).arg(self.snapshots_key())
                 .arg(self.epoch.to_string())
                 .arg(encode(&header)?).arg(&field).arg(encode(&record)?)
@@ -434,7 +434,7 @@ impl Session {
             }
             let mut command = redis::cmd("EVAL");
             command
-                .arg(CLAIM_BATCH)
+                .arg(membership::script(CLAIM_BATCH))
                 .arg(3)
                 .arg(&self.store.key)
                 .arg(self.snapshots_key())
@@ -539,7 +539,7 @@ mod tests {
             session.set_node_scheduling("n", true, false).await.unwrap();
             let mut delayed = redis::cmd("EVAL");
             delayed
-                .arg(CLAIM_BATCH)
+                .arg(membership::script(CLAIM_BATCH))
                 .arg(3)
                 .arg(&store.key)
                 .arg(session.snapshots_key())

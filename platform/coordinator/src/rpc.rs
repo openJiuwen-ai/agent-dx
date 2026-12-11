@@ -28,6 +28,11 @@ mod lifecycle;
 mod maintenance;
 mod metrics;
 mod node_directory;
+mod node_failure;
+#[cfg(test)]
+mod node_failure_batch_tests;
+#[cfg(test)]
+mod node_failure_tests;
 mod node_retirement;
 #[cfg(test)]
 mod observability_latency_tests;
@@ -330,6 +335,7 @@ struct State {
     // wait until their result has been synchronized or authoritatively fenced.
     claims_in_flight: BTreeMap<String, BTreeMap<String, usize>>,
     claims_by_node: BTreeMap<String, usize>,
+    pending_failures: BTreeMap<String, String>,
     volume_waiters: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -522,9 +528,11 @@ impl State {
             Ok(())
         }
     }
+    #[cfg(test)]
     async fn invalidate_node(&mut self, id: &str) -> Result<()> {
         self.invalidate_node_with_departure(id, false).await
     }
+    #[cfg(test)]
     async fn invalidate_node_with_departure(&mut self, id: &str, departed: bool) -> Result<()> {
         // Fence independent preflights before changing local or durable owners.
         self.lifecycle.revoke(id);
@@ -546,33 +554,49 @@ impl State {
                 return Err(error);
             }
         };
-        self.nodes.insert(id.to_owned(), saved.nodes[id].clone());
-        self.observe_metric_node(id);
-        self.scheduler.generation = self.scheduler.generation.max(saved.generation);
-        for (environment_id, stored) in saved.environments {
-            if stored.assignment.node_id == id && stored.invalidated {
-                if self
-                    .scheduler
-                    .snapshot()
-                    .environments()
-                    .contains_key(&environment_id)
-                {
-                    if let Err(error) = self.scheduler.release(&stored.assignment) {
-                        self.set_recovery(true);
-                        return Err(error);
-                    }
-                }
-                self.specs
-                    .insert(environment_id.clone(), stored.spec.clone());
-                self.remember_environment(stored);
-            }
-        }
+        self.apply_node_failure(id, saved)?;
         self.recovering.remove(id);
         if let Some(live) = self.live.get_mut(id) {
             live.inspected = false;
             live.expired = true;
         }
         self.observe_metric_node(id);
+        Ok(())
+    }
+    fn apply_node_failure(&mut self, id: &str, saved: crate::storage::NodeFailure) -> Result<()> {
+        self.nodes.insert(id.to_owned(), saved.node);
+        self.observe_metric_node(id);
+        self.scheduler.generation = self.scheduler.generation.max(saved.generation);
+        for (environment_id, stored) in saved.environments {
+            if !stored.invalidated {
+                continue;
+            }
+            if self
+                .lifecycle
+                .environments
+                .get(&environment_id)
+                .is_some_and(|current| {
+                    current.assignment != stored.assignment
+                        || current
+                            .result
+                            .as_ref()
+                            .zip(stored.result.as_ref())
+                            .is_some_and(|(current, next)| current.revision > next.revision)
+                })
+            {
+                continue;
+            }
+            if self
+                .scheduler
+                .snapshot()
+                .environments()
+                .contains_key(&environment_id)
+            {
+                self.scheduler.release(&stored.assignment)?;
+            }
+            self.specs.insert(environment_id, stored.spec.clone());
+            self.remember_environment(stored);
+        }
         Ok(())
     }
 }
@@ -619,6 +643,7 @@ struct Inner {
     volume_domains: std::sync::RwLock<BTreeMap<String, adx_core::volumes::StorageDomain>>,
     upgrade_lock: Mutex<()>,
     recovery_lock: Arc<Mutex<()>>,
+    node_failure_slots: tokio::sync::Semaphore,
     #[cfg(test)]
     recovery_build_pause: StdMutex<Option<Arc<authoritative_recovery_tests::BuildPause>>>,
     created: std::sync::atomic::AtomicU64,
@@ -978,6 +1003,25 @@ impl CoordinatorRpc {
         let host_path_policy = Arc::new(crate::host_path_policy::HostPathPolicy::new(
             session.epoch(),
         ));
+        // A crash after closing admission may precede the last member page.
+        // Completed retirements need no job; scan authority once at startup.
+        let pending_failures = saved
+            .environments
+            .values()
+            .filter(|environment| {
+                !environment.invalidated
+                    && environment
+                        .result
+                        .as_ref()
+                        .is_none_or(|result| result.state != EnvironmentState::Deleted)
+            })
+            .filter_map(|environment| {
+                let id = &environment.assignment.node_id;
+                let node = saved.nodes.get(id)?;
+                node.retirement.as_ref()?;
+                Some((id.clone(), node.session.as_ref()?.id.clone()))
+            })
+            .collect();
         let service = Self(Arc::new(Inner {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
@@ -991,6 +1035,7 @@ impl CoordinatorRpc {
             inspection_sync: Default::default(),
             reclaimers: Default::default(),
             resume_admission: Arc::new(tokio::sync::Semaphore::new(1024)),
+            node_failure_slots: tokio::sync::Semaphore::new(2),
             resume_locks: std::sync::Mutex::new(BTreeMap::new()),
             session: session.clone(),
             lifecycle: Arc::clone(&lifecycle),
@@ -1014,6 +1059,7 @@ impl CoordinatorRpc {
                     lifecycle.environments.replace(saved.environments);
                     lifecycle
                 },
+                pending_failures,
                 nodes: saved.nodes,
                 metrics: published_metrics,
                 needs_recovery: false,
@@ -1207,7 +1253,7 @@ impl CoordinatorRpc {
     pub async fn expire_nodes(&self) -> Result<usize> {
         let mut invalidated = 0;
         let unconfirmed: Vec<_> = {
-            let mut state = self.0.recovered_state().await?;
+            let state = self.0.recovered_state().await?;
             state.healthy()?;
             let expired: Vec<_> = state
                 .nodes
@@ -1215,30 +1261,63 @@ impl CoordinatorRpc {
                 .filter(|id| state.heartbeat_expired(id, self.0.heartbeat_timeout))
                 .cloned()
                 .collect();
-            for id in &expired {
-                let result = state.invalidate_node(id).await;
-                self.0.changed.notify_waiters();
-                result?;
+            let pending: Vec<_> = state.pending_failures.keys().cloned().collect();
+            drop(state);
+            use futures_util::StreamExt;
+            let candidates = expired.into_iter().chain(pending).collect::<BTreeSet<_>>();
+            let mut jobs =
+                futures_util::stream::iter(candidates.into_iter().map(|id| async move {
+                    self.invalidate_node_off_state(&id, false, true, None).await
+                }))
+                .buffer_unordered(2);
+            let mut failure = None;
+            while let Some(result) = jobs.next().await {
+                match result {
+                    Ok(done) => invalidated += usize::from(done),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
             }
-            invalidated += expired.len();
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            let state = self.0.recovered_state().await?;
             state
                 .nodes
                 .iter()
                 .filter(|(id, node)| {
                     node.session.is_some() && state.unconfirmed(id, self.0.heartbeat_timeout)
                 })
-                .map(|(id, _)| id.clone())
+                .filter_map(|(id, node)| {
+                    Some((
+                        id.clone(),
+                        node.session.as_ref()?.id.clone(),
+                        state.recovering.get(id)?.since,
+                    ))
+                })
                 .collect()
         };
-        for id in unconfirmed {
+        for (id, session_id, since) in unconfirmed {
             let alive = self.probe_unconfirmed_node(&id).await;
             let lost = {
                 // The node may have registered while the probe was in
                 // flight; retention then ended on its own.
                 let mut state = self.0.state.lock().await;
+                if state
+                    .nodes
+                    .get(&id)
+                    .and_then(|n| n.session.as_ref())
+                    .is_none_or(|s| s.id != session_id)
+                {
+                    continue;
+                }
                 let Some(watch) = state.recovering.get_mut(&id) else {
                     continue;
                 };
+                if watch.since != since {
+                    continue;
+                }
                 if alive {
                     watch.probe_failures = 0;
                 } else {
@@ -1256,18 +1335,10 @@ impl CoordinatorRpc {
             adx_observability::warn!(
                 "unconfirmed node {id} declared lost (probe alive={alive}); revoking ownership"
             );
-            let mut state = self.0.state.lock().await;
-            // Re-check under the same lock: a registration that arrived
-            // after the probe must not be invalidated as lost, and a state
-            // that needs recovery must not be invalidated against.
-            state.healthy()?;
-            if !state.recovering.contains_key(&id) {
-                continue;
-            }
-            let result = state.invalidate_node(&id).await;
-            self.0.changed.notify_waiters();
-            result?;
-            invalidated += 1;
+            invalidated += usize::from(
+                self.invalidate_node_off_state(&id, false, true, Some(&session_id))
+                    .await?,
+            );
         }
         self.expire_local_reservations().await?;
         Ok(invalidated)
@@ -1320,7 +1391,7 @@ impl CoordinatorRpc {
             .collect();
         for (id, assignment) in expired {
             let _publication = self.create_guard(format!("publication:{id}")).await;
-            let mut state = self.0.state.lock().await;
+            let state = self.0.state.lock().await;
             state.healthy()?;
             if state
                 .lifecycle
@@ -1347,11 +1418,12 @@ impl CoordinatorRpc {
             }
             // A persistent opt-in may still have an unfinished Claim. This CAS
             // cannot erase a result or a replacement assignment.
-            if let Err(error) = state.session.abandon_initial(&assignment).await {
-                state.set_recovery(true);
+            let session = state.session.clone();
+            drop(state);
+            if let Err(error) = session.abandon_initial(&assignment).await {
+                self.0.state.lock().await.set_recovery(true);
                 return Err(error);
             }
-            drop(state);
             if let Some(spec) = spec {
                 self.discard_unconfirmed_locked(&spec).await;
             }
@@ -2690,6 +2762,17 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         let service = self.clone();
         tokio::spawn(async move {
             let predecessor = service.replacement_predecessor(&r).await;
+            let expired = {
+                let state = service.0.state.lock().await;
+                state.pending_failures.contains_key(&r.node_id)
+                    || state.heartbeat_expired(&r.node_id, service.0.heartbeat_timeout)
+            };
+            if expired {
+                service
+                    .invalidate_node_off_state(&r.node_id, false, true, None)
+                    .await
+                    .map_err(status)?;
+            }
             let mut state = service.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
             if state.nodes.get(&r.node_id).is_some_and(|n| {
@@ -2704,14 +2787,8 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             {
                 return Err(Status::failed_precondition("retired node session"));
             }
-            // A node registered under this process that went silent and is
-            // now returning still invalidates on arrival. A recovered node
-            // registering late is the confirmation itself (relay-01): its
-            // registration and reconciliation decide the facts.
-            if state.heartbeat_expired(&r.node_id, service.0.heartbeat_timeout) {
-                let result = state.invalidate_node(&r.node_id).await;
-                service.0.changed.notify_waiters();
-                result.map_err(status)?;
+            if state.pending_failures.contains_key(&r.node_id) {
+                return Err(Status::unavailable("node failure processing is pending"));
             }
             let mut inspected = false;
             if let Some(live) = state.live.get(&r.node_id) {
@@ -3430,11 +3507,7 @@ mod cancellation_tests {
             .claim(pending.spec, &pending.candidate)
             .await
             .unwrap();
-        rpc.0
-            .state
-            .lock()
-            .await
-            .invalidate_node("node")
+        rpc.invalidate_node_off_state("node", false, false, Some("boot"))
             .await
             .unwrap();
         // The durable claim succeeded, but the RPC has not consumed its result.
