@@ -117,6 +117,9 @@
     "node": {
       "type": "object",
       "properties": {
+        "oci_zero_ref_ttl": {
+          "type": "string"
+        },
         "shutdown_mode": {
           "type": "string",
           "enum": [
