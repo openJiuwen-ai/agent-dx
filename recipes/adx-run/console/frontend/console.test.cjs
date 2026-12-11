@@ -2,7 +2,7 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
-const source=()=>fs.readFileSync(__dirname+'/console.js','utf8').replace(/^import .*;\n/gm,'');
+const source=()=>fs.readFileSync(__dirname+'/console.js','utf8').replace(/^import .*;\r?\n/gm,'');
 test('terminal layout rules do not target the xterm internal terminal class',()=>{
   const css=fs.readFileSync(__dirname+'/console.css','utf8');
   assert.doesNotMatch(css,/\.terminal(?=[\s{,:])/);

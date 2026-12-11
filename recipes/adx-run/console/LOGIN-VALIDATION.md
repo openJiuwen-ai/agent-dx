@@ -1,6 +1,6 @@
 # 管理台前端登录验证步骤
 
-适用于当前 `agent/console` 实现。下面命令在 Linux/WSL 的 Bash 中执行，仓库目录为 `/mnt/c/code/agent-dx`。使用 Docker、Python 3、OpenSSL 和 curl；浏览器运行于同一台机器。
+适用于当前 `recipes/adx-run/console` 实现。下面命令在 Linux/WSL 的 Bash 中执行，仓库目录为 `/mnt/c/code/agent-dx`。使用 Docker、Python 3、OpenSSL 和 curl；浏览器运行于同一台机器。
 
 ## 1. 验证范围与入口
 
@@ -30,7 +30,7 @@ digitalmate 类型要求配置 Accounts 管理 API 与 Binding 映射，不能�
 
 Gateway 必须实际发布 Accounts 管理 API，并为该租户配置显式管理 grant；有效租户 Key 本身不代表拥有管理权。Console 只访问 HTTPS API，不需要数据库 DSN、LiteLLM master key 或解密材料。生成配置不代表现有 49443 已发布 Accounts 新接口。
 
-以下脚本必须在仓库根目录执行，因为它通过相对路径读取 `agent/console/config.example.json`；不能在 `~/adx-wld` 凭据目录中直接运行。下面先切换到本机仓库；其他机器请替换为实际仓库路径。
+以下脚本必须在仓库根目录执行，因为它通过相对路径读取 `recipes/adx-run/console/config.example.json`；不能在 `~/adx-wld` 凭据目录中直接运行。下面先切换到本机仓库；其他机器请替换为实际仓库路径。
 
 脚本支持首次初始化和单租户验证目录更新。更新保留平台管理员摘要、原单租户登录摘要及 session secret，同时将租户 ID 改为 `wld`；缺少原有 session secret 时停止，多租户目录不支持此迁移。首次平台 token 仅显示一次，更新不会生成新登录凭据。执行前将 Accounts URL 改为实际已发布的入口。只调整现有目录的网络地址时直接使用第 7.3 节，避免重新初始化占位上游配置。
 
@@ -63,7 +63,7 @@ for name in ('config', 'secrets', 'tls'):
     directory.mkdir(exist_ok=True)
     directory.chmod(0o755)
 
-config = json.loads(Path('agent/console/config.example.json').read_text())
+config = json.loads(Path('recipes/adx-run/console/config.example.json').read_text())
 config['public_origin'] = 'https://localhost:28443'
 config['upstream_ca_file'] = '/run/secrets/ca.pem'
 platform_token = secrets.token_urlsafe(32) if previous is None else None
@@ -239,6 +239,10 @@ docker ps -a --filter name=adx-console-login
 端口检查应只有表头。当前开发环境的 8443 被 API Server 使用，18443 被
 adxlet 使用，因此这里改用 28443；该端口也必须以实际检查为准。
 
+若已有其他服务使用 28443，不要停止该服务。可改用空闲的 29443，但必须同步修改
+`public_origin`、代理端口映射、浏览器地址和 API 请求 Origin。使用独立容器名称时，
+还须同步修改 Nginx 的 `proxy_pass`；不要删除其他验证会话的容器或共享转发。
+
 **若已经执行过旧版步骤，不要重新生成 token。** 第 3 节更新配置后必须让 Console 重新加载。以下迁移仅适用于第 5 节 bridge 网络，且现有 Console 使用的镜像已是步骤 2 构建的镜像；核对 `docker inspect adx-console-login --format '{{.Image}}'` 和 `docker image inspect adx-agent-console:local --format '{{.Id}}'`。不同则重建 Console，不能只 restart。已接入真实上游的 host 网络配置直接使用第 7 节。
 
 先按第 7.7 节构建前端，再重新执行第 4 节生成 Nginx 配置；静态目录由宿主机只读挂载，不能只向容器内复制文件。再执行下面的迁移步骤，跳过后面的 network create 和 Console run，只执行代理的 `docker run`：
@@ -268,7 +272,7 @@ Docker 的端口映射在创建容器时固定，修改文档或重启旧代理�
 首次安装先按第 7.7 节生成宿主机 `frontend/dist`，再执行以下网络创建与 Console 启动命令：
 
 ```bash
-docker network create adx-console-login-net
+docker network inspect adx-console-login-net >/dev/null 2>&1 || docker network create adx-console-login-net
 docker run -d --name adx-console-login \
   --network adx-console-login-net \
   --restart unless-stopped \
@@ -283,7 +287,7 @@ docker run -d --name adx-console-login-proxy \
   -p 127.0.0.1:28443:443 \
   --mount type=bind,src=/tmp/opencode/console-login-validation/config/nginx.conf,dst=/etc/nginx/nginx.conf,readonly \
   --mount type=bind,src=/tmp/opencode/console-login-validation/tls,dst=/etc/nginx/tls,readonly \
-  --mount type=bind,src=/mnt/c/code/agent-dx/agent/console/frontend/dist,dst=/usr/share/nginx/html/console,readonly \
+  --mount type=bind,src=/mnt/c/code/agent-dx/recipes/adx-run/console/frontend/dist,dst=/usr/share/nginx/html/console,readonly \
   nginx:stable-alpine
 ```
 
@@ -530,7 +534,7 @@ docker exec adx-console-login-proxy nginx -s reload
 2. 租户目录应显示 `wld`。登录本身不验证上游连通性。
 3. 模板列表应实际显示 `jiuwen`、`orbit`、`digitalmate`，分别打开版本与 Alias。Network 中 `GET /api/console/v1/tenants/wld/templates` 必须为 200，不能仅以 session 200 判断接入成功。
 4. 查询已有 Binding 和固定 Environment 状态；Platform 返回 401/403 时另查其授权，不将管理 API 租户 Key 的权限等同于所有 Platform 权限。
-5. 文件与终端还需部署映射/只读挂载及 profile/helper；DigitalMate 业务用户页还需已发布的 Accounts 管理接口及对应 grant，见 [DEPLOYMENT.md](DEPLOYMENT.md)、[TERMINAL.md](TERMINAL.md)、[BUSINESS.md](BUSINESS.md)。
+5. 文件与终端还需部署映射/只读挂载及 profile/helper；DigitalMate 业务用户页还需已发布的 Accounts 管理接口及对应 grant，见 [集群部署](CLUSTER-DEPLOYMENT.md)、[业务模块](BUSINESS.md)。
 
 验证应分别记录 Console 登录、模板管理、Platform、Accounts 结果；旧环境的历史成功不能作为 adx-wld 证据。浏览器交互、文件和终端需单独验收，API 登录成功不等于这些能力已通过。
 
@@ -559,8 +563,8 @@ docker exec adx-console-login-proxy nginx -s reload
 
 ```bash
 docker run --rm \
-  -v /mnt/c/code/agent-dx/agent/console/frontend:/app -w /app \
-  node:22-alpine sh -c 'npm test && npm run build'
+  -v /mnt/c/code/agent-dx/recipes/adx-run/console/frontend:/app -w /app \
+  node:22-alpine sh -c 'npm ci && npm test && npm run build'
 ```
 
 Nginx 直接读取挂载的 `frontend/dist`，无需重启容器，浏览器 Ctrl+F5 即可。首次创建代理前也必须先生成该目录。不要只用 `docker cp` 把文件复制进容器，否则重建后再次丢失。
@@ -624,6 +628,26 @@ PY
 ```
 
 这只验证容器到上游的网络、TLS 和租户鉴权；浏览器还需重新登录并确认 Console 模板 API 返回 200。
+
+### 7.8 执行记录（2026-12-11）
+
+- 从当前工作区执行第 2 节的原始 Docker build 命令成功；修复独立 recipe
+  Cargo.lock 缺失 Console 及其依赖的问题，以及前端测试加载器不兼容 CRLF 的问题。
+  前端 75/75 测试、Vite 构建、Rust locked release 构建通过。
+- 使用独立容器 `adx-console-validation`、`adx-console-validation-proxy`，入口为
+  `https://localhost:29443/console/#/login`；保留已占用 28443 的 recovered 服务。
+  配置目录为 `/tmp/opencode/console-login-validation`，本次平台 token 保存在其中
+  `private/operator-token`（0600），不在日志中输出 token 或 cookie。
+- 使用本次自签名证书进行 CA 校验：HTML、JS、CSS 均返回 200，MIME 分别为
+  `text/html`、`application/javascript`、`text/css`。匿名 session/租户目录为 401，
+  错误 token 为 401，错误 Origin 为 403；平台和租户管理员登录、session、目录均为
+  200，退出为 204，随后 session 为 401。验证 cookie 的 Secure/HttpOnly/SameSite 属性。
+- 第 7 节上游验收受当前环境阻塞：共享 TCP 转发容器可解析和连接，但宿主机
+  `172.18.0.1:49444`、`:49888` 均拒绝连接；指定 kubeconfig/context 查询返回
+  `namespaces "adx-wld" not found`，无法恢复文档中的端口转发。
+  Console 模板目录为 502，业务用户接口为 503；这些不计为上游验收通过。
+- 本次未执行真实浏览器交互、自然会话过期、Platform 授权操作、文件或 PTY 验收。
+  第 7.1、7.6 节中的历史部署证据不能替代当前环境的验证。
 
 ## 8. 常见故障定位
 
