@@ -328,6 +328,13 @@ struct State {
     volume_waiters: BTreeMap<String, BTreeSet<String>>,
 }
 
+fn initial_runtime_stopped(record: &EnvironmentRecord, stopped: &[String]) -> bool {
+    !record.resources_held
+        && !record.restart_pending
+        && (record.state == EnvironmentState::Deleted
+            || (record.state == EnvironmentState::Failed && stopped.contains(&record.runtime.id)))
+}
+
 fn requires_node_reconciliation(environment: &StoredEnvironment) -> bool {
     environment.result.as_ref().is_none_or(|record| {
         // Failed records need a local controller for cleanup and explicit deletion,
@@ -2020,6 +2027,19 @@ impl CoordinatorRpc {
             lifecycle_version,
             transport,
         } = self.prepare_commit(&record, &session_id).await?;
+        let stopped_initial_runtime = initial_runtime_stopped(&record, &stopped_runtime_ids);
+        if !initial
+            && stopped_initial_runtime
+            && cleanup_artifacts.is_empty()
+            && (record.state != EnvironmentState::Deleted
+                || !self.0.lifecycle.environments.contains_key(&record.spec.id))
+            && session
+                .finish_initial_runtime_cleanup(&record, &session_id)
+                .await?
+        {
+            return Ok(record);
+        }
+
         let mut authoritative = None;
         let accepted = if initial && record.state == EnvironmentState::Running {
             let transport_generation = session.transport_generation();
@@ -2042,9 +2062,19 @@ impl CoordinatorRpc {
             }
             winner
         } else if initial && !crate::storage::has_volumes(&record.spec) {
-            // Retire an optional pending Claim as well as the memory reservation;
-            // unsuccessful initial attempts have no durable creation result.
-            session.abandon_initial(&record.assignment).await?;
+            if record.state == EnvironmentState::Failed && !record.restart_pending {
+                let original = self
+                    .0
+                    .lifecycle
+                    .environments
+                    .get(&record.spec.id)
+                    .ok_or(Error::Conflict)?;
+                session
+                    .retire_failed_initial(&record, &original, &session_id, stopped_initial_runtime)
+                    .await?;
+            } else {
+                session.abandon_initial(&record.assignment).await?;
+            }
             let mut state = self.0.recovered_state().await?;
             if state
                 .lifecycle
@@ -3029,18 +3059,41 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 if !adx_core::is_valid_tenant_id(&caller.tenant_id) {
                     return Err(Status::unauthenticated("valid tenant context required"));
                 }
-                if r.environment_id.trim().is_empty()
-                    || r.runtime_id.trim().is_empty()
-                    || r.runtime_id.len() > adx_core::MAX_RUNTIME_ID_BYTES
-                {
-                    return Err(Status::invalid_argument(
-                        "Environment and runtime IDs required",
-                    ));
-                }
                 let action = pb::RuntimeDeletionAction::try_from(r.action)
                     .map_err(|_| Status::invalid_argument("invalid runtime deletion action"))?;
+                let by_creation = action == pb::RuntimeDeletionAction::Query
+                    && r.runtime_id.is_empty()
+                    && !r.creation_request_id.trim().is_empty()
+                    && r.creation_request_id.len() <= 256;
+                let by_runtime = r.creation_request_id.is_empty()
+                    && !r.runtime_id.trim().is_empty()
+                    && r.runtime_id.len() <= adx_core::MAX_RUNTIME_ID_BYTES;
+                if r.environment_id.trim().is_empty() || !(by_runtime || by_creation) {
+                    return Err(Status::invalid_argument(
+                        "Environment ID and one runtime or creation request ID required",
+                    ));
+                }
                 let session = self.0.state.lock().await.session.clone();
                 let confirmed = match action {
+                    pb::RuntimeDeletionAction::Query if by_creation => {
+                        let _guard = self
+                            .create_guard(format!("publication:{}", r.environment_id))
+                            .await;
+                        let catalog_has_owner = self
+                            .0
+                            .lifecycle
+                            .environments
+                            .contains_key(&r.environment_id);
+                        !catalog_has_owner
+                            && session
+                                .confirm_failed_creation_cleanup(
+                                    &caller.tenant_id,
+                                    &r.environment_id,
+                                    &r.creation_request_id,
+                                )
+                                .await
+                                .map_err(status)?
+                    }
                     pb::RuntimeDeletionAction::Query => session
                         .confirm_runtime_deletion(
                             &caller.tenant_id,
@@ -3385,6 +3438,91 @@ mod cancellation_tests {
                     .await
             }
         })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn initial_create_failure_accepts_late_cleanup_after_environment_disappears() {
+        let (mut redis, session, rpc, spec, mut claims) = claim_fixture().await;
+        let claiming = start_claim(&rpc, &spec);
+        let pending = claims.recv().await.unwrap();
+        let outcome = session
+            .claim(pending.spec, &pending.candidate)
+            .await
+            .unwrap();
+        pending.response.send(Ok(outcome)).unwrap();
+        claiming.await.unwrap().unwrap();
+
+        let live = rpc.0.state.lock().await.live.remove("node").unwrap();
+        let rpc = CoordinatorRpc::new(
+            session.clone(),
+            Placement::Pack,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        rpc.0.state.lock().await.live.insert("node".into(), live);
+        let mut failed = session.get(&spec.id).await.unwrap().effective_record();
+        failed.state = EnvironmentState::Failed;
+        failed.resources_held = false;
+        failed.revision = 2;
+        rpc.commit(failed.clone(), "boot".into()).await.unwrap();
+        assert!(matches!(session.get(&spec.id).await, Err(Error::NotFound)));
+        assert!(!session
+            .confirm_runtime_deletion(&spec.tenant_id, &spec.id, &failed.runtime.id)
+            .await
+            .unwrap());
+
+        assert!(!session
+            .confirm_failed_creation_cleanup(&spec.tenant_id, &spec.id, "claim-request")
+            .await
+            .unwrap());
+        assert!(session
+            .published_request(&spec.tenant_id, "claim-request")
+            .await
+            .is_err());
+
+        let stopped = vec![failed.runtime.id.clone()];
+        assert!(rpc
+            .commit_releasing(failed.clone(), "stale-session".into(), stopped.clone(), &[])
+            .await
+            .is_err());
+        for _ in 0..2 {
+            rpc.commit_releasing(failed.clone(), "boot".into(), stopped.clone(), &[])
+                .await
+                .unwrap();
+        }
+        redis.crash();
+        redis.start().await;
+        let recovered = redis.store().await.begin(1).await.unwrap();
+        assert!(matches!(
+            recovered.get(&spec.id).await,
+            Err(Error::NotFound)
+        ));
+        assert!(recovered
+            .confirm_runtime_deletion(&spec.tenant_id, &spec.id, &failed.runtime.id)
+            .await
+            .unwrap());
+        assert!(recovered
+            .confirm_failed_creation_cleanup(&spec.tenant_id, &spec.id, "claim-request")
+            .await
+            .unwrap());
+        for (tenant, id, request) in [
+            ("other-tenant", spec.id.as_str(), "claim-request"),
+            (
+                spec.tenant_id.as_str(),
+                "other-environment",
+                "claim-request",
+            ),
+            (spec.tenant_id.as_str(), spec.id.as_str(), "other-request"),
+        ] {
+            assert!(!recovered
+                .confirm_failed_creation_cleanup(tenant, id, request)
+                .await
+                .unwrap());
+        }
     }
 
     #[tokio::test]

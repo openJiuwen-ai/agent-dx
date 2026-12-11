@@ -1530,6 +1530,9 @@ impl Session {
         if self
             .has_retained_runtime_deletion(tenant, id, runtime_id)
             .await?
+            || self
+                .has_initial_runtime_cleanup(tenant, id, runtime_id)
+                .await?
         {
             return Ok(true);
         }

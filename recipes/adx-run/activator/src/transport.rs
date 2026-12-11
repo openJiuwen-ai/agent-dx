@@ -28,17 +28,18 @@ impl HttpEnvironment {
         method: Method,
         tenant: &str,
         id: &str,
-        runtime_id: &str,
+        selector: (&str, &str),
     ) -> Result<bool, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(id)?;
-        validate_identity(runtime_id)?;
+        let (field, value) = selector;
+        validate_identity(value)?;
         let invalid = || EnvironmentError::Invalid("invalid API Server URL".into());
         let mut url = self.base.join(ENVIRONMENT_PATH).map_err(|_| invalid())?;
         url.path_segments_mut()
             .map_err(|_| invalid())?
             .extend([id, "runtime-deletion"]);
-        url.query_pairs_mut().append_pair("runtime_id", runtime_id);
+        url.query_pairs_mut().append_pair(field, value);
         let unavailable =
             || EnvironmentError::Unavailable("runtime deletion proof unavailable".into());
         let read = method == Method::GET;
@@ -800,7 +801,17 @@ impl Environment for HttpEnvironment {
         id: &str,
         runtime_id: &str,
     ) -> Result<bool, EnvironmentError> {
-        self.runtime_deletion_request(Method::GET, tenant, id, runtime_id)
+        self.runtime_deletion_request(Method::GET, tenant, id, ("runtime_id", runtime_id))
+            .await
+    }
+    async fn confirm_failed_creation_cleanup(
+        &self,
+        tenant: &str,
+        id: &str,
+        creation_attempt: u64,
+    ) -> Result<bool, EnvironmentError> {
+        let request = environment_request::creation_operation_id(tenant, id, creation_attempt)?;
+        self.runtime_deletion_request(Method::GET, tenant, id, ("creation_request_id", &request))
             .await
     }
     async fn retain_runtime_deletion(
@@ -809,7 +820,7 @@ impl Environment for HttpEnvironment {
         id: &str,
         runtime_id: &str,
     ) -> Result<(), EnvironmentError> {
-        self.runtime_deletion_request(Method::PUT, tenant, id, runtime_id)
+        self.runtime_deletion_request(Method::PUT, tenant, id, ("runtime_id", runtime_id))
             .await?;
         Ok(())
     }
@@ -819,7 +830,7 @@ impl Environment for HttpEnvironment {
         id: &str,
         runtime_id: &str,
     ) -> Result<(), EnvironmentError> {
-        self.runtime_deletion_request(Method::DELETE, tenant, id, runtime_id)
+        self.runtime_deletion_request(Method::DELETE, tenant, id, ("runtime_id", runtime_id))
             .await?;
         Ok(())
     }

@@ -20,6 +20,9 @@ pub struct ServiceMember {
     pub route_ready: bool,
     #[serde(default)]
     pub creation_started: bool,
+    /// Last attempt authorized to contact Platform, even if its reply was lost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_attempt: Option<u64>,
     #[serde(default)]
     pub old_runtime_terminated: bool,
     /// The original runtime stopped, though its Environment can still exist.
@@ -340,8 +343,13 @@ impl AgentState {
     }
 
     /// Persist possible Platform creation before leaving the Store.
-    pub async fn mark_service_creation_started(&self, saved: &ServiceMember) -> Result<bool> {
+    pub async fn mark_service_creation_started(
+        &self,
+        saved: &ServiceMember,
+        attempt: &adx_agent_core::CreationAttempt,
+    ) -> Result<bool> {
         let key = saved.key()?;
+        let binding_key = binding_key(&saved.binding)?;
         for _ in 0..limits::CAS_ATTEMPTS {
             let Some(record) = self.store.get(&key).await? else {
                 return Ok(false);
@@ -356,14 +364,31 @@ impl AgentState {
             {
                 return Ok(false);
             }
-            if member.creation_started {
+            let Some(binding_record) = self.store.get(&binding_key).await? else {
+                return Ok(false);
+            };
+            let binding: AgentBinding = binding_record.decode()?;
+            if binding.phase != BindingPhase::Active
+                || binding.generation != member.generation
+                || binding.current.environment_id != member.environment_id
+                || binding
+                    .creation_attempts
+                    .get(&member.environment_id)
+                    .cloned()
+                    .unwrap_or_default()
+                    != *attempt
+            {
+                return Ok(false);
+            }
+            if member.creation_attempt == Some(attempt.number) {
                 return Ok(true);
             }
             member.creation_started = true;
+            member.creation_attempt = Some(attempt.number);
             if self
                 .store
                 .commit(&Transaction::new(
-                    vec![check(&key, &record)],
+                    vec![check(&key, &record), check(&binding_key, &binding_record)],
                     vec![put(&key, &member)?],
                 )?)
                 .await?
@@ -438,7 +463,7 @@ impl AgentState {
     pub async fn begin_service_member_delete(
         &self,
         saved: &ServiceMember,
-    ) -> Result<Option<(AgentBinding, bool)>> {
+    ) -> Result<Option<(AgentBinding, ServiceMember)>> {
         let key = saved.key()?;
         let binding_key = binding_key(&saved.binding)?;
         for _ in 0..limits::CAS_ATTEMPTS {
@@ -470,7 +495,7 @@ impl AgentState {
                 ));
             }
             if member.phase == ServiceMemberPhase::Deleting {
-                return Ok(Some((binding, member.creation_started)));
+                return Ok(Some((binding, member)));
             }
             member.phase = ServiceMemberPhase::Deleting;
             member.route_ready = false;
@@ -480,7 +505,7 @@ impl AgentState {
                 vec![put(&key, &member)?, put(&binding_key, &binding)?],
             )?;
             if self.store.commit(&tx).await? {
-                return Ok(Some((binding, member.creation_started)));
+                return Ok(Some((binding, member)));
             }
         }
         Err(Error::Conflict("service member deletion contention".into()))
@@ -574,6 +599,7 @@ impl AgentState {
             runtime_id: None,
             route_ready: false,
             creation_started: false,
+            creation_attempt: None,
             old_runtime_terminated: false,
             runtime_teardown_confirmed: false,
             runtime_deletion_retained: false,

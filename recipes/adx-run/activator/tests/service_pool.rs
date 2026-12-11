@@ -23,6 +23,8 @@ struct Platform {
     released: Mutex<Vec<String>>,
     attempts: Mutex<Vec<String>>,
     lose_reply: AtomicBool,
+    omit_runtime_on_create: AtomicBool,
+    failed_creations: Mutex<BTreeMap<(String, u64), EnvironmentObservation>>,
     lose_delete_reply: AtomicBool,
     deletions: Mutex<Vec<String>>,
 }
@@ -34,7 +36,7 @@ impl Environment for Platform {
         request: &CreateEnvironment,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
         self.attempts.lock().unwrap().push(request.id.clone());
-        let value = self
+        let mut value = self
             .records
             .lock()
             .unwrap()
@@ -48,6 +50,9 @@ impl Environment for Platform {
                 message: None,
             })
             .clone();
+        if self.omit_runtime_on_create.swap(false, Ordering::SeqCst) {
+            value.runtime_id = None;
+        }
         if self.lose_reply.swap(false, Ordering::SeqCst) {
             Err(EnvironmentError::OutcomeUnknown("lost create reply".into()))
         } else {
@@ -74,6 +79,22 @@ impl Environment for Platform {
         }))
     }
 
+    async fn confirm_failed_creation_cleanup(
+        &self,
+        tenant: &str,
+        id: &str,
+        attempt: u64,
+    ) -> Result<bool, EnvironmentError> {
+        Ok(self
+            .failed_creations
+            .lock()
+            .unwrap()
+            .get(&(id.into(), attempt))
+            .is_some_and(|record| {
+                record.tenant == tenant && record.phase == EnvironmentPhase::Deleted
+            }))
+    }
+
     async fn release_runtime_deletion(
         &self,
         _: &str,
@@ -95,7 +116,9 @@ impl Environment for Platform {
                 "lost deletion reply".into(),
             ));
         }
-        self.records.lock().unwrap().remove(id);
+        if self.records.lock().unwrap().remove(id).is_none() {
+            return Err(EnvironmentError::NotFound);
+        }
         Ok(EnvironmentObservation {
             id: id.into(),
             tenant: tenant.into(),
@@ -594,7 +617,157 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
 }
 
 #[tokio::test]
-async fn cutover_drains_the_pinned_runtime_and_holds_capacity_after_unknown_delete() {
+async fn failed_startup_releases_the_only_slot_when_runtime_was_observed() {
+    failed_startup_releases_the_only_slot(true).await;
+}
+
+#[tokio::test]
+async fn failed_startup_releases_the_only_slot_when_runtime_was_never_observed() {
+    failed_startup_releases_the_only_slot(false).await;
+}
+
+async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let platform = Arc::new(Platform::default());
+    let service = Activator::new(state.clone(), platform.clone());
+    let routes = Routes::default();
+    let draft: TemplateDraft = serde_json::from_value(json!({
+        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "shared_service":true, "service":[{"protocol":"http","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    let mut update = alias("prod", 1);
+    update.service_pool.as_mut().unwrap().max_replicas = 1;
+    let snapshot = service.update_alias(&update).await.unwrap();
+
+    platform
+        .omit_runtime_on_create
+        .store(!observed_runtime, Ordering::SeqCst);
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let old = state
+        .service_members(&update.config, None, 10)
+        .await
+        .unwrap()
+        .remove(0)
+        .1;
+    assert_eq!(old.phase, ServiceMemberPhase::Starting);
+    assert_eq!(old.runtime_id.is_some(), observed_runtime);
+    assert!(!old.runtime_deletion_retained);
+    assert_eq!(old.creation_attempt, Some(0));
+    if !observed_runtime {
+        // A retry can be scheduled without ever sending its Create request.
+        let binding = state.binding(&old.binding).await.unwrap().unwrap();
+        let deferred = state
+            .defer_creation(
+                &binding,
+                &binding.current,
+                &Default::default(),
+                true,
+                adx_agent_core::unix_time_millis(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deferred.creation_attempts[&old.environment_id].number, 1);
+    }
+
+    let mut proof = platform
+        .records
+        .lock()
+        .unwrap()
+        .remove(&old.environment_id)
+        .unwrap();
+    proof.phase = EnvironmentPhase::Deleted;
+    assert!(platform
+        .get("tenant", &old.environment_id)
+        .await
+        .unwrap()
+        .is_none());
+    update.expected_revision = Some(snapshot.revision);
+    update.operation_id = Some("switch-after-failed-start".into());
+    update.config.versions[0].version = "2".into();
+    service.update_alias(&update).await.unwrap();
+    service.reconcile_service_pools(&routes).await.unwrap();
+
+    let assert_still_deleting = || async {
+        let members = state
+            .service_members(&update.config, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].1.environment_id, old.environment_id);
+        assert_eq!(members[0].1.phase, ServiceMemberPhase::Deleting);
+    };
+    assert_still_deleting().await;
+
+    let mut other_runtime = proof.clone();
+    other_runtime.runtime_id = Some("wrong-runtime".into());
+    platform
+        .deleted
+        .lock()
+        .unwrap()
+        .insert(old.environment_id.clone(), other_runtime);
+    platform
+        .failed_creations
+        .lock()
+        .unwrap()
+        .insert((old.environment_id.clone(), 1), proof.clone());
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert_still_deleting().await;
+
+    platform
+        .deleted
+        .lock()
+        .unwrap()
+        .insert(old.environment_id.clone(), proof.clone());
+    platform
+        .failed_creations
+        .lock()
+        .unwrap()
+        .insert((old.environment_id.clone(), 0), proof);
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert!(state
+        .service_member_by_environment("tenant", &old.environment_id)
+        .await
+        .unwrap()
+        .is_none());
+    service.reconcile_service_pools(&routes).await.unwrap();
+    let new = state
+        .service_members(&update.config, None, 10)
+        .await
+        .unwrap()
+        .remove(0)
+        .1;
+    assert_eq!(new.binding.template_ref.name(), "2");
+    assert_ne!(new.environment_id, old.environment_id);
+    let runtime = {
+        let mut records = platform.records.lock().unwrap();
+        let running = records.get_mut(&new.environment_id).unwrap();
+        running.ready = true;
+        running.runtime_id.clone().unwrap()
+    };
+    routes
+        .0
+        .lock()
+        .unwrap()
+        .insert(new.environment_id.clone(), runtime);
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert_eq!(
+        state
+            .service_member_by_environment("tenant", &new.environment_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .phase,
+        ServiceMemberPhase::Ready
+    );
+}
+
+#[tokio::test]
+async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_deletion() {
     use adx_agent_core::{
         activator::ServiceSelector,
         session::{Admission, AdmissionRequest, SessionScope},
@@ -706,6 +879,31 @@ async fn cutover_drains_the_pinned_runtime_and_holds_capacity_after_unknown_dele
             .phase,
         ServiceMemberPhase::Deleting
     );
+    // The node comes back and removes the sandbox. The pool's next delete
+    // sees NotFound, while the exact teardown proof is still pending.
+    let mut deleted = platform
+        .records
+        .lock()
+        .unwrap()
+        .remove(&old.environment_id)
+        .unwrap();
+    deleted.phase = EnvironmentPhase::Deleted;
+    service.reconcile_service_pools(&routes).await.unwrap();
+    assert_eq!(
+        state
+            .service_pool("tenant", "chat", "prod")
+            .await
+            .unwrap()
+            .unwrap()
+            .physical_members(),
+        1
+    );
+
+    platform
+        .deleted
+        .lock()
+        .unwrap()
+        .insert(old.environment_id.clone(), deleted);
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(
         state
@@ -727,6 +925,6 @@ async fn cutover_drains_the_pinned_runtime_and_holds_capacity_after_unknown_dele
     assert_ne!(new.environment_id, old.environment_id);
     assert_eq!(
         *platform.deletions.lock().unwrap(),
-        vec![old.environment_id.clone(), old.environment_id]
+        vec![old.environment_id; 3]
     );
 }

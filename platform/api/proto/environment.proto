@@ -243,6 +243,8 @@ message ConfirmRuntimeDeletionRequest {
   string runtime_id = 2;
   CallerContext caller = 3;
   RuntimeDeletionAction action = 4;
+  // Query-only alternative when the consumer never observed a runtime ID.
+  string creation_request_id = 5;
 }
 enum RuntimeDeletionAction {
   RUNTIME_DELETION_ACTION_QUERY = 0;

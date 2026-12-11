@@ -842,6 +842,7 @@ impl Clients {
         &self,
         id: &str,
         runtime_id: &str,
+        creation_request_id: &str,
         caller: &pb::CallerContext,
         action: pb::RuntimeDeletionAction,
     ) -> Result<bool, Status> {
@@ -855,6 +856,7 @@ impl Clients {
                 runtime_id: runtime_id.into(),
                 caller: Some(caller.clone()),
                 action: action.into(),
+                creation_request_id: creation_request_id.into(),
             })),
         )
         .await

@@ -543,15 +543,21 @@ paths:
         runtime for the authenticated tenant. This includes teardown during a
         runtime replacement that keeps the same Environment ID. Opt-in
         confirmation is durable until released. A worker's untracked
-        Environment deletion receipt is queryable for 600 seconds.
+        Environment deletion receipt is queryable for 600 seconds. A failed initial
+        create keeps its teardown receipt for 600 seconds from failure publication.
+        Supply exactly one selector. Use creation_request_id when the runtime ID
+        was never observed. This selector confirms cleanup only while the
+        Environment is absent and the original creation request has proof.
         False means exact teardown could not be confirmed. The normal instance
         lookup still hides deleted Environments.
       parameters:
         - $ref: "#/components/parameters/EnvironmentId"
         - name: runtime_id
           in: query
-          required: true
           schema: {type: string, minLength: 1}
+        - name: creation_request_id
+          in: query
+          schema: {type: string, minLength: 1, maxLength: 256}
       responses:
         "200":
           description: Deletion confirmation for the requested tenant and runtime.

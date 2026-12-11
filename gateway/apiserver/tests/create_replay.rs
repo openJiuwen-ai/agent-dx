@@ -28,6 +28,46 @@ use tonic::{Request, Response, Status};
 include!("support/create_fixture.rs");
 
 #[tokio::test]
+async fn absent_environment_keeps_its_creation_cleanup_queryable() {
+    let fixture = Fixture::new().await;
+    let auth = [("Authorization", format!("Bearer {}", "k".repeat(32)))];
+    let path = "/api/environment/v1/environments/missing";
+    let response = http::request(fixture.api.clone(), "GET", path, &auth, "").await;
+    assert_eq!(response.status().as_u16(), 404);
+    for (selector, confirmed) in [
+        ("runtime_id=failed-runtime", true),
+        ("creation_request_id=failed-create", true),
+        ("creation_request_id=another-create", false),
+    ] {
+        let response = http::request(
+            fixture.api.clone(),
+            "GET",
+            &format!("{path}/runtime-deletion?{selector}"),
+            &auth,
+            "",
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 200, "{:?}", response.body());
+        assert_eq!(
+            serde_json::from_slice::<Value>(response.body()).unwrap(),
+            json!({"confirmed":confirmed})
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+    let response = http::request(
+        fixture.api.clone(),
+        "GET",
+        &format!(
+            "{path}/runtime-deletion?runtime_id=failed-runtime&creation_request_id=failed-create"
+        ),
+        &auth,
+        "",
+    )
+    .await;
+    assert_eq!(response.status().as_u16(), 400);
+}
+
+#[tokio::test]
 async fn native_and_e2b_snapshot_creates_forward_deployment_resource_policy() {
     for local_first in [false, true] {
         let fixture =

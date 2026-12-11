@@ -6,6 +6,7 @@ use adx_agent_core::{
     mounts::{Mount, Parameters},
     volumes::VolumeSpec,
 };
+use adx_agent_store::ServiceMember;
 use std::collections::BTreeMap;
 
 enum CreationStep {
@@ -68,6 +69,7 @@ impl Activator {
         mut execution: ExecutionSpec,
         volumes: &[VolumeSpec],
         deadline: u64,
+        member: Option<&ServiceMember>,
     ) -> Result<(EnvironmentObservation, Option<EnvironmentPhase>)> {
         let deadline_at = Instant::now()
             .checked_add(Duration::from_millis(
@@ -127,6 +129,18 @@ impl Activator {
                     .await?
                 {
                     return Ok(CreationStep::PreviousEnvironmentActive);
+                }
+                if let Some(member) = member {
+                    if !self
+                        .state
+                        .mark_service_creation_started(member, &attempt)
+                        .await
+                        .map_err(|error| EnvironmentError::Unavailable(error.to_string()))?
+                    {
+                        return Err(EnvironmentError::Conflict(
+                            "service member stopped accepting creates".into(),
+                        ));
+                    }
                 }
                 for volume in volumes {
                     let reference = self

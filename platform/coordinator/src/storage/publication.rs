@@ -74,7 +74,7 @@ impl Session {
         Ok(())
     }
 
-    fn receipt_key(&self, tenant: &str, request: &str) -> Result<String> {
+    pub(super) fn receipt_key(&self, tenant: &str, request: &str) -> Result<String> {
         let identity = encode(&(tenant, request))?;
         Ok(format!(
             "{}:create-receipt:{:x}",
@@ -159,7 +159,7 @@ impl Session {
             .collect())
     }
 
-    async fn request_receipt(
+    pub(super) async fn request_receipt(
         &self,
         tenant: &str,
         request: &str,
@@ -180,6 +180,26 @@ impl Session {
         mut receipt: StoredEnvironment,
     ) -> Result<StoredEnvironment> {
         receipt.validate()?;
+        if let Some(failed) = receipt
+            .result
+            .as_ref()
+            .filter(|record| record.state == EnvironmentState::Failed)
+        {
+            if !self
+                .has_initial_runtime_cleanup(
+                    &receipt.spec.tenant_id,
+                    &receipt.spec.id,
+                    &failed.runtime.id,
+                )
+                .await?
+            {
+                return Err(Error::Unavailable(
+                    "initial Environment cleanup is pending".into(),
+                ));
+            }
+            // A replay of this failed attempt must never adopt a later runtime.
+            return Ok(receipt);
+        }
         match self.get(&receipt.spec.id).await {
             Ok(current) if current.spec.tenant_id == receipt.spec.tenant_id => Ok(current),
             Ok(_) | Err(Error::NotFound) => {

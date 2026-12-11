@@ -324,6 +324,15 @@ pub trait Environment: Send + Sync {
     ) -> Result<bool, EnvironmentError> {
         Ok(false)
     }
+    /// Confirm physical cleanup of a failed startup whose runtime ID was never observed.
+    async fn confirm_failed_creation_cleanup(
+        &self,
+        _tenant: &str,
+        _id: &str,
+        _creation_attempt: u64,
+    ) -> Result<bool, EnvironmentError> {
+        Ok(false)
+    }
     /// Retain confirmation of this running runtime until its consumer releases it.
     async fn retain_runtime_deletion(
         &self,

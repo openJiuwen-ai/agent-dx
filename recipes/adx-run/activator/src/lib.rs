@@ -258,6 +258,7 @@ impl Activator {
                 execution,
                 &volumes,
                 deadline,
+                None,
             )
             .await
             .map(|(observed, _pre_phase)| observed);
@@ -958,6 +959,7 @@ impl Activator {
                 execution,
                 &volumes,
                 deadline_unix_ms,
+                None,
             )
             .await;
         // Compensate a late activation using its saved identity. Never delete

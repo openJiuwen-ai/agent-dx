@@ -781,15 +781,27 @@ impl Api {
                         true,
                     );
                 }
-                let result = match query.get("runtime_id") {
-                    Some(runtime_id) => {
+                let result = match (query.get("runtime_id"), query.get("creation_request_id")) {
+                    (Some(runtime), None) if !runtime.trim().is_empty() => {
                         Box::pin(
                             self.clients
-                                .confirm_runtime_deletion(id, runtime_id, &caller, action),
+                                .confirm_runtime_deletion(id, runtime, "", &caller, action),
                         )
                         .await
                     }
-                    None => Err(Status::invalid_argument("runtime_id required")),
+                    (None, Some(request))
+                        if action == pb::RuntimeDeletionAction::Query
+                            && !request.trim().is_empty() =>
+                    {
+                        Box::pin(
+                            self.clients
+                                .confirm_runtime_deletion(id, "", request, &caller, action),
+                        )
+                        .await
+                    }
+                    _ => Err(Status::invalid_argument(
+                        "supply one runtime_id or query by creation_request_id",
+                    )),
                 };
                 let mut reply = match result {
                     Ok(confirmed) if action == pb::RuntimeDeletionAction::Query => {

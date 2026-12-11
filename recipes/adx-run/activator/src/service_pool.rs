@@ -217,12 +217,10 @@ impl Activator {
     }
 
     async fn delete_service_member(&self, member: &ServiceMember) -> Result<bool> {
-        let Some((binding, creation_started)) =
-            self.state.begin_service_member_delete(member).await?
-        else {
+        let Some((binding, member)) = self.state.begin_service_member_delete(member).await? else {
             return Ok(false);
         };
-        if creation_started {
+        if member.creation_started {
             match self
                 .environment
                 .delete(&binding.scope.tenant, &member.environment_id)
@@ -237,14 +235,13 @@ impl Activator {
                     }
                 }
                 Err(EnvironmentError::NotFound)
-                    if member.old_runtime_stopped()
-                        || self.confirm_member_deletion(member).await? => {}
+                    if self.confirm_retiring_member(&member, &binding).await? => {}
                 Err(error) => return Err(error.into()),
             }
         }
         self.release_environment_associations(&binding, &binding.current)
             .await?;
-        self.state.finish_service_member_delete(member).await?;
+        self.state.finish_service_member_delete(&member).await?;
         Ok(true)
     }
 
@@ -280,10 +277,7 @@ impl Activator {
                 ServiceMemberPhase::Starting | ServiceMemberPhase::Unknown
             );
         let observed = if retry_create {
-            if !self.state.mark_service_creation_started(member).await? {
-                return Ok(());
-            }
-            self.activate_service_member(binding.clone())
+            self.activate_service_member(binding.clone(), member)
                 .await
                 .map(Some)
         } else {
@@ -429,6 +423,29 @@ impl Activator {
         Ok(())
     }
 
+    async fn confirm_retiring_member(
+        &self,
+        member: &ServiceMember,
+        binding: &AgentBinding,
+    ) -> Result<bool> {
+        if member.old_runtime_stopped() {
+            return Ok(true);
+        }
+        if member.runtime_id.is_some() {
+            return self.confirm_member_deletion(member).await;
+        }
+        let attempt = member.creation_attempt.unwrap_or_else(|| {
+            binding
+                .creation_attempts
+                .get(&member.environment_id)
+                .map_or(0, |attempt| attempt.number)
+        });
+        Ok(self
+            .environment
+            .confirm_failed_creation_cleanup(&binding.scope.tenant, &member.environment_id, attempt)
+            .await?)
+    }
+
     async fn confirm_member_deletion(&self, member: &ServiceMember) -> Result<bool> {
         let Some(runtime_id) = &member.runtime_id else {
             return Ok(false);
@@ -442,6 +459,7 @@ impl Activator {
     async fn activate_service_member(
         &self,
         binding: AgentBinding,
+        member: &ServiceMember,
     ) -> Result<EnvironmentObservation> {
         let deadline = member_deadline();
         let binding = self.settle_snapshot(binding, false, deadline).await?;
@@ -458,9 +476,16 @@ impl Activator {
         self.environment.validate_execution(&execution)?;
         let volumes =
             creation::definitions(&published.template, &binding.parameters, &execution.mounts)?;
-        self.activate_environment(&binding, &binding.current, execution, &volumes, deadline)
-            .await
-            .map(|(observed, _)| observed)
+        self.activate_environment(
+            &binding,
+            &binding.current,
+            execution,
+            &volumes,
+            deadline,
+            Some(member),
+        )
+        .await
+        .map(|(observed, _)| observed)
     }
 }
 
