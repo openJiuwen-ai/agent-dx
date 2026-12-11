@@ -185,6 +185,8 @@ CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 
 使用当前版本的管理入口发起别名退役，按原操作 ID 查询进度。退役操作完成、物理占用归零且 Platform 确认原成员已清退后，可以回退到不理解共享池记录的版本。仍有 `suspect` 收据或未确认删除的成员时，保留当前组件处理后续核对。
 
+故障成员的原 Runtime 确认清理且在途收据结算后，旧 Session 的记录由 Redis 按原空闲截止时间独立过期。成员和物理名额可先回收。回收后仍可按原 `sessionId` 或请求 ID 核对会话与收据。 [共享池管理](../reference.md#共享池管理)
+
 Activator 在成员接纳会话前，用受信服务凭据为租户、Environment ID 和 runtime ID 登记终止证明保留。节点完成物理清理后提交原 runtime 的证据，覆盖整个 Environment 删除以及同一 Environment 更换 runtime。已登记证据在 Coordinator 的持久存储中保留到成员回收。Activator 独立保存待释放证明的身份，因此旧版本在滚动期间先完成成员回收时，新版本仍能继续释放对应证明。Node 离线且该 runtime 的终止证明仍在等待时，Coordinator 保留失败实例的归属记录。Node 重新注册后可按原 runtime 清理并提交证明，Activator 随后释放成员占用。首次创建在 Ready 前失败时，Core 在回收初始归属记录时保留原 runtime 的清理凭据。只有 Node 提交物理清理成功后，Core 才确认删除。若 Activator 没有观察到 runtime ID，会按原创建请求 ID 查询。初始创建失败的凭据从发布失败起保留 600 秒。旧代次证据缺失时，原收据继续待确认。
 
 滚动升级时先升级 Coordinator 和 adxlet，再升级 API Server 与 Activator。保留 Coordinator 的 Redis 数据，并在启用流量前确认成员的 `runtime_deletion_retained` 为 `true`。旧 Coordinator 仅支持短期查询，Activator 只有收到保留确认后才会将新成员置为可路由。升级前由旧组件处理且已超过 600 秒的删除，需要独立的旧代次隔离证据和业务对账。

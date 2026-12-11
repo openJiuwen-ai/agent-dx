@@ -205,6 +205,7 @@ impl AgentState {
                 in_flight: 0,
                 idle_deadline_unix_ms: None,
                 last_activity_unix_ms: now,
+                member_detached: false,
             });
             session.phase = if ttl == 0 {
                 SessionPhase::Closing
@@ -483,7 +484,7 @@ impl AgentState {
     /// Reconcile idle affinities and abandoned receipts against the Store clock.
     pub async fn sweep_service_activity(&self, member: &ServiceMember) -> Result<()> {
         let scope = &member.binding;
-        let indexes = ["service-active-session", "service-unsettled-receipt"];
+        let indexes = ["service-unsettled-receipt", "service-active-session"];
         for kind in indexes {
             let index = Index(format!(
                 "{kind}:{}",
@@ -501,6 +502,13 @@ impl AgentState {
                 for (position, record) in page {
                     cursor = Some(position);
                     match kind {
+                        "service-active-session"
+                            if member.phase == ServiceMemberPhase::Draining
+                                && member.old_runtime_stopped() =>
+                        {
+                            self.detach_stopped_member_session(&record.decode()?, member)
+                                .await?
+                        }
                         "service-active-session" => {
                             self.sweep_idle_session(&record.decode()?).await?
                         }
@@ -516,6 +524,76 @@ impl AgentState {
             }
         }
         Ok(())
+    }
+
+    async fn detach_stopped_member_session(
+        &self,
+        scope: &SessionScope,
+        saved: &ServiceMember,
+    ) -> Result<()> {
+        let key = session_key(scope)?;
+        let member_key = member_key(
+            &scope.tenant,
+            &scope.template,
+            &scope.alias,
+            &saved.binding.binding_id,
+        )?;
+        for _ in 0..limits::CAS_ATTEMPTS {
+            let Some(record) = self.store.get(&key).await? else {
+                return Ok(());
+            };
+            let mut session: Session = record.decode()?;
+            if session.member_detached
+                || session.mapping.member_id != saved.binding.binding_id
+                || session.mapping.binding_generation != saved.generation
+                || session.mapping.environment_id != saved.environment_id
+                || Some(session.mapping.runtime_id.as_str()) != saved.runtime_id.as_deref()
+                || session.in_flight != 0
+                || !matches!(
+                    session.phase,
+                    SessionPhase::Active | SessionPhase::RecoveryRequired
+                )
+            {
+                return Ok(());
+            }
+            let Some(member_record) = self.store.get(&member_key).await? else {
+                return Ok(());
+            };
+            let mut member: ServiceMember = member_record.decode()?;
+            if member.generation != saved.generation
+                || member.runtime_id != saved.runtime_id
+                || member.phase != ServiceMemberPhase::Draining
+                || !member.old_runtime_stopped()
+                || member.running_requests != 0
+            {
+                return Ok(());
+            }
+            let active = active_key(scope, &session.mapping)?;
+            let Some(index) = self.store.get(&active).await? else {
+                // A concurrent close, rebuild or expiration may have removed the index.
+                continue;
+            };
+            let deadline = session
+                .idle_deadline_unix_ms
+                .ok_or_else(|| Error::Corrupt("settled session has no idle deadline".into()))?;
+            session.phase = SessionPhase::RecoveryRequired;
+            session.member_detached = true;
+            decrement(&mut member.sessions)?;
+            let tx = Transaction::with_deletes(
+                vec![
+                    check(&key, &record),
+                    check(&member_key, &member_record),
+                    check(&active, &index),
+                ],
+                vec![put(&key, &session)?, put(&member_key, &member)?],
+                vec![active],
+            )?
+            .expire_at(&key, deadline)?;
+            if self.store.commit(&tx).await? {
+                return Ok(());
+            }
+        }
+        Err(Error::Conflict("session detachment contention".into()))
     }
 
     async fn sweep_idle_session(&self, scope: &SessionScope) -> Result<()> {

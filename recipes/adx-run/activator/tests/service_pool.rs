@@ -768,7 +768,15 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
 
 #[tokio::test]
 async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
-    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    use adx_agent_core::{
+        activator::{AliasRequest, ServiceSelector},
+        service_pool::{PoolAction, PoolCommand},
+        session::{Admission, AdmissionRequest, SessionPhase, SessionScope},
+        Protocol,
+    };
+    use std::sync::atomic::AtomicU64;
+    let clock = Arc::new(AtomicU64::new(adx_agent_core::unix_time_millis()));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let routes = Routes::default();
@@ -807,6 +815,41 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
         members().await.unwrap()[0].1.phase,
         ServiceMemberPhase::Ready
     );
+    let request = AdmissionRequest {
+        scope: SessionScope {
+            tenant: "tenant".into(),
+            template: "chat".into(),
+            alias: "prod".into(),
+            session: "still-within-ttl".into(),
+        },
+        request_id: "original".into(),
+        owner: "fixture".into(),
+        service: ServiceSelector {
+            protocol: Protocol::Http,
+            port: None,
+        },
+        ttl_seconds: Some(600),
+        metadata_digest: None,
+    };
+    let deadline = adx_agent_core::unix_time_millis() + 20_000;
+    let Admission::Reserved(receipt) = state.try_admit_service(&request, deadline).await.unwrap()
+    else {
+        panic!("expected the original request to be reserved");
+    };
+    let mut idle_request = request.clone();
+    idle_request.scope.session = "idle-session".into();
+    let Admission::Reserved(idle_receipt) = state
+        .try_admit_service(&idle_request, deadline)
+        .await
+        .unwrap()
+    else {
+        panic!("expected the idle session's request to be reserved");
+    };
+    state
+        .complete_service_request(&idle_request, &idle_receipt.admission_id)
+        .await
+        .unwrap();
+    let idle_before = state.session(&idle_request.scope).await.unwrap().unwrap();
 
     let mut stopped = platform
         .records
@@ -848,6 +891,12 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
         .unwrap()
         .is_none());
     assert!(state.binding(&old.binding).await.unwrap().is_none());
+    let detached = state.session(&request.scope).await.unwrap().unwrap();
+    assert_eq!(detached.phase, SessionPhase::RecoveryRequired);
+    assert!(detached.member_detached);
+    assert_eq!(detached.mapping, receipt.mapping);
+    assert_eq!(detached.in_flight, 0);
+    assert!(detached.idle_deadline_unix_ms.unwrap() > deadline);
     let pool = state
         .service_pool("tenant", "chat", "prod")
         .await
@@ -857,6 +906,71 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     assert_eq!(pool.physical_members(), 1);
     assert_eq!(pool.draining_by_version.values().sum::<u32>(), 0);
     assert_eq!(*platform.deletions.lock().unwrap(), [old.environment_id]);
+
+    let replacement = &current[0].1;
+    let replacement_runtime = format!("runtime-{}", replacement.environment_id);
+    platform
+        .records
+        .lock()
+        .unwrap()
+        .get_mut(&replacement.environment_id)
+        .unwrap()
+        .ready = true;
+    routes
+        .0
+        .lock()
+        .unwrap()
+        .insert(replacement.environment_id.clone(), replacement_runtime);
+    for _ in 0..2 {
+        service.reconcile_service_pools(&routes).await.unwrap();
+    }
+    assert!(matches!(
+        state.try_admit_service(&request, deadline).await.unwrap(),
+        Admission::Duplicate(_)
+    ));
+    idle_request.request_id = "fresh".into();
+    assert!(state
+        .try_admit_service(&idle_request, deadline)
+        .await
+        .is_err());
+    state
+        .command_service_pool(&PoolCommand {
+            scope: AliasRequest {
+                tenant: "tenant".into(),
+                template: "chat".into(),
+                alias: "prod".into(),
+            },
+            operation_id: "reset-with-context-loss".into(),
+            expected_revision: detached.mapping.revision,
+            action: PoolAction::Rebuild {
+                session_id: request.scope.session,
+                accept_context_loss: true,
+            },
+        })
+        .await
+        .unwrap();
+    let rebound = state.session(&detached.scope).await.unwrap().unwrap();
+    assert!(!rebound.member_detached);
+    assert_eq!(rebound.mapping.environment_id, replacement.environment_id);
+    let idle_detached = state.session(&idle_request.scope).await.unwrap().unwrap();
+    assert_eq!(
+        idle_detached.idle_deadline_unix_ms,
+        idle_before.idle_deadline_unix_ms
+    );
+    let original_cutoff = idle_before.idle_deadline_unix_ms.unwrap();
+    clock.store(original_cutoff - 1, Ordering::SeqCst);
+    assert!(state.session(&idle_request.scope).await.unwrap().is_some());
+    clock.store(original_cutoff, Ordering::SeqCst);
+    assert!(state.session(&idle_request.scope).await.unwrap().is_none());
+    let Admission::Reserved(new) = state
+        .try_admit_service(&idle_request, original_cutoff + 10_000)
+        .await
+        .unwrap()
+    else {
+        panic!("expired session ID must get a fresh affinity");
+    };
+    assert_eq!(new.mapping.environment_id, replacement.environment_id);
+    assert_ne!(new.mapping.revision, idle_receipt.mapping.revision);
 }
 
 #[tokio::test]

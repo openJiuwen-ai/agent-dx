@@ -227,16 +227,36 @@ pub struct Transaction {
     deletes: Vec<Key>,
     not_before_unix_ms: Option<u64>,
     before_unix_ms: Option<u64>,
-    retention_ms: std::collections::BTreeMap<Key, u64>,
+    expirations: std::collections::BTreeMap<Key, Expiration>,
 }
+
+#[derive(Debug, Clone, Copy)]
+enum Expiration {
+    AfterMs(u64),
+    AtUnixMs(u64),
+}
+
 impl Transaction {
-    pub(crate) fn retain(mut self, key: &Key, retention_ms: u64) -> Result<Self> {
-        if !key.1.is_empty() || retention_ms == 0 || !self.puts.iter().any(|put| &put.key == key) {
+    pub(crate) fn retain(self, key: &Key, retention_ms: u64) -> Result<Self> {
+        self.with_expiration(key, Expiration::AfterMs(retention_ms))
+    }
+
+    pub(crate) fn expire_at(self, key: &Key, deadline_unix_ms: u64) -> Result<Self> {
+        self.with_expiration(key, Expiration::AtUnixMs(deadline_unix_ms))
+    }
+
+    fn with_expiration(mut self, key: &Key, expiration: Expiration) -> Result<Self> {
+        let (Expiration::AfterMs(time) | Expiration::AtUnixMs(time)) = expiration;
+        if !key.1.is_empty()
+            || time == 0
+            || i64::try_from(time).is_err()
+            || !self.puts.iter().any(|put| &put.key == key)
+        {
             return Err(Error::Invalid(
-                "retention requires a non-indexed transaction write".into(),
+                "expiration requires a valid time and a non-indexed transaction write".into(),
             ));
         }
-        self.retention_ms.insert(key.clone(), retention_ms);
+        self.expirations.insert(key.clone(), expiration);
         Ok(self)
     }
     pub(crate) fn with_time_bounds(
@@ -293,7 +313,7 @@ impl Transaction {
             deletes,
             not_before_unix_ms: None,
             before_unix_ms: None,
-            retention_ms: Default::default(),
+            expirations: Default::default(),
         })
     }
 }

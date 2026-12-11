@@ -75,7 +75,7 @@ const CAS: &str = r#"
 local count = tonumber(ARGV[1])
 local after = tonumber(ARGV[count*3+2])
 local before = tonumber(ARGV[count*3+3])
-local retention = cjson.decode(ARGV[count*3+4])
+local expirations = cjson.decode(ARGV[count*3+4])
 if after or before then
   local time = redis.call('TIME')
   local now = tonumber(time[1])*1000+math.floor(tonumber(time[2])/1000)
@@ -105,9 +105,9 @@ for i = 1, count do
     redis.call('DEL', key)
     for _, index in ipairs(indexes) do redis.call('ZREM', KEYS[index], key) end
   elseif replacement ~= '' then
-    local ttl = retention[tostring(i)]
-    if ttl then
-      redis.call('SET', key, replacement, 'PX', ttl)
+    local expiration = expirations[tostring(i)]
+    if expiration then
+      redis.call('SET', key, replacement, expiration[1], expiration[2])
     else
       redis.call('SET', key, replacement)
     end
@@ -342,18 +342,21 @@ impl Repository for RedisRepository {
                     .map(|value| value.to_string())
                     .unwrap_or_default(),
             );
-        let retention: std::collections::BTreeMap<_, _> = tx
+        let expirations: std::collections::BTreeMap<_, _> = tx
             .checks
             .iter()
             .enumerate()
             .filter_map(|(index, check)| {
-                tx.retention_ms
-                    .get(&check.key)
-                    .map(|ttl| ((index + 1).to_string(), *ttl))
+                let argument = match tx.expirations.get(&check.key)? {
+                    Expiration::AfterMs(ttl) => ("PX", ttl.to_string()),
+                    Expiration::AtUnixMs(deadline) => ("PXAT", deadline.to_string()),
+                };
+                Some(((index + 1).to_string(), argument))
             })
             .collect();
         command.arg(
-            serde_json::to_string(&retention).map_err(|error| Error::Invalid(error.to_string()))?,
+            serde_json::to_string(&expirations)
+                .map_err(|error| Error::Invalid(error.to_string()))?,
         );
         let result: i64 = self.execute(command, true).await?;
         match result {

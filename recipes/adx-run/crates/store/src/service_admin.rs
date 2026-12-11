@@ -299,13 +299,18 @@ impl AgentState {
                         return Err(Error::Conflict("session mapping revision changed".into()));
                     }
                     let old_member = mapped_member_key(&scope, &session.mapping)?;
-                    let old_record =
-                        self.store.get(&old_member).await?.ok_or_else(|| {
+                    checks.push(check(&key, &record));
+                    let mut attached = if session.member_detached {
+                        None
+                    } else {
+                        let old_record = self.store.get(&old_member).await?.ok_or_else(|| {
                             Error::Conflict("session member no longer exists".into())
                         })?;
-                    let mut member: ServiceMember = old_record.decode()?;
-                    checks.push(check(&key, &record));
-                    checks.push(check(&old_member, &old_record));
+                        checks.push(check(&old_member, &old_record));
+                        Some(old_record.decode::<ServiceMember>()?)
+                    };
+                    let previous_mapping = session.mapping.clone();
+                    let mut release_attachment = false;
                     match action {
                         PoolAction::Close { .. }
                             if matches!(
@@ -318,24 +323,18 @@ impl AgentState {
                             session.phase = SessionPhase::Closing;
                             session.idle_deadline_unix_ms = None;
                             if session.in_flight == 0 {
-                                let active = active_key(&scope, &session.mapping)?;
-                                let active_record =
-                                    self.store.get(&active).await?.ok_or_else(|| {
-                                        Error::Conflict("session activity index changed".into())
-                                    })?;
-                                checks.push(check(&active, &active_record));
-                                deletes.push(active);
                                 session.phase = SessionPhase::Closed;
-                                remove_session(&mut member)?;
-                                writes.push(put(&old_member, &member)?);
+                                release_attachment = true;
                             }
                         }
                         PoolAction::Recover { .. }
                             if session.phase == SessionPhase::RecoveryRequired =>
                         {
-                            if !member.route_ready
-                                || member.runtime_id.as_deref() != Some(&session.mapping.runtime_id)
-                            {
+                            if !attached.as_ref().is_some_and(|member| {
+                                member.route_ready
+                                    && member.runtime_id.as_deref()
+                                        == Some(&session.mapping.runtime_id)
+                            }) {
                                 return Err(Error::Conflict(
                                     "original runtime has not recovered".into(),
                                 ));
@@ -347,7 +346,10 @@ impl AgentState {
                             ..
                         } if session.phase == SessionPhase::RecoveryRequired
                             && session.in_flight == 0
-                            && member.old_runtime_stopped()
+                            && (session.member_detached
+                                || attached
+                                    .as_ref()
+                                    .is_some_and(ServiceMember::old_runtime_stopped))
                             && !pool.control.retiring =>
                         {
                             let version =
@@ -366,14 +368,7 @@ impl AgentState {
                             let runtime = replacement.runtime_id.clone().ok_or_else(|| {
                                 Error::Corrupt("replacement runtime missing".into())
                             })?;
-                            let previous = active_key(&scope, &session.mapping)?;
-                            let previous_record =
-                                self.store.get(&previous).await?.ok_or_else(|| {
-                                    Error::Conflict("old session activity index changed".into())
-                                })?;
-                            checks.push(check(&previous, &previous_record));
                             checks.push(check(&candidate, &candidate_record));
-                            deletes.push(previous);
                             session.mapping = SessionMapping {
                                 version: version.into(),
                                 member_id: replacement.binding.binding_id.clone(),
@@ -383,11 +378,12 @@ impl AgentState {
                                 revision: operation.revision.clone(),
                             };
                             session.phase = SessionPhase::Active;
+                            session.member_detached = false;
                             replacement.sessions = replacement
                                 .sessions
                                 .checked_add(1)
                                 .ok_or_else(|| Error::Corrupt("session counter overflow".into()))?;
-                            remove_session(&mut member)?;
+                            release_attachment = true;
                             let active = active_key(&scope, &session.mapping)?;
                             checks.push(Check {
                                 key: active.clone(),
@@ -395,13 +391,22 @@ impl AgentState {
                             });
                             writes.push(put(&active, &scope)?);
                             writes.push(put(&candidate, &replacement)?);
-                            writes.push(put(&old_member, &member)?);
                         }
                         _ => {
                             return Err(Error::Conflict(
                                 "session state does not permit requested operation".into(),
                             ))
                         }
+                    }
+                    if let Some(member) = attached.as_mut().filter(|_| release_attachment) {
+                        let active = active_key(&scope, &previous_mapping)?;
+                        let active_record = self.store.get(&active).await?.ok_or_else(|| {
+                            Error::Conflict("session activity index changed".into())
+                        })?;
+                        checks.push(check(&active, &active_record));
+                        deletes.push(active);
+                        remove_session(member)?;
+                        writes.push(put(&old_member, &*member)?);
                     }
                     let now = self.store.time_ms().await?;
                     if session.phase == SessionPhase::Active && session.in_flight == 0 {
