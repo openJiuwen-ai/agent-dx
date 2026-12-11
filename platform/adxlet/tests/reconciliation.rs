@@ -1507,7 +1507,7 @@ async fn restart_after_interrupted_reconciliation_retries_physical_cleanup() {
     tokio::time::timeout(Duration::from_secs(1), entered)
         .await
         .expect("first reconciliation did not enter physical cleanup");
-    assert!(!first.accepting_allocations());
+    assert!(first.accepting_allocations());
     assert_eq!(backend.actual.lock().unwrap().len(), 1);
 
     // Process loss cancels the in-flight cleanup. A fresh manager must inspect
@@ -1525,7 +1525,7 @@ async fn restart_after_interrupted_reconciliation_retries_physical_cleanup() {
     tokio::time::timeout(Duration::from_secs(1), entered_again)
         .await
         .expect("restarted reconciliation did not retry physical cleanup");
-    assert!(!restarted.accepting_allocations());
+    assert!(restarted.accepting_allocations());
     backend.remove_release.notify_waiters();
     resumed.await.unwrap().unwrap();
 

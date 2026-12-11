@@ -59,7 +59,6 @@ pub(crate) struct LiveState {
     pub next_audit: Option<Instant>,
     audit_cursor: Option<String>,
     inventory: VecDeque<crate::RuntimeObservation>,
-    unaccounted_inventory: BTreeSet<String>,
     auditing: bool,
     pub retry: bool,
     pub interval: Duration,
@@ -76,7 +75,6 @@ impl Default for LiveState {
             next_audit: None,
             audit_cursor: None,
             inventory: VecDeque::new(),
-            unaccounted_inventory: BTreeSet::new(),
             auditing: false,
             retry: false,
             interval: Duration::from_secs(60),
@@ -160,7 +158,7 @@ impl Adxlet {
                 captured_at,
                 full: true,
                 audit,
-                unaccounted_inventory: false,
+                native_cleanup_budget: 0,
             }
         } else {
             ComparisonBasis {
@@ -169,35 +167,18 @@ impl Adxlet {
                 captured_at: Instant::now(),
                 full: false,
                 audit: false,
-                unaccounted_inventory: false,
+                native_cleanup_budget: 0,
             }
         }
     }
-    async fn classify_inventory(
+    async fn validate_sample(
         &self,
         actual: Vec<crate::RuntimeObservation>,
         catalog: Arc<Catalog>,
-    ) -> Result<(VecDeque<crate::RuntimeObservation>, BTreeSet<String>)> {
-        let admission = self.services.admission.clone();
+    ) -> Result<VecDeque<crate::RuntimeObservation>> {
         tokio::task::spawn_blocking(move || {
             super::validate_inventory(&actual, &catalog.records)?;
-            let mut unaccounted = BTreeSet::new();
-            // Each admission lock covers at most 128 membership lookups.
-            // String allocation and validation remain outside the lock.
-            for page in actual.chunks(128) {
-                let missing: Vec<_> = {
-                    let admission = admission.lock().expect("shared state lock poisoned");
-                    page.iter()
-                        .map(|runtime| !admission.ledger.contains(&runtime.runtime_id))
-                        .collect()
-                };
-                for (runtime, missing) in page.iter().zip(missing) {
-                    if missing {
-                        unaccounted.insert(runtime.runtime_id.clone());
-                    }
-                }
-            }
-            Ok((VecDeque::from(actual), unaccounted))
+            Ok(VecDeque::from(actual))
         })
         .await
         .map_err(|_| Error::Unavailable("inventory validation task failed".into()))?
@@ -328,8 +309,7 @@ impl Adxlet {
             if let Ok(actual) = &mut basis.inventory {
                 let catalog = catalog.clone();
                 let actual = std::mem::take(actual);
-                let (sample, unaccounted) = self.classify_inventory(actual, catalog).await?;
-                state.unaccounted_inventory = unaccounted;
+                let sample = self.validate_sample(actual, catalog).await?;
                 if state.inventory.is_empty() {
                     state.inventory = sample;
                 } else {
@@ -415,11 +395,11 @@ impl Adxlet {
                 .collect();
         }
         let retry_ids = selected.clone();
-        basis.unaccounted_inventory = !state.unaccounted_inventory.is_empty();
-        let completion_catalog = catalog.clone();
-        let inventory_failed = basis.inventory.is_err();
+        if basis.full && basis.inventory.is_err() {
+            basis.native_cleanup_budget = state.batch;
+        }
         drop(state);
-        let mut outcome = self
+        let outcome = self
             .compare_catalog(basis, catalog, Some(selected), audit_ids, wait)
             .await?;
         let mut state = self.live_reconciliation.lock().await;
@@ -441,78 +421,6 @@ impl Adxlet {
                 state.pending.insert(id);
             }
         }
-        let had_unaccounted = !state.unaccounted_inventory.is_empty();
-        if had_unaccounted {
-            // Adoption accounts occupancy before its observation/publication
-            // finishes. A per-object recovery error must not retain the earlier
-            // node-wide occupancy fence after that reservation was restored.
-            let ids = std::mem::take(&mut state.unaccounted_inventory);
-            let admission = self.services.admission.clone();
-            state.unaccounted_inventory = tokio::task::spawn_blocking(move || {
-                let ids: Vec<_> = ids.into_iter().collect();
-                let mut remaining = BTreeSet::new();
-                for page in ids.chunks(128) {
-                    let missing: Vec<_> = {
-                        let admission = admission.lock().expect("shared state lock poisoned");
-                        page.iter()
-                            .map(|id| !admission.ledger.contains(id))
-                            .collect()
-                    };
-                    remaining.extend(
-                        page.iter()
-                            .zip(missing)
-                            .filter(|(_, missing)| *missing)
-                            .map(|(id, _)| id.clone()),
-                    );
-                }
-                remaining
-            })
-            .await
-            .map_err(|_| Error::Unavailable("inventory accounting task failed".into()))?;
-            if state.unaccounted_inventory.is_empty() && !inventory_failed {
-                self.authority_reconciling.store(false, Ordering::Release);
-            }
-        }
-        if matches!(outcome, ReconciliationOutcome::Complete)
-            && !state.unaccounted_inventory.is_empty()
-        {
-            // Cleanup may deliberately defer an execution awaiting a Claim's
-            // controller. Reopen admission only after a fresh occupancy sample
-            // proves that all remaining executions are accounted for. This
-            // post-cleanup read never supplies authority for deletion.
-            self.reconciliation_counters
-                .inventories
-                .fetch_add(1, Ordering::Relaxed);
-            let actual = tokio::time::timeout(
-                wait.min(self.services.operation_timeout),
-                self.services.runtime.inventory(),
-            )
-            .await
-            .map_err(|_| Error::Unavailable("inventory timed out".into()))
-            .and_then(|result| result);
-            let refreshed = match actual {
-                Ok(actual) => self.classify_inventory(actual, completion_catalog).await,
-                Err(error) => Err(error),
-            };
-            match refreshed {
-                Ok((sample, unaccounted)) => {
-                    state.unaccounted_inventory = unaccounted;
-                    drop(tokio::task::spawn_blocking(move || drop(sample)));
-                }
-                Err(error) => {
-                    state.retry = true;
-                    outcome = ReconciliationOutcome::Incomplete(error);
-                }
-            }
-        }
-        if matches!(outcome, ReconciliationOutcome::Complete) {
-            self.authority_reconciling
-                .store(!state.unaccounted_inventory.is_empty(), Ordering::Release);
-        }
-        if !state.unaccounted_inventory.is_empty() {
-            state.retry = true;
-            self.authority_reconciling.store(true, Ordering::Release);
-        }
         if state.pending.ids.is_empty() {
             state.enqueued = state.received.clone();
         }
@@ -520,7 +428,6 @@ impl Adxlet {
             && state.pending.ids.is_empty()
             && !state.auditing
             && state.inventory.is_empty()
-            && state.unaccounted_inventory.is_empty()
         {
             state.applied = state.received.clone();
         }

@@ -38,7 +38,7 @@ async fn orphan_scan_does_not_retire_a_generation_waiting_for_its_controller() {
             captured_at: tokio::time::Instant::now(),
             full: true,
             audit: false,
-            unaccounted_inventory: false,
+            native_cleanup_budget: 0,
             controllers: Default::default(),
             inventory: Ok(vec![crate::RuntimeObservation {
                 environment_id: record.spec.id.clone(),

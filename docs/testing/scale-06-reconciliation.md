@@ -36,7 +36,9 @@ snapshot directory, recovery generation and shared references. Only complete,
 validated views replace authority. Received, enqueued and applied checkpoints are
 separate. The applied checkpoint waits for successful work, pending changes,
 audit cursors and inventory buffers to drain. A slow task does not withdraw
-healthy node admission. Unknown unaccounted occupancy still restricts allocation.
+healthy node admission. Allocation follows the configured resource,
+oversubscription, pressure and maintenance policies; orphan cleanup progresses
+independently and preserves retries until removal is confirmed.
 
 Controller authority work is serialized per Environment. Each queued future owns
 the actual assignment, runtime and Controller handle; existing generation and
@@ -50,15 +52,26 @@ Environment and are bounded by the tracked object set rather than event count.
 Per round, up to 128 changed IDs, 128 full-audit IDs and 128 inventory entries are
 selected by default. Full-audit cursors progress independently of hot IDs. The
 backend inventory API is unpaged; receiving and validating a full sample is still
-O(N). Unprocessed unaccounted executions remain fenced across batches; fully
-accounted large inventories retain admission. Classification holds the admission
-lock for at most 128 membership checks at a time. Accounted IDs are rechecked
-after adoption, so an individual recovery failure cannot retain a stale occupancy
-fence. After successful unknown-runtime cleanup, a fresh inventory confirms occupancy before reopening admission; this
-read never authorizes deletion. Directory conversion, validation and large view releases run off the main
-Tokio thread. Large pending-ID updates yield every 128 insertions. Runtime operations run outside queue/map locks, in the existing
-Controller queues. Only running/resource-holding controllers receive audit ticks;
+O(N). Directory conversion, validation and large view releases run off the main
+Tokio thread. Large pending-ID updates yield every 128 insertions. Runtime
+operations run outside queue/map locks, in the existing Controller queues. Only running/resource-holding controllers receive audit ticks;
 normal authority comparison retains its existing data-only behavior.
+
+Unidentified Jiuwenbox native executions use one tracked work key in the same
+queue after a complete current authority transfer. Native cleanup has a per-round
+budget and rotating cursor, so a failed delete does not starve later IDs. The
+current catalog protects authorized live executions. A backend-ID index and the
+same per-backend gate used to register Creating protect concurrent starts; the
+collector rechecks local ownership under that gate before deleting. Locks are
+specific to a backend ID and do not cover other executions. Cleanup confirms
+absence through the backend protocol; read/delete errors remain retryable. An
+uncertain deletion retains its backend ID even after it vanishes from a listing;
+only a start reusing that same ID waits for confirmed cleanup. Other IDs continue
+to use the existing admission policies. Startup recovery still requires complete
+native backend reads. If native deletion fails, unknown physical IDs remain in
+adapter retry state while identifiable executions are returned for ledger and
+Controller recovery; the next live inventory requests native cleanup. A failed
+backend read still fails the initial recovery.
 
 Startup and session recovery preserve the full admission barrier, journal,
 authority/inventory, ledger and Relay recovery. Pending old rounds are invalidated
@@ -79,7 +92,7 @@ measurement added only these counters and the measurement harness to the base;
 the scheduling algorithm was unchanged. Running-status responses and orphan
 inventory are mock-backed. Neither workload measures real backend inventory cost.
 
-| Work in 20 steady rounds | Baseline | Optimized |
+| Work in 20 steady rounds | Baseline | Initial task-06 optimized run |
 | --- | ---: | ---: |
 | Converted records | 2,560 | 0 |
 | Controller comparison entries | 2,560 | 0 |
@@ -129,7 +142,7 @@ by interval-spaced samples. Repeated authority retries do not postpone this time
 The baseline sample period in supplied deployments was 5s; the measured 19ms
 baseline uses the deliberately shorter fixture period. Optimized short-run
 maximum heartbeat gaps ranged from 11.259ms to 19.077ms across recorded runs;
-the final run was 15.301ms. This jitter is not a production heartbeat SLO. CPU, lock-wait latency,
+the initial task-06 final run was 15.301ms. This jitter is not a production heartbeat SLO. CPU, lock-wait latency,
 RSS and real backend inventory timing were not profiled. No Redis traffic reduction
 is claimed: the consumer still polls the same completed stream.
 
@@ -154,11 +167,11 @@ cargo test --locked -p adxlet --test node_reconciliation --test reconciliation -
 | Base node reconciliation | 32 passed, 1 failed; Cargo did not continue to next target | 101 | `baseline/integration.log` |
 | Base reconciliation, separately | 81 passed | 0 | `baseline/reconciliation.log` |
 | New dirty-notification contract before implementation | 1 failed, latest update never ran | 101 | `baseline/dirty-contract.log` |
-| Final library | 138 passed, 1 base failure | 101 | `final-6/lib.log` |
-| Requested node reconciliation target | 32 passed, 1 base failure | 101 | `final-5/requested-integration.log` |
-| Final reconciliation, separately | 81 passed | 0 | `final-6/reconciliation.log` |
-| Final work/detection measurement | 1 passed | 0 | `final-6/work.log` |
-| Final broad adxlet package | 707 passed, 1 ignored, 2 explicitly filtered base failures | 0 | `final-6/adxlet.log` |
+| Initial task-06 library | 138 passed, 1 base failure | 101 | `final-6/lib.log` |
+| Initial task-06 node target | 32 passed, 1 base failure | 101 | `final-5/requested-integration.log` |
+| Initial task-06 reconciliation | 81 passed | 0 | `final-6/reconciliation.log` |
+| Initial task-06 work measurement | 1 passed | 0 | `final-6/work.log` |
+| Initial task-06 package | 707 passed, 1 ignored, 2 explicitly filtered base failures | 0 | `final-6/adxlet.log` |
 
 The updated commands add `--nocapture` to retain measurement output; the starting
 commands' package, target, concurrency and test-thread selection are preserved.
@@ -185,7 +198,7 @@ Two failures were independently reproduced before implementation:
    with valid local source metadata. The failure remains open;
    passing incomplete-stream tests do not substitute for it.
 
-The final broad package command was:
+The task-06 broad package command was:
 
 ```sh
 cargo test --locked -p adxlet -j 2 -- --test-threads=2 \
@@ -193,7 +206,7 @@ cargo test --locked -p adxlet -j 2 -- --test-threads=2 \
   --skip reference_recovery::startup_and_recovery_consume_only_complete_reference_views
 ```
 
-Its 707 passing tests include the final source changes; the two exclusions above
+The initial delivery recorded 707 passing tests; the two exclusions above
 are not passing tests. The separately ignored test is
 `main_backend_timeout_late_start_lost_response_and_restart_converge`, which requires
 a dedicated empty sandboxd/main and a reachable OCI image. No zero-test target or
@@ -223,8 +236,8 @@ local links and 66 JSON examples, including OpenAPI schemas and references.
 No Python source or architecture Markdown changed, so Python source checks and
 architecture HTML regeneration were not applicable.
 
-Focused logs include earlier implementation iterations; `final-6` records final
-production source validation. The raw node target log is retained alongside its
+The `baseline`, `iteration-*` and `final-6` logs record the initial task-06 delivery.
+The admission/convergence follow-up records are listed separately below. The raw node target log is retained alongside its
 base reproduction, and all its non-excluded cases also pass in the final broad run.
 
 ## Validation boundary
@@ -233,3 +246,70 @@ The evidence is local unit and in-process gRPC component testing. No real
 sandboxd/jiuwenbox process deployment, Redis durability acceptance, multi-VM,
 Kubernetes, live shared-artifact GC or 1,000-node/100,000-Environment combined
 acceptance was run for this change. No deployment or SDK release is included.
+
+## Admission and orphan convergence author checks
+
+The follow-up keeps allocation governed by the existing configured resource and
+pressure policies while orphan work retries independently. The Rust runtime
+adapter hook now receives the complete Environment catalog and an object budget;
+its callers and implementations are updated together. Coordinator wire contracts
+and Python SDK versions are unchanged.
+
+Author scenarios cover:
+
+- Startup, session recovery and ordinary periodic cleanup failures while local
+  resource reservation, a new Environment create/delete and healthy control succeed.
+- A 400-entry orphan inventory processed in batches while allocation stays open;
+  failed cleanup and late restore eventually disappear after the backend recovers.
+- Inventory read failure retaining existing executions and live node authority.
+- Unidentified supervisor/Conch cleanup retrying automatically without a session
+  restart; one failed native delete does not starve other IDs under a one-object budget.
+- Incomplete authority transfer preserving native resources, terminal catalog
+  records becoming eligible for cleanup, and a create of the same backend ID
+  waiting only for that ID's already-started cleanup.
+- Native supervisor/Conch orphans present before first startup: failed deletion
+  preserves admission after complete reads, and recovery of the backend permits
+  automatic reclamation in later live cycles.
+- An errored deletion retaining its ID through a later empty backend listing,
+  then confirming absence before permitting reuse of that ID.
+
+The backend must eventually provide complete reads and accept deletion for physical
+reclamation to finish. Persistent backend failures have no fixed completion bound;
+errors remain visible and retries remain scheduled.
+
+The final follow-up was validated with these commands (the environment and the
+two explicit baseline exclusions remain as recorded above):
+
+```sh
+cargo test --locked -p adxlet --test jiuwenbox_runtime native_orphan_ -j 2 -- --test-threads=2
+cargo test --locked -p adxlet --test jiuwenbox_runtime --test sandboxd_rpc --test reconciliation -j 2 -- --test-threads=2
+cargo test --locked -p adxlet --test reconciliation_work -j 2 -- --test-threads=2 --nocapture
+```
+
+| Follow-up run | Tests | Exit | Log |
+| --- | --- | ---: | --- |
+| Startup orphan contract before implementation | 1 failed with backend HTTP 503 | 101 | `native-startup-red/test.log` |
+| Native orphan contracts | 7 passed | 0 | `native-startup-green/focused.log` |
+| Native HTTP/UDS, reconciliation and sandboxd RPC targets | 53 + 81 + 58 = 192 passed | 0 | `native-startup-green/integration.log` |
+| Full adxlet package with the same explicit baseline exclusions | 714 passed, 1 ignored, 2 filtered | 0 | `convergence-gates/adxlet.log` |
+| Final work/detection measurement | 1 passed | 0 | `convergence-gates/work.log` |
+| Format and default Rust gate | Passed | 0 | `convergence-gates/fmt.log`, `convergence-gates/rust-check.log` |
+| Documentation/OpenAPI | 14 passed; 219 documents, 1,577 links, 66 JSON examples | 0 | `convergence-gates/docs.log` |
+| Strict YAML | 27 source files, 30 rendered Helm documents | 0 | `convergence-final/strict-yaml.log` |
+
+The final 128-member, 20-round measurement still records zero conversions,
+comparisons, started checks and inventory reads in the unchanged steady period.
+Lost-orphan detection took 1,008ms with the one-second test audit; the maximum
+heartbeat gap was 15.930ms at a 10ms configured interval. The initial baseline
+remains 2,560 converted/compared/queued entries, 20 inventories, 19ms detection
+and a 10.885ms maximum heartbeat gap. These local samples retain the limitations
+described above.
+
+Intermediate `admission-red`, `convergence-red*`, `admission-green` and
+`admission-final` logs retain failing contracts and fixture corrections. The
+first broad follow-up caught an obsolete inventory-failure admission assertion
+in `sandboxd_rpc`; that assertion now exercises continued admission plus retained
+execution and successful later cleanup. The final broad command passes. The
+explicit all-feature workspace Clippy attempt in `admission-final/clippy-all.log`
+still stops in unchanged macOS-incompatible AFS code; the successful default Rust
+gate covers all features and targets of the supported Core workspace.

@@ -279,9 +279,14 @@ pub trait RuntimeDriver: Send + Sync {
         ))
     }
     /// Reclaim native executions whose platform identity cannot be recovered.
-    /// Called only after validating a complete current node catalog, with new
-    /// admission closed. Known executions are handled by their controller queues.
-    async fn reconcile_unowned_executions(&self) -> Result<()> {
+    /// Called after validating a complete current node catalog. Implementations
+    /// serialize collection against creation of each backend ID. Known executions
+    /// are handled by their controller queues; at most `budget` unowned IDs are attempted.
+    async fn reconcile_unowned_executions(
+        &self,
+        _catalog: &[EnvironmentRecord],
+        _budget: usize,
+    ) -> Result<()> {
         Ok(())
     }
     /// Rediscover executions using the validated, complete current node catalog.

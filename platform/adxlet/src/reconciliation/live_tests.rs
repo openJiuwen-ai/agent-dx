@@ -113,7 +113,7 @@ fn basis(full: bool, inventory: Vec<crate::RuntimeObservation>) -> ComparisonBas
         captured_at: Instant::now(),
         full,
         audit: full,
-        unaccounted_inventory: false,
+        native_cleanup_budget: 0,
         inventory: Ok(inventory),
     }
 }
@@ -277,10 +277,10 @@ async fn full_audit_bounds_orphan_work_and_does_not_restart_member_cursor() {
     .await
     .unwrap();
     assert!(h.removed.load(Ordering::Relaxed) <= 128);
-    assert!(
-        !n.accepting_allocations(),
-        "unprocessed unknown occupancy must remain fenced"
-    );
+    assert!(n.accepting_allocations());
+    let fresh = record(999, false);
+    let reservation = n.reserve_local(&fresh.spec).unwrap();
+    n.release_local(&fresh.spec.id, &reservation).unwrap();
     let cursor = n.live_reconciliation.lock().await.audit_cursor.clone();
     n.compare_live(
         basis(true, vec![]),

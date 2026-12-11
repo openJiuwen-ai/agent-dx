@@ -15,7 +15,7 @@ pub(crate) struct ComparisonBasis {
     pub(super) captured_at: tokio::time::Instant,
     pub(super) full: bool,
     pub(super) audit: bool,
-    pub(super) unaccounted_inventory: bool,
+    pub(super) native_cleanup_budget: usize,
     pub(super) inventory: Result<Vec<crate::RuntimeObservation>>,
 }
 
@@ -141,7 +141,7 @@ impl Adxlet {
         queued
     }
 
-    fn completed_comparisons(&self) -> (Option<Error>, bool, bool) {
+    fn completed_comparisons(&self) -> (Option<Error>, bool) {
         let completed = self
             .authority_tasks
             .lock()
@@ -149,8 +149,7 @@ impl Adxlet {
             .completed(&self.authority_progress, &self.reconciliation_counters);
         let mut failure = None;
         let mut stale = false;
-        let mut orphan_failed = false;
-        for ((id, runtime), result) in completed {
+        for ((id, _), result) in completed {
             match result {
                 Ok(AuthorityResult::Stale) => stale = true,
                 Ok(_) => (),
@@ -160,15 +159,12 @@ impl Adxlet {
                         .lock()
                         .expect("local change queue poisoned")
                         .insert(id.clone());
-                    orphan_failed |= runtime
-                        .as_ref()
-                        .is_some_and(|id| !self.execution_reserved(id));
                     adx_observability::warn!(environment_id=%id, %error, "environment authority reconciliation incomplete");
                     failure = Some(error);
                 }
             }
         }
-        (failure, stale, orphan_failed)
+        (failure, stale)
     }
 
     /// Capture before InspectNode. A controller admitted after this point cannot
@@ -197,7 +193,7 @@ impl Adxlet {
             captured_at,
             full: true,
             audit: false,
-            unaccounted_inventory: false,
+            native_cleanup_budget: 0,
             controllers,
             inventory,
         }
@@ -256,9 +252,10 @@ impl Adxlet {
         let _gate = Arc::new(self.lifecycle_ready.clone().read_owned().await);
         let mut work = BTreeMap::new();
         let mut stale = false;
-        let (mut failure, previously_stale, mut allocation_fenced) = self.completed_comparisons();
+        let (mut failure, previously_stale) = self.completed_comparisons();
         stale |= previously_stale;
-        allocation_fenced |= basis.unaccounted_inventory;
+        let mut allocation_fenced =
+            basis.inventory.is_err() && self.authority_reconciling.load(Ordering::Acquire);
         for (id, (_, assignment, handle)) in basis.controllers {
             let current = self
                 .environments
@@ -342,6 +339,26 @@ impl Adxlet {
                 Ok(result)
             });
         }
+        if basis.native_cleanup_budget > 0 && catalog.references.is_some() {
+            let manager = self.clone();
+            let native_catalog = catalog.clone();
+            let budget = basis.native_cleanup_budget;
+            // Empty Environment ID is reserved for one node-native work item;
+            // real Environment IDs are validated as nonempty by the catalog.
+            self.start_comparison(String::new(), Some("native-orphans".into()), async move {
+                let records = tokio::task::spawn_blocking(move || {
+                    native_catalog.records.values().cloned().collect::<Vec<_>>()
+                })
+                .await
+                .map_err(|_| Error::Unavailable("native cleanup catalog builder failed".into()))?;
+                manager
+                    .services
+                    .runtime
+                    .reconcile_unowned_executions(&records, budget)
+                    .await?;
+                Ok(AuthorityResult::Current)
+            });
+        }
         match basis.inventory {
             Ok(actual) => {
                 for runtime in actual {
@@ -363,11 +380,7 @@ impl Adxlet {
                         .get(&runtime.environment_id)
                         .is_none_or(|record| record.assignment.generation != runtime.generation);
                     let manager = self.clone();
-                    if !self.execution_reserved(&runtime.runtime_id) {
-                        self.authority_reconciling.store(true, Ordering::Release);
-                    }
-                    let unreserved = !self.execution_reserved(&runtime.runtime_id);
-                    let queued = self.start_comparison(
+                    self.start_comparison(
                         runtime.environment_id.clone(),
                         Some(runtime.runtime_id.clone()),
                         async move {
@@ -375,12 +388,9 @@ impl Adxlet {
                             Ok(AuthorityResult::Current)
                         },
                     );
-                    allocation_fenced |= !queued && unreserved;
                 }
             }
             Err(error) => {
-                self.authority_reconciling.store(true, Ordering::Release);
-                allocation_fenced = true;
                 failure = Some(error);
             }
         }
@@ -389,8 +399,7 @@ impl Adxlet {
         let deadline = tokio::time::sleep(wait);
         tokio::pin!(deadline);
         loop {
-            let (error, was_stale, orphan_failed) = self.completed_comparisons();
-            allocation_fenced |= orphan_failed;
+            let (error, was_stale) = self.completed_comparisons();
             if error.is_some() {
                 failure = error;
             }
@@ -425,16 +434,6 @@ impl Adxlet {
                 }
             }
         }
-        allocation_fenced |= self
-            .authority_tasks
-            .lock()
-            .expect("shared state lock poisoned")
-            .keys()
-            .any(|(_, runtime)| {
-                runtime
-                    .as_ref()
-                    .is_some_and(|id| !self.execution_reserved(id))
-            });
         self.authority_reconciling
             .store(allocation_fenced, Ordering::Release);
         Ok(if let Some(error) = failure {
