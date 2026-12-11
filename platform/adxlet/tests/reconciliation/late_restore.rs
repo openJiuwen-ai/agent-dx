@@ -117,14 +117,14 @@ async fn late_restore_after_restart_empty_inventory_is_reaped() {
 }
 
 #[tokio::test]
-async fn late_restore_delete_failure_fences_new_allocations_but_keeps_the_controller_usable() {
+async fn late_restore_cleanup_failure_preserves_admission_and_controller_control() {
     let (_root, backend, node, mut authority, rollback) = failed_restore().await;
     inject_late(&backend, &rollback);
     backend.fail_remove.store(true, Ordering::SeqCst);
     for _ in 0..3 {
         assert!(authority.cycle(&node).await.is_err());
         assert_paused(&node, &rollback).await;
-        assert!(!node.accepting_allocations());
+        assert!(node.accepting_allocations());
         assert!(contains(&backend, &rollback.runtime.id));
     }
     backend.fail_remove.store(false, Ordering::SeqCst);
@@ -157,10 +157,10 @@ async fn late_restore_cleanup_queues_behind_resume_and_preserves_successor() {
             .await
             .unwrap()
             .unwrap();
-        // The rejected old execution has no resource reservation. Keep the
-        // accepted Resume running, but do not allocate over that extra runtime.
-        assert!(!node.accepting_allocations());
-        assert!(!authority.registration.accepting_allocations);
+        // The accepted Resume and independent node allocation continue while
+        // the old execution waits for cleanup in this controller's queue.
+        assert!(node.accepting_allocations());
+        assert!(authority.registration.accepting_allocations);
     }
     assert_eq!(backend.actual.lock().unwrap().len(), 2);
     backend.restore_release.notify_one();

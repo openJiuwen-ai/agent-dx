@@ -31,6 +31,7 @@ async fn bounded_rpc<T>(
 
 /// Close lifecycle admission while the independent reporter keeps the session alive.
 pub async fn pause_lifecycle_reporting(manager: &Adxlet) {
+    manager.reset_live_reconciliation().await;
     manager.pause_lifecycle().await;
 }
 
@@ -133,48 +134,23 @@ pub async fn reconcile_node(
         )
         .await?;
         let basis = if periodic {
-            Some(manager.comparison_basis(report_interval).await)
+            Some(manager.live_basis(report_interval).await)
         } else {
             None
         };
         let catalog = inspect(manager, coordinator, &registration, timeout).await?;
         catalog_received = true;
-        let mut invalid_catalog = |error| {
-            manager.authority_reconciling.store(true, Ordering::Release);
-            catalog_retry = true;
-            status(error)
-        };
-        let (records, snapshots, retained) = tokio::task::spawn_blocking(move || {
-            let records = catalog
-                .records
-                .into_iter()
-                .map(TryInto::try_into)
-                .collect::<adx_core::Result<Vec<_>>>()?;
-            let snapshots = catalog
-                .snapshots
-                .into_iter()
-                .map(TryInto::try_into)
-                .collect::<adx_core::Result<Vec<_>>>()?;
-            Ok::<_, adx_core::Error>((records, snapshots, catalog.retained))
-        })
-        .await
-        .map_err(|_| adx_core::Error::Unavailable("node catalog conversion failed".into()))
-        .and_then(|converted| converted)
-        .map_err(&mut invalid_catalog)?;
         reporting.begin_recovery(generation, true).await?;
         let recovery = async {
             if let Some(basis) = basis {
                 match manager
-                    .compare_retained(
-                        basis,
-                        records,
-                        snapshots,
-                        retained.artifacts.clone(),
-                        report_interval,
-                    )
+                    .compare_live(basis, catalog, report_interval)
                     .await
-                    .map_err(status)?
-                {
+                    .map_err(|error| {
+                        manager.authority_reconciling.store(true, Ordering::Release);
+                        catalog_retry = true;
+                        status(error)
+                    })? {
                     ReconciliationOutcome::Complete | ReconciliationOutcome::Pending => (),
                     ReconciliationOutcome::StaleCatalog => {
                         catalog_retry = true;
@@ -187,6 +163,31 @@ pub async fn reconcile_node(
                 }
                 Ok(())
             } else {
+                manager
+                    .reconciliation_counters
+                    .converted_records
+                    .fetch_add(catalog.records.len() as u64, Ordering::Relaxed);
+                let (records, snapshots, retained) = tokio::task::spawn_blocking(move || {
+                    let records = catalog
+                        .records
+                        .into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<adx_core::Result<Vec<_>>>()?;
+                    let snapshots = catalog
+                        .snapshots
+                        .into_iter()
+                        .map(TryInto::try_into)
+                        .collect::<adx_core::Result<Vec<_>>>()?;
+                    Ok::<_, adx_core::Error>((records, snapshots, catalog.retained))
+                })
+                .await
+                .map_err(|_| adx_core::Error::Unavailable("node catalog conversion failed".into()))
+                .and_then(|converted| converted)
+                .map_err(|error| {
+                    manager.authority_reconciling.store(true, Ordering::Release);
+                    catalog_retry = true;
+                    status(error)
+                })?;
                 let result = manager
                     .reconcile_recovery(records, snapshots, retained.artifacts.clone(), journal)
                     .await

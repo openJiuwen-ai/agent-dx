@@ -9,10 +9,11 @@ pub(crate) struct Published {
     version: String,
     pub(crate) artifacts: crate::controller::CheckpointReferences,
 }
-pub(super) struct Catalog {
-    pub(super) records: Vec<pb::EnvironmentRecord>,
-    pub(super) snapshots: Vec<pb::ReusableSnapshot>,
-    pub(super) retained: std::sync::Arc<Published>,
+pub(crate) struct Catalog {
+    pub(crate) version: crate::reconciliation::Version,
+    pub(crate) records: Vec<pb::EnvironmentRecord>,
+    pub(crate) snapshots: Vec<pb::ReusableSnapshot>,
+    pub(crate) retained: std::sync::Arc<Published>,
 }
 
 pub(super) async fn inspect(
@@ -109,6 +110,14 @@ async fn stage(
             let key = (artifact.storage.clone(), artifact.location.clone());
             artifacts.insert(key, artifact);
         }
+        let version = crate::reconciliation::Version {
+            session: session_id.clone(),
+            epoch: complete.coordinator_epoch,
+            directory: complete.node_directory_version,
+            snapshots: complete.snapshot_directory_version,
+            recovery: complete.recovery_generation,
+            references: complete.references_version.clone(),
+        };
         let records = complete.records;
         let snapshots = complete.snapshots;
         let unchanged = complete.references_version == base.version && !complete.references_reset;
@@ -123,6 +132,7 @@ async fn stage(
             })
         };
         Ok(Catalog {
+            version,
             records,
             snapshots,
             retained,

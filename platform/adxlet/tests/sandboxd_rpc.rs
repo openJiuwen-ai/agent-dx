@@ -2217,6 +2217,10 @@ async fn periodic_authority_retires_failed_controller_and_reaps_late_runtime() {
     .await
     .unwrap();
     *server.running.lock().unwrap() = true;
+    let node = node
+        .with_reconciliation_policy(Duration::from_millis(20), 128)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
     authority.cycle(&node).await.unwrap();
     assert!(node.accepting_allocations());
     assert_eq!(node.used(), Resources::default());
@@ -2293,7 +2297,7 @@ async fn main_backend_lost_response_cleans_by_physical_id() {
 }
 
 #[tokio::test]
-async fn periodic_inventory_failure_fences_new_allocations_and_retries_cleanup() {
+async fn periodic_inventory_failure_preserves_admission_and_retries_cleanup() {
     use std::sync::atomic::Ordering;
     let server = Server::default();
     let (creator, harness) = connect(server.clone()).await;
@@ -2309,8 +2313,8 @@ async fn periodic_inventory_failure_fences_new_allocations_and_retries_cleanup()
     creator.start(&spec(), "i-1", 1, &[]).await.unwrap();
     server.list_unavailable.store(true, Ordering::SeqCst);
     assert!(authority.cycle(&node).await.is_err());
-    assert!(!node.accepting_allocations());
-    assert!(!authority.registration.accepting_allocations);
+    assert!(node.accepting_allocations());
+    assert!(authority.registration.accepting_allocations);
     assert!(*server.running.lock().unwrap());
     server.list_unavailable.store(false, Ordering::SeqCst);
     authority.cycle(&node).await.unwrap();

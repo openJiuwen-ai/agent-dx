@@ -130,6 +130,7 @@ struct Runtime {
     inventory_entered: tokio::sync::Notify,
     inventory_release: tokio::sync::Notify,
     fail_remove: AtomicBool,
+    fail_inventory: AtomicBool,
     remove_delay_ms: AtomicU64,
 }
 #[async_trait]
@@ -150,6 +151,9 @@ impl RuntimeDriver for Runtime {
     }
     async fn inventory(&self) -> Result<Vec<RuntimeObservation>> {
         self.scans.fetch_add(1, Ordering::SeqCst);
+        if self.fail_inventory.load(Ordering::SeqCst) {
+            return Err(Error::Unavailable("inventory unavailable".into()));
+        }
         if self.block_inventory.load(Ordering::SeqCst) {
             self.inventory_entered.notify_one();
             self.inventory_release.notified().await;
@@ -195,16 +199,31 @@ async fn periodic_cycle_removes_orphan_without_any_local_controller() {
 }
 
 #[tokio::test]
-async fn ordinary_cycles_scan_and_reclaim_late_runtime_state() {
+async fn low_frequency_audit_reclaims_late_runtime_state_while_idle_polls_skip_inventory() {
     let runtime = Arc::new(Runtime::default());
     let node = authority::manager(runtime.clone());
-    node.reconcile(vec![]).await.unwrap();
     let mut authority = authority::Fixture::new().await;
     authority.cycle(&node).await.unwrap();
+    authority.cycle(&node).await.unwrap();
+    let node = node
+        .with_reconciliation_policy(Duration::from_millis(100), 128)
+        .unwrap();
+    let before = runtime.scans.load(Ordering::SeqCst);
     runtime.actual.lock().unwrap().push(orphan("late"));
+    for _ in 0..3 {
+        authority.cycle(&node).await.unwrap();
+    }
+    assert_eq!(runtime.scans.load(Ordering::SeqCst), before);
+    assert_eq!(runtime.actual.lock().unwrap().len(), 1);
+    let started = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(105)).await;
     authority.cycle(&node).await.unwrap();
     assert!(runtime.actual.lock().unwrap().is_empty());
-    assert_eq!(runtime.scans.load(Ordering::SeqCst), 3);
+    assert_eq!(runtime.scans.load(Ordering::SeqCst), before + 1);
+    eprintln!(
+        "lost orphan policy_ms=100 detection_ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 #[tokio::test]
@@ -233,7 +252,8 @@ async fn failed_orphan_delete_is_retried_by_the_next_authority_cycle() {
     runtime.fail_remove.store(true, Ordering::SeqCst);
     let mut authority = authority::Fixture::new().await;
     assert!(authority.cycle(&node).await.is_err());
-    assert!(!node.accepting_allocations());
+    assert!(node.accepting_allocations());
+    assert!(authority.registration.accepting_allocations);
     assert_eq!(runtime.actual.lock().unwrap().len(), 1);
     runtime.fail_remove.store(false, Ordering::SeqCst);
     authority.cycle(&node).await.unwrap();
@@ -252,8 +272,12 @@ async fn slow_cleanup_keeps_reporting_and_publishes_ready_without_another_tick()
     authority.cycle(&node).await.unwrap();
     let reports = authority.authority.reports.lock().unwrap();
     assert!(reports.first().unwrap().reconciling);
-    assert!(reports.iter().any(|r| !r.reconciling && !r.accepting_allocations),
-        "trusted authority can finish before unknown occupancy cleanup; heartbeats must keep reporting closed allocations");
+    let live: Vec<_> = reports.iter().filter(|r| !r.reconciling).collect();
+    assert!(!live.is_empty());
+    assert!(
+        live.iter().all(|r| r.accepting_allocations),
+        "trusted authority permits allocation while orphan cleanup continues"
+    );
     assert!(reports
         .windows(2)
         .all(|r| r[0].heartbeat_sequence < r[1].heartbeat_sequence));
@@ -988,4 +1012,61 @@ async fn journal_assignment_deadline_bounds_a_stream_that_keeps_making_progress(
             .is_empty(),
         "a timed-out stream must not publish its reference version"
     );
+}
+
+#[tokio::test]
+async fn live_inventory_failure_preserves_admission_and_observed_executions() {
+    let runtime = Arc::new(Runtime::default());
+    let node = authority::manager(runtime.clone());
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    runtime.actual.lock().unwrap().push(orphan("unowned"));
+    runtime.fail_inventory.store(true, Ordering::SeqCst);
+    assert!(fixture.cycle(&node).await.is_err());
+    assert!(node.accepting_allocations());
+    assert!(fixture.registration.accepting_allocations);
+    assert_eq!(runtime.actual.lock().unwrap().len(), 1);
+    let reservation = node.reserve_local(&creating_spec()).unwrap();
+    node.release_local("creating", &reservation).unwrap();
+    runtime.fail_inventory.store(false, Ordering::SeqCst);
+    fixture.cycle(&node).await.unwrap();
+    assert!(runtime.actual.lock().unwrap().is_empty());
+    assert!(node.accepting_allocations());
+}
+
+#[tokio::test]
+async fn regressed_directory_retries_without_closing_live_admission_or_authorizing_cleanup() {
+    let runtime = Arc::new(Runtime::default());
+    let node = authority::manager(runtime.clone());
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    fixture.cycle(&node).await.unwrap();
+    runtime
+        .actual
+        .lock()
+        .unwrap()
+        .push(orphan("wait-for-fresh-authority"));
+    *fixture.authority.inspection_pages.lock().unwrap() =
+        vec![adx_protocol::control::InspectNodeResponse {
+            coordinator_epoch: 0,
+            node_directory_version: 0,
+            references_version: "0/1/1".into(),
+            complete: true,
+            ..Default::default()
+        }];
+    assert!(fixture.cycle(&node).await.is_err());
+    assert!(
+        node.accepting_allocations(),
+        "a stale view must retain last trusted live admission"
+    );
+    assert!(fixture.registration.accepting_allocations);
+    assert_eq!(runtime.actual.lock().unwrap().len(), 1);
+    let reservation = node.reserve_local(&creating_spec()).unwrap();
+    node.release_local("creating", &reservation).unwrap();
+    let scans = runtime.scans.load(Ordering::SeqCst);
+    fixture.authority.inspection_pages.lock().unwrap().clear();
+    fixture.cycle(&node).await.unwrap();
+    assert_eq!(runtime.scans.load(Ordering::SeqCst), scans + 1);
+    assert!(runtime.actual.lock().unwrap().is_empty());
+    assert!(node.accepting_allocations());
 }
