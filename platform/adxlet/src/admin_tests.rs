@@ -258,6 +258,14 @@ async fn recovery_consumes_dynamic_timer_handoff_and_subtracts_process_gap() {
     handoff.saved_at_unix_ms -= 2000;
     let started = handoff.entries[0].started_at_unix_ms;
     write_handoff(&path, &handoff).unwrap();
+    let intermediate = manager(hooks.clone(), hooks.clone())
+        .with_admin(
+            "intermediate".into(),
+            crate::proxy::ProxyMode::Standalone,
+            Some(&socket),
+        )
+        .unwrap();
+    intermediate.preserve_exit(2).await.unwrap();
     let next = manager(hooks.clone(), hooks.clone())
         .with_admin(
             "new".into(),
@@ -356,6 +364,7 @@ async fn paused_dynamic_next_run_timeout_survives_handoff_file_roundtrip() {
         restored
             .preserve_timer()
             .await
+            .unwrap()
             .unwrap()
             .next_run_timeout_seconds,
         Some(17)

@@ -432,10 +432,7 @@ impl Controller {
             match idle {
                 Ok(revision) => revision,
                 Err(error) => {
-                    if suspended {
-                        self.services.routes.activate(&self.record).await?;
-                    }
-                    self.services.reopen_route(&self.record).await?;
+                    self.restore_planned_pause_route(suspended).await;
                     return Err(error);
                 }
             }
@@ -465,12 +462,18 @@ impl Controller {
             Err(error) => Err(error),
         };
         if planned && self.record.state == EnvironmentState::Running {
-            if suspended {
-                self.services.routes.activate(&self.record).await?;
-            }
-            self.services.reopen_route(&self.record).await?;
+            self.restore_planned_pause_route(suspended).await;
         }
         result
+    }
+
+    async fn restore_planned_pause_route(&mut self, suspended: bool) {
+        // A revoked pause can also revoke route admission. Retain the
+        // rollback until both the binding and its admission can be restored.
+        self.events.reopen_idle = true;
+        self.events.reactivate_route |= suspended;
+        let result = self.recover_idle_admission().await;
+        self.trace_observation_error("upgrade.pause.reopen", &result);
     }
 
     async fn checkpoint_admission(

@@ -87,8 +87,7 @@ impl RelayService {
             tls,
         } = self;
         let (stop, stopped) = watch::channel(false);
-        let (health_stop, health_stopping) = watch::channel(false);
-        let (health_done, health_stopped) = tokio::sync::oneshot::channel();
+        let health_stopping = stopped.clone();
         let mut services = JoinSet::<Result<(), ServiceError>>::new();
         let route_gateway = gateway.clone();
         let mut route_stop = stopped.clone();
@@ -101,9 +100,7 @@ impl RelayService {
         });
         let health_gateway = gateway.clone();
         services.spawn(async move {
-            let result = serve_health(health_gateway, health, health_stopping).await;
-            let _ = health_done.send(());
-            result?;
+            serve_health(health_gateway, health, health_stopping).await?;
             Ok(())
         });
         let path = std::path::Path::new(
@@ -151,10 +148,8 @@ impl RelayService {
             }
         };
         drop(listener);
-        let _ = health_stop.send(true);
         gateway.start_drain();
         let deadline = tokio::time::Instant::now() + config.drain_timeout;
-        let _ = health_stopped.await;
         while gateway.active_streams() > 0 && tokio::time::Instant::now() < deadline {
             tokio::time::sleep_until(
                 (tokio::time::Instant::now() + std::time::Duration::from_millis(10)).min(deadline),
@@ -306,36 +301,43 @@ mod tests {
             .await
             .unwrap();
         let (_backend_stream, _) = backend.accept().await.unwrap();
-        let mut health_stream = TcpStream::connect(health).await.unwrap();
-        health_stream
-            .write_all(b"GET /readyz HTTP/1.1\r\nHost: local\r\n\r\n")
+        let mut activity = client
+            .watch_activity(pb::GetBindingStateRequest {})
             .await
-            .unwrap();
-        let mut response = vec![0; 512];
-        assert!(health_stream.read(&mut response).await.unwrap() > 0);
+            .unwrap()
+            .into_inner();
+        activity.message().await.unwrap().unwrap();
         let started = Instant::now();
         stop.send(()).unwrap();
-        // Rebinding proves early release while an existing stream is still active.
-        let rebound = timeout(Duration::from_millis(200), async {
-            loop {
-                if let Ok(data) = TcpListener::bind(address).await {
-                    if let Ok(health) = TcpListener::bind(health).await {
-                        break (data, health);
-                    }
-                }
+        timeout(Duration::from_millis(200), async {
+            while gateway.ready() {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("drain retained listening ports");
-        let mut tail = Vec::new();
-        timeout(
-            Duration::from_millis(200),
-            health_stream.read_to_end(&mut tail),
-        )
-        .await
-        .expect("health keep-alive survived drain")
         .unwrap();
+        for (path, status) in [("healthz", "200"), ("readyz", "503"), ("metrics", "200")] {
+            let mut probe = TcpStream::connect(health).await.unwrap();
+            probe
+                .write_all(
+                    format!("GET /{path} HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = String::new();
+            timeout(
+                Duration::from_millis(200),
+                probe.read_to_string(&mut response),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status}")),
+                "{response}"
+            );
+        }
         timeout(Duration::from_secs(2), task)
             .await
             .expect("Relay failed to exit")
@@ -353,6 +355,6 @@ mod tests {
             stream.read_to_end(&mut Vec::new()).await,
             Ok(0) | Err(_)
         ));
-        drop(rebound);
+        assert!(activity.message().await.unwrap().is_none());
     }
 }

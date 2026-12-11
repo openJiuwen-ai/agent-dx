@@ -25,6 +25,51 @@ async fn http_adxlet_upgrade_stages_into_shared_cache_and_keeps_status_responsiv
         .starts_with(fixture.state().join("artifacts")));
     assert_eq!(view["target_sha256"], fixture.args.sha256.to_lowercase());
     fixture.stop().await;
+
+    let mut fixture = Fixture::new(0, false, true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    fixture.args.binary = None;
+    fixture.args.binary_url = Some(format!(
+        "http://{}/artifact",
+        listener.local_addr().unwrap()
+    ));
+    let (started, downloading) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1];
+        stream.read_exact(&mut request).await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\nx")
+            .await
+            .unwrap();
+        started.send(()).unwrap();
+        stream.read_to_end(&mut Vec::new()).await.unwrap();
+    });
+    fixture.apply().await;
+    tokio::time::timeout(Duration::from_secs(2), downloading)
+        .await
+        .unwrap()
+        .unwrap();
+    let stopped = supervisor::request(
+        &fixture.state(),
+        supervisor::Request::Stop { mode: None },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    assert_eq!(
+        fs::read_dir(fixture.state().join("artifacts").join(&fixture.args.sha256))
+            .unwrap()
+            .count(),
+        0
+    );
+    tokio::time::timeout(Duration::from_secs(1), server)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture.supervisor.await.unwrap().unwrap();
+    fixture.server.abort();
 }
 
 #[test]
@@ -177,8 +222,12 @@ impl pb::node_admin_service_server::NodeAdminService for Admin {
             .unwrap()
             .parse()
             .unwrap();
-        // SAFETY: fixture PID belongs to the live supervised Python child, which has not been reaped.
-        assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+        tokio::spawn(async move {
+            // Let the proxy forward the barrier response to the supervisor first.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            // SAFETY: fixture PID belongs to the live supervised Python child.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+        });
         Ok(tonic::Response::new(pb::BeginExitResponse {
             accepted: true,
             in_flight_drained: true,
@@ -219,14 +268,24 @@ impl Fixture {
             .unwrap();
         fs::create_dir(root.path().join("bin")).unwrap();
         fs::create_dir(root.path().join("state")).unwrap();
+        fs::write(
+            root.path().join("proxy.py"),
+            include_str!("../tests/fixtures/upgrade_uds_proxy.py"),
+        )
+        .unwrap();
         let script = "#!/usr/bin/python3\nimport os,signal,time\nsignal.signal(signal.SIGUSR1,lambda *_:exit(0))\nopen(os.environ['TEST_ROOT']+'/old.ready','w').write(str(os.getpid()))\nwhile True:time.sleep(.02)\n";
-        let rollback_check = "import json\nr=os.environ['TEST_ROOT']\nif os.path.exists(r+'/old.ready'):\n a=json.load(open(r+'/state/upgrade-adxlet/task.json'))\n task,attempt=a['current']\n a=a['attempts'][attempt]\n assert a['rollback_spawned'] and a['view']['rollback_spawn_count']==1 and a['view']['candidate_reaped']\n try:os.kill(a['view']['candidate_pid'],0)\n except ProcessLookupError:pass\n else:exit(98)\n open(r+'/rollback.spawns','a').write('spawn\\n')\n open(r+'/rollback.ready','w').write(str(os.getpid()))\n if os.environ.get('ROLLBACK_CRASH')=='1':exit(23)\n";
+        let rollback_check = "import json\nr=os.environ['TEST_ROOT']\nif os.path.exists(r+'/old.ready'):\n a=json.load(open(r+'/state/upgrade-adxlet/task.json'))\n task,attempt=a['current']\n a=a['attempts'][attempt]\n assert a['rollback_spawned'] and a['view']['rollback_spawn_count']==1\n if a['view']['candidate_pid'] is not None:\n  assert a['view']['candidate_reaped']\n  try:os.kill(a['view']['candidate_pid'],0)\n  except ProcessLookupError:pass\n  else:exit(98)\n open(r+'/rollback.spawns','a').write('spawn\\n')\n open(r+'/rollback.ready','w').write(str(os.getpid()))\n if os.environ.get('ROLLBACK_CRASH')=='1':exit(23)\n";
+        let proxy = "r=os.environ['TEST_ROOT']\nexec(open(r+'/proxy.py').read())\nserve_proxy(r+'/state/node-admin.sock',r+'/node-backend.sock')\n";
         let script = script.replacen("\nopen(", &format!("\n{rollback_check}open("), 1);
         let script = match mode {
             11 => script.replace("lambda *_:exit(0)", "lambda *_:exit(29)"),
             12 => script.replace("lambda *_:exit(0)", "signal.SIG_IGN"),
             _ => script,
         };
+        let script = script.replace(
+            "\nopen(os.environ['TEST_ROOT']+'/old.ready'",
+            &format!("\n{proxy}open(os.environ['TEST_ROOT']+'/old.ready'"),
+        );
         executable(&root.path().join("bin/adxlet"), &script);
         executable(
             &root.path().join("bin/adx-relay"),
@@ -258,9 +317,14 @@ impl Fixture {
             candidate
         };
         let binary = root.path().join("candidate");
+        let candidate = candidate.replace(
+            "\nopen(os.environ['TEST_ROOT']+'/candidate.ready'",
+            &format!("\n{proxy}open(os.environ['TEST_ROOT']+'/candidate.ready'"),
+        );
         executable(&binary, &candidate);
         let socket = root.path().join("state/node-admin.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener =
+            tokio::net::UnixListener::bind(root.path().join("node-backend.sock")).unwrap();
         let exits = Arc::new(AtomicUsize::new(0));
         let admin = Admin {
             root: root.path().to_owned(),
@@ -403,6 +467,18 @@ async fn invalid_candidate_keeps_old_adxlet_supervised() {
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     wait_for_new_pid(&marker, pid).await;
     assert_eq!(fixture.query().await["old_reaped"], false);
+    fixture.args.attempt = "corrected".into();
+    fixture.args.sha256 = digest(fixture.args.binary.as_ref().unwrap()).unwrap();
+    assert_eq!(fixture.apply().await["status"], "in_progress");
+    assert_eq!(fixture.terminal().await["status"], "succeeded");
+    let gc = supervisor::request(
+        &fixture.state(),
+        supervisor::Request::ArtifactsGc { dry_run: false },
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gc["skipped"], false, "{gc}");
     fixture.stop().await;
 }
 
@@ -458,6 +534,7 @@ async fn gc_keeps_upgraded_binary_while_adxlet_waits_for_restart() {
 #[tokio::test]
 async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
     let fixture = Fixture::new(0, false, true).await;
+    assert_eq!(fixture.query().await["begin_exit_started"], false);
     let original = fs::read(fixture.root.path().join("bin/adxlet")).unwrap();
     // Lose the actual apply response at the socket boundary, then replay the
     // same identifiers while the supervisor continues independently.
@@ -481,6 +558,7 @@ async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
     fixture.apply().await;
     let view = fixture.terminal().await;
     assert_eq!(view["status"], "succeeded", "{view}");
+    assert_eq!(view["begin_exit_started"], true);
     assert_eq!(view["old_reaped"], true);
     assert_eq!(view["spawn_count"], 1);
     assert_eq!(view["running_sha256"], fixture.args.sha256);
@@ -508,6 +586,10 @@ async fn hot_replace_reaps_old_and_replay_spawns_only_once() {
     )
     .unwrap();
     assert_eq!(restarted.query(Some("task"))["status"], "unknown");
+    assert_eq!(
+        restarted.committed_sha256(),
+        Some(fixture.args.sha256.as_str())
+    );
     fixture.stop().await;
 }
 

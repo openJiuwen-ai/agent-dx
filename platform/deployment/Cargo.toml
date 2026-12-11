@@ -17,6 +17,7 @@ path = "src/main.rs"
 name = "adx-inspect"
 path = "src/inspect.rs"
 [dependencies]
+adx-transport = { path = "../../crates/transport" }
 adx-core = { path = "../crates/core" }
 adx-observability = { path = "../../crates/observability" }
 clap = { version = "4", features = ["derive", "env"] }
@@ -31,7 +32,7 @@ tower = { version = "0.5", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 sha2 = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 uuid = { version = "1", features = ["v4"] }
 [dev-dependencies]
 flate2 = "1"

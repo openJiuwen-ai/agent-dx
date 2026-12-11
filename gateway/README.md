@@ -93,6 +93,14 @@ connect timeout. A timeout or cancellation of the opening future closes the
 socket without retaining a connection driver. This adds one round trip when
 creating a physical connection; reused connections do not repeat the check.
 
+Before CONNECT admission, failed transports (including refused or cancelled H2
+streams) are evicted individually. Reconnection attempts are bounded by the
+per-node pool maximum and share one transport-establishment deadline. Waiting
+for Relay's final CONNECT response uses the caller's deadline, allowing Relay's
+guest dial timeout to return its 504 result. Final Relay statuses are not retried;
+a draining response evicts its sender. TLS handshake errors remain transport
+errors and do not trigger Environment wake. Forwarded requests are never replayed.
+
 Ordinary Direct HTTP requests use a bounded keep-alive pool keyed by the full
 endpoint identity `(node, instance, workload, environment IP, port)`.
 Consequently, a connection never moves between environments or execution bindings.
@@ -444,6 +452,11 @@ CONNECT tunnel, port-forwarding, SSH/raw TCP, route retirement, status errors,
 drain, H2 reuse, and activity-count convergence.
 
 ## Graceful shutdown and drain
+
+Relay stops accepting new data connections at shutdown and keeps `/healthz`
+and `/metrics` available while `/readyz` returns 503 throughout its configured
+drain window. Once accepted streams finish or that window expires, it closes
+activity subscriptions and health connections before the service exits.
 
 SIGTERM starts the drain: new business work on the public listeners is rejected with HTTP 503 (HTTP/1.x rejections carry `Connection: close` so L4-pinned retries move to a healthy replica; h2 omits the forbidden header), `/readyz` reports not ready, and existing work is bounded by `ADX_DATA_PLANE_INGRESS_DRAIN_TIMEOUT_SEC` (default 15 seconds). `ADX_DATA_PLANE_INGRESS_WS_DRAIN_MODE` selects how existing long-lived connections are handled — WebSocket/command-watch/CONNECT tunnels and built-in SSH terminals: `continue_until_deadline` (default) keeps tunnels running to the budget and lets an established SSH terminal relay until the budget expires, then disconnects it in-protocol; `close_immediate` cancels backend streams and pushes a RECONNECT state to command-watch clients at drain start, and cuts established SSH terminals at the signal — a saturated outbound queue drops the frame with a warning and still closes the connection via its per-connection cancel signal, and a connection whose upgrade raced the drain start closes immediately after registering. An SSH connection that has not finished authenticating is a new login and closes at the signal under either mode. The health listener serves `/readyz`, `/healthz` and `/metrics` through the whole drain window and retires only after the drain completes, so the withdrawal stays observable while it happens.
 

@@ -626,6 +626,10 @@ impl Deployment {
         if self.schema_version != 1
             || !self.package_dir.is_absolute()
             || !self.state_dir.is_absolute()
+            || self
+                .artifacts_file
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
             || self.namespace.is_empty()
             || self.namespace.len() > 128
             || !self

@@ -585,10 +585,14 @@ impl Session {
                 if values.get(HEADER) != raw.as_ref() {
                     continue;
                 }
+                let now = adx_core::observation::now_millis()?;
                 for (field, value) in &values {
                     if field.starts_with("node:") {
                         let node: StoredNode = decode(value)?;
-                        if node.process_maintenance.is_some() {
+                        if node
+                            .process_maintenance
+                            .is_some_and(|maintenance| !maintenance.expired_at(now))
+                        {
                             return Err(Error::Conflict);
                         }
                         checks.push((field.clone(), Some(value.clone())));

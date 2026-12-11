@@ -1,8 +1,7 @@
 //! Local process replacement. Only the supervisor owns and reaps either Child.
-use super::{ManagedService, SignalTarget};
-pub(super) use crate::artifacts::running_digest;
+use super::{ManagedService, RunningProcess, SignalTarget};
 use crate::{
-    artifacts::{normalize_sha256, ArtifactSource, Store},
+    artifacts::{digest_file, normalize_sha256, running_file, ArtifactSource, Store},
     config::Role,
     Result,
 };
@@ -96,9 +95,9 @@ pub async fn request(root: &Path, command: Command) -> Result<Value> {
     .await?
 }
 
-pub(super) async fn inspect(path: PathBuf) -> Result<pb::InspectResponse> {
+pub(super) async fn inspect(path: PathBuf, pid: u32) -> Result<pb::InspectResponse> {
     tokio::time::timeout(Duration::from_millis(750), async {
-        Ok(client(path)
+        Ok(client_for_pid(path, pid)
             .await?
             .inspect(pb::InspectRequest {})
             .await?
@@ -107,35 +106,27 @@ pub(super) async fn inspect(path: PathBuf) -> Result<pb::InspectResponse> {
     .await?
 }
 
-pub(super) async fn client(
-    path: PathBuf,
-) -> Result<pb::node_admin_service_client::NodeAdminServiceClient<tonic::transport::Channel>> {
-    client_for_pid(path, None).await
-}
-
 pub(super) async fn verified_stream(
     path: PathBuf,
-    pid: Option<u32>,
+    pid: u32,
 ) -> std::io::Result<TokioIo<UnixStream>> {
     let stream = UnixStream::connect(path).await?;
-    if let Some(pid) = pid {
-        if stream
-            .peer_cred()?
-            .pid()
-            .and_then(|p| u32::try_from(p).ok())
-            != Some(pid)
-        {
-            return Err(std::io::Error::other(
-                "readiness socket belongs to a different child",
-            ));
-        }
+    if stream
+        .peer_cred()?
+        .pid()
+        .and_then(|p| u32::try_from(p).ok())
+        != Some(pid)
+    {
+        return Err(std::io::Error::other(
+            "upgrade socket belongs to a different child",
+        ));
     }
     Ok(TokioIo::new(stream))
 }
 
 pub(super) async fn client_for_pid(
     path: PathBuf,
-    pid: Option<u32>,
+    pid: u32,
 ) -> Result<pb::node_admin_service_client::NodeAdminServiceClient<tonic::transport::Channel>> {
     let channel = tonic::transport::Endpoint::from_static("http://node-admin")
         .connect_with_connector(service_fn(move |_| {
@@ -163,14 +154,10 @@ fn inspect_json(node: pb::InspectResponse) -> Value {
     })
 }
 
-fn relay_running(children: &mut [ManagedService]) -> bool {
-    children.iter_mut().any(|service| {
-        service.config.role == Role::Relay
-            && service
-                .child
-                .as_mut()
-                .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-    })
+fn relay_running(children: &[ManagedService]) -> bool {
+    children
+        .iter()
+        .any(|service| service.config.role == Role::Relay && service.observed_pid().is_some())
 }
 
 fn eligible(node: &pb::InspectResponse) -> bool {
@@ -223,7 +210,7 @@ struct Attempt {
     view: Value,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Committed {
     pod_uid: String,
     sha256: String,
@@ -263,6 +250,7 @@ enum Stage {
         job: JoinHandle<Result<()>>,
         next: Option<Box<Stage>>,
     },
+    ValidateStart(ArtifactSource),
     Validating(JoinHandle<Result<Validated>>),
     BeginExitStart,
     BeginExit(JoinHandle<ExitOutcome>),
@@ -276,6 +264,11 @@ enum Stage {
     Succeeded {
         artifact: PathBuf,
         rollback: bool,
+    },
+    Finished {
+        artifact: PathBuf,
+        rollback: bool,
+        committed: Committed,
     },
     Ready {
         rollback: bool,
@@ -292,6 +285,7 @@ pub(super) struct Engine {
     ledger: Ledger,
     stage: Option<Stage>,
     node_index: Option<usize>,
+    old_generation: u64,
     persistence_failed: bool,
     log_jobs: Vec<(usize, JoinHandle<crate::logging::Status>)>,
 }
@@ -300,7 +294,16 @@ impl Engine {
     pub(super) fn new(root: &Path, instance: &str, pod_uid: String, store: Store) -> Result<Self> {
         let path = root.join("upgrade-adxlet/task.json");
         let ledger = if path.try_exists()? {
-            serde_json::from_slice(&fs::read(path)?)?
+            match serde_json::from_slice(&fs::read(&path)?) {
+                Ok(ledger) => ledger,
+                Err(error) => {
+                    let quarantine =
+                        path.with_file_name(format!("task.corrupt-{}.json", uuid::Uuid::new_v4()));
+                    fs::rename(&path, &quarantine)?;
+                    eprintln!("invalid upgrade journal preserved at {}: {error}; using configured binaries", quarantine.display());
+                    Ledger::default()
+                }
+            }
         } else {
             Ledger::default()
         };
@@ -312,6 +315,7 @@ impl Engine {
             ledger,
             stage: None,
             node_index: None,
+            old_generation: 0,
             persistence_failed: false,
             log_jobs: Vec::new(),
         })
@@ -389,7 +393,7 @@ impl Engine {
         json!({"status":status,"task_id":null,"attempt":null,
             "supervisor_instance":self.instance,"pod_uid":self.pod_uid,
             "deployment_mode":"embedded","relay_running":false,
-            "old_pid":null,"old_session_id":null,"old_reaped":false,"spawn_count":0,
+            "old_pid":null,"old_session_id":null,"old_reaped":false,"begin_exit_started":false,"spawn_count":0,
             "candidate_pid":null,"candidate_alive":false,"candidate_exit_code":null,
             "old_sha256":null,"old_binary":null,"candidate_reaped":false,"candidate_session_id":null,
             "rollback_spawn_count":0,"rollback_pid":null,"rollback_alive":false,
@@ -404,30 +408,54 @@ impl Engine {
     }
 
     pub(super) fn gc_busy(&self) -> bool {
-        self.stage.is_some() || !self.log_jobs.is_empty()
+        self.persistence_failed || self.stage.is_some() || !self.log_jobs.is_empty()
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.store.cancel();
+        self.persistence_failed = true;
+        let mut stage = self.stage.take();
+        while let Some(pending) = stage {
+            stage = match pending {
+                Stage::Commit { next, .. } => next.map(|next| *next),
+                Stage::Validating(job) => {
+                    job.abort();
+                    None
+                }
+                Stage::BeginExit(job) => {
+                    job.abort();
+                    None
+                }
+                Stage::Ready {
+                    probe: Some(job), ..
+                } => {
+                    job.abort();
+                    None
+                }
+                _ => None,
+            };
+        }
+        if let Ok(entry) = self.current_mut() {
+            if entry.view["status"] == "in_progress" {
+                entry.view["status"] = json!("failed");
+                entry.view["error"] =
+                    json!({"code":"Cancelled", "message":"supervisor shutting down"});
+            }
+        }
     }
 
     pub(super) fn gc_roots(&self) -> Option<BTreeSet<String>> {
-        for entry in self
-            .ledger
-            .attempts
-            .values()
-            .chain(self.ledger.history.values().flat_map(BTreeMap::values))
-        {
-            if !matches!(
-                entry.view["status"].as_str(),
-                Some("succeeded" | "rolled_back")
-            ) {
-                return None;
-            }
-        }
         let mut roots = BTreeSet::new();
         if let Some(sha256) = self.committed_sha256() {
             roots.insert(normalize_sha256(sha256).ok()?);
         }
         if let Some((_, attempt)) = &self.ledger.current {
             let entry = self.ledger.attempts.get(attempt)?;
-            roots.insert(normalize_sha256(entry.view["old_sha256"].as_str()?).ok()?);
+            for field in ["old_sha256", "target_sha256"] {
+                if let Some(sha) = entry.view[field].as_str() {
+                    roots.insert(normalize_sha256(sha).ok()?);
+                }
+            }
         } else if !self.ledger.attempts.is_empty() {
             return None;
         }
@@ -453,11 +481,12 @@ impl Engine {
             }
             return Ok(entry.view.clone());
         }
-        if self.stage.is_some()
+        if self.persistence_failed
+            || self.stage.is_some()
             || (self.continuous()
-                && self
-                    .current()
-                    .is_some_and(|entry| entry.view["status"] == "failed"))
+                && self.current().is_some_and(|entry| {
+                    entry.view["status"] == "failed" && entry.view["begin_exit_started"] == true
+                }))
         {
             return Err("current upgrade requires operator recovery".into());
         }
@@ -478,29 +507,16 @@ impl Engine {
             .position(|service| service.config.role == Role::Adxlet)
             .ok_or("adxlet required")?;
         let node = &mut children[index];
-        let socket = node
-            .config
+        node.config
             .admin_socket
-            .clone()
+            .as_ref()
             .ok_or("adxlet admin_socket required")?;
-        if node
-            .child
-            .as_mut()
-            .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
-        {
-            return Err("running old adxlet required".into());
-        }
-        let old_pid = node.child.as_ref().ok_or("old process missing")?.id();
+        let old_pid = node.observed_pid().ok_or("running old adxlet required")?;
         let mut view = self.empty_view("in_progress");
         view["task_id"] = json!(args.task_id);
         view["attempt"] = json!(args.attempt);
         view["old_pid"] = json!(old_pid);
         view["target_sha256"] = json!(args.sha256);
-        let old_binary = node.config.binary.clone();
-        let store = self.store.clone();
-        let writer = store.writer();
-        let request = args.clone();
-        let pod_uid = self.pod_uid.clone();
         self.ledger.supervisor_instance = self.instance.clone();
         self.ledger.pod_uid = self.pod_uid.clone();
         if let Some((previous_task, _)) = &self.ledger.current {
@@ -526,28 +542,24 @@ impl Engine {
             },
         );
         self.node_index = Some(index);
-        self.stage = Some(self.commit(Some(Stage::Validating(tokio::spawn(async move {
-            let inspected = inspect(socket).await?;
-            if !eligible(&inspected)
-                || inspected.session_id.is_empty()
-                || inspected.observed_pod_uid != pod_uid
-            {
-                return Err("adxlet is isolated, embedded, or has a different Pod identity".into());
-            }
-            tokio::task::spawn_blocking(move || {
-                let _writer = writer;
-                let artifact = store.fetch(Role::Adxlet, &source, &request.sha256)?;
-                let (old_binary, old_sha256) = store.pin_running(&old_binary, old_pid)?;
-                Ok(Validated {
-                    artifact,
-                    old_binary,
-                    old_sha256,
-                    inspected,
-                })
-            })
-            .await?
-        }))))?);
+        self.old_generation = node.generation;
+        self.stage = Some(self.commit(Some(Stage::ValidateStart(source)))?);
         Ok(view)
+    }
+
+    fn old_pid(&self, node: &ManagedService) -> Result<u32> {
+        let pid = node
+            .observed_pid()
+            .ok_or("old adxlet exited during validation")?;
+        if node.generation != self.old_generation
+            || self
+                .current()
+                .and_then(|entry| entry.view["old_pid"].as_u64())
+                != Some(u64::from(pid))
+        {
+            return Err("old adxlet changed during validation".into());
+        }
+        Ok(pid)
     }
 
     fn unknown(&self, task_id: &str) -> Value {
@@ -582,6 +594,23 @@ impl Engine {
     }
 
     pub(super) async fn tick(
+        &mut self,
+        children: &mut [ManagedService],
+        logs: &Path,
+        policy: &crate::logging::Policy,
+    ) {
+        if let Err(error) = self.tick_inner(children, logs, policy).await {
+            self.persistence_failed = true;
+            self.stage = None;
+            if let Ok(entry) = self.current_mut() {
+                entry.view["status"] = json!("failed");
+                entry.view["error"] = json!({"code":"UpgradeFailed", "message":error.to_string()});
+            }
+            eprintln!("upgrade paused; managed services remain running: {error}");
+        }
+    }
+
+    async fn tick_inner(
         &mut self,
         children: &mut [ManagedService],
         logs: &Path,
@@ -681,7 +710,9 @@ impl Engine {
 
     fn rollback(&mut self) -> Result<Stage> {
         let entry = self.current_mut()?;
-        if (!entry.view["candidate_pid"].is_null() && entry.view["candidate_reaped"] != true)
+        if !entry.spawned
+            || entry.view["old_reaped"] != true
+            || (!entry.view["candidate_pid"].is_null() && entry.view["candidate_reaped"] != true)
             || entry.rollback_spawned
         {
             return Err("rollback requires no live candidate and unconsumed budget".into());
@@ -714,10 +745,11 @@ impl Engine {
         let Some(stage) = self.stage.take() else {
             return Ok(());
         };
-        if !matches!(stage, Stage::Commit { .. }) && !relay_running(children) {
-            return Err("Relay exited during replacement".into());
-        }
+        let relay = relay_running(children);
         let node = &mut children[index];
+        if !relay && matches!(stage, Stage::ValidateStart(_) | Stage::BeginExitStart) {
+            return Err("Relay exited during validation".into());
+        }
         self.stage = match stage {
             Stage::Commit { job, next } if job.is_finished() => {
                 if let Err(error) = job
@@ -730,6 +762,43 @@ impl Engine {
                 }
                 next.map(|stage| *stage)
             }
+            Stage::ValidateStart(source) => {
+                let old_pid = self.old_pid(node)?;
+                let socket = node
+                    .config
+                    .admin_socket
+                    .clone()
+                    .ok_or("admin socket missing")?;
+                // Hold the owned child's executable before any asynchronous work can overlap a reap.
+                let executable = running_file(&node.config.binary, old_pid)?;
+                let sha = self.current_mut()?.request.sha256.clone();
+                let pod_uid = self.pod_uid.clone();
+                let store = self.store.clone();
+                let writer = store.writer();
+                Some(Stage::Validating(tokio::spawn(async move {
+                    let inspected = inspect(socket, old_pid).await?;
+                    if !eligible(&inspected)
+                        || inspected.session_id.is_empty()
+                        || inspected.observed_pod_uid != pod_uid
+                    {
+                        return Err(
+                            "adxlet is isolated, embedded, or has a different Pod identity".into(),
+                        );
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let _writer = writer;
+                        let (old_binary, old_sha256) = store.pin_running(executable)?;
+                        let artifact = store.fetch(Role::Adxlet, &source, &sha)?;
+                        Ok(Validated {
+                            artifact,
+                            old_binary,
+                            old_sha256,
+                            inspected,
+                        })
+                    })
+                    .await?
+                })))
+            }
             Stage::Validating(job) if job.is_finished() => {
                 let Validated {
                     artifact,
@@ -737,6 +806,7 @@ impl Engine {
                     old_sha256,
                     inspected,
                 } = job.await??;
+                self.old_pid(node)?;
                 let entry = self.current_mut()?;
                 entry.view["old_binary"] = json!(old_binary);
                 entry.view["old_sha256"] = json!(old_sha256);
@@ -746,26 +816,22 @@ impl Engine {
                 Some(self.commit(Some(Stage::BeginExitStart))?)
             }
             Stage::BeginExitStart => {
+                let old_pid = self.old_pid(node)?;
                 let entry = self.current_mut()?;
                 let timeout_seconds = entry.request.exit_timeout_secs;
-                let old_pid = entry.view["old_pid"].as_u64();
                 let socket = node
                     .config
                     .admin_socket
                     .clone()
                     .ok_or("admin socket missing")?;
-                if node.child.as_mut().is_none_or(|child| {
-                    Some(u64::from(child.id())) != old_pid || !matches!(child.try_wait(), Ok(None))
-                }) {
-                    return Err("old adxlet exited or changed during validation".into());
-                }
                 node.restart_suppressed = true;
                 // Subsequent teardown must never signal the retained descendants.
                 node.signal_target = SignalTarget::Process;
+                entry.view["begin_exit_started"] = json!(true);
                 Some(Stage::BeginExit(tokio::spawn(async move {
                     let result =
                         tokio::time::timeout(Duration::from_secs(timeout_seconds), async {
-                            let response = client(socket)
+                            let response = client_for_pid(socket, old_pid)
                                 .await?
                                 .begin_exit(pb::BeginExitRequest {
                                     preserve: true,
@@ -864,8 +930,8 @@ impl Engine {
                 timeout,
                 rollback,
             } => {
+                node.start_binary(&artifact, logs, policy)?;
                 node.config.binary = artifact.clone();
-                node.start(logs, policy)?;
                 // Preserve descendants on subsequent failure/teardown as well.
                 node.signal_target = SignalTarget::Process;
                 let entry = self.current_mut()?;
@@ -880,13 +946,47 @@ impl Engine {
                 }))?)
             }
             Stage::Succeeded { artifact, rollback } => {
-                if node
-                    .child
-                    .as_mut()
-                    .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
-                {
+                if let Some(exit) = node.child.as_mut().map_or(Ok(None), Child::try_wait)? {
+                    let entry = self.current_mut()?;
+                    let prefix = if rollback { "rollback" } else { "candidate" };
+                    entry.view[format!("{prefix}_alive")] = json!(false);
+                    entry.view[format!("{prefix}_exit_code")] = json!(exit.code());
+                    if !rollback {
+                        entry.view["candidate_reaped"] = json!(true);
+                    }
+                    self.finish_reaped(index, node);
                     return Err("replacement exited before success commit completed".into());
                 }
+                if node.child.is_none() || !relay {
+                    return Err("replacement or Relay unavailable before success commit".into());
+                }
+                let committed = Committed {
+                    pod_uid: self.pod_uid.clone(),
+                    sha256: self
+                        .current()
+                        .and_then(|entry| entry.view["running_sha256"].as_str())
+                        .ok_or("verified replacement digest missing")?
+                        .to_owned(),
+                };
+                let previous = self.ledger.committed.replace(committed.clone());
+                self.current_mut()?.view["status"] =
+                    json!(if rollback { "rolled_back" } else { "succeeded" });
+                let result = self.commit(Some(Stage::Finished {
+                    artifact,
+                    rollback,
+                    committed,
+                }));
+                self.ledger.committed = previous;
+                self.current_mut()?.view["status"] = json!("in_progress");
+                Some(result?)
+            }
+            Stage::Finished {
+                artifact,
+                rollback,
+                committed,
+            } => {
+                // The durable success record is the commit point; later exits use ordinary restart.
+                self.ledger.committed = Some(committed);
                 self.current_mut()?.view["status"] =
                     json!(if rollback { "rolled_back" } else { "succeeded" });
                 node.config.binary = artifact;
@@ -898,6 +998,13 @@ impl Engine {
                 deadline,
                 mut probe,
             } => {
+                let exit = node.child.as_mut().map_or(Ok(None), Child::try_wait);
+                if !matches!(exit, Ok(None)) || Instant::now() >= deadline {
+                    if let Some(probe) = &probe {
+                        probe.abort();
+                    }
+                }
+                let exit = exit?;
                 let observed = if probe.as_ref().is_some_and(JoinHandle::is_finished) {
                     match probe.take() {
                         Some(job) => job.await.ok().and_then(std::result::Result::ok),
@@ -912,7 +1019,7 @@ impl Engine {
                             json!(inspected.session_id);
                     }
                 }
-                if let Some(status) = node.child.as_mut().map_or(Ok(None), Child::try_wait)? {
+                if let Some(status) = exit {
                     let entry = self.current_mut()?;
                     let prefix = if rollback { "rollback" } else { "candidate" };
                     entry.view[format!("{prefix}_alive")] = json!(false);
@@ -944,24 +1051,17 @@ impl Engine {
                         } else {
                             Some(entry.request.sha256.as_str()) == running_sha.as_deref()
                         };
-                    if ready(&inspected, &old, &self.pod_uid) && identity_matches {
+                    if relay && ready(&inspected, &old, &self.pod_uid) && identity_matches {
                         let entry = self.current_mut()?;
                         let artifact = PathBuf::from(
                             entry.view["running_binary"]
                                 .as_str()
                                 .ok_or("artifact missing")?,
                         );
-                        entry.view["status"] =
-                            json!(if rollback { "rolled_back" } else { "succeeded" });
                         entry.view["running_sha256"] = json!(running_sha);
                         entry.view["adxlet"] = inspect_json(inspected);
-                        self.ledger.committed = running_sha.map(|sha256| Committed {
-                            pod_uid: self.pod_uid.clone(),
-                            sha256,
-                        });
                         self.stage =
                             Some(self.commit(Some(Stage::Succeeded { artifact, rollback }))?);
-                        self.current_mut()?.view["status"] = json!("in_progress");
                         return Ok(());
                     }
                 }
@@ -985,12 +1085,15 @@ impl Engine {
                             .ok_or("artifact missing")?,
                     );
                     let pid = node.child.as_ref().ok_or("candidate process missing")?.id();
+                    let executable = running_file(&artifact, pid).ok();
                     probe = Some(tokio::spawn(async move {
-                        let inspected = inspect(socket).await?;
-                        let sha =
-                            tokio::task::spawn_blocking(move || running_digest(&artifact, pid))
+                        let inspected = inspect(socket, pid).await?;
+                        let sha = match executable {
+                            Some(file) => tokio::task::spawn_blocking(move || digest_file(file))
                                 .await?
-                                .ok();
+                                .ok(),
+                            None => None,
+                        };
                         // Keep Inspect identity even when the running inode cannot be hashed.
                         Ok(Probe {
                             inspected,
@@ -1013,45 +1116,29 @@ impl Engine {
 /// Enrich a snapshot outside the event loop. Observations never grant spawn authority.
 pub(super) async fn observe(
     mut view: Value,
-    node: Option<(PathBuf, Option<PathBuf>, Option<u32>)>,
+    node: Option<(PathBuf, Option<PathBuf>, Option<RunningProcess>)>,
     relay: bool,
 ) -> Value {
     view["relay_running"] = json!(relay);
-    if let Some((binary, socket, pid)) = node {
+    if let Some((binary, socket, process)) = node {
+        let pid = process.as_ref().map(|process| process.pid);
         let recorded_pid = view["candidate_pid"].as_u64();
         view["candidate_alive"] = json!(
             pid.is_some() && (view["task_id"].is_null() || recorded_pid == pid.map(u64::from))
         );
         view["rollback_alive"] =
             json!(pid.is_some() && view["rollback_pid"].as_u64() == pid.map(u64::from));
-        // A candidate uses the private artifact even before ordinary supervision changes config.
-        let binary = if view["rollback_alive"] == true {
-            view["old_binary"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(binary)
-        } else if view["spawn_count"] == 1
-            && pid
-                == view["candidate_pid"]
-                    .as_u64()
-                    .and_then(|pid| u32::try_from(pid).ok())
-        {
-            view["running_binary"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(binary)
-        } else {
-            binary
-        };
         view["running_binary"] = json!(binary);
-        if let Some(pid) = pid {
-            view["running_sha256"] =
-                match tokio::task::spawn_blocking(move || running_digest(&binary, pid)).await {
-                    Ok(Ok(sha)) => json!(sha),
-                    _ => Value::Null,
-                };
+        if let Some(process) = process {
+            view["running_sha256"] = match process.executable {
+                Some(file) => json!(tokio::task::spawn_blocking(move || digest_file(file))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)),
+                None => Value::Null,
+            };
             if let Some(socket) = socket {
-                view["adxlet"] = match inspect(socket).await {
+                view["adxlet"] = match inspect(socket, process.pid).await {
                     Ok(node) => inspect_json(node),
                     Err(_) => Value::Null,
                 };

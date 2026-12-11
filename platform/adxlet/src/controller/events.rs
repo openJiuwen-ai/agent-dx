@@ -13,6 +13,7 @@ pub(super) struct LifecycleEvents {
     retry: Option<Deadline>,
     retry_attempts: u32,
     pub(super) reopen_idle: bool,
+    pub(super) reactivate_route: bool,
     workload: Option<PendingWorkload>,
 }
 struct PendingWorkload {
@@ -115,7 +116,11 @@ impl Observers {
 
 impl Controller {
     pub(super) fn lifecycle_deadline(&self) -> Option<Deadline> {
-        if self.services.runtime_control.is_none() || self.retired || self.authority_fenced {
+        if self.retired || self.authority_fenced {
+            return None;
+        }
+        let reopen_idle = self.record.state == EnvironmentState::Running && self.events.reopen_idle;
+        if self.services.runtime_control.is_none() && !reopen_idle {
             return None;
         }
         if let Some(retry) = self.events.retry {
@@ -153,7 +158,7 @@ impl Controller {
         if self.events.workload.is_some() && self.events.runtime.is_some() {
             include(Deadline::now());
         }
-        if self.events.reopen_idle {
+        if reopen_idle {
             include(Deadline::now());
         }
         if self.durability == Some(Durability::Journaled)
@@ -585,12 +590,17 @@ impl Controller {
     /// and the pressure pause path (reopen failed) share this recovery.
     pub(super) async fn recover_idle_admission(&mut self) -> Result<()> {
         self.idle = None;
+        let _lease = self.services.execution(&self.record, "route").await?;
         // Without runtime control there is no idle barrier to reopen;
         // the routes admission alone restores.
         if let Some(control) = self.services.runtime_control.clone() {
             control.reopen_idle(&self.record).await?;
         }
-        self.services.reopen_route(&self.record).await?;
+        if self.events.reactivate_route {
+            self.services.routes.activate(&self.record).await?;
+            self.events.reactivate_route = false;
+        }
+        self.services.routes.reopen(&self.record).await?;
         self.events.reopen_idle = false;
         Ok(())
     }

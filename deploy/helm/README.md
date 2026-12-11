@@ -61,8 +61,10 @@ enables same-Pod supervisor restart recovery of the committed adxlet version.
 For a full release rollback, restore the Helm declaration as well as the running
 version; see [Deployment upgrades](../../platform/deployment/README.md).
 
-Node startup uses `adxctl config dump` to write `/work/deployment.yaml` with mode
-`0600`, then starts the supervisor with it. This resolved configuration also
+Node startup removes the previous resolved configuration, then uses `adxctl config dump`
+to atomically publish `/work/deployment.yaml` with mode `0600` before starting sandboxd.
+Normal shutdown removes this file; files left by a forced exit are removed at the
+next startup. This resolved configuration also
 serves independent `kubectl exec` calls from rollout, using its default config
 path without inheriting the startup script's private environment.
 
@@ -71,7 +73,7 @@ path without inheriting the startup script's private environment.
 Coordinator exposes an optional plain-HTTP management listener for the external
 autoscaler and node rollout. The chart defaults `coordinator.autoscaling_listen`
 to `127.0.0.1:19092`, so it binds loopback inside the Coordinator Pod; set a
-different address to override it. This listener has no authentication, so keep
+different address to override it, or an empty string to disable it. This listener has no authentication, so keep
 it on loopback and reach it through a port-forward:
 
 ```bash

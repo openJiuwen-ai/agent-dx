@@ -143,22 +143,26 @@ impl Adxlet {
             let saved_at = adx_core::observation::now_millis()?;
             let mut entries = Vec::with_capacity(handles.len());
             for handle in handles {
-                let mut entry = handle.preserve_timer().await?;
-                // Every entry uses the file's common wall-clock reference, even
-                // when earlier controllers waited for a long publication.
-                entry.remaining_ms = entry.expires_at_unix_ms.saturating_sub(saved_at);
-                entries.push(entry);
+                if let Some(mut entry) = handle.preserve_timer().await? {
+                    // Controllers share one wall-clock reference despite different drain times.
+                    entry.remaining_ms = entry.expires_at_unix_ms.saturating_sub(saved_at);
+                    entries.push(entry);
+                }
             }
             let preserved = self.preserved_environment_count()?;
             if let Some(path) = &self.admin_state.handoff_path {
-                write_handoff(
-                    path,
-                    &crate::controller::run_timer::TimerHandoff {
-                        version: 1,
-                        saved_at_unix_ms: saved_at,
-                        entries,
-                    },
-                )?;
+                let pending = self
+                    .services
+                    .timer_handoff
+                    .lock()
+                    .map_err(|_| Error::Unavailable("timer handoff unavailable".into()))?;
+                let current = crate::controller::run_timer::TimerHandoff {
+                    version: 1,
+                    saved_at_unix_ms: saved_at,
+                    entries,
+                };
+                // Keep the predecessor's reference time until Phase 1 consumes its snapshot.
+                write_handoff(path, pending.as_ref().unwrap_or(&current))?;
             }
             let response = pb::BeginExitResponse {
                 node_id: self.node_id.clone(),
@@ -240,7 +244,11 @@ impl Adxlet {
             .map_err(|_| Error::Unavailable("timer handoff unavailable".into()))?;
         if handoff.is_some() {
             if let Some(path) = &self.admin_state.handoff_path {
-                std::fs::remove_file(path).map_err(admin_io)?;
+                match std::fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(admin_io(error)),
+                }
             }
             *handoff = None;
         }
@@ -252,6 +260,9 @@ impl Adxlet {
     pub async fn drain(&self) -> Result<usize> {
         let _recovery = self.recovery.lock().await;
         let mut ready = self.lifecycle_ready.write().await;
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
         if !*ready && !self.is_draining() {
             return Err(Error::Unavailable(
                 "authoritative node reconciliation required before cleanup".into(),

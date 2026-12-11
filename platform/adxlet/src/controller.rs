@@ -62,7 +62,7 @@ pub(super) fn protects_execution(record: &EnvironmentRecord, runtime_id: &str) -
 }
 
 enum Command {
-    PreserveTimer(oneshot::Sender<Result<run_timer::TimerEntry>>),
+    PreserveTimer(oneshot::Sender<Result<Option<run_timer::TimerEntry>>>),
     RestoreTimer(run_timer::TimerEntry, u64, oneshot::Sender<Result<()>>),
     RunControl(oneshot::Sender<Result<adx_core::environment_control::EnvironmentControlRecord>>),
     RunTimeout(
@@ -179,7 +179,7 @@ impl EnvironmentHandle {
         rx.await
             .map_err(|_| Error::Unavailable("environment controller stopped".into()))?
     }
-    pub(crate) async fn preserve_timer(&self) -> Result<run_timer::TimerEntry> {
+    pub(crate) async fn preserve_timer(&self) -> Result<Option<run_timer::TimerEntry>> {
         let (tx, rx) = oneshot::channel();
         let (unused, _) = oneshot::channel();
         self.enqueue(Command::PreserveTimer(tx), unused).await?;
@@ -1504,7 +1504,8 @@ impl Controller {
                         control.reopen_idle(&self.record).await?;
                     }
                 }
-                self.services.activate_route(&self.record).await
+                let _lease = self.services.execution(&self.record, "route").await?;
+                self.services.routes.recover_running(&self.record).await
             })
             .await
             .map_err(|_| Error::Unavailable("recovery readiness timed out".into()))??;

@@ -140,7 +140,7 @@ impl CoordinatorRpc {
             return Err(Status::failed_precondition("node session replaced"));
         }
         state
-            .invalidate_node_with_departure(&r.node_id, true)
+            .invalidate_node_for(&r.node_id, NodeLoss::Unregistered)
             .await
             .map_err(status)?;
         state

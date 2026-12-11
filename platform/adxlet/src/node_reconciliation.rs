@@ -123,7 +123,6 @@ pub async fn reconcile_node(
     // Admission can close after a failed cleanup/report. That does not make
     // already recovered controllers need startup recovery again.
     let periodic = manager.authority_initialized.load(Ordering::Acquire)
-        && manager.recovery_complete.load(Ordering::Acquire)
         && registration.heartbeat_sequence > 0
         && !registration.reconciling;
     // Report reconciliation separately from allocation admission. Coordinator
@@ -195,12 +194,22 @@ pub async fn reconcile_node(
                     .await
                     .map_err(status)?
                 {
-                    ReconciliationOutcome::Complete | ReconciliationOutcome::Pending => (),
+                    ReconciliationOutcome::Complete => {
+                        if !manager.recovery_complete.load(Ordering::Acquire) {
+                            manager.record_recovery_result(&Ok(())).map_err(status)?;
+                        }
+                    }
+                    ReconciliationOutcome::Pending => (),
                     ReconciliationOutcome::StaleCatalog => {
                         catalog_retry = true;
                         return Err(Status::aborted("node authority catalog advanced"));
                     }
                     ReconciliationOutcome::Incomplete(error) => {
+                        if !manager.recovery_complete.load(Ordering::Acquire) {
+                            manager
+                                .record_recovery_result(&Err(error.clone()))
+                                .map_err(status)?;
+                        }
                         catalog_retry = true;
                         return Err(status(error));
                     }
@@ -302,7 +311,10 @@ pub async fn reconcile_node(
         {
             // Do not invent a catalog or inspect/delete unknown resources. Existing
             // controllers may still perform their previously authorized operations.
-            *manager.lifecycle_ready.write().await = true;
+            let mut ready = manager.lifecycle_ready.write().await;
+            if !manager.is_stopping() {
+                *ready = true;
+            }
         }
     }
     result

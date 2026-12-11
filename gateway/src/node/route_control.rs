@@ -26,6 +26,7 @@ pub struct BindingService {
     proxy: Arc<Relay>,
     session: String,
     state: Arc<Mutex<Bindings>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
 }
 #[derive(Default)]
 struct Bindings {
@@ -44,6 +45,7 @@ impl BindingService {
             proxy,
             session: uuid::Uuid::new_v4().to_string(),
             state: Arc::default(),
+            shutdown: tokio::sync::watch::channel(false).0,
         }
     }
     fn state_message(&self, s: &Bindings) -> proto::BindingState {
@@ -62,6 +64,9 @@ impl BindingService {
         expected: proto::BindingState,
     ) -> Result<proto::BindingState, Status> {
         let mut s = self.state.lock().await;
+        if self.proxy.draining() {
+            return Err(Status::failed_precondition("relay is draining"));
+        }
         if expected.proxy_session_id != self.session || expected.sync_epoch != s.epoch {
             return Err(Status::failed_precondition(
                 "proxy synchronization session changed",
@@ -222,14 +227,15 @@ impl BindingService {
         {
             return Err(Status::invalid_argument("duplicate environment binding"));
         }
-        if s.ready
-            && s.owner == request.new_controller_session_id
-            && s.takeover.as_ref() == Some(&request)
-        {
+        if !s.ready || !self.proxy.ready() {
+            return Err(Status::failed_precondition(
+                "Relay is not ready for binding takeover",
+            ));
+        }
+        if s.owner == request.new_controller_session_id && s.takeover.as_ref() == Some(&request) {
             return Ok(self.state_message(&s));
         }
-        if !s.ready
-            || s.epoch == 0
+        if s.epoch == 0
             || request.proxy_session_id != self.session
             || request.expected_sync_epoch != s.epoch
             || request.expected_controller_session_id != s.owner
@@ -356,8 +362,9 @@ impl RelayService for BindingService {
         let state = self.state.clone();
         let proxy = self.proxy.clone();
         let session = self.session.clone();
+        let mut shutdown = self.shutdown.subscribe();
         let (send, receive) = tokio::sync::mpsc::channel(1);
-        tokio::spawn(async move {
+        let watch_updates = async move {
             let mut previous = HashMap::new();
             let mut initial = true;
             loop {
@@ -424,6 +431,13 @@ impl RelayService for BindingService {
                     _ = send.closed() => break,
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stopping| *stopping) => {}
+                _ = watch_updates => {}
             }
         });
         Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
@@ -588,12 +602,14 @@ pub async fn serve_route_control_until(
     listener: UnixListener,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    let service = BindingService::new(proxy);
+    let stop_watches = service.shutdown.clone();
     tonic::transport::Server::builder()
-        .add_service(
-            RelayServiceServer::new(BindingService::new(proxy))
-                .max_decoding_message_size(64 * 1024 * 1024),
-        )
-        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
+        .add_service(RelayServiceServer::new(service).max_decoding_message_size(64 * 1024 * 1024))
+        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async move {
+            shutdown.await;
+            stop_watches.send_replace(true);
+        })
         .await
         .map_err(std::io::Error::other)
 }

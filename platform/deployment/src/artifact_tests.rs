@@ -40,6 +40,7 @@ fn sha_is_normalized_once_and_invalid_input_is_redacted() {
 
 #[test]
 fn http_and_local_share_atomic_cache() {
+    assert_eq!(token_file(std::ffi::OsStr::new("")).unwrap(), None);
     let root = tempfile::tempdir().unwrap();
     let store = Store::new(root.path());
     let body = b"artifact";
@@ -123,13 +124,14 @@ fn byte_limit_counts_stream_and_local_input_never_follows_symlinks() {
         .is_err());
 }
 
-#[test]
-fn bearer_requires_https_userinfo_is_rejected_and_errors_are_safe() {
+#[tokio::test]
+async fn bearer_requires_https_userinfo_is_rejected_and_errors_are_safe() {
     for url in [
         "http://example.test/private?secret",
         "https://secret-user:secret-pass@example.test/",
     ] {
         let error = http_reader(url, Some("secret-token"))
+            .await
             .err()
             .unwrap()
             .to_string();
@@ -139,6 +141,7 @@ fn bearer_requires_https_userinfo_is_rejected_and_errors_are_safe() {
     assert!(header.is_sensitive());
     let (url, job) = server(response("200 OK", b"secret-body"));
     let error = http_reader(&url.replacen("http:", "https:", 1), Some("secret-token"))
+        .await
         .err()
         .unwrap()
         .to_string();
@@ -191,6 +194,16 @@ fn gc_preserves_live_and_rollback_roots() {
             .fetch(Role::Adxlet, &ArtifactSource::Local(source), &sha(bytes))
             .unwrap();
     }
+    for bytes in [b"history".as_slice(), b"live"] {
+        fs::write(
+            root.path()
+                .join("artifacts")
+                .join(sha(bytes))
+                .join(format!(".{}.part", uuid::Uuid::new_v4())),
+            b"partial artifact",
+        )
+        .unwrap();
+    }
     let dry = store.gc(Some(roots.clone()), true);
     assert_eq!(dry.removed_sha256, vec![sha(b"history")]);
     assert!(root.path().join("artifacts").join(sha(b"history")).exists());
@@ -201,6 +214,12 @@ fn gc_preserves_live_and_rollback_roots() {
         roots.iter().cloned().collect::<Vec<_>>()
     );
     for sha in roots {
+        assert_eq!(
+            fs::read_dir(root.path().join("artifacts").join(&sha))
+                .unwrap()
+                .count(),
+            1
+        );
         assert!(root
             .path()
             .join("artifacts")

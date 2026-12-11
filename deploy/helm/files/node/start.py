@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote
 
@@ -95,6 +96,26 @@ def supervisor_environment():
     }
 
 
+def write_deployment(supervisor_env):
+    """Publish a complete private config for the supervisor and independent adxctl calls."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=W, prefix='.deployment-', delete=False) as stream:
+            temporary = Path(stream.name)
+            subprocess.run(
+                ['/opt/adx/bin/adxctl', '--config', str(BOOTSTRAP / 'deployment.yaml'), 'config', 'dump'],
+                env=supervisor_env, stdout=stream, check=True,
+            )
+            stream.flush()
+            os.fsync(stream.fileno())
+        path = W / 'deployment.yaml'
+        os.replace(temporary, path)
+        return path
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def main():
     node_match = re.fullmatch(r'adx-node-(0|[1-9][0-9]*)', os.environ['POD_NAME'])
     if node_match is None or int(node_match[1]) >= C['node_identities']['capacity']:
@@ -106,6 +127,10 @@ def main():
             executable('unshare'),
             ['unshare', '--mount', '--cgroup', executable('python3'), __file__, 'private'],
         )
+    deployment_path = W / 'deployment.yaml'
+    deployment_path.unlink(missing_ok=True)
+    for temporary in W.glob('.deployment-*'):
+        temporary.unlink(missing_ok=True)
     lines = Path('/proc/self/cgroup').read_text().splitlines()
     if any(line.split(':', 2)[2] != '/' for line in lines):
         raise RuntimeError('private cgroup namespace not established')
@@ -147,14 +172,30 @@ def main():
     os.environ['RUNSC_AKERNEL'] = '1'
     default_path = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
     os.environ['PATH'] = str(B) + os.pathsep + os.environ.get('PATH', default_path)
-    backend = subprocess.Popen([
-        str(B / 'sandboxd'), '--root', str(R / 'root'), '--config', str(R / 'config.toml'),
-        '--socket', str(R / 'sandboxd.sock'), '--http-address', '127.0.0.1:18081',
-        '--pprof-address', '127.0.0.1:16061', '--log-file', str(W / 'sandboxd.log'),
-    ])
-    supervisor = None
+    backend = supervisor = None
+    stopping = False
+
+    def stop(*_):
+        nonlocal stopping
+        stopping = True
+        if supervisor is not None and supervisor.poll() is None:
+            supervisor.terminate()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     try:
+        supervisor_env = {**os.environ, **supervisor_env}
+        write_deployment(supervisor_env)
+        if stopping:
+            return 0
+        backend = subprocess.Popen([
+            str(B / 'sandboxd'), '--root', str(R / 'root'), '--config', str(R / 'config.toml'),
+            '--socket', str(R / 'sandboxd.sock'), '--http-address', '127.0.0.1:18081',
+            '--pprof-address', '127.0.0.1:16061', '--log-file', str(W / 'sandboxd.log'),
+        ])
         for _ in range(60):
+            if stopping:
+                return 0
             if backend.poll() is not None:
                 raise RuntimeError('sandboxd exited during startup')
             if (R / 'sandboxd.sock').exists():
@@ -162,26 +203,13 @@ def main():
             time.sleep(1)
         else:
             raise RuntimeError('sandboxd startup timeout')
-        deployment_path = W / 'deployment.yaml'
-        supervisor_env = {**os.environ, **supervisor_env}
-        config_fd = os.open(deployment_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(config_fd, 'w') as config_file:
-            os.fchmod(config_file.fileno(), 0o600)
-            subprocess.run(
-                ['/opt/adx/bin/adxctl', '--config', str(BOOTSTRAP / 'deployment.yaml'), 'config', 'dump'],
-                env=supervisor_env, stdout=config_file, check=True,
-            )
         supervisor = subprocess.Popen(
             ['/opt/adx/bin/adxctl', 'run', '--config', str(deployment_path)],
             env=supervisor_env,
         )
 
-        def stop(*_):
-            if supervisor.poll() is None:
-                supervisor.terminate()
-
-        signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
+        if stopping:
+            supervisor.terminate()
         return supervisor.wait()
     finally:
         try:
@@ -189,9 +217,12 @@ def main():
                 supervisor.terminate()
                 supervisor.wait(timeout=105)
         finally:
-            if backend.poll() is None:
-                backend.terminate()
-                backend.wait(timeout=30)
+            try:
+                if backend is not None and backend.poll() is None:
+                    backend.terminate()
+                    backend.wait(timeout=30)
+            finally:
+                deployment_path.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

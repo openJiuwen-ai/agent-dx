@@ -2,7 +2,9 @@ import json
 import posixpath
 import shutil
 import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import tomllib
@@ -161,6 +163,26 @@ class CoreHelmChartTests(unittest.TestCase):
         self.assertNotIn("checkpoint_runtime_binaries", deployment["services"][0]["config"])
         self.assertNotIn("max_concurrent_checkpoints", deployment["services"][0]["config"])
         self.assertEqual(deployment["runtime_profile"]["rootfs"]["path"], PAYLOAD_PATH)
+        namespace = {"__name__": "node_start"}
+        source = (CORE_CHART / "files/node/start.py").read_text()
+        with patch.object(Path, "read_text", return_value='{"node":{}}'):
+            exec(compile(source, "node-start.py", "exec"), namespace)
+        with tempfile.TemporaryDirectory() as directory:
+            namespace["W"] = Path(directory)
+            target = Path(directory) / "deployment.yaml"
+            target.write_text("previous config")
+            resolved = {"state_dir": "/work/supervisor-current-pod", "redis_url": "redis://:test@redis/"}
+
+            def dump(_command, *, env, stdout, check):
+                self.assertEqual(env, {"POD_UID": "current-pod"})
+                json.dump(resolved, stdout)
+                self.assertEqual(target.read_text(), "previous config")
+
+            with patch.object(subprocess, "run", side_effect=dump):
+                result = namespace["write_deployment"]({"POD_UID": "current-pod"})
+            self.assertEqual(result, target)
+            self.assertEqual(json.loads(target.read_text()), resolved)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
     def test_node_renders_checkpoint_recovery_settings(self):
         runsc_path = "/usr/local/bin/runsc"
@@ -342,6 +364,7 @@ class CoreHelmChartTests(unittest.TestCase):
         coord_cfg = json.loads(coord_cm["data"]["deployment.yaml"])["services"][0]["config"]
         self.assertEqual(coord_cfg["advertised_address"], "auto")
         self.assertEqual(coord_cfg["readiness_listen"], "0.0.0.0:17091")
+        self.assertEqual(coord_cfg["autoscaling_listen"], "127.0.0.1:19092")
 
         ingress_deploy = index[("Deployment", "ingress")]
         self.assertEqual(

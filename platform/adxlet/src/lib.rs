@@ -399,7 +399,7 @@ pub trait Routes: Send + Sync {
     async fn finish_reconcile(&self) -> Result<()> {
         Ok(())
     }
-    /// Commit an online takeover only after controller recovery and orphan cleanup.
+    /// Commit the recovered catalog before controllers perform lifecycle work.
     async fn complete_reconcile(&self) -> Result<()> {
         Ok(())
     }
@@ -429,6 +429,10 @@ pub trait Routes: Send + Sync {
     }
     /// Return after the local binding is applied, not merely enqueued.
     async fn activate(&self, record: &EnvironmentRecord) -> Result<()>;
+    /// Restore the route of a Running execution after runtime readiness is verified.
+    async fn recover_running(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.activate(record).await
+    }
     /// Close local admission and retire sessions for this assignment identity.
     async fn retire(&self, record: &EnvironmentRecord) -> Result<()>;
 }

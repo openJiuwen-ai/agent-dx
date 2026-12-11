@@ -21,7 +21,6 @@ struct Local {
     admission_revision: u64,
     takeover: Option<pb::BindingState>,
     pending_takeover: Option<pb::TakeoverBindingsRequest>,
-    reopen_after_takeover: BTreeMap<String, EnvironmentRecord>,
 }
 #[derive(Clone)]
 pub struct UdsRoutes {
@@ -35,17 +34,22 @@ pub struct UdsRoutes {
 impl UdsRoutes {
     /// True only after synchronization with the Relay's currently observed owner/epoch.
     pub async fn relay_takeover_complete(&self) -> bool {
-        let s = self.local.lock().await;
-        if !s.initialized || s.buffering {
-            return false;
+        {
+            let s = self.local.lock().await;
+            if !s.initialized || s.buffering {
+                return false;
+            }
         }
         let remote = async {
             let mut client = self.connect().await?;
             self.remote(&mut client).await
         }
         .await;
+        let s = self.local.lock().await;
         remote.is_ok_and(|remote| {
-            remote.ready
+            s.initialized
+                && !s.buffering
+                && remote.ready
                 && remote.controller_session_id == self.owner
                 && s.session.as_ref().is_some_and(|known| {
                     known.proxy_session_id == remote.proxy_session_id
@@ -193,11 +197,16 @@ impl UdsRoutes {
                     bindings,
                 })
                 .clone();
-            client
-                .takeover_bindings(self.request(request))
-                .await
-                .map_err(rpc_error)?
-                .into_inner()
+            match client.takeover_bindings(self.request(request)).await {
+                Ok(response) => response.into_inner(),
+                Err(status) => {
+                    let error = rpc_error(status);
+                    if error == Error::Conflict {
+                        s.pending_takeover = None;
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             client
                 .replace_bindings(self.request(pb::BindingSnapshot {
@@ -234,7 +243,12 @@ impl UdsRoutes {
                         && old.binding_revision == binding.binding_revision
                         && old.binding == binding.binding
                 }) {
-                    self.update(binding.clone(), &accepted).await?;
+                    if let Err(error) = self.update(binding.clone(), &accepted).await {
+                        if error == Error::Conflict {
+                            s.pending_takeover = None;
+                        }
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -313,12 +327,6 @@ impl UdsRoutes {
             }
             if !s.initialized && !s.buffering {
                 return Err(unavailable("binding catalog not initialized"));
-            }
-            if !matches!(&r.binding, Some(Binding::Active(target)) if s.reopen_after_takeover.get(&r.environment_id).is_some_and(|record|
-                record.assignment.generation == r.ownership_generation && record.runtime.id == target.runtime_id
-                && record.runtime.ip.is_some_and(|ip| ip.to_string() == target.ip)))
-            {
-                s.reopen_after_takeover.remove(&r.environment_id);
             }
             s.bindings.insert(r.environment_id.clone(), r.clone());
             if s.buffering {
@@ -455,6 +463,7 @@ impl Routes for UdsRoutes {
     }
 
     async fn begin_reconcile(&self) -> Result<()> {
+        let _sync = self.sync.lock().await;
         let mut s = self.local.lock().await;
         let mut client = self.connect().await?;
         let mut remote = self.remote(&mut client).await?;
@@ -465,7 +474,6 @@ impl Routes for UdsRoutes {
             // A process UUID fences receipts from the previous Relay lifetime.
             s.takeover = None;
             s.pending_takeover = None;
-            s.reopen_after_takeover.clear();
         }
         // Complete the identical request first after a lost takeover reply.
         if s.pending_takeover.is_some() {
@@ -475,7 +483,9 @@ impl Routes for UdsRoutes {
             remote = self.remote(&mut client).await?;
         }
         if let Some(old) = &s.session {
-            if old.proxy_session_id == remote.proxy_session_id
+            if s.initialized
+                && !s.buffering
+                && old.proxy_session_id == remote.proxy_session_id
                 && old.sync_epoch != remote.sync_epoch
                 && remote.controller_session_id != self.owner
             {
@@ -500,7 +510,6 @@ impl Routes for UdsRoutes {
             s.session = Some(remote);
             s.buffering = true;
             s.bindings.clear();
-            s.reopen_after_takeover.clear();
             return Ok(());
         }
         remote.controller_session_id = self.owner.clone();
@@ -509,12 +518,14 @@ impl Routes for UdsRoutes {
             .await
             .map_err(rpc_error)?
             .into_inner();
+        s.takeover = None;
         s.session = Some(session);
         s.buffering = true;
         s.bindings.clear();
         Ok(())
     }
     async fn finish_reconcile(&self) -> Result<()> {
+        let _sync = self.sync.lock().await;
         let mut s = self.local.lock().await;
         if s.takeover.is_some() {
             return Ok(());
@@ -529,28 +540,13 @@ impl Routes for UdsRoutes {
         Ok(())
     }
     async fn complete_reconcile(&self) -> Result<()> {
-        let reopen = {
-            let mut s = self.local.lock().await;
-            if s.takeover.is_some() {
-                let mut client = self.connect().await?;
-                self.full(&mut s, &mut client).await?;
-                s.buffering = false;
-                s.initialized = true;
-            }
-            s.reopen_after_takeover
-                .values()
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        // Takeover itself preserves physical quiescing. Only a controller that
-        // finished readiness/workload recovery may explicitly reopen its run.
-        for record in reopen {
-            self.reopen(&record).await?;
-            self.local
-                .lock()
-                .await
-                .reopen_after_takeover
-                .remove(&record.spec.id);
+        let _sync = self.sync.lock().await;
+        let mut s = self.local.lock().await;
+        if s.takeover.is_some() {
+            let mut client = self.connect().await?;
+            self.full(&mut s, &mut client).await?;
+            s.buffering = false;
+            s.initialized = true;
         }
         Ok(())
     }
@@ -616,12 +612,11 @@ impl Routes for UdsRoutes {
         .await
     }
     async fn activate(&self, r: &EnvironmentRecord) -> Result<()> {
-        self.apply(r, true).await?;
-        let mut s = self.local.lock().await;
-        if s.takeover.is_some() && r.state == adx_core::EnvironmentState::Running {
-            s.reopen_after_takeover.insert(r.spec.id.clone(), r.clone());
-        }
-        Ok(())
+        self.apply(r, true).await
+    }
+    async fn recover_running(&self, record: &EnvironmentRecord) -> Result<()> {
+        self.activate(record).await?;
+        self.reopen(record).await
     }
     async fn retire(&self, r: &EnvironmentRecord) -> Result<()> {
         self.apply(r, false).await
@@ -658,7 +653,7 @@ mod takeover_tests {
     }
 
     #[tokio::test]
-    async fn online_recovery_keeps_running_active_and_commits_once_after_both_phases() {
+    async fn online_recovery_commits_routes_before_restoring_running_admission() {
         let (_directory, old, server) = relay().await;
         let next = UdsRoutes::new(old.path.clone(), old.timeout).unwrap();
         let mut client = old.connect().await.unwrap();
@@ -677,8 +672,8 @@ mod takeover_tests {
             "online recovery must never BeginBindings"
         );
         assert!(!next.relay_takeover_complete().await);
-        next.activate(&record).await.unwrap();
         next.complete_reconcile().await.unwrap();
+        next.recover_running(&record).await.unwrap();
         assert!(next.relay_takeover_complete().await);
         assert_eq!(
             old.remote(&mut client).await.unwrap().sync_epoch,

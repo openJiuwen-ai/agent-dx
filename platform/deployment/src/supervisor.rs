@@ -114,8 +114,39 @@ struct ManagedService {
     finished_log: Option<crate::logging::Status>,
     signal_target: SignalTarget,
     restart_suppressed: bool,
+    generation: u64,
 }
+struct RunningProcess {
+    pid: u32,
+    executable: Option<File>,
+}
+
 impl ManagedService {
+    fn observed_pid(&self) -> Option<u32> {
+        let child = self.child.as_ref()?;
+        // SAFETY: siginfo_t is a C record with a valid zero representation.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: info is writable; WNOWAIT observes the owned child without reaping it.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        // SAFETY: waitid initialized the SIGCHLD record on success.
+        (result == 0 && unsafe { info.si_pid() } == 0).then(|| child.id())
+    }
+
+    fn running_process(&self) -> Option<RunningProcess> {
+        let pid = self.observed_pid()?;
+        Some(RunningProcess {
+            pid,
+            executable: crate::artifacts::running_file(&self.config.binary, pid).ok(),
+        })
+    }
+
     fn new(config: Process) -> Self {
         Self {
             config,
@@ -127,6 +158,7 @@ impl ManagedService {
             finished_log: None,
             signal_target: SignalTarget::ProcessGroup,
             restart_suppressed: false,
+            generation: 0,
         }
     }
     fn is_afs(&self) -> bool {
@@ -134,7 +166,16 @@ impl ManagedService {
     }
 
     fn start(&mut self, logs: &Path, policy: &crate::logging::Policy) -> Result<()> {
-        let mut command = Command::new(&self.config.binary);
+        self.start_binary(&self.config.binary.clone(), logs, policy)
+    }
+
+    fn start_binary(
+        &mut self,
+        binary: &Path,
+        logs: &Path,
+        policy: &crate::logging::Policy,
+    ) -> Result<()> {
+        let mut command = Command::new(binary);
         command
             .args(&self.config.args)
             .envs(&self.config.env)
@@ -158,6 +199,7 @@ impl ManagedService {
             None
         };
         self.child = Some(command.spawn()?);
+        self.generation = self.generation.wrapping_add(1);
         self.signal_target = SignalTarget::ProcessGroup;
         self.capture = capture;
         self.failed = false;
@@ -517,6 +559,8 @@ pub(crate) async fn run_with_pod_uid(
     pod_uid: Option<String>,
 ) -> Result<()> {
     deployment.validate()?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let guard = acquire_lock(&deployment.state_dir)?;
     crate::config_cleanup::reclaim(&deployment.state_dir);
     let instance = uuid::Uuid::new_v4().to_string();
@@ -530,8 +574,6 @@ pub(crate) async fn run_with_pod_uid(
     let committed_adxlet = upgrade.committed_sha256().map(str::to_owned);
     let logs = deployment.state_dir.join("logs");
     fs::create_dir_all(&logs)?;
-    let listener = UnixListener::bind(&guard.socket)?;
-    fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
     let config_directory = deployment.state_dir.join(format!(
         "config-{timestamp}-{}",
@@ -542,7 +584,7 @@ pub(crate) async fn run_with_pod_uid(
         let path = deployment.artifacts_file.clone();
         let store = store.clone();
         let writer = store.writer();
-        tokio::task::spawn_blocking(move || {
+        let mut prepare = tokio::task::spawn_blocking(move || {
             let _writer = writer;
             crate::artifact_boot::prepare(
                 path.as_deref(),
@@ -550,8 +592,22 @@ pub(crate) async fn run_with_pod_uid(
                 process_specs,
                 committed_adxlet.as_deref(),
             )
-        })
-        .await??
+        });
+        tokio::select! {
+            result = &mut prepare => result??,
+            _ = term.recv() => {
+                upgrade.cancel();
+                let _ = prepare.await;
+                crate::config_cleanup::remove(&config_directory);
+                return Ok(());
+            }
+            _ = interrupt.recv() => {
+                upgrade.cancel();
+                let _ = prepare.await;
+                crate::config_cleanup::remove(&config_directory);
+                return Ok(());
+            }
+        }
     };
     // Validate the complete executable set before starting anything.
     for process in &process_specs {
@@ -567,6 +623,8 @@ pub(crate) async fn run_with_pod_uid(
         }
     }
 
+    let listener = UnixListener::bind(&guard.socket)?;
+    fs::set_permissions(&guard.socket, fs::Permissions::from_mode(0o600))?;
     let mut children = Vec::new();
     for config in process_specs {
         let mut service = ManagedService::new(config);
@@ -580,8 +638,6 @@ pub(crate) async fn run_with_pod_uid(
     }
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let (requests, mut incoming) = tokio::sync::mpsc::channel(32);
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -620,18 +676,10 @@ pub(crate) async fn run_with_pod_uid(
                     let mut relay = false;
                     let mut node = None;
                     response["deployment_mode"] = json!(if children.iter().any(|service| service.config.role == Role::Relay) { "standalone" } else { "embedded" });
-                    for service in &mut children {
-                        let exit = service.child.as_mut().map(Child::try_wait).transpose()?.flatten();
-                        let pid = if exit.is_none() { service.child.as_ref().map(Child::id) } else { None };
-                        if service.config.role == Role::Relay { relay = pid.is_some(); }
+                    for service in &children {
+                        if service.config.role == Role::Relay { relay = service.observed_pid().is_some(); }
                         if service.config.role == Role::Adxlet {
-                            if response["candidate_pid"].as_u64() == service.child.as_ref().map(|child| u64::from(child.id())) {
-                                if let Some(exit) = exit { response["candidate_exit_code"] = json!(exit.code()); }
-                            }
-                            if response["rollback_pid"].as_u64() == service.child.as_ref().map(|child| u64::from(child.id())) {
-                                if let Some(exit) = exit { response["rollback_exit_code"] = json!(exit.code()); }
-                            }
-                            node = Some((service.config.binary.clone(), service.config.admin_socket.clone(), pid));
+                            node = Some((service.config.binary.clone(), service.config.admin_socket.clone(), service.running_process()));
                         }
                     }
                     tokio::spawn(async move {
@@ -671,6 +719,7 @@ pub(crate) async fn run_with_pod_uid(
                         }
                     },
                     Some(Request::Stop { mode }) => {
+                        upgrade.cancel();
                         let mode = mode.unwrap_or(deployment.shutdown_mode);
                         match stop(
                             &mut children,
@@ -680,6 +729,7 @@ pub(crate) async fn run_with_pod_uid(
                         .await
                         {
                             Ok(()) => {
+                                store.wait_idle().await;
                                 crate::config_cleanup::remove(&config_directory);
                                 let service_status = stopped_status(&children)
                                     .get("services")
@@ -706,11 +756,11 @@ pub(crate) async fn run_with_pod_uid(
                 let _ = stream.write_all(&serde_json::to_vec(&response)?).await;
                 let _ = stream.shutdown().await;
                 if should_exit {
-                    store.wait_idle().await;
                     return Ok(());
                 }
             }
             _ = term.recv() => {
+                upgrade.cancel();
                 match stop(
                     &mut children,
                     Duration::from_secs(deployment.stop_timeout_seconds),
@@ -727,6 +777,7 @@ pub(crate) async fn run_with_pod_uid(
                 }
             }
             _ = interrupt.recv() => {
+                upgrade.cancel();
                 match stop(
                     &mut children,
                     Duration::from_secs(deployment.stop_timeout_seconds),
@@ -743,7 +794,7 @@ pub(crate) async fn run_with_pod_uid(
                 }
             }
             _ = tick.tick() => {
-                upgrade.tick(&mut children, &logs, &deployment.logging).await?;
+                upgrade.tick(&mut children, &logs, &deployment.logging).await;
                 for service in &mut children {
                     if service.restart_suppressed { continue; }
                     if let Some(child) = &mut service.child {

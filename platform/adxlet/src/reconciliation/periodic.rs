@@ -205,7 +205,11 @@ impl Adxlet {
         // Reopen after a previous session/transport fence only with fresh authority.
         // A normal live comparison never requests an exclusive node lock.
         if !*self.lifecycle_ready.read().await {
-            *self.lifecycle_ready.write().await = true;
+            let mut ready = self.lifecycle_ready.write().await;
+            if self.is_stopping() {
+                return Err(Error::Unavailable("node is exiting".into()));
+            }
+            *ready = true;
         }
         let _gate = Arc::new(self.lifecycle_ready.clone().read_owned().await);
         let mut work = BTreeMap::new();
@@ -278,6 +282,14 @@ impl Adxlet {
         match basis.inventory {
             Ok(actual) => {
                 for runtime in actual {
+                    if catalog
+                        .records
+                        .get(&runtime.environment_id)
+                        .is_some_and(|record| record.assignment.generation < runtime.generation)
+                    {
+                        allocation_fenced = true;
+                        continue;
+                    }
                     // Controllers own same-generation lifecycle decisions. An
                     // older observation must not delete a resumed execution or
                     // a create admitted while InspectNode was in flight.
@@ -285,8 +297,7 @@ impl Adxlet {
                         .records
                         .get(&runtime.environment_id)
                         .is_some_and(|record| {
-                            record.assignment.generation < runtime.generation
-                                || controller::protects_execution(record, &runtime.runtime_id)
+                            controller::protects_execution(record, &runtime.runtime_id)
                         })
                     {
                         continue;

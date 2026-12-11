@@ -1,6 +1,13 @@
 //! Persist node expiry and all retired execution results in one Redis script.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(crate) enum NodeLoss<'a> {
+    Heartbeat,
+    Unregistered,
+    PodReplacement { maintenance_owner: &'a str },
+}
+
 impl Session {
     pub async fn invalidate_node(&self, id: &str, session_id: &str) -> Result<StoredSnapshot> {
         self.invalidate_node_with_departure(id, session_id, false)
@@ -12,6 +19,21 @@ impl Session {
         session_id: &str,
         unregistered: bool,
     ) -> Result<StoredSnapshot> {
+        let loss = if unregistered {
+            NodeLoss::Unregistered
+        } else {
+            NodeLoss::Heartbeat
+        };
+        self.invalidate_node_for(id, session_id, loss).await
+    }
+
+    pub(crate) async fn invalidate_node_for(
+        &self,
+        id: &str,
+        session_id: &str,
+        loss: NodeLoss<'_>,
+    ) -> Result<StoredSnapshot> {
+        let unregistered = matches!(loss, NodeLoss::Unregistered);
         let observed_sequence = self
             .get_node(id)
             .await?
@@ -50,12 +72,33 @@ impl Session {
                 Some(catalog)
             };
             let node = saved.nodes.get_mut(id).ok_or(Error::NotFound)?;
-            if node.process_maintenance.is_some() && !unregistered {
-                return Ok(saved);
-            }
             if node.session.as_ref().is_none_or(|s| s.id != session_id) {
                 return Err(Error::Conflict);
             }
+            let now = adx_core::observation::now_millis()?;
+            let abort_reason = match loss {
+                NodeLoss::Unregistered => MaintenanceAbortReason::NodeUnregistered,
+                NodeLoss::PodReplacement { maintenance_owner } => {
+                    if node
+                        .process_maintenance
+                        .as_ref()
+                        .is_none_or(|m| m.owner != maintenance_owner)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    MaintenanceAbortReason::PodReplaced
+                }
+                NodeLoss::Heartbeat => {
+                    if node
+                        .process_maintenance
+                        .as_ref()
+                        .is_some_and(|m| !m.expired_at(now))
+                    {
+                        return Ok(saved);
+                    }
+                    MaintenanceAbortReason::Expired
+                }
+            };
             let incident_id = match &node.last_incident_id {
                 Some(incident) => incident.clone(),
                 None => format!("node:{id}:{session_id}:{}", self.next_generation()?),
@@ -85,9 +128,16 @@ impl Session {
             node.node.available = false;
             node.session.as_mut().ok_or(Error::Conflict)?.routable = false;
             node.checkpoint_gc_fenced = true;
+            let receipt = node
+                .process_maintenance
+                .take()
+                .map(|maintenance| {
+                    ProcessMaintenanceReceipt::new(maintenance, node, now, Some(abort_reason))
+                })
+                .transpose()?;
             let mut holds = Vec::new();
             let mut writes = vec![(format!("node:{id}"), encode(node)?)];
-            if unregistered {
+            if !matches!(loss, NodeLoss::Heartbeat) {
                 writes.push((
                     node_retirement::departure_field(id, session_id),
                     encode(&(id, session_id))?,
@@ -216,15 +266,17 @@ impl Session {
                   else redis.call('HSET',KEYS[4],ARGV[cursor],ARGV[cursor+1]) end
                   cursor=cursor+2
                 end
+                if ARGV[cursor+1] ~= '' then redis.call('HSETNX',KEYS[5],ARGV[cursor+1],ARGV[cursor+2]) end
                 if ARGV[6] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[7]) end
                 redis.call('HDEL',KEYS[1],ARGV[cursor]); return 1
             "#),
                 )
-                .arg(4)
+                .arg(5)
                 .arg(&self.store.key)
                 .arg(format!("{}:input-holds",self.store.key))
                 .arg(format!("{}:business",self.store.key))
                 .arg(self.volumes_key())
+                .arg(self.maintenance_receipts_key())
                 .arg(self.epoch.to_string())
                 .arg(encode(&expected)?)
                 .arg(counters.argument()?)
@@ -263,6 +315,11 @@ impl Session {
                 command.arg(0);
             }
             command.arg(format!("node-session:{id}"));
+            if let Some(receipt) = receipt {
+                command.arg(&receipt.owner).arg(encode(&receipt)?);
+            } else {
+                command.arg("").arg("");
+            }
             let write = self.store.publication_write(self.epoch, fields).await;
             let mut inventory_write = self.inspection.begin(format!("holds:{id}")).await;
             inventory_write.begin_write();

@@ -61,7 +61,12 @@ impl RunTimer {
 }
 
 impl Controller {
-    pub(super) fn handoff_timer(&self) -> Result<TimerEntry> {
+    pub(super) fn handoff_timer(&self) -> Result<Option<TimerEntry>> {
+        if self.record.state == EnvironmentState::Running
+            && (self.run_timer.is_none() || self.timer_sequence == 0)
+        {
+            return Ok(None);
+        }
         let now = adx_core::observation::now_millis()?;
         let control = if self.record.spec.run_policy.is_some() {
             Some(self.run_control()?)
@@ -77,7 +82,7 @@ impl Controller {
             )
             .map_err(|_| Error::Invalid("run timeout out of range".into()))
         })?;
-        Ok(TimerEntry {
+        Ok(Some(TimerEntry {
             environment_id: self.record.spec.id.clone(),
             generation: self.record.assignment.generation,
             runtime_id: self.record.runtime.id.clone(),
@@ -86,7 +91,7 @@ impl Controller {
             expires_at_unix_ms: now.checked_add(remaining_ms).ok_or(Error::Conflict)?,
             started_at_unix_ms: control.map_or(0, |control| control.started_at_unix_ms),
             next_run_timeout_seconds: self.next_run_timeout,
-        })
+        }))
     }
 
     pub(super) fn restore_handoff_timer(
@@ -100,6 +105,7 @@ impl Controller {
         if self.record.state == EnvironmentState::Paused {
             self.next_run_timeout = entry.next_run_timeout_seconds;
         } else if self.record.state == EnvironmentState::Running
+            && entry.timer_sequence > 0
             && self.record.assignment.generation == entry.generation
             && self.record.runtime.id == entry.runtime_id
             && self.record.spec.run_policy.is_some()
@@ -439,7 +445,7 @@ mod tests {
             .restore_timer(entry(), now.saturating_sub(5000))
             .await
             .unwrap();
-        let restored = handle.preserve_timer().await.unwrap();
+        let restored = handle.preserve_timer().await.unwrap().unwrap();
         assert_eq!(restored.remaining_ms, 0);
         assert_eq!(restored.timer_sequence, 9);
         assert_eq!(restored.started_at_unix_ms, 700);
@@ -461,12 +467,13 @@ mod tests {
                 .preserve_timer()
                 .await
                 .unwrap()
+                .unwrap()
                 .next_run_timeout_seconds,
             Some(17)
         );
         let running =
             super::super::spawn_comparison(crate::admin::tests::record(), node.services.clone());
         running.restore_timer(saved, 1000).await.unwrap();
-        assert_eq!(running.preserve_timer().await.unwrap().timer_sequence, 0);
+        assert!(running.preserve_timer().await.unwrap().is_none());
     }
 }

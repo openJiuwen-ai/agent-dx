@@ -76,6 +76,7 @@ impl Session {
                 .as_ref()
                 .is_none_or(|s| s.id != session_id || s.routable)
                 || node.node.available
+                || node.process_maintenance.is_some()
                 || (!retirement.unregistered
                     && now.saturating_sub(retirement.since_unix_seconds) < retention)
                 || snapshot(&raw)?

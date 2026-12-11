@@ -109,6 +109,8 @@ class Cluster:
                 pod["status"] = {"phase": "Pending", "containerStatuses": [{
                     "name": "runtime", "ready": False,
                     "state": {"waiting": {"reason": "ContainerCreating"}}, "imageID": ""}]}
+                if self.boot_polls == 1:
+                    pod["status"] = {}
             elif pod["metadata"]["uid"].endswith("-new") and self.isolated_not_ready:
                 entry = self.task["nodes"][args[2]]
                 if entry["phase"] != "verified":
@@ -336,6 +338,9 @@ class Cluster:
                 assert self.task["phase"] == "Aborting"
                 original_session = (body["pod_uid"] == name + "-old"
                                     and body["node_session_id"] == entry["original_session_id"])
+                if entry["phase"] == "RestoredOriginal":
+                    original_session = (body["pod_uid"] == name + "-old" and body["node_session_id"]
+                                        == self.sessions.get(name, entry["original_session_id"]))
                 if entry["delete_resource_version"] is not None or not original_session:
                     raise rollout.RemoteError(409, "Conflict", "original restore blocked")
                 for op in self.task["operations"].values():
@@ -467,11 +472,11 @@ class AdxletCluster(Cluster):
                 "accepting_allocations": False, "released": False,
                 "released_session_id": None}
             return self.reply("prepare", self.maintenance[owner])
-        assert path.endswith("/release")
+        assert path.endswith(("/release", "/abort"))
         view = self.views[name]
         assert body["expected_session_id"] == view["adxlet"]["session_id"]
         receipt = self.maintenance[owner]
-        receipt.update(state="released", released=True,
+        receipt.update(state="aborted" if path.endswith("/abort") else "released", released=True,
                        current_session_id=body["expected_session_id"],
                        released_session_id=body["expected_session_id"],
                        accepting_allocations=not self.admin_paused)
@@ -557,7 +562,10 @@ class AdxletRolloutTests(unittest.TestCase):
         plan = json.loads(self.output.getvalue())
         plan["target_sha256"] = "A" * 64
         rollout.validate_plan(plan)
-        self.assertEqual(plan["target_sha256"], "a" * 64)
+        self.assertEqual(plan["target_sha256"], "A" * 64)
+        plan["plan_hash"] = rollout.plan_hash(plan)
+        rollout.validate_plan(plan)
+        self.assertEqual(rollout.plan_hash(plan), plan["plan_hash"])
         plan["binary_ref"] = "https://user:secret@example/bin"
         with self.assertRaises(rollout.RolloutError):
             rollout.validate_plan(plan)
@@ -831,6 +839,13 @@ class AdxletRolloutTests(unittest.TestCase):
         self.assertEqual(self.resume(), 0)
         self.assertEqual(len(self.cluster.applies), 2)
         self.assertTrue(all(item["state"] == "released" for item in self.cluster.maintenance.values()))
+        self.cluster.__init__()
+        self.path.unlink()
+        self.cluster.lost.add("prepare")
+        self.assertEqual(self.create(), 1)
+        self.assertEqual(rollout.main(["abort-adxlet", "--plan", str(self.path)]), 0)
+        self.assertEqual(json.loads(self.path.read_text())["journal"]["phase"], "aborted")
+        self.assertEqual(next(iter(self.cluster.maintenance.values()))["state"], "aborted")
 
     def test_unknown_or_replaced_pod_stops(self):
         self.cluster.lost.add("apply")
@@ -1334,12 +1349,12 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(self.cluster.task["operations"]["deferring"]["phase"], "Deferred")
         self.assertFalse(self.journal()["in_flight"])
 
-    def test_abort_removes_local_in_flight_not_admitted_before_freeze(self):
+    def test_abort_finishes_after_unaccepted_migration_is_discarded(self):
         self.cluster.instances["adx-node-2"] = [row("running", "running")]
         self.cluster.capacity = True
         with patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
             self.assertEqual(self.create(), 130)
-        self.assertTrue(self.journal()["in_flight"])
+        self.assertEqual(self.journal()["in_flight"], {})
         self.assertEqual(self.resume("abort-pod"), 0)
         self.assertFalse(self.journal()["in_flight"])
         self.assertFalse(any(body.get("rollback") for body in self.cluster.migrations))
@@ -1353,11 +1368,13 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(self.journal()["nodes"]["adx-node-10"]["outcome"], "restored_original")
         self.cluster.sessions["adx-node-10"] = "restarted-session"
         self.cluster.capacity = False
-        self.assertEqual(self.resume("abort-pod"), 1)
-        self.assertEqual(self.journal()["nodes"]["adx-node-10"]["outcome"], "blocked")
-        self.assertNotIn("finalize", self.abort_stages())
+        self.assertEqual(self.resume("abort-pod"), 0)
+        self.assertEqual(self.journal()["nodes"]["adx-node-10"]["outcome"], "restored_original")
+        self.assertEqual(self.journal()["phase"], "aborted")
 
     def test_default_plan_and_automatic_batches(self):
+        self.cluster.pods["adx-node-metrics"] = self.cluster.pod("adx-node-metrics")
+        self.cluster.pods["adx-node-metrics"]["metadata"]["ownerReferences"] = []
         self.cluster.instances["adx-node-2"] = [row("paused", "paused"), row("running", "running")]
         self.cluster.boot_polls = 2
         self.assertEqual(self.create(), 0)
@@ -1393,7 +1410,7 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(self.journal()["phase"], "completed")
 
     def test_policy_and_version_failures_stop_batch(self):
-        for failure in ("strategy", "digest", "drift", "old-image", "missing-status", "unknown"):
+        for failure in ("strategy", "digest", "drift", "old-image", "unknown"):
             with self.subTest(failure=failure):
                 self.path.unlink(missing_ok=True)
                 self.cluster = Cluster()
@@ -1444,8 +1461,11 @@ class RolloutTests(unittest.TestCase):
         with patch.object(rollout.time, "sleep", side_effect=KeyboardInterrupt):
             self.assertEqual(self.create(), 130)
         self.assertFalse(any(call[0] == "delete_pod" for call in self.cluster.calls))
-        self.assertEqual(len(self.journal()["in_flight"]), 1)
+        self.assertEqual(len(self.journal()["in_flight"]), 0)
         self.assertEqual(len(self.actions("prepare-node")), 1)
+        self.cluster.capacity = False
+        self.assertEqual(self.resume(), 0)
+        self.assertEqual(self.journal()["phase"], "completed")
 
     def test_resume_operation_and_uncertain_delete_are_safe(self):
         self.cluster.instances["adx-node-2"] = [row("running", "running")]
@@ -1520,7 +1540,8 @@ class RolloutTests(unittest.TestCase):
         proxy = FakeProxy()
         sent = []
 
-        def fake_http(origin, method, path, body=None):
+        def fake_http(origin, method, path, body=None, *, use_proxy=True):
+            self.assertEqual(use_proxy, False)
             sent.append((origin, method, path, body))
             return {"status": "Success"}
 

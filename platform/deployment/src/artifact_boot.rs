@@ -8,18 +8,21 @@ use serde::Deserialize;
 use std::{fs, path::Path};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     url: String,
     sha256: String,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Components {
     adxlet: Option<Entry>,
     relay: Option<Entry>,
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
     #[serde(default)]
     components: Components,

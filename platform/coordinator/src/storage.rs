@@ -16,6 +16,7 @@ mod collection;
 mod create_receipts;
 mod credentials;
 mod failure;
+pub(crate) use failure::NodeLoss;
 pub(crate) mod inspection;
 mod node_retirement;
 mod observability;
@@ -36,6 +37,7 @@ mod process_maintenance;
 mod snapshot_preparation;
 mod snapshots;
 mod upgrade;
+pub(crate) use process_maintenance::{MaintenanceAbortReason, MaintenanceEnd};
 pub use process_maintenance::{ProcessMaintenance, ProcessMaintenanceReceipt};
 mod volumes;
 use crate::Node;
@@ -258,6 +260,15 @@ pub struct StoredNode {
     /// A task-owned pause retains the administrator's latest independent intent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upgrade_pause: Option<UpgradePause>,
+}
+
+impl StoredNode {
+    /// Existing routes survive a verified same-address maintenance takeover.
+    pub(crate) fn serves_existing_routes(&self) -> bool {
+        self.session.as_ref().is_none_or(|session| {
+            session.routable || (self.process_maintenance.is_some() && self.retirement.is_none())
+        })
+    }
 }
 
 fn original_pause(record: &StoredNode, task_id: &str, epoch: u64) -> Result<bool> {
@@ -1693,6 +1704,8 @@ impl Session {
             }
             registered.session = Some(current.clone());
             registered.node = node.clone();
+            registered.node.available &=
+                !registered.scheduling_paused && registered.process_maintenance.is_none();
             registered.last_incident_id = None;
             registered.retirement = None;
             let mut command = redis::cmd("EVAL");

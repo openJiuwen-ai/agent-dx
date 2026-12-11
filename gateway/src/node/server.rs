@@ -183,7 +183,11 @@ impl Relay {
     }
 
     pub fn ready(&self) -> bool {
-        !self.draining.load(Ordering::Acquire) && self.bindings_ready.load(Ordering::Acquire)
+        !self.draining() && self.bindings_ready.load(Ordering::Acquire)
+    }
+
+    pub(super) fn draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
     }
 
     pub fn start_drain(&self) {

@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 use tokio_rustls::TlsConnector;
 
 // The h2 defaults (64 KiB windows and 16 KiB frames) are sized for ordinary
@@ -207,31 +207,23 @@ impl H2ConnectionPool {
         passive: bool,
         tunnel_id: Option<&str>,
     ) -> io::Result<(h2::SendStream<Bytes>, h2::RecvStream, PoolStreamGuard)> {
-        let retry = async {
-            let mut retried = false;
-            loop {
-                let (error, sender) =
-                    match self.connect_once(node, target, passive, tunnel_id).await {
-                        Ok(stream) => return Ok(stream),
-                        Err(ConnectAttemptError::Fatal(error)) => return Err(error),
-                        Err(ConnectAttemptError::Retry(error, sender)) => (error, sender),
-                    };
-                self.invalidate_sender(node, &sender).await;
-                if retried {
-                    return Err(relay_unavailable(error));
-                }
-                retried = true;
+        let deadline = Instant::now() + self.config.connect_timeout;
+        let mut remaining = self.config.max_connections_per_node;
+        loop {
+            let (error, sender) = match self
+                .connect_once(node, target, passive, tunnel_id, deadline)
+                .await
+            {
+                Ok(stream) => return Ok(stream),
+                Err(ConnectAttemptError::Fatal(error)) => return Err(error),
+                Err(ConnectAttemptError::Retry(error, sender)) => (error, sender),
+            };
+            self.invalidate_sender(node, &sender).await;
+            if remaining == 0 {
+                return Err(relay_unavailable(error));
             }
-        };
-        // Replace a failed pooled transport once within the original CONNECT timeout.
-        timeout(self.config.connect_timeout, retry)
-            .await
-            .unwrap_or_else(|_| {
-                Err(relay_unavailable(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "Relay CONNECT timed out",
-                )))
-            })
+            remaining -= 1;
+        }
     }
 
     async fn connect_once(
@@ -240,23 +232,8 @@ impl H2ConnectionPool {
         target: &ConnectTarget,
         passive: bool,
         tunnel_id: Option<&str>,
+        deadline: Instant,
     ) -> Result<(h2::SendStream<Bytes>, h2::RecvStream, PoolStreamGuard), ConnectAttemptError> {
-        let (entry, pool) = self.sender_for(node).await.map_err(|error| {
-            if transient_transport_error(&error) {
-                relay_unavailable(error)
-            } else {
-                error
-            }
-        })?;
-        let transport_health = H2TransportHealth {
-            sender: Arc::downgrade(&entry),
-        };
-        let mut sender = match entry.as_ref().clone().ready().await {
-            Ok(sender) => sender,
-            Err(error) => {
-                return Err(h2_attempt_error(error, &entry));
-            }
-        };
         let authority = node
             .parse::<http::uri::Authority>()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
@@ -283,16 +260,53 @@ impl H2ConnectionPool {
         }
         let mut request = request.body(()).map_err(io_error)?;
         adx_observability::trace::inject_headers(request.headers_mut());
-        let (response, send) = match sender.send_request(request, false) {
-            Ok(streams) => streams,
-            Err(error) => {
-                return Err(h2_attempt_error(error, &entry));
-            }
+        // Only transport establishment shares the retry deadline. Relay owns
+        // the guest dial timeout and must be allowed to return its final status.
+        let (entry, pool, response, send) = timeout_at(deadline, async {
+            let (entry, pool) = self.sender_for(node).await.map_err(|error| {
+                if transient_transport_error(&error) {
+                    relay_unavailable(error)
+                } else {
+                    error
+                }
+            })?;
+            let mut sender = entry
+                .as_ref()
+                .clone()
+                .ready()
+                .await
+                .map_err(|error| h2_attempt_error(error, &entry))?;
+            let (response, send) = sender
+                .send_request(request, false)
+                .map_err(|error| h2_attempt_error(error, &entry))?;
+            // h2 queues a stream before a peer's concurrent-stream slot is available.
+            sender
+                .ready()
+                .await
+                .map_err(|error| h2_attempt_error(error, &entry))?;
+            Ok::<_, ConnectAttemptError>((entry, pool, response, send))
+        })
+        .await
+        .map_err(|_| {
+            relay_unavailable(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Relay connection timed out",
+            ))
+        })??;
+        let transport_health = H2TransportHealth {
+            sender: Arc::downgrade(&entry),
         };
         let response = response
             .await
             .map_err(|error| h2_attempt_error(error, &entry))?;
         if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            if response
+                .headers()
+                .get("x-adx-relay-draining")
+                .is_some_and(|value| value == "1")
+            {
+                self.invalidate_sender(node, &entry).await;
+            }
             return Err(ConnectAttemptError::Fatal(relay_unavailable(
                 io::Error::other("Relay rejected CONNECT: 503 Service Unavailable"),
             )));
@@ -410,7 +424,8 @@ impl H2ConnectionPool {
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
             let io = TlsConnector::from(tls_config.clone())
                 .connect(server_name, tcp)
-                .await?;
+                .await
+                .map_err(io_error)?;
             self.handshake(io, node.to_owned()).await
         } else {
             self.handshake(tcp, node.to_owned()).await
@@ -548,8 +563,14 @@ fn transient_transport_error(error: &io::Error) -> bool {
 }
 
 fn h2_attempt_error(error: h2::Error, sender: &Arc<SendRequest<Bytes>>) -> ConnectAttemptError {
+    let retry = error.is_io()
+        || error.is_go_away()
+        || matches!(
+            error.reason(),
+            Some(h2::Reason::REFUSED_STREAM | h2::Reason::CANCEL)
+        );
     let error = io_error(error);
-    if transient_transport_error(&error) {
+    if retry {
         ConnectAttemptError::Retry(error, sender.clone())
     } else {
         ConnectAttemptError::Fatal(error)
@@ -698,7 +719,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_timeout_bounds_sender_ready_and_connect_response() {
+    async fn connect_timeout_bounds_sender_ready_and_allows_relay_response() {
         for stall_ready in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
@@ -711,7 +732,18 @@ mod tests {
                 let mut connection = builder.handshake::<_, Bytes>(socket).await.unwrap();
                 let mut held = Vec::new();
                 while let Some(request) = connection.accept().await {
-                    held.push(request.unwrap()); // Deliberately never send a CONNECT response.
+                    let mut request = request.unwrap();
+                    if stall_ready {
+                        held.push(request);
+                    } else {
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            request
+                                .1
+                                .send_response(http::Response::new(()), true)
+                                .unwrap();
+                        });
+                    }
                 }
             });
             let pool = H2ConnectionPool::new(H2PoolConfig {
@@ -720,15 +752,14 @@ mod tests {
                 connect_timeout: Duration::from_millis(100),
                 ..Default::default()
             });
-            let error = timeout(
-                Duration::from_millis(400),
-                pool.connect(&address, &target()),
-            )
-            .await
-            .expect("ready/response wait escaped CONNECT deadline")
-            .err()
-            .unwrap();
-            assert!(is_relay_unavailable(&error));
+            let result = timeout(Duration::from_secs(1), pool.connect(&address, &target()))
+                .await
+                .expect("Relay response did not complete");
+            if stall_ready {
+                assert!(is_relay_unavailable(&result.err().unwrap()));
+            } else {
+                drop(result.unwrap());
+            }
             server.abort();
         }
     }
@@ -929,20 +960,36 @@ mod tests {
     async fn responsive_h2_peer_is_pooled_and_reused() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let requests = attempts.clone();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut connection = h2::server::handshake::<_>(stream).await.unwrap();
-            // Polling accept drives the peer SETTINGS and PING/PONG exchange.
-            while let Some(result) = connection.accept().await {
-                let (_, mut respond) = result.unwrap();
-                respond
-                    .send_response(http::Response::new(()), true)
-                    .unwrap();
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => {
+                        let (stream, _) = accepted.unwrap();
+                        let requests = requests.clone();
+                        connections.spawn(async move {
+                            let mut connection = h2::server::handshake::<_>(stream).await.unwrap();
+                            while let Some(result) = connection.accept().await {
+                                let (request, mut respond) = result.unwrap();
+                                if request.method() == http::Method::CONNECT
+                                    && requests.fetch_add(1, Ordering::SeqCst) < 2
+                                {
+                                    respond.send_reset(h2::Reason::REFUSED_STREAM);
+                                } else {
+                                    respond.send_response(http::Response::new(()), true).unwrap();
+                                }
+                            }
+                        });
+                    }
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                }
             }
         });
         let pool = H2ConnectionPool::new(H2PoolConfig {
-            connections_per_node: 1,
-            max_connections_per_node: 1,
+            connections_per_node: 2,
+            max_connections_per_node: 2,
             connect_timeout: TEST_REQUEST_DEADLINE,
             ..H2PoolConfig::default()
         });
@@ -952,8 +999,8 @@ mod tests {
             .unwrap();
         let (second, reused_pool) = pool.sender_for(&address).await.unwrap();
         assert!(Arc::ptr_eq(&node_pool, &reused_pool));
-        assert_eq!(node_pool.state.lock().await.senders.len(), 1);
-        assert_eq!(pool.physical_connection_count(), 1);
+        assert_eq!(node_pool.state.lock().await.senders.len(), 2);
+        assert_eq!(pool.physical_connection_count(), 2);
         let mut second = Arc::unwrap_or_clone(second).ready().await.unwrap();
         let (response, _) = second
             .send_request(
@@ -973,11 +1020,11 @@ mod tests {
             StatusCode::OK
         );
         drop(second);
+        drop(pool.connect(&address, &target()).await.unwrap());
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
         pool.invalidate_sender(&address, &sender).await;
         drop(sender);
-        timeout(TEST_REQUEST_DEADLINE, server)
-            .await
-            .unwrap()
-            .unwrap();
+        server.abort();
+        let _ = server.await;
     }
 }

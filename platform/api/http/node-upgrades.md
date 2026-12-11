@@ -463,3 +463,34 @@ Pod replacement remain separate deployment qualification.
 This rootfs preflight does not change sandboxd Start/Delete, uncertain-start
 cleanup or Quiescing admission. A lost Start result and an empty runtime List do
 not prove cleanup completed; existing failure protection remains in effect.
+
+## Process maintenance
+
+The same operator-only listener serves `/v1/node-process-maintenance` for
+adxlet process replacement. These operations do not upgrade Relay.
+
+| Method and suffix | Body | Result |
+| --- | --- | --- |
+| POST `/prepare` | `owner`, `node_id`, `pod_uid`, optional `expected_session_id` | Pause new allocation while retaining existing execution ownership and routes. |
+| GET `/{owner}` | None | Read the active maintenance or durable terminal receipt. |
+| POST `/release` | `owner`, `node_id`, `expected_session_id` | Complete maintenance after the replacement session is reconciled. |
+| POST `/abort` | `owner`, `node_id`, optional `expected_session_id` | End maintenance without requiring a replacement session. |
+
+Preparation requires a fresh, reconciled registered process. An existing
+owner can replay its preparation across same-Pod session replacement.
+Maintenance expires 30 minutes after preparation. Release, abort and expiry
+restore allocation only when a fresh heartbeat confirms a reconciled session
+accepting allocations; they preserve an administrator's scheduling pause.
+An unavailable process subsequently follows normal node-loss recovery.
+
+Explicit node unregistration or an authenticated replacement with a different
+Pod UID ends maintenance and invalidates the old execution ownership. A
+same-Pod process takeover retains routes while reconciliation completes;
+retained routes do not authorize new allocation before reconciliation.
+
+Terminal receipts survive node removal. Replaying completion returns the
+receipt without changing a newer maintenance operation or node session.
+Receipts include `state` (`released` or `aborted`), `abort_reason`, the original
+and terminal session IDs, and terminal scheduling facts. GET can report current
+scheduling facts when the terminal session is still registered. Abort reasons
+are `operator`, `expired`, `pod_replaced` and `node_unregistered`.
