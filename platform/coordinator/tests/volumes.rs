@@ -333,6 +333,10 @@ async fn busy_volume_does_not_discard_unrelated_claims_in_the_same_batch() {
     assert!(results[2].is_ok());
     assert!(session.get("blocked").await.is_err());
     assert!(session.get("unrelated").await.is_ok());
+    assert_eq!(
+        session.node_member_page("node-a", None, 16).await.unwrap(),
+        vec!["first", "unrelated"]
+    );
 }
 
 #[tokio::test]
@@ -756,6 +760,10 @@ async fn node_loss_releases_reserved_and_current_authorized_volumes_with_the_fai
     assert!(snapshot.environments["held"].invalidated);
     assert!(snapshot.environments["reserved"].invalidated);
     assert_eq!(
+        session.node_member_page("node-a", None, 16).await.unwrap(),
+        vec!["held", "reserved"]
+    );
+    assert_eq!(
         snapshot.environments["held"]
             .result
             .as_ref()
@@ -830,7 +838,7 @@ async fn node_loss_releases_reserved_and_current_authorized_volumes_with_the_fai
         .unwrap();
     let replacement = adx_core::Assignment {
         node_id: b.node_id.clone(),
-        shard_id: snapshot.nodes[&b.node_id].shard_id,
+        shard_id: target.shard_id,
         generation: snapshot.generation + 1,
         ..first.assignment.clone()
     };
@@ -838,6 +846,20 @@ async fn node_loss_releases_reserved_and_current_authorized_volumes_with_the_fai
         .reserve_recovery(&first.assignment, replacement.clone(), 1)
         .await
         .unwrap();
+    assert_eq!(
+        restarted
+            .node_member_page("node-a", None, 16)
+            .await
+            .unwrap(),
+        vec!["reserved"]
+    );
+    assert_eq!(
+        restarted
+            .node_member_page("node-b", None, 16)
+            .await
+            .unwrap(),
+        vec!["held", "unrelated"]
+    );
     assert!(restarted
         .commit_releasing(running, &a.node_session_id, &[authorized.runtime.id])
         .await

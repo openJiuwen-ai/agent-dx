@@ -449,7 +449,7 @@ async fn retired_node_rejoins_with_current_checkpoint_scopes_and_reconciliation_
             .await
             .unwrap();
         let invalidated = session.invalidate_node("old", "boot-one").await.unwrap();
-        assert!(invalidated.nodes["old"].checkpoint_gc_fenced);
+        assert!(invalidated.node.checkpoint_gc_fenced);
         assert!(session
             .retire_expired_node("old", "boot-one", u64::MAX, 1800)
             .await

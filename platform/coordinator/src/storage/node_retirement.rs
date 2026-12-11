@@ -52,7 +52,18 @@ impl Session {
         let field = format!("node:{id}");
         let membership = format!("node-ownership:{id}");
         for _ in 0..ATTEMPTS {
-            let raw = self.store.raw().await?;
+            let fields = [
+                HEADER.into(),
+                UPGRADE.into(),
+                field.clone(),
+                membership.clone(),
+            ];
+            let values = self.store.fields(fields.clone()).await?;
+            let raw: BTreeMap<_, _> = fields
+                .into_iter()
+                .zip(values)
+                .filter_map(|(k, v)| v.map(|v| (k, v)))
+                .collect();
             let header = self.header(&raw.get(HEADER).cloned())?;
             let upgrade = raw
                 .get(UPGRADE)
@@ -78,11 +89,10 @@ impl Session {
                 || node.node.available
                 || (!retirement.unregistered
                     && now.saturating_sub(retirement.since_unix_seconds) < retention)
-                || snapshot(&raw)?
-                    .environments
-                    .values()
-                    .any(|e| e.assignment.node_id == id)
             {
+                return Ok(false);
+            }
+            if !self.node_member_page(id, None, 1).await?.is_empty() {
                 return Ok(false);
             }
             let tombstone = RetiredNode {
@@ -104,12 +114,14 @@ impl Session {
                 if redis.call('HGET',KEYS[1],ARGV[2]) ~= ARGV[3] then return 0 end
                 if (redis.call('HGET',KEYS[1],ARGV[4]) or '') ~= ARGV[5] then return 0 end
                 if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[9] then return 0 end
+                if redis.call('ZCARD',KEYS[1] .. ':node-members:' .. ARGV[6]) ~= 0 then return 0 end
                 local facts=cjson.decode(ARGV[8])
                 if (redis.call('HGET',KEYS[2],facts[1]) or '') ~= facts[2] then return 0 end
                 if (redis.call('HGET',KEYS[2],facts[4]) or '') ~= facts[5] then return 0 end
                 business_apply(KEYS[2],facts)
                 redis.call('HSET',KEYS[2],facts[4],facts[6]); redis.call('HDEL',KEYS[2],facts[1])
                 redis.call('HDEL',KEYS[1],ARGV[2],ARGV[4],'node-session:' .. ARGV[6])
+                redis.call('SREM',KEYS[1] .. ':member-nodes',ARGV[6])
                 redis.call('HSET',KEYS[1],'retired-node:' .. ARGV[6],ARGV[7]); return 1
             "#
             ))

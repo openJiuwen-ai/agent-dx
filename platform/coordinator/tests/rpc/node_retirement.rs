@@ -281,6 +281,8 @@ async fn unregister_node_is_authenticated_idempotent_and_cannot_remove_replaceme
     rpc.unregister_node(request(payload.clone(), "old"))
         .await
         .unwrap();
+    // The fixture has a fresh heartbeat and no background maintenance task.
+    assert!(!metrics(&rpc).await.contains("node_id=\"old\""));
     rpc.unregister_node(request(payload.clone(), "old"))
         .await
         .unwrap();
