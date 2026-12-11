@@ -1,11 +1,11 @@
 {
-  "repository": "https://github.com/openJiuwen-ant/sandboxd.git",
-  "revision": "69e38e113025fd88722c758c70da8d9c6ab5015e",
+  "repository": "https://github.com/inclusionAI/sandboxd.git",
+  "revision": "6116cd20b34769b4177a5b368442bc3ab77f2319",
   "files": [
     {
       "source": "api/runtime/v1/sandbox-api.proto",
       "vendored": "sandbox-api.proto",
-      "sha256": "a016457afd13dc159a5e01dd9098f389af62acb740455679792152ef6db653ba"
+      "sha256": "732bc37c22cd62d17769bcd4d6ef7eb404768948ebcc596be7826f917ed5d678"
     },
     {
       "source": "LICENSE",

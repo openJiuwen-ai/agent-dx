@@ -282,6 +282,20 @@ message StartRequest {
   // an explicit message containing zero values selects root (0:0).
   // UID/GID 4294967295 are reserved by Linux and are rejected.
   ProcessUser process_user = 24;
+  // Egress configures sandbox-level egress diversion. When set, sandboxd
+  // installs a REDIRECT rule at start that diverts the sandbox's outbound TCP
+  // traffic to the Egress listener port while preserving the source address,
+  // and tears it down when the sandbox is deleted. An empty
+  // egress_proxy_address leaves the sandbox's network direct.
+  EgressConfig egress = 25;
+}
+
+// EgressConfig carries the sandbox-level egress diversion target.
+message EgressConfig {
+  // EgressProxyAddress is the listener address of the node's Egress proxy that
+  // the sandbox's outbound TCP traffic is diverted to. The address is in
+  // "host:port" form; the port selects the REDIRECT target.
+  string egress_proxy_address = 1;
 }
 
 // StartResponse is returned after sandbox start.
@@ -336,6 +350,19 @@ message WaitRequest {
   string id = 1;
 }
 
+// SandboxExitReason describes the evidence recorded for one sandbox attempt.
+enum SandboxExitReason {
+  // No exit reason was recorded, including by older servers.
+  SANDBOX_EXIT_REASON_UNSPECIFIED = 0;
+  // The runtime reported an exit and sandboxd observed no host cgroup OOM.
+  SANDBOX_EXIT_REASON_EXITED = 1;
+  // Sandboxd observed a kernel OOM event in the sandbox's cgroup lease.
+  SANDBOX_EXIT_REASON_OOM_KILLED = 2;
+  // The backend stopped before it could report the workload process status.
+  // The numeric code is the runtime status or a backend fallback.
+  SANDBOX_EXIT_REASON_RUNTIME_STOPPED = 3;
+}
+
 // WaitResponse is returned after waiting for a sandbox.
 message WaitResponse {
   // Status is reserved and is 0 for a successful Wait response in v0.1.0.
@@ -344,6 +371,8 @@ message WaitResponse {
   int32 exit_code = 2;
   // Message contains details about the sandbox state.
   string message = 3;
+  // ExitReason is independent of the numeric exit code.
+  SandboxExitReason exit_reason = 4;
 }
 
 // ListSandboxesRequest describes a sandbox list request.
@@ -402,6 +431,8 @@ message SandboxStatus {
   // ProcessUser reports the user configured in the persisted OCI bundle.
   // It does not observe live or restored snapshot credentials.
   ProcessUser process_user = 16;
+  // ExitReason is unspecified until sandboxd has recorded exit evidence.
+  SandboxExitReason exit_reason = 17;
 }
 
 // KeyValue represents a string key-value pair.

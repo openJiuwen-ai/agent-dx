@@ -40,6 +40,19 @@ pub struct Config {
     pub network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     /// None keeps legacy exceptions; configured CIDRs constrain host-originated control traffic.
     pub platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
+    /// Listener address of this node's Egress proxy. When set, each sandbox
+    /// start carries it as `StartRequest.egress.egress_proxy_address` so
+    /// sandboxd installs a REDIRECT rule that stays open for the sandbox's
+    /// lifetime; `None` on nodes without egress leaves the sandbox's network
+    /// direct.
+    pub egress_listener_address: Option<String>,
+    /// Public Egress CA material published by the node's egress TLS
+    /// assembly. On a node with an Egress listener, each access-managed
+    /// sandbox start mounts it read-only at
+    /// [`crate::egress_tls::SANDBOX_CA_DIR`] and receives the default
+    /// trust-guide environment variables, so sandbox clients can verify
+    /// the leaf the forward plane presents. `None` publishes nothing.
+    pub egress_ca_distribution: Option<crate::egress_tls::CaDistribution>,
 }
 
 impl Default for Config {
@@ -55,6 +68,8 @@ impl Default for Config {
             network_baseline: None,
             network_peer_aliases: BTreeMap::new(),
             platform_ingress_sources: None,
+            egress_listener_address: None,
+            egress_ca_distribution: None,
         }
     }
 }
@@ -378,6 +393,13 @@ impl Sandboxd {
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<Request<proto::StartRequest>> {
+        if spec.execution.user.is_some() || spec.execution.group.is_some() {
+            adx_observability::warn!(
+                environment_id = %spec.id,
+                runtime_class = %spec.runtime_class,
+                "sandboxd ignores tool user/group overrides and uses its configured identity"
+            );
+        }
         let mut config = self.config.clone();
         // Runtime capability metadata owns the guest paths. Never inherit caller
         // values that could redirect the privileged checkpoint handoff.
@@ -688,8 +710,8 @@ impl Sandboxd {
                     probe_failure: None,
                     reason: RuntimeFailureReason::Missing,
                     exit_code: None,
-                    message: "backend execution is absent".into(),
                     quota: None,
+                    message: "backend execution is absent".into(),
                 }),
             });
         };
@@ -707,7 +729,8 @@ impl Sandboxd {
                     .clone()
                     .wait(self.request(proto::WaitRequest { id: physical }))
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(unavailable)?
+                    .into_inner();
                 Ok(crate::RuntimeStatus {
                     running: false,
                     failure: Some(runtime_failure(result)),
@@ -754,14 +777,125 @@ pub fn start_request(
         config,
         true,
     )?;
-    request.process_user = spec
-        .execution
-        .numeric_process_user()?
-        .map(|user| proto::ProcessUser {
-            uid: user.uid,
-            gid: user.gid,
-        });
+    inject_egress_ca(&mut request, config)?;
     Ok(request)
+}
+
+/// Make an access-managed sandbox trust the Egress CA (design m11, core
+/// 丙). The forward plane presents leaves signed by that CA to every
+/// diverted TLS connection, so the sandbox needs its certificate before
+/// the first handshake:
+///
+/// * the node's CA distribution directory is mounted read-only at
+///   [`crate::egress_tls::SANDBOX_CA_DIR`], after every environment mount
+///   so nothing can shadow it;
+/// * trust-guide environment variables point sandbox runtimes at the
+///   published certificate.
+///
+/// A diverted sandbox negotiates TLS with the forward plane only, so the
+/// Egress CA is the only trust anchor it needs, and no value set by the
+/// environment, the runtime profile or the deployment can name this
+/// deployment's CA. The certificate-only variables therefore always carry
+/// the platform value. `JAVA_TOOL_OPTIONS` also carries the environment's
+/// own JVM options, so the trust-store options are appended to its value
+/// instead of replacing it: the JVM applies the last occurrence of a
+/// repeated system property, which makes the published trust store win over
+/// one named by the environment. The JVM reads `JDK_JAVA_OPTIONS` and
+/// `_JAVA_OPTIONS` after `JAVA_TOOL_OPTIONS`, so the options are appended
+/// to those two as well whenever the environment uses them. Options the
+/// environment passes on its own command line or sets from its code are
+/// outside the platform's reach.
+///
+/// Both travel over existing Start fields; sandboxd is unchanged. Only a
+/// start that carries the diversion is provisioned: an unmanaged sandbox
+/// is never diverted and keeps its direct trust, and a node without TLS
+/// material has nothing to publish.
+fn inject_egress_ca(request: &mut proto::StartRequest, config: &Config) -> Result<()> {
+    use crate::egress_tls::{CA_CERT_FILE, JAVA_TRUSTSTORE_FILE, JAVA_TRUSTSTORE_PASSWORD};
+    const JVM_OPTIONS_KEYS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"];
+    let Some(distribution) = &config.egress_ca_distribution else {
+        return Ok(());
+    };
+    if request.egress.is_none() {
+        return Ok(());
+    }
+    for mount in &request.mounts {
+        if paths_overlap(&mount.target, crate::egress_tls::SANDBOX_CA_DIR) {
+            return Err(Error::Invalid(format!(
+                "Egress CA mount point {} conflicts with the mount at {}",
+                crate::egress_tls::SANDBOX_CA_DIR,
+                mount.target
+            )));
+        }
+    }
+    request.mounts.push(proto::Mount {
+        r#type: "bind".into(),
+        target: crate::egress_tls::SANDBOX_CA_DIR.into(),
+        options: vec!["ro".into(), "rbind".into()],
+        source: Some(proto::mount::Source::HostPath(
+            distribution.directory().to_string_lossy().into_owned(),
+        )),
+    });
+    let certificate = format!("{}/{CA_CERT_FILE}", crate::egress_tls::SANDBOX_CA_DIR);
+    for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+        request.envs.insert(key.into(), certificate.clone());
+    }
+    if distribution.java_truststore() {
+        let truststore = format!(
+            "{}/{JAVA_TRUSTSTORE_FILE}",
+            crate::egress_tls::SANDBOX_CA_DIR
+        );
+        let guide = format!(
+            "-Djavax.net.ssl.trustStore={truststore} \
+             -Djavax.net.ssl.trustStoreType=PKCS12 \
+             -Djavax.net.ssl.trustStorePassword={JAVA_TRUSTSTORE_PASSWORD}"
+        );
+        for key in JVM_OPTIONS_KEYS {
+            let options = request
+                .envs
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or_default()
+                .trim();
+            // The first variable is the platform's own channel and is always
+            // set; the other two are extended only when the environment uses
+            // them.
+            if key != JVM_OPTIONS_KEYS[0] && options.is_empty() {
+                continue;
+            }
+            let options = if options.is_empty() {
+                guide.clone()
+            } else {
+                format!("{options} {guide}")
+            };
+            request.envs.insert(key.into(), options);
+        }
+    }
+    Ok(())
+}
+
+/// Whether two mount targets are the same path or one contains the other,
+/// compared component by component so that an equivalent spelling cannot
+/// hide a conflict. A target with a parent reference is treated as
+/// conflicting.
+fn paths_overlap(left: &str, right: &str) -> bool {
+    fn components(path: &str) -> Option<Vec<&str>> {
+        let parts: Vec<&str> = path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        if parts.contains(&"..") {
+            return None;
+        }
+        Some(parts)
+    }
+    fn contains(ancestor: &[&str], descendant: &[&str]) -> bool {
+        descendant.len() >= ancestor.len() && descendant[..ancestor.len()] == *ancestor
+    }
+    match (components(left), components(right)) {
+        (Some(left), Some(right)) => contains(&left, &right) || contains(&right, &left),
+        (None, _) | (_, None) => true,
+    }
 }
 
 pub(crate) fn build_start_request(
@@ -890,12 +1024,6 @@ pub(crate) fn build_start_request(
         envs.insert("EXECD_TUNNEL_HTTP_PORT".into(), port.to_string());
         envs.insert("EXECD_TUNNEL_WS_PORT".into(), (port - 1).to_string());
     }
-    if let Some(limit) = options.tunnel_max_inflight {
-        envs.insert("ADX_TUNNEL_MAX_INFLIGHT".into(), limit.to_string());
-    }
-    if let Some(seconds) = options.tunnel_http_timeout_seconds {
-        envs.insert("ADX_TUNNEL_HTTP_TIMEOUT".into(), seconds.to_string());
-    }
     // Only the typed constructor option may configure runtime initialization.
     envs.remove("ADX_ENVIRONMENT_CWD");
     if let Some(cwd) = &options.cwd {
@@ -990,7 +1118,6 @@ pub(crate) fn build_start_request(
         .transpose()?
         .unwrap_or_default();
     Ok(proto::StartRequest {
-        prefer_image_path: options.prefer_image_path.unwrap_or(false),
         xpu_allocations: xpu
             .into_iter()
             .map(|(kind, mut device_ids)| {
@@ -1067,6 +1194,19 @@ pub(crate) fn build_start_request(
         } else {
             String::new()
         },
+        egress: config
+            .egress_listener_address
+            .clone()
+            .filter(|address| !address.trim().is_empty())
+            // Only an access-managed sandbox is diverted: an unmanaged sandbox
+            // stays direct even on an egress-enabled node, because the fence
+            // never registers a source mapping for it (ensure_egress_ready is
+            // a no-op when access is absent), so diverting it would leave the
+            // proxy with unmapped traffic.
+            .filter(|_| spec.access.is_some())
+            .map(|egress_proxy_address| proto::EgressConfig {
+                egress_proxy_address,
+            }),
         ..Default::default()
     })
 }
@@ -1610,7 +1750,8 @@ impl RuntimeDriver for Sandboxd {
             .clone()
             .wait(Request::new(proto::WaitRequest { id }))
             .await
-            .map_err(unavailable)?;
+            .map_err(unavailable)?
+            .into_inner();
         Ok(runtime_failure(result))
     }
     async fn observe(&self, runtime_id: &str) -> Result<crate::RuntimeStatus> {
@@ -1795,28 +1936,24 @@ impl Sandboxd {
     }
 }
 
-fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::RuntimeFailure {
-    use adx_core::RuntimeFailureReason::{Exited, OomKilled, RuntimeStopped};
-    let result = response.get_ref();
-    let (reason, message) = match response.metadata().get("sandboxd-exit-reason") {
-        Some(value) if value == "runtime_stopped" => (
-            RuntimeStopped,
-            "environment backend stopped before reporting the workload exit status",
-        ),
-        Some(value) if value == "oom_killed" => (OomKilled, "environment backend was OOM-killed"),
-        None if result.message
-            == "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)" =>
-        {
-            (OomKilled, "environment backend was OOM-killed")
-        }
-        _ => (Exited, "environment backend exited"),
-    };
+fn runtime_failure(result: proto::WaitResponse) -> adx_core::RuntimeFailure {
+    let oom = result
+        .message
+        .contains("sandbox was oom-killed by the kernel");
     adx_core::RuntimeFailure {
         probe_failure: None,
-        reason,
+        reason: if oom {
+            adx_core::RuntimeFailureReason::OomKilled
+        } else {
+            adx_core::RuntimeFailureReason::Exited
+        },
         exit_code: Some(result.exit_code),
-        message: message.into(),
         quota: None,
+        message: if oom {
+            "environment backend was OOM-killed".into()
+        } else {
+            "environment backend exited".into()
+        },
     }
 }
 
@@ -2076,25 +2213,6 @@ mod tests {
         assert_eq!(request.envs["USER_ENV"], "kept");
         assert_eq!(request.envs["USER_VALUE"], "preserved");
         assert!(start_request(&spec, "i-7", 0, &[], &config).is_err());
-        let deployment_default = Config {
-            env: HashMap::from([("ADX_TUNNEL_HTTP_TIMEOUT".into(), "900".into())]),
-            ..Config::default()
-        };
-        let mut tunneled = spec.clone();
-        tunneled.execution.tunnel_http_port = Some(8766);
-        let inherited = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
-        assert_eq!(inherited.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "900");
-        tunneled.execution.tunnel_http_timeout_seconds = Some(3600);
-        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
-        assert_eq!(explicit.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "3600");
-        tunneled.execution.tunnel_max_inflight = Some(32);
-        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
-        assert_eq!(explicit.envs["ADX_TUNNEL_MAX_INFLIGHT"], "32");
-        tunneled.execution.tunnel_max_inflight = Some(65);
-        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
-        tunneled.execution.tunnel_max_inflight = Some(32);
-        tunneled.execution.tunnel_http_timeout_seconds = Some(0);
-        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
         assert!(request.sandbox_id.is_empty());
         assert_eq!(request.labels["adx.runtime_id"], "i-7");
         assert_eq!(request.labels["adx.generation"], "7");
@@ -2377,5 +2495,463 @@ mod tests {
         assert!(!without_probes
             .envs
             .contains_key(adx_core::probes::CONFIG_ENV));
+    }
+
+    // --- M2-补: sandboxd egress diversion field (always-open model) ---
+
+    fn spec_for_start_request() -> adx_core::EnvironmentSpec {
+        serde_json::from_value(serde_json::json!({
+            "id":"env-eg","tenant_id":"tenant","runtime_class":"runsc","image":"image",
+            "priority":0,
+            "resources":{"cpu_millis":1000,"memory_bytes":1024,"disk_bytes":0}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn start_request_carries_the_egress_proxy_address_when_egress_is_configured() {
+        let config = Config {
+            egress_listener_address: Some("10.0.0.10:19004".into()),
+            ..Config::default()
+        };
+        let mut spec = spec_for_start_request();
+        spec.access = Some(adx_core::access_control::EnvironmentAccessRequest::default());
+        let request = start_request(&spec, "rt-eg", 1, &[], &config).unwrap();
+        let egress = request
+            .egress
+            .as_ref()
+            .expect("an access-managed start carries the diversion target");
+        assert_eq!(egress.egress_proxy_address, "10.0.0.10:19004");
+    }
+
+    #[test]
+    fn start_request_omits_egress_when_the_node_is_not_egress_managed() {
+        let config = Config::default();
+        assert!(config.egress_listener_address.is_none());
+        let request =
+            start_request(&spec_for_start_request(), "rt-plain", 1, &[], &config).unwrap();
+        assert!(
+            request.egress.is_none(),
+            "a non-egress node leaves the sandbox's network direct"
+        );
+    }
+
+    #[test]
+    fn start_request_omits_egress_when_the_listener_address_is_blank() {
+        let config = Config {
+            egress_listener_address: Some("  ".into()),
+            ..Config::default()
+        };
+        let request =
+            start_request(&spec_for_start_request(), "rt-blank", 1, &[], &config).unwrap();
+        assert!(request.egress.is_none());
+    }
+
+    #[test]
+    fn start_request_omits_egress_when_the_sandbox_is_not_access_managed() {
+        let config = Config {
+            egress_listener_address: Some("10.0.0.10:19004".into()),
+            ..Config::default()
+        };
+        let request =
+            start_request(&spec_for_start_request(), "rt-direct", 1, &[], &config).unwrap();
+        assert!(
+            request.egress.is_none(),
+            "an unmanaged sandbox stays direct even on an egress-enabled node"
+        );
+    }
+
+    // --- m11 核心 丙: creation-time Egress CA provisioning ---
+
+    fn published_ca(
+        java_truststore: bool,
+    ) -> (tempfile::TempDir, crate::egress_tls::CaDistribution) {
+        let directory = tempfile::tempdir().unwrap();
+        let material = directory.path().join("material");
+        std::fs::create_dir(&material).unwrap();
+        std::fs::write(material.join("ca.pem"), "certificate").unwrap();
+        let mut config = crate::egress_tls::EgressTlsConfig {
+            ca_cert: material.join("ca.pem"),
+            ca_key: material.join("unused-key.pem"),
+            upstream_roots: None,
+            java_truststore: None,
+            ca_distribution_dir: directory.path().join("distribution"),
+        };
+        if java_truststore {
+            std::fs::write(material.join("truststore.p12"), "truststore").unwrap();
+            config.java_truststore = Some(material.join("truststore.p12"));
+        }
+        let published = crate::egress_tls::CaDistribution::publish(&config).unwrap();
+        (directory, published)
+    }
+
+    fn managed_spec() -> adx_core::EnvironmentSpec {
+        let mut spec = spec_for_start_request();
+        spec.access = Some(adx_core::access_control::EnvironmentAccessRequest::default());
+        spec
+    }
+
+    fn tls_node_config(distribution: crate::egress_tls::CaDistribution) -> Config {
+        Config {
+            egress_listener_address: Some("10.0.0.10:19004".into()),
+            egress_ca_distribution: Some(distribution),
+            ..Config::default()
+        }
+    }
+
+    fn environment_bind(target: &str) -> adx_core::execution::Mount {
+        adx_core::execution::Mount {
+            kind: "bind".into(),
+            target: target.into(),
+            options: vec!["ro".into()],
+            source: adx_core::execution::StorageSource::Local("/srv/workspace".into()).into(),
+            create_if_missing: false,
+            create_options: None,
+        }
+    }
+
+    const TRUST_GUIDE_KEYS: [&str; 6] = [
+        "SSL_CERT_FILE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+    ];
+    const JAVA_GUIDE: &str = "-Djavax.net.ssl.trustStore=/etc/adx/egress-truststore.p12 \
+                              -Djavax.net.ssl.trustStoreType=PKCS12 \
+                              -Djavax.net.ssl.trustStorePassword=changeit";
+
+    fn assert_no_ca_material(request: &proto::StartRequest) {
+        assert!(
+            !request
+                .mounts
+                .iter()
+                .any(|mount| mount.target == crate::egress_tls::SANDBOX_CA_DIR),
+            "no CA mount: {:?}",
+            request.mounts
+        );
+        for key in TRUST_GUIDE_KEYS {
+            assert!(
+                !request.envs.contains_key(key),
+                "{key} must not be injected"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_start_mounts_the_ca_distribution_and_sets_the_guide_variables() {
+        let (_keep, distribution) = published_ca(false);
+        let request = start_request(
+            &managed_spec(),
+            "rt-ca",
+            1,
+            &[],
+            &tls_node_config(distribution.clone()),
+        )
+        .unwrap();
+        let mount = request
+            .mounts
+            .iter()
+            .find(|mount| mount.target == crate::egress_tls::SANDBOX_CA_DIR)
+            .expect("an access-managed start mounts the CA distribution");
+        assert_eq!(mount.r#type, "bind");
+        assert_eq!(mount.options, vec!["ro".to_string(), "rbind".to_string()]);
+        assert!(matches!(
+            &mount.source,
+            Some(proto::mount::Source::HostPath(path)) if path == distribution.directory()
+        ));
+        let certificate = "/etc/adx/egress-ca.crt";
+        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+            assert_eq!(
+                request.envs.get(key).map(String::as_str),
+                Some(certificate),
+                "{key}"
+            );
+        }
+        assert!(
+            !request.envs.contains_key("JAVA_TOOL_OPTIONS"),
+            "no Java guide without a published trust store"
+        );
+    }
+
+    #[test]
+    fn java_guide_is_injected_only_with_a_published_truststore() {
+        let (_keep, distribution) = published_ca(true);
+        let request = start_request(
+            &managed_spec(),
+            "rt-java",
+            1,
+            &[],
+            &tls_node_config(distribution),
+        )
+        .unwrap();
+        assert_eq!(
+            request.envs.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+            Some(JAVA_GUIDE)
+        );
+        for key in ["JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            assert!(
+                !request.envs.contains_key(key),
+                "{key} is not created for an environment that does not use it"
+            );
+        }
+    }
+
+    /// The JVM reads `JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS` after
+    /// `JAVA_TOOL_OPTIONS`, so a trust store named in either of them would
+    /// still win over the guide. Whenever the environment uses one of them,
+    /// the trust-store options are appended to it as well.
+    #[test]
+    fn java_guide_is_appended_to_the_other_jvm_options_variables_the_environment_sets() {
+        let (_keep, distribution) = published_ca(true);
+        let business = "-Xmx128m -Djavax.net.ssl.trustStore=/workspace/team.p12";
+        let mut spec = managed_spec();
+        for key in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            spec.env.insert(key.into(), business.into());
+        }
+        let request = start_request(
+            &spec,
+            "rt-java-multi",
+            1,
+            &[],
+            &tls_node_config(distribution),
+        )
+        .unwrap();
+        let expected = format!("{business} {JAVA_GUIDE}");
+        for key in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+            assert_eq!(
+                request.envs.get(key).map(String::as_str),
+                Some(expected.as_str()),
+                "{key}"
+            );
+        }
+    }
+
+    /// An unmanaged sandbox is never diverted: its trust stays whatever the
+    /// environment configured, including the JVM options.
+    #[test]
+    fn unmanaged_start_keeps_the_environment_java_options() {
+        let (_keep, distribution) = published_ca(true);
+        let business = "-Xmx256m -Djavax.net.ssl.trustStore=/workspace/team.p12";
+        let mut spec = spec_for_start_request();
+        spec.env.insert("JAVA_TOOL_OPTIONS".into(), business.into());
+        spec.env
+            .insert("SSL_CERT_FILE".into(), "/workspace/team-ca.pem".into());
+        let request = start_request(
+            &spec,
+            "rt-direct-java",
+            1,
+            &[],
+            &tls_node_config(distribution),
+        )
+        .unwrap();
+        assert_eq!(
+            request.envs.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+            Some(business)
+        );
+        assert_eq!(
+            request.envs.get("SSL_CERT_FILE").map(String::as_str),
+            Some("/workspace/team-ca.pem")
+        );
+    }
+
+    #[test]
+    fn unmanaged_or_unmaterialized_start_injects_nothing() {
+        let (keep, distribution) = published_ca(true);
+
+        let unmanaged = start_request(
+            &spec_for_start_request(),
+            "rt-direct",
+            1,
+            &[],
+            &tls_node_config(distribution.clone()),
+        )
+        .unwrap();
+        assert_no_ca_material(&unmanaged);
+
+        let unmaterialized = Config {
+            egress_listener_address: Some("10.0.0.10:19004".into()),
+            egress_ca_distribution: None,
+            ..Config::default()
+        };
+        let request = start_request(&managed_spec(), "rt-no-tls", 1, &[], &unmaterialized).unwrap();
+        assert!(request.egress.is_some());
+        assert_no_ca_material(&request);
+
+        let without_egress = Config {
+            egress_listener_address: None,
+            egress_ca_distribution: Some(distribution),
+            ..Config::default()
+        };
+        let request =
+            start_request(&managed_spec(), "rt-no-egress", 1, &[], &without_egress).unwrap();
+        assert_no_ca_material(&request);
+        drop(keep);
+    }
+
+    /// A diverted sandbox negotiates TLS with the forward plane only, so the
+    /// Egress CA is the only trust anchor it needs. A value set by the
+    /// environment, the runtime profile or the deployment cannot know the
+    /// deployment's CA, so the platform guide always replaces it.
+    #[test]
+    fn guide_variables_replace_values_from_the_environment_and_the_deployment() {
+        let (_keep, distribution) = published_ca(false);
+        let mut spec = managed_spec();
+        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+            spec.env.insert(key.into(), "/workspace/team-ca.pem".into());
+        }
+        spec.env.insert("TEAM_SETTING".into(), "kept".into());
+        let mut config = tls_node_config(distribution);
+        config
+            .env
+            .insert("REQUESTS_CA_BUNDLE".into(), "/etc/node-bundle.pem".into());
+        let request = start_request(&spec, "rt-user", 1, &[], &config).unwrap();
+        for key in ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"] {
+            assert_eq!(
+                request.envs.get(key).map(String::as_str),
+                Some("/etc/adx/egress-ca.crt"),
+                "{key} carries the platform value whatever the environment or the deployment set"
+            );
+        }
+        assert_eq!(
+            request.envs.get("TEAM_SETTING").map(String::as_str),
+            Some("kept"),
+            "variables unrelated to trust are not touched"
+        );
+    }
+
+    /// `JAVA_TOOL_OPTIONS` also carries the environment's own JVM options, so
+    /// the trust-store options are appended to its value instead of replacing
+    /// it. The JVM applies the last occurrence of a repeated system property,
+    /// so a trust store named by the environment yields to the published one.
+    #[test]
+    fn java_guide_appends_the_truststore_options_to_the_environment_value() {
+        let (_keep, distribution) = published_ca(true);
+        let business = "-Xmx256m -Djavax.net.ssl.trustStore=/workspace/team.p12";
+        let mut spec = managed_spec();
+        spec.env.insert("JAVA_TOOL_OPTIONS".into(), business.into());
+        let request = start_request(
+            &spec,
+            "rt-java-user",
+            1,
+            &[],
+            &tls_node_config(distribution),
+        )
+        .unwrap();
+        let expected = format!("{business} {JAVA_GUIDE}");
+        assert_eq!(
+            request.envs.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn java_guide_stands_alone_for_an_empty_environment_value() {
+        let (_keep, distribution) = published_ca(true);
+        for blank in ["", "   "] {
+            let mut spec = managed_spec();
+            spec.env.insert("JAVA_TOOL_OPTIONS".into(), blank.into());
+            let request = start_request(
+                &spec,
+                "rt-java-blank",
+                1,
+                &[],
+                &tls_node_config(distribution.clone()),
+            )
+            .unwrap();
+            assert_eq!(
+                request.envs.get("JAVA_TOOL_OPTIONS").map(String::as_str),
+                Some(JAVA_GUIDE),
+                "{blank:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ca_mount_follows_environment_mounts_and_rejects_overlapping_targets() {
+        let (_keep, distribution) = published_ca(false);
+
+        let mut spec = managed_spec();
+        spec.execution.mounts = vec![environment_bind("/srv/workspace")];
+        let request = start_request(
+            &spec,
+            "rt-mounts",
+            1,
+            &[],
+            &tls_node_config(distribution.clone()),
+        )
+        .unwrap();
+        let targets: Vec<&str> = request
+            .mounts
+            .iter()
+            .map(|mount| mount.target.as_str())
+            .collect();
+        assert_eq!(
+            targets,
+            vec!["/srv/workspace", "/etc/adx"],
+            "the CA mount comes last, so no environment mount can shadow it"
+        );
+
+        for target in ["/etc/adx", "/etc/adx/workspace", "/etc"] {
+            let mut spec = managed_spec();
+            spec.execution.mounts = vec![environment_bind(target)];
+            let error = start_request(
+                &spec,
+                "rt-overlap",
+                1,
+                &[],
+                &tls_node_config(distribution.clone()),
+            )
+            .expect_err("a mount overlapping the CA mount point is rejected");
+            assert!(error.to_string().contains("Egress CA"), "{target}: {error}");
+        }
+    }
+
+    /// The Jiuwenbox adapter shares the request builder but its backend
+    /// ignores the diversion field, so only the sandboxd start path
+    /// provisions trust material.
+    #[test]
+    fn ca_injection_is_confined_to_diverted_sandboxd_starts() {
+        let (_keep, distribution) = published_ca(false);
+        let request = build_start_request(
+            &managed_spec(),
+            "rt-jx",
+            1,
+            &[],
+            &tls_node_config(distribution),
+            false,
+        )
+        .unwrap();
+        assert_no_ca_material(&request);
+    }
+
+    /// An equivalent spelling of the mount point is still a conflict, and a
+    /// sibling that merely shares a name prefix is not.
+    #[test]
+    fn ca_mount_conflict_survives_equivalent_path_spellings() {
+        let (_keep, distribution) = published_ca(false);
+        // Every spelling below passes environment mount validation on its
+        // own; only the conflict check rejects them.
+        for target in ["/etc/adx/", "/etc//adx", "/etc/./adx"] {
+            let mut spec = managed_spec();
+            spec.execution.mounts = vec![environment_bind(target)];
+            assert!(
+                start_request(
+                    &spec,
+                    "rt-spelling",
+                    1,
+                    &[],
+                    &tls_node_config(distribution.clone())
+                )
+                .is_err(),
+                "{target} is the CA mount point"
+            );
+        }
+        let mut spec = managed_spec();
+        spec.execution.mounts = vec![environment_bind("/etc/adx-workspace")];
+        let request =
+            start_request(&spec, "rt-sibling", 1, &[], &tls_node_config(distribution)).unwrap();
+        assert_eq!(request.mounts.len(), 2);
     }
 }

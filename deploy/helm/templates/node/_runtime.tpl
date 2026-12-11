@@ -11,6 +11,30 @@
 {{- range $key := list "checkpoint_runtime_binaries" "max_concurrent_checkpoints" -}}
 {{- if hasKey $n $key }}{{ $_ := set $node $key (index $n $key) }}{{ end -}}
 {{- end -}}
+{{- if hasKey $n "egress" -}}
+{{- $eg := deepCopy $n.egress -}}
+{{- if not (dig "endpoint" "" $eg) -}}
+{{- $_ := set $eg "endpoint" "${ADX_NODE_HOST}:19004" -}}
+{{- end -}}
+{{- $_ := required "node.egress.audit_sinks is required (adxlet fails to start without a sink)" $eg.audit_sinks -}}
+{{- if hasKey $eg "tls" -}}
+{{- $egtls := deepCopy $eg.tls -}}
+{{- if not (dig "ca_distribution_dir" "" $egtls) -}}
+{{- $_ := set $egtls "ca_distribution_dir" "/work/egress/sandbox-ca" -}}
+{{- end -}}
+{{- range $key := list "secret" "mount_path" -}}
+{{- if hasKey $egtls $key }}{{ $_ := unset $egtls $key }}{{ end -}}
+{{- end -}}
+{{- $_ := set $eg "tls" $egtls -}}
+{{- end -}}
+{{- if hasKey $n "runtime_control_port" -}}
+{{- $rc := printf "${ADX_NODE_HOST}:%v" $n.runtime_control_port -}}
+{{- $ie := default (list) (dig "internal_endpoints" (list) $eg) -}}
+{{- if not (has $rc $ie) }}{{ $ie = append $ie $rc }}{{ end -}}
+{{- $_ := set $eg "internal_endpoints" $ie -}}
+{{- end -}}
+{{- $_ := set $node "egress" $eg -}}
+{{- end -}}
 {{- $env := dict "ADX_DATA_PLANE_INGRESS_NODE_SECURITY_MODE" "mtls" "ADX_DATA_PLANE_RELAY_BIND" "0.0.0.0:18443" "ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS" "${ADX_NODE_HOST}:18443" "ADX_DATA_PLANE_RELAY_HEALTH_BIND" "0.0.0.0:19443" "ADX_DATA_PLANE_ALLOWED_TARGET_CIDRS" $n.sandbox_target_cidr "ADX_DATA_PLANE_ALLOWED_INGRESS_CIDRS" "0.0.0.0/0" "ADX_DATA_PLANE_RELAY_TLS_CERT" "/node-identity/tls.pem" "ADX_DATA_PLANE_RELAY_TLS_KEY" "/node-identity/tls.key" "ADX_DATA_PLANE_RELAY_MTLS_CLIENT_CA" "/secrets/ca.pem" "ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR" "/work/proxy" -}}
 {{- if eq $v.internal_security "network" -}}
 {{- $_ := set $node "tls" (dict "mode" "network") -}}

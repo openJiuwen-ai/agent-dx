@@ -77,6 +77,13 @@ spec:
           name: credentials
         - mountPath: /registry
           name: registry
+        {{- with .Values.node.egress }}
+        {{- with .tls }}
+        - mountPath: {{ .mount_path | default "/egress-ca" }}
+          name: egress-ca
+          readOnly: true
+        {{- end }}
+        {{- end }}
       dnsPolicy: ClusterFirst
       enableServiceLinks: false
       restartPolicy: Always
@@ -108,6 +115,14 @@ spec:
       - name: registry
         secret:
           defaultMode: 256
+      {{- with .Values.node.egress }}
+      {{- with .tls }}
+      - name: egress-ca
+        secret:
+          defaultMode: 256
+          secretName: {{ .secret | required "node.egress.tls.secret is required when node.egress.tls is configured" }}
+      {{- end }}
+      {{- end }}
   updateStrategy:
     rollingUpdate:
       partition: 0

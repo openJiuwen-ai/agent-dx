@@ -150,6 +150,9 @@
         "max_concurrent_checkpoints": {
           "type": "integer",
           "minimum": 1
+        },
+        "egress": {
+          "type": "object"
         }
       }
     },
@@ -284,6 +287,9 @@
     },
     "checkpoint_reclaimers": {
       "type": "array"
+    },
+    "access_control": {
+      "type": "object"
     }
   }
 }
