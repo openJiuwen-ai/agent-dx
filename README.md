@@ -66,6 +66,8 @@ sudo ./adx-release/install.sh
 
 The installer verifies the manifest, file digests, and host architecture. It installs the release under `/opt/adx/releases/<commit>`, atomically switches `/opt/adx/current`, preserves `/opt/adx/config`, `/opt/adx/data`, and `/opt/adx/run` across upgrades, and exposes `adxctl` through `/usr/local/bin`.
 
+The optional [Ascend OCI adapter](plugins/ascend-oci-adapter/README.md) is maintained under `plugins/` and built separately for sandboxd NPU integration. It preserves the standalone CLI and requires the compatible sandboxd XPU provider and host driver.
+
 ## 🔧 Quick start
 
 For Kubernetes, start with the [single-tenant HTTP Helm quickstart](docs/deployment/helm-quickstart.md) (Chinese). To launch an HTTP service from a template, follow the [Agent quickstart](recipes/adx-run/deploy/quickstart.md) (Chinese).
