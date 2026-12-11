@@ -151,6 +151,9 @@
             "relay": {"$ref": "#/definitions/artifact"}
           }
         },
+        "oci_zero_ref_ttl": {
+          "type": "string"
+        },
         "shutdown_mode": {
           "type": "string",
           "enum": [

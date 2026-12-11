@@ -74,6 +74,8 @@ node:
   max_sandboxes: 4
   sandbox_rootfs_size: 1G
   filestore_size: 8G
+  # Omit to use the sandboxd default (30m). Set "0s" to disable time-based OCI cache eviction.
+  # oci_zero_ref_ttl: "2h"
   data_storage: emptyDir
   pvc_size: 16Gi
   dns_options:

@@ -152,6 +152,7 @@ class CoreHelmChartTests(unittest.TestCase):
         sandboxd = tomllib.loads(files["config.toml"])
         self.assertEqual(sandboxd["rootDir"], "/work/sandboxd/root")
         self.assertEqual(sandboxd["plugin"]["runtime"]["runtime_binary"]["runsc"], "/opt/adx/backend/runsc")
+        self.assertNotIn("oci_zero_ref_ttl", sandboxd["plugin"]["image"])
         deployment = json.loads(files["deployment.yaml"])
         self.assertEqual((deployment["redis_url"], deployment["artifacts_file"],
                           yaml.safe_load(files["artifacts.yaml"])),
@@ -183,6 +184,17 @@ class CoreHelmChartTests(unittest.TestCase):
             self.assertEqual(result, target)
             self.assertEqual(json.loads(target.read_text()), resolved)
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_node_renders_oci_zero_ref_ttl(self):
+        for ttl in ("240h", "0s"):
+            with self.subTest(ttl=ttl):
+                core = _by_kind_name(_render_core(extra=[f"node.oci_zero_ref_ttl={ttl}"]))
+                pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+                bootstrap = next(
+                    volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+                )
+                config = tomllib.loads(core[("ConfigMap", bootstrap)]["data"]["config.toml"])
+                self.assertEqual(config["plugin"]["image"]["oci_zero_ref_ttl"], ttl)
 
     def test_node_renders_checkpoint_recovery_settings(self):
         runsc_path = "/usr/local/bin/runsc"
