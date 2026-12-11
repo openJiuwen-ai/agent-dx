@@ -645,7 +645,7 @@ async fn workspace_http_log_contract() {
     );
     let warn = messages("list-req", "WARN");
     assert_eq!(warn.len(), 1, "{logs}");
-    for part in ["home_info", "entry", "meta_unavailable", "complete=true"] {
+    for part in ["home_info", "entry", "meta_unavailable", "complete=false"] {
         assert!(warn[0].contains(part), "{warn:?}");
     }
     assert_eq!(

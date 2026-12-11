@@ -1109,8 +1109,8 @@ impl WorkspaceApi {
                     }
                 };
                 items.push(self.record(
-                    &owner,
-                    &location,
+                    owner,
+                    location,
                     &info,
                     attributes.as_ref(),
                     quota,
