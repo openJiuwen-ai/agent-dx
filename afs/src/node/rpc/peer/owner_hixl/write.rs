@@ -1,5 +1,6 @@
 //! Writer-side orchestration of one Home file write per HIXL ticket.
 
+use super::reverse::{ReverseRequest, ReverseWrite, reverse_write_reply_error};
 use super::{
     HixlLane, HomeLease, HomeSession, HomeSlot, LeaseUse, OwnerHixlReader, OwnerHixlSlot,
     OwnerReadSession, PREPARE_ATTEMPTS, ParkedFlush, SlotChecksum, protocol_error, remaining,
@@ -23,6 +24,7 @@ use afs_protocol::node_data::{
 };
 use afs_tracing::Instrument;
 use afs_transport::grpc::error_status::status_to_error;
+use afs_transport::hixl::TransferRole;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -136,6 +138,7 @@ impl OwnerReadSession {
         let span = afs_tracing::tracing::Span::current();
         let deadline = request.deadline;
         let dispatch = Arc::new(WriteDispatch::default());
+        let reverse = reader.reverse_writes;
         let result = runtime.block_on(async {
             remaining(deadline)?;
             let worker = tokio::spawn(
@@ -150,7 +153,11 @@ impl OwnerReadSession {
         });
         result.map_err(|error| {
             if dispatch.stop_or_committing() {
-                owner_dispatched_write_error(error)
+                if reverse {
+                    reverse_write_reply_error(error)
+                } else {
+                    owner_dispatched_write_error(error)
+                }
             } else {
                 before_commit_error(error)
             }
@@ -160,7 +167,7 @@ impl OwnerReadSession {
 
 /// Serializes caller timeout with the only point that can dispatch file I/O.
 #[derive(Default)]
-struct WriteDispatch(AtomicU8);
+pub(super) struct WriteDispatch(AtomicU8);
 
 impl WriteDispatch {
     const PENDING: u8 = 0;
@@ -171,6 +178,16 @@ impl WriteDispatch {
         // Stage the immutable Commit retries within half the time still
         // available. The rest belongs to receipt recovery or fencing.
         let commit_deadline = deadline - remaining(deadline)? / 2;
+        self.begin_dispatch()?;
+        Ok(commit_deadline)
+    }
+
+    pub(super) fn begin_reverse(&self, deadline: Instant) -> afs_error::Result<()> {
+        remaining(deadline)?;
+        self.begin_dispatch()
+    }
+
+    fn begin_dispatch(&self) -> afs_error::Result<()> {
         self.0
             .compare_exchange(
                 Self::PENDING,
@@ -178,7 +195,7 @@ impl WriteDispatch {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .map(|_| commit_deadline)
+            .map(|_| ())
             .map_err(|_| write_deadline_expired())
     }
 
@@ -232,7 +249,11 @@ impl OwnerHixlReader {
                 &request.client,
                 &request.access,
                 request.deadline,
-                LeaseUse::Write(Some(&request.handle)),
+                if self.reverse_writes {
+                    LeaseUse::Reverse
+                } else {
+                    LeaseUse::Write(Some(&request.handle))
+                },
             )
             .await?
         else {
@@ -242,7 +263,13 @@ impl OwnerHixlReader {
             return Ok(None);
         }
         let (lane_id, remote, slot_bytes, slots) = self.read_lane(&lease.session)?;
-        if request.bytes.len() > slot_bytes.saturating_mul(slots) {
+        let capacity = slot_bytes.saturating_mul(slots);
+        let capacity = if self.reverse_writes {
+            capacity.min(crate::node::storage::MAX_TRANSFER_BYTES)
+        } else {
+            capacity
+        };
+        if request.bytes.len() > capacity {
             lease
                 .guard
                 .return_write_window(&lease.session, self.timeout)
@@ -257,6 +284,27 @@ impl OwnerHixlReader {
                     "OwnerFs HIXL write exceeds one ticket's lane capacity",
                 ))
             };
+        }
+        if self.reverse_writes {
+            let (count, _) = self
+                .reverse_transfer(
+                    &mut lease,
+                    ReverseRequest {
+                        access: &request.access,
+                        handle: request.handle,
+                        offset: request.offset,
+                        length: request.bytes.len(),
+                        snapshot_profile: false,
+                        write: Some(ReverseWrite {
+                            data: &request.bytes,
+                            kill_suidgid: request.options.kill_suidgid,
+                            dispatch: &dispatch,
+                        }),
+                        deadline: request.deadline,
+                    },
+                )
+                .await?;
+            return Ok(Some(count));
         }
         let lane = self
             .native
@@ -352,7 +400,13 @@ impl OwnerHixlReader {
         let deadline = request.deadline;
         let remote_engine = remote.engine_id.clone();
         let transfer = tokio::task::spawn_blocking(move || {
-            lane.write_batch(&remote_engine, &windows, request.bytes, deadline)
+            lane.write_batch(
+                TransferRole::Accessor,
+                &remote_engine,
+                &windows,
+                request.bytes,
+                deadline,
+            )
         })
         .await;
         let (error, unknown) = match transfer {
@@ -1078,6 +1132,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reverse_dispatch_cannot_publish_after_the_waiter_stops() {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let stopped = WriteDispatch::default();
+        assert!(!stopped.stop_or_committing());
+        assert!(stopped.begin_reverse(deadline).is_err());
+
+        let dispatched = WriteDispatch::default();
+        dispatched.begin_reverse(deadline).unwrap();
+        assert!(dispatched.stop_or_committing());
+
+        let expired = WriteDispatch::default();
+        assert!(expired.begin_reverse(Instant::now()).is_err());
+        assert!(!expired.stop_or_committing());
+    }
+
+    #[test]
     fn staging_failure_does_not_fence_the_file_handle() {
         let error = afs_error::Error::coded(
             afs_error::CLIENT_PROTOCOL_VIOLATION,
@@ -1132,6 +1202,7 @@ mod tests {
     async fn failed_window_abort_keeps_the_original_slot_session_and_credit() {
         let session = Arc::new(HomeSession {
             last_home_activity: Instant::now().into(),
+            local_generation: 1,
             lane: 0,
             reply: super::super::OwnerNegotiateHixlReply {
                 session_id: 9,

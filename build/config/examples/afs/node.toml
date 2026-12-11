@@ -177,6 +177,13 @@ dfs_write_buffer_idle_bytes = 134217728
 # ownerfs_snapshot_reads = false
 # Buffered HIXL writes require opt-in on both sides.
 # ownerfs_buffered_writes = false
+# On each negotiated OwnerFs lane, demand reads use Home WRITE;
+# enabled buffered writes use Home READ. The verbs are fixed in both modes.
+# Direct RoCE and HCCS FabricMem allow sync or async Home completion. HCCS
+# and RoCE with BufferPool allow sync only. Async requires a compatible
+# native ABI and depth <= receive_slots.
+# ownerfs_demand_completion = "sync"
+# ownerfs_demand_async_depth = 1 # async only, 1..=4
 # Shared defaults for all HIXL modes: 2 GiB of window memory per lane,
 # calculated as window_bytes * (receive_slots + export_slots_per_session *
 # ownerfs_sessions_per_home). Budget all configured lanes before enabling HIXL.
@@ -207,6 +214,8 @@ dfs_write_buffer_idle_bytes = 134217728
 # transport = "roce" # default; "hccs" requires supported A3s in one super-pod
 # buffer_pool = false # default; required true for non-Fabric HCCS
 # fabric_mem = false # true requires HCCS and buffer_pool = false
+# Reader-initiated async pull is HCCS FabricMem only, independent of Home completion.
+# fabric_mem_async_read_depth = 0 # 0 uses synchronous pull
 # For Fabric, place libafs_hixl_fabric.so beside libafs_hixl.so. Minimum software baseline:
 # CANN 9.0.0 and HDK 25.5; verify capabilities with the paired runtime.
 # Optional Fabric SDK overrides (omit to use the installed SDK defaults):

@@ -42,6 +42,8 @@ struct Memory {
 
 pub(crate) struct MemoryExports {
     info: EngineInfo,
+    additional_lanes: Vec<EngineInfo>,
+    pub(super) quarantined_lanes: Mutex<Vec<usize>>,
     slots: usize,
     memory: Mutex<Memory>,
     pub(crate) exports: AtomicUsize,
@@ -64,9 +66,16 @@ impl MemoryExports {
         Self::with_info(engine(HOME_ENGINE, 7, window_bytes), slots)
     }
 
+    pub(super) fn with_additional_lanes(mut self, lanes: Vec<EngineInfo>) -> Self {
+        self.additional_lanes = lanes;
+        self
+    }
+
     pub(crate) fn with_info(info: EngineInfo, slots: usize) -> Self {
         Self {
             info,
+            additional_lanes: Vec::new(),
+            quarantined_lanes: Mutex::default(),
             slots,
             memory: Mutex::new(Memory::default()),
             exports: AtomicUsize::new(0),
@@ -116,6 +125,12 @@ impl ExportProvider for MemoryExports {
         self.info.clone()
     }
 
+    fn lane_infos(&self) -> Vec<EngineInfo> {
+        std::iter::once(self.info())
+            .chain(self.additional_lanes.iter().cloned())
+            .collect()
+    }
+
     fn export_slots(&self, _lane: usize) -> usize {
         self.slots
     }
@@ -154,7 +169,8 @@ impl ExportProvider for MemoryExports {
     }
 
     fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
-        assert_eq!(lane, 0);
+        assert!(lane <= self.additional_lanes.len());
+        self.quarantined_lanes.lock().unwrap().push(lane);
         self.quarantine()
     }
 

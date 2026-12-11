@@ -40,6 +40,10 @@ use crate::node::vfs::ownerfs::{
     OwnerFsPeerExecutor, PeerBatchDirectory, PeerBatchDirectoryVersion, PeerBatchFile,
 };
 
+mod reverse;
+pub(super) use reverse::validate_reverse_endpoint;
+#[cfg(test)]
+mod reverse_tests;
 mod write;
 
 const MAX_OWNER_HIXL_SESSIONS: usize = 64;
@@ -267,6 +271,10 @@ impl OwnerBatchSource for ExecutorBatchSource {
 #[derive(Clone)]
 pub struct OwnerHixlService {
     provider: Arc<dyn ExportProvider>,
+    reverse_native: Option<Arc<dyn crate::node::data_plane::hixl::TransferRuntime>>,
+    reverse_reads: bool,
+    reverse_writes: bool,
+    snapshot_profile: bool,
     lane_count: usize,
     source: Arc<dyn OwnerWindowSource>,
     transfers: Arc<HomeTransfers>,
@@ -343,7 +351,10 @@ impl Drop for PreparingRead<'_> {
 impl OwnerHixlService {
     /// Creates the Home window service over the process HIXL runtime group.
     pub fn new(runtime: Arc<HixlRuntimeGroup>, executor: OwnerFsPeerExecutor) -> Self {
-        Self::from_parts(runtime_export_provider(runtime), Arc::new(executor))
+        let mut service =
+            Self::from_parts(runtime_export_provider(runtime.clone()), Arc::new(executor));
+        service.reverse_native = Some(runtime);
+        service
     }
 
     pub(crate) fn from_parts(
@@ -352,6 +363,10 @@ impl OwnerHixlService {
     ) -> Self {
         Self {
             lane_count: provider.lane_infos().len(),
+            reverse_native: None,
+            reverse_reads: false,
+            reverse_writes: false,
+            snapshot_profile: false,
             provider,
             source,
             transfers: Arc::new(HomeTransfers::default()),
@@ -396,6 +411,17 @@ impl OwnerHixlService {
         }
         registry.expire_sessions();
         assert!(registry.sessions.is_empty());
+    }
+
+    pub(crate) fn with_snapshot_profile(mut self, enabled: bool) -> Self {
+        self.snapshot_profile = enabled;
+        self
+    }
+
+    pub(crate) fn with_reverse_policy(mut self, reads: bool, writes: bool) -> Self {
+        self.reverse_reads = reads;
+        self.reverse_writes = writes;
+        self
     }
 
     pub(crate) fn with_policy(mut self, trusted_peers: &[String], buffered_writes: bool) -> Self {
@@ -651,24 +677,34 @@ impl OwnerHixlService {
                 "HIXL version, memory, transport, pool or domain does not match the local mode",
             ));
         }
+        let lane_infos = self.provider.lane_infos();
         let checksum = SlotChecksum::negotiate(&request.slot_checksum_algorithms);
         #[cfg(test)]
         if let Ok(mut offer) = self.offered_checksums.lock() {
             offer.clone_from(&request.slot_checksum_algorithms);
         }
 
+        let reverse = self.reverse_peer(&request, &lane_infos)?;
+        let selected_lane = reverse.as_ref().map(|endpoint| endpoint.lane);
+        let snapshot_profile = reverse
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.snapshot_profile);
+        let _connecting = if let Some(endpoint) = &reverse {
+            let connecting = {
+                let registry = self.lock_registry()?;
+                registry.ensure_negotiation_admitted(lanes.len(), selected_lane)?;
+                self.track_prepare(&registry)
+            };
+            self.connect_reverse_peer(endpoint)?;
+            Some(connecting)
+        } else {
+            None
+        };
+
         let mut registry = self.lock_registry()?;
         registry.expire_sessions();
         self.quarantine_pending(&mut registry, false)?;
-        if registry.admission_frozen
-            || registry.draining
-            || (0..lanes.len()).all(|lane| registry.lane_quarantines.contains_key(&lane))
-        {
-            return Err(coded_status(
-                afs_error::NODE_TRANSFER_UNAVAILABLE,
-                "HIXL engine generation is quarantined or draining",
-            ));
-        }
+        registry.ensure_negotiation_admitted(lanes.len(), selected_lane)?;
         if registry.sessions.values().filter(|s| !s.closed).count() >= MAX_OWNER_HIXL_SESSIONS {
             return Err(coded_status(
                 afs_error::NODE_TRANSFER_RESOURCE_EXHAUSTED,
@@ -711,7 +747,9 @@ impl OwnerHixlService {
             Session {
                 peer: peer.to_owned(),
                 home_session_id: access.home_session_id.clone(),
-                lanes: self.provider.lane_infos(),
+                lanes: lane_infos,
+                reverse,
+                reverse_receipts: HashMap::new(),
                 closed: false,
                 last_used: Instant::now(),
                 reads: HashMap::new(),
@@ -735,6 +773,9 @@ impl OwnerHixlService {
             lanes,
             slot_checksum_algorithm: checksum.wire() as i32,
             buffered_write_supported: self.buffered_writes,
+            reverse_reads: self.reverse_reads,
+            reverse_writes: self.reverse_writes,
+            snapshot_profile,
         })
     }
 
@@ -1870,6 +1911,26 @@ impl Registry {
         });
     }
 
+    fn ensure_negotiation_admitted(
+        &self,
+        lane_count: usize,
+        selected_lane: Option<usize>,
+    ) -> Result<(), Status> {
+        if self.admission_frozen
+            || self.draining
+            || (0..lane_count).all(|lane| self.lane_quarantines.contains_key(&lane))
+        {
+            return Err(coded_status(
+                afs_error::NODE_TRANSFER_UNAVAILABLE,
+                "HIXL engine generation is quarantined or draining",
+            ));
+        }
+        if let Some(lane) = selected_lane {
+            self.ensure_lane_unfenced(lane)?;
+        }
+        Ok(())
+    }
+
     fn ensure_lane_unfenced(&self, lane: usize) -> Result<(), Status> {
         if self.lane_quarantines.contains_key(&lane) {
             return Err(coded_status(
@@ -1975,6 +2036,8 @@ struct PreparingReadId {
 }
 
 struct Session {
+    reverse: Option<Arc<reverse::ReversePeer>>,
+    reverse_receipts: HashMap<String, reverse::ReverseReceipt>,
     peer: String,
     home_session_id: String,
     lanes: Vec<EngineInfo>,
@@ -1991,7 +2054,11 @@ struct Session {
 
 impl Session {
     fn has_pending_slots(&self) -> bool {
-        !self.reads.is_empty() || self.writes.values().any(|write| write.slot_count() != 0)
+        self.reverse_receipts
+            .values()
+            .any(reverse::ReverseReceipt::pending)
+            || !self.reads.is_empty()
+            || self.writes.values().any(|write| write.slot_count() != 0)
     }
 
     fn has_uncertain_slots(&self) -> bool {

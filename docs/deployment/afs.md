@@ -1369,7 +1369,7 @@ Auto 在本机缺模块或运行库时使用现有回落路径。模块 ABI 不�
 保留 gRPC 的只读 OPEN 预取。配置了 HIXL 适配器时，仅在启用 `ownerfs_snapshot_reads` 且 gRPC 是
 小文件的正文通道时允许预取。
 
-配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端均启用 `ownerfs_buffered_writes` 后才可协商缓冲写，读写授权分别校验。显式 HIXL 在远端可写或截断打开前确认写能力。协商失败时不发送 `Open`，文件保持原样。Create 和 `O_DIRECT` 打开返回不支持。HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。设备 WRITE 完成后由 Home 复核实际正文，再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
+配置 `data_mode = "hixl"` 和 `fs = "ownerfs"` 后，远端缓冲读走 HIXL。两端均启用 `ownerfs_buffered_writes` 后才可协商缓冲写，读写授权分别校验。显式 HIXL 在远端可写或截断打开前确认写能力。协商失败时不发送 `Open`，文件保持原样。Create 和 `O_DIRECT` 打开返回不支持。HIXL 写使用会话协商的槽校验算法（优先 CRC32C，否则 BLAKE3）。Home 从 Writer 读取正文，复核摘要后再提交文件写入。Home 确认摘要不匹配时，本次写返回错误，原句柄可继续写入和同步。Commit 结果未知时，应用应检查文件状态后处理，尤其是追加写。由于 Home 可能稍后才写入，本节点的 HIXL reader 对该 Home 的该文件持续按需读取，关闭或重开 FD 不会重新启用缓存。该 reader 最多记录 4096 个未决文件身份；再遇到新的未决文件时，统一绕过读缓存。
 
 同一客户端通过其他句柄写入或截断时，会按文件身份清理 gRPC OPEN 预取，即使当前没有 HIXL 适配器。
 若 OPEN 等待期间发生失效，客户端丢弃回复中的预取正文，后续读重新从 Home 取数。
@@ -1484,6 +1484,32 @@ device_id = 1
 
 上例的引擎地址为 `192.0.2.10:20000` 和 `192.0.2.10:20001`，SDK 设备监听端口分别为 `30000` 和 `30001`。
 
+**OwnerFs 按需读写的完成模式选择**
+
+| 部署场景 | 完成模式建议 |
+| --- | --- |
+| 请求串行，或以小文件响应时间为主 | 使用默认 `sync`，保留 `auto` 的大小阈值。 |
+| HCCS FabricMem 直传，多个 Writer 并发写同一个 Home | 可在 Home 启用 `async`，让同一条 lane 上的写请求重叠传输。 |
+| 同一个 Home 既接收批量写，也服务对延迟敏感的读 | 先用 `sync`。开关同时影响按需读和缓冲写；改用异步时，需同时关注写吞吐和读延迟。 |
+| RoCE 直传 | 默认使用 `sync`，有并发需求时可在目标硬件上验证 `async`。 |
+| HCCS 或 RoCE 使用 BufferPool 中转 | 只支持 `sync`。 |
+
+并发写示例：Writer 和 Home 都要启用 `ownerfs_buffered_writes`。在承担 Home 角色的节点上，将以下项放入已有的 `[hixl]` 表、首个 `[[hixl.devices]]` 之前：
+
+```toml
+ownerfs_buffered_writes = true
+ownerfs_demand_completion = "async"
+ownerfs_demand_async_depth = 2
+```
+
+异步深度按 lane 计算，同一条 lane 上的并发请求共用这个额度。
+
+对于顺序读取大文件的部署，可在 Reader 和 Home 两端的 `[hixl]` 中配置
+`ownerfs_snapshot_profile = "fabric_mem_push"`（默认 `"off"`）。这要求已启用
+`ownerfs_snapshot_reads`，且使用同步 HCCS FabricMem 直传。双方协商成功后，
+Home 向 Reader 的接收槽推送数据；Reader 确认是连续读取后，才提前请求下一段。
+仅一端启用时沿用原有快照读路径。这个选项不改变小文件的传输阈值或文件写路径。
+
 - `ownerfs_read_group_bytes`：单次取回的目标字节数，`window_bytes` 的整数倍，默认 32 MiB（八个
   4 MiB 窗口）。配置和 Home Prepare 统一接受最多 128 MiB，每次最多 64 个描述符。实际取回还受
   两端较小的 `window_bytes`、本地接收槽和所选对端 lane 的协商导出槽容量约束。
@@ -1493,7 +1519,7 @@ device_id = 1
   `window_bytes × (receive_slots + export_slots_per_session × ownerfs_sessions_per_home)`，默认 2 GiB。启动前检查全部 lane 的窗口总量：`node_host_pool_budget_bytes` 默认为 16 GiB，正好容纳 8 条默认 lane；更多 lane 需显式提高预算或缩小槽池。只有启用 Buffer Pool 才使用 HBM 中转池，沿用每条 lane 的 512 MiB 上限；HBM 和 OwnerFs 预读缓存均不计入节点 Host 窗口预算。普通 RoCE 直传的接收槽与导出槽合计不超过 4000 个；内存有限时显式调低容量并核对读组大小。
   各 lane 的池相互独立，同一 lane 上的多个 Home 和会话共享槽位。
 - `ownerfs_snapshot_reads` 默认关闭。只有数据在打开期间保持不可变、授权持续有效的部署可开启。默认按需读，即使另一个节点更新文件，同一个 fd 也会再次从 Home 取数。窗口预读和目录批量仅在该选项开启时生效。
-- `ownerfs_buffered_writes` 默认关闭。两端确认该能力后，才启用窗口写和下一窗口复用。
+- `ownerfs_buffered_writes` 默认关闭。两端确认该能力后，才启用 HIXL 缓冲写。
 - `ownerfs_read_group_max_inflight` 为 1 或 2，默认 2。启用快照读时，2 在消费当前窗口时预取下一个。
 - `ownerfs_read_group_host_budget_bytes`：缓存窗口、在途预取和目录批量共用的进程级预算，默认
   1 GiB。预算必须覆盖所有配置的在途窗口，不再设固定 4 GiB 上限；此预算与 Host 槽池分开计量。
@@ -1502,9 +1528,11 @@ device_id = 1
 - `ownerfs_min_file_bytes`：`auto` 下打开时文件大小达到该值才选 HIXL 窗口读取，默认 1 MiB。启用快照读时，更小的文件可使用
   目录批量，普通读路径按 RDMA、gRPC 选择。
 - `ownerfs_min_write_bytes`：`auto` 下 OwnerFs 单次远端缓冲写的正文长度阈值，默认 `524288` 字节（512 KiB），
-  有效范围 `0..=1048576`。在发送 `PrepareWriteHixl` 或复用已授予的写槽之前比较；达到阈值才尝试 HIXL，
+  有效范围 `0..=1048576`。在为本次写入预留传输槽之前比较；达到阈值才尝试 HIXL，
   小于阈值沿用普通 RDMA/gRPC 策略。`0` 对所有非空缓冲写尝试 HIXL。默认从 512 KiB 到单次写上限 1 MiB 均符合大小条件。
   显式 `data_mode = "hixl"` 不受此写阈值限制。
+- OwnerFs 的 HIXL 按需读由 Home 主动 `WRITE` 到 Reader；两端都启用 `ownerfs_buffered_writes` 时，Home 主动从 Writer `READ`。单卡和多卡使用同一规则。两端按 lane 序号配对：一个请求在一条 lane 上完成，并发请求可以使用不同 lane。两端应部署支持此协商的版本。
+- `ownerfs_demand_completion` 默认 `"sync"`；HCCS FabricMem 和 RoCE 直传也可选 `"async"`，对应的 `ownerfs_demand_async_depth` 为每条 lane 的深度（默认 `1`，范围 `1..=4`，不能超过 `receive_slots`）。BufferPool 只支持同步。这些选项只控制 HIXL 按需传输，不改变 `auto` 的大小阈值。
 - `ownerfs_sessions_per_home` 默认 `8`，限制本节点到同一 Home 跨所有 lane 的在途读窗口与缓冲写窗口总数，范围为 `1..=128`；启用 HIXL 时不得小于本地设备数。每张卡对每个 Home 复用一条控制会话；启用 `ownerfs_buffered_writes` 时，缓冲写与读共用该会话，各自持有独立票据。
   例如，四卡设为 `32` 时，本节点到同一 Home 最多四条控制会话，共用 32 个在途窗口名额。一次 32 MiB 满组取回消耗一个窗口名额，但需要所选 lane 的本地接收池和对端导出池各提供八个 4 MiB 槽。导出池仍按上述公式配置，实际并发还受可用槽数约束。
   Reader 获得 Home 和访问授权后在后台预建链。对同一 Home 最多同时预热两条 lane：一条建链较慢时，另一条就绪后即可服务前台。所有 lane 共用本轮截止时间；Home 明确报告不支持后不再发起新的协商，已发出的操作会收尾。预热使用现有同步 SDK 接口，无需 `ConnectAsync`。预热命中缓存不会给 Home 续期；会话复用时间以 Home 确认的协商、Prepare 或 Release 为准。前台扫描会跳过正在预热的 lane，并给其他 lane 留出时间，不会一直等待首条 lane 补发 Release。

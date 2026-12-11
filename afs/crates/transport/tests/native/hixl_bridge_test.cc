@@ -28,10 +28,25 @@ namespace {
 size_t allocations = 0;
 bool device_roce = false;
 bool write_mode = false;
+// Multiwrite progression is explicitly driven by the test's ready_address.
+bool multiwrite_mode = false;
 std::set<uintptr_t> registered_addresses;
 size_t registrations = 0;
+size_t host_deregistrations = 0;
+size_t host_disconnects = 0;
 bool retain_failed_start = false;
 bool relay_mode = false;
+struct AsyncRequest {
+    hixl::TransferOp operation;
+    const std::vector<hixl::TransferOpDesc> *ops;
+};
+std::map<hixl::TransferReq, AsyncRequest> async_requests;
+constexpr uint8_t async_write_source[]{9, 8, 7, 6};
+size_t async_submits = 0;
+size_t async_polls = 0;
+size_t async_waits_remaining = 0;
+uintptr_t ready_address = 0;
+std::string async_fault;
 bool fabric_mode = false;
 bool fail_host_initialize = false;
 bool fail_host_connect = false;
@@ -359,6 +374,8 @@ Status Hixl::DeregisterMem(MemHandle handle) {
         if (fabric_fail_deregister || fabric_deregister_attempts == fabric_deregister_fail_at) { return FAILED; }
         assert(fabric_registrations.erase(reinterpret_cast<uintptr_t>(handle)) == 1);
         if (fabric_deregister_timeout) { return TIMEOUT; }
+    } else {
+        ++host_deregistrations;
     }
     return retain_failed_start ? FAILED : SUCCESS;
 }
@@ -379,6 +396,8 @@ Status Hixl::Disconnect(const AscendString &peer, int32_t) {
         if (fabric_disconnect_timeout) { return TIMEOUT; }
         if (fabric_live_peers.erase(peer.GetString()) == 0) { return NOT_CONNECTED; }
         fabric_connected = !fabric_live_peers.empty();
+    } else {
+        ++host_disconnects;
     }
     return SUCCESS;
 }
@@ -417,6 +436,65 @@ Status Hixl::TransferSync(const AscendString &, TransferOp operation, const std:
             std::memcpy(reinterpret_cast<void *>(op.local_addr), reinterpret_cast<void *>(op.remote_addr), op.len);
         }
     }
+    return SUCCESS;
+}
+Status Hixl::TransferAsync(const AscendString &, TransferOp operation, const std::vector<TransferOpDesc> &ops,
+                           const TransferArgs &, TransferReq &req) {
+    assert(!ops.empty());
+    if (!fabric_mode) {
+        assert(device_roce && !relay_mode);
+        for (const auto &op : ops) {
+            assert(registered_addresses.count(op.local_addr) == 1);
+            assert(registered_addresses.count(op.remote_addr) == 1);
+        }
+    } else if (multiwrite_mode) {
+        assert(operation == WRITE);
+    } else {
+        assert(operation == READ);
+    }
+    ++async_submits;
+    req = const_cast<void *>(static_cast<const void *>(&ops));
+    assert(async_requests.emplace(req, AsyncRequest{operation, &ops}).second);
+    if (async_fault == "submit-exception") { throw std::runtime_error("uncertain async submit"); }
+    if (async_fault == "submit-error") { return FAILED; }
+    if (async_fault == "submit-timeout") { std::this_thread::sleep_for(std::chrono::milliseconds(150)); }
+    return SUCCESS;
+}
+Status Hixl::GetTransferStatus(const TransferReq &req, TransferStatus &status) {
+    ++async_polls;
+    const auto &request = async_requests.at(req);
+    const auto *ops = request.ops;
+    const bool writing = request.operation == WRITE;
+    if (writing && !multiwrite_mode && (async_fault == "write-wait-once" || async_fault == "poll-error")) {
+        const auto &op = ops->front();
+        assert(std::memcmp(reinterpret_cast<const void *>(op.local_addr), async_write_source, op.len) == 0);
+        const uint8_t untouched[sizeof(async_write_source)]{};
+        assert(std::memcmp(reinterpret_cast<const void *>(op.remote_addr), untouched, op.len) == 0);
+    }
+    if (writing && sync_status == TIMEOUT) { status = TransferStatus::TIMEOUT; return SUCCESS; }
+    if (async_fault == "poll-exception") { throw std::runtime_error("uncertain async poll"); }
+    if (async_fault == "poll-error") { return NOT_CONNECTED; }
+    if (async_fault == "transfer-failed") { status = TransferStatus::FAILED; return SUCCESS; }
+    if (async_fault == "sdk-timeout") { status = TransferStatus::TIMEOUT; return SUCCESS; }
+    if (async_fault == "waiting-timeout") { std::this_thread::sleep_for(std::chrono::milliseconds(150)); }
+    if (async_fault == "write-wait-once" && async_waits_remaining != 0) {
+        --async_waits_remaining;
+        status = TransferStatus::WAITING;
+        return SUCCESS;
+    }
+    if ((!fabric_mode || !writing || multiwrite_mode) && ops->front().local_addr != ready_address) {
+        status = TransferStatus::WAITING;
+        return SUCCESS;
+    }
+    for (const auto &op : *ops) {
+        if (writing) {
+            std::memcpy(reinterpret_cast<void *>(op.remote_addr), reinterpret_cast<const void *>(op.local_addr), op.len);
+        } else {
+            std::memcpy(reinterpret_cast<void *>(op.local_addr), reinterpret_cast<const void *>(op.remote_addr), op.len);
+        }
+    }
+    assert(async_requests.erase(req) == 1);
+    status = TransferStatus::COMPLETED;
     return SUCCESS;
 }
 }
@@ -461,6 +539,309 @@ static uint32_t read_sync_one(void *runtime, uint64_t slot_id, const char *peer,
     afs_hixl_batch_window_t window{slot_id, remote_addr, output_len};
     return read_sync_into(runtime, peer, &window, 1, output, output_len, timeout_ms, dispatch_started,
                           sdk_transfer_ns, output_copy_ns, error, error_len);
+}
+
+static void test_fabric_async(void *runtime, const char *peer, const std::string &fault) {
+    char error[256] = {};
+    const uint64_t ids[]{0, 1, 2};
+    static const uint8_t remote[3][4]{{1, 1, 1, 1}, {2, 2, 2, 2}, {3, 3, 3, 3}};
+    const auto remote_address = [](size_t index) { return reinterpret_cast<uintptr_t>(remote[index]); };
+    afs_hixl_batch_window_t early[]{{0, remote_address(0), 4}, {2, remote_address(2), 4}};
+    const afs_hixl_batch_window_t late{1, remote_address(1), 4};
+    uint64_t first = 999, second = 0, addresses[]{999, 999}, sdk_ns = 999;
+    uint32_t started = 99, complete = 99;
+    const auto submit = [&](const afs_hixl_batch_window_t *windows, size_t count, uint32_t ms, uint64_t &id) {
+        return afs_hixl_submit_read(runtime, peer, windows, count, ms, &id, &started, error, sizeof(error));
+    };
+    const auto poll = [&](uint64_t id, size_t count) {
+        return afs_hixl_poll_read(runtime, id, addresses, count, &complete, &sdk_ns, error, sizeof(error));
+    };
+    assert(submit(early, 0, 123, first) == hixl::PARAM_INVALID && first == 0 && started == 0);
+    const afs_hixl_batch_window_t duplicate[]{early[0], early[0]};
+    assert(submit(duplicate, 2, 123, first) == hixl::PARAM_INVALID && first == 0 && started == 0);
+    const afs_hixl_batch_window_t invalid_slot{3, remote_address(0), 4};
+    assert(submit(&invalid_slot, 1, 123, first) == hixl::PARAM_INVALID && first == 0 && started == 0);
+    assert(setenv("AFS_HIXL_TEST_FAIL_BEFORE_DISPATCH", "1", 1) == 0);
+    assert(submit(early, 2, 123, first) == hixl::FAILED && first == 0 && started == 0);
+    assert(unsetenv("AFS_HIXL_TEST_FAIL_BEFORE_DISPATCH") == 0);
+    assert(setenv("AFS_HIXL_TEST_DELAY_BEFORE_DISPATCH", "1", 1) == 0);
+    assert(submit(early, 2, 1, first) == hixl::TIMEOUT && first == 0 && started == 0);
+    assert(unsetenv("AFS_HIXL_TEST_DELAY_BEFORE_DISPATCH") == 0);
+    assert(async_submits == 0);
+
+    async_fault = fault;
+    const uint32_t timeout = fault == "submit-timeout" || fault == "waiting-timeout" ? 100 : 5000;
+    const auto submitted = submit(early, 2, timeout, first);
+    assert(started == 1 && async_submits == 1 && async_requests.size() == 1);
+    if (fault == "submit-error" || fault == "submit-exception") {
+        assert(submitted == hixl::FAILED && first == 0);
+    } else {
+        assert(submitted == hixl::SUCCESS && first != 0);
+        assert(afs_hixl_release_receives(runtime, ids, 2, error, sizeof(error)) != hixl::SUCCESS);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
+        afs_hixl_destroy(runtime);
+        if (!fault.empty()) {
+            afs_hixl_window_t exported{};
+            assert(afs_hixl_reserve_export(runtime, 0, 1, 4, &exported, error, sizeof(error)) == hixl::SUCCESS);
+            assert(submit(&late, 1, 5000, second) == hixl::SUCCESS && second > first);
+            assert(async_requests.size() == 2);
+            const auto expected = fault.find("timeout") != std::string::npos ? hixl::TIMEOUT :
+                fault == "poll-error" ? hixl::NOT_CONNECTED : hixl::FAILED;
+            assert(poll(first, 2) == expected && complete == 0 && sdk_ns == 0);
+            assert(addresses[0] == 999 && addresses[1] == 999);
+            const size_t polls = async_polls;
+            assert(poll(first, 2) != hixl::SUCCESS && async_polls == polls);
+            assert(poll(second, 1) != hixl::SUCCESS && async_polls == polls);
+            assert(async_requests.size() == 2);
+        }
+    }
+    if (!fault.empty()) {
+        assert(afs_hixl_release_receives(runtime, ids, 3, error, sizeof(error)) != hixl::SUCCESS);
+        assert(afs_hixl_release_export(runtime, 0, 1, error, sizeof(error)) != hixl::SUCCESS);
+        assert(submit(&late, 1, 123, second) != hixl::SUCCESS && started == 0);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+        afs_hixl_destroy(runtime);
+        const size_t dispatched = submitted == hixl::SUCCESS ? 2 : 1;
+        assert(async_submits == dispatched && async_requests.size() == dispatched && fabric_disconnect_calls == 0);
+        assert(fabric_allocations.size() == 2 && fabric_registrations.size() == 2 && finalizations == 0);
+        return;
+    }
+
+    assert(submit(early, 2, 123, second) == hixl::RESOURCE_EXHAUSTED && second == 0 && started == 0);
+    assert(submit(&late, 1, 5000, second) == hixl::SUCCESS && second > first && started == 1);
+    assert(async_requests.size() == 2);
+    early[0] = {};
+    assert(poll(first, 1) == hixl::PARAM_INVALID && async_polls == 0);
+    assert(poll(first, 2) == hixl::SUCCESS && complete == 0 && sdk_ns == 0);
+    assert(addresses[0] == 999 && addresses[1] == 999);
+    assert(poll(second, 1) == hixl::SUCCESS && complete == 0);
+    ready_address = fabric_bases.at(0) + 4;
+    assert(poll(second, 1) == hixl::SUCCESS && complete == 1 && sdk_ns > 0);
+    assert(addresses[0] == ready_address && addresses[1] == 999);
+    assert(*reinterpret_cast<const uint8_t *>(addresses[0]) == 2);
+    const size_t polls = async_polls;
+    assert(poll(second, 1) == hixl::PARAM_INVALID && complete == 0 && async_polls == polls);
+    assert(afs_hixl_release_receives(runtime, ids, 2, error, sizeof(error)) != hixl::SUCCESS);
+    assert(submit(&late, 1, 123, second) == hixl::RESOURCE_EXHAUSTED);
+    assert(afs_hixl_release_receives(runtime, ids + 1, 1, error, sizeof(error)) == hixl::SUCCESS);
+    ready_address = fabric_bases.at(0);
+    assert(poll(first, 2) == hixl::SUCCESS && complete == 1 && sdk_ns > 0);
+    assert(addresses[0] == ready_address && addresses[1] == ready_address + 8);
+    assert(*reinterpret_cast<const uint8_t *>(addresses[0]) == 1);
+    assert(*reinterpret_cast<const uint8_t *>(addresses[1]) == 3);
+    const uint64_t completed[]{0, 2};
+    assert(afs_hixl_release_receives(runtime, completed, 2, error, sizeof(error)) == hixl::SUCCESS);
+    assert(async_requests.empty());
+    assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+    afs_hixl_destroy(runtime);
+    assert(fabric_allocations.empty() && fabric_registrations.empty() && finalizations == 1);
+}
+
+static void test_fabric_multiwrite(void *runtime, const char *peer, const std::string &fault) {
+    multiwrite_mode = true;
+    char error[256] = {};
+    const uint64_t staging[]{0, 1, 2};
+    uint8_t remote[3][4]{};
+    const auto addr = [&](size_t index) { return reinterpret_cast<uintptr_t>(remote[index]); };
+    afs_hixl_batch_window_t early[]{{2, addr(2), 3}, {0, addr(0), 2}};
+    const afs_hixl_batch_window_t late{1, addr(1), 4};
+    uint8_t source[]{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const uint8_t expected_remote[3][4]{{4, 5}, {6, 7, 8, 9}, {1, 2, 3}};
+    const uint8_t untouched[3][4]{};
+    uint64_t first = 0, second = 0, rejected = 99;
+    uint32_t started = 99, complete = 99;
+    const auto submit = [&](const afs_hixl_batch_window_t *windows, size_t count,
+                            const uint8_t *bytes, size_t len, uint64_t &id, uint32_t timeout = 5000) {
+        return afs_hixl_submit_write(runtime, peer, windows, count, bytes, len, timeout,
+                                    &id, &started, error, sizeof(error));
+    };
+    const auto poll = [&](uint64_t id) {
+        return afs_hixl_poll_write(runtime, id, &complete, error, sizeof(error));
+    };
+    assert(submit(early, 2, source, 4, rejected) == hixl::PARAM_INVALID && rejected == 0 && started == 0);
+    assert(submit(early, 2, source, 6, rejected) == hixl::PARAM_INVALID && rejected == 0 && started == 0);
+    assert(setenv("AFS_HIXL_TEST_FAIL_BEFORE_DISPATCH", "1", 1) == 0);
+    assert(submit(early, 2, source, 5, rejected) == hixl::FAILED && rejected == 0 && started == 0);
+    assert(unsetenv("AFS_HIXL_TEST_FAIL_BEFORE_DISPATCH") == 0);
+    assert(setenv("AFS_HIXL_TEST_DELAY_BEFORE_DISPATCH", "1", 1) == 0);
+    assert(submit(early, 2, source, 5, rejected, 1) == hixl::TIMEOUT && rejected == 0 && started == 0);
+    assert(unsetenv("AFS_HIXL_TEST_DELAY_BEFORE_DISPATCH") == 0);
+    assert(async_submits == 0);
+    const uint32_t first_timeout = fault == "waiting-timeout" ? 100 : 5000;
+    assert(submit(early, 2, source, 5, first, first_timeout) == hixl::SUCCESS && first != 0 && started == 1);
+    assert(submit(early, 2, source, 5, rejected) == hixl::RESOURCE_EXHAUSTED && rejected == 0 && started == 0);
+    assert(afs_hixl_release_receives(runtime, staging, 3, error, sizeof(error)) == hixl::PARAM_INVALID);
+    assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
+    assert(fabric_disconnect_calls == 0 && fabric_deregister_attempts == 0);
+
+    const bool submit_fault = fault == "submit-error" || fault == "submit-exception";
+    if (submit_fault) { async_fault = fault; }
+    const auto submitted = submit(&late, 1, source + 5, 4, second);
+    assert(started == 1 && async_submits == 2 && async_requests.size() == 2 && sync_calls == 0);
+    // SDK pointers must refer to the bridge-owned plans, even after the caller changes its storage.
+    early[0] = early[1] = {};
+    std::memset(source, 0, sizeof(source));
+    if (!fault.empty()) {
+        if (submit_fault) {
+            assert(submitted == hixl::FAILED && second == 0 && async_polls == 0);
+        } else {
+            assert(submitted == hixl::SUCCESS && second != first && second != 0);
+            async_fault = fault;
+            const auto expected = fault == "poll-error" ? hixl::NOT_CONNECTED :
+                (fault == "waiting-timeout" || fault == "sdk-timeout" ? hixl::TIMEOUT : hixl::FAILED);
+            assert(poll(first) == expected && complete == 0 && async_polls == 1);
+        }
+        const size_t polls = async_polls;
+        assert(poll(submit_fault ? first : second) != hixl::SUCCESS && complete == 0 && async_polls == polls);
+        assert(submit(&late, 1, source, 4, rejected) != hixl::SUCCESS && rejected == 0 && started == 0);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+        assert(async_submits == 2 && async_requests.size() == 2 && fabric_disconnect_calls == 0);
+        assert(fabric_allocations.size() == 2 && fabric_registrations.size() == 2 && finalizations == 0);
+        assert(fabric_free_attempts == 0 && fabric_deregister_attempts == 0);
+        for (const auto &entry : async_requests) {
+            for (const auto &op : *entry.second.ops) {
+                const size_t slot = (op.local_addr - fabric_bases.at(0)) / 4;
+                assert(slot < 3);
+                assert(std::memcmp(reinterpret_cast<const void *>(op.local_addr), expected_remote[slot], op.len) == 0);
+            }
+        }
+        assert(std::memcmp(remote, untouched, sizeof(remote)) == 0);
+        return;
+    }
+
+    assert(submitted == hixl::SUCCESS && second != first && second != 0);
+    assert(poll(0) == hixl::PARAM_INVALID && complete == 0 && async_polls == 0);
+    assert(poll(first) == hixl::SUCCESS && complete == 0);
+    assert(std::memcmp(remote, untouched, sizeof(remote)) == 0);
+    ready_address = fabric_bases.at(0) + 4;
+    assert(poll(second) == hixl::SUCCESS && complete == 1 && async_requests.size() == 1);
+    assert(poll(second) == hixl::PARAM_INVALID && complete == 0);
+    assert(std::memcmp(remote[1], expected_remote[1], 4) == 0);
+    assert(std::memcmp(remote[0], untouched[0], 4) == 0 && std::memcmp(remote[2], untouched[2], 4) == 0);
+    assert(afs_hixl_release_receives(runtime, staging + 1, 1, error, sizeof(error)) == hixl::PARAM_INVALID);
+    // The completed slot is reusable while the first request still owns slots 0 and 2.
+    assert(submit(&late, 1, expected_remote[1], 4, second) == hixl::SUCCESS && started == 1);
+    assert(poll(first) == hixl::SUCCESS && complete == 0);
+    assert(poll(second) == hixl::SUCCESS && complete == 1);
+    ready_address = fabric_bases.at(0) + 8;
+    assert(poll(first) == hixl::SUCCESS && complete == 1);
+    assert(std::memcmp(remote, expected_remote, sizeof(remote)) == 0 && async_requests.empty());
+    assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+    afs_hixl_destroy(runtime);
+    assert(fabric_allocations.empty() && fabric_registrations.empty() && finalizations == 1);
+}
+
+static void test_host_transfers(void *runtime, const std::string &scenario) {
+    constexpr char peer[] = "127.0.0.1:7921";
+    char error[256] = {};
+    assert(afs_hixl_connect(runtime, peer, 1000, error, sizeof(error)) == hixl::SUCCESS);
+    afs_hixl_window_t input{}, output{};
+    assert(afs_hixl_reserve_export(runtime, 0, 1, 4, &input, error, sizeof(error)) == hixl::SUCCESS);
+    assert(afs_hixl_reserve_export(runtime, 1, 1, 4, &output, error, sizeof(error)) == hixl::SUCCESS);
+    std::memcpy(reinterpret_cast<void *>(input.address), "read", 4);
+    const uint64_t read_slot = 0, write_slot = 1;
+    afs_hixl_batch_window_t reader{read_slot, input.address, 4};
+    afs_hixl_batch_window_t writer{write_slot, output.address, 4};
+    uint8_t payload[]{1, 2, 3, 4};
+    const uint8_t expected[]{1, 2, 3, 4}, untouched[4]{};
+    uint64_t read = 99, write = 99, address = 999, sdk_ns = 999;
+    uint32_t started = 99, complete = 99;
+    const auto submit_read = [&](uint32_t timeout) {
+        return afs_hixl_submit_read(runtime, peer, &reader, 1, timeout, &read, &started, error, sizeof(error));
+    };
+    const auto submit_write = [&](uint32_t timeout) {
+        return afs_hixl_submit_write(runtime, peer, &writer, 1, payload, sizeof(payload), timeout,
+                                     &write, &started, error, sizeof(error));
+    };
+    const auto poll_read = [&] {
+        return afs_hixl_poll_read(runtime, read, &address, 1, &complete, &sdk_ns, error, sizeof(error));
+    };
+    const auto poll_write = [&] {
+        return afs_hixl_poll_write(runtime, write, &complete, error, sizeof(error));
+    };
+    if (relay_mode) {
+        assert(submit_read(123) == hixl::UNSUPPORTED && read == 0 && started == 0);
+        assert(submit_write(123) == hixl::UNSUPPORTED && write == 0 && started == 0);
+        read = write = 99;
+        assert(poll_read() == hixl::UNSUPPORTED && complete == 0 && sdk_ns == 0 && address == 999);
+        complete = 99;
+        assert(poll_write() == hixl::UNSUPPORTED && complete == 0);
+        // These are the synchronous primitives used by reverse OwnerFS I/O.
+        assert(afs_hixl_read_sync_batch(runtime, peer, &reader, 1, &address, 123, &started, &sdk_ns,
+                                        error, sizeof(error)) == hixl::SUCCESS);
+        assert(started == 1 && std::memcmp(reinterpret_cast<const void *>(address), "read", 4) == 0);
+        assert(afs_hixl_release_receives(runtime, &read_slot, 1, error, sizeof(error)) == hixl::SUCCESS);
+        write_mode = true;
+        assert(afs_hixl_write_batch(runtime, peer, &writer, 1, payload, sizeof(payload), 123,
+                                    &started, error, sizeof(error)) == hixl::SUCCESS);
+        assert(started == 1 && std::memcmp(reinterpret_cast<const void *>(output.address), expected, 4) == 0);
+        assert(async_submits == 0 && async_polls == 0 && sync_calls == 2);
+    } else {
+        const bool read_timeout = scenario == "roce-async-read-timeout";
+        const bool write_timeout = scenario == "roce-async-write-timeout";
+        assert(submit_read(read_timeout ? 100 : 5000) == hixl::SUCCESS && read != 0 && started == 1);
+        assert(submit_write(write_timeout ? 100 : 5000) == hixl::SUCCESS && write != 0 && started == 1);
+        const auto saved_read = read;
+        const auto saved_write = write;
+        assert(submit_read(5000) == hixl::RESOURCE_EXHAUSTED && read == 0 && started == 0);
+        assert(submit_write(5000) == hixl::RESOURCE_EXHAUSTED && write == 0 && started == 0);
+        read = saved_read;
+        write = saved_write;
+        assert(async_requests.size() == 2 && async_submits == 2 && sync_calls == 0);
+        uintptr_t write_address = 0;
+        for (const auto &request : async_requests) {
+            if (request.second.operation == hixl::WRITE) { write_address = request.second.ops->front().local_addr; }
+        }
+        assert(write_address != 0);
+        const uint64_t slots[]{read_slot, write_slot};
+        assert(afs_hixl_release_receives(runtime, slots, 2, error, sizeof(error)) == hixl::PARAM_INVALID);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
+        assert(host_disconnects == 0 && host_deregistrations == 0);
+        std::memset(payload, 0, sizeof(payload));
+        reader = writer = {};
+        if (read_timeout || write_timeout) {
+            async_fault = "waiting-timeout";
+            assert((read_timeout ? poll_read() : poll_write()) == hixl::TIMEOUT && complete == 0);
+            assert(address == 999 && std::memcmp(reinterpret_cast<const void *>(output.address), untouched, 4) == 0);
+            assert(std::memcmp(reinterpret_cast<const void *>(write_address), expected, 4) == 0);
+            assert((read_timeout ? poll_write() : poll_read()) != hixl::SUCCESS && async_polls == 1);
+            assert(afs_hixl_release_receives(runtime, slots, 2, error, sizeof(error)) != hixl::SUCCESS);
+            assert(afs_hixl_release_export(runtime, 1, 1, error, sizeof(error)) != hixl::SUCCESS);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == AFS_HIXL_QUARANTINED);
+            assert(async_requests.size() == 2 && allocations == 4 && finalizations == 0);
+            assert(host_disconnects == 0 && host_deregistrations == 0);
+            return;
+        }
+        assert(poll_read() == hixl::SUCCESS && complete == 0 && address == 999 && sdk_ns == 0);
+        assert(poll_write() == hixl::SUCCESS && complete == 0);
+        ready_address = write_address;
+        assert(poll_write() == hixl::SUCCESS && complete == 1 && async_requests.size() == 1);
+        assert(std::memcmp(reinterpret_cast<const void *>(output.address), expected, 4) == 0);
+        assert(poll_write() == hixl::PARAM_INVALID && complete == 0);
+        assert(afs_hixl_release_receives(runtime, &write_slot, 1, error, sizeof(error)) == hixl::PARAM_INVALID);
+        writer = {write_slot, output.address, 4};
+        std::memcpy(payload, expected, 4);
+        assert(submit_write(5000) == hixl::SUCCESS && started == 1);
+        assert(poll_write() == hixl::SUCCESS && complete == 1);
+        ready_address = async_requests.begin()->second.ops->front().local_addr;
+        assert(poll_read() == hixl::SUCCESS && complete == 1 && address == ready_address && sdk_ns > 0);
+        assert(std::memcmp(reinterpret_cast<const void *>(address), "read", 4) == 0);
+        assert(async_requests.empty() && sync_calls == 0);
+        assert(afs_hixl_release_export(runtime, 0, 1, error, sizeof(error)) == hixl::SUCCESS);
+        assert(afs_hixl_release_export(runtime, 1, 1, error, sizeof(error)) == hixl::SUCCESS);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
+        assert(host_disconnects == 0 && host_deregistrations == 0);
+        assert(afs_hixl_release_receives(runtime, &read_slot, 1, error, sizeof(error)) == hixl::SUCCESS);
+        assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+        afs_hixl_destroy(runtime);
+        assert(host_disconnects == 1 && host_deregistrations == 4 && allocations == 0 && finalizations == 1);
+        return;
+    }
+    assert(afs_hixl_release_export(runtime, 0, 1, error, sizeof(error)) == hixl::SUCCESS);
+    assert(afs_hixl_release_export(runtime, 1, 1, error, sizeof(error)) == hixl::SUCCESS);
+    assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+    afs_hixl_destroy(runtime);
+    assert(host_disconnects == 1 && host_deregistrations == 0 && allocations == 0 && finalizations == 1);
 }
 
 int main(int argc, char **argv) {
@@ -626,6 +1007,37 @@ int main(int argc, char **argv) {
             afs_hixl_destroy(runtime);
             return 0;
         }
+        if (scenario == "fabric-async-write" || scenario == "fabric-async-write-poll-error") {
+            const uint64_t slot = slots - 1;
+            afs_hixl_window_t window{};
+            assert(afs_hixl_reserve_export(runtime, slot, 1, 4, &window, error, sizeof(error)) == hixl::SUCCESS);
+            assert(window.address == fabric_bases.at(1) + 4 * slot && window.length == 4);
+            const afs_hixl_batch_window_t batch_window{slot, window.address, 4};
+            const auto &source = async_write_source;
+            std::memset(reinterpret_cast<void *>(window.address), 0, sizeof(source));
+            uint32_t started = 0;
+            write_mode = true;
+            const auto result = afs_hixl_write_batch(runtime, peer, &batch_window, 1, source, sizeof(source),
+                123, &started, error, sizeof(error));
+            assert(result == hixl::SUCCESS && started == 1 && sync_calls == 1 && async_submits == 0 && async_polls == 0);
+            assert(std::memcmp(reinterpret_cast<const void *>(window.address), source, sizeof(source)) == 0);
+            assert(afs_hixl_release_export(runtime, slot, 1, error, sizeof(error)) == hixl::SUCCESS);
+            assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::SUCCESS);
+            afs_hixl_destroy(runtime);
+            assert(fabric_allocations.empty() && fabric_registrations.empty() && finalizations == 1);
+            return 0;
+        }
+        const std::string multiwrite_prefix = "fabric-multiwrite-";
+        if (scenario == "fabric-multiwrite" || scenario.find(multiwrite_prefix) == 0) {
+            test_fabric_multiwrite(runtime, peer, scenario == "fabric-multiwrite" ? "" :
+                                   scenario.substr(multiwrite_prefix.size()));
+            return 0;
+        }
+        const std::string async_prefix = "fabric-async-";
+        if (scenario == "fabric-async" || scenario.find(async_prefix) == 0) {
+            test_fabric_async(runtime, peer, scenario == "fabric-async" ? "" : scenario.substr(async_prefix.size()));
+            return 0;
+        }
         const bool round_trip = scenario == "fabric-completed" || scenario == "fabric-capacity";
         const bool pinned_drain = scenario == "fabric-pinned-drain";
         const bool write_timeout = scenario == "fabric-write-timeout";
@@ -671,6 +1083,8 @@ int main(int argc, char **argv) {
                 assert(afs_hixl_shutdown(runtime, error, sizeof(error)) == hixl::FAILED);
                 assert(fabric_disconnect_calls == 0 && fabric_deregister_attempts == 0);
                 assert(afs_hixl_release_receives(runtime, &batch_window.slot_id, 1, error, sizeof(error)) == hixl::SUCCESS);
+                test_fabric_async(runtime, peer, "");
+                return 0;
             }
         }
         fabric_disconnect_timeout = scenario == "fabric-disconnect-timeout";
@@ -819,6 +1233,14 @@ int main(int argc, char **argv) {
             hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
             relay_mode ? count : 0, relay_mode ? size_mib : 0, nullptr, &actual_domain, &runtime, error, sizeof(error));
     };
+    if (scenario.find("roce-async-") == 0 || scenario == "roce-pool-async-refusal" ||
+        scenario == "hccs-async-refusal") {
+        assert(afs_hixl_start(0, "127.0.0.1:7920", 0, 4, 2, 2,
+            hccs ? AFS_HIXL_TRANSPORT_HCCS : AFS_HIXL_TRANSPORT_ROCE,
+            relay_mode ? 4 : 0, relay_mode ? 8 : 0, nullptr, &actual_domain, &runtime, error, sizeof(error)) == 0);
+        test_host_transfers(runtime, scenario);
+        return 0;
+    }
     if (scenario == "roce-initialize-failure" || scenario == "roce-pool-initialize-failure") {
         fail_host_initialize = true;
         assert(start() == hixl::FAILED);

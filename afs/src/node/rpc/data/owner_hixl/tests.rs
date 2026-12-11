@@ -43,7 +43,11 @@ fn negotiate_request(root: &str) -> OwnerNegotiateHixlRequest {
         buffer_pool_size_mib: 0,
         hccs_domain_id: None,
         lane_count: 1,
+        lane_id: 0,
         slot_checksum_algorithms: Vec::new(),
+        reverse_reads: false,
+        reverse_writes: false,
+        snapshot_profile: false,
     }
 }
 

@@ -30,12 +30,12 @@ pub struct BatchWindow {
 
 // Keep each symbol name with its signature. These declarations mirror native/hixl.h.
 macro_rules! bridge_api {
-    ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
-        pub(super) struct Api {
+    ($api:ident, $(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
+        pub(super) struct $api {
             $(pub(super) $name: unsafe extern "C" fn($($arg: $ty),*) $(-> $ret)?,)*
         }
 
-        impl Api {
+        impl $api {
             fn resolve(library: &Library) -> Result<Self, libloading::Error> {
                 // SAFETY: the module is supplied by the deployment, and its
                 // ABI version was checked. The loader retains it for process life.
@@ -71,7 +71,7 @@ impl From<super::FabricMemOptions> for FabricOptions {
     }
 }
 
-bridge_api! {
+bridge_api! { Api,
     fn afs_hixl_start(
         device_id: i32,
         engine_id: *const c_char,
@@ -147,11 +147,155 @@ bridge_api! {
     fn afs_hixl_destroy(runtime: *mut c_void);
 }
 
+// The async pair extends ABI v3 without changing the required base symbols.
+bridge_api! { AsyncApi,
+    fn afs_hixl_submit_read(
+        runtime: *mut c_void,
+        peer: *const c_char,
+        windows: *const BatchWindow,
+        count: usize,
+        timeout_ms: u32,
+        request_id: *mut u64,
+        dispatch_started: *mut u32,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+    fn afs_hixl_poll_read(
+        runtime: *mut c_void,
+        request_id: u64,
+        addresses: *mut u64,
+        count: usize,
+        complete: *mut u32,
+        sdk_transfer_ns: *mut u64,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+}
+
+// Optional experimental extension; old modules remain usable for synchronous WRITE.
+bridge_api! { WriteApi,
+    fn afs_hixl_submit_write(runtime: *mut c_void, peer: *const c_char, windows: *const BatchWindow,
+        count: usize, bytes: *const u8, len: usize, timeout_ms: u32, request_id: *mut u64,
+        dispatch_started: *mut u32, error: *mut c_char, error_len: usize) -> u32;
+    fn afs_hixl_poll_write(runtime: *mut c_void, request_id: u64, complete: *mut u32,
+        error: *mut c_char, error_len: usize) -> u32;
+}
+
+pub(super) fn write_api() -> Result<&'static WriteApi, NativeCallError> {
+    static API: OnceLock<Result<WriteApi, NativeCallError>> = OnceLock::new();
+    API.get_or_init(|| {
+        api()?;
+        let module = MODULE
+            .get_or_init(|| load(module_path()?))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        WriteApi::resolve(&module.library)
+            .map_err(|e| load_error(format!("missing async WRITE extension: {e}"), false))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+// Optional v3 extension: older modules keep their existing transfer paths.
+bridge_api! { ExportWriteApi,
+    fn afs_hixl_write_export(
+        runtime: *mut c_void,
+        peer: *const c_char,
+        slot_id: u64,
+        generation: u64,
+        window: *const BatchWindow,
+        timeout_ms: u32,
+        dispatch_started: *mut u32,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+}
+
+pub(super) fn export_write_api() -> Result<&'static ExportWriteApi, NativeCallError> {
+    static API: OnceLock<Result<ExportWriteApi, NativeCallError>> = OnceLock::new();
+    API.get_or_init(|| {
+        api()?;
+        let module = MODULE
+            .get_or_init(|| load(module_path()?))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        ExportWriteApi::resolve(&module.library).map_err(|error| {
+            load_error(
+                format!("missing direct export WRITE extension: {error}"),
+                true,
+            )
+        })
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
+#[repr(C)]
+pub(super) struct ExportWrite {
+    pub(super) slot_id: u64,
+    pub(super) generation: u64,
+    pub(super) remote_address: u64,
+    pub(super) length: usize,
+}
+
+// Resolve the new symbol separately so single-slot and legacy paths still work
+// with a module that does not yet provide batched export WRITE.
+bridge_api! { ExportWritesApi,
+    fn afs_hixl_write_exports(
+        runtime: *mut c_void,
+        peer: *const c_char,
+        windows: *const ExportWrite,
+        count: usize,
+        timeout_ms: u32,
+        dispatch_started: *mut u32,
+        error: *mut c_char,
+        error_len: usize,
+    ) -> u32;
+}
+
+pub(super) fn export_writes_api() -> Result<&'static ExportWritesApi, NativeCallError> {
+    static API: OnceLock<Result<ExportWritesApi, NativeCallError>> = OnceLock::new();
+    API.get_or_init(|| {
+        api()?;
+        let module = MODULE
+            .get_or_init(|| load(module_path()?))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        ExportWritesApi::resolve(&module.library).map_err(|error| {
+            load_error(
+                format!("missing batched export WRITE extension: {error}"),
+                true,
+            )
+        })
+    })
+    .as_ref()
+    .map_err(Clone::clone)
+}
+
 struct LoadedModule {
     // Never unload: rejected startup or shutdown can retain native runtimes,
     // and CANN may still run C/C++ exit handlers after the Node stops.
-    _library: Library,
+    library: Library,
     api: Result<Api, NativeCallError>,
+    async_api: OnceLock<Result<AsyncApi, NativeCallError>>,
+}
+
+impl LoadedModule {
+    fn async_api(&self) -> Result<&AsyncApi, NativeCallError> {
+        // Do not inspect the extension until the base ABI has been verified.
+        self.api.as_ref().map_err(Clone::clone)?;
+        self.async_api
+            .get_or_init(|| {
+                AsyncApi::resolve(&self.library).map_err(|error| {
+                    load_error(
+                        format!("missing HIXL async READ ABI v{ABI_VERSION}: {error}"),
+                        false,
+                    )
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
 }
 
 static MODULE: OnceLock<Result<LoadedModule, NativeCallError>> = OnceLock::new();
@@ -162,6 +306,14 @@ pub(super) fn api() -> Result<&'static Api, NativeCallError> {
         .as_ref()
         .and_then(|module| module.api.as_ref())
         .map_err(Clone::clone)
+}
+
+pub(super) fn async_api() -> Result<&'static AsyncApi, NativeCallError> {
+    MODULE
+        .get_or_init(|| load(module_path()?))
+        .as_ref()
+        .map_err(Clone::clone)?
+        .async_api()
 }
 
 fn module_path() -> Result<PathBuf, NativeCallError> {
@@ -212,8 +364,9 @@ fn load(path: PathBuf) -> Result<LoadedModule, NativeCallError> {
     let api = resolve(&library)
         .map_err(|message| load_error(format!("HIXL module {label}: {message}"), false));
     Ok(LoadedModule {
-        _library: library,
+        library,
         api,
+        async_api: OnceLock::new(),
     })
 }
 
@@ -307,6 +460,66 @@ mod tests {
                 .message
                 .contains("libafs_test_hixl_dependency.so")
         );
+    }
+
+    #[test]
+    fn async_read_requires_both_symbols_but_leaves_v3_shutdown_available() {
+        const SYNC_V3: &str = r#"
+#include <stddef.h>
+#include <stdint.h>
+uint32_t afs_hixl_abi_version(void) { return 3; }
+/* Uncalled stubs: this test only invokes the ABI probe and shutdown. */
+void afs_hixl_start(void) {}
+void afs_hixl_connect(void) {}
+void afs_hixl_reserve_export(void) {}
+void afs_hixl_release_export(void) {}
+void afs_hixl_read_sync_batch(void) {}
+void afs_hixl_write_batch(void) {}
+void afs_hixl_release_receives(void) {}
+void afs_hixl_destroy(void) {}
+uint32_t afs_hixl_shutdown(void *runtime, char *error, size_t error_len) { return 0; }
+"#;
+        const SUBMIT: &str = r#"
+struct batch_window;
+uint32_t afs_hixl_submit_read(void *runtime, const char *peer,
+        const struct batch_window *windows, size_t count, uint32_t timeout_ms,
+        uint64_t *request_id, uint32_t *dispatch_started, char *error, size_t error_len) {
+    return 0;
+}
+"#;
+        const POLL: &str = r#"
+uint32_t afs_hixl_poll_read(void *runtime, uint64_t request_id, uint64_t *addresses,
+        size_t count, uint32_t *complete, uint64_t *sdk_transfer_ns,
+        char *error, size_t error_len) {
+    return 0;
+}
+"#;
+        let temp = tempfile::tempdir().unwrap();
+        for (name, submit, poll, missing) in [
+            ("sync", "", "", Some("afs_hixl_submit_read")),
+            ("submit-only", SUBMIT, "", Some("afs_hixl_poll_read")),
+            ("poll-only", "", POLL, Some("afs_hixl_submit_read")),
+            ("async", SUBMIT, POLL, None),
+        ] {
+            let path = temp.path().join(format!("{name}.so"));
+            compile(&path, &format!("{SYNC_V3}{submit}{poll}"), &[]);
+            let module = load(path).unwrap_or_else(|error| panic!("{}", error.message));
+            let api = module.api.as_ref().unwrap();
+            assert!(module.async_api.get().is_none());
+            match missing {
+                Some(symbol) => {
+                    let error = module.async_api().err().unwrap();
+                    assert!(!error.accepted);
+                    assert_eq!(error.status, None);
+                    assert!(error.message.contains(symbol), "{}", error.message);
+                }
+                None => assert!(module.async_api().is_ok()),
+            }
+            // SAFETY: this fixture's shutdown matches the ABI and ignores all arguments.
+            let status =
+                unsafe { (api.afs_hixl_shutdown)(std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            assert_eq!(status, 0);
+        }
     }
 
     fn compile(output: &Path, source: &str, link: &[&std::ffi::OsStr]) {

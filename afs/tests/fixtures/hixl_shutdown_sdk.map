@@ -14,5 +14,7 @@
         _ZN4hixl4Hixl8FinalizeEv;
         _ZN4hixl4Hixl11RegisterMemE*;
         _ZN4hixl4Hixl13DeregisterMemE*;
+        _ZN4hixl4Hixl13TransferAsyncE*;
+        _ZN4hixl4Hixl17GetTransferStatusE*;
     local: *;
 };

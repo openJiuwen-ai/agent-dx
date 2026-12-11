@@ -6,6 +6,7 @@ async fn fetch(fixture: &Fixture, file: &RemoteFile, offset: u64) -> afs_error::
         .clone()
         .fetch(
             FetchRequest {
+                purpose: FetchPurpose::Demand,
                 home: "node-a".to_owned(),
                 client: fixture.client.cloned_client().unwrap(),
                 access: root_access(&grant()),
