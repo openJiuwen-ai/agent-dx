@@ -38,6 +38,7 @@ impl Redis {
         let _ = std::fs::remove_file(&socket);
         self.child = Some(
             Command::new(&self.binary)
+                .env("LC_ALL", "C")
                 .args([
                     "--port",
                     "0",
