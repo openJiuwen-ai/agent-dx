@@ -108,11 +108,6 @@ data: {{ $data | toJson }}
 {{- $secret := required "run.shared_pool.secret is required for Prometheus token authentication" $shared.secret -}}
 {{- $env = append $env (dict "name" "ADX_RUN_PROMETHEUS_TOKEN" "valueFrom" (dict "secretKeyRef" (dict "name" $secret "key" "prometheus-token"))) -}}
 {{- end -}}
-{{- else -}}
-{{- if $shared.service_only_ingress -}}
-{{- if $v.ssh.enabled -}}{{- fail "run.shared_pool.service_only_ingress requires ssh.enabled=false" -}}{{- end -}}
-{{- $env = append $env (dict "name" "ADX_RUN_SERVICE_ONLY" "value" "true") -}}
-{{- end -}}
 {{- end -}}
 {{- $_ := set $c "env" $env -}}
 {{- end -}}

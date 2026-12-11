@@ -137,12 +137,9 @@ impl AgentState {
                     let record = session_record
                         .as_ref()
                         .ok_or_else(|| Error::Corrupt("session missing".into()))?;
-                    if self
-                        .expire_idle_session(&session_key, record, session)
-                        .await?
-                    {
-                        return Err(Error::Conflict("session expired".into()));
-                    }
+                    self.expire_idle_session(&session_key, record, session)
+                        .await?;
+                    // Re-read the pool and Session before admitting against the current alias.
                     continue;
                 }
             }
@@ -360,46 +357,43 @@ impl AgentState {
         }
     }
 
-    async fn expire_idle_session(
-        &self,
-        key: &Key,
-        record: &Record,
-        saved: &Session,
-    ) -> Result<bool> {
+    async fn expire_idle_session(&self, key: &Key, record: &Record, saved: &Session) -> Result<()> {
         if saved.in_flight != 0 {
             return Err(Error::Corrupt("active session has an idle deadline".into()));
         }
         let cutoff = saved
             .idle_deadline_unix_ms
             .ok_or_else(|| Error::Corrupt("missing idle cutoff".into()))?;
-        let mut session = saved.clone();
-        session.phase = SessionPhase::Expired;
-        session.idle_deadline_unix_ms = None;
-        let member_key = mapped_member_key(&session.scope, &session.mapping)?;
-        let member_record = self
-            .store
-            .get(&member_key)
-            .await?
-            .ok_or_else(|| Error::Corrupt("session member missing".into()))?;
-        let mut member: ServiceMember = member_record.decode()?;
-        decrement(&mut member.sessions)?;
-        let active = active_key(&session.scope, &session.mapping)?;
-        let active_record = self.store.get(&active).await?;
-        let Some(active_record) = active_record else {
-            return Ok(false);
+        let member_key = mapped_member_key(&saved.scope, &saved.mapping)?;
+        let member_record = self.store.get(&member_key).await?;
+        let active = active_key(&saved.scope, &saved.mapping)?;
+        let Some(active_record) = self.store.get(&active).await? else {
+            return Ok(());
         };
+        let member_record =
+            member_record.ok_or_else(|| Error::Corrupt("session member missing".into()))?;
+        let mut member: ServiceMember = member_record.decode()?;
+        if let Err(error) = decrement(&mut member.sessions) {
+            // The old Session may be gone and its active key may already belong to a new Session.
+            let unchanged = self
+                .store
+                .get(key)
+                .await?
+                .is_some_and(|current| current.revision == record.revision);
+            return if unchanged { Err(error) } else { Ok(()) };
+        }
         let tx = Transaction::with_deletes(
             vec![
                 check(key, record),
                 check(&member_key, &member_record),
                 check(&active, &active_record),
             ],
-            vec![put(key, &session)?, put(&member_key, &member)?],
-            vec![active],
+            vec![put(&member_key, &member)?],
+            vec![key.clone(), active],
         )?
-        .with_time_bounds(Some(cutoff), None)
-        .retain(key, HISTORY_RETENTION_MS)?;
-        self.store.commit(&tx).await
+        .with_time_bounds(Some(cutoff), None);
+        self.store.commit(&tx).await?;
+        Ok(())
     }
 
     /// Mark affinities for an invalidated execution and retain their original mapping evidence.

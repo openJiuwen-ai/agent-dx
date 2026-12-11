@@ -147,12 +147,14 @@ impl AgentApi {
         let Target::Template { name, template_ref } = &access.target else {
             return Ok(false);
         };
+        if !has_session(&access.backend_uri) {
+            return Ok(false);
+        }
         let context = Arc::new(RequestContext::new(self.request_timeout));
         let alias = match template_ref {
             TemplateRef::Version(version) => {
-                if access.ttl_seconds.is_some()
+                if request.headers().contains_key(SESSION_TTL_HEADER)
                     || (access.binding_id.is_none()
-                        && has_session(&access.backend_uri)
                         && self
                             .managed
                             .template(&context, tenant, name, version)
@@ -176,14 +178,13 @@ impl AgentApi {
             Err(Error::NotFound | Error::Unsupported(_)) => false,
             Err(error) => return Err(error),
         };
-        if !shared || access.binding_id.is_some() {
-            if access.ttl_seconds.is_some() || (shared && has_session(&access.backend_uri)) {
-                return Err(Error::Invalid(
-                    "Session TTL and session access require a service alias without a Binding ID"
-                        .into(),
-                ));
-            }
+        if !shared {
             return Ok(false);
+        }
+        if access.binding_id.is_some() {
+            return Err(Error::Invalid(
+                "shared session access does not accept a Binding ID".into(),
+            ));
         }
         if request
             .headers()
@@ -219,7 +220,7 @@ impl AgentApi {
                 protocol: access.protocol,
                 port: access.port,
             },
-            ttl_seconds: access.ttl_seconds,
+            ttl_seconds: ttl(request.headers())?,
             metadata_digest: Some(AdmissionRequest::metadata_digest(
                 request.method().as_str(),
                 &uri.to_string(),

@@ -25,20 +25,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|_| "invalid Agent configuration")?;
     let activator_token = agent_config.activator_token()?;
     let agent_api = Arc::new(AgentApi::new(agent_config).map_err(local_error)?);
-    let mut extension = AgentExtension::new(agent_api.clone())
+    let extension = AgentExtension::new(agent_api.clone())
         .with_activator_auth(&activator_token)
         .map_err(local_error)?;
-    let service_only = match std::env::var("ADX_RUN_SERVICE_ONLY").as_deref() {
-        Ok("true") => true,
-        Ok("false") | Err(std::env::VarError::NotPresent) => false,
-        _ => return Err("ADX_RUN_SERVICE_ONLY must be true or false".into()),
-    };
-    if service_only {
-        if std::env::var_os("ADX_SSH_CONFIG").is_some() {
-            return Err("shared service listener cannot enable SSH".into());
-        }
-        extension = extension.service_only();
-    }
     let extension = Arc::new(extension);
     let mut service =
         IngressService::bind_with_extension(IngressConfig::from_env()?, control, extension)

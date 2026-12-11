@@ -14,6 +14,8 @@ const EXPRESSION: &str = r#"label_replace({__name__=~"adx_environment_(cpu_usage
 const CPU: &str = "adx_environment_cpu_usage_seconds_total";
 const MEMORY: &str = "adx_environment_memory_usage_bytes";
 const AGE: &str = "adx_environment_stats_age_seconds";
+// Filter stale replica samples before summing counts for the same execution.
+const DIRECT_IN_FLIGHT: &str = r#"label_replace(sum by (environment_id, runtime_id) (data_plane_ingress_environment_in_flight and (time() - timestamp(data_plane_ingress_environment_in_flight) <= 60)), "adx_metric", "direct_in_flight", "environment_id", ".+")"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +61,7 @@ struct Tags {
 
 type RuntimeKey = (String, String);
 type RuntimeSamples = BTreeMap<RuntimeKey, Sample>;
+type DirectConcurrency = BTreeMap<RuntimeKey, u64>;
 type RuntimeHistory = BTreeMap<RuntimeKey, (Option<Sample>, Sample)>;
 
 #[derive(Clone)]
@@ -143,6 +146,16 @@ impl PrometheusSource {
         Ok(values)
     }
 
+    async fn direct_concurrency(&self, now: u64) -> Result<DirectConcurrency> {
+        let time = format!("{}.{:03}", now / 1000, now % 1000);
+        Ok(self
+            .query(DIRECT_IN_FLIGHT, &time)
+            .await?
+            .into_iter()
+            .map(|(key, count)| ((key.environment_id, key.runtime_id), count as u64))
+            .collect())
+    }
+
     pub(super) async fn samples(&self, now: u64) -> Result<RuntimeSamples> {
         let time = format!("{}.{:03}", now / 1000, now % 1000);
         let timestamps = [CPU, MEMORY, AGE].map(|name| {
@@ -197,12 +210,22 @@ impl Activator {
         previous: &mut RuntimeHistory,
     ) -> Result<()> {
         let now = self.state.service_time_ms().await?;
-        let samples = match source {
-            Some(source) => source.samples(now).await.unwrap_or_else(|error| {
-                tracing::warn!(%error, "Service metric batch unavailable");
-                RuntimeSamples::new()
-            }),
-            None => RuntimeSamples::new(),
+        let (samples, direct) = match source {
+            Some(source) => {
+                let (samples, direct) =
+                    tokio::join!(source.samples(now), source.direct_concurrency(now));
+                let samples = samples.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "Service resource metrics unavailable");
+                    RuntimeSamples::new()
+                });
+                let direct = direct
+                    .map_err(|error| {
+                        tracing::warn!(%error, "Service direct request metrics unavailable");
+                    })
+                    .ok();
+                (samples, direct)
+            }
+            None => (RuntimeSamples::new(), None),
         };
         let mut cursor = None;
         loop {
@@ -211,7 +234,7 @@ impl Activator {
             for (key, pool) in page {
                 cursor = Some(key);
                 if let Err(error) = self
-                    .sample_service_alias(&pool, now, &samples, previous)
+                    .sample_service_alias(&pool, now, &samples, direct.as_ref(), previous)
                     .await
                 {
                     tracing::warn!(%error, "Service alias sampling incomplete");
@@ -238,6 +261,7 @@ impl Activator {
         pool: &PoolIntent,
         now: u64,
         samples: &RuntimeSamples,
+        direct: Option<&DirectConcurrency>,
         previous: &RuntimeHistory,
     ) -> Result<()> {
         let period = u64::from(pool.policy.sample_period_seconds) * 1000;
@@ -274,7 +298,7 @@ impl Activator {
         let mut observation = LoadObservation {
             observed_at_ms: now,
             demand: baseline.clone(),
-            complete: true,
+            complete: direct.is_some(),
         };
         for (version, required) in baseline {
             let template = self
@@ -302,6 +326,9 @@ impl Activator {
                     member.environment_id.clone(),
                     member.runtime_id.clone().unwrap_or_default(),
                 );
+                if let Some(direct) = direct.and_then(|counts| counts.get(&identity)) {
+                    concurrency = concurrency.saturating_add(*direct);
+                }
                 let latest = samples.get(&identity).filter(|sample| {
                     fresh(sample, now, period)
                         && pool

@@ -27,7 +27,6 @@ pub struct AgentExtension {
     api: Option<Arc<AgentApi>>,
     activator_auth: Option<ServiceAuth>,
     incarnation: String,
-    service_only: bool,
 }
 
 impl AgentExtension {
@@ -36,7 +35,6 @@ impl AgentExtension {
             api: Some(api),
             activator_auth: None,
             incarnation: uuid::Uuid::new_v4().to_string(),
-            service_only: false,
         }
     }
 
@@ -45,13 +43,7 @@ impl AgentExtension {
             api: None,
             activator_auth: None,
             incarnation: uuid::Uuid::new_v4().to_string(),
-            service_only: false,
         }
-    }
-
-    pub fn service_only(mut self) -> Self {
-        self.service_only = true;
-        self
     }
 
     pub fn with_activator_auth(mut self, token: &str) -> Result<Self, String> {
@@ -130,8 +122,8 @@ impl AgentExtension {
         request: &mut Request<B>,
         ingress_security: IngressSecurity,
     ) -> Result<PrepareOutcome, Response<ProxyBody>> {
-        let Some(access) =
-            AccessRequest::parse(request).map_err(agent_response::session_error_response)?
+        let Some(access) = AccessRequest::parse(request)
+            .map_err(|error| agent_response::error_response(error, None))?
         else {
             return Ok(PrepareOutcome::PassThrough);
         };
@@ -158,22 +150,13 @@ impl AgentExtension {
             "x-adx-admission-id",
             "x-adx-session-revision",
             "x-adx-request-id",
-            adx_agent_core::session::SESSION_TTL_HEADER,
         ] {
             request.headers_mut().remove(name);
         }
         if let Target::Instance(id) = &access.target {
-            if self.service_only {
-                return Err(response_text(
-                    StatusCode::FORBIDDEN,
-                    "listener only serves shared sessions",
-                ));
-            }
-            if access.ttl_seconds.is_some() {
-                return Err(agent_response::session_error_response(
-                    adx_agent_api::Error::Invalid("Session TTL requires a service alias".into()),
-                ));
-            }
+            request
+                .headers_mut()
+                .remove(adx_agent_core::session::SESSION_TTL_HEADER);
             if let Some(api) = &self.api {
                 let context = adx_agent_api::request::RequestContext::new(api.request_timeout);
                 let managed = api
@@ -215,22 +198,19 @@ impl AgentExtension {
                 None,
             ));
         };
-        if api
+        let prepared_session = api
             .prepare_session(request, &tenant, &self.incarnation, &access)
             .await
-            .map_err(agent_response::session_error_response)?
-        {
+            .map_err(agent_response::session_error_response)?;
+        request
+            .headers_mut()
+            .remove(adx_agent_core::session::SESSION_TTL_HEADER);
+        if prepared_session {
             return Ok(PrepareOutcome::ForwardDirect {
                 direct_override: None,
                 retryable: true,
                 response_headers: ResponseHeaderMutations::default(),
             });
-        }
-        if self.service_only {
-            return Err(response_text(
-                StatusCode::FORBIDDEN,
-                "listener only serves shared sessions",
-            ));
         }
         api.prepare_data(request, &tenant, access)
             .await
@@ -252,9 +232,6 @@ impl AgentExtension {
 
 #[async_trait::async_trait]
 impl IngressExtension for AgentExtension {
-    fn permits_native_routes(&self) -> bool {
-        !self.service_only
-    }
     fn ready(&self) -> bool {
         self.api.as_ref().is_none_or(|api| api.ready())
     }
@@ -269,7 +246,7 @@ impl IngressExtension for AgentExtension {
     }
 
     fn matches_route(&self, path: &str) -> bool {
-        path == ROUTE_READINESS_PATH || (!self.service_only && AgentApi::matches(path))
+        path == ROUTE_READINESS_PATH || AgentApi::matches(path)
     }
 
     async fn handle_route(

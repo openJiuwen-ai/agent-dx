@@ -27,7 +27,6 @@ run:
     prometheus_url: ''
     prometheus_allow_plaintext: false
     prometheus_token: false
-    service_only_ingress: false
 
 secrets:
   core: runtime-credentials

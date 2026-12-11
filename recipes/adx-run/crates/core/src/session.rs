@@ -3,7 +3,7 @@ use crate::{activator::ServiceSelector, Protocol, ValidationResult};
 use serde::{Deserialize, Serialize};
 
 pub const SESSION_TTL_HEADER: &str = "x-adx-session-ttl-seconds";
-pub const DEFAULT_SESSION_TTL_SECONDS: u32 = 1800;
+pub const DEFAULT_SESSION_TTL_SECONDS: u32 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,7 +72,6 @@ pub enum SessionPhase {
     Active,
     Closing,
     Closed,
-    Expired,
     RecoveryRequired,
 }
 

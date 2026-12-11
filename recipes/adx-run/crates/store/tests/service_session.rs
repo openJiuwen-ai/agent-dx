@@ -194,7 +194,7 @@ async fn ttl_uses_latest_admission_and_store_time() {
             .unwrap()
             .unwrap()
             .effective_ttl_seconds,
-        1800
+        30
     );
     let four = request("tenant", "prod", "S1", "four", Some(0));
     let Admission::Reserved(fourth) = a.try_admit_service(&four, deadline).await.unwrap() else {
@@ -216,21 +216,172 @@ async fn ttl_uses_latest_admission_and_store_time() {
         a.session(&one.scope).await.unwrap().unwrap().phase,
         SessionPhase::Closed
     );
+}
 
-    let single = request("tenant", "prod", "new-id", "single", Some(1));
-    let Admission::Reserved(receipt) = a.try_admit_service(&single, deadline).await.unwrap() else {
-        panic!("new session")
+#[tokio::test]
+async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
+    let time = Arc::new(AtomicU64::new(1000));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(time.clone())));
+    ready_pool(&state, "tenant", "prod").await;
+    let original = request("tenant", "prod", "S1", "first", Some(1));
+    let deadline = 10_000;
+    let Admission::Reserved(first) = state.try_admit_service(&original, deadline).await.unwrap()
+    else {
+        panic!("first reservation");
     };
-    a.complete_service_request(&single, &receipt.admission_id)
+    state
+        .complete_service_request(&original, &first.admission_id)
         .await
         .unwrap();
-    time.store(33_000, Ordering::SeqCst);
-    let expired = request("tenant", "prod", "new-id", "expired", None);
-    assert!(a.try_admit_service(&expired, deadline).await.is_err());
-    assert_eq!(
-        a.session(&single.scope).await.unwrap().unwrap().phase,
-        SessionPhase::Expired
+
+    time.store(2000, Ordering::SeqCst);
+    let one = request("tenant", "prod", "S1", "second", Some(1));
+    let two = request("tenant", "prod", "S1", "third", Some(1));
+    let (one, two) = tokio::join!(
+        state.try_admit_service(&one, deadline),
+        state.try_admit_service(&two, deadline)
     );
+    let Admission::Reserved(one) = one.unwrap() else {
+        panic!("reservation after idle expiry");
+    };
+    let Admission::Reserved(two) = two.unwrap() else {
+        panic!("parallel reservation after idle expiry");
+    };
+    assert_eq!(one.mapping, two.mapping);
+    assert_ne!(one.mapping.revision, first.mapping.revision);
+
+    assert!(matches!(
+        state.try_admit_service(&original, deadline).await.unwrap(),
+        Admission::Duplicate(receipt) if receipt.admission_id == first.admission_id
+    ));
+    state
+        .complete_service_request(&original, &first.admission_id)
+        .await
+        .unwrap();
+    let session = state.session(&original.scope).await.unwrap().unwrap();
+    assert_eq!(session.mapping, one.mapping);
+    assert_eq!(session.in_flight, 2);
+    let member = state
+        .service_member_by_environment("tenant", &one.mapping.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(member.sessions, 1);
+    assert_eq!(member.running_requests, 2);
+}
+
+struct PauseExpiryMemberRead {
+    inner: Arc<MemoryRepository>,
+    armed: std::sync::atomic::AtomicBool,
+    paused: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Repository for PauseExpiryMemberRead {
+    async fn time_ms(&self) -> adx_agent_store::Result<u64> {
+        self.inner.time_ms().await
+    }
+
+    async fn get(
+        &self,
+        key: &adx_agent_store::Key,
+    ) -> adx_agent_store::Result<Option<adx_agent_store::Record>> {
+        if key.as_str().starts_with("service-member:") && self.armed.swap(false, Ordering::SeqCst) {
+            self.paused.notify_one();
+            self.resume.notified().await;
+        }
+        self.inner.get(key).await
+    }
+
+    async fn commit(&self, tx: &adx_agent_store::Transaction) -> adx_agent_store::Result<bool> {
+        self.inner.commit(tx).await
+    }
+
+    async fn page(
+        &self,
+        index: &adx_agent_store::Index,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> adx_agent_store::Result<Vec<(String, adx_agent_store::Record)>> {
+        self.inner.page(index, cursor, limit).await
+    }
+}
+
+#[tokio::test]
+async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
+    let time = Arc::new(AtomicU64::new(1000));
+    let repository = Arc::new(MemoryRepository::with_clock(time.clone()));
+    let state = AgentState::new(repository.clone());
+    ready_pool(&state, "tenant", "prod").await;
+    let original = request("tenant", "prod", "S1", "first", Some(1));
+    let deadline = 10_000;
+    let Admission::Reserved(receipt) = state.try_admit_service(&original, deadline).await.unwrap()
+    else {
+        panic!("first reservation");
+    };
+    time.store(3000, Ordering::SeqCst);
+    let member = state
+        .service_member_by_environment("tenant", &receipt.mapping.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    state.sweep_service_activity(&member).await.unwrap();
+    assert_eq!(
+        state
+            .session(&original.scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .in_flight,
+        1
+    );
+
+    state
+        .complete_service_request(&original, &receipt.admission_id)
+        .await
+        .unwrap();
+    time.store(3999, Ordering::SeqCst);
+    state.sweep_service_activity(&member).await.unwrap();
+    assert!(state.session(&original.scope).await.unwrap().is_some());
+
+    time.store(4000, Ordering::SeqCst);
+    let paused = Arc::new(PauseExpiryMemberRead {
+        inner: repository,
+        armed: std::sync::atomic::AtomicBool::new(true),
+        paused: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let admission = AgentState::new(paused.clone());
+    let next = request("tenant", "prod", "S1", "second", Some(1));
+    let sweep = async {
+        // Admission has read the old Session. Finish the sweep before it loads the member.
+        paused.paused.notified().await;
+        state.sweep_service_activity(&member).await.unwrap();
+        state.sweep_service_activity(&member).await.unwrap();
+        assert!(state.session(&original.scope).await.unwrap().is_none());
+        let member = state
+            .service_member_by_environment("tenant", &receipt.mapping.environment_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(member.sessions, 0);
+        assert_eq!(member.running_requests, 0);
+        paused.resume.notify_one();
+    };
+    let (next, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(admission.try_admit_service(&next, deadline), sweep)
+    })
+    .await
+    .unwrap();
+    let Admission::Reserved(next) = next.unwrap() else {
+        panic!("reservation after concurrent sweep");
+    };
+    assert_ne!(next.mapping.revision, receipt.mapping.revision);
+    assert!(matches!(
+        state.try_admit_service(&original, deadline).await.unwrap(),
+        Admission::Duplicate(saved) if saved.admission_id == receipt.admission_id
+    ));
 }
 
 #[tokio::test]
@@ -427,7 +578,7 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
                 .unwrap()
                 .unwrap()
                 .effective_ttl_seconds,
-            1800
+            30
         );
     }
 }

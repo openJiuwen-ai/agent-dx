@@ -31,9 +31,8 @@ run:
     prometheus_url: https://prometheus.internal.example
     prometheus_allow_plaintext: false
     prometheus_token: false
-    service_only_ingress: false
 ```
 
-启用租户 API Key 时，Activator 复用现有服务凭据探测路由。配置 `core.unauthenticated_tenant` 时，Chart 生成无凭据探针配置，由 Ingress 按固定租户校验。共享池管理沿用模板发布的租户认证。启用 `prometheus_token` 时，在 `run.shared_pool.secret` 指定包含 `prometheus-token` 的 Secret。Prometheus URL 应使用 Activator 受信的 CA，探针 URL 使用 Core CA 签发且包含所用地址的证书。业务专用入口可设置 `service_only_ingress: true`，管理请求走保留管理路由的私有入口。
+启用租户 API Key 时，Activator 复用现有服务凭据探测路由。配置 `core.unauthenticated_tenant` 时，Chart 生成无凭据探针配置，由 Ingress 按固定租户校验。共享池管理沿用模板发布的租户认证。启用 `prometheus_token` 时，在 `run.shared_pool.secret` 指定包含 `prometheus-token` 的 Secret。Prometheus URL 应使用 Activator 受信的 CA，探针 URL 使用 Core CA 签发且包含所用地址的证书。共享池生命周期操作与模板、别名管理共用 Run Ingress。将处理业务流量的 Ingress 各副本的 `18080/metrics` 加入同一 Prometheus 的抓取目标，可将旧路径的 HTTP/WebSocket 并发计入共享池伸缩。
 
 可信内网的单租户无 TLS 部署使用 HTTP Run Ingress 时，将 `run.shared_pool.route_probe_url` 指向该入口的 HTTP origin，并显式设置 `run.shared_pool.route_probe_allow_plaintext: true`。使用明文 Prometheus 查询端时，将 `run.shared_pool.prometheus_url` 设为 HTTP origin，并显式设置 `run.shared_pool.prometheus_allow_plaintext: true`。两个允许明文的选项默认关闭。完整的无 TLS 部署同时需要把 Core、Run Ingress 和 Relay 按 [network 模式](../../../../docs/deployment/no-tls.md) 配置。

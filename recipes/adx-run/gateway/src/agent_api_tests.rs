@@ -1064,19 +1064,27 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (seen_tx, mut seen) = mpsc::unbounded_channel();
+    let release_http = Arc::new(tokio::sync::Notify::new());
+    let backend_release = release_http.clone();
     let backend_task = tokio::spawn(async move {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let seen_tx = seen_tx.clone();
+            let release_http = backend_release.clone();
             tokio::spawn(async move {
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |mut req: Request<Incoming>| {
                             let seen_tx = seen_tx.clone();
+                            let release_http = release_http.clone();
                             async move {
                                 let uri = req.uri().to_string();
                                 let headers = req.headers().clone();
+                                if uri == "/hold" {
+                                    seen_tx.send((uri.clone(), headers.clone())).unwrap();
+                                    release_http.notified().await;
+                                }
                                 let response = if req.headers().contains_key("upgrade") {
                                     let upgrade = hyper::upgrade::on(&mut req);
                                     tokio::spawn(async move {
@@ -1232,7 +1240,7 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             Some("tenant"),
         ),
         (
-            instance_gateway,
+            instance_gateway.clone(),
             "target=urn:adx:instance:api",
             false,
             Some("tenant"),
@@ -1373,6 +1381,93 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             server.abort();
         }
     }
+    let (mut ws_sender, _, _) = connection(instance_gateway.clone(), IngressSecurity::Tls).await;
+    let mut response = ws_sender
+        .send_request(
+            Request::get(format!(
+                "/agent/ws/socket?target=urn:adx:instance:api&port={port}"
+            ))
+            .header("x-adx-auth", "Bearer tenant")
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let upgraded = hyper::upgrade::on(&mut response).await.unwrap();
+    assert_eq!(seen.recv().await.unwrap().0, "/socket");
+
+    let (mut http_sender, _, _) = connection(instance_gateway.clone(), IngressSecurity::Tls).await;
+    let hold = tokio::spawn(async move {
+        http_sender
+            .send_request(
+                Request::post(format!(
+                    "/agent/http/hold?target=urn:adx:instance:api&port={port}"
+                ))
+                .header("x-adx-auth", "Bearer tenant")
+                .body(Full::new(Bytes::from_static(b"business-body")))
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+    });
+    assert_eq!(seen.recv().await.unwrap().0, "/hold");
+    let health_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let health_address = health_listener.local_addr().unwrap();
+    let (stop_health, health_shutdown) = tokio::sync::watch::channel(false);
+    let health_task = tokio::spawn(instance_gateway.serve_health(health_listener, health_shutdown));
+    let health_stream = tokio::net::TcpStream::connect(health_address)
+        .await
+        .unwrap();
+    let (mut metrics_sender, metrics_connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(health_stream))
+            .await
+            .unwrap();
+    let metrics_task = tokio::spawn(metrics_connection);
+    let metric = "data_plane_ingress_environment_in_flight{environment_id=\"api\",runtime_id=\"runtime-api\"}";
+    let scrape = || {
+        Request::get("/metrics")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let scrape_text = |response: Response<Incoming>| async move {
+        String::from_utf8(response.collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    };
+    let metrics = scrape_text(metrics_sender.send_request(scrape()).await.unwrap()).await;
+    assert!(
+        metrics.lines().any(|line| line == format!("{metric} 2")),
+        "{metrics}"
+    );
+
+    release_http.notify_one();
+    assert_eq!(hold.await.unwrap(), "business-result");
+    let metrics = scrape_text(metrics_sender.send_request(scrape()).await.unwrap()).await;
+    assert!(
+        metrics.lines().any(|line| line == format!("{metric} 1")),
+        "{metrics}"
+    );
+
+    drop(upgraded);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let metrics = scrape_text(metrics_sender.send_request(scrape()).await.unwrap()).await;
+            if !metrics.contains(metric) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop_health.send(true).unwrap();
+    health_task.await.unwrap().unwrap();
+    metrics_task.abort();
     backend_task.abort();
     node_task.abort();
 }
@@ -1956,6 +2051,156 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
         assert_eq!(binding.current.version, "1");
         server.abort();
         client.abort();
+    }
+}
+
+#[tokio::test]
+async fn shared_alias_uses_session_only_when_requested() {
+    use adx_agent_core::{activator::AliasUpdate, session::SessionScope, TemplateDraft};
+
+    let backend = Arc::new(Backend::default());
+    let (gateway, _, _) = fixture_with_backend(backend.clone()).await;
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let draft: TemplateDraft = serde_json::from_value(serde_json::json!({
+        "name":"chat", "image":"app:1", "isolation_runtime":"runc", "shared_service":true,
+        "resources":{"cpu_millis":100,"memory_mib":128},
+        "service":[{"protocol":"http","port":8080},{"protocol":"ws","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    let update: AliasUpdate = serde_json::from_value(serde_json::json!({
+        "config":{"tenant":"tenant","template":"chat","alias":"stable","seed":"seed",
+                  "versions":[{"version":"1","weight":1}]},
+        "operation_id":"enable",
+        "service_pool":{
+            "reserved_replicas":1,"min_replicas":1,"max_replicas":1,
+            "target_cpu_percent":80,"target_memory_percent":80,
+            "target_concurrency":1,"max_concurrency_per_replica":2,
+            "sample_period_seconds":10,"scale_out_window_seconds":20,"scale_in_window_seconds":40,
+            "scale_out_cooldown_seconds":0,"scale_in_cooldown_seconds":0,"drain_alert_seconds":30
+        }
+    }))
+    .unwrap();
+    let alias = state.update_alias(&update).await.unwrap();
+    let mut legacy = update.config.clone();
+    legacy.alias = "legacy".into();
+    state.put_alias(&legacy, None).await.unwrap();
+    let member = state
+        .reserve_service_member(&alias.config, &alias.revision, "1", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let runtime = format!("{}-runtime", member.environment_id);
+    backend.0.lock().unwrap().insert(
+        ("tenant".into(), member.environment_id.clone()),
+        EnvironmentObservation {
+            id: member.environment_id.clone(),
+            tenant: "tenant".into(),
+            phase: EnvironmentPhase::Running,
+            ready: true,
+            runtime_id: Some(runtime.clone()),
+            message: None,
+        },
+    );
+    state
+        .observe_service_member(
+            &member,
+            adx_agent_store::ServiceMemberPhase::Ready,
+            Some(&runtime),
+        )
+        .await
+        .unwrap();
+    let extension = AgentExtension::new(Arc::new(AgentApi {
+        managed: Arc::new(adx_agent_api::managed::ManagedService::new(Arc::new(
+            remote_control(adx_activator::Activator::new(state.clone(), backend)).await,
+        ))),
+        request_timeout: std::time::Duration::from_secs(3),
+    }));
+
+    for (protocol, ttl, session) in [("http", None, "S1"), ("ws", Some("120"), "S2")] {
+        let mut builder = Request::get(format!(
+            "/agent/{protocol}/echo?target=urn:adx:template:chat:stable&sessionId={session}"
+        ))
+        .header("x-adx-auth", "Bearer tenant");
+        if protocol == "ws" {
+            builder = builder
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket");
+        }
+        if let Some(ttl) = ttl {
+            builder = builder.header("x-adx-session-ttl-seconds", ttl);
+        }
+        let mut request = builder.body(()).unwrap();
+        prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
+            .await
+            .unwrap();
+        assert!(request
+            .extensions()
+            .get::<crate::session_access::PreparedSession>()
+            .is_some());
+        let saved = state
+            .session(&SessionScope {
+                tenant: "tenant".into(),
+                template: "chat".into(),
+                alias: "stable".into(),
+                session: session.into(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.mapping.environment_id, member.environment_id);
+        assert_eq!(
+            saved.effective_ttl_seconds,
+            if ttl.is_some() { 120 } else { 30 }
+        );
+    }
+
+    let mut ordinary =
+        Request::get("/agent/http/echo?target=urn:adx:template:chat:legacy&sessionId=business")
+            .header("x-adx-auth", "Bearer tenant")
+            .header("x-adx-session-ttl-seconds", "invalid")
+            .body(())
+            .unwrap();
+    prepare_agent_data(&extension, &gateway, &mut ordinary, IngressSecurity::Tls)
+        .await
+        .unwrap();
+    assert_eq!(ordinary.uri().query(), Some("sessionId=business"));
+    assert!(ordinary
+        .extensions()
+        .get::<crate::agent_access::BindingNotice>()
+        .is_some());
+
+    for (reference, id) in [
+        ("stable", None),
+        ("1", Some(member.binding.binding_id.as_str())),
+    ] {
+        let mut builder = Request::get(format!(
+            "/agent/http/echo?target=urn:adx:template:chat:{reference}"
+        ))
+        .header("x-adx-auth", "Bearer tenant")
+        .header("x-adx-session-ttl-seconds", "invalid")
+        .header("x-adx-session-ttl-seconds", "duplicate");
+        if let Some(id) = id {
+            builder = builder.header("x-adx-binding-id", id);
+        }
+        let mut request = builder.body(()).unwrap();
+        prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
+            .await
+            .unwrap();
+        assert!(!request.headers().contains_key("x-adx-session-ttl-seconds"));
+        assert!(request
+            .extensions()
+            .get::<crate::agent_access::BindingNotice>()
+            .is_some());
+        assert!(request
+            .extensions()
+            .get::<crate::session_access::PreparedSession>()
+            .is_none());
+        assert_eq!(
+            direct_route(&request).unwrap().instance_id == member.environment_id,
+            id.is_some()
+        );
     }
 }
 

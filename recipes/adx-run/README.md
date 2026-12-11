@@ -27,7 +27,7 @@
 2. `adx-activator` 解析实际模板版本和服务端口，为该身份创建或复用绑定，并通过 Environment API 申请运行环境。
 3. 环境就绪后，入口把请求转发给镜像中的业务服务。再次访问时沿用同一模板目标和绑定 ID。
 
-共享服务模板可通过别名启用实例池。HTTP 或 WebSocket 请求通过 `sessionId` 复用已分配的池成员。 [共享别名的 Session 请求](reference.md#共享别名的-session-请求)
+共享服务模板可通过别名启用实例池。带 `sessionId` 的 HTTP 或 WebSocket 请求走池准入，省略时沿用原 AgentBinding 路径。 [共享别名的 Session 请求](reference.md#共享别名的-session-请求)
 
 ## 接入与部署资料
 

@@ -38,10 +38,6 @@ pub enum PrepareOutcome {
 
 #[async_trait::async_trait]
 pub trait IngressExtension: Send + Sync {
-    /// A dedicated application listener can omit core data and management routes.
-    fn permits_native_routes(&self) -> bool {
-        true
-    }
     fn ready(&self) -> bool {
         true
     }

@@ -13,7 +13,6 @@ pub(crate) struct AccessRequest {
     pub protocol: Protocol,
     pub port: Option<u16>,
     pub backend_uri: http::Uri,
-    pub ttl_seconds: Option<u32>,
 }
 #[derive(Debug, Clone)]
 pub(crate) struct BindingNotice {
@@ -135,7 +134,6 @@ impl AccessRequest {
             protocol,
             port,
             backend_uri,
-            ttl_seconds: crate::session_access::ttl(request.headers())?,
         }))
     }
 }

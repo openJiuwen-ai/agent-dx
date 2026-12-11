@@ -173,9 +173,9 @@ CARGO_TARGET_DIR=/path/to/isolated-target recipes/adx-run/build/release.sh
 启动配置见 [共享别名成员就绪](../activator/README.md#共享别名成员就绪)。
 
 - Run Ingress 使用租户身份和运行代次检查只读路由。租户探针通过 `X-ADX-AUTH` 解析租户，Activator 可用已有服务凭据为指定租户探测。固定租户部署可发送无凭据探针，Ingress 始终按配置的租户匹配。默认使用私有 HTTPS 地址，证书名称须匹配地址。可信内网的无 TLS 部署可显式设置 `service_route_probe.allow_plaintext: true`，Helm 对应值为 `run.shared_pool.route_probe_allow_plaintext`。
-- 受信业务入口只暴露共享会话业务路径。专用 Run Ingress 可用 `ADX_RUN_SERVICE_ONLY=true` 禁用原生直连、CONNECT、SSH 和管理路由。运营者使用独立的私有管理入口。通过网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
+- 共享池生命周期操作与模板、别名管理共用 Run Ingress 和租户鉴权。通过可信网关的路由规则限制管理端点的访问，并用网络策略限制原生 Environment API、底层 Gateway 和 Relay 的调用方。
 - 最终用户的 Session 访问授权由受信业务入口处理，Harness 按会话隔离请求上下文、工作区与业务凭据。转发可以携带 Harness 所需的业务 Authorization。
-- 可在 Activator 配置 `service_metrics.url` 指向私有 HTTPS Prometheus 查询端。必要时设置 `ca_file` 和 `token_env`。可信内网的 HTTP 查询端必须同时设置 `allow_plaintext: true`；Helm 对应值为 `run.shared_pool.prometheus_allow_plaintext`，默认关闭。adxlet 抓取端需要提供 `/metrics/environments` 和三个 Environment 明细指标。缺少新鲜 CPU 或内存证据时，完整的缩容窗口无法形成。
+- 可在 Activator 配置 `service_metrics.url` 指向私有 HTTPS Prometheus 查询端。必要时设置 `ca_file` 和 `token_env`。可信内网的 HTTP 查询端必须同时设置 `allow_plaintext: true`；Helm 对应值为 `run.shared_pool.prometheus_allow_plaintext`，默认关闭。Prometheus 抓取 adxlet 的 `/metrics/environments` 以获取 CPU 和内存样本，并逐副本抓取承载业务请求的 Ingress 健康端口（Helm 默认 `18080`）的 `/metrics`，以汇总同一池成员在不同入口副本上的旧路径 HTTP/WebSocket 并发。缺少新鲜 CPU 或内存证据时，完整的缩容窗口无法形成。
 
 ### Redis 连续性中断与回退
 

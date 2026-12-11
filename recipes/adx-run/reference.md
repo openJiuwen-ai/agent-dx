@@ -26,7 +26,9 @@ HTTP 和 WebSocket 入口与 Agent v2 管理端点共用监听地址和租户鉴
 
 ### 共享别名的 Session 请求
 
-请求使用 `urn:adx:template:<模板>:<别名>` 和一个 `sessionId`。同一租户、模板、别名和 Session ID 的请求使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 1800，0 允许本次请求并把会话置于关闭中。每次成功准入更新有效 TTL，最后一项活动确认结束后再启动空闲计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
+HTTP 或 WebSocket 请求访问已开启共享池的别名并携带一个 `sessionId` 时，走共享池准入。同一租户、模板、别名和 Session ID 在会话有效期内使用原成员和运行代次。请求头 `X-ADX-Session-TTL-Seconds` 接受无符号 32 位十进制秒数。省略取 30 秒，0 允许本次请求并把会话置于关闭中。每次成功准入更新有效 TTL，最后一项活动确认结束后再启动空闲计时。等待、拒绝和重复请求保留已有 TTL 和亲和。
+
+空闲 TTL 到期后，Activator 删除会话映射和活跃索引，并扣减原成员的会话数。使用同一 Session ID 和新请求 ID 的后续请求按当前别名重新准入。映射清理后，Session 查询返回 404，已结算的请求收据继续保留 24 小时。
 
 ```http
 POST /agent/http/chat?target=urn:adx:template:chat:prod&sessionId=S1
@@ -39,9 +41,13 @@ X-ADX-Session-TTL-Seconds: 0
 Upgrade: websocket
 ```
 
-WebSocket 客户端还需生成标准握手头。共享别名的 Session 调用禁止启动参数和显式 Binding Header。共享固定版本的 Session 调用返回 400。受管成员的 Binding 管理、实例 URN 和 SSH 由成员归属检查保护。
+WebSocket 客户端还需生成标准握手头。共享池 Session 调用禁止启动参数和显式 Binding Header。
 
-已绑定成员满载，或新 Session 所选版本的合格成员均满载时，Activator 等待原子准入。每次首次满载按别名覆盖、实际模板版本发布值、2000 毫秒的顺序确定窗口，并受请求总期限限制。别名覆盖和模板值均为正整数毫秒。继续满载至窗口结束且确认本次未准入时返回 HTTP 429，错误 `code=RESOURCE_EXHAUSTED`、`reason=admission_wait_timeout`、`retry=after_backoff`、`outcome=not_started`。未就绪返回 503，关闭、过期和重用请求 ID 等冲突返回 409。结果未知时以 `OUTCOME_UNKNOWN` 和原请求 ID 核对收据。
+没有 `sessionId` 时按原 AgentBinding 路径访问，入口忽略并移除 TTL Header。没有 `X-ADX-Binding-ID` 时创建独立绑定，使用别名权重选择模板版本。显式 Binding ID 在请求的模板引用下解析。引用固定版本并指定该版本的池成员 Binding ID 时，按该 Binding 的 Environment 转发。访问未开池的别名时，业务查询参数 `sessionId` 原样透传。共享固定版本的 Session 调用返回 400。池成员的 Binding 管理、实例 URN 和 SSH 继续检查成员归属。
+
+旧路径上的普通业务 HTTP 请求和 WebSocket 连接按 Environment 和 Runtime 上报 `data_plane_ingress_environment_in_flight`。共享池自动伸缩将匹配池成员的该计数加到 Session 准入的在途数。旧路径使用原有访问和并发规则。池管理接口的 `in_flight` 字段和排空条件以 Session 收据为准。
+
+已绑定成员满载，或新 Session 所选版本的合格成员均满载时，Activator 等待原子准入。每次首次满载按别名覆盖、实际模板版本发布值、2000 毫秒的顺序确定窗口，并受请求总期限限制。别名覆盖和模板值均为正整数毫秒。继续满载至窗口结束且确认本次未准入时返回 HTTP 429，错误 `code=RESOURCE_EXHAUSTED`、`reason=admission_wait_timeout`、`retry=after_backoff`、`outcome=not_started`。未就绪返回 503，已关闭会话和重用请求 ID 等冲突返回 409。结果未知时以 `OUTCOME_UNKNOWN` 和原请求 ID 核对收据。
 
 客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。Session 没有其他在途请求时，开始空闲 TTL 计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
@@ -97,7 +103,7 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 
 ### 共享池管理
 
-共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池查询、成员分页和变更沿用模板发布的租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询和操作该租户的池与会话。
+共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池查询、成员分页和生命周期操作与模板、别名管理共用 Run Ingress 和租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询和操作该租户的池与会话。
 
 | 操作 | 路径和参数 |
 | --- | --- |

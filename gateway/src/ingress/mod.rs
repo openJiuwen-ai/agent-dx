@@ -5,6 +5,7 @@ pub mod coordinator_routes;
 pub mod e2b_route;
 mod e2b_signing;
 pub mod environment_files;
+mod environment_requests;
 pub mod extension;
 mod forward_observer;
 mod http10_websocket;

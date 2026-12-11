@@ -874,7 +874,7 @@ impl Activator {
             }
             attempt
         };
-        self.require_independent_binding(scope).await?;
+        let member = self.state.service_member_by_binding(scope).await?;
         let existing = if request.reuse_subject_binding {
             self.state.subject_binding(scope).await?
         } else {
@@ -959,7 +959,7 @@ impl Activator {
                 execution,
                 &volumes,
                 deadline_unix_ms,
-                None,
+                member.as_ref(),
             )
             .await;
         // Compensate a late activation using its saved identity. Never delete
