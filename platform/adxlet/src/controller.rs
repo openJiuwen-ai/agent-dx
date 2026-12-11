@@ -866,7 +866,11 @@ impl Controller {
                     }
                 }
                 self.authority_fenced = result.is_err();
-                self.recovery_pending = recovering && result.is_err();
+                // Retry suspended Running bindings and preserve takeover recovery.
+                // A live Pending claim must remain available to its first Create.
+                self.recovery_pending = (recovering
+                    && (result.is_err() || matches!(&result, Ok(AuthorityResult::Stale))))
+                    || (self.record.state == EnvironmentState::Running && result.is_err());
                 self.publish_view();
                 let _ = ack.send(result);
                 return;
