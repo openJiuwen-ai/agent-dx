@@ -59,6 +59,14 @@ impl ServiceMember {
     pub fn old_runtime_stopped(&self) -> bool {
         self.runtime_teardown_confirmed || self.old_runtime_terminated
     }
+
+    /// A missing Environment observation can leave a failed runtime projected as Unknown.
+    pub fn failed_runtime_stopped(&self) -> bool {
+        matches!(
+            self.phase,
+            ServiceMemberPhase::Failed | ServiceMemberPhase::Unknown
+        ) && self.old_runtime_stopped()
+    }
 }
 
 /// Keeps the cleanup identity after another Activator has removed a pool member.
@@ -399,7 +407,7 @@ impl AgentState {
         Err(Error::Conflict("service member creation contention".into()))
     }
 
-    /// Drain excess members or restore draining members within the latest version allocations.
+    /// Drain excess or definitively failed members, or restore routable draining members.
     pub async fn set_service_member_draining(
         &self,
         saved: &ServiceMember,
@@ -432,7 +440,7 @@ impl AgentState {
                 .checked_sub(*count)
                 .ok_or_else(|| Error::Corrupt("service drain count exceeds allocation".into()))?;
             if drain {
-                if serving <= target {
+                if serving <= target && !member.failed_runtime_stopped() {
                     return Ok(());
                 }
                 member.phase = ServiceMemberPhase::Draining;

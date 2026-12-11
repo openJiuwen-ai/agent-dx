@@ -68,12 +68,17 @@ impl Activator {
         routes: &dyn RouteReadiness,
     ) -> Result<()> {
         let mut members = self.observed_members(pool).await?;
+        let drain_order = |member: &ServiceMember| {
+            (
+                !member.failed_runtime_stopped(),
+                member.sessions,
+                member.running_requests,
+            )
+        };
         members.sort_by(|a, b| {
-            (a.sessions, a.running_requests, &a.binding.binding_id).cmp(&(
-                b.sessions,
-                b.running_requests,
-                &b.binding.binding_id,
-            ))
+            drain_order(a)
+                .cmp(&drain_order(b))
+                .then_with(|| a.binding.binding_id.cmp(&b.binding.binding_id))
         });
         for member in &members {
             let version = member.binding.template_ref.name();
@@ -84,9 +89,10 @@ impl Activator {
                 .copied()
                 .unwrap_or(0)
                 .saturating_sub(pool.draining_by_version.get(version).copied().unwrap_or(0));
-            if active != target {
+            let replace_failed = member.failed_runtime_stopped();
+            if replace_failed || active != target {
                 self.state
-                    .set_service_member_draining(member, active > target)
+                    .set_service_member_draining(member, replace_failed || active > target)
                     .await?;
             }
         }

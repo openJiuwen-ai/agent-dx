@@ -116,7 +116,9 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 | 查看会话和收据 | `GET /sessions/{sessionId}` 或 `GET /sessions/{sessionId}/requests/{requestId}` |
 | 关闭、恢复或重建 | `POST /sessions/{sessionId}/close`、`/recover` 或 `/rebuild`，提交 `expected_revision`（会话映射修订）和操作 ID。重建另传 `accept_context_loss: true`。 |
 
-切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。物理容量须在成员删除获 Platform 确认后才释放。管理响应提供成员状态和占用，便于定位仍在排空的成员。
+切版后，新 Session 按最新正权重选择版本。已有 Session 继续访问原运行代次。超出目标的成员按会话数和在途数排空，已就绪的排空成员仍接纳其存量 Session。
+
+Platform 确认原 Runtime 已拆除后，故障成员自动进入排空，即使池目标副本数没有变化。控制器结算原 Runtime 的在途收据，等待旧 Session 空闲到期或由运维处理。确认 Environment 删除后，释放旧成员的物理名额，并按当前版本目标补建。仅有路由超时或尚未确认拆除时，保留原成员的名额。管理响应提供成员状态和占用，便于定位仍在排空的成员。
 
 ## SSH 交互终端
 

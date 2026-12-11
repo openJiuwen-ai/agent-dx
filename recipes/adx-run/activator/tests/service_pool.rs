@@ -767,6 +767,99 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
 }
 
 #[tokio::test]
+async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let platform = Arc::new(Platform::default());
+    let service = Activator::new(state.clone(), platform.clone());
+    let routes = Routes::default();
+    let draft: TemplateDraft = serde_json::from_value(json!({
+        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "shared_service":true, "service":[{"protocol":"http","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    state.publish("tenant", &draft).await.unwrap();
+    let mut update = alias("prod", 1);
+    update.service_pool.as_mut().unwrap().max_replicas = 1;
+    service.update_alias(&update).await.unwrap();
+    service.reconcile_service_pools(&routes).await.unwrap();
+
+    let members = || state.service_members(&update.config, None, 10);
+    let old = members().await.unwrap().remove(0).1;
+    let runtime = format!("runtime-{}", old.environment_id);
+    platform
+        .records
+        .lock()
+        .unwrap()
+        .get_mut(&old.environment_id)
+        .unwrap()
+        .ready = true;
+    routes
+        .0
+        .lock()
+        .unwrap()
+        .insert(old.environment_id.clone(), runtime.clone());
+    for _ in 0..2 {
+        service.reconcile_service_pools(&routes).await.unwrap();
+    }
+    assert_eq!(
+        members().await.unwrap()[0].1.phase,
+        ServiceMemberPhase::Ready
+    );
+
+    let mut stopped = platform
+        .records
+        .lock()
+        .unwrap()
+        .get(&old.environment_id)
+        .unwrap()
+        .clone();
+    stopped.phase = EnvironmentPhase::Failed;
+    platform
+        .records
+        .lock()
+        .unwrap()
+        .insert(old.environment_id.clone(), stopped.clone());
+    for _ in 0..2 {
+        service.reconcile_service_pools(&routes).await.unwrap();
+    }
+    let failed = members().await.unwrap().remove(0).1;
+    assert_eq!(failed.phase, ServiceMemberPhase::Failed);
+    assert!(!failed.old_runtime_stopped());
+    assert!(platform.deletions.lock().unwrap().is_empty());
+
+    platform.records.lock().unwrap().remove(&old.environment_id);
+    stopped.phase = EnvironmentPhase::Deleted;
+    platform
+        .deleted
+        .lock()
+        .unwrap()
+        .insert(old.environment_id.clone(), stopped);
+    for _ in 0..4 {
+        service.reconcile_service_pools(&routes).await.unwrap();
+    }
+    let current = members().await.unwrap();
+    assert_eq!(current.len(), 1);
+    assert_ne!(current[0].1.environment_id, old.environment_id);
+    assert!(state
+        .service_member_by_environment("tenant", &old.environment_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(state.binding(&old.binding).await.unwrap().is_none());
+    let pool = state
+        .service_pool("tenant", "chat", "prod")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pool.target_by_version, pool.allocated_by_version);
+    assert_eq!(pool.physical_members(), 1);
+    assert_eq!(pool.draining_by_version.values().sum::<u32>(), 0);
+    assert_eq!(*platform.deletions.lock().unwrap(), [old.environment_id]);
+}
+
+#[tokio::test]
 async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_deletion() {
     use adx_agent_core::{
         activator::ServiceSelector,
