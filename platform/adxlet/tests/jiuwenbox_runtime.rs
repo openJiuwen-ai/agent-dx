@@ -2315,3 +2315,45 @@ async fn native_orphan_startup_cleanup_failure_allows_admission_and_eventual_rec
         assert!(node.accepting_allocations());
     }
 }
+
+#[tokio::test]
+async fn native_orphan_pending_cleanup_finishes_after_delete_installs_a_local_fence() {
+    for already_absent in [false, true] {
+        let fixture = Fixture::new();
+        let driver = fixture.driver().await;
+        let node = authority::manager(Arc::new(driver.clone()));
+        let mut authority = authority::Fixture::new().await;
+        authority.cycle(&node).await.unwrap();
+        let id = driver.sandbox_id("tenant-agent-1").await.unwrap();
+        inject_native_orphan(&fixture, "conch", &id);
+        *fixture.backend.reject_delete_id.lock().unwrap() = Some(id.clone());
+        let _ = authority.cycle(&node).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fixture
+                .backend
+                .count("DELETE", &format!("/api/v1/sandboxes/{id}"))
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        driver.remove("tenant-agent-1").await.unwrap();
+        if already_absent {
+            fixture.backend.refs.lock().unwrap().remove(&id);
+            fixture.native.physical.lock().unwrap().remove(&id);
+        }
+        *fixture.backend.reject_delete_id.lock().unwrap() = None;
+        for _ in 0..4 {
+            let _ = authority.cycle(&node).await;
+        }
+        assert!(fixture.backend.refs.lock().unwrap().is_empty());
+        assert!(fixture.native.physical.lock().unwrap().is_empty());
+        assert!(
+            driver.inventory().await.unwrap().is_empty(),
+            "confirmed cleanup must retire the pending physical ID"
+        );
+        assert!(node.accepting_allocations());
+    }
+}

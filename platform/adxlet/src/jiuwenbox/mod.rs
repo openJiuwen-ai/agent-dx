@@ -1349,38 +1349,36 @@ impl RuntimeDriver for Jiuwenbox {
                 .orphan_cursor
                 .lock()
                 .map_err(|_| unavailable("native orphan cursor unavailable"))? = Some(id.clone());
-            let result = if let Some(record) = owner {
-                self.remove(&record.runtime_id).await
-            } else {
-                let gate = self.gate(&format!("native-backend:{id}"));
-                let Ok(lock) = gate.try_lock_owned() else {
-                    continue;
-                };
-                // A create may have installed its ownership after inventory was
-                // captured. Only the per-backend gate and this fresh lookup can
-                // prove that deletion is still eligible.
-                if let Some(record) = self.state.sandbox_owner(&id).await? {
-                    drop(lock);
-                    if !record.environment_id.is_empty() {
-                        continue;
-                    }
-                    self.remove(&record.runtime_id).await
-                } else {
-                    self.state
-                        .begin_native_cleanup(id.clone(), backend.clone())
-                        .await;
-                    let driver = self.clone();
-                    let cleanup_id = id.clone();
-                    tokio::spawn(async move {
-                        let _lock = lock;
-                        driver.cleanup_backend(&cleanup_id, &backend).await?;
-                        driver.state.complete_native_cleanup(&cleanup_id).await;
-                        Ok(())
-                    })
-                    .await
-                    .map_err(unavailable)?
-                }
+            let gate = self.gate(&format!("native-backend:{id}"));
+            let Ok(lock) = gate.try_lock_owned() else {
+                continue;
             };
+            // A create may have installed ownership after inventory was captured.
+            // Empty delete-before-create records still need physical cleanup and
+            // pending-ID confirmation through this same backend gate.
+            let owner = self.state.sandbox_owner(&id).await?;
+            if owner.as_ref().is_some_and(|r| !r.environment_id.is_empty()) {
+                continue;
+            }
+            self.state
+                .begin_native_cleanup(id.clone(), backend.clone())
+                .await;
+            let driver = self.clone();
+            let cleanup_id = id.clone();
+            let result = tokio::spawn(async move {
+                let _lock = lock;
+                driver.cleanup_backend(&cleanup_id, &backend).await?;
+                if let Some(record) = owner {
+                    driver
+                        .state
+                        .update(&record.runtime_id, |r| r.phase = Phase::Deleted)
+                        .await?;
+                }
+                driver.state.complete_native_cleanup(&cleanup_id).await;
+                Ok(())
+            })
+            .await
+            .map_err(unavailable)?;
             if let Err(error) = result {
                 adx_observability::warn!(sandbox_id=%id, %error, "native orphan cleanup pending");
                 failure = Some(error);

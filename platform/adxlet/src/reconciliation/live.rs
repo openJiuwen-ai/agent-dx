@@ -401,8 +401,18 @@ impl Adxlet {
         drop(state);
         let outcome = self
             .compare_catalog(basis, catalog, Some(selected), audit_ids, wait)
-            .await?;
+            .await;
         let mut state = self.live_reconciliation.lock().await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                state.retry = true;
+                for id in retry_ids {
+                    state.pending.insert(id);
+                }
+                return Err(error);
+            }
+        };
         state.retry = false;
         let during_work = std::mem::take(
             &mut *self

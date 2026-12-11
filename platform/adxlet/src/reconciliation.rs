@@ -129,8 +129,9 @@ impl Adxlet {
     pub async fn reconcile(&self, records: Vec<EnvironmentRecord>) -> Result<()> {
         self.reconcile_catalog(records, vec![]).await
     }
-    /// The complete source-node snapshot catalog is required even when there are
-    /// no remaining Environments. Deleting snapshots retain ownership until GC commits.
+    /// The complete Coordinator snapshot view is required even when there are no
+    /// remaining Environments. Snapshot source identity records provenance; shared
+    /// retention includes other nodes. Deleting snapshots stay retained until GC commits.
     pub async fn reconcile_catalog(
         &self,
         records: Vec<EnvironmentRecord>,
@@ -405,6 +406,9 @@ impl Adxlet {
         self.services.routes.finish_reconcile().await?;
         self.authority_initialized
             .store(true, std::sync::atomic::Ordering::Release);
+        // Complete authority/inventory, owned reservations and Relay seeding
+        // have succeeded. Unknown executions keep their cleanup retries; new
+        // allocations follow configured resource and oversubscription policies.
         self.authority_reconciling
             .store(false, std::sync::atomic::Ordering::Release);
         // Phase-one trust is complete independently of result publication.

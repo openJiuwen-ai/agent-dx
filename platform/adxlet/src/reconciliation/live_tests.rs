@@ -507,6 +507,22 @@ async fn repeated_authority_retries_do_not_postpone_the_independent_audit() {
 #[tokio::test]
 async fn an_unknown_runtime_event_requests_inventory_without_authorizing_deletion() {
     let (n, h) = node();
+    n.compare_live(
+        basis(true, vec![]),
+        incoming(&[], 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    n.live_reconciliation.lock().await.next_audit = Some(Instant::now() + Duration::from_secs(60));
+    assert!(!n.live_basis(Duration::from_secs(1)).await.full);
+    h.actual.lock().unwrap().push(crate::RuntimeObservation {
+        environment_id: "unknown".into(),
+        runtime_id: "unknown-1".into(),
+        tenant_id: "t".into(),
+        generation: 1,
+        running: true,
+    });
     n.observe_runtime_event(&adx_core::runtime::RuntimeIdentity {
         environment_id: "unknown".into(),
         runtime_id: "unknown-1".into(),
@@ -514,8 +530,20 @@ async fn an_unknown_runtime_event_requests_inventory_without_authorizing_deletio
     })
     .await
     .unwrap();
-    assert!(n.live_basis(Duration::from_secs(1)).await.full);
+    let sample = n.live_basis(Duration::from_secs(1)).await;
+    assert!(sample.full);
+    assert_eq!(sample.inventory.as_ref().unwrap().len(), 1);
     assert_eq!(h.removed.load(Ordering::Relaxed), 0);
+    assert_eq!(h.actual.lock().unwrap().len(), 1);
+    n.compare_live(
+        sample,
+        incoming(&[], 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(h.actual.lock().unwrap().is_empty());
+    assert_eq!(h.removed.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -642,4 +670,111 @@ async fn one_adoption_conflict_keeps_peer_admission_and_retries_the_object() {
     assert_eq!(state.received, state.applied);
     assert!(n.accepting_allocations());
     assert_eq!(n.used().cpu_millis, 2);
+}
+
+#[tokio::test]
+async fn audit_reservation_failure_rolls_back_scalar_and_preserves_device_ownership() {
+    use adx_core::scheduling::{DeviceAllocation, DeviceKind, DeviceRequest};
+    let (n, _) = node();
+    let mut owned = record(0, true);
+    let device = DeviceAllocation {
+        id: 0,
+        kind: DeviceKind::Gpu,
+        model: "test-gpu".into(),
+    };
+    owned.spec.scheduling.devices = vec![DeviceRequest {
+        kind: DeviceKind::Gpu,
+        model: Some("test-gpu".into()),
+        count: 1,
+    }];
+    owned.assignment.devices = vec![device.clone()];
+    n.reconcile(vec![owned.clone()]).await.unwrap();
+    let handle = n
+        .environment(owned.spec.clone(), owned.assignment.clone())
+        .unwrap();
+    {
+        let mut admission = n.services.admission.lock().unwrap();
+        admission.ledger.release(&owned.runtime.id).unwrap();
+        admission.devices.release(&owned.runtime.id).unwrap();
+        admission
+            .devices
+            .restore("another-owner", std::slice::from_ref(&device))
+            .unwrap();
+    }
+    assert!(handle.tick().await.is_err());
+    {
+        let admission = n.services.admission.lock().unwrap();
+        assert!(
+            !admission.ledger.contains(&owned.runtime.id),
+            "failed device restoration must not leave a scalar reservation"
+        );
+        assert_eq!(admission.ledger.used(), Resources::default());
+        assert_eq!(
+            admission.devices.allocated().cloned().collect::<Vec<_>>(),
+            vec![device.clone()]
+        );
+    }
+    n.services
+        .admission
+        .lock()
+        .unwrap()
+        .devices
+        .release("another-owner")
+        .unwrap();
+    for _ in 0..20 {
+        handle.tick().await.unwrap();
+        assert_eq!(n.used(), owned.spec.resources);
+    }
+    // Device-only loss must be repaired even when the scalar reservation exists.
+    n.services
+        .admission
+        .lock()
+        .unwrap()
+        .devices
+        .release(&owned.runtime.id)
+        .unwrap();
+    handle.tick().await.unwrap();
+    assert_eq!(
+        n.services
+            .admission
+            .lock()
+            .unwrap()
+            .devices
+            .allocated()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![device]
+    );
+}
+
+#[tokio::test]
+async fn failed_live_comparison_retries_selected_ids_without_a_new_version() {
+    let (n, _) = node();
+    let mut records = vec![record(0, false)];
+    for _ in 0..3 {
+        compare(&n, &records, 1).await;
+    }
+    records.push(record(1, false));
+    n.draining.store(true, Ordering::Release);
+    assert!(n
+        .compare_live(
+            basis(false, vec![]),
+            incoming(&records, 2, "refs-1"),
+            Duration::from_millis(10)
+        )
+        .await
+        .is_err());
+    n.draining.store(false, Ordering::Release);
+    for _ in 0..3 {
+        compare(&n, &records, 2).await;
+    }
+    assert!(
+        n.environments
+            .lock()
+            .unwrap()
+            .contains_key(&records[1].spec.id),
+        "failed application must retain the selected object for immediate retry"
+    );
+    let state = n.live_reconciliation.lock().await;
+    assert_eq!(state.received, state.applied);
 }

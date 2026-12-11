@@ -362,3 +362,65 @@ audit intervals/batches. The same-ID guard prevents a late delete from removing 
 new execution; it does not serialize different backend IDs. Queue saturation keeps
 retry state and accepts replacements without denying ordinary Environment admission.
 Read errors preserve trusted live state; incomplete data never becomes empty authority.
+
+## CI follow-up and automated review
+
+The first GitCode !446 unified report was labelled for `8fe4e467` but all five
+component receipts identified `c689cfea`. Execd and Gateway exited zero; the
+Platform, AFS and source-gate jobs ended with signal-style exit 143. The report
+therefore rejected all five receipts with a commit mismatch. It is not validation
+of the later head and must not be treated as a test pass for it. The original
+report and complete component logs are retained in `ci-failure/`.
+
+Automated review also exposed three reproducible defects:
+
+- A device reservation conflict after restoring a missing scalar reservation
+  left a half update. The monitor now rolls back only the scalar entry inserted
+  by that tick under the same admission lock. Device restore validates before
+  mutation. Healthy ticks retain the existing idempotent lookup/check behavior;
+  they do not clone the full node ledgers. A regression verifies rollback,
+  another owner's device preservation, twenty stable ticks and device-only repair.
+- A direct error from live comparison lost the selected pending IDs. The error
+  path now reinserts them and retains the full-refresh request before propagating
+  the error. A regression verifies successful retry of the same directory version.
+- A delete-before-create record could divert a native orphan into a cleanup path
+  that left its pending physical ID behind. Empty-owner records now use the same
+  backend-ID gate, physical cleanup and absence confirmation as unidentified IDs,
+  then complete the pending entry. The regression covers both still-present and
+  already-absent backend instances.
+
+These contracts failed before the corrections: 37 of 39 reconciliation unit tests
+passed with two failures, and the native contract failed once (`ci-red/lib.log`,
+`ci-red/native.log`, exit 101). After correction, 39 unit tests and the focused
+native/node/reconciliation/sandboxd targets passed: 54 + 34 + 81 + 58 tests,
+plus the one work-measurement case, with the same reference-recovery baseline
+exclusion (`ci-green/lib.log`, `ci-green/integration.log`, exit 0).
+
+The unknown-runtime notification regression now warms the completed view first,
+asserts that inventory would be skipped, injects an actual unowned execution, and
+verifies that the notification changes the request to a full sample without
+deleting anything before fresh authority. The work measurement uses a bounded
+five-second observation window around the one-second audit policy and still
+reports actual elapsed detection time. In the focused run it measured 914ms
+detection and a 66.335ms maximum heartbeat gap at a 10ms configured interval;
+these remain host-dependent short samples, not a heartbeat SLO.
+
+Snapshot source identity remains provenance. The direct reconciliation API doc
+now describes the Coordinator snapshot view and cross-node shared retention.
+Snapshot publication identity validation and source-owned deletion checks remain
+separate from consumer retention. The phase-one comment also states explicitly
+that complete authority/inventory, owned reservations and Relay seeding precede
+normal admission; orphan cleanup retries independently under the configured
+resource and oversubscription policies.
+
+| Final local follow-up check | Result | Exit | Log |
+| --- | --- | ---: | --- |
+| Full adxlet package with the same baseline exclusions | 719 passed, 1 ignored, 2 filtered | 0 | `ci-final/adxlet.log` |
+| Independent work measurement | 1 passed; 992ms lost-orphan detection, 17.814ms maximum heartbeat gap | 0 | `ci-final/work.log` |
+| Format and default Rust gate | Passed | 0 | `ci-final/fmt.log`, `ci-final/rust-check.log` |
+
+The independent final measurement retains the same 128-member, 20-round workload
+and records zero converted/compared/enqueued entries and inventory calls during
+the unchanged period. Its audit policy is one second and heartbeat configuration
+is 10ms. Both the focused and independent samples are retained; no production
+latency bound is inferred from either sample.

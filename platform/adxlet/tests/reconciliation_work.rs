@@ -79,14 +79,19 @@ async fn measure_steady_work_and_lost_orphan_notification() {
         running: true,
     });
     let started = Instant::now();
-    // Baseline polls every report interval; the optimized implementation has a separate audit.
-    for _ in 0..100 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        fixture.cycle(&node).await.unwrap();
-        if runtime.0.lock().unwrap().is_empty() {
-            break;
+    // Leave a bounded scheduling margin beyond the one-second audit interval.
+    // The measured detection time below still reports the actual elapsed time.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            fixture.cycle(&node).await.unwrap();
+            if runtime.0.lock().unwrap().is_empty() {
+                break;
+            }
         }
-    }
+    })
+    .await
+    .expect("lost orphan notification was not recovered within the test budget");
     assert!(runtime.0.lock().unwrap().is_empty());
     eprintln!(
         "lost_orphan detected={} elapsed_ms={}",
