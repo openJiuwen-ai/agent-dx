@@ -389,11 +389,21 @@ fn fast_open_fixed_eof_and_attributes_survive_new_shorter_open() {
     assert_eq!(fs.getattr(&context(), inode, Some(old)).unwrap().size, 13);
     assert_eq!(fs.getattr(&context(), inode, Some(new)).unwrap().size, 3);
     assert_eq!(
-        fs.read_reply(&context(), old, 3, 32).unwrap().as_ref(),
+        fs.read_reply(&context(), old, ReadRequest::new(3, 32))
+            .unwrap()
+            .as_ref(),
         b"-open-data"
     );
-    assert!(fs.read_reply(&context(), new, 3, 32).unwrap().is_empty());
-    assert!(fs.read_reply(&context(), old, 13, 32).unwrap().is_empty());
+    assert!(
+        fs.read_reply(&context(), new, ReadRequest::new(3, 32))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fs.read_reply(&context(), old, ReadRequest::new(13, 32))
+            .unwrap()
+            .is_empty()
+    );
     fs.release(&context(), old).unwrap();
     fs.release(&context(), new).unwrap();
 }

@@ -4,6 +4,8 @@
 
 ## 快速开始
 
+以下步骤使用无 TLS、单租户模式。需要多租户鉴权或 TLS 时，请先选择相应的部署方式。[选择部署方式](deploy/quickstart.md#选择部署方式)
+
 1. 部署执行平台，准备能调度工作负载的节点。[Core Helm 快速部署](../../docs/deployment/helm-quickstart.md)
 2. 在同一命名空间安装 `adx-run`，并将入口转发到本机。[安装 adx-run](deploy/quickstart.md#安装-adx-run)
 3. 构建一个 HTTP 服务镜像，发布模板，再向指定绑定发送第一条请求。[启动第一个 Agent](deploy/quickstart.md#构建一个-http-服务镜像)
@@ -33,7 +35,7 @@
 | --- | --- |
 | 认证、模板和绑定管理、HTTP、WebSocket 与 SSH 接入 | [接口与配置参考](reference.md) |
 | 镜像入口、Golden Snapshot、挂载、受管卷和自动暂停 | [模板与运行环境配置](reference.md#镜像启动与-environment-配置) |
-| 进程拓扑、服务间连接和 Helm 部署 | [部署说明](deploy/README.md)、[Helm 配置](deploy/helm/README.md) |
+| Helm 安装、多租户与 TLS | [部署说明](deploy/README.md#helm-部署)、[多租户部署](deploy/README.md#多租户部署)、[TLS 部署](deploy/README.md#tls-部署) |
 | 使用 `adx` 发布模板、发送 HTTP 请求和打开 SSH 终端 | [命令行用法](cli/README.md) |
 | 激活缓存、实例发现和别名收敛 | [Activator](activator/README.md)、[状态存储](crates/store/README.md) |
 | 构建与验证 | [构建步骤](deploy/README.md#构建与打包)、[验证命令](reference.md#验证) |

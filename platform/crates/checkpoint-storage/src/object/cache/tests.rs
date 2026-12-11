@@ -7,6 +7,43 @@ async fn verification_finished(store: &ObjectCheckpointStore) {
 }
 
 #[tokio::test]
+async fn a_large_retention_catalog_preserves_its_last_shared_reference() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ObjectCheckpointStore::new(
+        "shared".into(),
+        Arc::new(object_store::memory::InMemory::new()),
+        "test".into(),
+        root.path().into(),
+        1024 * 1024,
+    )
+    .unwrap();
+    let capture = store.begin_capture().await.unwrap();
+    std::fs::write(capture.join("memory"), b"retained").unwrap();
+    let artifact = store.seal(&capture).await.unwrap();
+    store.committed(&artifact).await.unwrap();
+    let access = store.prepare_restore(&artifact).await.unwrap();
+    let path = access.to_path_buf();
+    drop(access);
+    let mut retained: Vec<_> = (0..100_000)
+        .map(|i| CheckpointArtifact {
+            storage: if i % 2 == 0 { "shared" } else { "other" }.into(),
+            scope: String::new(),
+            location: format!("other-node-{i}"),
+            size_bytes: 1,
+        })
+        .collect();
+    retained.push(artifact.clone());
+    store.reconcile_local(&retained).await.unwrap();
+    assert!(store
+        .cache
+        .lock()
+        .await
+        .entries
+        .contains_key(&artifact.location));
+    assert_eq!(std::fs::read(path.join("memory")).unwrap(), b"retained");
+}
+
+#[tokio::test]
 async fn interrupted_idle_verification_is_retried_without_rechecking_successes() {
     let root = tempfile::tempdir().unwrap();
     let store = ObjectCheckpointStore::new(

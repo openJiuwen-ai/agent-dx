@@ -356,6 +356,23 @@ fn list_token(after: Option<String>, digest: &str) -> Result<String, Status> {
     .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
     .map_err(|_| Status::internal("list cursor serialization failed"))
 }
+fn runtime_resources(spec: &pb::EnvironmentSpec) -> Result<pb::Resources, Status> {
+    let mut resources = spec
+        .resources
+        .ok_or_else(|| Status::data_loss("missing environment resources"))?;
+    if let Some(limits) = spec
+        .execution
+        .as_ref()
+        .and_then(|execution| execution.limits)
+    {
+        // Match adxlet's effective limits; zero limits retain the recorded request.
+        resources.cpu_millis = limits.cpu_millis.max(resources.cpu_millis);
+        resources.memory_bytes = limits.memory_bytes.max(resources.memory_bytes);
+        resources.disk_bytes = limits.disk_bytes.max(resources.disk_bytes);
+    }
+    Ok(resources)
+}
+
 fn list_summary(
     record: &pb::EnvironmentRecord,
     control: &pb::EnvironmentControlRecord,
@@ -372,10 +389,7 @@ fn list_summary(
         .envd
         .as_ref()
         .ok_or_else(|| Status::data_loss("missing envd configuration"))?;
-    let resources = spec
-        .resources
-        .as_ref()
-        .ok_or_else(|| Status::data_loss("missing resources"))?;
+    let resources = runtime_resources(spec)?;
     Ok(SandboxSummary {
         template_id: compatibility.template_id.clone(),
         sandbox_id: spec.id.clone(),
@@ -878,16 +892,12 @@ async fn sandbox_detail(
     let record = owner
         .record
         .ok_or_else(|| Status::data_loss("missing environment record"))?;
-    let resources = record
+    let spec = record
         .spec
         .as_ref()
-        .and_then(|s| s.resources.as_ref())
-        .ok_or_else(|| Status::data_loss("missing environment resources"))?;
-    let metadata = record
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.scheduling.as_ref())
-        .map(|policy| &policy.labels);
+        .ok_or_else(|| Status::data_loss("missing environment spec"))?;
+    let resources = runtime_resources(spec)?;
+    let metadata = spec.scheduling.as_ref().map(|policy| &policy.labels);
     let state = if record.state == pb::EnvironmentState::Paused as i32 {
         "paused"
     } else if record.state == pb::EnvironmentState::Running as i32 {
@@ -895,15 +905,13 @@ async fn sandbox_detail(
     } else {
         return Err(Status::failed_precondition("sandbox is not available"));
     };
-    let compatibility = record
-        .spec
+    let compatibility = spec
+        .compatibility
         .as_ref()
-        .and_then(|spec| spec.compatibility.as_ref())
         .ok_or_else(|| Status::not_found("E2B sandbox not found"))?;
-    let envd = record
-        .spec
+    let envd = spec
+        .envd
         .as_ref()
-        .and_then(|spec| spec.envd.as_ref())
         .ok_or_else(|| Status::data_loss("sandbox envd configuration missing"))?;
     let domain = api
         .clients
@@ -1200,6 +1208,58 @@ mod tests {
         let native = URL_SAFE_NO_PAD
             .encode(br#"{"after":"one","tenant_id":"tenant","administrator":false}"#);
         assert!(list_after(&native, &digest).is_err());
+    }
+
+    #[test]
+    fn list_summary_uses_runtime_limits_and_falls_back_per_resource() {
+        for (cpu, execution, expected) in [
+            (
+                250,
+                Some(pb::ExecutionOptions {
+                    limits: Some(pb::ResourceLimits {
+                        cpu_millis: 1000,
+                        memory_bytes: 512 << 20,
+                        disk_bytes: 1024 << 20,
+                    }),
+                    ..Default::default()
+                }),
+                (1, 512, 1024),
+            ),
+            (
+                2000,
+                Some(pb::ExecutionOptions {
+                    limits: Some(pb::ResourceLimits {
+                        memory_bytes: 512 << 20,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                (2, 512, 128),
+            ),
+            (2000, Some(pb::ExecutionOptions::default()), (2, 256, 128)),
+            (2000, None, (2, 256, 128)),
+        ] {
+            let record = pb::EnvironmentRecord {
+                state: pb::EnvironmentState::Running as i32,
+                spec: Some(pb::EnvironmentSpec {
+                    resources: Some(pb::Resources {
+                        cpu_millis: cpu,
+                        memory_bytes: 256 << 20,
+                        disk_bytes: 128 << 20,
+                    }),
+                    execution,
+                    compatibility: Some(pb::EnvironmentCompatibility::default()),
+                    envd: Some(pb::EnvdServiceConfig::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let summary = list_summary(&record, &pb::EnvironmentControlRecord::default()).unwrap();
+            assert_eq!(
+                (summary.cpu_count, summary.memory_mb, summary.disk_size_mb),
+                expected,
+            );
+        }
     }
 
     #[test]

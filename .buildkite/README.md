@@ -665,7 +665,12 @@ are available through `ADX_REDIS_SERVER` / `ADX_REDIS_CLI` and
 Linux AMD64 build-image digest. Package jobs use the published Guiyang
 `yuanrong-dev/adx-build` image. The maintenance recipe bootstraps Rust, Protobuf,
 Python and the remaining tools from digest-pinned official Ubuntu 20.04 while
-preserving the focal GNU ABI. ARM, Python, packager and acceptance jobs retain
+preserving the focal GNU ABI. The recipe includes Clang/libclang, libibverbs
+development files and a SHA256-pinned Linux v6.6 zoned-block UAPI header for AFS
+all-feature compilation. The header is selected through
+`BINDGEN_EXTRA_CLANG_ARGS`; image verification checks its ABI before Rust builds.
+Published image digests must be refreshed through maintenance before jobs receive
+these recipe changes. ARM, Python, packager and acceptance jobs retain
 their separately pinned image profiles. Regular package jobs run through
 `.buildkite/run-build-container.sh` and never install build dependencies at job
 time. Set `ADX_BUILD_IMAGE_SYNC_ONLY=1` on the base pipeline to dispatch the

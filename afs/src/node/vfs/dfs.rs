@@ -91,8 +91,9 @@ use super::{
     types::{
         AttributeChange, BackendInode, CreatedFile, DirectoryEntry, DirectoryHandle, Entry,
         FileAttributes, FileHandle, FileKind, FileLockConflict, FileLockKind, FileLockOwner,
-        FileLockRange, FileLockType, FilesystemCapacity, OpenOptions, ReleaseKind, RenameFlags,
-        RequestContext, SetAttrOptions, SpecialFileKind, SyncMode, SyncReceipt, WriteOptions,
+        FileLockRange, FileLockType, FilesystemCapacity, OpenOptions, ReadRequest, ReleaseKind,
+        RenameFlags, RequestContext, SetAttrOptions, SpecialFileKind, SyncMode, SyncReceipt,
+        WriteOptions,
     },
 };
 use crate::{

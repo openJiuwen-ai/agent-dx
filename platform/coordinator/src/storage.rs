@@ -9,13 +9,14 @@ pub(crate) use publication::{CreateIdentity, CreateInspection};
 mod transport;
 pub use claims::{ClaimOutcome, LocalClaim};
 mod artifacts;
-pub use artifacts::ArtifactDeletionGuard;
 pub(crate) use artifacts::{artifact_key, record_artifacts};
+pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
+mod business_summary;
 mod collection;
 mod create_receipts;
 mod credentials;
 mod failure;
-mod inspection;
+pub(crate) mod inspection;
 mod node_retirement;
 mod observability;
 use observability::CounterUpdate;
@@ -68,7 +69,7 @@ const CAS: &str = r#"
 local old = redis.call('HGET', KEYS[1], 'header')
 if ARGV[1] == '' then
   if redis.call('HLEN', KEYS[1]) ~= 0 then return 0 end
-  redis.call('DEL',KEYS[3])
+  redis.call('DEL',KEYS[3],KEYS[3]..':summary',KEYS[3]..':pending')
 elseif old ~= ARGV[1] then return 0 end
 if #ARGV == 3 then
   redis.call('HSET', KEYS[1], 'header', ARGV[2], 'epoch', ARGV[#ARGV])
@@ -95,6 +96,7 @@ if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
 if (redis.call('HGET',KEYS[3],facts[4]) or '') ~= facts[5] then return 0 end
 local cleanup_cursor=12 + 2 * tonumber(ARGV[11])
 if ARGV[cleanup_cursor] ~= '' and redis.call('HEXISTS',KEYS[6],ARGV[cleanup_cursor]) ~= 0 then return 2 end
+business_apply(KEYS[3],facts)
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
 redis.call('HSET',KEYS[3],facts[4],facts[6])
 redis.call('HDEL',KEYS[3],facts[1])
@@ -1020,7 +1022,7 @@ impl RedisStore {
             String::new()
         };
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(r#"
+        cmd.arg(format!("{}{}",business_summary::APPLY,r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
             local old = redis.call('HGET',KEYS[1],ARGV[2])
             if ARGV[3] == '' then if old then return 0 end
@@ -1033,6 +1035,7 @@ impl RedisStore {
             for field,value in pairs(checks) do
                 if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end
             end
+            business_apply(KEYS[3],facts)
             redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
             if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[9]) end
             if facts[1] ~= '' then redis.call('HSET',KEYS[3],facts[1],facts[3]) end
@@ -1041,7 +1044,7 @@ impl RedisStore {
             for i=11,#ARGV-2,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
             if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[4],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
-        "#).arg(4).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key)).arg(format!("{}:checkpoint-cleanups", self.key))
+        "#)).arg(4).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key)).arg(format!("{}:checkpoint-cleanups", self.key))
             .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(counter_to_advance)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
             .arg(guarded_header.as_ref().map(|pair| pair.0.as_str()).unwrap_or(""))
@@ -1113,7 +1116,7 @@ impl RedisStore {
         let (expected_header, expected_environment) = expected;
         let field = format!("environment:{}", receipt.environment_id);
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(RETIRE_ENVIRONMENT)
+        cmd.arg(format!("{}{}", business_summary::APPLY, RETIRE_ENVIRONMENT))
             .arg(6)
             .arg(&self.key)
             .arg(self.deleted_receipt_key(&receipt.environment_id))

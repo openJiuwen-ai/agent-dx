@@ -859,13 +859,14 @@ impl Session {
         }
         let _access = self.store.lock_artifacts(&references)?;
         let mut command = redis::cmd("EVAL");
-        command.arg(r#"
+        command.arg(format!("{}{}", business_summary::APPLY, r#"
             if redis.call('HGET',KEYS[1],'header') ~= ARGV[1] then return 0 end
             local expected=cjson.decode(ARGV[3])
             for field,value in pairs(expected) do if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end end
             local facts=cjson.decode(ARGV[4])
             if facts[1] ~= '' and (redis.call('HGET',KEYS[4],facts[1]) or '') ~= facts[2] then return 0 end
-            local cursor=6
+            business_apply(KEYS[4],facts)
+                local cursor=6
             for _=1,tonumber(ARGV[5]) do redis.call('HSET',KEYS[1],ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
             local count=tonumber(ARGV[cursor]); cursor=cursor+1
             for _=1,count do
@@ -881,7 +882,7 @@ impl Session {
             for i=cursor+1,#ARGV-2,2 do redis.call('HSET',KEYS[3],ARGV[i],ARGV[i+1]) end
             if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[5],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
-        "#).arg(5).arg(&self.store.key).arg(self.volumes_key())
+        "#)).arg(5).arg(&self.store.key).arg(self.volumes_key())
             .arg(format!("{}:artifacts",self.store.key)).arg(format!("{}:business",self.store.key)).arg(format!("{}:checkpoint-cleanups",self.store.key))
             .arg(expected).arg(encode(header)?).arg(encode(&checks)?)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))

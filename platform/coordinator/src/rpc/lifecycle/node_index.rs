@@ -3,10 +3,14 @@
 //! Node readers never take a record shard. A move changes both memberships
 //! before releasing either node shard; unrelated nodes do not share a workflow lock.
 use super::*;
+#[path = "observation_index.rs"]
+mod observation_index;
+pub(in super::super) use observation_index::Summary as ObservationSummary;
 
 #[derive(Default)]
 struct Members {
     revision: u64,
+    ownership_revision: u64,
     records: BTreeMap<String, Arc<StoredEnvironment>>,
 }
 
@@ -20,14 +24,25 @@ struct Nodes {
 struct Directory {
     records: Catalog<StoredEnvironment>,
     nodes: [RwLock<Nodes>; SHARDS],
+    #[cfg(test)]
+    owner_scans: std::sync::atomic::AtomicUsize,
+    observations: observation_index::Observations,
 }
 
 /// A publication change token, not an Environment business version. Ownership
 /// ordering continues to use creation/assignment generation and result revision.
 /// Holding the directory identity prevents a rebuild from passing an ABA check.
+#[derive(Clone)]
 pub(in super::super) struct NodeVersion {
     directory: Arc<Directory>,
     revision: u64,
+    ownership_revision: u64,
+}
+
+impl NodeVersion {
+    pub(in super::super) fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 pub(in super::super) struct NodeRecords {
@@ -38,6 +53,12 @@ pub(in super::super) struct NodeRecords {
 #[derive(Default)]
 pub(in super::super) struct EnvironmentCatalog {
     directory: RwLock<Arc<Directory>>,
+}
+
+fn same_owner(a: &StoredEnvironment, b: &StoredEnvironment) -> bool {
+    a.creation_generation == b.creation_generation
+        && a.assignment == b.assignment
+        && a.invalidated == b.invalidated
 }
 
 impl Directory {
@@ -72,6 +93,11 @@ impl Directory {
             }
             return;
         }
+        self.observations.publish(
+            (self.records.hash.hash_one(id) % SHARDS as u64) as usize,
+            old.map(Arc::as_ref),
+            new.map(Arc::as_ref),
+        );
         let old_node = old.map(|record| record.assignment.node_id.as_str());
         let new_node = new.map(|record| record.assignment.node_id.as_str());
         let old_shard = old_node.map(|node| self.node_shard(node));
@@ -80,6 +106,14 @@ impl Directory {
             nodes.revision = nodes.revision.wrapping_add(1);
             let members = nodes.members.entry(node.to_owned()).or_default();
             members.revision = nodes.revision;
+            if members.records.is_empty()
+                || members
+                    .records
+                    .get(id)
+                    .is_some_and(|old| record.is_none_or(|new| !same_owner(old, new)))
+            {
+                members.ownership_revision = nodes.revision;
+            }
             match record {
                 Some(record) => {
                     members.records.insert(id.to_owned(), Arc::clone(record));
@@ -256,6 +290,7 @@ impl EnvironmentCatalog {
             version: NodeVersion {
                 directory: Arc::clone(&directory),
                 revision: members.map_or(0, |members| members.revision),
+                ownership_revision: members.map_or(0, |members| members.ownership_revision),
             },
         }
     }
@@ -273,32 +308,68 @@ impl EnvironmentCatalog {
             == version.revision
     }
 
-    /// New assignments after capture are not orphan candidates. Revalidate
-    /// captured ownership only; ordinary newer results keep the same owner.
-    pub(in super::super) fn node_owners_current(
+    pub(in super::super) fn node_owners_are_current(
         &self,
         node: &str,
         version: &NodeVersion,
         records: &[Arc<StoredEnvironment>],
     ) -> bool {
-        if self.node_is_current(node, version) {
-            return true;
-        }
         let directory = read(&self.directory);
         if !Arc::ptr_eq(&directory, &version.directory) {
             return false;
         }
+        // Additions cannot invalidate an empty capture; a rebuild still can.
+        records.is_empty()
+            || read(&directory.nodes[directory.node_shard(node)])
+                .members
+                .get(node)
+                .map_or(0, |members| members.ownership_revision)
+                == version.ownership_revision
+    }
+
+    /// New assignments after capture are not orphan candidates. Revalidate
+    /// captured ownership only; ordinary newer results keep the same owner.
+    /// Validate captured owners outside State, then compare this short token
+    /// under State before publishing inspection authority.
+    pub(in super::super) fn revalidated_node_version(
+        &self,
+        node: &str,
+        version: &NodeVersion,
+        records: &[Arc<StoredEnvironment>],
+    ) -> Option<NodeVersion> {
+        let directory = read(&self.directory);
+        if !Arc::ptr_eq(&directory, &version.directory) {
+            return None;
+        }
         let nodes = read(&directory.nodes[directory.node_shard(node)]);
         let members = nodes.members.get(node);
-        records.iter().all(|previous| {
-            members
-                .and_then(|members| members.records.get(&previous.spec.id))
-                .is_some_and(|current| {
-                    current.creation_generation == previous.creation_generation
-                        && current.assignment == previous.assignment
-                        && current.invalidated == previous.invalidated
-                })
+        let revision = members.map_or(0, |m| m.revision);
+        let ownership_revision = members.map_or(0, |m| m.ownership_revision);
+        if ownership_revision != version.ownership_revision {
+            #[cfg(test)]
+            directory
+                .owner_scans
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !records.iter().all(|previous| {
+                members
+                    .and_then(|members| members.records.get(&previous.spec.id))
+                    .is_some_and(|current| same_owner(current, previous))
+            }) {
+                return None;
+            }
+        }
+        Some(NodeVersion {
+            directory: Arc::clone(&directory),
+            revision,
+            ownership_revision,
         })
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn owner_scan_count(&self) -> usize {
+        read(&self.directory)
+            .owner_scans
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -321,6 +392,64 @@ mod tests {
             "creation_generation": 1, "result": null
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn inspection_owner_fence_allows_benign_changes_after_validation() {
+        let catalog = EnvironmentCatalog::default();
+        catalog.insert("own".into(), environment("own", "a"));
+        let captured = catalog.node_records("a");
+        let validated = catalog
+            .revalidated_node_version("a", &captured.version, &captured.records)
+            .unwrap();
+        catalog.insert("later".into(), environment("later", "a"));
+        catalog.update("own", |value| {
+            let value = Arc::make_mut(value.unwrap());
+            let mut result = value.effective_record();
+            result.revision = 1;
+            value.result = Some(result);
+        });
+        assert!(!catalog.node_is_current("a", &validated));
+        assert!(catalog.node_owners_are_current("a", &validated, &captured.records));
+        let empty = catalog.node_records("empty");
+        catalog.insert("first".into(), environment("first", "empty"));
+        assert!(catalog.node_owners_are_current("empty", &empty.version, &empty.records));
+    }
+
+    #[test]
+    fn inspection_owner_fence_rejects_owner_changes_and_directory_replacement() {
+        for change in 0..5 {
+            let catalog = EnvironmentCatalog::default();
+            catalog.insert("own".into(), environment("own", "a"));
+            let captured = catalog.node_records("a");
+            match change {
+                0 => catalog.update("own", |value| {
+                    Arc::make_mut(value.unwrap()).invalidated = true
+                }),
+                1 => catalog.update("own", |value| {
+                    Arc::make_mut(value.unwrap()).assignment.generation += 1
+                }),
+                2 => catalog.update("own", |value| {
+                    Arc::make_mut(value.unwrap()).creation_generation += 1
+                }),
+                3 => {
+                    catalog.remove("own");
+                }
+                _ => catalog.replace(BTreeMap::from([("own".into(), environment("own", "a"))])),
+            }
+            assert!(!catalog.node_owners_are_current("a", &captured.version, &captured.records));
+            assert!(catalog
+                .revalidated_node_version("a", &captured.version, &captured.records)
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn an_empty_inspection_still_fences_a_directory_rebuild() {
+        let catalog = EnvironmentCatalog::default();
+        let captured = catalog.node_records("a");
+        catalog.replace(BTreeMap::from([("own".into(), environment("own", "a"))]));
+        assert!(!catalog.node_owners_are_current("a", &captured.version, &captured.records));
     }
 
     #[test]

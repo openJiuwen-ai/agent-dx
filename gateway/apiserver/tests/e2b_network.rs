@@ -36,6 +36,10 @@ macro_rules! service_impl {
 }
 
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
+    type InspectNodeStream = futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
+    async fn inspect_node(&self, _: Request<pb::InspectNodeRequest>) -> Result<Response<Self::InspectNodeStream>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     type WatchNodesStream = futures_util::stream::Empty<Result<pb::NodeDirectory, Status>>;
     type WatchHostPathPolicyStream = futures_util::stream::Empty<Result<pb::HostPathPolicyFrame, Status>>;
     async fn watch_host_path_policy(&self, _: Request<pb::WatchHostPathPolicyRequest>) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
@@ -71,7 +75,6 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     forward_create(LocalEnvironmentCreateRequest) -> EnvironmentResult,
     unregister_node(UnregisterNodeRequest) -> UnregisterNodeResponse,
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
-    inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
 ]);

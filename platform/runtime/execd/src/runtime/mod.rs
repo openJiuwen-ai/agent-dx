@@ -179,6 +179,13 @@ impl control::CheckpointHooks for RuntimeHooks {
             let path = crate::startup::restore_environment_file_path()
                 .ok_or_else(|| std::io::Error::other("restore environment is required"))?;
             let environment = crate::startup::read_environment_file(&path)?;
+            // The mask is checkpointed process state; reject a restore that
+            // would keep a different mask than the environment now advertises.
+            let saved = std::env::var_os(crate::umask::ENV);
+            crate::umask::validate_restore(
+                saved.as_deref(),
+                environment.get(crate::umask::ENV).map(std::ffi::OsStr::new),
+            )?;
             let target = identity_from(&environment)?
                 .ok_or_else(|| std::io::Error::other("restored identity is missing"))?;
             let restored = adx_core::runtime::RuntimeRestore {

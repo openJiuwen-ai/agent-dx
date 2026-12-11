@@ -41,6 +41,13 @@ Coordinator loads the Ingress peer certificate from `secrets.runtime`. Set
 `secrets.ingress_der_key` when the binary leaf certificate is stored under a
 different key. It must match the certificate presented by Ingress for mTLS.
 
+## Node OCI image cache
+
+Set `node.oci_zero_ref_ttl` to a Go duration such as `"240h"` to retain cached
+OCI layers and lowerdir chains after their last sandbox reference is released.
+An empty value uses the sandboxd default of `30m`. Set `"0s"` to disable
+time-based eviction. Disk pressure can still evict unreferenced entries.
+
 ## Node checkpoint recovery
 
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.

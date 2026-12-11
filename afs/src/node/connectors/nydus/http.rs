@@ -336,8 +336,190 @@ fn parse_range(range: Option<&str>, size: u64) -> Result<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::node::{
+        connectors::{
+            ConnectorContext,
+            nydus::{NydusConfig, registry::RegistryProvider},
+        },
+        vfs::{
+            Backend,
+            types::{
+                BackendInode, Entry, FileAttributes, FileHandle, FileKind, ReadRequest,
+                RequestContext,
+            },
+        },
+    };
     use axum::http::Method;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
     use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct RangeBackend {
+        asynchronous: bool,
+        reads: Mutex<Vec<ReadRequest>>,
+        asynchronous_calls: AtomicUsize,
+        released: AtomicBool,
+    }
+    impl Backend for RangeBackend {
+        fn root_inode(&self) -> BackendInode {
+            BackendInode { value: 1 }
+        }
+        fn open(&self, _: &RequestContext, _: BackendInode, _: i32) -> Result<FileHandle> {
+            Ok(FileHandle(1))
+        }
+        fn read_reply(
+            &self,
+            _: &RequestContext,
+            _: FileHandle,
+            read: ReadRequest,
+        ) -> Result<prost::bytes::Bytes> {
+            let size = read.size;
+            self.reads.lock().unwrap().push(read);
+            Ok(vec![42; size].into())
+        }
+        fn read_reply_async(
+            self: Arc<Self>,
+            ctx: RequestContext,
+            handle: FileHandle,
+            read: ReadRequest,
+            _: Instant,
+            lifetime: crate::node::read::admission::ReadLifetime,
+        ) -> Result<Option<crate::node::read::admission::ReadReplyFuture>> {
+            if !self.asynchronous {
+                return Ok(None);
+            }
+            self.asynchronous_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(Box::pin(async move {
+                let _lifetime = lifetime;
+                tokio::task::yield_now().await;
+                self.read_reply(&ctx, handle, read)
+            })))
+        }
+        fn release(&self, _: &RequestContext, _: FileHandle) -> Result<()> {
+            self.released.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nydus_http_range_passes_file_bytes_per_read_and_streams_256k() {
+        const PIECE: usize = 256 * 1024;
+        let size = 5 * 1024 * 1024;
+        for asynchronous in [false, true] {
+            for (header, start, length) in [
+                (None, 0, size),
+                (
+                    Some(format!("bytes=123-{}", 123 + 4 * 1024 * 1024 - 1)),
+                    123,
+                    4 * 1024 * 1024,
+                ),
+                (Some(format!("bytes={}-", size - 17)), size - 17, 17),
+                (Some("bytes=-17".into()), size - 17, 17),
+                (
+                    Some(format!("bytes={}-{}", size - 17, u64::MAX)),
+                    size - 17,
+                    17,
+                ),
+            ] {
+                let backend = Arc::new(RangeBackend {
+                    asynchronous,
+                    ..Default::default()
+                });
+                let config = NydusConfig::default();
+                let provider = RegistryProvider::new(&config.sources, "test").unwrap();
+                let service = Arc::new(NydusService::new(
+                    ConnectorContext {
+                        #[cfg(feature = "dfs")]
+                        admin: None,
+                        backend: backend.clone(),
+                        root: backend.root_inode(),
+                    },
+                    config,
+                    provider,
+                ));
+                let entry = Entry {
+                    inode: backend.root_inode(),
+                    attributes: FileAttributes {
+                        kind: FileKind::Regular,
+                        size,
+                        blocks: 0,
+                        mode: 0o444,
+                        uid: 0,
+                        gid: 0,
+                        nlink: 1,
+                        atime: std::time::UNIX_EPOCH,
+                        mtime: std::time::UNIX_EPOCH,
+                        ctime: std::time::UNIX_EPOCH,
+                    },
+                };
+                let mut headers = HeaderMap::new();
+                if let Some(value) = &header {
+                    headers.insert(header::RANGE, value.parse().unwrap());
+                }
+                let deadline = service.deadline();
+                let permit = service.admit(deadline).await.unwrap();
+                let response = read_stat(
+                    service,
+                    BlobStat { entry, size },
+                    &headers,
+                    deadline,
+                    permit,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    response.status(),
+                    if header.is_some() {
+                        StatusCode::PARTIAL_CONTENT
+                    } else {
+                        StatusCode::OK
+                    }
+                );
+                assert_eq!(
+                    response.headers()[header::CONTENT_LENGTH],
+                    length.to_string()
+                );
+                if header.is_some() {
+                    assert_eq!(
+                        response.headers()[header::CONTENT_RANGE],
+                        format!("bytes {start}-{}/{size}", start + length - 1)
+                    );
+                }
+                let mut body = response.into_body().into_data_stream();
+                let mut delivered = 0;
+                while let Some(piece) = body.next().await {
+                    let piece = piece.unwrap();
+                    assert!(
+                        piece.len() <= PIECE,
+                        "metadata hints cannot enlarge HTTP pieces"
+                    );
+                    assert!(piece.iter().all(|byte| *byte == 42));
+                    delivered += piece.len() as u64;
+                }
+                assert_eq!(delivered, length);
+                let reads = backend.reads.lock().unwrap();
+                assert_eq!(reads.len(), length.div_ceil(PIECE as u64) as usize);
+                let mut offset = start;
+                for read in reads.iter() {
+                    assert_eq!(read.offset, offset);
+                    assert_eq!(
+                        read.size as u64,
+                        (start + length - offset).min(PIECE as u64)
+                    );
+                    assert_eq!(read.expected_range, Some(start..start + length));
+                    offset += read.size as u64;
+                }
+                assert_eq!(
+                    backend.asynchronous_calls.load(Ordering::SeqCst),
+                    if asynchronous { reads.len() } else { 0 }
+                );
+                assert!(backend.released.load(Ordering::SeqCst));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn nydus_access_uses_socket_peer_and_checks_remote_token() {

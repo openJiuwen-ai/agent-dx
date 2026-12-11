@@ -73,13 +73,15 @@ impl Clients {
         let tls = if config.internal_security == SecurityMode::Network {
             RpcClient::network(adx_protocol::auth::Principal::ApiServer)
         } else {
-            grpc_client_config(
-                &config.ca,
-                &config.certificate,
-                &config.private_key,
-                &config.server_name,
-            )?
-            .into()
+            RpcClient::tls(
+                grpc_client_config(
+                    &config.ca,
+                    &config.certificate,
+                    &config.private_key,
+                    &config.server_name,
+                )?,
+                adx_protocol::auth::Principal::ApiServer,
+            )
         };
         let discovery = config
             .discovery

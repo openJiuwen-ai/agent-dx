@@ -3,10 +3,211 @@ use crate::node::read::engine::{ChunkTransfer, LocalReadAuthority, PeerReadBatch
 
 const PIECE: usize = 256 * 1024;
 
+#[test]
+fn http_range_sources_unhinted_lazy_file_queries_only_requested_chunks() {
+    let (_temp, meta, fs, sources, _) = sealed_range_fs(DfsReadConfig::default(), 18);
+    let inode = fs
+        .backend_inode(&meta.inode.lock().unwrap().inode_id)
+        .unwrap();
+    let handle = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
+    for index in 1..17 {
+        let bytes = fs
+            .read_reply(
+                &context(),
+                handle,
+                ReadRequest::new((index * PIECE) as u64, PIECE),
+            )
+            .unwrap();
+        assert_eq!(bytes.len(), PIECE);
+        assert!(bytes.iter().all(|byte| *byte == index as u8));
+    }
+    fs.release(&context(), handle).unwrap();
+    let requests = sources.requests.lock().unwrap();
+    assert_eq!(requests.len(), 16);
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(
+            request.chunk_ids,
+            vec![crate::dfs::ChunkId::new(format!(
+                "http-range-{}",
+                index + 1
+            )),]
+        );
+    }
+    assert_eq!(sources.reads.lock().unwrap().len(), 16);
+}
+
+#[test]
+fn http_range_sources_unusable_hint_keeps_requested_body_and_lookup() {
+    let (_temp, meta, fs, sources, _) = sealed_range_fs(DfsReadConfig::default(), 8);
+    let inode = fs
+        .backend_inode(&meta.inode.lock().unwrap().inode_id)
+        .unwrap();
+    let handle = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
+    let bytes = fs
+        .read_reply(
+            &context(),
+            handle,
+            ReadRequest {
+                offset: 0,
+                size: 17,
+                expected_range: Some(2 * PIECE as u64..8 * PIECE as u64),
+            },
+        )
+        .unwrap();
+    assert_eq!(bytes.as_ref(), &[0; 17]);
+    assert_eq!(
+        sources.requests.lock().unwrap()[0].chunk_ids,
+        vec![crate::dfs::ChunkId::new("http-range-0")]
+    );
+    assert_eq!(
+        sources.reads.lock().unwrap().as_slice(),
+        &[(crate::dfs::ChunkId::new("http-range-0"), 0, 17)]
+    );
+    fs.release(&context(), handle).unwrap();
+}
+
+#[test]
+fn http_range_sources_cached_hint_preserves_authority_checks_before_delivery() {
+    let (_temp, meta, fs, sources, authority) = sealed_range_fs(DfsReadConfig::default(), 4);
+    let inode = fs
+        .backend_inode(&meta.inode.lock().unwrap().inode_id)
+        .unwrap();
+    let handle = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
+    let read = |index| ReadRequest {
+        offset: index * PIECE as u64,
+        size: PIECE,
+        expected_range: Some(0..4 * PIECE as u64),
+    };
+    fs.read_reply(&context(), handle, read(0)).unwrap();
+    assert_eq!(sources.requests.lock().unwrap().len(), 1);
+    // The next chunk's source/grant is cached. Revocation during its body read
+    // must still prevent delivery of the private response.
+    *sources.before_delivery.lock().unwrap() = Some(Box::new(move || authority.stop()));
+    let error = fs.read_reply(&context(), handle, read(1)).unwrap_err();
+    assert_eq!(error.code(), afs_error::IO_PERMISSION_DENIED);
+    assert_eq!(sources.requests.lock().unwrap().len(), 1);
+    assert_eq!(sources.reads.lock().unwrap().len(), 2);
+    fs.release(&context(), handle).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_range_sources_async_lazy_file_keeps_hint_local_and_authorized() {
+    let (_temp, meta, fs, sources, authority) = sealed_range_fs(
+        DfsReadConfig {
+            source_lookahead_chunks: 2,
+            ..Default::default()
+        },
+        8,
+    );
+    let fs = Arc::new(fs);
+    sources.async_reads.store(true, Ordering::SeqCst);
+    let inode = fs
+        .backend_inode(&meta.inode.lock().unwrap().inode_id)
+        .unwrap();
+    let handle = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
+    let reads = [
+        ReadRequest {
+            offset: 0,
+            size: PIECE,
+            expected_range: Some(0..8 * PIECE as u64),
+        },
+        ReadRequest::new(5 * PIECE as u64, PIECE),
+    ];
+    for (read, expected) in reads.into_iter().zip([0, 5]) {
+        let bytes = fs
+            .clone()
+            .read_reply_async(
+                context(),
+                handle,
+                read,
+                Instant::now() + Duration::from_secs(10),
+                Arc::new(()),
+            )
+            .unwrap()
+            .expect("native asynchronous read")
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), PIECE);
+        assert!(bytes.iter().all(|byte| *byte == expected));
+    }
+    assert_eq!(
+        sources.requests.lock().unwrap()[1].chunk_ids,
+        vec![crate::dfs::ChunkId::new("http-range-5")]
+    );
+    authority.stop();
+    let result = fs
+        .clone()
+        .read_reply_async(
+            context(),
+            handle,
+            ReadRequest {
+                offset: PIECE as u64,
+                size: PIECE,
+                expected_range: Some(0..8 * PIECE as u64),
+            },
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(()),
+        )
+        .unwrap()
+        .expect("native asynchronous read")
+        .await;
+    assert_eq!(result.unwrap_err().code(), afs_error::IO_PERMISSION_DENIED);
+    assert_eq!(sources.reads.lock().unwrap().len(), 2);
+    fs.release(&context(), handle).unwrap();
+}
+
+#[test]
+fn http_range_sources_hint_does_not_leak_into_a_later_unhinted_read() {
+    let (_temp, meta, fs, sources, _) = sealed_range_fs(
+        DfsReadConfig {
+            source_lookahead_chunks: 2,
+            ..Default::default()
+        },
+        8,
+    );
+    let inode = fs
+        .backend_inode(&meta.inode.lock().unwrap().inode_id)
+        .unwrap();
+    let handle = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
+    assert_eq!(
+        fs.read_reply(
+            &context(),
+            handle,
+            ReadRequest {
+                offset: 0,
+                size: PIECE,
+                expected_range: Some(0..8 * PIECE as u64),
+            }
+        )
+        .unwrap()[0],
+        0
+    );
+    assert_eq!(
+        fs.read_reply(
+            &context(),
+            handle,
+            ReadRequest::new(5 * PIECE as u64, PIECE)
+        )
+        .unwrap()[0],
+        5,
+    );
+    let requests = sources.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].chunk_ids.len() > 1);
+    assert_eq!(
+        requests[1].chunk_ids,
+        vec![crate::dfs::ChunkId::new("http-range-5")],
+        "the later read has no hint and must not reuse a prior operation's range"
+    );
+    assert_eq!(sources.reads.lock().unwrap().len(), 2);
+}
+
 #[derive(Default)]
 struct RangeSources {
     requests: Mutex<Vec<crate::dfs::DfsChunkSourcesRequest>>,
     reads: Mutex<Vec<(crate::dfs::ChunkId, u64, u64)>>,
+    async_reads: AtomicBool,
+    before_delivery: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl ReadSourceProvider for RangeSources {
     fn sources_for(
@@ -54,6 +255,9 @@ impl ReadSourceProvider for RangeSources {
     }
 }
 impl ChunkTransfer for RangeSources {
+    fn supports_async_native_read(&self) -> bool {
+        self.async_reads.load(Ordering::SeqCst)
+    }
     fn read_ranges(&self, batch: &PeerReadBatch, out: &mut [u8]) -> Result<()> {
         for item in &batch.operations {
             let op = &item.op;
@@ -70,6 +274,9 @@ impl ChunkTransfer for RangeSources {
                 .unwrap();
             out[op.output_offset..op.output_offset + op.length as usize].fill(index);
         }
+        if let Some(hook) = self.before_delivery.lock().unwrap().take() {
+            hook();
+        }
         Ok(())
     }
 }
@@ -82,11 +289,16 @@ fn sealed_range_fs(
     Arc<RecordingMeta>,
     DistributedFs,
     Arc<RangeSources>,
+    Arc<LocalReadAuthority>,
 ) {
     let temp = tempfile::tempdir().unwrap();
     let meta = Arc::new(RecordingMeta::new());
     let local = Arc::new(LocalChunkStore::open(temp.path(), "node-a").unwrap());
     let sources = Arc::new(RangeSources::default());
+    let authority = Arc::new(LocalReadAuthority::new(
+        1,
+        Instant::now() + Duration::from_secs(60),
+    ));
     let engine = Arc::new(
         DfsReadEngine::new(
             NamespaceId::new("default"),
@@ -96,10 +308,7 @@ fn sealed_range_fs(
             sources.clone(),
             config,
         )
-        .with_read_authority(Arc::new(LocalReadAuthority::new(
-            1,
-            Instant::now() + Duration::from_secs(60),
-        ))),
+        .with_read_authority(authority.clone()),
     );
     meta.publish_external_version_with_receipts(
         (chunks * PIECE) as u64,
@@ -132,33 +341,31 @@ fn sealed_range_fs(
         local,
         engine,
     );
-    (temp, meta, fs, sources)
+    (temp, meta, fs, sources, authority)
 }
 
 #[test]
 fn http_range_sources_sealed_four_mib_uses_one_lookup_and_sixteen_body_reads() {
-    let (_temp, meta, fs, sources) = sealed_range_fs(DfsReadConfig::default(), 18);
+    let (_temp, meta, fs, sources, _) = sealed_range_fs(DfsReadConfig::default(), 18);
     let inode = fs
         .backend_inode(&meta.inode.lock().unwrap().inode_id)
         .unwrap();
     let handle = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
     let start = PIECE as u64;
     let end = 17 * PIECE as u64;
-    fs.set_read_source_range(
-        &context(),
-        handle,
-        start..end,
-        Instant::now() + Duration::from_secs(10),
-    )
-    .unwrap();
-    assert!(
-        sources.requests.lock().unwrap().is_empty(),
-        "installing a hint must not query Meta or read bytes"
-    );
+    assert!(sources.requests.lock().unwrap().is_empty());
     assert!(sources.reads.lock().unwrap().is_empty());
     for index in 1..17 {
         let piece = fs
-            .read_reply(&context(), handle, (index * PIECE) as u64, PIECE)
+            .read_reply(
+                &context(),
+                handle,
+                ReadRequest {
+                    offset: (index * PIECE) as u64,
+                    size: PIECE,
+                    expected_range: Some(start..end),
+                },
+            )
             .unwrap();
         assert_eq!(piece.len(), PIECE);
         assert!(piece.iter().all(|byte| *byte == index as u8));
@@ -198,24 +405,27 @@ fn http_range_sources_sealed_four_mib_uses_one_lookup_and_sixteen_body_reads() {
 
 #[test]
 fn http_range_sources_partial_boundary_chunks_keep_exact_bytes_and_range_ids() {
-    let (_temp, meta, fs, sources) = sealed_range_fs(DfsReadConfig::default(), 8);
+    let (_temp, meta, fs, sources, _) = sealed_range_fs(DfsReadConfig::default(), 8);
     let inode = fs
         .backend_inode(&meta.inode.lock().unwrap().inode_id)
         .unwrap();
     let handle = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
     let start = PIECE as u64 + 123;
     let length = (4 * PIECE + 27) as u64;
-    fs.set_read_source_range(
-        &context(),
-        handle,
-        start..start + length,
-        Instant::now() + Duration::from_secs(10),
-    )
-    .unwrap();
     let mut offset = start;
     while offset < start + length {
         let count = (start + length - offset).min(PIECE as u64) as usize;
-        let body = fs.read_reply(&context(), handle, offset, count).unwrap();
+        let body = fs
+            .read_reply(
+                &context(),
+                handle,
+                ReadRequest {
+                    offset,
+                    size: count,
+                    expected_range: Some(start..start + length),
+                },
+            )
+            .unwrap();
         assert_eq!(body.len(), count);
         for (index, byte) in body.iter().enumerate() {
             assert_eq!(*byte, ((offset + index as u64) / PIECE as u64) as u8);
@@ -249,7 +459,7 @@ fn http_range_sources_partial_boundary_chunks_keep_exact_bytes_and_range_ids() {
 
 #[test]
 fn http_range_sources_large_range_rolls_bounded_metadata_windows() {
-    let (_temp, meta, fs, sources) = sealed_range_fs(
+    let (_temp, meta, fs, sources, _) = sealed_range_fs(
         DfsReadConfig {
             source_lookahead_chunks: 128,
             ..Default::default()
@@ -260,17 +470,18 @@ fn http_range_sources_large_range_rolls_bounded_metadata_windows() {
         .backend_inode(&meta.inode.lock().unwrap().inode_id)
         .unwrap();
     let handle = fs.open(&context(), inode, libc::O_RDONLY).unwrap();
-    fs.set_read_source_range(
-        &context(),
-        handle,
-        PIECE as u64..131 * PIECE as u64,
-        Instant::now() + Duration::from_secs(10),
-    )
-    .unwrap();
     for index in 1..131 {
         assert_eq!(
-            fs.read_reply(&context(), handle, (index * PIECE) as u64, PIECE)
-                .unwrap()[0],
+            fs.read_reply(
+                &context(),
+                handle,
+                ReadRequest {
+                    offset: (index * PIECE) as u64,
+                    size: PIECE,
+                    expected_range: Some(PIECE as u64..131 * PIECE as u64)
+                }
+            )
+            .unwrap()[0],
             index as u8
         );
     }

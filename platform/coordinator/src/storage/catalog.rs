@@ -61,6 +61,7 @@ pub(super) struct Catalog {
     pub(super) nodes: BTreeMap<String, Arc<StoredNode>>,
     environments: BTreeMap<String, Arc<StoredEnvironment>>,
     node_owners: NodeOwners,
+    references: super::inspection::references::References,
     lifecycle_facts: BTreeMap<String, Arc<LifecycleFacts>>,
     // Object ambiguity is scoped by `dirty`; unknown shared-header writes and
     // publication repair remain global fences for every speculative read.
@@ -319,6 +320,7 @@ impl RedisStore {
     ) {
         let mut facts = facts.map(Arc::new);
         let mut retired_facts = Vec::new();
+        let mut retired_environments = Vec::new();
         let mut catalog = self
             .connection
             .catalog
@@ -347,11 +349,20 @@ impl RedisStore {
                 }
                 PublicationValue::Environment(id, Some(environment)) => {
                     let previous = catalog.environments.insert(id.clone(), environment.clone());
+                    catalog.references.replace(
+                        previous
+                            .as_deref()
+                            .and_then(|e| e.result.as_ref())
+                            .map(super::artifacts::record_references)
+                            .unwrap_or_default(),
+                        super::artifacts::record_references_from_stored(environment),
+                    );
                     catalog.node_owners.update(
                         id,
                         previous.as_deref().map(|e| e.assignment.node_id.as_str()),
                         Some(&environment.assignment.node_id),
                     );
+                    retired_environments.extend(previous);
                     retired_facts.extend(catalog.lifecycle_facts.remove(id));
                     if let Some(facts) = facts.take().filter(|facts| {
                         facts.transport == catalog.transport_generation
@@ -362,11 +373,19 @@ impl RedisStore {
                 }
                 PublicationValue::Environment(id, None) => {
                     let previous = catalog.environments.remove(id);
+                    catalog.references.replace(
+                        previous
+                            .as_deref()
+                            .map(super::artifacts::record_references_from_stored)
+                            .unwrap_or_default(),
+                        [],
+                    );
                     catalog.node_owners.update(
                         id,
                         previous.as_deref().map(|e| e.assignment.node_id.as_str()),
                         None,
                     );
+                    retired_environments.extend(previous);
                     retired_facts.extend(catalog.lifecycle_facts.remove(id));
                 }
             }
@@ -383,6 +402,7 @@ impl RedisStore {
         }
         drop(catalog);
         drop(retired_facts);
+        drop(retired_environments);
     }
     pub(super) fn publication_values<'a>(
         fields: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
@@ -398,48 +418,60 @@ impl RedisStore {
         saved: StoredSnapshot,
         header: Option<String>,
     ) {
-        let mut catalog = self
-            .connection
-            .catalog
-            .lock()
-            .expect("publication catalog poisoned");
         let mut node_owners = NodeOwners::default();
+        let mut references = super::inspection::references::References::default();
         let environments = saved
             .environments
             .into_iter()
             .map(|(id, environment)| {
                 node_owners.update(&id, None, Some(&environment.assignment.node_id));
+                references.replace(
+                    [],
+                    super::artifacts::record_references_from_stored(&environment),
+                );
                 (id, Arc::new(environment))
             })
             .collect();
+        let nodes = saved
+            .nodes
+            .into_iter()
+            .map(|(id, n)| (id, Arc::new(n)))
+            .collect();
+        let mut catalog = self
+            .connection
+            .catalog
+            .lock()
+            .expect("publication catalog poisoned");
         let revision = self
             .connection
             .publication_sequence
             .fetch_add(1, Ordering::AcqRel)
             + 1;
-        *catalog = Catalog {
-            epoch,
-            transport_generation: self.connection.transport_generation.load(Ordering::Acquire),
-            revision,
-            nodes: saved
-                .nodes
-                .into_iter()
-                .map(|(id, n)| (id, Arc::new(n)))
-                .collect(),
-            environments,
-            node_owners,
-            lifecycle_facts: BTreeMap::new(),
-            lifecycle_header: header,
-            header_revision: 0,
-            header_writes: 0,
-            lifecycle_repairs: 0,
-            lifecycle_disabled: false,
-            dirty: BTreeSet::new(),
-            applied_revision: 0,
-            catching_up: true,
-            resets: [0; 5],
-            skipped: 0,
-        };
+        let retired = std::mem::replace(
+            &mut *catalog,
+            Catalog {
+                epoch,
+                transport_generation: self.connection.transport_generation.load(Ordering::Acquire),
+                revision,
+                nodes,
+                environments,
+                node_owners,
+                references,
+                lifecycle_facts: BTreeMap::new(),
+                lifecycle_header: header,
+                header_revision: 0,
+                header_writes: 0,
+                lifecycle_repairs: 0,
+                lifecycle_disabled: false,
+                dirty: BTreeSet::new(),
+                applied_revision: 0,
+                catching_up: true,
+                resets: [0; 5],
+                skipped: 0,
+            },
+        );
+        drop(catalog);
+        drop(retired);
     }
 }
 /// Fixed labels only; no Environment, request or runtime IDs enter these metrics.
@@ -797,11 +829,16 @@ impl Session {
             .map(|(id, node)| (id.clone(), Arc::new(node.clone())))
             .collect();
         let mut node_owners = NodeOwners::default();
+        let mut references = super::inspection::references::References::default();
         let environments = saved
             .environments
             .iter()
             .map(|(id, environment)| {
                 node_owners.update(id, None, Some(&environment.assignment.node_id));
+                references.replace(
+                    [],
+                    super::artifacts::record_references_from_stored(environment),
+                );
                 (id.clone(), Arc::new(environment.clone()))
             })
             .collect();
@@ -826,6 +863,7 @@ impl Session {
         let retired_nodes = std::mem::replace(&mut catalog.nodes, nodes);
         let retired_environments = std::mem::replace(&mut catalog.environments, environments);
         let retired_owners = std::mem::replace(&mut catalog.node_owners, node_owners);
+        let retired_references = std::mem::replace(&mut catalog.references, references);
         let retired_facts = std::mem::take(&mut catalog.lifecycle_facts);
         let retired_header = catalog.lifecycle_header.take();
         let retired_dirty = std::mem::take(&mut catalog.dirty);
@@ -841,6 +879,7 @@ impl Session {
             retired_nodes,
             retired_environments,
             retired_owners,
+            retired_references,
             retired_facts,
             retired_header,
             retired_dirty,
@@ -948,6 +987,37 @@ impl Session {
         })
         .await
         .map_err(|_| Error::Unavailable("Coordinator recovery snapshot deadline exceeded".into()))?
+    }
+
+    pub(super) fn environment_reference_count(
+        &self,
+        artifact: &adx_core::CheckpointArtifact,
+    ) -> Result<(u64, usize)> {
+        let catalog = self.ready_publication()?;
+        if self.store.connection.active_epoch.load(Ordering::Acquire) != self.epoch {
+            return Err(Error::Conflict);
+        }
+        Ok((
+            catalog.references.view().version,
+            catalog.references.count(artifact),
+        ))
+    }
+
+    pub(crate) fn environment_references(
+        &self,
+        since: Option<u64>,
+    ) -> Result<(
+        Arc<super::inspection::references::ReferenceView>,
+        Option<Vec<super::inspection::references::Identity>>,
+    )> {
+        let catalog = self.ready_publication()?;
+        if self.store.connection.active_epoch.load(Ordering::Acquire) != self.epoch {
+            return Err(Error::Conflict);
+        }
+        Ok((
+            catalog.references.view(),
+            since.and_then(|v| catalog.references.changes_since(v)),
+        ))
     }
 
     pub(crate) fn publication_snapshot(
@@ -1774,5 +1844,51 @@ mod tests {
             receiver.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
+    }
+    #[test]
+    fn reconnect_rebuilds_reference_index_with_the_recovered_catalog() {
+        let session = session();
+        let before = session.environment_references(None).unwrap().0;
+        let mut stored: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "spec":{"id":"restored","tenant_id":"tenant","image":"image","runtime_class":"runsc", "priority":0,"resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0}},
+            "assignment":{"environment_id":"restored","node_id":"node","shard_id":0,"generation":1,"devices":[]},"creation_generation":1,"result":null
+        })).unwrap();
+        let point = adx_core::CheckpointArtifact {
+            storage: "shared".into(),
+            scope: String::new(),
+            location: "restored-point".into(),
+            size_bytes: 1,
+        };
+        let mut record = stored.effective_record();
+        record.execution_artifacts.push(point.clone());
+        stored.result = Some(record);
+        let revision = session.publication_snapshot().unwrap().0.revision;
+        let saved = StoredSnapshot {
+            shard_count: 1,
+            generation: 1,
+            revision,
+            nodes: BTreeMap::new(),
+            environments: [("restored".into(), stored)].into(),
+        };
+        session
+            .store
+            .connection
+            .transport_generation
+            .fetch_add(1, Ordering::AcqRel);
+        assert!(session.reseed_disconnected_publication(&saved, 1).unwrap());
+        let (version, count) = session.environment_reference_count(&point).unwrap();
+        assert_eq!(
+            count, 1,
+            "reconnected Environment was published without its artifact references"
+        );
+        assert_ne!(version, before.version);
+        assert!(
+            session
+                .environment_references(Some(before.version))
+                .unwrap()
+                .1
+                .is_none(),
+            "rebuild must require a fixed full reference generation"
+        );
     }
 }
