@@ -655,17 +655,22 @@ pub(crate) async fn run_with_pod_uid(
                 if request_line.starts_with('{') {
                     // Child operations stay in this loop; slow inspection and hashing do not.
                     let mut response = match serde_json::from_str::<upgrade_adxlet::Request>(&request_line) {
-                        Ok(upgrade_adxlet::Request::Apply(_)) if store.busy() && !upgrade.gc_busy() => {
-                            upgrade.failure("Busy", "artifact writer active".into())
-                        },
-                        Ok(upgrade_adxlet::Request::Apply(args)) => match upgrade.apply(args.clone(), &mut children) {
-                            Ok(view) => view,
-                            Err(error) => {
-                                let mut view = upgrade.failure("ApplyRejected", error.to_string());
-                                view["task_id"] = json!(args.task_id);
-                                view["attempt"] = json!(args.attempt);
-                                view["target_sha256"] = json!(crate::artifacts::normalize_sha256(&args.sha256).ok());
-                                view
+                        Ok(upgrade_adxlet::Request::Apply(args)) => {
+                            let result = if store.busy() && !upgrade.gc_busy() {
+                                Err(("Busy", "artifact writer active".to_owned()))
+                            } else {
+                                upgrade.apply(args.clone(), &mut children)
+                                    .map_err(|error| ("ApplyRejected", error.to_string()))
+                            };
+                            match result {
+                                Ok(view) => view,
+                                Err((code, message)) => {
+                                    let mut view = upgrade.failure(code, message);
+                                    view["task_id"] = json!(args.task_id);
+                                    view["attempt"] = json!(args.attempt);
+                                    view["target_sha256"] = json!(crate::artifacts::normalize_sha256(&args.sha256).ok());
+                                    view
+                                }
                             }
                         },
                         Ok(upgrade_adxlet::Request::Query { task_id }) => upgrade.query(task_id.as_deref()),

@@ -1007,6 +1007,15 @@ def adxlet_ready(view):
             and bool(node.get("session_id")))
 
 
+def adxlet_available(view):
+    """A healthy process that may be prepared for replacement without losing live work."""
+    status = view.get("status")
+    return (status in ("idle", "succeeded", "failed", "rolled_back")
+            and (status != "failed" or view.get("begin_exit_started") is False)
+            and (status != "rolled_back" or view.get("rollback_alive") is True)
+            and adxlet_ready(view))
+
+
 def check_adxlet_identity(plan, name, view, allow_unknown=False):
     entry = plan["journal"]["nodes"][name]
     pod = kget(plan, "pod", name)
@@ -1071,7 +1080,7 @@ def create_adxlet_plan(args):
         entries[name] = {"task_id": plan["task_id"] + "-" + name, "attempt": uuid.uuid4().hex,
                          "pod_uid": view["pod_uid"], "supervisor_instance": view["supervisor_instance"]}
         check_adxlet_identity(plan, name, view)
-        if view["status"] in ("in_progress", "failed") or not adxlet_ready(view):
+        if not adxlet_available(view):
             raise RolloutError(f"{name}: busy or not ready for process replacement")
     return plan
 
@@ -1155,11 +1164,7 @@ def upgrade_adxlet_node(plan, name):
         check_maintenance(entry, name, record)
         live = adxctl(plan, name, "query")
         check_adxlet_identity(plan, name, live)
-        prior_healthy = (live.get("status") == "idle"
-                         or (live.get("status") == "rolled_back"
-                             and live.get("rollback_alive") is True
-                             and live.get("task_id") != entry["task_id"]))
-        if (not prior_healthy or not adxlet_ready(live)
+        if (not adxlet_available(live)
                 or live["adxlet"]["session_id"] != record.get("old_session_id")):
             raise RolloutError(f"{name}: unknown supervisor task; cannot continue")
         view = adxctl(plan, name, "apply", "--task-id", entry["task_id"], "--attempt", entry["attempt"],
@@ -1171,12 +1176,10 @@ def upgrade_adxlet_node(plan, name):
             raise RolloutError(f"{name}: supervisor replaced during maintenance lookup")
         if owned.get("status") != "unknown":
             raise RolloutError(f"{name}: supervisor knows this task but its maintenance receipt is missing")
-        if sha256_matches(view.get("running_sha256"), plan["target_sha256"]) and adxlet_ready(view):
-            if view.get("candidate_alive") is not True and view.get("rollback_alive") is not True:
-                raise RolloutError(f"{name}: target process is not alive")
-            return
-        if view.get("status") in ("in_progress", "failed") or not adxlet_ready(view):
+        if not adxlet_available(view):
             raise RolloutError(f"{name}: cannot prepare unhealthy or busy process")
+        if sha256_matches(view.get("running_sha256"), plan["target_sha256"]):
+            return
         record = http(plan["coordinator"], "POST", f"{MAINTENANCE}/prepare", {
             "owner": entry["task_id"], "node_id": name, "pod_uid": entry["pod_uid"],
             "expected_session_id": view["adxlet"]["session_id"]})

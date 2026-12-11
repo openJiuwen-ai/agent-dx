@@ -859,10 +859,27 @@ class AdxletRolloutTests(unittest.TestCase):
         self.assertEqual(self.resume(), 1)
 
     def test_already_target_skips_apply_and_maintenance(self):
-        self.cluster.already_target = True
-        self.assertEqual(self.create(), 0)
-        self.assertEqual(self.cluster.applies, [])
-        self.assertEqual(self.cluster.maintenance, {})
+        original = self.cluster.kubectl
+
+        for prior_failure in (False, True):
+            with self.subTest(prior_failure=prior_failure):
+                self.cluster.__init__()
+                self.path.unlink(missing_ok=True)
+                self.cluster.already_target = True
+
+                def prior_state(args, prior_failure=prior_failure, **kwargs):
+                    result = original(args, **kwargs)
+                    if (prior_failure and args[0] == "exec"
+                            and "query" in args and "--task-id" not in args):
+                        result.update(status="failed", begin_exit_started=False,
+                                      task_id="prior-task", attempt="prior-attempt",
+                                      candidate_alive=False, rollback_alive=False)
+                    return result
+
+                with patch.object(rollout, "kubectl", prior_state):
+                    self.assertEqual(self.create(), 0)
+                self.assertEqual(self.cluster.applies, [])
+                self.assertEqual(self.cluster.maintenance, {})
 
     def test_dry_run_and_plan_freeze(self):
         self.assertEqual(self.create("--dry-run"), 0)
