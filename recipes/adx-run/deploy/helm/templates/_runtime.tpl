@@ -11,7 +11,8 @@
 {{- if and $plain (not $shared.route_probe_allow_plaintext) -}}
 {{- fail "HTTP shared-pool route probe requires run.shared_pool.route_probe_allow_plaintext=true" -}}
 {{- end -}}
-{{- $probe := dict "url" $shared.route_probe_url "allow_plaintext" $shared.route_probe_allow_plaintext -}}
+{{- $fixedTenant := ne (dig "core" "unauthenticated_tenant" "" $v) "" -}}
+{{- $probe := dict "url" $shared.route_probe_url "allow_plaintext" $shared.route_probe_allow_plaintext "unauthenticated" $fixedTenant -}}
 {{- if and (not $plain) (ne $v.core.internal_security "network") }}{{ $_ := set $probe "ca_file" "/secrets/ca.pem" }}{{ end -}}
 {{- $_ := set $activator "service_route_probe" $probe -}}
 {{- if $shared.prometheus_url -}}

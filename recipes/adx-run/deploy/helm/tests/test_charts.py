@@ -78,7 +78,6 @@ class AdxRunHelmChartTests(unittest.TestCase):
             with self.subTest(mode=mode, url=url):
                 docs = _render_run([
                     f"core.internal_security={mode}",
-                    "run.shared_pool.secret=pool-credentials",
                     f"run.shared_pool.route_probe_url={url}",
                     f"run.shared_pool.route_probe_allow_plaintext={str(allow_plaintext).lower()}",
                 ])
@@ -91,18 +90,30 @@ class AdxRunHelmChartTests(unittest.TestCase):
                 self.assertEqual(probe["url"], url)
                 self.assertEqual(probe["allow_plaintext"], allow_plaintext)
                 self.assertEqual(probe.get("ca_file"), ca_file)
+                self.assertFalse(probe["unauthenticated"])
 
         with self.assertRaisesRegex(AssertionError, "route_probe_allow_plaintext=true"):
             _render_run([
                 "core.internal_security=network",
-                "run.shared_pool.secret=pool-credentials",
                 "run.shared_pool.route_probe_url=http://run-ingress:8080",
             ])
+
+        docs = _render_run([
+            "core.internal_security=network",
+            "core.unauthenticated_tenant=default",
+            "run.shared_pool.route_probe_url=http://run-ingress:8080",
+            "run.shared_pool.route_probe_allow_plaintext=true",
+        ])
+        config = next(
+            doc["data"]["activator.json"]
+            for doc in docs
+            if doc["kind"] == "ConfigMap" and "activator.json" in doc["data"]
+        )
+        self.assertTrue(json.loads(config)["service_route_probe"]["unauthenticated"])
 
     def test_shared_pool_prometheus_requires_explicit_plaintext(self):
         docs = _render_run([
             "core.internal_security=network",
-            "run.shared_pool.secret=pool-credentials",
             "run.shared_pool.route_probe_url=http://run-ingress:8080",
             "run.shared_pool.route_probe_allow_plaintext=true",
             "run.shared_pool.prometheus_url=http://adx-prometheus:9090",
@@ -120,7 +131,6 @@ class AdxRunHelmChartTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "prometheus_allow_plaintext=true"):
             _render_run([
                 "core.internal_security=network",
-                "run.shared_pool.secret=pool-credentials",
                 "run.shared_pool.route_probe_url=http://run-ingress:8080",
                 "run.shared_pool.route_probe_allow_plaintext=true",
                 "run.shared_pool.prometheus_url=http://adx-prometheus:9090",

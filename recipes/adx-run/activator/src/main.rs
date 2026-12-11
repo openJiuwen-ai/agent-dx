@@ -73,12 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let service_token = std::env::var("ADX_ACTIVATOR_SERVICE_TOKEN")?;
     let route_probe = settings
         .service_route_probe
-        .map(|probe| {
-            let token = std::env::var("ADX_RUN_ROUTE_PROBE_TOKEN").map_err(|_| {
-                adx_activator::Error::Invalid("ADX_RUN_ROUTE_PROBE_TOKEN is required".into())
-            })?;
-            HttpRouteProbe::new(probe, &token).map(Arc::new)
-        })
+        .map(|probe| HttpRouteProbe::new(probe, &service_token).map(Arc::new))
         .transpose()?;
     let mut service_metrics = settings
         .service_metrics

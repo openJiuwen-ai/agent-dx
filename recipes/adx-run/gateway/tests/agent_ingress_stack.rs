@@ -20,9 +20,13 @@ struct Identity;
 #[async_trait::async_trait]
 impl CredentialVerifier for Identity {
     async fn verify(&self, token: &str) -> Result<AuthenticatedIdentity, AuthError> {
-        assert_eq!(token, "test-user");
+        let tenant = match token {
+            "test-user" => "tenant",
+            "other-user" => "other",
+            _ => return Err(AuthError::Invalid("test credential".into())),
+        };
         Ok(AuthenticatedIdentity {
-            tenant_id: "tenant".into(),
+            tenant_id: tenant.into(),
             expires_at_unix: None,
         })
     }
@@ -169,7 +173,7 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                     "127.0.0.1:1",
                     vec![],
                 )
-                .with_extension(Arc::new(AgentExtension::new(api).with_pool_operator("adx-role-test-operator-secret-at-least-32-bytes").unwrap()))
+                .with_extension(Arc::new(AgentExtension::new(api).with_activator_auth(token).unwrap()))
                 .with_client_acl(vec!["127.0.0.1/32".parse().unwrap()], false),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -246,17 +250,34 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 else { panic!("expected fixture reservation") };
                 occupied.push((input, receipt));
             }
-            let fake_operator = "Bearer adx-role-test-operator-secret-at-least-32-bytes";
             let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
-            for (operator, expected) in [(None, hyper::StatusCode::FORBIDDEN), (Some(fake_operator), hyper::StatusCode::OK)] {
-                let mut pool_request = hyper::Request::get(pool_path)
-                    .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user");
-                if let Some(token) = operator {
-                    pool_request = pool_request.header("X-ADX-Pool-Authorization", token);
+            for (tenant_key, expected) in [
+                (None, hyper::StatusCode::UNAUTHORIZED),
+                (Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
+                (Some("Bearer test-user"), hyper::StatusCode::OK),
+            ] {
+                let mut pool_request = hyper::Request::get(pool_path).header("Host", "localhost");
+                if let Some(token) = tenant_key {
+                    pool_request = pool_request.header("X-ADX-AUTH", token);
                 }
                 let pool_response = sender.send_request(pool_request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
                 assert_eq!(pool_response.status(), expected);
                 let _ = http_body_util::BodyExt::collect(pool_response.into_body()).await.unwrap();
+            }
+            let pool = state.service_pool("tenant", "chat", "prod").await.unwrap().unwrap();
+            for (tenant_key, expected) in [
+                ("Bearer other-user", hyper::StatusCode::BAD_REQUEST),
+                ("Bearer test-user", hyper::StatusCode::ACCEPTED),
+            ] {
+                let scale = hyper::Request::put(format!("{pool_path}/scale"))
+                    .header("Host", "localhost").header("X-ADX-AUTH", tenant_key)
+                    .body(http_body_util::Full::new(bytes::Bytes::from(json!({
+                        "operation_id": "scale-with-tenant-key", "expected_revision": pool.scale_revision,
+                        "mode": "manual", "target": 1
+                    }).to_string()))).unwrap();
+                let response = sender.send_request(scale).await.unwrap();
+                assert_eq!(response.status(), expected);
+                let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
             }
             let bypass = hyper::Request::get(format!("/agent/http/state?target=urn:adx:instance:{}&port={backend_port}", member.environment_id))
                 .header("Host", "localhost").header("X-ADX-AUTH", "Bearer test-user")

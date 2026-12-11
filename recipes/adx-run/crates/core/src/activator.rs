@@ -7,7 +7,7 @@ pub const ROUTE_READINESS_PATH: &str = "/internal/adx/v1/ingress/route-readiness
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteReadinessRequest {
-    pub tenant: String,
+    pub tenant: Option<String>,
     pub environment: String,
     pub runtime: String,
 }

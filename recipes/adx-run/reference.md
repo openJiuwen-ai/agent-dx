@@ -95,7 +95,7 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 
 ### 共享池管理
 
-共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。在私有管理入口使用租户认证。池级查询、成员分页和变更附带 `X-ADX-Pool-Authorization: Bearer <operator-token>`。配置令牌从 `ADX_RUN_POOL_OPERATOR_TOKEN` 读取。
+共享池管理路径前缀为 `/api/agent/v2/templates/{name}/aliases/{alias}/service-pool`。池查询、成员分页和变更沿用模板发布的租户认证。启用租户 API Key 时携带 `X-ADX-AUTH`，由认证结果确定操作范围。配置固定租户时，所有能访问管理入口的调用方都可以查询和操作该租户的池与会话。
 
 | 操作 | 路径和参数 |
 | --- | --- |

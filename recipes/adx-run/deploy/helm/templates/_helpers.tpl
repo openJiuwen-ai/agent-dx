@@ -102,14 +102,13 @@ data: {{ $data | toJson }}
 {{- end -}}
 {{- $shared := $v.run.shared_pool -}}
 {{- if $shared.route_probe_url -}}
-{{- $secret := required "run.shared_pool.secret is required for a configured route probe" $shared.secret -}}
-{{- $env := append $c.env (dict "name" "ADX_RUN_ROUTE_PROBE_TOKEN" "valueFrom" (dict "secretKeyRef" (dict "name" $secret "key" "route-probe-token"))) -}}
+{{- $env := $c.env -}}
 {{- if eq $role "activator" -}}
 {{- if $shared.prometheus_token -}}
+{{- $secret := required "run.shared_pool.secret is required for Prometheus token authentication" $shared.secret -}}
 {{- $env = append $env (dict "name" "ADX_RUN_PROMETHEUS_TOKEN" "valueFrom" (dict "secretKeyRef" (dict "name" $secret "key" "prometheus-token"))) -}}
 {{- end -}}
 {{- else -}}
-{{- $env = append $env (dict "name" "ADX_RUN_POOL_OPERATOR_TOKEN" "valueFrom" (dict "secretKeyRef" (dict "name" $secret "key" "pool-operator-token" "optional" true))) -}}
 {{- if $shared.service_only_ingress -}}
 {{- if $v.ssh.enabled -}}{{- fail "run.shared_pool.service_only_ingress requires ssh.enabled=false" -}}{{- end -}}
 {{- $env = append $env (dict "name" "ADX_RUN_SERVICE_ONLY" "value" "true") -}}

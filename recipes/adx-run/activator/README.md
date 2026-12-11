@@ -228,7 +228,7 @@ Alias目标变化会先退役原候选；清理完成时同时移除该候选的
 
 ### 共享别名成员就绪
 
-共享池控制器启用时，`service_route_probe.url` 指向 Run Ingress 的私有 HTTPS 服务地址，`service_route_probe.ca_file` 可以指定该地址所需的 CA 文件。证书名称须与 HTTPS 地址匹配。两端通过环境变量 `ADX_RUN_ROUTE_PROBE_TOKEN` 注入同一份只读路由探针凭据。
+共享池控制器启用时，`service_route_probe.url` 指向 Run Ingress 的私有 HTTPS 服务地址，`service_route_probe.ca_file` 可以指定该地址所需的 CA 文件。证书名称须与 HTTPS 地址匹配。启用租户 API Key 时，Activator 使用已有的 `ADX_ACTIVATOR_SERVICE_TOKEN` 探测路由。Ingress 验证服务凭据后检查请求指定的租户、Environment 和运行代次。Ingress 配置固定租户时，可设置 `service_route_probe.unauthenticated: true`，让 Activator 发送无凭据探针。Ingress 使用固定租户检查路由。
 
 ```json
 {

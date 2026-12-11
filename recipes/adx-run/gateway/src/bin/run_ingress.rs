@@ -23,18 +23,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("ADX_AGENT_CONFIG").map_err(|_| "ADX_AGENT_CONFIG is required")?;
     let agent_config: AgentConfig = serde_json::from_slice(&std::fs::read(agent_path)?)
         .map_err(|_| "invalid Agent configuration")?;
+    let activator_token = agent_config.activator_token()?;
     let agent_api = Arc::new(AgentApi::new(agent_config).map_err(local_error)?);
-    let mut extension = AgentExtension::new(agent_api.clone());
-    match std::env::var("ADX_RUN_ROUTE_PROBE_TOKEN") {
-        Ok(token) => extension = extension.with_route_probe(&token).map_err(local_error)?,
-        Err(std::env::VarError::NotPresent) => {}
-        Err(error) => return Err(local_error(error)),
-    }
-    match std::env::var("ADX_RUN_POOL_OPERATOR_TOKEN") {
-        Ok(token) => extension = extension.with_pool_operator(&token).map_err(local_error)?,
-        Err(std::env::VarError::NotPresent) => {}
-        Err(error) => return Err(local_error(error)),
-    }
+    let mut extension = AgentExtension::new(agent_api.clone())
+        .with_activator_auth(&activator_token)
+        .map_err(local_error)?;
     let service_only = match std::env::var("ADX_RUN_SERVICE_ONLY").as_deref() {
         Ok("true") => true,
         Ok("false") | Err(std::env::VarError::NotPresent) => false,

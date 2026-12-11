@@ -25,8 +25,7 @@ use std::sync::Arc;
 
 pub struct AgentExtension {
     api: Option<Arc<AgentApi>>,
-    route_probe_auth: Option<ServiceAuth>,
-    pool_operator_auth: Option<ServiceAuth>,
+    activator_auth: Option<ServiceAuth>,
     incarnation: String,
     service_only: bool,
 }
@@ -35,8 +34,7 @@ impl AgentExtension {
     pub fn new(api: Arc<AgentApi>) -> Self {
         Self {
             api: Some(api),
-            route_probe_auth: None,
-            pool_operator_auth: None,
+            activator_auth: None,
             incarnation: uuid::Uuid::new_v4().to_string(),
             service_only: false,
         }
@@ -45,8 +43,7 @@ impl AgentExtension {
     pub fn instance_only() -> Self {
         Self {
             api: None,
-            route_probe_auth: None,
-            pool_operator_auth: None,
+            activator_auth: None,
             incarnation: uuid::Uuid::new_v4().to_string(),
             service_only: false,
         }
@@ -57,13 +54,8 @@ impl AgentExtension {
         self
     }
 
-    pub fn with_pool_operator(mut self, token: &str) -> Result<Self, String> {
-        self.pool_operator_auth = Some(ServiceAuth::new(token)?);
-        Ok(self)
-    }
-
-    pub fn with_route_probe(mut self, token: &str) -> Result<Self, String> {
-        self.route_probe_auth = Some(ServiceAuth::new(token)?);
+    pub fn with_activator_auth(mut self, token: &str) -> Result<Self, String> {
+        self.activator_auth = Some(ServiceAuth::new(token)?);
         Ok(self)
     }
 
@@ -72,21 +64,30 @@ impl AgentExtension {
         ingress: &Ingress,
         request: Request<Incoming>,
     ) -> Response<ProxyBody> {
-        if request.method() != http::Method::POST
-            || !self.route_probe_auth.as_ref().is_some_and(|auth| {
-                auth.accepts(
-                    request
-                        .headers()
-                        .get(header::AUTHORIZATION)
-                        .and_then(|value| value.to_str().ok()),
-                )
-            })
-        {
-            return response_text(
-                StatusCode::UNAUTHORIZED,
-                "route probe authentication required",
-            );
+        if request.method() != http::Method::POST {
+            return response_text(StatusCode::METHOD_NOT_ALLOWED, "route probe requires POST");
         }
+        let identity = match ingress
+            .authenticator()
+            .authenticate_adx_request(&request)
+            .await
+        {
+            Ok(identity) => Some(identity),
+            Err(_)
+                if !request.headers().contains_key(ADX_AUTH_HEADER)
+                    && self.activator_auth.as_ref().is_some_and(|auth| {
+                        auth.accepts(
+                            request
+                                .headers()
+                                .get(header::AUTHORIZATION)
+                                .and_then(|value| value.to_str().ok()),
+                        )
+                    }) =>
+            {
+                None
+            }
+            Err(error) => return response_text(error.status(), &error.to_string()),
+        };
         let Ok(body) = Limited::new(request.into_body(), 1024).collect().await else {
             return response_text(StatusCode::BAD_REQUEST, "invalid route probe body");
         };
@@ -94,11 +95,25 @@ impl AgentExtension {
         else {
             return response_text(StatusCode::BAD_REQUEST, "invalid route probe request");
         };
-        if ingress.observes_running_route(
-            &observation.tenant,
-            &observation.environment,
-            &observation.runtime,
-        ) {
+        let tenant = match identity.as_ref() {
+            Some(identity) => {
+                if observation
+                    .tenant
+                    .as_ref()
+                    .is_some_and(|tenant| tenant != &identity.tenant_id)
+                {
+                    return response_text(StatusCode::NOT_FOUND, "");
+                }
+                &identity.tenant_id
+            }
+            None => match observation.tenant.as_ref() {
+                Some(tenant) => tenant,
+                None => {
+                    return response_text(StatusCode::BAD_REQUEST, "route probe tenant required")
+                }
+            },
+        };
+        if ingress.observes_running_route(tenant, &observation.environment, &observation.runtime) {
             response_text(StatusCode::NO_CONTENT, "")
         } else {
             response_text(StatusCode::NOT_FOUND, "")
@@ -142,7 +157,6 @@ impl AgentExtension {
             "x-adx-binding-urn",
             "x-adx-admission-id",
             "x-adx-session-revision",
-            crate::service_admin::OPERATOR_HEADER,
             "x-adx-request-id",
             adx_agent_core::session::SESSION_TTL_HEADER,
         ] {
@@ -277,15 +291,7 @@ impl IngressExtension for AgentExtension {
         {
             Ok(identity) => match &self.api {
                 Some(api) if crate::service_admin::matches(request.uri().path()) => {
-                    let operator = self.pool_operator_auth.as_ref().is_some_and(|auth| {
-                        auth.accepts(
-                            request
-                                .headers()
-                                .get(crate::service_admin::OPERATOR_HEADER)
-                                .and_then(|value| value.to_str().ok()),
-                        )
-                    });
-                    api.service_pool_management(request, &identity.tenant_id, operator)
+                    api.service_pool_management(request, &identity.tenant_id)
                         .await
                 }
                 Some(api) => api.management(request, &identity.tenant_id).await,

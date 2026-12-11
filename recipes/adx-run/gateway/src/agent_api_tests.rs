@@ -216,6 +216,116 @@ async fn connection(
         .unwrap();
     (sender, serving, tokio::spawn(connection.with_upgrades()))
 }
+#[tokio::test]
+async fn route_probe_checks_the_authenticated_tenant_and_runtime() {
+    use adx_agent_core::activator::ROUTE_READINESS_PATH;
+
+    const TOKEN: &str = "test-activator-service-token-at-least-32-bytes";
+    let routes = Arc::new(RouteStore::new());
+    routes.set_ready(true);
+    routes.put(
+        serde_json::from_value(serde_json::json!({
+            "instanceID": "env", "instanceStatus": {"code": 3},
+            "tenantID": "tenant", "environmentID": "runtime",
+            "environmentIP": "127.0.0.1", "nodeProxyAddress": "127.0.0.1:1"
+        }))
+        .unwrap(),
+    );
+    for (auth, cases) in [
+        (
+            IngressAuthenticator::with_verifier(Arc::new(Identity)),
+            vec![
+                (None, false, None, "runtime", StatusCode::UNAUTHORIZED),
+                (
+                    Some("tenant"),
+                    false,
+                    None,
+                    "runtime",
+                    StatusCode::NO_CONTENT,
+                ),
+                (
+                    Some("other"),
+                    false,
+                    Some("tenant"),
+                    "runtime",
+                    StatusCode::NOT_FOUND,
+                ),
+                (Some("other"), true, None, "runtime", StatusCode::NOT_FOUND),
+                (
+                    Some("tenant"),
+                    false,
+                    None,
+                    "old-runtime",
+                    StatusCode::NOT_FOUND,
+                ),
+                (
+                    None,
+                    true,
+                    Some("tenant"),
+                    "runtime",
+                    StatusCode::NO_CONTENT,
+                ),
+            ],
+        ),
+        (
+            IngressAuthenticator::for_unauthenticated_tenant("tenant".into()).unwrap(),
+            vec![
+                (None, false, None, "runtime", StatusCode::NO_CONTENT),
+                (None, true, Some("other"), "runtime", StatusCode::NOT_FOUND),
+            ],
+        ),
+    ] {
+        let gateway = Arc::new(
+            Ingress::new(
+                Arc::new(IngressRouteResolver::new(routes.clone())),
+                DataPlaneL4Connector::new(H2PoolConfig::default()),
+                auth,
+                50090,
+                8765,
+                "127.0.0.1:1",
+                vec![],
+            )
+            .with_extension(Arc::new(
+                AgentExtension::instance_only()
+                    .with_activator_auth(TOKEN)
+                    .unwrap(),
+            )),
+        );
+        let (mut sender, server, client) =
+            connection(gateway, IngressSecurity::AuthenticatedHttp).await;
+        for (key, service, tenant, runtime, expected) in cases {
+            let mut request = Request::post(ROUTE_READINESS_PATH);
+            if let Some(key) = key {
+                request = request.header("x-adx-auth", key);
+            }
+            if service {
+                request = request.header("authorization", format!("Bearer {TOKEN}"));
+            }
+            let response = sender
+                .send_request(
+                    request
+                        .body(Full::new(Bytes::from(
+                            serde_json::json!({
+                                "tenant": tenant, "environment": "env", "runtime": runtime,
+                            })
+                            .to_string(),
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "key={key:?} tenant={tenant:?} runtime={runtime}"
+            );
+            response.collect().await.unwrap();
+        }
+        client.abort();
+        server.abort();
+    }
+}
+
 fn request(
     method: &str,
     path: &str,

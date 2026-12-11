@@ -16,20 +16,27 @@ pub struct RouteProbeConfig {
     pub ca_file: Option<PathBuf>,
     #[serde(default)]
     pub allow_plaintext: bool,
+    #[serde(default)]
+    pub unauthenticated: bool,
 }
 
 pub struct HttpRouteProbe {
     url: reqwest::Url,
-    authorization: HeaderValue,
+    authorization: Option<HeaderValue>,
     client: reqwest::Client,
 }
 
 impl HttpRouteProbe {
     pub fn new(config: RouteProbeConfig, token: &str) -> Result<Self> {
-        validate_service_token(token).map_err(Error::Invalid)?;
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| Error::Invalid("invalid route probe token".into()))?;
-        authorization.set_sensitive(true);
+        let authorization = if config.unauthenticated {
+            None
+        } else {
+            validate_service_token(token).map_err(Error::Invalid)?;
+            let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| Error::Invalid("invalid Activator service token".into()))?;
+            authorization.set_sensitive(true);
+            Some(authorization)
+        };
         let mut url =
             service_origin(&config.url, config.allow_plaintext).map_err(Error::Invalid)?;
         url.set_path(ROUTE_READINESS_PATH);
@@ -56,12 +63,13 @@ impl HttpRouteProbe {
 #[async_trait::async_trait]
 impl RouteReadiness for HttpRouteProbe {
     async fn is_ready(&self, tenant: &str, environment: &str, runtime: &str) -> Result<bool> {
-        let response = self
-            .client
-            .post(self.url.clone())
-            .header(reqwest::header::AUTHORIZATION, self.authorization.clone())
+        let mut request = self.client.post(self.url.clone());
+        if let Some(authorization) = &self.authorization {
+            request = request.header(reqwest::header::AUTHORIZATION, authorization.clone());
+        }
+        let response = request
             .json(&RouteReadinessRequest {
-                tenant: tenant.into(),
+                tenant: Some(tenant.into()),
                 environment: environment.into(),
                 runtime: runtime.into(),
             })
@@ -99,17 +107,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explicitly_allowed_http_route_probe_sends_authenticated_observation() {
+    async fn explicitly_allowed_http_route_probe_uses_configured_authentication() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let router = Router::new().route(
             ROUTE_READINESS_PATH,
             post(
                 |headers: HeaderMap, Json(observation): Json<RouteReadinessRequest>| async move {
-                    assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
-                    assert_eq!(observation.tenant, "default");
+                    if observation.runtime == "runtime-1" {
+                        assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
+                    } else {
+                        assert!(!headers.contains_key("authorization"));
+                    }
+                    assert_eq!(observation.tenant.as_deref(), Some("default"));
                     assert_eq!(observation.environment, "environment-1");
-                    assert_eq!(observation.runtime, "runtime-1");
                     StatusCode::NO_CONTENT
                 },
             ),
@@ -123,6 +134,17 @@ mod tests {
         let probe = HttpRouteProbe::new(config, TOKEN).unwrap();
         assert!(probe
             .is_ready("default", "environment-1", "runtime-1")
+            .await
+            .unwrap());
+        let config = serde_json::from_value(serde_json::json!({
+            "url": format!("http://{address}"),
+            "allow_plaintext": true,
+            "unauthenticated": true
+        }))
+        .unwrap();
+        let probe = HttpRouteProbe::new(config, TOKEN).unwrap();
+        assert!(probe
+            .is_ready("default", "environment-1", "runtime-2")
             .await
             .unwrap());
         server.abort();

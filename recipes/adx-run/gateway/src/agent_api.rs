@@ -32,6 +32,17 @@ pub struct AgentConfig {
     pub timeout_seconds: u64,
     pub activator: Option<ActivatorClientConfig>,
 }
+impl AgentConfig {
+    pub fn activator_token(&self) -> Result<String, Error> {
+        let settings = self
+            .activator
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
+        std::env::var(&settings.token_env)
+            .map_err(|_| Error::Invalid("Activator token environment variable missing".into()))
+    }
+}
+
 pub struct AgentApi {
     pub managed: Arc<ManagedService>,
     pub request_timeout: Duration,
@@ -50,11 +61,10 @@ impl AgentApi {
                 Error::Invalid("Agent timeout must be positive and representable".into()).into(),
             );
         }
+        let token = config.activator_token()?;
         let settings = config
             .activator
             .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
-        let token = std::env::var(&settings.token_env)
-            .map_err(|_| Error::Invalid("Activator token environment variable missing".into()))?;
         let ca = settings.ca_path.map(std::fs::read).transpose()?;
         let control = Arc::new(match settings.discovery {
             Some(discovery) => {

@@ -13,8 +13,6 @@ use http::{header, Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
 use serde::Deserialize;
 
-pub(crate) const OPERATOR_HEADER: &str = "x-adx-pool-authorization";
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OperationInput {
@@ -44,32 +42,15 @@ pub(crate) fn matches(path: &str) -> bool {
     route(path).is_some()
 }
 
-pub(crate) fn requires_operator(request: &Request<Incoming>) -> bool {
-    request.method() != Method::GET
-        || route(request.uri().path()).is_none_or(|path| {
-            !matches!(
-                path.as_slice(),
-                [_, "aliases", _, "service-pool", "sessions", ..]
-            )
-        })
-}
-
 impl AgentApi {
     pub(crate) async fn service_pool_management(
         &self,
         request: Request<Incoming>,
         tenant: &str,
-        operator: bool,
     ) -> Response<ProxyBody> {
-        if requires_operator(&request) && !operator {
-            return response_text(
-                StatusCode::FORBIDDEN,
-                "service pool operator authorization required",
-            );
-        }
         let context = RequestContext::new(self.request_timeout);
         match context
-            .run(self.handle_service_pool(request, tenant, &context, operator))
+            .run(self.handle_service_pool(request, tenant, &context))
             .await
         {
             Ok(response) => response,
@@ -85,7 +66,6 @@ impl AgentApi {
         request: Request<Incoming>,
         tenant: &str,
         context: &RequestContext,
-        operator: bool,
     ) -> Result<Response<ProxyBody>, Error> {
         let (head, body) = request.into_parts();
         let parts = route(head.uri.path()).ok_or(Error::NotFound)?;
@@ -119,19 +99,10 @@ impl AgentApi {
                 },
                 _ => return Err(Error::NotFound),
             };
-            let mut value = self
+            let value = self
                 .managed
                 .query_service_pool(context, &PoolQuery { scope, query })
                 .await?;
-            if !operator {
-                if let Some(mapping) = value
-                    .get_mut("session")
-                    .and_then(|session| session.get_mut("mapping"))
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    mapping.retain(|key, _| matches!(key.as_str(), "version" | "revision"));
-                }
-            }
             return Ok(json_response(StatusCode::OK, &value, None));
         }
         if query.is_some() {
