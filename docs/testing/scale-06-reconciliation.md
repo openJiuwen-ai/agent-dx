@@ -313,3 +313,52 @@ execution and successful later cleanup. The final broad command passes. The
 explicit all-feature workspace Clippy attempt in `admission-final/clippy-all.log`
 still stops in unchanged macOS-incompatible AFS code; the successful default Rust
 gate covers all features and targets of the supported Core workspace.
+
+## PR review of admission checks
+
+PR #579 was opened against master `00c94358767c3ab48fba089bf1dfc9468ec11d1f`.
+Its additional Helm and Coordinator-test commits do not overlap this change's
+files. The review inspected reconciliation error handling, queue bounds,
+ownership checks, native cleanup locks, lifecycle notifications and configuration.
+
+Two overly broad admission paths were reproduced and corrected:
+
+1. An individual adoption error set the node-wide allocation fence. It now keeps
+   the current reservation and retries the affected Environment, while peer
+   control and new allocations continue under the existing resource policies.
+   A pending adoption still prevents advancing the applied version.
+2. A directory version regression in the same session/epoch/recovery identity
+   returned a generic application error, which the caller used to close admission.
+   It now returns the existing stale-catalog outcome: discard the old response,
+   retain the last trusted catalog/admission, and sample inventory before applying
+   the next complete authority response. The stale response cannot authorize cleanup.
+
+The first contract injects a conflicting local reservation, exercises healthy peer
+control and a separate reservation, repairs the injected discrepancy, then verifies
+adoption retries successfully without a new directory version. The second uses the
+actual gRPC cycle, injects a regressed directory and an orphan, verifies admission
+and execution preservation, then confirms a fresh inventory and successful removal.
+
+```sh
+cargo test --locked -p adxlet --lib reconciliation:: -j 2 -- --test-threads=2
+cargo test --locked -p adxlet --test node_reconciliation --test reconciliation -j 2 -- --test-threads=2 \
+  --skip reference_recovery::startup_and_recovery_consume_only_complete_reference_views
+```
+
+| Review contract | Tests | Exit | Log |
+| --- | --- | ---: | --- |
+| Adoption conflict before correction | 1 failed | 101 | `pr-review-red/adoption.log` |
+| Regressed directory before correction | 1 failed | 101 | `pr-review-red/regression.log` |
+| Reconciliation unit contracts after correction | 37 passed | 0 | `pr-review-green/lib.log` |
+| Node and reconciliation integration after correction | 34 + 81 passed; 1 baseline case filtered | 0 | `pr-review-green/integration.log` |
+| Full adxlet package with the same two baseline exclusions | 716 passed, 1 ignored, 2 filtered | 0 | `pr-review-final/adxlet.log` |
+| Format and default Rust gate after review | Passed | 0 | `pr-review-final/fmt.log`, `pr-review-final/rust-check.log` |
+
+Retained checks have concrete ownership or progress purposes: complete initial
+authority/inventory and journal/ledger preparation, session invalidation, malformed
+global facts, complete shared references, execution/generation/Controller identity,
+same-backend-ID deletion confirmation, bounded background queues, and positive
+audit intervals/batches. The same-ID guard prevents a late delete from removing a
+new execution; it does not serialize different backend IDs. Queue saturation keeps
+retry state and accepts replacements without denying ordinary Environment admission.
+Read errors preserve trusted live state; incomplete data never becomes empty authority.

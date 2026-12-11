@@ -314,10 +314,12 @@ async fn identity_changes_force_conversion_and_regression_keeps_previous_authori
     bad.version.session = "new".into();
     bad.version.epoch = 2;
     bad.version.snapshots = 0;
-    assert!(n
-        .compare_live(basis(false, vec![]), bad, Duration::ZERO)
-        .await
-        .is_err());
+    assert!(matches!(
+        n.compare_live(basis(false, vec![]), bad, Duration::ZERO)
+            .await
+            .unwrap(),
+        ReconciliationOutcome::StaleCatalog
+    ));
     assert_eq!(
         n.live_reconciliation
             .lock()
@@ -561,4 +563,83 @@ async fn a_healthy_inventory_larger_than_the_batch_does_not_close_node_admission
     .unwrap();
     assert!(n.live_reconciliation.lock().await.inventory.len() >= 272);
     assert!(n.accepting_allocations());
+}
+
+#[tokio::test]
+async fn one_adoption_conflict_keeps_peer_admission_and_retries_the_object() {
+    let (n, _) = node();
+    let healthy = record(0, true);
+    for _ in 0..3 {
+        compare(&n, std::slice::from_ref(&healthy), 1).await;
+    }
+    let blocked = record(1, true);
+    let conflicting = Resources {
+        cpu_millis: 2,
+        memory_bytes: 2,
+        disk_bytes: 0,
+    };
+    n.services
+        .admission
+        .lock()
+        .unwrap()
+        .ledger
+        .restore(&blocked.runtime.id, conflicting)
+        .unwrap();
+    let records = [healthy.clone(), blocked.clone()];
+    assert!(matches!(
+        compare(&n, &records, 2).await,
+        ReconciliationOutcome::Incomplete(_)
+    ));
+    assert!(
+        n.accepting_allocations(),
+        "one adoption conflict must stay local to its Environment"
+    );
+    assert!(!n
+        .environments
+        .lock()
+        .unwrap()
+        .contains_key(&blocked.spec.id));
+    assert_eq!(
+        n.used().cpu_millis,
+        healthy.spec.resources.cpu_millis + conflicting.cpu_millis
+    );
+    assert_ne!(
+        n.live_reconciliation
+            .lock()
+            .await
+            .applied
+            .as_ref()
+            .unwrap()
+            .directory,
+        2
+    );
+    n.environment(healthy.spec.clone(), healthy.assignment.clone())
+        .unwrap()
+        .ensure_running("healthy-during-adoption-retry".into())
+        .await
+        .unwrap();
+    let other = record(2, true);
+    let reservation = n.reserve_local(&other.spec).unwrap();
+    n.release_local(&other.spec.id, &reservation).unwrap();
+    // Repair the injected local ledger discrepancy. The same authority version
+    // must still retry the failed adoption rather than requiring a new update.
+    n.services
+        .admission
+        .lock()
+        .unwrap()
+        .ledger
+        .release(&blocked.runtime.id)
+        .unwrap();
+    for _ in 0..4 {
+        compare(&n, &records, 2).await;
+    }
+    assert!(n
+        .environments
+        .lock()
+        .unwrap()
+        .contains_key(&blocked.spec.id));
+    let state = n.live_reconciliation.lock().await;
+    assert_eq!(state.received, state.applied);
+    assert!(n.accepting_allocations());
+    assert_eq!(n.used().cpu_millis, 2);
 }

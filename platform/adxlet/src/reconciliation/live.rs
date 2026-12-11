@@ -199,9 +199,9 @@ impl Adxlet {
                 && (version.directory < old.directory || version.snapshots < old.snapshots)
         }) {
             state.retry = true;
-            return Err(Error::Unavailable(
-                "inspection directory version regressed".into(),
-            ));
+            // Discard the stale response and resample before the next apply.
+            // The last validated authority still owns this live session.
+            return Ok(ReconciliationOutcome::StaleCatalog);
         }
         if !basis.full
             && state.received.as_ref().is_some_and(|old| {

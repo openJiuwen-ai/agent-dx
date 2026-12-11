@@ -1033,3 +1033,40 @@ async fn live_inventory_failure_preserves_admission_and_observed_executions() {
     assert!(runtime.actual.lock().unwrap().is_empty());
     assert!(node.accepting_allocations());
 }
+
+#[tokio::test]
+async fn regressed_directory_retries_without_closing_live_admission_or_authorizing_cleanup() {
+    let runtime = Arc::new(Runtime::default());
+    let node = authority::manager(runtime.clone());
+    let mut fixture = authority::Fixture::new().await;
+    fixture.cycle(&node).await.unwrap();
+    fixture.cycle(&node).await.unwrap();
+    runtime
+        .actual
+        .lock()
+        .unwrap()
+        .push(orphan("wait-for-fresh-authority"));
+    *fixture.authority.inspection_pages.lock().unwrap() =
+        vec![adx_protocol::control::InspectNodeResponse {
+            coordinator_epoch: 0,
+            node_directory_version: 0,
+            references_version: "0/1/1".into(),
+            complete: true,
+            ..Default::default()
+        }];
+    assert!(fixture.cycle(&node).await.is_err());
+    assert!(
+        node.accepting_allocations(),
+        "a stale view must retain last trusted live admission"
+    );
+    assert!(fixture.registration.accepting_allocations);
+    assert_eq!(runtime.actual.lock().unwrap().len(), 1);
+    let reservation = node.reserve_local(&creating_spec()).unwrap();
+    node.release_local("creating", &reservation).unwrap();
+    let scans = runtime.scans.load(Ordering::SeqCst);
+    fixture.authority.inspection_pages.lock().unwrap().clear();
+    fixture.cycle(&node).await.unwrap();
+    assert_eq!(runtime.scans.load(Ordering::SeqCst), scans + 1);
+    assert!(runtime.actual.lock().unwrap().is_empty());
+    assert!(node.accepting_allocations());
+}

@@ -254,7 +254,7 @@ impl Adxlet {
         let mut stale = false;
         let (mut failure, previously_stale) = self.completed_comparisons();
         stale |= previously_stale;
-        let mut allocation_fenced =
+        let allocation_fenced =
             basis.inventory.is_err() && self.authority_reconciling.load(Ordering::Acquire);
         for (id, (_, assignment, handle)) in basis.controllers {
             let current = self
@@ -298,7 +298,9 @@ impl Adxlet {
                 }
                 Ok(None) => (),
                 Err(error) => {
-                    allocation_fenced = true;
+                    // Keep the current ledger and retry this object. A failed
+                    // adoption cannot withdraw admission for unrelated objects.
+                    adx_observability::warn!(environment_id=%record.spec.id, %error, "environment adoption deferred");
                     failure = Some(error);
                 }
             }
