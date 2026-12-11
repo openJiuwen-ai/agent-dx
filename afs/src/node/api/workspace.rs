@@ -861,7 +861,7 @@ impl WorkspaceApi {
         let attributes = match self.attributes(&location, &info, deadline) {
             Ok(attributes) => Some(attributes),
             Err(error) if error.code == "claim_conflict" => return Err(ApiError::missing()),
-// 上面已确认会话仍在。此处的失败是单次属性读取（超时、目录暂不可读），
+            // 上面已确认会话仍在。此处的失败是单次属性读取（超时、目录暂不可读），
             // 不是 Home 会话丢失：uid/gid/mode 留空。端点没有 host 时 state 为 degraded。
             // 会话丢失不会落到这个分支，它在 `require_current_home` 返回 503。
             Err(error) => {
@@ -1108,7 +1108,7 @@ impl WorkspaceApi {
                         }
                     }
                 };
-items.push(self.record(
+                items.push(self.record(
                     &owner,
                     &location,
                     &info,

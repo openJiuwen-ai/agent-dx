@@ -592,7 +592,8 @@ async fn workspace_http_log_contract() {
         .request_with_id("GET", "/v1/workspaces", Value::Null, Some("list-req"))
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(response["complete"], true);
+    // 与 list_returns_snapshot_when_node_details_fail 一致：节点详情失败是不完整快照。
+    assert_eq!(response["complete"], false);
     assert_eq!(response["total"], 1);
     assert!(response["items"][0]["node_ip"].is_null());
     assert!(response["items"][0]["uid"].is_null());
