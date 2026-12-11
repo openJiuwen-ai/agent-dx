@@ -212,13 +212,13 @@ impl Session {
         }
         let mut command = redis::cmd("EVAL");
         command
-            .arg(
+            .arg(membership::script(
                 r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
             if redis.call('HGET',KEYS[1],ARGV[2]) ~= ARGV[3] then return 0 end
-            redis.call('HDEL',KEYS[1],ARGV[2]); return 1
+            environment_remove(ARGV[2]); return 1
         "#,
-            )
+            ))
             .arg(1)
             .arg(&self.store.key)
             .arg(self.epoch.to_string())
@@ -453,7 +453,7 @@ impl Session {
                     None
                 };
             let mut command = redis::cmd("EVAL");
-            command.arg(format!("{}{}", business_summary::APPLY, r#"
+            command.arg(format!("{}{}{}", membership::LUA, business_summary::APPLY, r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return {-1,''} end
                 local function aliases(value)
                     for i=6,#KEYS do
@@ -484,7 +484,7 @@ impl Session {
                 business_apply(KEYS[3],facts)
                 redis.call('HSET',KEYS[3],facts[1],facts[3])
                 if #family ~= 0 then redis.call('HSET',KEYS[5],family[1],family[3]) end
-                redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
+                environment_put(ARGV[2],ARGV[4])
                 redis.call('HINCRBY',KEYS[1],'node-ownership:' .. string.sub(ARGV[8],14),1)
                 aliases(ARGV[4])
                 local cursor=14

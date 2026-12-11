@@ -1,101 +1,77 @@
 //! Offline registration GC and authenticated planned departure.
 use super::*;
 
-impl State {
-    async fn retire_empty_node(&mut self, id: &str, now: u64, retention: u64) -> Result<bool> {
-        let Some(node) = self.nodes.get(id) else {
-            return Ok(false);
-        };
-        let Some(session) = node.session.as_ref() else {
-            return Ok(false);
-        };
-        if self
-            .claims_in_flight
-            .values()
-            .any(|nodes| nodes.contains_key(id))
-            || self
-                .lifecycle
-                .environments
-                .values()
-                .any(|e| e.assignment.node_id == id)
-            || self
-                .scheduler
-                .snapshot()
-                .environments()
-                .values()
-                .any(|e| e.node_id == id)
-        {
-            return Ok(false);
-        }
-        let session_id = session.id.clone();
-        self.set_recovery(true);
-        let retired = self
-            .session
-            .retire_expired_node(id, &session_id, now, retention)
-            .await?;
-        if retired {
-            self.scheduler.forget_node(id)?;
-            self.nodes.remove(id);
-            self.live.remove(id);
-            self.recovering.remove(id);
-            self.metrics.remove_node(id);
-        }
-        self.set_recovery(false);
-        Ok(retired)
-    }
-}
 impl CoordinatorRpc {
-    /// Bound durable retirement to sixteen empty offline nodes per maintenance pass.
+    /// Retire at most sixteen empty offline nodes; all Redis work runs off State.
     pub async fn collect_retired_nodes(&self, retention: Duration) -> Result<usize> {
         if retention.is_zero() {
             return Err(Error::Invalid("node retention must be positive".into()));
         }
+        self.collect_retired_nodes_matching(retention, None).await
+    }
+
+    async fn collect_retired_nodes_matching(
+        &self,
+        retention: Duration,
+        only: Option<&str>,
+    ) -> Result<usize> {
         let now = super::recovery::now()?;
-        let mut state = self.0.recovered_state().await?;
-        state.healthy()?;
-        let eligible: Vec<_> = state
-            .nodes
-            .iter()
-            .filter(|(id, node)| {
-                node.retirement.as_ref().is_some_and(|r| {
-                    r.unregistered
-                        || now.saturating_sub(r.since_unix_seconds) >= retention.as_secs()
-                }) && state.live.get(*id).is_none_or(|live| live.expired)
-            })
-            .filter_map(|(id, node)| node.session.as_ref().map(|_| id.clone()))
-            .collect();
-        if eligible.is_empty() {
-            return Ok(0);
-        }
-        // Scan Environment references once, rather than once per offline node.
-        let referenced: BTreeSet<_> = state
-            .lifecycle
-            .environments
-            .values()
-            .map(|e| e.assignment.node_id.clone())
-            .collect();
-        let task = state.session.upgrade_task().await?;
-        let candidates: Vec<_> = eligible
-            .into_iter()
-            .filter(|id| {
-                !referenced.contains(id.as_str())
-                    && !task
-                        .as_ref()
-                        .is_some_and(|t| t.retains_offline_worker(&state.nodes[id]))
-                    && !state
-                        .claims_in_flight
-                        .values()
-                        .any(|nodes| nodes.contains_key(id))
-            })
-            .take(16)
-            .collect();
+        let (session, generation, candidates) = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            let candidates: Vec<_> = state
+                .nodes
+                .iter()
+                .filter(|(id, node)| {
+                    only.is_none_or(|only| id.as_str() == only)
+                        && node.session.is_some()
+                        && node.retirement.as_ref().is_some_and(|r| {
+                            r.unregistered
+                                || now.saturating_sub(r.since_unix_seconds) >= retention.as_secs()
+                        })
+                        && state.live.get(*id).is_none_or(|live| live.expired)
+                        && !state.pending_failures.contains_key(*id)
+                        && !state.claims_by_node.contains_key(*id)
+                        && !state.lifecycle.environments.node_has_records(id)
+                })
+                .take(16)
+                .map(|(id, node)| (id.clone(), node.clone()))
+                .collect();
+            (state.session.clone(), state.recovery_generation, candidates)
+        };
         let mut completed = 0;
-        for id in candidates {
-            completed += usize::from(
-                state
-                    .retire_empty_node(&id, now, retention.as_secs())
-                    .await?,
-            );
+        for (id, node) in candidates {
+            let session_id = &node.session.as_ref().ok_or(Error::Conflict)?.id;
+            let retired = session
+                .retire_expired_node(&id, session_id, now, retention.as_secs())
+                .await;
+            let mut state = self.0.state.lock().await;
+            let retired = match retired {
+                Ok(retired) => retired,
+                Err(error) => {
+                    state.set_recovery(true);
+                    return Err(error);
+                }
+            };
+            if retired {
+                if !state.needs_recovery
+                    && state.recovery_generation == generation
+                    && state.session.epoch() == session.epoch()
+                    && state.nodes.get(&id) == Some(&node)
+                {
+                    if let Err(error) = state.scheduler.forget_node(&id) {
+                        state.set_recovery(true);
+                        return Err(error);
+                    }
+                    state.nodes.remove(&id);
+                    state.live.remove(&id);
+                    state.recovering.remove(&id);
+                    state.metrics.remove_node(&id);
+                    completed += 1;
+                } else {
+                    state.set_recovery(true);
+                }
+            }
         }
         if completed > 0 {
             self.0.changed.notify_waiters();
@@ -117,11 +93,12 @@ impl CoordinatorRpc {
                 "node identity does not match certificate",
             ));
         }
-        let mut state = self.0.recovered_state().await.map_err(status)?;
+        let state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         if !state.nodes.contains_key(&r.node_id) {
-            if state
-                .session
+            let session = state.session.clone();
+            drop(state);
+            if session
                 .is_unregistered_node(&r.node_id, &r.session_id)
                 .await
                 .map_err(status)?
@@ -139,18 +116,19 @@ impl CoordinatorRpc {
         {
             return Err(Status::failed_precondition("node session replaced"));
         }
-        state
-            .invalidate_node_for(&r.node_id, NodeLoss::Unregistered)
+        drop(state);
+        self.invalidate_node_off_state(&r.node_id, true, false, Some(&r.session_id), None)
             .await
             .map_err(status)?;
-        state
-            .retired_sessions
-            .insert((r.node_id.clone(), r.session_id));
+        {
+            let mut state = self.0.state.lock().await;
+            state
+                .retired_sessions
+                .insert((r.node_id.clone(), r.session_id));
+        }
         self.0.changed.notify_waiters();
-        // Existing Environment references retain their recovery/cleanup context;
-        // an already drained node can leave the directory immediately.
-        state
-            .retire_empty_node(&r.node_id, super::recovery::now().map_err(status)?, 0)
+        // The ordinary collector checks durable membership and re-registration.
+        self.collect_retired_nodes_matching(Duration::ZERO, Some(&r.node_id))
             .await
             .map_err(status)?;
         Ok(Response::new(pb::UnregisterNodeResponse {}))

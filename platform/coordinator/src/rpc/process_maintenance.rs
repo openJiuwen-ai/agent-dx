@@ -830,7 +830,11 @@ impl CoordinatorRpc {
                     self.0.changed.notify_waiters();
                 }
                 if state.heartbeat_expired(&request.node_id, self.0.heartbeat_timeout) {
-                    state.invalidate_node(&request.node_id).await?;
+                    drop(state);
+                    self.invalidate_node_off_state(&request.node_id, false, true, None, None)
+                        .await?;
+                    state = self.0.recovered_state().await?;
+                    state.healthy()?;
                     self.0.changed.notify_waiters();
                 }
                 if !state.in_process_maintenance(&request.node_id)

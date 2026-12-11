@@ -278,6 +278,15 @@ impl EnvironmentCatalog {
         prepared
     }
 
+    pub(in super::super) fn node_has_records(&self, node: &str) -> bool {
+        let directory = read(&self.directory);
+        let nodes = read(&directory.nodes[directory.node_shard(node)]);
+        nodes
+            .members
+            .get(node)
+            .is_some_and(|members| !members.records.is_empty())
+    }
+
     /// O(log(nodes) + members): an empty node never visits the global catalog.
     pub(in super::super) fn node_records(&self, node: &str) -> NodeRecords {
         let directory = read(&self.directory);

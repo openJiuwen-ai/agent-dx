@@ -756,6 +756,35 @@ impl Session {
         cleanup: Option<&adx_core::CheckpointCleanup>,
     ) -> Result<bool> {
         let field = format!("environment:{}", record.spec.id);
+        let previous_record = previous.map(decode::<StoredEnvironment>).transpose()?;
+        let mut assignment_checks = checks.to_vec();
+        if previous_record
+            .as_ref()
+            .is_none_or(|old| old.assignment != record.assignment)
+        {
+            let node_field = format!("node:{}", record.assignment.node_id);
+            let expected = checks.iter().find(|(field, _)| field == &node_field);
+            let node_value = if let Some((_, value)) = expected {
+                value.clone()
+            } else if let Some(catalog) = catalog {
+                catalog.control.get(&node_field).cloned()
+            } else {
+                self.store
+                    .fields([node_field.clone()])
+                    .await?
+                    .into_iter()
+                    .next()
+                    .flatten()
+            };
+            let node: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
+            if node.retirement.is_some() {
+                return Err(Error::Conflict);
+            }
+            if expected.is_none() {
+                assignment_checks.push((node_field, node_value));
+            }
+        }
+        let checks = &assignment_checks;
         let Some(catalog) = catalog else {
             return Box::pin(self.store.object_cas_checked_with_cleanup(
                 header,
@@ -859,7 +888,7 @@ impl Session {
         }
         let _access = self.store.lock_artifacts(&references)?;
         let mut command = redis::cmd("EVAL");
-        command.arg(format!("{}{}", business_summary::APPLY, r#"
+        command.arg(format!("{}{}{}", membership::LUA, business_summary::APPLY, r#"
             if redis.call('HGET',KEYS[1],'header') ~= ARGV[1] then return 0 end
             local expected=cjson.decode(ARGV[3])
             for field,value in pairs(expected) do if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end end
@@ -867,7 +896,7 @@ impl Session {
             if facts[1] ~= '' and (redis.call('HGET',KEYS[4],facts[1]) or '') ~= facts[2] then return 0 end
             business_apply(KEYS[4],facts)
                 local cursor=6
-            for _=1,tonumber(ARGV[5]) do redis.call('HSET',KEYS[1],ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
+            for _=1,tonumber(ARGV[5]) do environment_put(ARGV[cursor],ARGV[cursor+1]); cursor=cursor+2 end
             local count=tonumber(ARGV[cursor]); cursor=cursor+1
             for _=1,count do
                 if ARGV[cursor+1] == '' then redis.call('HDEL',KEYS[2],ARGV[cursor])

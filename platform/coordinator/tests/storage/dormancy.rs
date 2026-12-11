@@ -562,13 +562,9 @@ async fn scoped_retirement_requires_an_expired_session_with_task_proof() {
             .await
             .unwrap());
         let offline = session.invalidate_node(id, sid).await.unwrap();
-        let since = offline.nodes[id]
-            .retirement
-            .as_ref()
-            .unwrap()
-            .since_unix_seconds;
+        let since = offline.node.retirement.as_ref().unwrap().since_unix_seconds;
         if let Some(corrupt_pause) = corrupt_pause {
-            let mut candidate = offline.nodes[id].clone();
+            let mut candidate = offline.node.clone();
             let pause = candidate.upgrade_pause.as_mut().unwrap();
             if corrupt_pause == "wrong-task" {
                 pause.task_id = "other-upgrade".into();

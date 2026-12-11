@@ -16,8 +16,10 @@ mod collection;
 mod create_receipts;
 mod credentials;
 mod failure;
+pub use failure::NodeFailure;
 pub(crate) use failure::NodeLoss;
 pub(crate) mod inspection;
+mod membership;
 mod node_retirement;
 mod observability;
 use observability::CounterUpdate;
@@ -77,7 +79,8 @@ elseif old ~= ARGV[1] then return 0 end
 if #ARGV == 3 then
   redis.call('HSET', KEYS[1], 'header', ARGV[2], 'epoch', ARGV[#ARGV])
 else
-  redis.call('HSET', KEYS[1], 'header', ARGV[2], ARGV[3], ARGV[4])
+  redis.call('HSET', KEYS[1], 'header', ARGV[2])
+  environment_put(ARGV[3], ARGV[4])
 end
 for i = 5, #ARGV, 2 do redis.call('HSET', KEYS[2], ARGV[i], ARGV[i+1]) end
 return 1
@@ -85,7 +88,7 @@ return 1
 const RETIRE_FIELDS: &str = r#"
 if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
 for i = 4, #ARGV do
-  redis.call('HDEL', KEYS[1], ARGV[i])
+  environment_remove(ARGV[i])
 end
 redis.call('HSET', KEYS[1], 'header', ARGV[2], 'epoch', ARGV[3])
 return 1
@@ -103,7 +106,7 @@ business_apply(KEYS[3],facts)
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
 redis.call('HSET',KEYS[3],facts[4],facts[6])
 redis.call('HDEL',KEYS[3],facts[1])
-redis.call('HDEL', KEYS[1], ARGV[3])
+environment_remove(ARGV[3])
 if ARGV[8] ~= '' then
   redis.call('HSET',KEYS[1],'header',ARGV[9])
   if ARGV[10] ~= '' then redis.call('HDEL',KEYS[5],ARGV[10]) end
@@ -887,7 +890,7 @@ impl RedisStore {
         };
         let _access = self.lock_artifacts(&artifacts)?;
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(CAS)
+        cmd.arg(membership::script(CAS))
             .arg(3)
             .arg(&self.key)
             .arg(format!("{}:artifacts", self.key))
@@ -1021,7 +1024,7 @@ impl RedisStore {
             String::new()
         };
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(format!("{}{}",business_summary::APPLY,r#"
+        cmd.arg(format!("{}{}{}",membership::LUA,business_summary::APPLY,r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
             local old = redis.call('HGET',KEYS[1],ARGV[2])
             if ARGV[3] == '' then if old then return 0 end
@@ -1035,7 +1038,7 @@ impl RedisStore {
                 if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end
             end
             business_apply(KEYS[3],facts)
-            redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
+            environment_put(ARGV[2],ARGV[4])
             if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[9]) end
             if facts[1] ~= '' then redis.call('HSET',KEYS[3],facts[1],facts[3]) end
             if ARGV[5] ~= '' then redis.call('HSET',KEYS[1],'node-session:' .. string.sub(ARGV[2],6),ARGV[5]) end
@@ -1091,7 +1094,7 @@ impl RedisStore {
         retired: &[String],
     ) -> Result<bool> {
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(RETIRE_FIELDS)
+        cmd.arg(membership::script(RETIRE_FIELDS))
             .arg(1)
             .arg(&self.key)
             .arg(expected)
@@ -1115,21 +1118,26 @@ impl RedisStore {
         let (expected_header, expected_environment) = expected;
         let field = format!("environment:{}", receipt.environment_id);
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(format!("{}{}", business_summary::APPLY, RETIRE_ENVIRONMENT))
-            .arg(6)
-            .arg(&self.key)
-            .arg(self.deleted_receipt_key(&receipt.environment_id))
-            .arg(format!("{}:business", self.key))
-            .arg(format!("{}:volumes", self.key))
-            .arg(format!("{}:volume-references", self.key))
-            .arg(format!("{}:checkpoint-cleanups", self.key))
-            .arg(header.epoch.to_string())
-            .arg(encode(header)?)
-            .arg(&field)
-            .arg(expected_environment)
-            .arg(encode(receipt)?)
-            .arg(DELETED_RECEIPT_TTL.as_millis() as u64)
-            .arg(counters.argument()?);
+        cmd.arg(format!(
+            "{}{}{}",
+            membership::LUA,
+            business_summary::APPLY,
+            RETIRE_ENVIRONMENT
+        ))
+        .arg(6)
+        .arg(&self.key)
+        .arg(self.deleted_receipt_key(&receipt.environment_id))
+        .arg(format!("{}:business", self.key))
+        .arg(format!("{}:volumes", self.key))
+        .arg(format!("{}:volume-references", self.key))
+        .arg(format!("{}:checkpoint-cleanups", self.key))
+        .arg(header.epoch.to_string())
+        .arg(encode(header)?)
+        .arg(&field)
+        .arg(expected_environment)
+        .arg(encode(receipt)?)
+        .arg(DELETED_RECEIPT_TTL.as_millis() as u64)
+        .arg(counters.argument()?);
         if let Some(catalog) = catalog {
             cmd.arg(&catalog.header_value)
                 .arg(encode(&catalog.advanced_header()?)?)
@@ -1276,6 +1284,7 @@ impl RedisStore {
                 // exposed and all old-epoch Redis writes are now rejected.
                 let active = self.raw().await?;
                 session.header(&active.get(HEADER).cloned())?;
+                session.rebuild_node_members(&active).await?;
                 self.seed_publication(h.epoch, snapshot(&active)?, active.get(HEADER).cloned());
                 session.compact_retired_counters(&active).await?;
                 if !raw.is_empty() && session.seed_create_receipts().await.is_err() {

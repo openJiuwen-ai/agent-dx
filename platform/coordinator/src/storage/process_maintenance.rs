@@ -100,7 +100,7 @@ mod tests {
             Error::Conflict
         );
         let saved = session.invalidate_node("node", "old").await.unwrap();
-        assert!(saved.nodes["node"].session.as_ref().unwrap().routable);
+        assert!(saved.node.session.as_ref().unwrap().routable);
         let session = store.begin(1).await.unwrap();
         assert_eq!(
             session.get_node("node").await.unwrap().process_maintenance,
