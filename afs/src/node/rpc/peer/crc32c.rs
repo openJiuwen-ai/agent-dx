@@ -114,7 +114,10 @@ impl GrpcChunkTransfer {
             .next_read
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let request = DfsReadRangesRequest {
-            read_id: format!("crc-{}-{sequence}", item.source.read_grant.caller_node_id),
+            read_id: format!(
+                "crc-{}-{sequence}",
+                item.source.grant.context().caller_node_id
+            ),
             attempt_id: format!("{node_id}-{node_epoch}-{sequence}"),
             file_version_id: batch.file_version_id.0.clone(),
             layout_root_id: batch.layout_root_id.0.clone(),
@@ -126,7 +129,12 @@ impl GrpcChunkTransfer {
                 length: item.op.length,
                 destination_offset: item.op.output_offset as u64,
                 source_copy_id: item.source.copy_id.0.clone(),
-                grant: Some(wire_dfs_read_grant(&item.source.read_grant)),
+                // H2 step 2: a version holder gets its holder grant, never a
+                // per-copy one (plan/15 R4; code review P1).
+                grant: item.source.grant.copy().map(wire_dfs_read_grant),
+                holder_grant: item.source.grant.holder().cloned().map(Into::into),
+                wait_ms: crate::node::read::engine::holder_wait_ms(item, self.peers.holder_wait_ms),
+                fetch_if_absent: false,
             }],
         };
         let timeout = deadline
@@ -598,6 +606,9 @@ mod tests {
                 destination_offset: 0,
                 source_copy_id: "copy".into(),
                 grant: None,
+                holder_grant: None,
+                wait_ms: 0,
+                fetch_if_absent: false,
             }],
         };
         let expected = bytes[offset..offset + length].to_vec();

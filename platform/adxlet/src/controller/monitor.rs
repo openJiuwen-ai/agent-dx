@@ -114,7 +114,7 @@ impl Controller {
                                         self.operation_intent(
                                             adx_core::observation::OperationIntent::Idle,
                                         );
-                                        self.delete(false).await?;
+                                        self.delete(false, None).await?;
                                     }
                                     adx_core::lifecycle::IdleAction::Pause => {
                                         let policy = self
@@ -176,15 +176,18 @@ impl Controller {
             }
         } else if self.record.state == EnvironmentState::Failed {
             let held = self.record.resources_held;
+            let input_count = self.record.execution_artifacts.len();
             // Failed creates release capacity independently of backend cleanup.
             // Retrying cleanup must not delay publication of that released ledger.
             let cleanup = self.cleanup().await;
-            let released = held && !self.record.resources_held;
-            if released {
+            let record_changed = held != self.record.resources_held
+                || input_count != self.record.execution_artifacts.len();
+            if record_changed {
                 self.record.revision =
                     self.record.revision.checked_add(1).ok_or(Error::Conflict)?;
+                self.durability = None;
             }
-            if released || self.durability != Some(crate::Durability::Published) {
+            if self.durability != Some(crate::Durability::Published) {
                 self.sync().await?;
             }
             cleanup?;
@@ -283,6 +286,15 @@ impl Controller {
         cleanup
     }
     pub(super) fn schedule_restart(&mut self) {
+        // A quota termination must never self-recover: the record stays Failed
+        // with its name held until an explicit plain delete clears it.
+        if self.record.failure.as_ref().is_some_and(|failure| {
+            failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded
+        }) {
+            self.record.restart_pending = false;
+            self.restart_after = None;
+            return;
+        }
         self.record.restart_pending = self
             .record
             .spec

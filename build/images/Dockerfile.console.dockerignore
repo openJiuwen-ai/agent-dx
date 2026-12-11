@@ -2,5 +2,6 @@
 target
 out
 **/node_modules
-agent/console/frontend/dist
+recipes/adx-run/console/frontend/dist
+recipes/adx-run/target
 **/__pycache__

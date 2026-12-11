@@ -191,6 +191,75 @@ async fn shared_checkpoint_uses_registry_and_retained_references_without_cleanup
 
 #[tokio::test]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn deleting_a_snapshot_clone_leaves_the_published_snapshot_artifact_alone() {
+    use adx_coordinator::snapshots::{Reference, Snapshot};
+
+    let rig = common::Redis::new().await;
+    let session = rig.store().await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let artifact = local_artifact("/checkpoints/snapshot-source", 1);
+    let snapshot = Snapshot::new(
+        "published".into(),
+        vec![],
+        spec("source"),
+        "node".into(),
+        "source-1".into(),
+        artifact.clone(),
+    )
+    .unwrap();
+    session.publish_snapshot(snapshot.clone()).await.unwrap();
+    let reference = Reference::Restore {
+        environment_id: "clone".into(),
+    };
+    session
+        .acquire_snapshot(&snapshot.id, "tenant", reference.clone())
+        .await
+        .unwrap();
+    let mut clone_spec = spec("clone");
+    clone_spec.snapshot_id = Some(snapshot.id.clone());
+    let clone_assignment = test_assignment("clone", 2);
+    session
+        .reserve(clone_spec.clone(), clone_assignment.clone())
+        .await
+        .unwrap();
+    let mut clone = running(clone_spec, clone_assignment);
+    clone.snapshot_source = Some(RestorePoint {
+        recovery_profile: Default::default(),
+        origin: Some(snapshot.origin().unwrap()),
+        id: snapshot.id.clone(),
+        artifact: artifact.clone(),
+        expires_at_unix_seconds: None,
+        source_runtime_id: snapshot.source_runtime_id.clone(),
+    });
+    session.commit(clone.clone()).await.unwrap();
+    let mut retired = clone;
+    retired.state = EnvironmentState::Deleted;
+    retired.revision += 1;
+    retired.resources_held = false;
+    retired.runtime.ip = None;
+    retired.snapshot_source = None;
+    // The clone's snapshot source is still published and still owned by the
+    // catalog entry, so deleting the clone must not queue its bytes.
+    session.commit(retired).await.unwrap();
+    assert!(session.checkpoint_cleanups().await.unwrap().is_empty());
+    let retained = session.get_snapshot(&snapshot.id).await.unwrap();
+    assert_eq!(retained.artifact, artifact);
+    assert_eq!(retained.references.len(), 1);
+    assert!(retained.references.contains(&reference));
+    // Only the retiring Environment's own borrow is withdrawn; the snapshot
+    // stays published for every other restore.
+    session
+        .release_snapshot(&snapshot.id, reference)
+        .await
+        .unwrap();
+    let released = session.get_snapshot(&snapshot.id).await.unwrap();
+    assert!(released.references.is_empty());
+    assert_eq!(released.artifact, artifact);
+    assert!(session.checkpoint_cleanups().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn cleanup_rejects_local_snapshot_source_and_execution_artifact_aliases() {
     use adx_coordinator::snapshots::{Reference, Snapshot};
 

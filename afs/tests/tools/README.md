@@ -40,6 +40,8 @@ Node完整CPU/内存、设备IO和公平性采样、交错基线及统计准入�
 Linux 可用同一个 `tools.version_switch.exercise`，传入既有 role 配置和两个包含 `artifact-identity.json` 的二进制目录。
 旧式目录覆盖现有 workspace 的恢复、读写、无目录的删除残留、以及身份冲突时的单工作区隔离。原生目录还验证候选创建的新 workspace 能被原二进制打开。outlet 的跨节点访问需要单独的真实 NFS 环境。
 
+DFS 原目录升级与回退使用同一版本切换工具。固定制品和专项选择参数见 [E2E 入口](../../../build/e2e/README.md)。
+
 ## 资产去向
 
 | 资产 | 维护位置 |

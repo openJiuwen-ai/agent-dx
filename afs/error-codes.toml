@@ -138,6 +138,14 @@ subsystem = "Transfer"
 description = "原生传输结果或排空状态未确认，相关资源代际被隔离保留"
 
 [[error]]
+name = "NODE_TRANSFER_NOT_READY"
+value = "0x02040008"
+kind = "Unavailable"
+component = "Node"
+subsystem = "Transfer"
+description = "DFS 版本持有者还没有这一块的已安装副本（未共享该版本、块未到或已被驱逐）；读者改读其他副本，不算副本失败"
+
+[[error]]
 name = "NODE_STORAGE_INVALID"
 value = "0x02070001"
 kind = "InvalidArgument"
@@ -538,6 +546,14 @@ subsystem = "OwnerFs"
 description = "没有可接受 OwnerFs workspace 创建的 Home 节点"
 
 [[error]]
+name = "META_OWNER_QUOTA_CAPACITY"
+value = "0x03040004"
+kind = "ResourceExhausted"
+component = "Meta"
+subsystem = "OwnerFs"
+description = "该 Home 卷的剩余容量不足以纳入 workspace 配额（容量准入确定性拒绝，不超卖）"
+
+[[error]]
 name = "META_STORE_UNIMPLEMENTED"
 value = "0x03020001"
 kind = "Unimplemented"
@@ -816,6 +832,22 @@ kind = "InvalidArgument"
 component = "Runtime"
 subsystem = "Io"
 description = "系统调用访问无效的用户地址"
+
+[[error]]
+name = "IO_QUOTA_NOT_SUPPORTED"
+value = "0x0403001b"
+kind = "FailedPrecondition"
+component = "Runtime"
+subsystem = "Io"
+description = "卷未启用 project quota（缺少 prjquota 挂载或内核特性），workspace 必须失败关闭"
+
+[[error]]
+name = "IO_QUOTA_UPDATE_FAILED"
+value = "0x0403001c"
+kind = "Internal"
+component = "Runtime"
+subsystem = "Io"
+description = "project quota 设置或校验失败，内核侧结果未知"
 
 [[error]]
 name = "NODE_VFS_RANGE"

@@ -47,6 +47,7 @@ from .tunnel_protocol import (
     BinaryKind,
     ProtocolError,
     hello_frame,
+    validate_max_inflight,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,6 @@ _WS_CHANNEL_QUEUE_LIMIT = 100
 _MAX_CONFIGURED_BODY_BYTES = 1024 * 1024 * 1024
 _MAX_CONFIGURED_WS_MESSAGE_BYTES = 8 * 1024 * 1024
 _MAX_CONFIGURED_STREAM_CHUNK_BYTES = 64 * 1024
-_MAX_CONFIGURED_INFLIGHT = 1024
 _MAX_CONFIGURED_WINDOW_FRAMES = 1024
 _OUTBOUND_QUEUE_FRAMES = 512
 _OUTBOUND_CONTROL_RESERVE = 32
@@ -172,6 +172,22 @@ def _ssl_context_for_tunnel(tunnel_ws_url):
     return context
 
 
+def _reset_response_flow(state: dict[str, Any]) -> None:
+    """Retire one connection's credits; the next resume window replaces them."""
+    state["ready"].clear()
+    state["connection"] = None
+    while not state["credits"].empty():
+        state["credits"].get_nowait()
+    state["changed"].set()
+
+
+def _close_response_flow(state: dict[str, Any]) -> None:
+    _reset_response_flow(state)
+    task = state["resume_task"]
+    if task is not None and task is not asyncio.current_task():
+        task.cancel()
+
+
 class TunnelClient:
     """WebSocket tunnel from environment back to a local upstream service.
 
@@ -195,11 +211,19 @@ class TunnelClient:
         ping_timeout: float = _PING_TIMEOUT,
         *,
         environment_id: Optional[str] = None,
+        http_timeout_seconds: Optional[int] = None,
+        max_inflight: Optional[int] = None,
     ):
         if ping_interval <= 0:
             raise ValueError("ping_interval must be greater than zero")
         if ping_timeout <= 0:
             raise ValueError("ping_timeout must be greater than zero")
+        if http_timeout_seconds is not None:
+            if type(http_timeout_seconds) is not int or not 1 <= http_timeout_seconds <= 86400:
+                raise ValueError("http_timeout_seconds must be an integer between 1 and 86400")
+        self._http_timeout = (
+            _http_timeout_for_tunnel() if http_timeout_seconds is None else httpx.Timeout(http_timeout_seconds)
+        )
         self._upstream = upstream
         self._token = token
         self._environment_id = environment_id
@@ -228,9 +252,13 @@ class TunnelClient:
                 _MAX_CONFIGURED_STREAM_CHUNK_BYTES,
             ),
         )
-        self._max_inflight = _positive_int_env(
-            "ADX_TUNNEL_MAX_INFLIGHT", DEFAULT_MAX_INFLIGHT, _MAX_CONFIGURED_INFLIGHT
-        )
+        if max_inflight is None:
+            raw_inflight = os.environ.get("ADX_TUNNEL_MAX_INFLIGHT")
+            try:
+                max_inflight = DEFAULT_MAX_INFLIGHT if raw_inflight is None else int(raw_inflight)
+            except ValueError as exc:
+                raise ValueError("ADX_TUNNEL_MAX_INFLIGHT must be an integer between 1 and 64") from exc
+        self._max_inflight = validate_max_inflight(max_inflight)
         self._stream_window_frames = _positive_int_env(
             "ADX_TUNNEL_STREAM_WINDOW_FRAMES",
             DEFAULT_STREAM_WINDOW_FRAMES,
@@ -384,8 +412,8 @@ class TunnelClient:
             "http_tasks": set(),
         }
         self._http_client = httpx.AsyncClient(
-            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
-            timeout=_http_timeout_for_tunnel(),
+            limits=httpx.Limits(max_keepalive_connections=self._max_inflight, max_connections=self._max_inflight),
+            timeout=self._http_timeout,
             verify=http_ssl_context,
             trust_env=False,
             cookies=_NoCookieJar(),
@@ -447,7 +475,7 @@ class TunnelClient:
                     finally:
                         self._resume_state["ws_ready"].clear()
                         for response_state in list(self._resume_state["response_credits"].values()):
-                            response_state["ready"].clear()
+                            _reset_response_flow(response_state)
                         self._ws = None
                         self._connected.clear()
                     if self._stopping.is_set():
@@ -456,6 +484,8 @@ class TunnelClient:
                     # Normalize a clean iterator end into the same retry path as
                     # connection errors so accounting and backoff cannot diverge.
                     raise ConnectionError("tunnel peer ended the connection")
+            # asyncio.TimeoutError is a separate class on Python 3.10.
+            # pylint: disable-next=overlapping-except
             except (ws_exc.ConnectionClosed, OSError, asyncio.TimeoutError) as e:
                 self._connected.clear()
                 if connected_at is not None and time.monotonic() - connected_at >= self._ping_interval:
@@ -509,8 +539,8 @@ class TunnelClient:
             return
         verify = http_ssl_context if http_ssl_context is not None else True
         async with httpx.AsyncClient(
-            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10),
-            timeout=_http_timeout_for_tunnel(),
+            limits=httpx.Limits(max_keepalive_connections=self._max_inflight, max_connections=self._max_inflight),
+            timeout=self._http_timeout,
             verify=verify,
             trust_env=False,
             cookies=_NoCookieJar(),
@@ -578,7 +608,8 @@ class TunnelClient:
                         await current_ws.send(raw)
                     return
                 except ws_exc.ConnectionClosed:
-                    resume_state["ws_ready"].clear()
+                    if self._ws is None or self._ws is current_ws:
+                        resume_state["ws_ready"].clear()
             raise asyncio.CancelledError
 
         async def send_binary(envelope: BinaryEnvelope) -> None:
@@ -593,7 +624,8 @@ class TunnelClient:
                         await current_ws.send(encoded)
                     return
                 except ws_exc.ConnectionClosed:
-                    resume_state["ws_ready"].clear()
+                    if self._ws is None or self._ws is current_ws:
+                        resume_state["ws_ready"].clear()
             raise asyncio.CancelledError
 
         async def heartbeat_loop() -> None:
@@ -606,20 +638,16 @@ class TunnelClient:
                 pending_ping_id = uuid.uuid4().hex
                 timestamp = int(time.time() * 1000)
                 pong_received.clear()
-                await send_frame(
-                    {
-                        "type": "ping",
-                        "id": pending_ping_id,
-                        "timestamp": timestamp,
-                    }
-                )
+
+                async def ping_and_wait(ping_id, ping_timestamp):
+                    await send_frame({"type": "ping", "id": ping_id, "timestamp": ping_timestamp})
+                    await pong_received.wait()
+
                 try:
-                    await asyncio.wait_for(
-                        pong_received.wait(),
-                        timeout=self._ping_timeout,
-                    )
+                    await asyncio.wait_for(ping_and_wait(pending_ping_id, timestamp), timeout=self._ping_timeout)
                 except asyncio.TimeoutError:
                     heartbeat_timed_out.set()
+                    self._connected.clear()
                     self._log_reconnect(
                         logging.WARNING,
                         "TunnelClient application heartbeat timed out after %.1fs",
@@ -678,6 +706,65 @@ class TunnelClient:
                     break
             return (dict(response_headers) if legacy_headers else response_headers), content_length
 
+        async def acquire_response_credit(rid: str, state: dict, connection=None):
+            # All state changes run on this event loop. No await separates the
+            # readiness check and credit consumption, so a paused producer cannot
+            # take a replay worker's credits after waking from an older connection.
+            while not self._stopping.is_set():
+                state["changed"].clear()
+                if response_credits.get(rid) is not state:
+                    raise asyncio.CancelledError()
+                current = state["connection"]
+                if connection is not None and current is not connection:
+                    return None
+                can_send = current is not None and resume_state["ws_ready"].is_set()
+                if can_send and (connection is not None or state["ready"].is_set()):
+                    try:
+                        state["credits"].get_nowait()
+                        return current
+                    except asyncio.QueueEmpty:
+                        pass
+                await state["changed"].wait()
+            raise asyncio.CancelledError()
+
+        async def send_response_message(state: dict, connection, message) -> bool:
+            # Response data is recorded before sending. A failed send is replayed
+            # by the next connection; never retry it while holding a stream lock.
+            try:
+                async with send_lock:
+                    if state["connection"] is not connection or not resume_state["ws_ready"].is_set():
+                        return False
+                    await connection.send(message)
+                return True
+            except ws_exc.ConnectionClosed:
+                if state["connection"] is connection:
+                    _reset_response_flow(state)
+                if self._ws is None or self._ws is connection:
+                    resume_state["ws_ready"].clear()
+                return False
+
+        async def resume_response(rid: str, state: dict, connection) -> None:
+            try:
+                async with state["send_lock"]:
+                    for offset, payload in list(state["unacked"]):
+                        if await acquire_response_credit(rid, state, connection) is None:
+                            return
+                        message = BinaryEnvelope(
+                            request_id=rid, kind=BinaryKind.HTTP_RESPONSE_DATA, payload=payload, offset=offset,
+                        ).encode(negotiated_stream_chunk)
+                        if not await send_response_message(state, connection, message):
+                            return
+                    if state["ended"]:
+                        message = json.dumps({"type": "http_resp_end", "id": rid})
+                        if not await send_response_message(state, connection, message):
+                            return
+                    if state["connection"] is connection:
+                        state["ready"].set()
+                        state["changed"].set()
+            finally:
+                if state["resume_task"] is asyncio.current_task():
+                    state["resume_task"] = None
+
         async def send_streaming_response(
             rid: str,
             resp: httpx.Response,
@@ -702,6 +789,9 @@ class TunnelClient:
                 "unacked": [],
                 "next_offset": 0,
                 "ready": response_ready,
+                "changed": asyncio.Event(),
+                "connection": self._ws or ws,
+                "resume_task": None,
                 "send_lock": asyncio.Lock(),
                 "ended": False,
                 "begin_frame": begin_frame,
@@ -715,28 +805,35 @@ class TunnelClient:
                     if response_size > negotiated_max_body_size:
                         raise ProtocolError("response body exceeds tunnel limit")
                     for offset in range(0, len(raw_chunk), negotiated_stream_chunk):
-                        await response_ready.wait()
-                        await credit_queue.get()
                         chunk_end = offset + negotiated_stream_chunk
                         chunk = raw_chunk[offset:chunk_end]
-                        chunk_offset = response_state["next_offset"]
-                        response_state["next_offset"] += len(chunk)
-                        response_state["unacked"].append((chunk_offset, chunk))
-                        async with response_state["send_lock"]:
-                            await send_binary(
-                                BinaryEnvelope(
-                                    request_id=rid,
-                                    kind=BinaryKind.HTTP_RESPONSE_DATA,
-                                    payload=chunk,
-                                    offset=chunk_offset,
-                                )
-                            )
+                        while True:
+                            connection = await acquire_response_credit(rid, response_state)
+                            async with response_state["send_lock"]:
+                                if response_state["connection"] is not connection or not response_ready.is_set():
+                                    continue
+                                chunk_offset = response_state["next_offset"]
+                                response_state["next_offset"] += len(chunk)
+                                response_state["unacked"].append((chunk_offset, chunk))
+                                message = BinaryEnvelope(
+                                    request_id=rid, kind=BinaryKind.HTTP_RESPONSE_DATA,
+                                    payload=chunk, offset=chunk_offset,
+                                ).encode(negotiated_stream_chunk)
+                                await send_response_message(response_state, connection, message)
+                                break
                 if body_expected and content_length is not None and response_size != content_length:
                     raise ProtocolError("response content length mismatch")
-                response_state["ended"] = True
-                await send_frame({"type": "http_resp_end", "id": rid})
+                async with response_state["send_lock"]:
+                    response_state["ended"] = True
+                    connection = response_state["connection"]
+                    if connection is not None and response_ready.is_set():
+                        await send_response_message(
+                            response_state, connection, json.dumps({"type": "http_resp_end", "id": rid}),
+                        )
             finally:
-                pass
+                if not response_state["ended"] and response_credits.get(rid) is response_state:
+                    response_credits.pop(rid, None)
+                    _close_response_flow(response_state)
 
         async def build_http_resp_frame(client, frame: dict) -> dict | None:
             rid = frame.get("id", "")
@@ -783,8 +880,12 @@ class TunnelClient:
                     "body": base64.b64encode(raw_body).decode("ascii"),
                 }
             except Exception as e:  # upstream unreachable / fetch error
-                logger.debug("tunnel http_req upstream error: %s", e)
-                return {"type": "error", "id": rid, "message": str(e)}
+                if isinstance(e, httpx.TimeoutException):
+                    logger.warning("tunnel HTTP timeout frame_id=%s direction=upstream error=%s", rid, type(e).__name__)
+                else:
+                    logger.debug("tunnel http_req upstream error: %s", e)
+                message = f"{type(e).__name__}: {e}" if isinstance(e, httpx.TimeoutException) else str(e)
+                return {"type": "error", "id": rid, "message": message}
 
         async def stream_http_response(
             client: httpx.AsyncClient,
@@ -798,6 +899,11 @@ class TunnelClient:
 
             async def request_content():
                 while True:
+                    # A full queue cannot hold an extra EOF sentinel. The
+                    # retained end flag lets this consumer finish after draining
+                    # the payload, even if the receive task has been replaced.
+                    if request_state["ended"] and request_queue.empty():
+                        return
                     chunk = await request_queue.get()
                     if chunk is None:
                         return
@@ -837,9 +943,15 @@ class TunnelClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.debug("tunnel streaming request error: %s", exc)
+                if isinstance(exc, httpx.TimeoutException):
+                    logger.warning(
+                        "tunnel HTTP timeout frame_id=%s direction=upstream error=%s", rid, type(exc).__name__,
+                    )
+                else:
+                    logger.debug("tunnel streaming request error: %s", exc)
                 try:
-                    await send_frame({"type": "error", "id": rid, "message": str(exc)})
+                    message = f"{type(exc).__name__}: {exc}" if isinstance(exc, httpx.TimeoutException) else str(exc)
+                    await send_frame({"type": "error", "id": rid, "message": message})
                 except ws_exc.ConnectionClosed:
                     logging.getLogger(__name__).debug("Best-effort operation failed", exc_info=True)
             finally:
@@ -1141,343 +1253,362 @@ class TunnelClient:
 
         tasks: set = resume_state["tasks"]
         http_tasks: set = resume_state["http_tasks"]
-        heartbeat_task = asyncio.create_task(heartbeat_loop())
-        try:
-            async with self._borrow_http_client(http_ssl_context) as client:
-                async for message in ws:
-                    if self._stopping.is_set():
-                        break
-                    if isinstance(message, bytes):
-                        envelope = BinaryEnvelope.decode(
-                            message,
-                            max_payload=negotiated_stream_chunk,
-                        )
-                        if envelope.kind == BinaryKind.WS_BINARY_DATA:
-                            channel = ws_channels.get(envelope.request_id)
-                            if channel is None:
-                                if is_terminated(envelope.request_id):
-                                    continue
-                                raise ProtocolError(f"WebSocket data for unknown channel: {envelope.request_id}")
-                            try:
-                                channel.put_nowait(envelope)
-                            except asyncio.QueueFull:
-                                rid = envelope.request_id
-                                task = ws_tasks.pop(rid, None)
-                                if task is not None:
-                                    task.cancel()
-                                ws_channels.pop(rid, None)
-                                remember_terminated(rid)
-                                await send_frame(
-                                    {
-                                        "type": "error",
-                                        "id": rid,
-                                        "message": "WebSocket channel queue limit reached",
-                                    }
-                                )
-                            continue
-                        if envelope.kind != BinaryKind.HTTP_REQUEST_DATA:
-                            raise ProtocolError(f"unexpected binary frame kind: {envelope.kind.name}")
-                        rid = envelope.request_id
-                        request_state = stream_requests.get(rid)
-                        if request_state is None:
-                            if is_terminated(rid):
-                                # The peer may still have an already-granted
-                                # window after this stream failed. Absorb only
-                                # bounded, recently terminated ids.
+
+        async def receive_frames(client):
+            nonlocal negotiated_protocol_version, negotiated_stream_chunk, negotiated_max_inflight
+            nonlocal negotiated_stream_window, negotiated_max_body_size, negotiated_max_ws_message_size
+            async for message in ws:
+                if self._stopping.is_set():
+                    break
+                if isinstance(message, bytes):
+                    envelope = BinaryEnvelope.decode(
+                        message,
+                        max_payload=negotiated_stream_chunk,
+                    )
+                    if envelope.kind == BinaryKind.WS_BINARY_DATA:
+                        channel = ws_channels.get(envelope.request_id)
+                        if channel is None:
+                            if is_terminated(envelope.request_id):
                                 continue
-                            raise ProtocolError(f"request data for unknown stream: {rid}")
-                        chunk_offset = envelope.offset
-                        if chunk_offset is None:
-                            raise ProtocolError(f"resumable request chunk is missing offset: {rid}")
-                        chunk_end = chunk_offset + len(envelope.payload)
-                        if chunk_offset < request_state["received"]:
-                            if chunk_end <= request_state["received"]:
-                                await send_frame(
-                                    {
-                                        "type": "window",
-                                        "id": rid,
-                                        "credits": 0,
-                                        "ack_offset": request_state["received"],
-                                    }
-                                )
-                                continue
-                            raise ProtocolError(f"overlapping request chunk for stream: {rid}")
-                        if chunk_offset > request_state["received"]:
-                            raise ProtocolError(f"request chunk gap for stream: {rid}")
-                        if request_state["ended"]:
-                            continue
-                        total = chunk_end
-                        if total > negotiated_max_body_size:
-                            await send_frame(
-                                {
-                                    "type": "error",
-                                    "id": rid,
-                                    "message": "request body exceeds tunnel limit",
-                                }
-                            )
-                            request_state["task"].cancel()
-                            stream_requests.pop(rid, None)
-                            remember_terminated(rid)
-                            continue
+                            raise ProtocolError(f"WebSocket data for unknown channel: {envelope.request_id}")
                         try:
-                            request_state["queue"].put_nowait(envelope.payload)
+                            channel.put_nowait(envelope)
                         except asyncio.QueueFull:
-                            logger.warning(
-                                "request stream window overflow id=%s offset=%d received=%d queued=%d",
-                                rid,
-                                chunk_offset,
-                                request_state["received"],
-                                request_state["queue"].qsize(),
-                            )
-                            await send_frame(
-                                {
-                                    "type": "error",
-                                    "id": rid,
-                                    "message": "request stream exceeded advertised window",
-                                }
-                            )
-                            request_state["task"].cancel()
-                            stream_requests.pop(rid, None)
-                            remember_terminated(rid)
-                            continue
-                        request_state["received"] = total
-                        if envelope.end_of_body:
-                            request_state["ended"] = True
-                            await request_state["queue"].put(None)
-                        continue
-                    text = message
-                    try:
-                        frame = json.loads(text)
-                    except (ValueError, TypeError):
-                        continue
-                    ftype = frame.get("type")
-                    if ftype == "hello":
-                        if negotiated_protocol_version >= PROTOCOL_VERSION:
-                            logger.warning("TunnelClient ignored duplicate hello")
-                            continue
-                        peer_version = frame.get("protocol_version")
-                        peer_chunk = frame.get("max_stream_chunk")
-                        peer_inflight = frame.get("max_inflight")
-                        peer_window = frame.get("stream_window_frames")
-                        peer_max_body = frame.get("max_body_size", self._max_body_size)
-                        peer_max_ws_message = frame.get("max_ws_message_size", self._max_ws_message_size)
-                        stream_negotiation_supported = (
-                            self._protocol_version >= PROTOCOL_VERSION
-                            and isinstance(peer_version, int)
-                            and peer_version >= PROTOCOL_VERSION
-                            and isinstance(peer_chunk, int)
-                            and peer_chunk >= MIN_STREAM_CHUNK_BYTES
-                            and isinstance(peer_inflight, int)
-                            and peer_inflight > 0
-                            and isinstance(peer_window, int)
-                            and peer_window > 0
-                            and isinstance(peer_max_body, int)
-                            and peer_max_body > 0
-                            and isinstance(peer_max_ws_message, int)
-                            and peer_max_ws_message > 0
-                            and frame.get("resume") is True
-                        )
-                        if stream_negotiation_supported:
-                            negotiated_protocol_version = PROTOCOL_VERSION
-                            negotiated_stream_chunk = min(self._max_stream_chunk, peer_chunk)
-                            negotiated_max_inflight = min(self._max_inflight, peer_inflight)
-                            negotiated_stream_window = min(self._stream_window_frames, peer_window)
-                            negotiated_stream_window = min(
-                                negotiated_stream_window,
-                                max(
-                                    1,
-                                    (_OUTBOUND_QUEUE_FRAMES - _OUTBOUND_CONTROL_RESERVE) // negotiated_max_inflight,
-                                ),
-                            )
-                            negotiated_max_body_size = min(self._max_body_size, peer_max_body)
-                            negotiated_max_ws_message_size = min(self._max_ws_message_size, peer_max_ws_message)
-                            logger.info(
-                                "TunnelClient protocol v%d negotiated "
-                                "chunk=%d inflight=%d window=%d body=%d ws_message=%d",
-                                negotiated_protocol_version,
-                                negotiated_stream_chunk,
-                                negotiated_max_inflight,
-                                negotiated_stream_window,
-                                negotiated_max_body_size,
-                                negotiated_max_ws_message_size,
-                            )
-                    elif ftype == "http_req":
-                        rid = frame.get("id", "")
-                        is_existing = rid in inflight or rid in completed
-                        if not is_existing and len(http_tasks) >= negotiated_max_inflight:
-                            await send_frame(
-                                {
-                                    "type": "error",
-                                    "id": rid,
-                                    "message": "tunnel max_inflight limit reached",
-                                }
-                            )
-                            continue
-                        t = handle_http_req(client, frame)
-                        tasks.add(t)
-                        http_tasks.add(t)
-                        t.add_done_callback(tasks.discard)
-                        t.add_done_callback(http_tasks.discard)
-                    elif ftype == "http_req_begin":
-                        if negotiated_protocol_version < PROTOCOL_VERSION:
-                            raise ProtocolError("received streaming request before V2 negotiation")
-                        await handle_http_req_begin(client, frame)
-                    elif ftype == "http_req_end":
-                        rid = frame.get("id", "")
-                        request_state = stream_requests.get(rid)
-                        if request_state is None:
-                            if is_terminated(rid):
-                                continue
-                            raise ProtocolError(f"request end for unknown stream: {rid}")
-                        if request_state["ended"]:
-                            continue
-                        expected = request_state["content_length"]
-                        if expected is not None and expected != request_state["received"]:
-                            await send_frame(
-                                {
-                                    "type": "error",
-                                    "id": rid,
-                                    "message": "request content length mismatch",
-                                }
-                            )
-                            request_state["task"].cancel()
-                            stream_requests.pop(rid, None)
-                            remember_terminated(rid)
-                            continue
-                        request_state["ended"] = True
-                        await request_state["queue"].put(None)
-                    elif ftype == "window":
-                        rid = frame.get("id", "")
-                        received_credits = frame.get("credits")
-                        ack_offset = frame.get("ack_offset")
-                        window_frame_invalid = (
-                            not isinstance(received_credits, int)
-                            or received_credits < 0
-                            or (received_credits == 0 and not isinstance(ack_offset, int))
-                            or (ack_offset is not None and (not isinstance(ack_offset, int) or ack_offset < 0))
-                        )
-                        if window_frame_invalid:
-                            raise ProtocolError("window must carry credits or a valid ack_offset")
-                        response_state = response_credits.get(rid)
-                        if response_state is None:
-                            continue
-                        if isinstance(ack_offset, int):
-                            response_state["unacked"] = [
-                                (offset, payload)
-                                for offset, payload in response_state["unacked"]
-                                if offset + len(payload) > ack_offset
-                            ]
-                        if frame.get("complete") is True:
-                            response_credits.pop(rid, None)
-                            continue
-                        credit_queue = response_state["credits"]
-                        for _ in range(min(received_credits, negotiated_stream_window)):
-                            try:
-                                credit_queue.put_nowait(None)
-                            except asyncio.QueueFull:
-                                break
-                        if not response_state["ready"].is_set():
-                            async with response_state["send_lock"]:
-                                for offset, payload in response_state["unacked"]:
-                                    await credit_queue.get()
-                                    await send_binary(
-                                        BinaryEnvelope(
-                                            request_id=rid,
-                                            kind=BinaryKind.HTTP_RESPONSE_DATA,
-                                            payload=payload,
-                                            offset=offset,
-                                        )
-                                    )
-                                if response_state["ended"]:
-                                    await send_frame({"type": "http_resp_end", "id": rid})
-                            response_state["ready"].set()
-                    elif ftype == "error":
-                        rid = frame.get("id", "")
-                        response_credits.pop(rid, None)
-                        request_state = stream_requests.pop(rid, None)
-                        if request_state is not None:
-                            request_state["task"].cancel()
-                            remember_terminated(rid)
-                            continue
-                        task = inflight.get(rid)
-                        if task is not None:
-                            task.cancel()
-                            continue
-                        task = ws_tasks.pop(rid, None)
-                        if task is not None:
-                            task.cancel()
+                            rid = envelope.request_id
+                            task = ws_tasks.pop(rid, None)
+                            if task is not None:
+                                task.cancel()
                             ws_channels.pop(rid, None)
                             remember_terminated(rid)
-                    elif ftype == "ws_connect":
-                        rid = frame.get("id", "")
-                        if not rid:
-                            continue
-                        if rid in ws_channels or is_terminated(rid):
                             await send_frame(
                                 {
                                     "type": "error",
                                     "id": rid,
-                                    "message": "duplicate WebSocket channel id",
+                                    "message": "WebSocket channel queue limit reached",
                                 }
                             )
+                        continue
+                    if envelope.kind != BinaryKind.HTTP_REQUEST_DATA:
+                        raise ProtocolError(f"unexpected binary frame kind: {envelope.kind.name}")
+                    rid = envelope.request_id
+                    request_state = stream_requests.get(rid)
+                    if request_state is None:
+                        if is_terminated(rid):
+                            # The peer may still have an already-granted
+                            # window after this stream failed. Absorb only
+                            # bounded, recently terminated ids.
                             continue
-                        if len(ws_channels) >= negotiated_max_inflight:
+                        raise ProtocolError(f"request data for unknown stream: {rid}")
+                    chunk_offset = envelope.offset
+                    if chunk_offset is None:
+                        raise ProtocolError(f"resumable request chunk is missing offset: {rid}")
+                    chunk_end = chunk_offset + len(envelope.payload)
+                    if chunk_offset < request_state["received"]:
+                        if chunk_end <= request_state["received"]:
                             await send_frame(
                                 {
-                                    "type": "error",
+                                    "type": "window",
                                     "id": rid,
-                                    "message": "tunnel WebSocket channel limit reached",
+                                    "credits": 0,
+                                    "ack_offset": request_state["received"],
                                 }
                             )
                             continue
-                        ws_message_frames = (
-                            negotiated_max_ws_message_size + negotiated_stream_chunk - 1
-                        ) // negotiated_stream_chunk
-                        channel_limit = (
-                            ws_message_frames + 2
-                            if negotiated_protocol_version >= PROTOCOL_VERSION
-                            else _WS_CHANNEL_QUEUE_LIMIT
-                        )
-                        channel: asyncio.Queue = asyncio.Queue(maxsize=channel_limit)
-                        ws_channels[rid] = channel
-                        t = asyncio.create_task(handle_ws_connect(frame, channel))
-                        ws_tasks[rid] = t
-                        tasks.add(t)
-                        t.add_done_callback(tasks.discard)
-                    elif ftype in ("ws_message", "ws_close"):
-                        rid = frame.get("id", "")
-                        channel = ws_channels.get(rid)
-                        if channel is not None:
-                            try:
-                                channel.put_nowait(frame)
-                            except asyncio.QueueFull:
-                                task = ws_tasks.pop(rid, None)
-                                if task is not None:
-                                    task.cancel()
-                                ws_channels.pop(rid, None)
-                                remember_terminated(rid)
-                                await send_frame(
-                                    {
-                                        "type": "error",
-                                        "id": rid,
-                                        "message": "WebSocket channel queue limit reached",
-                                    }
-                                )
-                    elif ftype == "ping":
+                        raise ProtocolError(f"overlapping request chunk for stream: {rid}")
+                    if chunk_offset > request_state["received"]:
+                        raise ProtocolError(f"request chunk gap for stream: {rid}")
+                    if request_state["ended"]:
+                        continue
+                    total = chunk_end
+                    if total > negotiated_max_body_size:
                         await send_frame(
                             {
-                                "type": "pong",
-                                "id": frame.get("id", ""),
-                                "timestamp": frame.get("timestamp", 0),
+                                "type": "error",
+                                "id": rid,
+                                "message": "request body exceeds tunnel limit",
                             }
                         )
-                    elif ftype == "pong" and pending_ping_id is not None and frame.get("id") == pending_ping_id:
-                        pong_received.set()
+                        request_state["task"].cancel()
+                        stream_requests.pop(rid, None)
+                        remember_terminated(rid)
+                        continue
+                    try:
+                        request_state["queue"].put_nowait(envelope.payload)
+                    except asyncio.QueueFull:
+                        logger.warning(
+                            "request stream window overflow id=%s offset=%d received=%d queued=%d",
+                            rid,
+                            chunk_offset,
+                            request_state["received"],
+                            request_state["queue"].qsize(),
+                        )
+                        await send_frame(
+                            {
+                                "type": "error",
+                                "id": rid,
+                                "message": "request stream exceeded advertised window",
+                            }
+                        )
+                        request_state["task"].cancel()
+                        stream_requests.pop(rid, None)
+                        remember_terminated(rid)
+                        continue
+                    request_state["received"] = total
+                    if envelope.end_of_body:
+                        request_state["ended"] = True
+                        with contextlib.suppress(asyncio.QueueFull):
+                            request_state["queue"].put_nowait(None)
+                    continue
+                text = message
+                try:
+                    frame = json.loads(text)
+                except (ValueError, TypeError):
+                    continue
+                ftype = frame.get("type")
+                if ftype == "hello":
+                    if negotiated_protocol_version >= PROTOCOL_VERSION:
+                        logger.warning("TunnelClient ignored duplicate hello")
+                        continue
+                    peer_version = frame.get("protocol_version")
+                    peer_chunk = frame.get("max_stream_chunk")
+                    peer_inflight = frame.get("max_inflight")
+                    peer_window = frame.get("stream_window_frames")
+                    peer_max_body = frame.get("max_body_size", self._max_body_size)
+                    peer_max_ws_message = frame.get("max_ws_message_size", self._max_ws_message_size)
+                    stream_negotiation_supported = (
+                        self._protocol_version >= PROTOCOL_VERSION
+                        and isinstance(peer_version, int)
+                        and peer_version >= PROTOCOL_VERSION
+                        and isinstance(peer_chunk, int)
+                        and peer_chunk >= MIN_STREAM_CHUNK_BYTES
+                        and isinstance(peer_inflight, int)
+                        and peer_inflight > 0
+                        and isinstance(peer_window, int)
+                        and peer_window > 0
+                        and isinstance(peer_max_body, int)
+                        and peer_max_body > 0
+                        and isinstance(peer_max_ws_message, int)
+                        and peer_max_ws_message > 0
+                        and frame.get("resume") is True
+                    )
+                    if stream_negotiation_supported:
+                        negotiated_protocol_version = PROTOCOL_VERSION
+                        negotiated_stream_chunk = min(self._max_stream_chunk, peer_chunk)
+                        negotiated_max_inflight = min(self._max_inflight, peer_inflight)
+                        negotiated_stream_window = min(self._stream_window_frames, peer_window)
+                        negotiated_stream_window = min(
+                            negotiated_stream_window,
+                            max(
+                                1,
+                                (_OUTBOUND_QUEUE_FRAMES - _OUTBOUND_CONTROL_RESERVE) // negotiated_max_inflight,
+                            ),
+                        )
+                        negotiated_max_body_size = min(self._max_body_size, peer_max_body)
+                        negotiated_max_ws_message_size = min(self._max_ws_message_size, peer_max_ws_message)
+                        logger.info(
+                            "TunnelClient protocol v%d negotiated "
+                            "chunk=%d inflight=%d window=%d body=%d ws_message=%d",
+                            negotiated_protocol_version,
+                            negotiated_stream_chunk,
+                            negotiated_max_inflight,
+                            negotiated_stream_window,
+                            negotiated_max_body_size,
+                            negotiated_max_ws_message_size,
+                        )
+                elif ftype == "http_req":
+                    rid = frame.get("id", "")
+                    is_existing = rid in inflight or rid in completed
+                    if not is_existing and len(http_tasks) >= negotiated_max_inflight:
+                        await send_frame(
+                            {
+                                "type": "error",
+                                "id": rid,
+                                "message": "tunnel max_inflight limit reached",
+                            }
+                        )
+                        continue
+                    t = handle_http_req(client, frame)
+                    tasks.add(t)
+                    http_tasks.add(t)
+                    t.add_done_callback(tasks.discard)
+                    t.add_done_callback(http_tasks.discard)
+                elif ftype == "http_req_begin":
+                    if negotiated_protocol_version < PROTOCOL_VERSION:
+                        raise ProtocolError("received streaming request before V2 negotiation")
+                    await handle_http_req_begin(client, frame)
+                elif ftype == "http_req_end":
+                    rid = frame.get("id", "")
+                    request_state = stream_requests.get(rid)
+                    if request_state is None:
+                        if is_terminated(rid):
+                            continue
+                        raise ProtocolError(f"request end for unknown stream: {rid}")
+                    if request_state["ended"]:
+                        continue
+                    expected = request_state["content_length"]
+                    if expected is not None and expected != request_state["received"]:
+                        await send_frame(
+                            {
+                                "type": "error",
+                                "id": rid,
+                                "message": "request content length mismatch",
+                            }
+                        )
+                        request_state["task"].cancel()
+                        stream_requests.pop(rid, None)
+                        remember_terminated(rid)
+                        continue
+                    request_state["ended"] = True
+                    with contextlib.suppress(asyncio.QueueFull):
+                        request_state["queue"].put_nowait(None)
+                elif ftype == "window":
+                    rid = frame.get("id", "")
+                    received_credits = frame.get("credits")
+                    ack_offset = frame.get("ack_offset")
+                    window_frame_invalid = (
+                        not isinstance(received_credits, int)
+                        or received_credits < 0
+                        or (received_credits == 0 and not isinstance(ack_offset, int))
+                        or (ack_offset is not None and (not isinstance(ack_offset, int) or ack_offset < 0))
+                    )
+                    if window_frame_invalid:
+                        raise ProtocolError("window must carry credits or a valid ack_offset")
+                    response_state = response_credits.get(rid)
+                    if response_state is None:
+                        continue
+                    if isinstance(ack_offset, int):
+                        response_state["unacked"] = [
+                            (offset, payload)
+                            for offset, payload in response_state["unacked"]
+                            if offset + len(payload) > ack_offset
+                        ]
+                    if frame.get("complete") is True:
+                        response_credits.pop(rid, None)
+                        _close_response_flow(response_state)
+                        continue
+                    if response_state["connection"] is not ws:
+                        _reset_response_flow(response_state)
+                        response_state["connection"] = ws
+                    credit_queue = response_state["credits"]
+                    for _ in range(min(received_credits, negotiated_stream_window)):
+                        try:
+                            credit_queue.put_nowait(None)
+                        except asyncio.QueueFull:
+                            break
+                    response_state["changed"].set()
+                    if not response_state["ready"].is_set() and response_state["resume_task"] is None:
+                        replay = asyncio.create_task(resume_response(rid, response_state, ws))
+                        response_state["resume_task"] = replay
+                        tasks.add(replay)
+                        replay.add_done_callback(tasks.discard)
+                elif ftype == "error":
+                    rid = frame.get("id", "")
+                    response_state = response_credits.pop(rid, None)
+                    if response_state is not None:
+                        _close_response_flow(response_state)
+                    request_state = stream_requests.pop(rid, None)
+                    if request_state is not None:
+                        request_state["task"].cancel()
+                        remember_terminated(rid)
+                        continue
+                    task = inflight.get(rid)
+                    if task is not None:
+                        task.cancel()
+                        continue
+                    task = ws_tasks.pop(rid, None)
+                    if task is not None:
+                        task.cancel()
+                        ws_channels.pop(rid, None)
+                        remember_terminated(rid)
+                elif ftype == "ws_connect":
+                    rid = frame.get("id", "")
+                    if not rid:
+                        continue
+                    if rid in ws_channels or is_terminated(rid):
+                        await send_frame(
+                            {
+                                "type": "error",
+                                "id": rid,
+                                "message": "duplicate WebSocket channel id",
+                            }
+                        )
+                        continue
+                    if len(ws_channels) >= negotiated_max_inflight:
+                        await send_frame(
+                            {
+                                "type": "error",
+                                "id": rid,
+                                "message": "tunnel WebSocket channel limit reached",
+                            }
+                        )
+                        continue
+                    ws_message_frames = (
+                        negotiated_max_ws_message_size + negotiated_stream_chunk - 1
+                    ) // negotiated_stream_chunk
+                    channel_limit = (
+                        ws_message_frames + 2
+                        if negotiated_protocol_version >= PROTOCOL_VERSION
+                        else _WS_CHANNEL_QUEUE_LIMIT
+                    )
+                    channel: asyncio.Queue = asyncio.Queue(maxsize=channel_limit)
+                    ws_channels[rid] = channel
+                    t = asyncio.create_task(handle_ws_connect(frame, channel))
+                    ws_tasks[rid] = t
+                    tasks.add(t)
+                    t.add_done_callback(tasks.discard)
+                elif ftype in ("ws_message", "ws_close"):
+                    rid = frame.get("id", "")
+                    channel = ws_channels.get(rid)
+                    if channel is not None:
+                        try:
+                            channel.put_nowait(frame)
+                        except asyncio.QueueFull:
+                            task = ws_tasks.pop(rid, None)
+                            if task is not None:
+                                task.cancel()
+                            ws_channels.pop(rid, None)
+                            remember_terminated(rid)
+                            await send_frame(
+                                {
+                                    "type": "error",
+                                    "id": rid,
+                                    "message": "WebSocket channel queue limit reached",
+                                }
+                            )
+                elif ftype == "ping":
+                    await send_frame(
+                        {
+                            "type": "pong",
+                            "id": frame.get("id", ""),
+                            "timestamp": frame.get("timestamp", 0),
+                        }
+                    )
+                elif ftype == "pong" and pending_ping_id is not None and frame.get("id") == pending_ping_id:
+                    pong_received.set()
+
+        heartbeat_task = asyncio.create_task(heartbeat_loop())
+        receiver_task = None
+        try:
+            async with self._borrow_http_client(http_ssl_context) as client:
+                receiver_task = asyncio.create_task(receive_frames(client))
+                done, _ = await asyncio.wait({receiver_task, heartbeat_task}, return_when=asyncio.FIRST_COMPLETED)
+                if receiver_task in done:
+                    await receiver_task
+                else:
+                    await heartbeat_task
         except ws_exc.ConnectionClosed:
             logging.getLogger(__name__).debug("Best-effort operation failed", exc_info=True)
         finally:
+            self._connected.clear()
+            resume_state["ws_ready"].clear()
+            for response_state in list(response_credits.values()):
+                _reset_response_flow(response_state)
             heartbeat_task.cancel()
-            await asyncio.gather(heartbeat_task, return_exceptions=True)
+            connection_tasks = [heartbeat_task]
+            if receiver_task is not None:
+                receiver_task.cancel()
+                connection_tasks.append(receiver_task)
+            await asyncio.gather(*connection_tasks, return_exceptions=True)
             preserve_http = not self._stopping.is_set()
             cancel_tasks = tasks.difference(http_tasks) if preserve_http else set(tasks)
             for task in list(cancel_tasks):

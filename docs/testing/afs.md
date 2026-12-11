@@ -33,8 +33,13 @@ Rust 构建、Cargo metadata、格式、Clippy、单元测试、FUSE 运行、mo
 `pkg-config`、`libibverbs` 开发文件、Clang／libclang，以及带 `blk_zone.capacity` 的
 Linux zoned-block UAPI（例如 [Linux v6.6 的 blkzoned.h](https://github.com/torvalds/linux/blob/v6.6/include/uapi/linux/blkzoned.h)）。
 Ubuntu 20.04 原始头文件中的 `reserved[36]` 会使固定版本 `libublk-rs-sys` 生成的
-Serde 派生失败。保留旧 glibc 构建基线时，可用 `BINDGEN_EXTRA_CLANG_ARGS=-I<新版 UAPI 根目录>`
-提供该头文件；更换 UAPI 后使用独立 `CARGO_TARGET_DIR`，确保重新生成绑定。
+Serde 派生失败。[构建镜像配方](../../build/images/Dockerfile.ci) 安装 Clang/libclang、
+libibverbs 开发文件及 SHA256 固定的 Linux v6.6 `linux/blkzoned.h`，通过
+`BINDGEN_EXTRA_CLANG_ARGS=-I/opt/adx-build-tools/linux-uapi-6.6` 提供该头文件。
+镜像校验会编译检查 64 B 结构体、capacity 偏移及 24 B 保留数组；不替换系统 glibc。
+已发布镜像只有在重新构建、验证并更新配置中的 digest 后才包含这些依赖。
+镜像外构建可用 `BINDGEN_EXTRA_CLANG_ARGS=-I<新版 UAPI 根目录>` 提供该头文件；
+更换 UAPI 后使用独立 `CARGO_TARGET_DIR`，确保重新生成绑定。
 这些是可选特性的编译依赖；RDMA／ublk 硬件运行仍需单独验收。
 
 旧 `build/e2e/afs/acceptance/runner.py` 的 ARM64 guard 是其现有探针、rootfs、LTP 和实验环境合同，不代表
@@ -643,11 +648,17 @@ cargo test --locked -p afs --test config_contract --all-features
 
 读者共享测量采集`afs_dfs_read_cache_events_total{event}`（staged、dropped_queue_full、
 dropped_partial、installed、install_skipped、install_failed、published、publish_failed、
-retired、retire_failed、busy_refreshed、denied_reauthorized、holder_demoted、dropped_segment_full、dropped_partial_expired、
+retired、retire_failed、busy_refreshed、denied_reauthorized、holder_demoted、holder_served、holder_waited、holder_wait_timeout、holder_wait_rejected、holder_not_ready、holder_denied、holder_answered_not_ready、holder_answered_busy、dropped_segment_full、dropped_partial_expired、
 dropped_partial_ranges，单位是chunk或段的事件次数；dropped_partial只表示部分块被预算挤出）与
-`afs_dfs_read_source_bytes_total{role}`（local、durable、verified_cache、object；object是BLAKE3整对象路径，不区分副本；单位是交付给本Node
+`afs_dfs_read_source_bytes_total{role}`（local、durable、verified_cache、object、peer_holder；peer_holder是同时在读同一版本的共享读者（版本持有者）；object是BLAKE3整对象路径，不区分副本；单位是交付给本Node
 读者的正文字节），以及`afs_dfs_read_cache_resources{resource}`（queue／partial／segment的当前、峰值、上限字节，按实际持有的缓冲区容量计，segment含空闲复用缓冲；计入读者内存）和
 `afs_dfs_read_cache_work_nanoseconds_total{stage}`／`afs_dfs_read_cache_work_total{stage}`（queue_wait、install、reconcile）。
+读者共享（`dfs_read_share_concurrent`）另有只计量的耗时直方图（秒）：持有者侧`afs_dfs_read_holder_wait_seconds{outcome}`（ready、not_ready、timeout：一次在途等待的时长与结局）、
+`afs_dfs_read_holder_waiters`（一次等待开始时本持有者上的等待者数，含自己）、`afs_dfs_read_holder_request_seconds{stage}`（authorize：Meta验证含排队；slot：取读槽；serve：槽内供数）；
+读者侧`afs_dfs_read_peer_attempt_seconds{role,outcome}`（一次远端读尝试，role为durable、verified_cache、peer_holder，outcome为ok、not_ready、busy、denied、error）与
+`afs_dfs_read_route_seconds{stage}`（sources：取来源；holder_list：取持有者名单；remote：远端读全程；staging：交给拼装与安装）。带标签的直方图在第一次采样后才出现。
+每个阶段都计时到它结束为止，无论成功、失败还是被取消，每次都留一个样本；持有者侧的二次授权（授权将到期时在取读槽前重新验证）也记入 authorize。
+等待和远端读尝试被取消（请求或读被丢弃）时，记为 `outcome="cancelled"`。
 判读：`dropped_queue_full`>0且install耗时之和接近窗口时长，为安装能力不足；install耗时低而queue_wait均值高并与reconcile时段重叠，为安装被阻塞。只有写者持有持久副本时，各读者verified_cache字节之和应等于各读者
 送出的`afs_dfs_payload_bytes_total{direction="send",operation="read"}`之和；不一致时该轮证据不全。
 
@@ -1272,22 +1283,22 @@ all-saturation admission.
 
 ## Unified internal transport encryption
 
-`tls_encryption_enabled` is a top-level Node and Meta boolean, default `false`,
-with the usual defaults < TOML < explicit CLI precedence. It applies uniformly
-to AFS internal TCP/gRPC: registration and heartbeat, filesystem Meta authority,
-node read/write, replica transfer and the Node control services
-(`NodeControl`, `OwnerControl`, `DfsOwnerControl`). It does not introduce TLS to
-UDS, RDMA, REST or external object-store HTTPS.
+`auth_mode` defaults to `mtls` and accepts `plain` or `mtls`. Plain must be
+selected explicitly. `tls_encryption_enabled` defaults to `true` under mTLS and
+`false` under Plain, and applies uniformly to AFS internal TCP/gRPC: registration
+and heartbeat, filesystem Meta authority, node read/write, replica transfer and
+the Node control services (`NodeControl`, `OwnerControl`, `DfsOwnerControl`). It
+does not introduce TLS to UDS, RDMA, REST or external object-store HTTPS.
 
-With all four existing `tls_*` identity fields configured, both values require
-real mutual certificate authentication and preserve `trusted_node_certs`
-DER-to-node binding. `false` performs that handshake and an authenticated AFS1
-mode agreement, then switches HTTP/2 to plaintext after an ACK/GO barrier.
-`true` retains standard TLS for the full connection. Missing/invalid certificates
-never fall back to unauthenticated traffic. Legacy no-identity local/diagnostic
-fixtures remain a separate `TlsConfig::Disabled` mode; existing authority startup
-checks still reject it where node identity is required. Setting encryption=true
-without identity is a configuration error.
+Three modes are supported. `auth_mode="plain"` forbids certificate paths,
+requires `tls_encryption_enabled=false`, uses plain TCP and binds Node identity
+from `cluster_nodes` and the actual peer IP. `auth_mode="mtls"` requires all three
+certificate paths; `false` performs mutual certificate authentication before
+switching HTTP/2 to plaintext, and `true` retains TLS for the full connection.
+Missing certificates under the default mTLS mode and conflicting modes always
+fail. `TlsConfig::Disabled` remains the
+transport-level no-identity test mode and cannot be selected by a configuration
+file.
 
 Production TCP listeners and clients share `afs-transport::SecurityManager`;
 handlers obtain identity only through the common connection extractor. Read
@@ -1297,9 +1308,10 @@ contexts retain only a Weak reference. Reconnection re-establishes identity and
 existing file authority instead of inheriting an old connection.
 
 All peers must use compatible mode settings. There is no automatic plaintext
-fallback. Restart processes to change mode. During rolling upgrades or when using
-standard TLS-only tools such as grpcurl, explicitly set encryption=true on all
-participants. Old clients/servers do not understand authenticated-only AFS1.
+fallback. AFS does not support rolling upgrades or mixed protocol versions.
+Stop the whole cluster and restart all Meta and Node processes to change mode.
+External TLS-only clients such as grpcurl must connect to nodes with
+encryption=true. Old clients and servers do not understand authenticated-only AFS1.
 
 Encryption=false permits observation and active modification of subsequent
 request headers, control/Meta messages and file bodies. The initial certificate
@@ -1311,7 +1323,8 @@ enable encryption when that assumption does not hold.
 `afs.transport.authenticated` records actual `encryption_enabled`, remote socket
 and peer leaf DER hash once per accepted connection; rejection is logged as
 `afs.transport.rejected`. Handshakes are bounded (32 concurrently, 5s each).
-Component tests cover two modes, real certificate identity, body transfer,
+Component tests cover all three identity modes, real certificate identity, plain peer-IP identity,
+certificate-mode body transfer,
 mode mismatch, open authorization reuse and progress past a slow handshake.
 Runtime qualification and performance remain separate evidence: the earlier
 peer-only 60/84 experiment is not a performance result for this unified code.
@@ -1383,13 +1396,21 @@ cargo test --locked -p afs --test config_contract --test node_health_contract
 有 SDK 且已准备 CANN 运行库时，运行
 `make afs-test ADX_WITH_AFS=1 AFS_WITH_HIXL=1 ADX_CANN_PATH=/opt/ascend/cann`
 构建模块并运行 native bridge 和停机夹具，无需设备。
-对接收槽和导出槽核对这些契约：PCI 节点可用时优先使用 PCI；PCI 节点不可用时，`sched_getaffinity` 读取的是实际分配槽的 owner 线程，且只有非空掩码中的每个允许 CPU 都能确认属于同一个 NUMA 节点时才采用 CPU 回退；没有可信节点、已有非默认策略或无法设置优先策略时沿用原策略。还应核对临时策略在分配及首次触页后恢复，包括分配失败的路径。
+对普通 Host 的接收槽和导出槽核对这些契约：PCI 节点可用时优先使用 PCI；PCI 节点不可用时，`sched_getaffinity` 读取的是实际分配槽的 owner 线程，且只有非空掩码中的每个允许 CPU 都能确认属于同一个 NUMA 节点时才采用 CPU 回退；没有可信节点、已有非默认策略或无法设置优先策略时沿用原策略。还应核对临时策略在分配及首次触页后恢复，包括分配失败的路径。
 
-单卡真机验收时，用 `npu-smi info` 核对所选 NPU 的 PCI 地址，并用对应的 `numa_node` 核对 `AFS_HIXL_NUMA` 的 `source=pci`。核对 `source=worker_cpu` 时，确认 PCI 节点不可用，并检查实际分配槽的 owner 线程（`/proc/<pid>/task/<tid>/status` 的 `Cpus_allowed_list`）允许的全部 CPU 是否同属日志所示节点；无可信节点时预期 `source=unknown node=-1`。另核对 `policy=preferred|inherited`。无需修改 TOML，AFS 也不会自动绑核。
+普通 Host 单卡真机验收时，用 `npu-smi info` 核对所选 NPU 的 PCI 地址，并用对应的 `numa_node` 核对 `AFS_HIXL_NUMA` 的 `source=pci`。核对 `source=worker_cpu` 时，确认 PCI 节点不可用，并检查实际分配槽的 owner 线程（`/proc/<pid>/task/<tid>/status` 的 `Cpus_allowed_list`）允许的全部 CPU 是否同属日志所示节点；无可信节点时预期 `source=unknown node=-1`。另核对 `policy=preferred|inherited`。普通 Host 无需修改 TOML，也不会自动绑核。
 
 日志报告节点来源和首个接收槽的分配策略，不保证实际页落点。另用槽地址对应的 `/proc/<pid>/numa_maps` 核对页数；若 `/dev/davinci_manager` 映射未报告页数且 `move_pages` 查询返回 `-EFAULT`，将实际落点记为未知。
 
 写路径的硬件验收应分别在 HCCS 和 RoCE 双机上执行同一文件的顺序写、短写、追加、读回和 fsync。断链时检查目标槽隔离，Commit 回包丢失时以同一票据确认文件只追加一次。记录两端 SDK、设备型号、实际写入字节和读回摘要。
+
+**A3 FabricMem 双机验证**
+
+ADXL 临时 CPU 亲和的行为以 native bridge fixture 核对：注入 PCI NUMA 拓扑及 owner 线程允许掩码，确认应用的掩码恰好是二者的交集，并覆盖接收和导出两块 slab 的分配、首次清零与注册。检查初始化成功及中途失败均恢复原掩码，恢复失败导致启动失败。缺少拓扑或原掩码、交集为空及设置失败时，检查初始化沿用原亲和；ACL VMM 不进入该临时亲和范围。检查 `AFS_HIXL_NUMA` 的 `source=sdk-managed|acl-vmm`、`cpu_affinity=local|inherited` 和 `pci_node`（PCI 节点未知或 ACL VMM 为 `-1`）。
+
+该亲和行为仍待 A3 真机核查。用 `npu-smi info` 和 sysfs 确认所选 NPU 的 PCI 地址、NUMA 节点及节点 CPU 列表，核对初始化前 owner 线程的 `Cpus_allowed_list`。在交集非空的 ADXL 场景核对 `source=sdk-managed cpu_affinity=local` 及 `pci_node`，并在初始化期间和结束后分别观察 owner 线程的掩码是否收窄及恢复；在交集为空的场景核对 `cpu_affinity=inherited`。`local` 是绑核记录，仅凭 fixture 或该日志不能判定物理页落点或吞吐变化。
+
+在同一 super-pod 的两台 A3 上交换 Home 与访问端，确认双方协商使用 FabricMem，且测试期间无正文传输回退。按文件偏移生成不同数据，校验远端读取内容，并在 Home 独立读回远端写入的数据。停机前确认双方槽位均已排空，停机后确认挂载已卸载、节点进程已退出。
 
 **RoCE 遗留事项（待双机真机验证）**
 

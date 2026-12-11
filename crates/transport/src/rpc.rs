@@ -1,13 +1,19 @@
 //! Internal RPC transport. Network mode trusts deployment-isolated callers;
 //! it never authenticates the declared component identity cryptographically.
 use adx_protocol::auth::Principal;
+use tokio::net::TcpListener;
 use tonic::{
     service::{interceptor::InterceptedService, Interceptor},
-    transport::{Channel, ClientTlsConfig, Endpoint},
+    transport::{server::TcpIncoming, Channel, ClientTlsConfig, Endpoint},
     Request, Status,
 };
 
 pub use adx_protocol::auth::SecurityMode;
+
+/// Enable TCP_NODELAY on pre-bound RPC listeners before Tonic serves the sockets.
+pub fn server_tcp_incoming(listener: TcpListener) -> std::io::Result<TcpIncoming> {
+    TcpIncoming::from_listener(listener, true, None).map_err(std::io::Error::other)
+}
 
 #[derive(Clone, Default)]
 pub struct Caller(Option<Principal>);
@@ -45,15 +51,14 @@ pub struct RpcClient {
     tls: Option<ClientTlsConfig>,
     caller: Caller,
 }
-impl From<ClientTlsConfig> for RpcClient {
-    fn from(tls: ClientTlsConfig) -> Self {
+impl RpcClient {
+    /// mTLS client that also carries the local principal identity in metadata.
+    pub fn tls(tls: ClientTlsConfig, principal: Principal) -> Self {
         Self {
             tls: Some(tls),
-            caller: Caller::default(),
+            caller: Caller(Some(principal)),
         }
     }
-}
-impl RpcClient {
     pub fn network(principal: Principal) -> Self {
         Self {
             tls: None,
@@ -92,14 +97,27 @@ impl RpcClient {
     }
 }
 
-/// Wrap a channel whose caller identity is already supplied by mTLS.
-pub fn authenticated_channel(channel: Channel) -> RpcChannel {
-    InterceptedService::new(channel, Caller::default())
+/// Wrap an mTLS channel and inject the local principal into every request.
+pub fn authenticated_channel(channel: Channel, principal: Principal) -> RpcChannel {
+    InterceptedService::new(channel, Caller(Some(principal)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpStream;
+    use tokio_stream::StreamExt;
+
+    #[tokio::test]
+    async fn accepted_rpc_socket_has_nodelay_enabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut incoming = server_tcp_incoming(listener).unwrap();
+        let _client = TcpStream::connect(address).await.unwrap();
+        let server = incoming.next().await.unwrap().unwrap();
+        assert!(server.nodelay().unwrap());
+    }
+
     #[test]
     fn network_mode_requires_http_without_silent_downgrade() {
         let client = RpcClient::network(Principal::ApiServer);
@@ -115,7 +133,7 @@ mod tests {
     }
     #[test]
     fn secure_mode_rejects_plaintext_endpoint() {
-        let client = RpcClient::from(ClientTlsConfig::new());
+        let client = RpcClient::tls(ClientTlsConfig::new(), Principal::ApiServer);
         assert!(client.endpoint("http://localhost:19000").is_err());
     }
     #[test]
@@ -125,6 +143,17 @@ mod tests {
             .unwrap();
         assert_eq!(
             adx_protocol::auth::Peers::network()
+                .authenticate(&request)
+                .unwrap(),
+            Principal::Node("worker-1".into())
+        );
+    }
+    #[test]
+    fn mtls_caller_carries_declared_identity() {
+        let client = RpcClient::tls(ClientTlsConfig::new(), Principal::Node("worker-1".into()));
+        let request = client.caller.clone().call(Request::new(())).unwrap();
+        assert_eq!(
+            adx_protocol::auth::Peers::ca_only()
                 .authenticate(&request)
                 .unwrap(),
             Principal::Node("worker-1".into())

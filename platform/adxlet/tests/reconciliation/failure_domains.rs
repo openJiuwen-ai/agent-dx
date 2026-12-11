@@ -17,6 +17,7 @@ pub(super) async fn control(
             administrator: false,
         }),
         node_session_id: "session".into(),
+        coordinator_epoch: 0,
     });
     request
         .metadata_mut()
@@ -462,6 +463,7 @@ async fn failed_journal_resume_replay_retains_the_live_execution_on_restart_and_
         let pending = resumed.record;
         let (node, journal) = if restart {
             drop(handle);
+            let _ = authority.stop_reporting().unwrap().await;
             drop(original);
             drop(journal);
             let journal = Arc::new(JournalSink::new(path, backend.clone()));

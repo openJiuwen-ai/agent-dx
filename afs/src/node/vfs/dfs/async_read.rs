@@ -95,29 +95,33 @@ impl DistributedFs {
         {
             return Err(invalid("readonly version belongs to a different inode"));
         }
+        self.attach_shared_layout(&version);
         Ok(version)
     }
 
     pub(super) fn prepare_native_async_read(
         self: Arc<Self>,
         handle: FileHandle,
-        offset: u64,
-        size: usize,
+        read: ReadRequest,
         deadline: Instant,
         lifetime: crate::node::read::admission::ReadLifetime,
     ) -> Result<Option<crate::node::read::admission::ReadReplyFuture>> {
+        let (offset, size) = (read.offset, read.size);
         if !self.read_engine.async_read_enabled() {
             return Ok(None);
         }
         let snapshot = self.handle_snapshot(handle)?;
         if lazy_fill::sealed(&snapshot.opened_inode) {
+            if snapshot.flags & libc::O_ACCMODE == libc::O_WRONLY {
+                return Err(bad_file_descriptor("DFS handle was not opened for reading"));
+            }
             return Ok(Some(Box::pin(async move {
                 let worker = crate::node::bridge::spawn_blocking(move || {
                     let _lifetime = lifetime;
                     if Instant::now() >= deadline {
                         return Err(unavailable("lazy read expired before dispatch"));
                     }
-                    self.lazy_read(&snapshot, offset, size, deadline)?
+                    self.lazy_read(&snapshot, &read, deadline)?
                         .ok_or_else(|| invalid("lazy file binding disappeared"))
                 });
                 tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), worker)

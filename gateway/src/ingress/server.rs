@@ -1,13 +1,15 @@
-use super::auth::IngressAuthenticator;
+use super::auth::{IngressAuthenticator, ADX_AUTH_HEADER};
 use super::connector::{DataPlaneL4Connector, H2ConnectStream};
 use super::e2b_route::{
     is_management_path as is_e2b_management_path, parse_target as parse_e2b_target,
     E2bAuthorizationError, E2bTarget,
 };
+use super::extension::PreserveApplicationData;
 use super::http_pool::{
     BackendHttpPool, BackendHttpPoolConfig, BackendHttpPoolError, BackendHttpPoolKey,
 };
 use super::path::{parse_direct_path, parse_port_host_route, ParsedDirectPath};
+use super::pool::ConnectRejected;
 use super::processing::{ProcessingDeadline, TIMEOUT_HEADER};
 use super::resolver::{AccessKind, IngressRouteResolver, ResolveError, RouteHandle};
 use super::reverse_proxy::{ProxyRoute, ReverseProxy, ReverseProxyConfig};
@@ -17,7 +19,7 @@ use crate::common::protocol::{
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use http::{header, Request, Response, StatusCode};
+use http::{header, Request, Response, StatusCode, Version};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Empty, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -41,7 +43,13 @@ use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
 type BoxError = Box<dyn Error + Send + Sync>;
-pub(super) type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
+pub type ProxyBody = UnsyncBoxBody<Bytes, BoxError>;
+
+#[cfg(all(test, feature = "mock-e2e"))]
+#[path = "server/transfer_tests.rs"]
+mod transfer_tests;
+
+const RELAY_CONNECT_TIMEOUT: &str = "RELAY_CONNECT_TIMEOUT";
 
 struct DeadlineBody {
     body: ProxyBody,
@@ -129,6 +137,27 @@ fn processing_timeout_response(
         header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/json"),
     );
+    response
+}
+
+fn relay_connect_timeout_response(request_id: &str, environment_id: &str) -> Response<ProxyBody> {
+    let body = serde_json::json!({"error": {
+        "code": RELAY_CONNECT_TIMEOUT, "message": "Relay timed out connecting to the environment",
+        "retry": "same_operation", "outcome": "not_started", "requestForwarded": false,
+        "requestId": request_id, "environmentId": environment_id,
+    }});
+    let mut response = plain(StatusCode::GATEWAY_TIMEOUT, &body.to_string());
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        "x-adx-error-code",
+        http::HeaderValue::from_static(RELAY_CONNECT_TIMEOUT),
+    );
+    if let Ok(value) = http::HeaderValue::from_str(request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
     response
 }
 const L4_COPY_BUFFER_SIZE: usize = 64 * 1024;
@@ -242,6 +271,7 @@ data_plane_ingress_http_responses_total{{class=\"other\"}} {}\n",
             self.responses_other.load(Ordering::Relaxed),
         );
         let (received, sent) = self.traffic.snapshot();
+        let _ = writeln!(output, "data_plane_ingress_traffic_sampled_at_seconds {:.3}\ndata_plane_ingress_frontend_active_connections {}", self.traffic.sampled_at_ms() as f64 / 1000.0, self.traffic.active_connections());
         let _ = writeln!(
             output,
             "data_plane_ingress_http_responses_total{{class=\"1xx\"}} {}",
@@ -279,7 +309,7 @@ data_plane_ingress_http_responses_total{{class=\"other\"}} {}\n",
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngressSecurity {
     Plaintext,
-    /// Explicit listener opt-in; authentication remains mandatory on private APIs.
+    /// Explicit cleartext HTTP listener. Routes apply the configured authentication policy.
     AuthenticatedHttp,
     Tls,
 }
@@ -342,15 +372,8 @@ pub fn parse_static_routes(value: &str) -> Result<Vec<StaticRoute>, String> {
 
 #[derive(Clone)]
 pub struct Ingress {
-    #[cfg(feature = "agent-api")]
     pub(super) execd_access: Option<Arc<super::environment_files::ExecdAccess>>,
-    #[cfg(feature = "agent-api")]
-    pub(super) agent_api: Option<Arc<super::agent_api::AgentApi>>,
-    #[cfg(feature = "agent-api")]
-    accounts_admin: Option<Arc<super::accounts::AccountService>>,
-    #[cfg(feature = "agent-api")]
-    digitalmategateway_api:
-        Option<Arc<super::digitalmategateway::entrypoint::DigitalMateGatewayApi>>,
+    extension: Option<Arc<dyn super::extension::IngressExtension>>,
     resolver: Arc<IngressRouteResolver>,
     connector: DataPlaneL4Connector,
     http_pool: BackendHttpPool,
@@ -366,6 +389,40 @@ pub struct Ingress {
     control_plane_routes: Arc<Vec<StaticRoute>>,
     draining: Arc<AtomicBool>,
     active_sessions: Arc<AtomicUsize>,
+    /// Frontend connection/relay accounting (HTTP, WS upgrade tunnels,
+    /// CONNECT tunnels, command-watch sessions). Drain waits on the active
+    /// gauge in addition to `active_sessions` so in-flight frontend work is
+    /// bounded by the drain budget instead of being cut off by runtime exit;
+    /// the monotonic opened counter proves a replica stopped receiving new
+    /// frontend connections (rollout withdrawal evidence).
+    frontend_work: Arc<FrontendWork>,
+    /// How existing long-lived frontend connections behave once draining
+    /// begins — WS/command-watch/CONNECT tunnels and built-in SSH
+    /// terminals either run to the drain deadline or close at drain
+    /// start. Client recovery varies by connection class (the resumable
+    /// tunnel and command-watch reconnect on their own; PTY and SSH
+    /// terminals are stateful sessions that end at the cut), so
+    /// operators pick the mode against that matrix.
+    pub(super) ws_drain_mode: crate::config::WsDrainMode,
+    /// Drain budget deadline recorded by `start_drain_at`.
+    /// ContinueUntilDeadline paths (the built-in SSH terminals) cut at
+    /// this instant instead of at the shutdown signal; None until drain
+    /// begins, and hosts that shut down without a drain budget leave it
+    /// None so those paths fall back to cutting at the signal.
+    drain_deadline: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// Drain broadcast for frontend HTTP connection tasks: flips once when
+    /// `start_drain` begins. A connection task that subscribed before the
+    /// flip retires its connection at drain start via Hyper's
+    /// connection-level graceful shutdown — h2 receives a GOAWAY so the
+    /// client re-routes new requests, h1 closes after its in-flight
+    /// request — instead of idling until the drain deadline. Connections
+    /// admitted after the flip keep the per-request 503 rejections.
+    drain_signal: watch::Sender<bool>,
+    /// Outbound channels of active external command-watch connections, so
+    /// drain (CloseImmediate) can deliver a RECONNECT frame before the
+    /// server closes the socket. Clients then reconnect to a fresh replica
+    /// instead of waiting for the drain deadline to cut the tunnel.
+    command_watch_outbounds: Arc<Mutex<HashMap<Uuid, CommandWatchOutbound>>>,
     sessions: Arc<Mutex<HashMap<Uuid, ActiveSession>>>,
     allowed_client_networks: Arc<Vec<ipnet::IpNet>>,
     allow_any_client: bool,
@@ -374,15 +431,7 @@ pub struct Ingress {
     command_watch_config: CommandWatchConfig,
     command_watch_metrics: Arc<CommandWatchMetrics>,
     request_metrics: Arc<IngressRequestMetrics>,
-    /// 业务适配器的指标扩展；通用 Ingress 不认识其类型，只负责拼接渲染。
-    #[cfg(feature = "agent-api")]
-    metrics_extension: Option<Arc<dyn MetricsExtension>>,
-}
-
-/// 业务适配器把自有指标族拼进 `/metrics` 的窄接口。
-#[cfg(feature = "agent-api")]
-pub(crate) trait MetricsExtension: Send + Sync {
-    fn render(&self, out: &mut adx_observability::metrics::Text);
+    transfer_monitor: crate::common::transfer::TransferMonitor,
 }
 
 impl Ingress {
@@ -396,14 +445,8 @@ impl Ingress {
         control_plane_routes: Vec<StaticRoute>,
     ) -> Self {
         Self {
-            #[cfg(feature = "agent-api")]
             execd_access: None,
-            #[cfg(feature = "agent-api")]
-            agent_api: None,
-            #[cfg(feature = "agent-api")]
-            accounts_admin: None,
-            #[cfg(feature = "agent-api")]
-            digitalmategateway_api: None,
+            extension: None,
             resolver,
             connector,
             http_pool: BackendHttpPool::new(BackendHttpPoolConfig::default()),
@@ -413,12 +456,18 @@ impl Ingress {
             port_host_domain: None,
             e2b_enabled: false,
             e2b_allow_http: false,
-            frontend_address: frontend_address.into(),
+            frontend_address: super::reverse_proxy::control_plane_url(&frontend_address.into())
+                .into_owned(),
             reverse_proxy: ReverseProxy::new(ReverseProxyConfig::default()),
             proxy_routes: Arc::new(Vec::new()),
             control_plane_routes: Arc::new(control_plane_routes),
             draining: Arc::new(AtomicBool::new(false)),
             active_sessions: Arc::new(AtomicUsize::new(0)),
+            frontend_work: Arc::new(FrontendWork::default()),
+            ws_drain_mode: crate::config::WsDrainMode::default(),
+            drain_deadline: Arc::new(Mutex::new(None)),
+            drain_signal: watch::channel(false).0,
+            command_watch_outbounds: Arc::new(Mutex::new(HashMap::new())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             allowed_client_networks: Arc::new(Vec::new()),
             allow_any_client: false,
@@ -427,29 +476,15 @@ impl Ingress {
             command_watch_config: CommandWatchConfig::default(),
             command_watch_metrics: Arc::new(CommandWatchMetrics::default()),
             request_metrics: Arc::new(IngressRequestMetrics::default()),
-            #[cfg(feature = "agent-api")]
-            metrics_extension: None,
+            transfer_monitor: crate::common::transfer::TransferMonitor::default(),
         }
     }
 
-    #[cfg(feature = "agent-api")]
-    pub fn with_digitalmategateway_api(
+    pub fn with_extension(
         mut self,
-        api: Arc<super::digitalmategateway::entrypoint::DigitalMateGatewayApi>,
+        extension: Arc<dyn super::extension::IngressExtension>,
     ) -> Self {
-        self.digitalmategateway_api = Some(api);
-        self
-    }
-
-    #[cfg(feature = "agent-api")]
-    pub fn with_agent_api(mut self, api: Arc<super::agent_api::AgentApi>) -> Self {
-        self.agent_api = Some(api);
-        self
-    }
-
-    #[cfg(feature = "agent-api")]
-    pub fn with_accounts_admin(mut self, service: Arc<super::accounts::AccountService>) -> Self {
-        self.accounts_admin = Some(service);
+        self.extension = Some(extension);
         self
     }
 
@@ -459,14 +494,24 @@ impl Ingress {
         self
     }
 
+    pub fn with_ws_drain_mode(mut self, mode: crate::config::WsDrainMode) -> Self {
+        self.ws_drain_mode = mode;
+        self
+    }
+
     pub fn with_backend_http_pool_config(mut self, config: BackendHttpPoolConfig) -> Self {
         self.http_pool = BackendHttpPool::new(config);
         self
     }
 
-    pub fn with_reverse_proxy_config(mut self, config: ReverseProxyConfig) -> Self {
-        self.reverse_proxy = ReverseProxy::new(config);
-        self
+    pub(super) fn with_reverse_proxy_config(
+        mut self,
+        config: ReverseProxyConfig,
+        ca_file: Option<&std::path::Path>,
+    ) -> Result<Self, BoxError> {
+        super::reverse_proxy::validate_control_plane_origin(&self.frontend_address, ca_file)?;
+        self.reverse_proxy = ReverseProxy::with_control_plane_config(config, ca_file)?;
+        Ok(self)
     }
 
     pub fn with_proxy_routes(mut self, routes: Vec<ProxyRoute>) -> Self {
@@ -503,24 +548,21 @@ impl Ingress {
         self
     }
 
-    /// 业务适配器指标扩展：仅拼接到 /metrics，Ingress 不解释内容。
-    #[cfg(feature = "agent-api")]
-    pub(crate) fn with_metrics_extension(
-        mut self,
-        extension: Option<Arc<dyn MetricsExtension>>,
-    ) -> Self {
-        self.metrics_extension = extension;
-        self
-    }
-
     /// 资源利用率不在此导出：`adx_environment_*` 已由 Coordinator/adxlet 采集，
     /// 目录 × 分配 × 用量的 join 由既有 Prometheus 与 `adx-environments` 看板
     /// 完成（含 `adx_env`/`runtime_id`/`stats_age` 全键与新鲜度校验），
     /// ingress 不再重复实现一遍。
-    #[cfg(feature = "agent-api")]
     pub fn with_execd_access(mut self, access: Arc<super::environment_files::ExecdAccess>) -> Self {
         self.execd_access = Some(access);
         self
+    }
+
+    pub fn authenticator(&self) -> &IngressAuthenticator {
+        &self.authenticator
+    }
+
+    pub fn ws_drain_mode(&self) -> crate::config::WsDrainMode {
+        self.ws_drain_mode
     }
 
     pub fn peer_allowed(&self, peer: std::net::IpAddr) -> bool {
@@ -532,16 +574,163 @@ impl Ingress {
     }
 
     pub fn ready(&self) -> bool {
-        self.resolver.ready() && !self.draining.load(Ordering::Acquire)
+        self.resolver.ready()
+            && self.enabled_paths_ready()
+            && !self.draining.load(Ordering::Acquire)
+    }
+
+    /// Initialization criteria for conditionally enabled entry paths
+    /// (audit against 01-Ingress §3.3 "启用路径的依赖可达"):
+    ///
+    /// | Path | Criterion | Why it is initialization-only |
+    /// | --- | --- | --- |
+    /// | direct/WS/CONNECT/cw/SSH | route store first sync (`replace()`) | covered by `resolver.ready()` |
+    /// | agent-api (embedded Activator) | `LocalControl::connect` completed at construction | startup fails otherwise |
+    /// | agent-api (independent Activator) | first membership discovery read | latch; later refresh failures keep last snapshot |
+    /// | environment-files (ExecdAccess) | none — no startup I/O | api-server is a per-request runtime dependency |
+    /// | reverse/control-plane proxy | static configuration | upstreams are runtime dependencies |
+    ///
+    /// Every criterion is a one-way startup signal. Runtime failures never
+    /// flip readiness back: a shared-dependency outage must not pull every
+    /// replica out of load balancing at once — callers retry instead.
+    fn enabled_paths_ready(&self) -> bool {
+        self.extension.as_ref().is_none_or(|ext| ext.ready())
     }
 
     pub fn start_drain(&self) {
         self.draining.store(true, Ordering::Release);
+        // Frontend connection tasks that subscribed before this moment
+        // retire their connections at the protocol level (see
+        // serve_http_connection_with_options). The drain deadline latch is
+        // already recorded by start_drain_at when a budget exists, so
+        // woken tasks read both coherently.
+        let _ = self.drain_signal.send(true);
         self.http_pool.clear();
+        // CloseImmediate cancels outstanding backend streams so existing
+        // WS/command-watch/CONNECT tunnels close at drain start instead of
+        // running to the drain deadline. ContinueUntilDeadline leaves them
+        // alone; the drain wait still bounds them via `frontend_work`.
+        // Built-in SSH terminals enforce the same mode in their connection
+        // loop (see ssh.rs) — they are not backend sessions to cancel.
+        if self.ws_drain_mode == crate::config::WsDrainMode::CloseImmediate {
+            self.cancel_all_sessions();
+            self.reconnect_command_watch_clients();
+        }
+    }
+
+    /// Begin draining and record the budget deadline. The deadline is
+    /// stored before the draining latch flips so drain-aware paths (the
+    /// built-in SSH terminal listener under ContinueUntilDeadline) read
+    /// a cut instant as soon as they observe the drain; hosts must call
+    /// this before broadcasting shutdown. A bare `start_drain` leaves
+    /// the deadline unset, which those paths treat as "cut at the
+    /// shutdown signal" — the previous behavior, kept for tests and for
+    /// hosts that shut down without a drain budget.
+    pub fn start_drain_at(&self, deadline: tokio::time::Instant) {
+        *self
+            .drain_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(deadline);
+        self.start_drain();
+    }
+
+    /// The drain budget deadline recorded by `start_drain_at`, if the
+    /// host supplied one. None while running or after a bare
+    /// `start_drain`; drain-aware paths (the HTTP connection tasks, the
+    /// built-in SSH terminal listener under ContinueUntilDeadline) fall
+    /// back to cutting at the shutdown signal when it is None.
+    pub fn drain_deadline(&self) -> Option<tokio::time::Instant> {
+        *self
+            .drain_deadline
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Push a connection-level RECONNECT state to every active external
+    /// command-watch connection. Each connection loop forwards the frame to
+    /// the frontend and then closes the socket, so clients re-subscribe
+    /// against a fresh replica as soon as the old one starts draining,
+    /// without waiting for backend stream cancellation to propagate.
+    /// Connections still inside their negotiation window close without the
+    /// frame (see the outbound branch in `run_external_command_watch`);
+    /// a saturated outbound queue drops the frame with a warn below and
+    /// signals the connection-level cancel, so the connection still
+    /// closes at drain start.
+    fn reconnect_command_watch_clients(&self) {
+        let outbounds = self
+            .command_watch_outbounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (connection_id, outbound) in outbounds.iter() {
+            match outbound.outbound.try_send(WatchState {
+                op: "state",
+                environment_id: String::new(),
+                command_id: String::new(),
+                status: "RECONNECT".into(),
+                state_version: 0,
+                error: None,
+            }) {
+                Ok(()) => {}
+                // A full queue means the connection is not keeping up with
+                // its outbound states; drop the frame instead of blocking
+                // drain — and signal the connection-level cancel so
+                // CloseImmediate still closes the connection rather than
+                // running it to the drain deadline. Without this log, an
+                // operator cannot tell why a replica's client missed the
+                // RECONNECT and fell back to timeout-driven reconnect.
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!(
+                        connection_id = %connection_id,
+                        "command-watch outbound queue full at drain: RECONNECT frame dropped, \
+                         closing the connection; the client falls back to reconnect",
+                    );
+                    outbound.cancel.notify_one();
+                }
+                // Closed: the connection task ended moments ago and its
+                // registration guard has not dropped yet — benign.
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        }
     }
 
     pub fn active_sessions(&self) -> usize {
         self.active_sessions.load(Ordering::Relaxed)
+    }
+
+    /// Active frontend connection/relay tasks that drain must wait on.
+    pub fn frontend_connections(&self) -> usize {
+        self.frontend_work.active.load(Ordering::Relaxed)
+    }
+
+    /// Monotonic count of frontend connection/relay tasks ever opened. A
+    /// rollout may advance to the next batch only once this stops growing on
+    /// an endpoint-removed replica — request rates keep moving on keep-alive
+    /// connections, so increments, not traffic, are the withdrawal evidence.
+    pub fn frontend_connections_opened_total(&self) -> u64 {
+        self.frontend_work.opened_total.load(Ordering::Relaxed)
+    }
+    /// Wait for in-flight work to finish within the drain budget: backend
+    /// streams (`active_sessions`) AND frontend connection/relay tasks
+    /// (`frontend_connections`). The previous behavior only waited on
+    /// backend streams, so frontend HTTP/WS/CONNECT tasks could be cut off
+    /// by runtime exit before finishing. HTTP connection tasks retire at
+    /// drain start via Hyper graceful shutdown (GOAWAY for h2, close for
+    /// h1), so an idle keep-alive connection no longer occupies the whole
+    /// budget; upgraded WS/CONNECT tunnels and built-in SSH terminals keep
+    /// the ContinueUntilDeadline semantics.
+    pub(in crate::ingress) async fn wait_drained(&self, deadline: tokio::time::Instant) {
+        while (self.active_sessions() > 0 || self.frontend_connections() > 0)
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Cloned handle to the frontend work accounting, so other ingress
+    /// submodules (the agent-api proxy path and the SSH terminal listener)
+    /// can count their frontend tasks for the drain wait.
+    pub fn frontend_work_handle(&self) -> Arc<FrontendWork> {
+        self.frontend_work.clone()
     }
 
     pub fn physical_connections(&self) -> usize {
@@ -552,7 +741,7 @@ impl Ingress {
         self.http_pool.metrics()
     }
 
-    pub(super) async fn resolve_route(
+    pub async fn resolve_route(
         &self,
         instance_id: &str,
         target_port: u16,
@@ -573,7 +762,7 @@ impl Ingress {
             .await?)
     }
 
-    pub(super) async fn open_resolved_stream(
+    pub async fn open_resolved_stream(
         &self,
         route: RouteHandle,
         tenant_id: &str,
@@ -609,10 +798,7 @@ impl Ingress {
         Ok(ready)
     }
 
-    pub(super) async fn open_authorized_stream(
-        &self,
-        route: RouteHandle,
-    ) -> io::Result<IngressStream> {
+    pub async fn open_authorized_stream(&self, route: RouteHandle) -> io::Result<IngressStream> {
         if route
             .private_service_ports
             .contains(&route.target.target_port)
@@ -632,7 +818,7 @@ impl Ingress {
             .await
     }
 
-    async fn open_authorized_stream_with_activity(
+    pub async fn open_authorized_stream_with_activity(
         &self,
         route: RouteHandle,
         passive: bool,
@@ -691,22 +877,17 @@ impl Ingress {
         self.open_current_stream(replacement, passive).await
     }
 
-    #[cfg(feature = "agent-api")]
-    pub(super) fn subscribe_route_changes(
-        &self,
-    ) -> broadcast::Receiver<super::route_store::RouteChange> {
+    pub fn subscribe_route_changes(&self) -> broadcast::Receiver<super::route_store::RouteChange> {
         self.resolver.subscribe_changes()
     }
 
-    #[cfg(feature = "agent-api")]
-    pub(super) fn route_is_current(&self, route: &RouteHandle) -> bool {
+    pub fn route_is_current(&self, route: &RouteHandle) -> bool {
         self.resolver.route_is_current(route)
     }
 
     /// Open exactly the admitted execution. File transfers must not follow a
     /// replacement route between chunks or between upload and commit.
-    #[cfg(feature = "agent-api")]
-    pub(super) async fn open_pinned_stream(&self, route: RouteHandle) -> io::Result<IngressStream> {
+    pub async fn open_pinned_stream(&self, route: RouteHandle) -> io::Result<IngressStream> {
         self.open_current_stream(route, false).await
     }
 
@@ -728,6 +909,15 @@ impl Ingress {
                 .sessions
                 .lock()
                 .map_err(|_| io::Error::other("active session lock poisoned"))?;
+            // Re-check draining under the session lock: cancel_all_sessions
+            // takes the same lock, so a drain that started between the entry
+            // check and this insert cannot strand an un-cancelled session.
+            if self.draining.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "Ingress is draining",
+                ));
+            }
             // Hold the session lock across the snapshot and registration: a later
             // revocation must not be consumed before this session becomes visible.
             let revision = self
@@ -907,6 +1097,12 @@ impl Ingress {
         .await
     }
 
+    /// Configure bounded diagnostics for slow native file transfers.
+    pub fn with_transfer_policy(mut self, policy: crate::config::TransferPolicy) -> Self {
+        self.transfer_monitor = crate::common::transfer::TransferMonitor::new(policy);
+        self
+    }
+
     pub async fn serve_listener(
         self: Arc<Self>,
         listener: TcpListener,
@@ -956,6 +1152,10 @@ impl Ingress {
                     }
                 }
                 (stream, peer) = accept_with_backoff(&listener, "ingress-ingress") => {
+                    if let Err(error) = stream.set_nodelay(true) {
+                        tracing::warn!(%error, "Ingress TCP_NODELAY configuration failed");
+                        continue;
+                    }
                     if !self.peer_allowed(peer.ip()) {
                         tracing::warn!(
                             target: "adx_audit",
@@ -971,6 +1171,7 @@ impl Ingress {
                     let tls_acceptor = tls_acceptor.clone();
                     let options = options.clone();
                     tokio::spawn(async move {
+                        let _frontend = FrontendGuard::new(gateway.frontend_work.clone());
                         match tls_acceptor {
                             Some(acceptor) => {
                                 if let Some(stream) = accept_ingress_tls(acceptor, stream, peer).await {
@@ -1011,10 +1212,19 @@ impl Ingress {
     ) where
         T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let stream = crate::common::traffic::MeteredIo::new(stream, &self.request_metrics.traffic);
+        let connection = crate::common::transfer::ConnectionProgress::new();
+        let stream = crate::common::traffic::MeteredIo::with_connection(
+            stream,
+            &self.request_metrics.traffic,
+            connection.clone(),
+        );
         let (stream, upgrade_decision) = super::http10_websocket::Http10WebSocketIo::new(stream);
         let gateway = self;
-        let service = service_fn(move |request: Request<Incoming>| {
+        // The service closure takes the Arc; the connection drive loop below
+        // still needs drain state access.
+        let driver = Arc::clone(&gateway);
+        let service = service_fn(move |mut request: Request<Incoming>| {
+            request.extensions_mut().insert(connection.clone());
             let gateway = gateway.clone();
             let options = options.clone();
             let upgrade_decision = upgrade_decision.clone();
@@ -1050,10 +1260,57 @@ impl Ingress {
         });
         // Official E2B transports may use cleartext HTTP/2. Protocol detection
         // does not change the listener's security identity or route admission.
-        if let Err(error) = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-            .serve_connection_with_upgrades(TokioIo::new(stream), service)
-            .await
-        {
+        // The connection future borrows the builder, so it stays bound here.
+        let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+        let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+        tokio::pin!(connection);
+        let result = if *driver.drain_signal.borrow() {
+            // Admitted after drain began: the per-request 503 rejection
+            // (Connection: close on HTTP/1.x) is the client's migration
+            // signal. Cancelling version detection here would reset the
+            // socket before that response could be served.
+            connection.as_mut().await
+        } else {
+            let mut drain = driver.drain_signal.subscribe();
+            let drain_started = async {
+                // A dropped sender means the Ingress itself is going away —
+                // the shutdown signal's job, not drain's.
+                while drain.changed().await.is_ok() {
+                    if *drain.borrow_and_update() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                result = connection.as_mut() => result,
+                _ = drain_started => {
+                    // Retire the connection at its protocol level: h2 gets a
+                    // GOAWAY (in-flight streams finish, new streams are
+                    // refused so the client re-routes), h1 stops accepting
+                    // keep-alive requests after the in-flight one. Keep
+                    // polling until retirement completes, bounded by the
+                    // drain budget — a peer that ignores GOAWAY is cut at
+                    // the deadline by dropping this future.
+                    connection.as_mut().graceful_shutdown();
+                    match driver.drain_deadline() {
+                        Some(deadline) => {
+                            match tokio::time::timeout_at(deadline, connection.as_mut()).await {
+                                Ok(result) => result,
+                                Err(_elapsed) => {
+                                    tracing::debug!(
+                                        %peer,
+                                        "Ingress HTTP connection cut at the drain deadline"
+                                    );
+                                    Ok(())
+                                }
+                            }
+                        }
+                        None => connection.as_mut().await,
+                    }
+                }
+            }
+        };
+        if let Err(error) = result {
             tracing::debug!(%peer, %error, "Ingress HTTP connection closed");
         }
     }
@@ -1089,7 +1346,7 @@ impl Ingress {
         }
     }
 
-    async fn handle_http(
+    pub async fn handle_http(
         self: Arc<Self>,
         mut request: Request<Incoming>,
         ingress_security: IngressSecurity,
@@ -1143,8 +1400,39 @@ impl Ingress {
         } else {
             None
         };
-        trace
-            .run(async {
+        let registration = if matches!(route, "/upload" | "/download") {
+            let connection = request
+                .extensions()
+                .get::<Arc<crate::common::transfer::ConnectionProgress>>()
+                .cloned();
+            let registration = self.transfer_monitor.start(
+                crate::common::transfer::TransferIdentity {
+                    component: "ingress",
+                    direction: if route == "/upload" {
+                        "upload"
+                    } else {
+                        "download"
+                    },
+                    request_id: crate::common::transfer::bounded_id(&request_id),
+                    trace_id: trace.trace_id().unwrap_or_default(),
+                    span_id: trace.span_id().unwrap_or_default(),
+                    tunnel_id: String::new(),
+                    h2_stream_id: 0,
+                },
+                connection,
+            );
+            request
+                .extensions_mut()
+                .insert(registration.progress.clone());
+            Some(registration)
+        } else {
+            None
+        };
+        let file_transfer = registration.is_some();
+        let mut transfer = super::transfer::TransferGuard::new(trace, registration);
+        let response = transfer
+            .trace()
+            .scope_future(async {
                 adx_observability::trace::inject_headers(request.headers_mut());
                 // Embedded lifecycle calls have large futures. Keep them off the
                 // worker stack while the renewable deadline drives polling.
@@ -1191,9 +1479,23 @@ impl Ingress {
                         response.headers_mut().insert("x-trace-id", value);
                     }
                 }
-                Ok(response)
+                Ok::<_, Infallible>(response)
             })
-            .await
+            .await?;
+        if file_transfer {
+            let progress = transfer.progress();
+            progress
+                .headers_ms
+                .store(progress.now_ms(), Ordering::Relaxed);
+            let (parts, body) = response.into_parts();
+            Ok(Response::from_parts(
+                parts,
+                super::transfer::ResponseBody::new(body, transfer).boxed_unsync(),
+            ))
+        } else {
+            transfer.finish("complete");
+            Ok(response)
+        }
     }
 
     async fn handle_http_inner(
@@ -1202,6 +1504,14 @@ impl Ingress {
         ingress_security: IngressSecurity,
         peer: std::net::SocketAddr,
     ) -> Result<Response<ProxyBody>, Infallible> {
+        // Once draining, reject new business work on every main-listener path
+        // (HTTP, WS upgrade, command-watch, CONNECT, control-plane and reverse
+        // proxy). Existing in-flight tasks continue and are bounded by the
+        // drain budget. The Ingress's own probes are served on the separate
+        // health listener and are unaffected.
+        if self.draining.load(Ordering::Acquire) {
+            return Ok(draining_rejection(request.version()));
+        }
         let _in_flight = AtomicMetricGuard::new(&self.request_metrics.in_flight);
         let started = Instant::now();
         let request_id = ensure_request_id(&mut request);
@@ -1212,92 +1522,63 @@ impl Ingress {
         let host_route = self.port_host_route(&request).is_some();
         adx_observability::trace::attribute("instance.id", instance_id.clone());
         adx_observability::trace::attribute("http.request.method", method.clone());
-        #[cfg(feature = "agent-api")]
-        let agent_data_error = if host_route {
-            None
+        let mut response_headers = None;
+        let mut agent_forward = false;
+        let extension_error = if !host_route {
+            if let Some(ext) = &self.extension {
+                match ext
+                    .prepare_data(self.as_ref(), &mut request, ingress_security)
+                    .await
+                {
+                    Ok(super::extension::PrepareOutcome::PassThrough) => None,
+                    Ok(super::extension::PrepareOutcome::ForwardDirect {
+                        direct_override,
+                        retryable,
+                        response_headers: mutations,
+                    }) => {
+                        agent_forward = true;
+                        if let Some(direct) = direct_override {
+                            request.extensions_mut().insert(DirectRouteOverride(direct));
+                        }
+                        if retryable {
+                            request.extensions_mut().insert(ManagedDirectRetry);
+                        }
+                        response_headers = Some(mutations);
+                        None
+                    }
+                    Err(response) => Some(response),
+                }
+            } else {
+                None
+            }
         } else {
-            self.prepare_agent_data(&mut request, ingress_security)
-                .await
-                .err()
+            None
         };
-        #[cfg(not(feature = "agent-api"))]
-        let agent_data_error: Option<Response<ProxyBody>> = None;
-        #[cfg(feature = "agent-api")]
-        let binding_notice = request
-            .extensions()
-            .get::<super::agent_access::BindingNotice>()
-            .cloned();
-        #[cfg(feature = "agent-api")]
-        let agent_forward = binding_notice.is_some()
-            || request
-                .extensions()
-                .get::<super::agent_access::InstanceAccess>()
-                .is_some();
-        #[cfg(not(feature = "agent-api"))]
-        let agent_forward = false;
-        let response = if let Some(response) = agent_data_error {
+        let response = if let Some(response) = extension_error {
             response
+        } else if agent_forward {
+            // The extension has already selected the Environment. Go directly to
+            // its data plane without considering another public route selector.
+            self.proxy_direct(request, ingress_security).await
         } else if let Some(target) = match self.e2b_target(&request) {
             Ok(target) => target,
             Err(_) => return Ok(plain(StatusCode::BAD_REQUEST, "invalid E2B sandbox target")),
         } {
             self.proxy_e2b(request, ingress_security, target).await
-        } else if host_route || agent_forward {
-            // A selected Environment is already a data-plane target. Its ID must never
-            // be interpreted again as a public management or configured proxy path.
+        } else if host_route {
             self.proxy_direct(request, ingress_security).await
         } else {
             match request.uri().path() {
-                #[cfg(feature = "agent-api")]
-                path if super::accounts::admin_http::matches(path) => {
-                    use super::accounts::admin_http;
-                    if ingress_security == IngressSecurity::Plaintext {
-                        tls_required()
-                    } else {
-                        match self.authenticator.authenticate_request_with_policy(&request,true).await {
-                            Ok(tenant) if !tenant.is_empty() => match &self.accounts_admin {
-                                Some(service) => admin_http::handle(service,request,&tenant).await,
-                                None => admin_http::failure(StatusCode::NOT_FOUND,"not_found"),
-                            },
-                            _ => admin_http::failure(StatusCode::UNAUTHORIZED,"unauthorized"),
-                        }
-                    }
-                }
-                #[cfg(feature = "agent-api")]
-                path if super::digitalmategateway::entrypoint::DigitalMateGatewayApi::matches(
-                    path,
-                ) && self.digitalmategateway_api.is_some() =>
+                path if self
+                    .extension
+                    .as_ref()
+                    .is_some_and(|ext| ext.matches_route(path)) =>
                 {
-                    self.digitalmategateway_api
+                    self.extension
                         .as_ref()
-                        .expect("configured DigitalMateGateway API")
-                        .handle(request, self.clone())
+                        .expect("matched extension route")
+                        .handle_route(self.as_ref(), request, ingress_security)
                         .await
-                }
-                #[cfg(feature = "agent-api")]
-                path if super::agent_api::AgentApi::matches(path) && self.agent_api.is_some() => {
-                    if ingress_security == IngressSecurity::Plaintext {
-                        tls_required()
-                    } else {
-                        match self
-                            .authenticator
-                            .authenticate_request_with_policy(&request, true)
-                            .await
-                        {
-                            Ok(tenant) if !tenant.is_empty() => {
-                                self.agent_api
-                                    .as_ref()
-                                    .expect("configured Agent API")
-                                    .management(request, &tenant)
-                                    .await
-                            }
-                            Ok(_) => response_text(
-                                StatusCode::UNAUTHORIZED,
-                                "tenant authentication required",
-                            ),
-                            Err(error) => response_text(error.status(), &error.to_string()),
-                        }
-                    }
                 }
                 COMMAND_WATCH_PATH => {
                     self.handle_command_watch(&mut request, ingress_security)
@@ -1329,14 +1610,10 @@ impl Ingress {
                 _ => self.proxy_direct(request, ingress_security).await,
             }
         };
-        #[cfg(feature = "agent-api")]
-        let response = {
-            let mut response = response;
-            if let Some(notice) = binding_notice {
-                notice.apply(response.headers_mut());
-            }
-            response
-        };
+        let mut response = response;
+        if let Some(mutations) = response_headers {
+            mutations.apply(response.headers_mut());
+        }
         let status = response.status();
         let duration_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.request_metrics.observe(status, duration_us);
@@ -1375,66 +1652,6 @@ impl Ingress {
             );
         }
         Ok(response)
-    }
-
-    #[cfg(feature = "agent-api")]
-    async fn prepare_agent_data<B>(
-        &self,
-        request: &mut Request<B>,
-        ingress_security: IngressSecurity,
-    ) -> Result<(), Response<ProxyBody>> {
-        use super::agent_access::AccessRequest;
-        let Some(access) = AccessRequest::parse(request)
-            .map_err(|error| super::agent_response::error_response(error, None))?
-        else {
-            return Ok(());
-        };
-        if ingress_security == IngressSecurity::Plaintext {
-            return Err(tls_required());
-        }
-        let identity = self
-            .authenticator
-            .authenticate_request_identity_with_policy(request, true)
-            .await
-            .map_err(|error| response_text(error.status(), &error.to_string()))?;
-        if identity.tenant_id.is_empty() {
-            return Err(response_text(
-                StatusCode::UNAUTHORIZED,
-                "tenant authentication required",
-            ));
-        }
-        let tenant = identity.tenant_id.clone();
-        request.extensions_mut().insert(identity);
-        if let adx_agent_core::target::Target::Instance(id) = &access.target {
-            let port = access.port.ok_or_else(|| {
-                response_text(
-                    StatusCode::BAD_REQUEST,
-                    "instance access requires an explicit port",
-                )
-            })?;
-            request
-                .headers_mut()
-                .remove(adx_agent_core::parameters::HEADER);
-            request
-                .extensions_mut()
-                .insert(super::agent_access::InstanceAccess(ParsedDirectPath {
-                    instance_id: id.clone(),
-                    target_port: port,
-                    stripped_path: access.backend_uri.path().into(),
-                    access_kind: AccessKind::PortForwarding,
-                }));
-            replace_request_path(request, &access.backend_uri.to_string())
-                .map_err(|_| response_text(StatusCode::BAD_REQUEST, "invalid backend URI"))?;
-            return Ok(());
-        }
-        let api = self
-            .agent_api
-            .as_ref()
-            .ok_or_else(|| response_text(StatusCode::NOT_FOUND, "managed access is disabled"))?;
-        api.prepare_data(request, &tenant, access)
-            .await
-            .map_err(|error| super::agent_response::error_response(error, None))?;
-        Ok(())
     }
 
     fn access_fields<B>(&self, request: &Request<B>) -> (&'static str, String, u16) {
@@ -1510,12 +1727,8 @@ impl Ingress {
     }
 
     fn direct_route<B>(&self, request: &Request<B>) -> Option<ParsedDirectPath> {
-        #[cfg(feature = "agent-api")]
-        if let Some(access) = request
-            .extensions()
-            .get::<super::agent_access::InstanceAccess>()
-        {
-            return Some(access.0.clone());
+        if let Some(override_path) = request.extensions().get::<DirectRouteOverride>() {
+            return Some(override_path.0.clone());
         }
         self.port_host_route(request).or_else(|| {
             parse_direct_path(
@@ -1564,7 +1777,7 @@ impl Ingress {
         let route = ProxyRoute {
             name: "apiserver".into(),
             path_prefix: "/".into(),
-            upstream: format!("http://{}", self.frontend_address),
+            upstream: self.frontend_address.clone(),
             strip_prefix: false,
             host: None,
         };
@@ -1585,16 +1798,6 @@ impl Ingress {
             "/readyz" => plain(StatusCode::SERVICE_UNAVAILABLE, "not ready"),
             "/metrics" => plain(StatusCode::OK, &{
                 let pool = self.http_pool.metrics();
-                #[cfg(feature = "agent-api")]
-                let extension = {
-                    let mut text = adx_observability::metrics::Text::default();
-                    if let Some(extension) = &self.metrics_extension {
-                        extension.render(&mut text);
-                    }
-                    text.finish()
-                };
-                #[cfg(not(feature = "agent-api"))]
-                let extension = String::new();
                 // Embedded Ingress exports the API Server's owning PID only once.
                 let process_metrics = adx_observability::process::metrics();
                 format!(
@@ -1604,6 +1807,9 @@ impl Ingress {
                      data_plane_ingress_route_watch_lag_seconds {}\n\
                      data_plane_ingress_route_point_get_total {}\n\
                      data_plane_ingress_active_sessions {}\n\
+                     data_plane_ingress_frontend_connections {}\n\
+                     data_plane_ingress_frontend_connections_opened_total {}\n\
+                     data_plane_ingress_draining {}\n\
                      data_plane_ingress_h2_physical_connections {}\n\
                      data_plane_ingress_route_forced_close_total {}\n\
                      data_plane_ingress_backend_http_idle_connections {}\n\
@@ -1611,20 +1817,22 @@ impl Ingress {
                      data_plane_ingress_backend_http_reused_total {}\n\
                      data_plane_ingress_backend_http_discarded_total {}\n\
                      data_plane_ingress_backend_http_acquire_timeouts_total {}\n\
-                     {}command_watch_connections {}\n\
+                     {}{}command_watch_connections {}\n\
                      command_watch_subscriptions {}\n\
                      command_watch_environments {}\n\
                      command_watch_reconnects {}\n\
                      command_watch_auth_failures {}\n\
                      command_watch_downstream_streams {}\n\
-                     {process_metrics}\n\
-                     {extension}",
+                     {process_metrics}",
                     usize::from(self.ready()),
                     self.resolver.cache_len(),
                     self.resolver.watch_revision(),
                     self.resolver.watch_lag_seconds(),
                     self.resolver.point_get_total(),
                     self.active_sessions(),
+                    self.frontend_connections(),
+                    self.frontend_connections_opened_total(),
+                    usize::from(self.draining.load(Ordering::Acquire)),
                     self.physical_connections(),
                     self.forced_close_total.load(Ordering::Relaxed),
                     pool.idle_connections,
@@ -1633,6 +1841,7 @@ impl Ingress {
                     pool.discarded_total,
                     pool.acquire_timeouts_total,
                     self.request_metrics.prometheus(),
+                    self.transfer_monitor.prometheus("ingress"),
                     self.command_watch_metrics
                         .connections
                         .load(Ordering::Relaxed),
@@ -1702,6 +1911,7 @@ impl Ingress {
         // The upgrade task outlives the entry span. Capture its context now so
         // the session-close logs remain correlated with the originating request.
         tokio::spawn(adx_observability::trace::with_current_context(async move {
+            let _frontend = FrontendGuard::adopted(gateway.frontend_work.clone());
             match upgraded.await {
                 Ok(upgraded) => {
                     let websocket = tokio_tungstenite::WebSocketStream::from_raw_socket(
@@ -1715,6 +1925,7 @@ impl Ingress {
                             websocket,
                             identity.tenant_id,
                             identity.expires_at_unix,
+                            EXECD_COMMAND_PORT,
                         )
                         .await
                     {
@@ -1739,14 +1950,34 @@ impl Ingress {
         mut websocket: tokio_tungstenite::WebSocketStream<S>,
         tenant_id: String,
         expires_at_unix: Option<i64>,
+        command_port: u16,
     ) -> Result<(), BoxError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let (outbound_tx, mut outbound_rx) =
             mpsc::channel::<WatchState>(self.command_watch_config.queue_capacity);
+        let connection_cancel = Arc::new(tokio::sync::Notify::new());
+        let _outbound_registration = CommandWatchOutboundGuard::new(
+            self.command_watch_outbounds.clone(),
+            CommandWatchOutbound {
+                outbound: outbound_tx.clone(),
+                cancel: connection_cancel.clone(),
+            },
+        );
         let _connection = AtomicMetricGuard::new(&self.command_watch_metrics.connections);
-        let mut subscriptions: HashMap<(String, String), ExternalSubscription> = HashMap::new();
+        // A drain that started while this connection was still completing
+        // its upgrade never saw it in start_drain's sweep (the registration
+        // above happened after). Close immediately under CloseImmediate:
+        // the pre-negotiation close is the crash path clients already
+        // recover from by reconnecting.
+        if self.ws_drain_mode == crate::config::WsDrainMode::CloseImmediate
+            && self.draining.load(Ordering::Acquire)
+        {
+            websocket.close(None).await?;
+            return Ok(());
+        }
+        let mut subscriptions = ExternalSubscriptions::default();
         let mut version_negotiated = false;
         let expiry = expires_at_unix.map(|expires_at| {
             let remaining = expires_at.saturating_sub(
@@ -1771,6 +2002,15 @@ impl Ingress {
                         code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
                         reason: "JWT expired".into(),
                     })).await?;
+                    break;
+                }
+                _ = connection_cancel.notified() => {
+                    // The outbound queue was saturated when drain started, so
+                    // the RECONNECT frame was dropped with a warn (see
+                    // reconnect_command_watch_clients): close now so
+                    // CloseImmediate does not run this connection to the
+                    // drain deadline on a dropped frame.
+                    websocket.close(None).await?;
                     break;
                 }
                 incoming = websocket.next() => {
@@ -1801,26 +2041,18 @@ impl Ingress {
                             for command in message.commands {
                                 let key = (command.environment_id.clone(), command.command_id.clone());
                                 match message.op.as_str() {
-                                    "subscribe" if !subscriptions.contains_key(&key) => {
-                                        if subscriptions.len() >= self.command_watch_config.max_subscriptions_per_connection {
-                                            outbound_tx.send(WatchState::rejected(command, "command watch subscription limit reached".into())).await?;
+                                    "subscribe" if !subscriptions.entries.contains_key(&key) => {
+                                        // Pending initialization and cleanup retain admission slots.
+                                        if subscriptions.tasks.len() >= self.command_watch_config.max_subscriptions_per_connection {
+                                            let state = WatchState::rejected(command, "command watch subscription limit reached".into());
+                                            // This loop is also the outbound queue's only consumer.
+                                            websocket.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&state)?)).await?;
                                             continue;
                                         }
-                                        match self.subscribe_external_command(&tenant_id, &command, outbound_tx.clone()).await {
-                                            Ok(subscription) => {
-                                                self.command_watch_metrics.subscriptions.fetch_add(1, Ordering::Relaxed);
-                                                subscriptions.insert(key, subscription);
-                                            }
-                                            Err(error) => {
-                                                outbound_tx.send(WatchState::subscription_failure(command, error)).await?;
-                                            }
-                                        }
+                                        subscriptions.start(self.clone(), tenant_id.clone(), command, outbound_tx.clone(), command_port);
                                     }
                                     "unsubscribe" => {
-                                        if let Some(subscription) = subscriptions.remove(&key) {
-                                            subscription.stop().await;
-                                            self.command_watch_metrics.subscriptions.fetch_sub(1, Ordering::Relaxed);
-                                        }
+                                        subscriptions.cancel(&key);
                                     }
                                     "subscribe" => {}
                                     _ => return Err("unsupported command watch operation".into()),
@@ -1834,20 +2066,47 @@ impl Ingress {
                         _ => {}
                     }
                 }
+                Some(completed) = subscriptions.tasks.join_next_with_id() => {
+                    let (id, (command, error)) = completed?;
+                    if subscriptions.finish(id, &command) {
+                        if let Some(error) = error {
+                            let state = WatchState::subscription_failure(command, error);
+                            let reconnect = state.status == "RECONNECT";
+                            websocket.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&state)?)).await?;
+                            if reconnect {
+                                websocket.close(None).await?;
+                                break;
+                            }
+                        }
+                    }
+                }
                 Some(state) = outbound_rx.recv() => {
-                    if state.status == "RECONNECT" {
+                    let reconnect = state.status == "RECONNECT";
+                    // Pre-negotiation, the only possible producer on this
+                    // channel is the drain-synthesized RECONNECT
+                    // (subscriptions — the other producers — require a
+                    // negotiated connection). The protocol makes `ready`
+                    // the first frame a client ever receives, and the SDK
+                    // rejects a state frame before it ("ingress sent
+                    // command state before protocol negotiation"), so
+                    // close without delivering: a close during negotiation
+                    // is the crash path clients already recover from by
+                    // reconnecting.
+                    if !version_negotiated {
                         websocket.close(None).await?;
                         break;
                     }
+                    // Deliver the state first — including RECONNECT, so the
+                    // client can tell a drain-induced reconnect apart from an
+                    // abrupt cut — then close the socket to force
+                    // re-subscription against a fresh replica.
                     websocket.send(tokio_tungstenite::tungstenite::Message::Text(serde_json::to_string(&state)?)).await?;
+                    if reconnect {
+                        websocket.close(None).await?;
+                        break;
+                    }
                 }
             }
-        }
-        for (_, subscription) in subscriptions {
-            subscription.stop().await;
-            self.command_watch_metrics
-                .subscriptions
-                .fetch_sub(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -1856,12 +2115,12 @@ impl Ingress {
         &self,
         tenant_id: &str,
         command: &WatchCommandRef,
-        outbound: mpsc::Sender<WatchState>,
-    ) -> Result<ExternalSubscription, IngressOpenError> {
+        command_port: u16,
+    ) -> Result<HubSubscription, IngressOpenError> {
         let route = self
             .resolve_route(
                 &command.environment_id,
-                EXECD_COMMAND_PORT,
+                command_port,
                 AccessKind::Direct,
                 Uuid::new_v4().to_string(),
             )
@@ -1872,54 +2131,67 @@ impl Ingress {
                 .fetch_add(1, Ordering::Relaxed);
             return Err(error);
         }
-        let mut subscription = self
-            .command_watch
+        self.command_watch
             .subscribe(self, route, command.command_id.clone(), tenant_id)
             .await
-            .map_err(IngressOpenError::Connect)?;
-        let environment_id = command.environment_id.clone();
-        let command_id = command.command_id.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                match subscription.events.recv().await {
-                    Ok(state) if state.command_id == command_id => {
-                        let _ = outbound.send(state.with_environment(&environment_id)).await;
+            .map_err(IngressOpenError::Connect)
+    }
+
+    async fn run_external_command_subscription(
+        &self,
+        tenant_id: &str,
+        command: &WatchCommandRef,
+        outbound: mpsc::Sender<WatchState>,
+        mut cancelled: tokio::sync::oneshot::Receiver<()>,
+        command_port: u16,
+    ) -> Option<IngressOpenError> {
+        let subscription = tokio::select! {
+            biased;
+            _ = &mut cancelled => return None,
+            result = self.subscribe_external_command(tenant_id, command, command_port) => result,
+        };
+        let mut subscription = match subscription {
+            Ok(subscription) => subscription,
+            Err(error) => return Some(error),
+        };
+        let _active = AtomicMetricGuard::new(&self.command_watch_metrics.subscriptions);
+        loop {
+            let state = tokio::select! {
+                biased;
+                _ = &mut cancelled => break,
+                state = subscription.events.recv() => match state {
+                    Ok(state) if state.command_id == command.command_id => state,
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_) | broadcast::error::RecvError::Closed) => {
+                        WatchState {
+                            op: "state",
+                            environment_id: String::new(),
+                            command_id: command.command_id.clone(),
+                            status: "RECONNECT".into(),
+                            state_version: 0,
+                            error: None,
+                        }
                     }
-                    Ok(_) => {}
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = outbound
-                            .send(WatchState {
-                                op: "state",
-                                environment_id: environment_id.clone(),
-                                command_id: command_id.clone(),
-                                status: "RECONNECT".into(),
-                                state_version: 0,
-                                error: None,
-                            })
-                            .await;
-                        break;
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let _ = outbound
-                            .send(WatchState {
-                                op: "state",
-                                environment_id: environment_id.clone(),
-                                command_id: command_id.clone(),
-                                status: "RECONNECT".into(),
-                                state_version: 0,
-                                error: None,
-                            })
-                            .await;
-                        break;
-                    }
-                }
+                },
+            };
+            let reconnect = state.status == "RECONNECT";
+            tokio::select! {
+                biased;
+                _ = &mut cancelled => break,
+                result = outbound.send(state.with_environment(&command.environment_id)) => {
+                    if result.is_err() { break; }
+                },
             }
-        });
-        Ok(ExternalSubscription {
-            control: subscription.control,
-            command_id: command.command_id.clone(),
-            task,
-        })
+            if reconnect {
+                break;
+            }
+        }
+        // Backpressure from this environment's cleanup must not stall the frontend.
+        let _ = subscription
+            .control
+            .send(HubControl::Remove(command.command_id.clone()))
+            .await;
+        None
     }
 
     async fn handle_connect(
@@ -1981,7 +2253,9 @@ impl Ingress {
                 let access_kind = access_kind.as_str();
                 // The CONNECT byte pump outlives the entry span; keep the
                 // captured context so the stream-close log carries trace_id.
+                let frontend_work = self.frontend_work.clone();
                 tokio::spawn(adx_observability::trace::with_current_context(async move {
+                    let _frontend = FrontendGuard::adopted(frontend_work);
                     let relay = async {
                         match on_upgrade.await {
                             Ok(upgraded) => {
@@ -2038,14 +2312,17 @@ impl Ingress {
 
     async fn proxy_direct(
         &self,
-        request: Request<Incoming>,
+        mut request: Request<Incoming>,
         ingress_security: IngressSecurity,
     ) -> Response<ProxyBody> {
-        #[cfg(feature = "agent-api")]
-        if let Some(api) = &self.agent_api {
-            if api.can_retry_data(&request) {
-                return self
-                    .proxy_managed_direct(request, ingress_security, api)
+        if request
+            .extensions_mut()
+            .remove::<ManagedDirectRetry>()
+            .is_some()
+        {
+            if let Some(ext) = &self.extension {
+                return ext
+                    .proxy_managed_direct(self, request, ingress_security)
                     .await;
             }
         }
@@ -2054,74 +2331,24 @@ impl Ingress {
             .unwrap_or_else(|(response, _)| response)
     }
 
-    #[cfg(feature = "agent-api")]
-    async fn proxy_managed_direct(
+    pub async fn proxy_upgraded_http(
         &self,
-        mut request: Request<Incoming>,
-        ingress_security: IngressSecurity,
-        api: &super::agent_api::AgentApi,
+        request: Request<Incoming>,
+        stream: IngressStream,
+        backend_label: &'static str,
     ) -> Response<ProxyBody> {
-        if request.headers().contains_key(header::UPGRADE) {
-            if let Some((selection, backend_uri)) = api.take_service_selection(&mut request) {
-                let stream = match api.service_access().connect_service(self, selection).await {
-                    Ok((stream, _selection)) => stream,
-                    Err(super::agent_service::ServiceAccessError::Agent(error)) => {
-                        return super::agent_response::error_response(error, None);
-                    }
-                    Err(super::agent_service::ServiceAccessError::Ingress(error)) => {
-                        return error_response(error);
-                    }
-                };
-                let query = backend_uri
-                    .query()
-                    .map(strip_token_query)
-                    .unwrap_or_default();
-                let uri = if query.is_empty() {
-                    backend_uri.path().to_owned()
-                } else {
-                    format!("{}?{query}", backend_uri.path())
-                };
-                let Ok(uri) = uri.parse() else {
-                    return response_text(StatusCode::BAD_REQUEST, "invalid backend URI");
-                };
-                *request.uri_mut() = uri;
-                for name in [
-                    H_INSTANCE_ID,
-                    H_WORKLOAD_ID,
-                    H_TARGET_IP,
-                    H_TARGET_PORT,
-                    "x-auth",
-                    "authorization",
-                ] {
-                    request.headers_mut().remove(name);
-                }
-                let cancelled = stream.cancelled.clone();
-                return proxy_http(request, stream, "environment", Some(cancelled)).await;
-            }
-        }
-        loop {
-            // Preserve only managed selection metadata. Ordinary fixed-ID forwarding keeps its
-            // original path with no header copying. The body is never cloned or buffered.
-            let uri = request.uri().clone();
-            let headers = request.headers().clone();
-            match self.proxy_direct_attempt(request, ingress_security).await {
-                Ok(response) => return response,
-                Err((response, mut unconsumed)) => {
-                    *unconsumed.uri_mut() = uri;
-                    *unconsumed.headers_mut() = headers;
-                    match api.retry_data(&mut unconsumed).await {
-                        Ok(true) => {
-                            request = unconsumed;
-                            continue;
-                        }
-                        Ok(false) => return response,
-                        Err(error) => return super::agent_response::error_response(error, None),
-                    }
-                }
-            }
-        }
+        let cancelled = stream.cancelled.clone();
+        proxy_http(
+            request,
+            stream,
+            backend_label,
+            Some(cancelled),
+            self.frontend_work.clone(),
+        )
+        .await
     }
-    async fn proxy_direct_attempt(
+
+    pub async fn proxy_direct_attempt(
         &self,
         mut request: Request<Incoming>,
         ingress_security: IngressSecurity,
@@ -2129,6 +2356,9 @@ impl Ingress {
         let Some(parsed) = self.direct_route(&request) else {
             return Ok(plain(StatusCode::NOT_FOUND, "route not found"));
         };
+        let native_invoke = parsed.access_kind == AccessKind::Direct
+            && request.method() == http::Method::POST
+            && parsed.stripped_path == "/invoke";
         if ingress_security == IngressSecurity::Plaintext {
             if parsed.access_kind == AccessKind::Direct {
                 return Ok(tls_required());
@@ -2187,19 +2417,24 @@ impl Ingress {
                 Err(error) => return Ok(plain(error.status(), &error.to_string())),
             }
         };
-        let query = request
-            .uri()
-            .query()
-            .map(strip_token_query)
-            .unwrap_or_default();
-        let query = if query.is_empty() {
-            String::new()
+        let preserve_application_data = request
+            .extensions()
+            .get::<PreserveApplicationData>()
+            .is_some();
+        let query = request.uri().query();
+        let query = if preserve_application_data {
+            query.map(|query| format!("?{query}")).unwrap_or_default()
         } else {
-            format!("?{query}")
+            let query = query.map(strip_token_query).unwrap_or_default();
+            if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            }
         };
-        let uri = format!("{}{query}", parsed.stripped_path)
-            .parse()
-            .expect("stripped route path is a valid origin-form URI");
+        let Ok(uri) = format!("{}{query}", parsed.stripped_path).parse() else {
+            return Ok(plain(StatusCode::BAD_REQUEST, "invalid backend URI"));
+        };
         *request.uri_mut() = uri;
         {
             request.headers_mut().remove(H_INSTANCE_ID);
@@ -2207,25 +2442,21 @@ impl Ingress {
             request.headers_mut().remove(H_TARGET_IP);
             request.headers_mut().remove(H_TARGET_PORT);
             request.headers_mut().remove("x-auth");
-            request.headers_mut().remove(header::AUTHORIZATION);
+            request.headers_mut().remove(ADX_AUTH_HEADER);
+            if !preserve_application_data {
+                request.headers_mut().remove(header::AUTHORIZATION);
+            }
         }
         if route.e2b.is_some() {
             strip_service_credentials(&mut request, route.target.target_port);
         }
-        #[cfg(feature = "agent-api")]
         if parsed.access_kind == AccessKind::Direct {
             if let Some(access) = &self.execd_access {
                 if parsed.target_port == access.port {
-                    if let Err(error) = access
-                        .apply(&tenant_id, &parsed.instance_id, &mut request)
-                        .await
-                    {
-                        let status = match error {
-                            super::environment_files::ReadError::NotFound => StatusCode::NOT_FOUND,
-                            _ => StatusCode::BAD_GATEWAY,
-                        };
-                        return Ok(plain(status, "Environment file access unavailable"));
+                    if let Err(error) = self.authorize(&route, &tenant_id) {
+                        return Ok(error_response(error));
                     }
+                    access.apply_token(&mut request);
                 }
             }
         }
@@ -2250,7 +2481,14 @@ impl Ingress {
                 }
             };
             let cancelled = stream.cancelled.clone();
-            return Ok(proxy_http(request, stream, "environment", Some(cancelled)).await);
+            return Ok(proxy_http(
+                request,
+                stream,
+                "environment",
+                Some(cancelled),
+                self.frontend_work.clone(),
+            )
+            .await);
         }
 
         let upgrade_requested = request.headers().contains_key(header::UPGRADE);
@@ -2263,7 +2501,14 @@ impl Ingress {
                 }
             };
             let cancelled = stream.cancelled.clone();
-            return Ok(proxy_http(request, stream, "environment", Some(cancelled)).await);
+            return Ok(proxy_http(
+                request,
+                stream,
+                "environment",
+                Some(cancelled),
+                self.frontend_work.clone(),
+            )
+            .await);
         }
 
         if let Err(error) = self.authorize(&route, &tenant_id) {
@@ -2292,10 +2537,14 @@ impl Ingress {
             };
             match self
                 .http_pool
-                .send_recoverable(
+                .send_observed_recoverable(
                     key,
                     request,
-                    || self.open_authorized_stream(route.clone()),
+                    || async {
+                        let stream = self.open_authorized_stream(route.clone()).await?;
+                        let observation = stream.stream.observation();
+                        Ok((stream, Some(observation)))
+                    },
                     || {
                         if !self.ready()
                             || self.resolver.current_route_revision(&route) != Some(route_revision)
@@ -2311,6 +2560,7 @@ impl Ingress {
                 .await
             {
                 Ok(mut response) => {
+                    // Reserve this header for errors generated by the gateway.
                     response.headers_mut().remove("x-adx-error-code");
                     strip_hop_by_hop_headers(response.headers_mut());
                     return Ok(response.map(|body| {
@@ -2319,6 +2569,17 @@ impl Ingress {
                     }));
                 }
                 Err((error, Some(unconsumed))) => {
+                    if native_invoke
+                        && matches!(&error, BackendHttpPoolError::Connect(error)
+                            if error.get_ref().and_then(|source| source.downcast_ref::<ConnectRejected>())
+                                .is_some_and(|rejection| rejection.0 == StatusCode::GATEWAY_TIMEOUT))
+                    {
+                        let target = &route.target;
+                        return Err((
+                            relay_connect_timeout_response(&target.request_id, &target.instance_id),
+                            unconsumed,
+                        ));
+                    }
                     let route_changed = matches!(&error, BackendHttpPoolError::Closed)
                         || matches!(&error, BackendHttpPoolError::Connect(error)
                             if matches!(error.get_ref().and_then(|e| e.downcast_ref::<IngressOpenError>()),
@@ -2431,7 +2692,14 @@ impl Ingress {
                 Err(error) => return error_response(IngressOpenError::Connect(error)),
             };
             let cancelled = stream.cancelled.clone();
-            return proxy_http(request, stream, "envd-or-application", Some(cancelled)).await;
+            return proxy_http(
+                request,
+                stream,
+                "envd-or-application",
+                Some(cancelled),
+                self.frontend_work.clone(),
+            )
+            .await;
         }
         strip_hop_by_hop_headers(request.headers_mut());
         let Some(route_revision) = self.resolver.current_route_revision(&route) else {
@@ -2447,10 +2715,14 @@ impl Ingress {
         };
         match self
             .http_pool
-            .send_recoverable(
+            .send_observed_recoverable(
                 key,
                 request,
-                || self.open_service_http_stream(route.clone()),
+                || async {
+                    let stream = self.open_service_http_stream(route.clone()).await?;
+                    let observation = stream.stream.observation();
+                    Ok((stream, Some(observation)))
+                },
                 || {
                     if !self.ready()
                         || self.resolver.current_route_revision(&route) != Some(route_revision)
@@ -2489,6 +2761,7 @@ fn strip_service_credentials<B>(request: &mut Request<B>, port: u16) {
         "e2b-sandbox-id",
         "e2b-sandbox-port",
         "e2b-traffic-access-token",
+        ADX_AUTH_HEADER,
     ] {
         request.headers_mut().remove(name);
     }
@@ -2529,7 +2802,7 @@ fn strip_gateway_envd_credentials<B>(request: &mut Request<B>) -> Result<(), htt
     Ok(())
 }
 
-fn replace_request_path<B>(request: &mut Request<B>, path: &str) -> Result<(), http::Error> {
+pub fn replace_request_path<B>(request: &mut Request<B>, path: &str) -> Result<(), http::Error> {
     // HTTP/2 carries Host in :authority. Path and credential rewrites must
     // preserve the original scheme and authority before shared forwarding.
     let mut parts = request.uri().clone().into_parts();
@@ -2615,9 +2888,43 @@ struct WatchKey {
 
 #[derive(Clone)]
 struct CommandWatchHub {
-    entries: Arc<tokio::sync::Mutex<HashMap<WatchKey, WatchEntry>>>,
+    entries: Arc<WatchEntries>,
     config: CommandWatchConfig,
     metrics: Arc<CommandWatchMetrics>,
+}
+
+type WatchEntries = Mutex<HashMap<WatchKey, std::sync::Weak<WatchSlot>>>;
+
+/// Only subscribers and the downstream task retain a slot. Failed or cancelled
+/// initialization releases it, while OnceCell serializes connects for this environment.
+struct WatchSlot {
+    entry: tokio::sync::OnceCell<WatchEntry>,
+    key: WatchKey,
+    entries: std::sync::Weak<WatchEntries>,
+}
+
+impl WatchSlot {
+    fn retire(&self) {
+        let Some(entries) = self.entries.upgrade() else {
+            return;
+        };
+        let Ok(mut entries) = entries.lock() else {
+            return;
+        };
+        // A retired socket may finish closing after its replacement is registered.
+        if entries
+            .get(&self.key)
+            .is_some_and(|slot| std::ptr::eq(slot.as_ptr(), self))
+        {
+            entries.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for WatchSlot {
+    fn drop(&mut self) {
+        self.retire();
+    }
 }
 
 impl Default for CommandWatchHub {
@@ -2648,7 +2955,7 @@ struct HubSubscription {
 impl CommandWatchHub {
     fn new(config: CommandWatchConfig, metrics: Arc<CommandWatchMetrics>) -> Self {
         Self {
-            entries: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            entries: Arc::new(Mutex::new(HashMap::new())),
             config,
             metrics,
         }
@@ -2658,68 +2965,34 @@ impl CommandWatchHub {
         gateway: &Ingress,
         route: RouteHandle,
         command_id: String,
-        _tenant_id: &str,
+        tenant_id: &str,
     ) -> io::Result<HubSubscription> {
         let key = WatchKey {
             environment_id: route.target.instance_id.clone(),
         };
-        let mut entries = self.entries.lock().await;
-        let entry = if let Some(entry) = entries.get(&key) {
-            entry.clone()
-        } else {
-            use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-            let request = "ws://execd/commands/watch"
-                .into_client_request()
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            #[cfg(feature = "agent-api")]
-            let request = {
-                let mut request = request;
-                if let Some(access) = &gateway.execd_access {
-                    access
-                        .apply(_tenant_id, &route.target.instance_id, &mut request)
-                        .await
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "Environment runtime access unavailable",
-                            )
-                        })?;
-                }
-                request
-            };
-            let stream = gateway
-                .open_authorized_stream_with_activity(route, true)
-                .await?;
-            let (websocket, _) = tokio_tungstenite::client_async(request, stream)
-                .await
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            let (control, controls) = mpsc::channel(self.config.queue_capacity);
-            let (events, _) = broadcast::channel(self.config.queue_capacity);
-            let entry = WatchEntry {
-                control,
-                events: events.clone(),
-            };
-            entries.insert(key.clone(), entry.clone());
-            self.metrics.environments.fetch_add(1, Ordering::Relaxed);
-            self.metrics
-                .downstream_streams
-                .fetch_add(1, Ordering::Relaxed);
-            let all_entries = Arc::clone(&self.entries);
-            let metrics = Arc::clone(&self.metrics);
-            let ping_interval = self.config.ping_interval;
-            tokio::spawn(async move {
-                // Retire the shared entry before waiting for a close reply so
-                // a new subscriber never joins a socket already shutting down.
-                let retire = async {
-                    all_entries.lock().await.remove(&key);
-                    metrics.environments.fetch_sub(1, Ordering::Relaxed);
-                    metrics.downstream_streams.fetch_sub(1, Ordering::Relaxed);
-                    metrics.reconnects.fetch_add(1, Ordering::Relaxed);
-                };
-                run_downstream_watch(websocket, controls, events, ping_interval, retire).await;
-            });
-            entry
+        let slot = {
+            let mut entries = self
+                .entries
+                .lock()
+                .map_err(|_| io::Error::other("command watch registry lock poisoned"))?;
+            if let Some(slot) = entries.get(&key).and_then(std::sync::Weak::upgrade) {
+                slot
+            } else {
+                let slot = Arc::new(WatchSlot {
+                    entry: tokio::sync::OnceCell::new(),
+                    key: key.clone(),
+                    entries: Arc::downgrade(&self.entries),
+                });
+                entries.insert(key, Arc::downgrade(&slot));
+                slot
+            }
         };
+        // Initialization, authentication and queue backpressure are independent
+        // for each environment; the registry lock never covers an await.
+        let entry = slot
+            .entry
+            .get_or_try_init(|| self.connect(gateway, route, tenant_id, slot.clone()))
+            .await?;
         let receiver = entry.events.subscribe();
         entry
             .control
@@ -2727,9 +3000,65 @@ impl CommandWatchHub {
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::NotConnected, "command watch closed"))?;
         Ok(HubSubscription {
-            control: entry.control,
+            control: entry.control.clone(),
             events: receiver,
         })
+    }
+
+    async fn connect(
+        &self,
+        gateway: &Ingress,
+        route: RouteHandle,
+        tenant_id: &str,
+        slot: Arc<WatchSlot>,
+    ) -> io::Result<WatchEntry> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let request = "ws://execd/commands/watch"
+            .into_client_request()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let request = {
+            let mut request = request;
+            if let Some(access) = &gateway.execd_access {
+                gateway.authorize(&route, tenant_id).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Environment runtime access unavailable",
+                    )
+                })?;
+                access.apply_token(&mut request);
+            }
+            request
+        };
+        let stream = gateway
+            .open_authorized_stream_with_activity(route, true)
+            .await?;
+        let (websocket, _) = tokio_tungstenite::client_async(request, stream)
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let (control, controls) = mpsc::channel(self.config.queue_capacity);
+        let (events, _) = broadcast::channel(self.config.queue_capacity);
+        let entry = WatchEntry {
+            control,
+            events: events.clone(),
+        };
+        self.metrics.environments.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .downstream_streams
+            .fetch_add(1, Ordering::Relaxed);
+        let metrics = Arc::clone(&self.metrics);
+        let ping_interval = self.config.ping_interval;
+        tokio::spawn(async move {
+            // Retire before waiting for a close reply so new subscribers use a
+            // fresh slot. Old subscribers cannot remove that replacement.
+            let retire = async {
+                slot.retire();
+                metrics.environments.fetch_sub(1, Ordering::Relaxed);
+                metrics.downstream_streams.fetch_sub(1, Ordering::Relaxed);
+                metrics.reconnects.fetch_add(1, Ordering::Relaxed);
+            };
+            run_downstream_watch(websocket, controls, events, ping_interval, retire).await;
+        });
+        Ok(entry)
     }
 }
 
@@ -2822,6 +3151,47 @@ async fn run_downstream_watch<S>(
     }
 }
 
+/// A command-watch connection's outbound channel plus its connection-level
+/// cancel signal: drain can always close the connection, even when the
+/// outbound queue is saturated and the RECONNECT frame had to be dropped.
+struct CommandWatchOutbound {
+    outbound: mpsc::Sender<WatchState>,
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+/// Keeps a command-watch connection's outbound channel registered in the
+/// Ingress for as long as the connection task runs, so drain can reach it.
+struct CommandWatchOutboundGuard {
+    outbounds: Arc<Mutex<HashMap<Uuid, CommandWatchOutbound>>>,
+    connection_id: Uuid,
+}
+
+impl CommandWatchOutboundGuard {
+    fn new(
+        outbounds: Arc<Mutex<HashMap<Uuid, CommandWatchOutbound>>>,
+        outbound: CommandWatchOutbound,
+    ) -> Self {
+        let connection_id = Uuid::new_v4();
+        outbounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(connection_id, outbound);
+        Self {
+            outbounds,
+            connection_id,
+        }
+    }
+}
+
+impl Drop for CommandWatchOutboundGuard {
+    fn drop(&mut self) {
+        self.outbounds
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.connection_id);
+    }
+}
+
 struct AtomicMetricGuard<'a>(&'a std::sync::atomic::AtomicU64);
 
 impl<'a> AtomicMetricGuard<'a> {
@@ -2838,15 +3208,76 @@ impl Drop for AtomicMetricGuard<'_> {
 }
 
 struct ExternalSubscription {
-    control: mpsc::Sender<HubControl>,
-    command_id: String,
-    task: tokio::task::JoinHandle<()>,
+    task_id: tokio::task::Id,
+    cancel: tokio::sync::oneshot::Sender<()>,
 }
 
-impl ExternalSubscription {
-    async fn stop(self) {
-        self.task.abort();
-        let _ = self.control.send(HubControl::Remove(self.command_id)).await;
+#[derive(Default)]
+struct ExternalSubscriptions {
+    entries: HashMap<(String, String), ExternalSubscription>,
+    tasks: tokio::task::JoinSet<(WatchCommandRef, Option<IngressOpenError>)>,
+}
+
+impl ExternalSubscriptions {
+    fn start(
+        &mut self,
+        gateway: Arc<Ingress>,
+        tenant_id: String,
+        command: WatchCommandRef,
+        outbound: mpsc::Sender<WatchState>,
+        command_port: u16,
+    ) {
+        let key = (command.environment_id.clone(), command.command_id.clone());
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        let task = self.tasks.spawn(async move {
+            let error = gateway
+                .run_external_command_subscription(
+                    &tenant_id,
+                    &command,
+                    outbound,
+                    cancelled,
+                    command_port,
+                )
+                .await;
+            (command, error)
+        });
+        self.entries.insert(
+            key,
+            ExternalSubscription {
+                task_id: task.id(),
+                cancel,
+            },
+        );
+    }
+
+    fn cancel(&mut self, key: &(String, String)) {
+        if let Some(subscription) = self.entries.remove(key) {
+            let _ = subscription.cancel.send(());
+        }
+    }
+
+    fn finish(&mut self, task_id: tokio::task::Id, command: &WatchCommandRef) -> bool {
+        let key = (command.environment_id.clone(), command.command_id.clone());
+        // A cancelled task may finish after this command was subscribed again.
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.task_id == task_id)
+        {
+            self.entries.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for ExternalSubscriptions {
+    fn drop(&mut self) {
+        // Dropping the senders cancels pending connects and active forwarding on
+        // every exit path. Let workers finish their downstream unsubscribe.
+        self.entries.clear();
+        self.tasks.detach_all();
     }
 }
 
@@ -2886,6 +3317,9 @@ fn backend_pool_error_response(error: BackendHttpPoolError) -> Response<ProxyBod
         BackendHttpPoolError::Closed => error_response(IngressOpenError::RouteChanged),
         BackendHttpPoolError::Connect(error) => error_response(IngressOpenError::Connect(error)),
         BackendHttpPoolError::Handshake(error) | BackendHttpPoolError::Request(error) => {
+            plain(StatusCode::BAD_GATEWAY, &error.to_string())
+        }
+        error @ BackendHttpPoolError::DriverStopped => {
             plain(StatusCode::BAD_GATEWAY, &error.to_string())
         }
     }
@@ -2931,6 +3365,7 @@ pub(super) async fn proxy_http<T>(
     stream: T,
     upstream_name: &'static str,
     cancelled: Option<watch::Receiver<bool>>,
+    frontend_work: Arc<FrontendWork>,
 ) -> Response<ProxyBody>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -2970,6 +3405,7 @@ where
         if let Some(downstream_upgrade) = downstream_upgrade {
             let upstream_upgrade = hyper::upgrade::on(&mut response);
             tokio::spawn(async move {
+                let _frontend = FrontendGuard::adopted(frontend_work);
                 let relay = async move {
                     let downstream = downstream_upgrade
                         .await
@@ -3058,6 +3494,7 @@ fn effective_auth_required(access_kind: AccessKind, route: &RouteHandle) -> bool
 fn request_has_credentials<B>(request: &Request<B>) -> bool {
     request.headers().contains_key(header::AUTHORIZATION)
         || request.headers().contains_key("x-auth")
+        || request.headers().contains_key(ADX_AUTH_HEADER)
         || request.uri().query().is_some_and(|query| {
             query.split('&').any(|field| {
                 field
@@ -3068,7 +3505,7 @@ fn request_has_credentials<B>(request: &Request<B>) -> bool {
         })
 }
 
-fn tls_required() -> Response<ProxyBody> {
+pub fn tls_required() -> Response<ProxyBody> {
     plain(
         StatusCode::UPGRADE_REQUIRED,
         "this route requires the Ingress TLS listener",
@@ -3090,6 +3527,12 @@ pub enum IngressOpenError {
     #[error("Relay connection failed: {0}")]
     Connect(#[from] io::Error),
 }
+
+#[derive(Clone)]
+struct DirectRouteOverride(ParsedDirectPath);
+
+#[derive(Clone, Copy)]
+struct ManagedDirectRetry;
 
 struct ActiveSession {
     revision: u64,
@@ -3144,6 +3587,46 @@ impl Drop for SessionGuard {
     }
 }
 
+/// Frontend connection/relay accounting shared by all connection tasks: the
+/// active-task gauge the drain wait polls, plus the monotonic counter proving
+/// a replica stopped receiving new frontend connections.
+#[derive(Default)]
+pub struct FrontendWork {
+    active: AtomicUsize,
+    opened_total: AtomicU64,
+}
+
+/// Counts an active frontend connection/relay task against the drain gauge.
+/// Created when a connection task starts, dropped when it ends, so `serve()`
+/// can wait for in-flight frontend work within the drain budget. Each task
+/// also ticks the opened counter once, on creation.
+pub struct FrontendGuard {
+    work: Arc<FrontendWork>,
+}
+
+impl FrontendGuard {
+    pub fn new(work: Arc<FrontendWork>) -> Self {
+        work.active.fetch_add(1, Ordering::Relaxed);
+        work.opened_total.fetch_add(1, Ordering::Relaxed);
+        Self { work }
+    }
+    /// For a task that outlives the connection task which already counted
+    /// this frontend's opening (the WS upgrade, CONNECT and command-watch
+    /// relay pumps): keeps the drain gauge accurate without double-counting
+    /// the monotonic opened counter, and without ticking it for upgrades
+    /// that raced a drain.
+    fn adopted(work: Arc<FrontendWork>) -> Self {
+        work.active.fetch_add(1, Ordering::Relaxed);
+        Self { work }
+    }
+}
+
+impl Drop for FrontendGuard {
+    fn drop(&mut self) {
+        self.work.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct IngressStream {
     stream: H2ConnectStream,
     cancelled: watch::Receiver<bool>,
@@ -3151,8 +3634,7 @@ pub struct IngressStream {
 }
 
 impl IngressStream {
-    #[cfg(feature = "agent-api")]
-    pub(super) fn cancellation(&self) -> watch::Receiver<bool> {
+    pub fn cancellation(&self) -> watch::Receiver<bool> {
         self.cancelled.clone()
     }
 }
@@ -3301,7 +3783,27 @@ fn record_ingress_error(error: &IngressOpenError) {
     }
 }
 
-fn error_response(error: IngressOpenError) -> Response<ProxyBody> {
+/// The draining rejection for one request. Load balancers pin an
+/// established connection to this replica, so a keep-alive 503 would absorb
+/// every client retry into the drain window until the process exits.
+/// `Connection: close` makes the retry a fresh connection, which routes to
+/// a healthy replica as soon as the endpoints update. HTTP/1.x only: h2
+/// forbids connection-specific headers. h2 connections instead retire at
+/// drain start via Hyper's connection-level graceful shutdown (GOAWAY) in
+/// serve_http_connection_with_options; this per-request rejection only
+/// covers streams that race the GOAWAY and connections admitted after the
+/// drain began.
+fn draining_rejection(version: Version) -> Response<ProxyBody> {
+    let mut response = error_response(IngressOpenError::Draining);
+    if version < Version::HTTP_2 {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, http::HeaderValue::from_static("close"));
+    }
+    response
+}
+
+pub fn error_response(error: IngressOpenError) -> Response<ProxyBody> {
     // RouteChanged is emitted only before CONNECT or the business send. Keep
     // that typed evidence so clients can retry; never classify by message text.
     if matches!(
@@ -3421,6 +3923,56 @@ mod tests {
     }
 
     #[test]
+    fn frontend_guard_counts_active_tasks_and_releases_on_drop() {
+        let work = Arc::new(FrontendWork::default());
+        assert_eq!(work.active.load(Ordering::Relaxed), 0);
+        assert_eq!(work.opened_total.load(Ordering::Relaxed), 0);
+        let guard = FrontendGuard::new(work.clone());
+        assert_eq!(work.active.load(Ordering::Relaxed), 1);
+        let guard_two = FrontendGuard::new(work.clone());
+        assert_eq!(work.active.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            work.opened_total.load(Ordering::Relaxed),
+            2,
+            "opened counter is monotonic and never decremented"
+        );
+        drop(guard);
+        assert_eq!(work.active.load(Ordering::Relaxed), 1);
+        assert_eq!(work.opened_total.load(Ordering::Relaxed), 2);
+        drop(guard_two);
+        assert_eq!(work.active.load(Ordering::Relaxed), 0);
+        assert_eq!(work.opened_total.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn frontend_guard_adopted_holds_active_without_ticking_opened_total() {
+        // The WS upgrade / CONNECT / command-watch pumps take over a
+        // frontend the admission task already counted. They must keep the
+        // drain gauge accurate without ticking the withdrawal-evidence
+        // counter a second time for the same connection.
+        let work = Arc::new(FrontendWork::default());
+        let admitted = FrontendGuard::new(work.clone());
+        assert_eq!(work.active.load(Ordering::Relaxed), 1);
+        assert_eq!(work.opened_total.load(Ordering::Relaxed), 1);
+        let adopted = FrontendGuard::adopted(work.clone());
+        assert_eq!(work.active.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            work.opened_total.load(Ordering::Relaxed),
+            1,
+            "an upgrade relay adopts an already-counted frontend"
+        );
+        drop(admitted);
+        assert_eq!(
+            work.active.load(Ordering::Relaxed),
+            1,
+            "the relay keeps holding the drain gauge after the connection task ends"
+        );
+        drop(adopted);
+        assert_eq!(work.active.load(Ordering::Relaxed), 0);
+        assert_eq!(work.opened_total.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn watch_subscription_failure_reconnects_transient_transport_but_rejects_permissions() {
         let command = || WatchCommandRef {
             environment_id: "environment".into(),
@@ -3484,6 +4036,89 @@ mod tests {
             .unwrap();
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         TlsAcceptor::from(Arc::new(config))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accepted_socket_nodelay(
+        local: std::net::SocketAddr,
+        peer: std::net::SocketAddr,
+    ) -> Option<bool> {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+            let Ok(fd) = entry.unwrap().file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            // SAFETY: fcntl only duplicates a descriptor in this process. A descriptor
+            // closed concurrently returns an error; the original is never owned here.
+            let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if duplicate < 0 {
+                continue;
+            }
+            // SAFETY: successful F_DUPFD_CLOEXEC returned a fresh owned descriptor.
+            let descriptor = unsafe { OwnedFd::from_raw_fd(duplicate) };
+            let socket = std::net::TcpStream::from(descriptor);
+            if socket.local_addr().ok() == Some(local) && socket.peer_addr().ok() == Some(peer) {
+                return Some(socket.nodelay().unwrap());
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn check_accepted_socket_nodelay(tls: bool) {
+        let ingress = Arc::new(
+            Ingress::new(
+                Arc::new(IngressRouteResolver::new(Arc::new(RouteStore::new()))),
+                DataPlaneL4Connector::new(H2PoolConfig::default()),
+                IngressAuthenticator::disabled(),
+                50_090,
+                8765,
+                "127.0.0.1:0",
+                Vec::new(),
+            )
+            .with_client_acl(vec!["127.0.0.1/32".parse().unwrap()], false),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, shutdown) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            if tls {
+                ingress
+                    .serve_http_tls(listener, ingress_test_acceptor(), shutdown)
+                    .await
+            } else {
+                ingress.serve_http(listener, shutdown).await
+            }
+        });
+        // Leave the accepted connection idle, before any HTTP or TLS handshake.
+        let client = TcpStream::connect(address).await.unwrap();
+        let peer = client.local_addr().unwrap();
+        let nodelay = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let Some(nodelay) = accepted_socket_nodelay(address, peer) {
+                    break nodelay;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("Ingress must accept the real connection");
+        drop(client);
+        stop.send(true).unwrap();
+        server.await.unwrap().unwrap();
+        assert!(nodelay, "the accepted Ingress socket must disable Nagle");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ingress_plaintext_accepted_socket_enables_nodelay() {
+        check_accepted_socket_nodelay(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn ingress_tls_accepted_socket_enables_nodelay_before_handshake() {
+        check_accepted_socket_nodelay(true).await;
     }
 
     async fn ingress_test_pair() -> (TcpStream, TcpStream, std::net::SocketAddr) {
@@ -3998,8 +4633,10 @@ mod reverse_proxy_tests;
 #[cfg(all(test, feature = "mock-e2e"))]
 mod route_recovery_tests;
 
-#[cfg(feature = "agent-api")]
-fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {
+#[cfg(all(test, feature = "mock-e2e"))]
+mod goaway_drain_tests;
+
+pub fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
         .body(
@@ -4010,15 +4647,574 @@ fn response_text(status: StatusCode, message: &str) -> Response<ProxyBody> {
         .expect("static response")
 }
 
-#[cfg(all(test, feature = "agent-api"))]
-#[path = "agent_api_tests.rs"]
-mod agent_api_tests;
+#[cfg(all(test, feature = "mock-e2e"))]
+#[path = "command_watch_auth_tests.rs"]
+mod command_watch_auth_tests;
 
 #[cfg(test)]
 mod processing_tests;
 
 #[cfg(test)]
 mod access_policy_tests;
+#[cfg(all(test, feature = "mock-e2e"))]
+#[path = "server/command_watch_tests.rs"]
+mod command_watch_tests;
+#[cfg(test)]
+mod command_watch_drain_tests {
+    use super::*;
+    use crate::ingress::{H2PoolConfig, IngressRouteResolver, RouteStore};
+
+    fn drain_gateway(mode: crate::config::WsDrainMode) -> Arc<Ingress> {
+        let store = Arc::new(RouteStore::new());
+        store.set_ready(true);
+        Arc::new(
+            Ingress::new(
+                Arc::new(IngressRouteResolver::new(store)),
+                DataPlaneL4Connector::new(H2PoolConfig::default()),
+                IngressAuthenticator::disabled(),
+                50090,
+                8765,
+                "127.0.0.1:1",
+                vec![],
+            )
+            .with_ws_drain_mode(mode),
+        )
+    }
+
+    /// Frontend side of an external command-watch connection, plus the task
+    /// running the server side of it against `gateway`.
+    async fn command_watch_connection(
+        gateway: &Arc<Ingress>,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+        tokio::task::JoinHandle<Result<(), BoxError>>,
+    ) {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+        let (frontend, server) = tokio::io::duplex(64 * 1024);
+        let frontend = WebSocketStream::from_raw_socket(frontend, Role::Client, None).await;
+        let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+        let gateway = Arc::clone(gateway);
+        let task = tokio::spawn(async move {
+            gateway
+                .run_external_command_watch(server, "tenant".into(), None, EXECD_COMMAND_PORT)
+                .await
+        });
+        (frontend, task)
+    }
+
+    async fn negotiate(frontend: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>) {
+        use tokio_tungstenite::tungstenite::Message;
+        frontend
+            .send(Message::Text(
+                serde_json::json!({"protocolVersion": 1, "op": "subscribe", "commands": []})
+                    .to_string(),
+            ))
+            .await
+            .unwrap();
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), frontend.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ready = match ready {
+            Message::Text(text) => text,
+            other => panic!("expected ready frame, got {other:?}"),
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&ready).unwrap()["op"],
+            "ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn close_immediate_drain_delivers_reconnect_frame_then_closes() {
+        use tokio_tungstenite::tungstenite::Message;
+        let gateway = drain_gateway(crate::config::WsDrainMode::CloseImmediate);
+        let (mut frontend, watch) = command_watch_connection(&gateway).await;
+        negotiate(&mut frontend).await;
+        assert_eq!(
+            gateway.command_watch_outbounds.lock().unwrap().len(),
+            1,
+            "connection registers its outbound channel"
+        );
+
+        gateway.start_drain();
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), frontend.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let frame = match frame {
+            Message::Text(text) => text,
+            other => panic!("expected reconnect frame, got {other:?}"),
+        };
+        let state: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(state["status"], "RECONNECT");
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), frontend.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(closed, Message::Close(_)),
+            "server closes after the reconnect frame"
+        );
+        watch.await.unwrap().unwrap();
+        assert!(
+            gateway.command_watch_outbounds.lock().unwrap().is_empty(),
+            "connection deregisters its outbound channel on exit"
+        );
+    }
+
+    #[tokio::test]
+    async fn continue_until_deadline_drain_leaves_command_watch_connected() {
+        use tokio_tungstenite::tungstenite::Message;
+        let gateway = drain_gateway(crate::config::WsDrainMode::default());
+        let (mut frontend, watch) = command_watch_connection(&gateway).await;
+        negotiate(&mut frontend).await;
+
+        gateway.start_drain();
+
+        // No reconnect frame and no close: the session keeps running until
+        // the drain deadline bounds it via the frontend gauge.
+        match tokio::time::timeout(std::time::Duration::from_millis(200), frontend.next()).await {
+            Err(_elapsed) => {}
+            Ok(message) => panic!("unexpected frame in ContinueUntilDeadline drain: {message:?}"),
+        }
+        assert!(!watch.is_finished());
+        // The frontend disconnects with the standard closing handshake; an
+        // abrupt socket drop would surface as a protocol error server-side.
+        frontend.send(Message::Close(None)).await.unwrap();
+        drop(frontend);
+        tokio::time::timeout(std::time::Duration::from_secs(5), watch)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_immediate_drain_during_negotiation_closes_without_state_frames() {
+        use tokio_tungstenite::tungstenite::Message;
+        let gateway = drain_gateway(crate::config::WsDrainMode::CloseImmediate);
+        // No negotiate frame is sent: drain starts while the connection is
+        // still inside its negotiation window, before `ready` went out.
+        let (mut frontend, watch) = command_watch_connection(&gateway).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while gateway.command_watch_outbounds.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connection registers its outbound channel");
+
+        gateway.start_drain();
+
+        // `ready` is the first frame a client ever receives, and the SDK
+        // rejects a state frame before it ("ingress sent command state
+        // before protocol negotiation"). The drain close must therefore
+        // arrive as a bare Close with no state frame in front of it.
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), frontend.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(closed, Message::Close(_)),
+            "expected a bare close during negotiation, got {closed:?}"
+        );
+        watch.await.unwrap().unwrap();
+        assert!(
+            gateway.command_watch_outbounds.lock().unwrap().is_empty(),
+            "connection deregisters its outbound channel on exit"
+        );
+    }
+
+    #[test]
+    fn saturated_outbound_queue_drops_the_drain_reconnect() {
+        let gateway = drain_gateway(crate::config::WsDrainMode::CloseImmediate);
+        let (outbound, mut queued) = mpsc::channel::<WatchState>(1);
+        // Occupy the single queue slot with a state the "connection" has
+        // not consumed, then register the sender as a connection task
+        // would.
+        outbound
+            .try_send(WatchState {
+                op: "state",
+                environment_id: "environment".into(),
+                command_id: "command".into(),
+                status: "RUNNING".into(),
+                state_version: 1,
+                error: None,
+            })
+            .unwrap();
+        gateway.command_watch_outbounds.lock().unwrap().insert(
+            Uuid::new_v4(),
+            CommandWatchOutbound {
+                outbound,
+                cancel: Arc::new(tokio::sync::Notify::new()),
+            },
+        );
+
+        gateway.start_drain();
+
+        // The RECONNECT is dropped (queue full) rather than overwriting or
+        // blocking: the connection still closes at drain start, and the
+        // client falls back to its timeout-driven reconnect. The warn log
+        // in `reconnect_command_watch_clients` is the ops-side evidence for
+        // that fallback; it is not asserted here.
+        assert_eq!(
+            queued.try_recv().unwrap().status,
+            "RUNNING",
+            "the queued state is left untouched"
+        );
+        assert!(
+            queued.try_recv().is_err(),
+            "no RECONNECT was queued behind the saturated queue"
+        );
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use crate::ingress::{H2PoolConfig, IngressRouteResolver, RouteStore};
+
+    fn drain_gateway(mode: crate::config::WsDrainMode) -> Arc<Ingress> {
+        let store = Arc::new(RouteStore::new());
+        store.set_ready(true);
+        Arc::new(
+            Ingress::new(
+                Arc::new(IngressRouteResolver::new(store)),
+                DataPlaneL4Connector::new(H2PoolConfig::default()),
+                IngressAuthenticator::disabled(),
+                50090,
+                8765,
+                "127.0.0.1:1",
+                vec![],
+            )
+            .with_ws_drain_mode(mode)
+            .with_client_acl(Vec::new(), true),
+        )
+    }
+
+    /// A registered backend session mirroring `open_current_stream`'s
+    /// registration: the cancel watch the drain paths fire, the map entry
+    /// the drain paths walk, and the `active_sessions` guard.
+    fn registered_session(gateway: &Arc<Ingress>) -> (SessionGuard, watch::Receiver<bool>) {
+        let session_id = Uuid::new_v4();
+        let (cancel, cancelled) = watch::channel(false);
+        let guard = SessionGuard {
+            session_id,
+            active_sessions: gateway.active_sessions.clone(),
+            sessions: gateway.sessions.clone(),
+        };
+        gateway.active_sessions.fetch_add(1, Ordering::Relaxed);
+        gateway.sessions.lock().unwrap().insert(
+            session_id,
+            ActiveSession {
+                instance_id: "instance".into(),
+                workload_id: "workload".into(),
+                relay_address: "127.0.0.1:1".into(),
+                target_ip: "127.0.0.1".parse().unwrap(),
+                // Drain tests never route binding changes at this session, so
+                // the binding revision stays at its initial value.
+                revision: 0,
+                route: RouteHandle {
+                    needs_resume: false,
+                    processing: None,
+                    access_kind: AccessKind::Direct,
+                    relay_address: "127.0.0.1:1".into(),
+                    tenant_id: "tenant".into(),
+                    tunnel_security_mode: Default::default(),
+                    port_forward_auth_mode: Default::default(),
+                    private_service_ports: Vec::new(),
+                    e2b: None,
+                    target: crate::common::protocol::ConnectTarget {
+                        instance_id: "instance".into(),
+                        workload_id: "workload".into(),
+                        target_ip: "127.0.0.1".parse().unwrap(),
+                        target_port: 8080,
+                        request_id: "request".into(),
+                    },
+                },
+                cancel,
+            },
+        );
+        (guard, cancelled)
+    }
+
+    #[tokio::test]
+    async fn drain_wait_holds_until_backend_and_frontend_work_finish() {
+        let gateway = drain_gateway(crate::config::WsDrainMode::default());
+        let (backend, _cancelled) = registered_session(&gateway);
+        let frontend = FrontendGuard::new(gateway.frontend_work.clone());
+        assert_eq!(gateway.active_sessions(), 1);
+        assert_eq!(gateway.frontend_connections(), 1);
+
+        gateway.start_drain();
+        let waited = tokio::spawn({
+            let gateway = gateway.clone();
+            async move {
+                gateway
+                    .wait_drained(tokio::time::Instant::now() + std::time::Duration::from_secs(30))
+                    .await
+            }
+        });
+        // Both an outstanding backend session and a frontend task hold the
+        // drain: the wait must not complete while either is in flight.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !waited.is_finished(),
+            "drain must hold while work is in flight"
+        );
+        drop(frontend);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !waited.is_finished(),
+            "drain must hold on a backend session alone"
+        );
+        // Double zero: backend and frontend both finished, so the wait
+        // completes well within the budget.
+        drop(backend);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waited)
+            .await
+            .expect("drain wait completes once both gauges are zero")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drain_wait_expires_at_the_budget_when_work_never_finishes() {
+        let gateway = drain_gateway(crate::config::WsDrainMode::default());
+        let (_backend, _cancelled) = registered_session(&gateway);
+        gateway.start_drain();
+        let started = tokio::time::Instant::now();
+        gateway
+            .wait_drained(started + std::time::Duration::from_millis(250))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "the drain budget must bound the wait"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the wait must not hang past the budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_connection_tasks_count_as_frontend_work() {
+        let gateway = drain_gateway(crate::config::WsDrainMode::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = gateway.clone();
+        tokio::spawn(async move { server.serve_http(listener, shutdown_rx).await });
+
+        let client = TcpStream::connect(address).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while gateway.frontend_connections() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("an accepted connection counts as in-flight frontend work");
+        // A connected-but-idle HTTP/1.1 client holds its connection task
+        // open (keep-alive semantics): it keeps counting toward the drain
+        // until it disconnects.
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while gateway.frontend_connections() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the connection task ends with the client");
+        shutdown_tx.send(true).unwrap();
+    }
+
+    #[test]
+    fn draining_rejection_closes_http1_and_leaves_h2_alone() {
+        // L4 balancers pin an established connection to the draining
+        // replica: a keep-alive 503 would absorb every retry into the drain
+        // window. The HTTP/1.x rejection must carry Connection: close so
+        // the retry lands on a fresh (healthy) connection; h2 forbids the
+        // header.
+        for (version, expect_close) in [
+            (Version::HTTP_10, true),
+            (Version::HTTP_11, true),
+            (Version::HTTP_2, false),
+        ] {
+            let response = draining_rejection(version);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let closed = response
+                .headers()
+                .get(header::CONNECTION)
+                .is_some_and(|value| value == "close");
+            assert_eq!(
+                closed, expect_close,
+                "Connection: close must be HTTP/1.x only"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_http1_request_gets_503_with_connection_close() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let gateway = drain_gateway(crate::config::WsDrainMode::default());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server = gateway.clone();
+        tokio::spawn(async move { server.serve_http(listener, shutdown_rx).await });
+        gateway.start_drain();
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = client.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let head = String::from_utf8_lossy(&raw);
+                if head.contains("\r\n\r\n") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the draining rejection must answer");
+        let head = String::from_utf8_lossy(&raw);
+        assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("connection: close"),
+            "the retry must move to a fresh connection: {head}"
+        );
+        shutdown_tx.send(true).unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_immediate_cancels_registered_backend_sessions() {
+        let gateway = drain_gateway(crate::config::WsDrainMode::CloseImmediate);
+        let (_backend, mut cancelled) = registered_session(&gateway);
+        assert_eq!(gateway.active_sessions(), 1);
+
+        gateway.start_drain();
+
+        // CloseImmediate cancels outstanding backend streams at drain start
+        // so existing WS/command-watch/CONNECT tunnels close instead of
+        // running to the drain deadline.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            cancelled.wait_for(|cancelled| *cancelled),
+        )
+        .await
+        .expect("drain cancels the registered session")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn continue_until_deadline_leaves_backend_sessions_running() {
+        let gateway = drain_gateway(crate::config::WsDrainMode::default());
+        let (_backend, mut cancelled) = registered_session(&gateway);
+        assert_eq!(gateway.active_sessions(), 1);
+
+        gateway.start_drain();
+
+        // ContinueUntilDeadline leaves existing tunnels running: no
+        // cancellation is issued; the drain deadline bounds them instead.
+        let cancellation = cancelled.wait_for(|cancelled| *cancelled);
+        match tokio::time::timeout(std::time::Duration::from_millis(200), cancellation).await {
+            Err(_elapsed) => {}
+            Ok(_) => panic!("ContinueUntilDeadline must not cancel sessions at drain start"),
+        };
+    }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+    use crate::ingress::{H2PoolConfig, IngressRouteResolver, RouteStore};
+
+    fn gateway_with_store() -> (Arc<Ingress>, Arc<RouteStore>) {
+        let store = Arc::new(RouteStore::new());
+        let gateway = Arc::new(Ingress::new(
+            Arc::new(IngressRouteResolver::new(store.clone())),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
+            IngressAuthenticator::disabled(),
+            50090,
+            8765,
+            "127.0.0.1:1",
+            vec![],
+        ));
+        (gateway, store)
+    }
+
+    #[test]
+    fn ready_follows_route_store_sync_and_draining() {
+        // Runs in every feature configuration. With agent-api enabled but
+        // not configured (`agent_api: None`) this covers the `if let Some`
+        // miss branch of `enabled_paths_ready`; with the feature disabled
+        // it duplicates the compiled-out guard below.
+        let (gateway, store) = gateway_with_store();
+        assert!(
+            !gateway.ready(),
+            "an unsynchronized route store keeps the replica out of load"
+        );
+        store.set_ready(true);
+        assert!(
+            gateway.ready(),
+            "ready flips once the route store completes its first sync"
+        );
+        gateway.start_drain();
+        assert!(!gateway.ready(), "draining pulls the replica out of load");
+    }
+
+    #[test]
+    fn ready_tracks_extension_readiness_when_attached() {
+        struct ToggleExtension(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        #[async_trait::async_trait]
+        impl super::super::extension::IngressExtension for ToggleExtension {
+            fn ready(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+            async fn handle_route(
+                &self,
+                _ingress: &Ingress,
+                _request: Request<Incoming>,
+                _security: IngressSecurity,
+            ) -> Response<ProxyBody> {
+                response_text(StatusCode::OK, "ok")
+            }
+        }
+        let ext_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store = Arc::new(RouteStore::new());
+        store.set_ready(true);
+        let gateway = Ingress::new(
+            Arc::new(IngressRouteResolver::new(store)),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
+            IngressAuthenticator::disabled(),
+            50090,
+            8765,
+            "127.0.0.1:1",
+            vec![],
+        )
+        .with_extension(Arc::new(ToggleExtension(ext_ready.clone())));
+        assert!(!gateway.ready());
+        ext_ready.store(true, Ordering::Release);
+        assert!(gateway.ready());
+        gateway.start_drain();
+        assert!(!gateway.ready());
+    }
+}
 
 #[cfg(test)]
 mod watch_close_contract_tests {

@@ -2,7 +2,7 @@
 
 Build with the root Cargo workspace: `cargo build --locked -p adx-execd --bin adx-execd`.
 
-`adx-execd` serves Environment operations over HTTP: `/healthz`, `/invoke`, command watches, uploads and downloads. Configure `EXECD_HTTP_PORT` (default 50090) and optional `EXECD_HTTP_TOKEN`. Reverse tunnels use HTTP/WebSocket and are enabled with `EXECD_TUNNEL_WS_PORT` and `EXECD_TUNNEL_HTTP_PORT`.
+`adx-execd` serves Environment operations over HTTP: `/healthz`, `/invoke`, command watches, uploads and downloads. Configure `EXECD_HTTP_PORT` (default 50090) and optional `EXECD_HTTP_TOKEN`. `EXECD_UMASK` sets the workload file-creation mask as an octal value up to `0777` (default `0022`); a non-UTF-8 or out-of-range value fails startup instead of falling back. Reverse tunnels use HTTP/WebSocket and are enabled with `EXECD_TUNNEL_WS_PORT` and `EXECD_TUNNEL_HTTP_PORT`.
 
 Routine `GET /healthz`, `GET /metrics`, and `GET /control/v1/status` requests
 without an incoming trace context do not create spans. Requests carrying a trace
@@ -30,7 +30,69 @@ not have fixed ADX request schemas.
 `process.wait` reports an expired wait deadline as HTTP 200 with `status=running`
 and `error_code=WAIT_TIMEOUT`; it does not stop the command. `process.kill`
 returns HTTP 200 with `killed=false` for a missing or already exited command.
-An actual signal failure remains an error.
+An actual signal failure remains an error. `process.send_stdin` requires the
+tracked process to be running, even while its output is still being collected.
+Writes and EOF are serialized per command; a blocked stdin pipe does not hold
+the command-registry lock or prevent other commands from being queried or killed.
+
+Recoverable commands use one execution budget for the tracked process and
+stdout/stderr capture. With a positive `process.start` timeout, capture ends at
+the original execution deadline, measured from command launch. Without an
+execution deadline, capture may continue for up to 600 seconds after Execd
+observes the tracked process exit. EOF completes capture early. Repeated or
+concurrent requests do not restart either budget. At the deadline, collectors
+make one final bounded, nonblocking read pass to retain queued bytes before
+freezing the result.
+
+`process.get` returns immediately. Until the tracked process exits and both
+streams finish capture, get/list/poll/watch report `RUNNING`; exit fields remain
+unset in result snapshots. `process.wait(timeout)` and `process.poll(wait_timeout)`
+spend their caller-specified wait budget across process exit and output capture.
+An expired wait does not stop capture. Collecting output remains command activity
+so an idle policy does not suspend a command while its result is pending.
+
+Each stream's retained prefix, byte counts and completion reason are frozen when
+capture ends, even if descendants continue writing. The process exit code and
+signal remain authoritative: incomplete capture does not create a command error.
+Existing result TTL and capacity eviction can still release the record and its
+capture buffers before the output deadline. Eviction wakes pending wait/poll
+requests so they can report the missing or expired record. These waits retain
+only completion state, allowing collectors to release evicted output buffers on
+the next maintenance pass.
+
+`output_complete` means both streams reached EOF normally. It is independent of
+the output size limits: a complete stream can still have a truncated retained
+prefix. `stdout_end_reason` and `stderr_end_reason` are `reading`, `eof`,
+`deadline`, or `read_error`. The existing `*_truncated` and `truncated` flags
+also become true when a stream ends capture without EOF, so older clients can
+recognize possibly incomplete output without changing their wait calls. Byte
+counts describe capture up to its end, not later discarded descendant output.
+
+A fixed pool of two to eight nonblocking collectors (sized from available CPUs)
+owns the capture buffers. Commands are distributed across collectors, and new
+pipes wake their collector immediately. Completed results are immutable;
+conversion and copying for result queries do not acquire a collector lock.
+
+Collectors continue draining inherited pipes after capture or result expiry,
+discarding later bytes without closing a live writer's read end. Expired buffers
+are released on the next collector maintenance pass (normally within 20 ms).
+Pipes close at EOF or a read error, and at Execd shutdown.
+`EXECD_COMMAND_REGISTRY_MAX_RECORDS` limits command records only; expired records
+do not block new commands because their descendants retain pipes. Long-lived
+writers still consume file descriptors, subject to the process's OS limits.
+`/metrics` reports `command_output_pipes`, `command_output_drain_timeout_total`,
+and `command_output_read_error_total`; both counters count streams, not requests.
+
+The drain deadline does not kill background descendants. `process.kill` still
+returns `ALREADY_EXITED` after the tracked shell exits; it does not signal a
+possibly reused process group. Pipe resources are reclaimed when the remaining
+writers exit or close/redirect stdout and stderr. To retain output beyond the
+execution budget or the 600-second fallback, redirect it to a file and retrieve
+it separately. Output after capture ends does not appear in subsequent result
+reads. Background handles use the existing pending and terminal states. SDK
+0.1.0rc18 also allows a bounded final observation when a foreground run reaches
+its local deadline, so result publication can finish without extending execution
+or capture.
 
 `/commands/watch` replays the current state immediately for each subscription,
 including a repeated subscription to an already completed command. Later state
@@ -61,15 +123,22 @@ window, EXECD can no longer distinguish the ID from one never submitted.
 
 Adxlet supplies `ADX_ENVIRONMENT_ID`, `ADX_RUNTIME_ID` and `ADX_OWNERSHIP_GENERATION` through sandboxd. When the node configures `runtime_control`, Execd initiates a bidirectional gRPC stream using the node-injected `ADX_RUNTIME_CONTROL_ADDRESS` and execution-scoped `ADX_RUNTIME_CONTROL_TOKEN`. It sends readiness, probe failure and checkpoint state, and receives Status/Prepare/Abort/Finish commands. Otherwise runtime cooperation uses the HTTP listener. Both transports share the same control state machine. See the [stream contract](../../api/proto/runtime-control.md), [HTTP contract](../../api/http/runtime-control.md), and [node configuration](../../../docs/deployment/runtime-control-stream.md).
 
-Checkpoint restore validates the new execution identity, refreshes child environment and HTTP credentials, retires inherited connections, replaces the HTTP listening socket after its previous accept task exits, and rearms tunnel listeners. The HTTP socket is bound afresh so neither its checkpoint-era readiness state nor its pending accept backlog is reused; Node readiness waits for the restored HTTP control endpoint. Missing or stale restored identity leaves the runtime unavailable. Backend handoff uses `/proc/gvisor/checkpoint` or `ADX_CHECKPOINT_HANDOFF_FILE`; the restored environment comes from `/proc/gvisor/spec_environ` or `ADX_ENV_FILE`.
+Execd preserves the application variable `ADX_TOKEN` in managed workload,
+command and PTY environments. Other `ADX_` variables remain reserved and are
+filtered from those child environments and rejected as command overrides.
+This exception is independent of API Server and Ingress HTTP token validation.
+
+Checkpoint restore validates the new execution identity, refreshes child environment and HTTP credentials, retires inherited connections, replaces the HTTP listening socket after its previous accept task exits, and rearms tunnel listeners. The HTTP socket is bound afresh so neither its checkpoint-era readiness state nor its pending accept backlog is reused; Node readiness waits for the restored HTTP control endpoint. Missing or stale restored identity leaves the runtime unavailable. Backend handoff uses `/proc/gvisor/checkpoint` or `ADX_CHECKPOINT_HANDOFF_FILE`; the restored environment comes from `/proc/gvisor/spec_environ` or `ADX_ENV_FILE`. The checkpointed process environment must also carry the same `EXECD_UMASK` as the restored environment; because a running process keeps its checkpointed mask, a changed value rejects the restore.
 
 Execd uses the new `adx.runtime.v1` protocol generated by `adx-protocol` for the optional control stream. User operations remain HTTP; checkpoint artifact persistence and Environment lifecycle remain adxlet responsibilities.
 
 Run `cargo test --locked -p adx-execd`. `control_http.rs` starts the real runtime and uses the Adxlet HTTP client with a FIFO handoff fixture. It covers protocol/recovery behavior; it does not execute a real sandboxd checkpoint. The HTTP unit regression also verifies that a restored listener discards pending source connections while accepting fresh connections.
 
 With checkpoint storage configured, Adxlet enables the workload-local
-`POST /checkpoint` Unix HTTP listener at `/run/adx/execd.sock`. Override its directory
-with `execd_env.ADX_EXECD_CONTROL_SOCKET_PATH` (AKernel uses `/run/akernel`). This keeps
+`POST /checkpoint` Unix HTTP listener at `/tmp/adx/execd.sock`, so non-root initial
+processes can create its directory. Override the directory with
+`execd_env.ADX_EXECD_CONTROL_SOCKET_PATH` (AKernel uses `/run/akernel`); an override
+must be writable by the initial process user. This keeps
 the runtime running and produces a lifecycle-bound local recovery point for
 reload/failover. A success response requires backend handoff and Adxlet's
 persistent result acknowledgement. The optional JSON body

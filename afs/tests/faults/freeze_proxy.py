@@ -3,6 +3,10 @@
 Usage: freeze-proxy.py <listen-port> <target-port> <freeze-file>"""
 import os, socket, sys, threading, time
 lp, tp, freeze = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+listen_ip = os.environ.get("FREEZE_LISTEN_IP", "127.0.0.1")
+target_ip = os.environ.get("FREEZE_TARGET_IP", "127.0.0.1")
+
+
 def pump(a, b):
     try:
         while True:
@@ -17,17 +21,27 @@ def pump(a, b):
     except OSError:
         pass
     finally:
-        for s in (a, b):
-            try: s.shutdown(socket.SHUT_RDWR)
-            except OSError: pass
-def serve(c):
+        for stream in (a, b):
+            try:
+                stream.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def serve(client):
     try:
-        u = socket.create_connection(("127.0.0.1", tp))
+        u = socket.create_connection((target_ip, tp))
     except OSError:
-        c.close(); return
-    threading.Thread(target=pump, args=(c, u), daemon=True).start()
-    threading.Thread(target=pump, args=(u, c), daemon=True).start()
-s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", lp)); s.listen(256)
+        client.close()
+        return
+    threading.Thread(target=pump, args=(client, u), daemon=True).start()
+    threading.Thread(target=pump, args=(u, client), daemon=True).start()
+
+
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((listen_ip, lp))
+s.listen(256)
 while True:
     c, _ = s.accept()
     threading.Thread(target=serve, args=(c,), daemon=True).start()

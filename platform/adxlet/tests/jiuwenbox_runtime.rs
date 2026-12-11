@@ -321,6 +321,48 @@ fn spec(class: &str) -> EnvironmentSpec {
 }
 
 #[tokio::test]
+async fn image_process_can_inherit_runtime_identity_and_workdir() {
+    for explicit_empty in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut raw = serde_json::to_value(&fixture.config).unwrap();
+        let process = raw["classes"]["supervisor"]["images"]["agent:v1"]["process"]
+            .as_object_mut()
+            .unwrap();
+        for field in ["user", "cwd"] {
+            if explicit_empty {
+                process.insert(field.into(), json!(""));
+            } else {
+                process.remove(field);
+            }
+        }
+        fixture.config = serde_json::from_value(raw).unwrap();
+        let driver = fixture.driver().await;
+        driver
+            .start_with_deadline(
+                &spec("supervisor"),
+                "tenant-agent-1",
+                1,
+                &[],
+                Instant::now() + CREATE_BUDGET,
+            )
+            .await
+            .unwrap();
+        let process_file = std::fs::read_dir(fixture.config.state_dir.join("launch"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("process.json");
+        let process: Value = serde_json::from_slice(&std::fs::read(process_file).unwrap()).unwrap();
+        assert_eq!(process["user"], "");
+        assert_eq!(process["cwd"], "");
+        assert_eq!(process["args"][0], "agent-server");
+        driver.remove("tenant-agent-1").await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn supervisor_runtime_logs_use_creation_stdio_paths() {
     for class in ["supervisor", "conch"] {
         let fixture = Fixture::new();
@@ -377,6 +419,76 @@ async fn supervisor_runtime_logs_use_creation_stdio_paths() {
         }
         assert!(exec.get("stdout_path").is_none());
         assert!(exec.get("stderr_path").is_none());
+    }
+}
+
+#[tokio::test]
+async fn control_credentials_stay_out_of_the_persisted_policy() {
+    // The backend policy is persisted as {sandbox_id}_sandbox_policy.yaml and
+    // its environment section becomes bwrap --setenv arguments visible in the
+    // host process list, so control credentials must reach execd only through
+    // the exec request (daemon IPC env), never through the policy.
+    for class in ["supervisor", "conch"] {
+        let fixture = Fixture::new();
+        let launch = LaunchConfig {
+            env: [
+                (
+                    "ADX_RUNTIME_CONTROL_ADDRESS".into(),
+                    "http://127.0.0.1:19503".into(),
+                ),
+                (
+                    "ADX_RUNTIME_CONTROL_SECRET".into(),
+                    "node-secret-0123456789abcdef0123456789".into(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let driver = Jiuwenbox::with_host(fixture.config.clone(), launch, fixture.host.clone())
+            .await
+            .unwrap();
+        let mut environment = spec(class);
+        environment
+            .env
+            .insert("JIUWENSWARM_ADX_API_TOKEN".into(), "platform-secret".into());
+        driver
+            .start_with_deadline(
+                &environment,
+                "tenant-agent-1",
+                1,
+                &[],
+                Instant::now() + CREATE_BUDGET,
+            )
+            .await
+            .unwrap();
+        let calls = fixture.backend.calls.lock().unwrap();
+        let create = &calls
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p == "/api/v1/sandboxes")
+            .unwrap()
+            .2;
+        let exec = &calls
+            .iter()
+            .find(|(_, p, _)| p.ends_with("/exec_background"))
+            .unwrap()
+            .2;
+        let policy_environment = if class == "conch" {
+            &create["policy"]["conch"]["env"]
+        } else {
+            &create["policy"]["environment"]
+        };
+        assert!(policy_environment
+            .get("ADX_RUNTIME_CONTROL_TOKEN")
+            .is_none());
+        assert!(policy_environment
+            .get("JIUWENSWARM_ADX_API_TOKEN")
+            .is_none());
+        assert!(policy_environment["ADX_ENVIRONMENT_ID"].is_string());
+        assert!(exec["env"]["ADX_RUNTIME_CONTROL_TOKEN"].is_string());
+        assert_eq!(
+            exec["env"]["JIUWENSWARM_ADX_API_TOKEN"],
+            json!("platform-secret")
+        );
     }
 }
 
@@ -1732,6 +1844,42 @@ async fn conch_environment_identity_reaches_native_policy() {
         assert_eq!(body["policy"]["conch"]["run_as_group"], "1002");
     }
     driver.remove("tenant-agent-1").await.unwrap();
+}
+
+#[tokio::test]
+async fn jiuwenbox_rejects_sandboxd_start_overrides_before_submission() {
+    for class in ["supervisor", "conch"] {
+        for (prefer_image_path, process_user) in [
+            (Some(true), None),
+            (
+                None,
+                Some(adx_core::execution::ProcessUser { uid: 0, gid: 0 }),
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let driver = fixture.driver().await;
+            let mut wanted = spec(class);
+            wanted.execution.prefer_image_path = prefer_image_path;
+            wanted.execution.process_user = process_user;
+            assert!(driver
+                .start_with_deadline(
+                    &wanted,
+                    "tenant-agent-1",
+                    1,
+                    &[],
+                    Instant::now() + Duration::from_secs(3)
+                )
+                .await
+                .is_err());
+            assert!(!fixture
+                .backend
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, path, _)| method == "POST" && path == "/api/v1/sandboxes"));
+        }
+    }
 }
 
 #[tokio::test]

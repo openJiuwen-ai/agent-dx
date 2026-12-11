@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::PathBuf,
@@ -11,8 +11,8 @@ use afs_error::Error;
 use afs_protocol::{
     meta::LookupNodeReply,
     node_control::{
-        WorkspaceAttributesRequest, WorkspaceDefaultsRequest,
-        owner_control_client::OwnerControlClient,
+        WorkspaceAttributesRequest, WorkspaceDefaultsRequest, WorkspaceQuotaRequest,
+        WorkspaceQuotaUpdateRequest, owner_control_client::OwnerControlClient,
     },
 };
 use axum::{
@@ -21,7 +21,7 @@ use axum::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{StatusCode, header::RETRY_AFTER},
+    http::{HeaderMap, StatusCode, header::RETRY_AFTER},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -39,8 +39,8 @@ use crate::node::{
             OwnerFs,
             fuse_policy::OUTLET_FUSE_LABEL,
             root::{
-                RootCreateParams, RootLocation, RootMeta, RootReservation, root_id_from_name,
-                root_name_from_id,
+                QuotaState, RootCreateParams, RootLocation, RootMeta, RootReservation,
+                root_id_from_name, root_name_from_id,
             },
         },
         types::{FileAttributes, RequestContext},
@@ -77,6 +77,7 @@ struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    log_summary: Option<&'static str>,
 }
 
 impl From<Error> for ApiError {
@@ -91,13 +92,40 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             code: "invalid_request",
             message: Error::coded(afs_error::CLIENT_ARGUMENT_INVALID, message).to_string(),
+            log_summary: None,
         }
+    }
+    fn parse_rejection(message: String, summary: &'static str) -> Self {
+        Self {
+            log_summary: Some(summary),
+            ..Self::invalid(message)
+        }
+    }
+    fn invalid_body(error: JsonRejection) -> Self {
+        Self::parse_rejection(error.body_text(), "invalid_request: invalid JSON body")
+    }
+    fn invalid_path(error: PathRejection) -> Self {
+        Self::parse_rejection(
+            error.body_text(),
+            "invalid_request: invalid path parameters",
+        )
+    }
+    fn invalid_query(error: QueryRejection) -> Self {
+        Self::parse_rejection(
+            error.body_text(),
+            "invalid_request: invalid query parameters",
+        )
+    }
+    fn log_reason(&self) -> &str {
+        let message = self.log_summary.unwrap_or(&self.message);
+        &message[..message.floor_char_boundary(512)]
     }
     fn unavailable(code: &'static str, error: impl std::fmt::Display) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message: Error::coded(afs_error::IO_UNAVAILABLE, error.to_string()).to_string(),
+            log_summary: None,
         }
     }
     fn conflict(message: impl Into<String>) -> Self {
@@ -105,6 +133,7 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             code: "owner_conflict",
             message: Error::coded(afs_error::IO_ALREADY_EXISTS, message).to_string(),
+            log_summary: None,
         }
     }
     fn missing() -> Self {
@@ -113,6 +142,7 @@ impl ApiError {
             code: "not_found",
             message: Error::coded(afs_error::NODE_VFS_NOT_FOUND, "workspace is not registered")
                 .to_string(),
+            log_summary: None,
         }
     }
     fn meta(error: Error) -> Self {
@@ -120,6 +150,35 @@ impl ApiError {
     }
     fn operation(error: Error) -> Self {
         use afs_error::ErrorKind;
+        // 配额错误独立分类：NOT_SUPPORTED 是 fail-closed 信号（503，绝不
+        // 降级为无配额）；UPDATE_FAILED 覆盖设置/读回校验失败（500）。
+        if error.code() == afs_error::IO_QUOTA_NOT_SUPPORTED {
+            return Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "quota_not_supported",
+                message: error.to_string(),
+                log_summary: None,
+            };
+        }
+        if error.code() == afs_error::IO_QUOTA_UPDATE_FAILED {
+            return Self {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "quota_update_failed",
+                message: error.to_string(),
+                log_summary: None,
+            };
+        }
+        // 容量准入（不超卖）：Meta 判定该 Home 卷的已提交限额 + 新限额
+        // 超出上报的当前可用字节。确定性拒绝——立即重试无意义，容量
+        // 只会随删除/降额回升；语义为"资源不足"。
+        if error.code() == afs_error::META_OWNER_QUOTA_CAPACITY {
+            return Self {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "quota_capacity_exceeded",
+                message: error.to_string(),
+                log_summary: None,
+            };
+        }
         let (status, code) = match error.kind() {
             ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => {
                 (StatusCode::FORBIDDEN, "permission_denied")
@@ -140,6 +199,7 @@ impl ApiError {
             status,
             code,
             message: error.to_string(),
+            log_summary: None,
         }
     }
     fn home(error: impl std::fmt::Display) -> Self {
@@ -157,12 +217,23 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        // Same key as the autofs error body.
         let mut response = (
             self.status,
-            Json(json!({"code": self.code, "message": self.message})),
+            Json(json!({
+                "error": self.code,
+                "message": self.message,
+            })),
         )
             .into_response();
-        if self.status == StatusCode::SERVICE_UNAVAILABLE {
+        // 503 附带 Retry-After 引导客户端重试；quota_not_supported 是永久性
+        // 环境信号（卷缺 prjquota），重试无意义，不引导客户端每秒打转（M11）。
+        // quota_capacity_exceeded 同理是容量准入的确定性拒绝，立即重试
+        // 无意义（容量随删除/降额回升，不是秒级状态）。
+        if self.status == StatusCode::SERVICE_UNAVAILABLE
+            && self.code != "quota_not_supported"
+            && self.code != "quota_capacity_exceeded"
+        {
             response
                 .headers_mut()
                 .insert(RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
@@ -243,6 +314,7 @@ impl WorkspaceApi {
             .route("/healthz", get(health))
             .route("/v1/workspaces", get(list).post(create))
             .route("/v1/workspaces/{owner}", get(lookup).delete(delete))
+            .route("/v1/workspaces/{owner}/quota", get(quota).put(update_quota))
             .layer(DefaultBodyLimit::max(1024 * 1024))
             .with_state(self)
     }
@@ -250,10 +322,24 @@ impl WorkspaceApi {
     async fn execute(
         self: Arc<Self>,
         operation: &'static str,
-        call: impl FnOnce(Arc<Self>) -> ApiResult + Send + 'static,
+        owner: Option<String>,
+        headers: &HeaderMap,
+        call: impl FnOnce(Arc<Self>, &str) -> ApiResult + Send + 'static,
     ) -> Response {
         let started = Instant::now();
         let deadline = started + self.timeout();
+        let request_id = headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            })
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        let work_request_id = request_id.clone();
         let this = self.clone();
         let work = bridge::spawn_blocking(move || {
             // A request queued behind blocked work must not start after its caller gave up.
@@ -263,16 +349,40 @@ impl WorkspaceApi {
                 ));
             }
             this.require_session()?;
-            call(this)
+            call(this, &work_request_id)
         });
         let result = match tokio::time::timeout(self.timeout(), work).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => Err(ApiError::home(error)),
             Err(_) => Err(ApiError::home("workspace operation timed out")),
         };
+        let (owner_label, owner) = owner
+            .as_deref()
+            .map_or(("", ""), |owner| (" for owner ", owner));
         let response = match result {
-            Ok((status, value)) => (status, Json(value)).into_response(),
-            Err(error) => error.into_response(),
+            Ok((status, value)) => {
+                let status_code = status.as_u16();
+                if matches!(operation, "health" | "lookup" | "list" | "quota") {
+                    afs_logging::debug!("Workspace {operation}{owner_label}{owner} succeeded (HTTP {status_code})";
+                        "request_id" => request_id.as_str());
+                } else if operation != "delete" {
+                    afs_logging::info!("Workspace {operation}{owner_label}{owner} succeeded (HTTP {status_code})";
+                        "request_id" => request_id.as_str());
+                }
+                (status, Json(value)).into_response()
+            }
+            Err(error) => {
+                let status = error.status.as_u16();
+                let reason = error.log_reason();
+                if error.status == StatusCode::INTERNAL_SERVER_ERROR {
+                    afs_logging::error!("Workspace {operation}{owner_label}{owner} failed (HTTP {status}): {reason}";
+                        "request_id" => request_id.as_str());
+                } else {
+                    afs_logging::warn!("Workspace {operation}{owner_label}{owner} failed (HTTP {status}): {reason}";
+                        "request_id" => request_id.as_str());
+                }
+                error.into_response()
+            }
         };
         let status = response.status().as_u16().to_string();
         self.requests.with_label_values(&[operation, &status]).inc();
@@ -404,6 +514,7 @@ impl WorkspaceApi {
             uid,
             gid,
             mode: request.permissions()?,
+            quota_limit_bytes: request.quota_limit_bytes,
         };
         // The workspace API is administrator-enabled and creates workspaces for
         // the explicitly requested owner; it acts with the node's privileged
@@ -500,12 +611,80 @@ impl WorkspaceApi {
         })
     }
 
+    /// 查询一个 workspace 的配额账面。`None` 表示未启用配额（Meta 无
+    /// limit 记录）；limit 以 Meta 为准，used 来自 Home 的内核 project
+    /// 配额账目——本地直查，远端走 `WorkspaceQuota` control RPC。
+    fn quota_state(
+        &self,
+        location: &RootLocation,
+        info: &LookupNodeReply,
+        deadline: Instant,
+    ) -> Result<Option<QuotaState>, ApiError> {
+        if location.quota_limit_bytes.is_none() {
+            return Ok(None);
+        }
+        if !info.found {
+            return Err(ApiError::home("Home has no current Meta session"));
+        }
+        if Instant::now() >= deadline {
+            return Err(ApiError::home("workspace quota budget exhausted"));
+        }
+        if location.home_node_id == self.node.config.id {
+            // 本地直连：`location` 已是 Meta 权威快照，交给 Home 侧现成的
+            // 门禁入口，不再让它重复 `lookup_root`（两次快照之间若发生删除
+            // 重建，第二份会把一次普通查询变成 epoch 错误）。
+            let owner = self.owner.clone();
+            let location = location.clone();
+            let work = bridge::spawn_blocking_on(&self.runtime, move || {
+                owner.workspace_quota_at(&location)
+            });
+            return bridge::block_on(&self.runtime, async {
+                tokio::time::timeout_at(deadline.into(), work)
+                    .await
+                    .map_err(ApiError::home)?
+                    .map_err(ApiError::home)?
+                    .map_err(ApiError::operation)
+            });
+        }
+        let mut client =
+            OwnerControlClient::new(self.channel(&location.home_node_id, info, deadline)?);
+        let rpc_deadline = deadline.min(
+            Instant::now()
+                + Duration::from_millis((self.node.config.timeout_ms / 4).clamp(1, 1000)),
+        );
+        let reply = bridge::block_on(&self.runtime, async {
+            tokio::time::timeout_at(
+                rpc_deadline.into(),
+                client.workspace_quota(WorkspaceQuotaRequest {
+                    root_id: location.id.0.clone(),
+                    epoch: location.epoch,
+                }),
+            )
+            .await
+            .map_err(|_| Error::coded(afs_error::IO_TIMEOUT, "workspace quota lookup timed out"))?
+            .map_err(afs_transport::grpc::error_status::status_to_error)
+        })
+        .map_err(ApiError::operation)?
+        .into_inner();
+        if reply.limit_bytes == 0 {
+            return Ok(None);
+        }
+        Ok(Some(QuotaState {
+            limit_bytes: reply.limit_bytes,
+            used_bytes: reply.used_bytes,
+        }))
+    }
+
     /// `deadline` is the HTTP request deadline; no work starts after it.
-    fn create(&self, request: CreateWorkspace, deadline: Instant) -> ApiResult {
+    fn create(&self, request: CreateWorkspace, deadline: Instant, request_id: &str) -> ApiResult {
         validate_owner(&request.owner)?;
         let mode = request.permissions()?;
         if request.uid == Some(u32::MAX) || request.gid == Some(u32::MAX) {
             return Err(ApiError::invalid("uid/gid must be below 4294967295"));
+        }
+        // 显式 0 是非法值（400）；缺省回落 Home 默认额度，上限校验在 Home。
+        if request.quota_limit_bytes == Some(0) {
+            return Err(ApiError::invalid("quota_limit_bytes must be positive"));
         }
         let id = root_id_from_name(OsStr::new(&request.owner)).map_err(ApiError::invalid_error)?;
         let mut location = self.meta.lookup_root(&id).map_err(ApiError::meta)?;
@@ -531,6 +710,9 @@ impl WorkspaceApi {
                         if error.status == StatusCode::CONFLICT {
                             return Err(error);
                         }
+                        afs_logging::warn!(
+                            "Workspace create for owner {} could not prepare the workspace, checking Meta: {}",
+                            request.owner, error.log_reason(); "request_id" => request_id);
                         let _ = self.meta.abort_root(&reservation);
                         location = self.meta.lookup_root(&id).map_err(ApiError::meta)?;
                         if !location.as_ref().is_some_and(|location| {
@@ -575,9 +757,38 @@ impl WorkspaceApi {
                 "workspace uid/gid/mode differ from request",
             ));
         }
+        // 同名重复请求也要核对显式额度：以 200/201 回答一个与既有硬限
+        // 不符的额度，等于用成功响应暗示一个没有落实的限额。Home 不执行
+        // 配额、或该 workspace 创建于配额关闭期间时，已有额度是 `None`，
+        // 同样按冲突处理。
+        if let Some(requested) = request.quota_limit_bytes
+            && location.quota_limit_bytes != Some(requested)
+        {
+            return Err(ApiError::conflict(format!(
+                "workspace quota differs from request: requested {requested} bytes, \
+                 current {}",
+                match location.quota_limit_bytes {
+                    Some(current) => format!("{current} bytes"),
+                    None => "no hard quota".to_owned(),
+                }
+            )));
+        }
+        // 配额状态块在等待 outlet 之前读取：`wait_outlet` 可能吃掉整个请求
+        // 预算，之后再读账就会一律失败并回填 used=0。复用同一预留的幂等
+        // create 可能已经有数据，此时把 usage_ratio 报成 0 会让调用方误读成
+        // 空 workspace。
+        //
+        // 读账失败不回滚已成功的创建（门禁已 fail-closed，写路径受内核保护），
+        // 但也不静默填 0：带 degraded 标记回填 Meta 权威 limit，调用方据此
+        // 知道 used/ratio 不可信。
+        let quota = match self.quota_state(&location, &info, deadline) {
+            Ok(Some(state)) => Some(quota_json(state)),
+            Ok(None) => None,
+            Err(_) => location.quota_limit_bytes.map(degraded_quota_json),
+        };
         let _timer = self.outlet_wait.start_timer();
         self.wait_outlet(&request.owner, &location, &info, &attributes, deadline)?;
-        let mut value = self.record(&request.owner, &location, &info, Some(&attributes));
+        let mut value = self.record(&request.owner, &location, &info, Some(&attributes), quota);
         value["created"] = json!(created);
         Ok((
             if created {
@@ -595,6 +806,7 @@ impl WorkspaceApi {
         location: &RootLocation,
         info: &LookupNodeReply,
         attributes: Option<&Ownership>,
+        quota: Option<Value>,
     ) -> Value {
         let node_ip = info
             .node
@@ -604,6 +816,7 @@ impl WorkspaceApi {
             .and_then(|endpoint| endpoint_host(&endpoint.grpc_addr));
         json!({"owner": owner, "epoch": location.epoch, "node_id": location.home_node_id, "node_ip": node_ip,
             "uid": attributes.map(|a| a.uid), "gid": attributes.map(|a| a.gid), "mode": attributes.map(|a| format!("{:04o}", a.mode & 0o7777)),
+            "quota": quota,
             // #85 keeps `state` only for client compatibility; the ADX resolver accepts only "ready".
             "state": "ready", "access_path": self.public_path(owner)})
     }
@@ -617,7 +830,7 @@ impl WorkspaceApi {
             .unwrap_or_default()
     }
 
-    fn lookup(&self, owner: String, deadline: Instant) -> ApiResult {
+    fn lookup(&self, owner: String, deadline: Instant, request_id: &str) -> ApiResult {
         validate_owner(&owner)?;
         let id = root_id_from_name(OsStr::new(&owner)).map_err(ApiError::invalid_error)?;
         let location = self
@@ -629,15 +842,139 @@ impl WorkspaceApi {
         let attributes = match self.attributes(&location, &info, deadline) {
             Ok(attributes) => Some(attributes),
             Err(error) if error.code == "claim_conflict" => return Err(ApiError::missing()),
-            Err(_) => None,
+            Err(error) => {
+                afs_logging::warn!("Workspace lookup for owner {owner} could not read attributes: {}",
+                    error.log_reason(); "request_id" => request_id);
+                None
+            }
+        };
+        // 配额查询失败降级为 null；门禁语义由创建路径保证，不阻塞查询。
+        let quota = match self.quota_state(&location, &info, deadline) {
+            Ok(state) => state.map(quota_json),
+            Err(error) => {
+                afs_logging::warn!("Workspace lookup for owner {owner} could not read quota: {}",
+                    error.log_reason(); "request_id" => request_id);
+                None
+            }
         };
         Ok((
             StatusCode::OK,
-            self.record(&owner, &location, &info, attributes.as_ref()),
+            self.record(&owner, &location, &info, attributes.as_ref(), quota),
         ))
     }
 
-    fn list(&self, filter: Option<String>, deadline: Instant) -> ApiResult {
+    /// 7.3 用量查询：`GET /v1/workspaces/{owner}/quota`，7.1 状态块置于
+    /// 顶层。错误不降级：workspace 缺失 404；Home 未启用 project 配额
+    /// 503（`quota_not_supported`）；查询失败 500。
+    fn quota(&self, owner: String, deadline: Instant) -> ApiResult {
+        validate_owner(&owner)?;
+        let id = root_id_from_name(OsStr::new(&owner)).map_err(ApiError::invalid_error)?;
+        let location = self
+            .meta
+            .lookup_root(&id)
+            .map_err(ApiError::meta)?
+            .ok_or_else(ApiError::missing)?;
+        let info = self.node_info(&location.home_node_id)?;
+        let state = self.quota_state(&location, &info, deadline)?;
+        let Some(state) = state else {
+            // workspace 存在但该代际未启用配额：配额资源不存在，沿用 404。
+            return Err(ApiError::missing());
+        };
+        Ok((StatusCode::OK, quota_json(state)))
+    }
+
+    /// 7.4 调额：`PUT /v1/workspaces/{owner}/quota`。顺序：校验 → Home
+    /// 内核 `set_limit` + `verify` → Meta 持久化 → 返回更新后的 7.1 状态
+    /// 块；任一步失败 Meta 不变。未纳管（无配额）的 workspace 沿用 404，
+    /// 与 GET 语义对齐；允许 limit 低于当前用量（存量完整、新写被拒）。
+    fn update_quota(
+        &self,
+        owner: String,
+        request: UpdateWorkspaceQuota,
+        deadline: Instant,
+    ) -> ApiResult {
+        validate_owner(&owner)?;
+        if request.limit_bytes == 0 {
+            return Err(ApiError::invalid("limit_bytes must be positive"));
+        }
+        let id = root_id_from_name(OsStr::new(&owner)).map_err(ApiError::invalid_error)?;
+        let location = self
+            .meta
+            .lookup_root(&id)
+            .map_err(ApiError::meta)?
+            .ok_or_else(ApiError::missing)?;
+        if location.quota_limit_bytes.is_none() {
+            // workspace 存在但未纳管配额：凭 PUT 不能补启用（门禁只在
+            // 创建/纳管路径发生），配额资源不存在，沿用 404。
+            return Err(ApiError::missing());
+        }
+        let info = self.node_info(&location.home_node_id)?;
+        let state = self.update_quota_on_home(&location, &info, request.limit_bytes, deadline)?;
+        Ok((StatusCode::OK, quota_json(state)))
+    }
+
+    /// 7.4 调额的 Home 分派：本地 Home 直连 OwnerFs，远端经
+    /// OwnerControl.WorkspaceQuotaUpdate 转发；错误映射沿用 ApiError。
+    fn update_quota_on_home(
+        &self,
+        location: &RootLocation,
+        info: &LookupNodeReply,
+        limit: u64,
+        deadline: Instant,
+    ) -> Result<QuotaState, ApiError> {
+        if !info.found {
+            return Err(ApiError::home("Home has no current Meta session"));
+        }
+        if Instant::now() >= deadline {
+            return Err(ApiError::home("workspace quota budget exhausted"));
+        }
+        if location.home_node_id == self.node.config.id {
+            // 理由同 `quota_state` 的本地分支：复用调用方手上的 Meta 权威位置。
+            let owner = self.owner.clone();
+            let location = location.clone();
+            let work = bridge::spawn_blocking_on(&self.runtime, move || {
+                owner.update_workspace_quota_at(&location, limit)
+            });
+            return bridge::block_on(&self.runtime, async {
+                tokio::time::timeout_at(deadline.into(), work)
+                    .await
+                    .map_err(ApiError::home)?
+                    .map_err(ApiError::home)?
+                    .map_err(ApiError::operation)?
+                    .ok_or_else(ApiError::missing)
+            });
+        }
+        let mut client =
+            OwnerControlClient::new(self.channel(&location.home_node_id, info, deadline)?);
+        // 写路径不做读路径的 1 秒 clamp（B3）：调额含内核 quotactl + verify +
+        // Meta 持久化，用完整请求 deadline；超时按未知结果如实报错，由重启
+        // reconcile 按 Meta 权威值收敛（偏差 15）。
+        let reply = bridge::block_on(&self.runtime, async {
+            tokio::time::timeout_at(
+                deadline.into(),
+                client.workspace_quota_update(WorkspaceQuotaUpdateRequest {
+                    root_id: location.id.0.clone(),
+                    epoch: location.epoch,
+                    limit_bytes: limit,
+                }),
+            )
+            .await
+            .map_err(|_| Error::coded(afs_error::IO_TIMEOUT, "workspace quota update timed out"))?
+            .map_err(afs_transport::grpc::error_status::status_to_error)
+        })
+        .map_err(ApiError::operation)?
+        .into_inner();
+        if reply.limit_bytes == 0 {
+            // Home 视角已不纳管（与 Meta 快照竞态，如并发重建）：404。
+            return Err(ApiError::missing());
+        }
+        Ok(QuotaState {
+            limit_bytes: reply.limit_bytes,
+            used_bytes: reply.used_bytes,
+        })
+    }
+
+    fn list(&self, filter: Option<String>, deadline: Instant, request_id: &str) -> ApiResult {
         let filter = filter
             .map(|ip| {
                 ip.parse::<std::net::IpAddr>()
@@ -661,6 +998,7 @@ impl WorkspaceApi {
                 epoch: root.root_epoch,
                 home_node_id: root.home_node_id.clone(),
                 home_session_id: String::new(),
+                quota_limit_bytes: root.quota_limit_bytes,
             };
             groups
                 .entry(root.home_node_id)
@@ -669,12 +1007,25 @@ impl WorkspaceApi {
         }
         let mut items = Vec::new();
         let mut complete = true;
-        for (home, roots) in groups {
+        let mut failures = BTreeSet::new();
+        for (home, roots) in &groups {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let details = if remaining.is_zero() {
+                failures.insert((home, "home_info", "deadline_exceeded"));
                 None
             } else {
-                self.meta.workspace_node_with_timeout(&home, remaining).ok()
+                match self.meta.workspace_node_with_timeout(home, remaining) {
+                    Ok(info) => {
+                        if !info.found {
+                            failures.insert((home, "home_info", "owner_node_unavailable"));
+                        }
+                        Some(info)
+                    }
+                    Err(_) => {
+                        failures.insert((home, "home_info", "meta_unavailable"));
+                        None
+                    }
+                }
             };
             if details.is_none() && filter.is_some() {
                 complete = false;
@@ -690,25 +1041,59 @@ impl WorkspaceApi {
             if filter.is_some_and(|filter| ip != Some(filter)) {
                 if ip.is_none() {
                     complete = false;
+                    if info.found {
+                        failures.insert((home, "node_ip", "ip_unavailable"));
+                    }
                 }
                 continue;
             }
             let mut available = info.found;
             for (owner, location) in roots {
-                let attributes = if available && Instant::now() < deadline {
-                    match self.attributes(&location, &info, deadline) {
+                let attributes = if !available {
+                    None
+                } else if Instant::now() >= deadline {
+                    failures.insert((home, "attributes", "deadline_exceeded"));
+                    None
+                } else {
+                    match self.attributes(location, &info, deadline) {
                         Ok(attributes) => Some(attributes),
-                        Err(error) if error.code == "claim_conflict" => None,
-                        Err(_) => {
-                            available = false;
+                        Err(error) => {
+                            failures.insert((home, "attributes", error.code));
+                            available = error.code == "claim_conflict";
                             None
                         }
                     }
-                } else {
-                    None
                 };
-                items.push(self.record(&owner, &location, &info, attributes.as_ref()));
+                let quota = if location.quota_limit_bytes.is_none() || !available {
+                    None
+                } else if Instant::now() >= deadline {
+                    failures.insert((home, "quota", "deadline_exceeded"));
+                    None
+                } else {
+                    match self.quota_state(location, &info, deadline) {
+                        Ok(state) => state.map(quota_json),
+                        // 保持现有 complete 语义：实际配额读取失败使列表不完整。
+                        Err(error) => {
+                            failures.insert((home, "quota", error.code));
+                            complete = false;
+                            None
+                        }
+                    }
+                };
+                items.push(self.record(owner, location, &info, attributes.as_ref(), quota));
             }
+        }
+        if !failures.is_empty() {
+            const MAX_FAILURES: usize = 8;
+            afs_logging::warn!(
+                "Workspace list returned degraded results (items={}, complete={complete}, node_ip_filter={filter:?}, failures=[{}], additional_failures={})",
+                items.len(),
+                failures.iter().take(MAX_FAILURES).map(|(home, stage, code)| {
+                    let home = &home[..home.floor_char_boundary(128)];
+                    format!("{stage}:{code} home={home:?}")
+                }).collect::<Vec<_>>().join(", "),
+                failures.len().saturating_sub(MAX_FAILURES); "request_id" => request_id
+            );
         }
         Ok((
             StatusCode::OK,
@@ -724,15 +1109,17 @@ impl WorkspaceApi {
         force: bool,
         epoch: Option<u64>,
         deadline: Instant,
+        request_id: &str,
     ) -> ApiResult {
         validate_owner(&owner)?;
         let id = root_id_from_name(OsStr::new(&owner)).map_err(ApiError::invalid_error)?;
         let Some(location) = self.meta.lookup_root(&id).map_err(ApiError::meta)? else {
-            return if force {
-                Err(ApiError::missing())
-            } else {
-                Ok((StatusCode::OK, json!({"owner": owner})))
-            };
+            if force {
+                return Err(ApiError::missing());
+            }
+            afs_logging::info!("Workspace delete for owner {owner} completed (deleted=false)";
+                "request_id" => request_id);
+            return Ok((StatusCode::OK, json!({"owner": owner, "deleted": false})));
         };
         if epoch.is_some_and(|epoch| epoch != location.epoch) {
             return Err(ApiError::operation(Error::coded(
@@ -793,9 +1180,28 @@ impl WorkspaceApi {
                 })?;
             }
         }
-        let mut result = json!({"owner": owner});
+        let node_ip = info
+            .node
+            .as_ref()
+            .filter(|_| info.found)
+            .and_then(|node| node.endpoint.as_ref())
+            .and_then(|endpoint| endpoint_host(&endpoint.grpc_addr));
+        // Same fields as the autofs delete response.
+        let mut result = json!({
+            "owner": owner.as_str(),
+            "node_id": location.home_node_id,
+            "node_ip": node_ip,
+            "state": "ready",
+        });
         if force {
+            result["access_path"] = json!(self.public_path(&owner));
+            afs_logging::info!("Workspace force delete for owner {owner} completed (data_lost={data_lost})";
+                "request_id" => request_id);
             result["data_lost"] = json!(data_lost);
+        } else {
+            afs_logging::info!("Workspace delete for owner {owner} completed (deleted=true, epoch={})",
+                location.epoch; "request_id" => request_id);
+            result["deleted"] = json!(true);
         }
         Ok((StatusCode::OK, result))
     }
@@ -989,12 +1395,51 @@ fn validate_owner(owner: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// 7.1 配额状态块：`usage_ratio` 保留两位小数；`near_limit` 阈值 0.9
+/// （按未取整比值判定，取整只影响展示，否则阈值实际是 0.895）；`over_quota`
+/// 在正常硬限制下不会出现，仅在降额至用量下或纳管超限时为真。
+///
+/// `limit_bytes == 0` 是调用方的 bug（门禁保证 > 0），不静默算成"超限"：
+/// 那样的响应块会自相矛盾（`usage_ratio` 由 `max(1)` 得出，`over_quota` 恒
+/// 真），排查时比报错更难定位。这里如实报 0 并把比值置 0，`over_quota`
+/// 保持 false——与"没有配额"的语义一致。
+fn quota_json(state: QuotaState) -> Value {
+    let (ratio, near_limit) = if state.limit_bytes == 0 {
+        (0.0, false)
+    } else {
+        let raw_ratio = state.used_bytes as f64 / state.limit_bytes as f64;
+        ((raw_ratio * 100.0).round() / 100.0, raw_ratio >= 0.9)
+    };
+    json!({
+        "limit_bytes": state.limit_bytes,
+        "used_bytes": state.used_bytes,
+        "usage_ratio": ratio,
+        "over_quota": state.limit_bytes > 0 && state.used_bytes >= state.limit_bytes,
+        "near_limit": near_limit,
+    })
+}
+
+/// 读账失败时的降级块：limit 用 Meta 权威值，`used_bytes` 留 0 并显式标
+/// `degraded: true`。不静默填 0 是因为复用同一预留的幂等 create 可能已有
+/// 数据，把 `usage_ratio` 报成 0 会让调用方误读成空 workspace；有了标记，
+/// 调用方才能判断这块数字不可信。
+fn degraded_quota_json(limit_bytes: u64) -> Value {
+    let mut block = quota_json(QuotaState {
+        limit_bytes,
+        used_bytes: 0,
+    });
+    block["degraded"] = json!(true);
+    block
+}
+
 #[derive(Deserialize)]
 struct CreateWorkspace {
     owner: String,
     uid: Option<u32>,
     gid: Option<u32>,
     mode: Option<String>,
+    /// 请求的磁盘硬配额上限（字节）。缺省回落 Home 的默认额度；0 非法。
+    quota_limit_bytes: Option<u64>,
 }
 impl CreateWorkspace {
     fn permissions(&self) -> Result<u32, ApiError> {
@@ -1017,10 +1462,25 @@ struct WorkspaceQuery {
     epoch: Option<u64>,
 }
 
-async fn health(State(api): State<Arc<WorkspaceApi>>) -> Response {
+/// 7.4 调额请求体：仅 `limit_bytes`（epoch CAS 评审未定，默认不启用）。
+/// 拒绝未知字段（M8）：`epoch` 等未实现字段被静默丢弃会让调用方误以为
+/// CAS 语义已生效，必须 400 显式报错。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateWorkspaceQuota {
+    /// 新的硬配额上限（字节）；0 非法，上限校验在 Home（含 statvfs 推导）。
+    limit_bytes: u64,
+}
+
+// Keep malformed or oversized client input out of process logs.
+fn log_owner(owner: &str) -> Option<String> {
+    validate_owner(owner).ok().map(|()| owner.to_owned())
+}
+
+async fn health(State(api): State<Arc<WorkspaceApi>>, headers: HeaderMap) -> Response {
     let node_id = api.node.config.id.clone();
     let response = api
-        .execute("health", |api| {
+        .execute("health", None, &headers, |api, _| {
             let info = api.node_info(&api.node.config.id)?;
             let ip = info
                 .node
@@ -1040,25 +1500,64 @@ async fn health(State(api): State<Arc<WorkspaceApi>>) -> Response {
 }
 async fn create(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     body: Result<Json<CreateWorkspace>, JsonRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout();
-    api.execute("create", move |api| {
+    let target = body.as_ref().ok().and_then(|body| log_owner(&body.owner));
+    api.execute("create", target, &headers, move |api, request_id| {
         api.create(
-            body.map_err(|e| ApiError::invalid(e.body_text()))?.0,
+            body.map_err(ApiError::invalid_body)?.0,
             deadline,
+            request_id,
         )
     })
     .await
 }
 async fn lookup(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     owner: Result<Path<String>, PathRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout();
-    api.execute("lookup", move |api| {
+    let target = owner.as_ref().ok().and_then(|path| log_owner(path));
+    api.execute("lookup", target, &headers, move |api, request_id| {
         api.lookup(
-            owner.map_err(|e| ApiError::invalid(e.body_text()))?.0,
+            owner.map_err(ApiError::invalid_path)?.0,
+            deadline,
+            request_id,
+        )
+    })
+    .await
+}
+async fn quota(
+    State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
+    owner: Result<Path<String>, PathRejection>,
+    query: Result<Query<WorkspaceQuery>, QueryRejection>,
+) -> Response {
+    let deadline = Instant::now() + api.timeout();
+    let target = owner.as_ref().ok().and_then(|path| log_owner(path));
+    api.execute("quota", target, &headers, move |api, _| {
+        // query 仅做解析校验（沿用 WorkspaceQuery 结构）；node_ip 是 list
+        // 的过滤参数，对单根查询无意义，不参与 Home 选择。
+        query.map_err(ApiError::invalid_query)?;
+        api.quota(owner.map_err(ApiError::invalid_path)?.0, deadline)
+    })
+    .await
+}
+async fn update_quota(
+    State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
+    owner: Result<Path<String>, PathRejection>,
+    body: Result<Json<UpdateWorkspaceQuota>, JsonRejection>,
+) -> Response {
+    let deadline = Instant::now() + api.timeout();
+    let target = owner.as_ref().ok().and_then(|path| log_owner(path));
+    api.execute("update_quota", target, &headers, move |api, _| {
+        api.update_quota(
+            owner.map_err(ApiError::invalid_path)?.0,
+            body.map_err(ApiError::invalid_body)?.0,
             deadline,
         )
     })
@@ -1066,22 +1565,22 @@ async fn lookup(
 }
 async fn list(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     query: Result<Query<WorkspaceQuery>, QueryRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout() / 2;
-    api.execute("list", move |api| {
+    api.execute("list", None, &headers, move |api, request_id| {
         api.list(
-            query
-                .map_err(|e| ApiError::invalid(e.body_text()))?
-                .node_ip
-                .clone(),
+            query.map_err(ApiError::invalid_query)?.node_ip.clone(),
             deadline,
+            request_id,
         )
     })
     .await
 }
 async fn delete(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     owner: Result<Path<String>, PathRejection>,
     query: Result<Query<WorkspaceQuery>, QueryRejection>,
 ) -> Response {
@@ -1094,8 +1593,9 @@ async fn delete(
         "delete"
     };
     let deadline = Instant::now() + api.timeout();
-    api.execute(operation, move |api| {
-        let query = query.map_err(|e| ApiError::invalid(e.body_text()))?;
+    let target = owner.as_ref().ok().and_then(|path| log_owner(path));
+    api.execute(operation, target, &headers, move |api, request_id| {
+        let query = query.map_err(ApiError::invalid_query)?;
         let force = match query.force.as_deref() {
             None | Some("false" | "0") => false,
             Some("true" | "1") => true,
@@ -1105,10 +1605,11 @@ async fn delete(
             return Err(ApiError::invalid("epoch must be positive"));
         }
         api.delete(
-            owner.map_err(|e| ApiError::invalid(e.body_text()))?.0,
+            owner.map_err(ApiError::invalid_path)?.0,
             force,
             query.epoch,
             deadline,
+            request_id,
         )
     })
     .await
@@ -1145,6 +1646,7 @@ mod validation_tests {
         ] {
             assert_eq!(
                 CreateWorkspace {
+                    quota_limit_bytes: None,
                     owner: "a".into(),
                     uid: None,
                     gid: None,

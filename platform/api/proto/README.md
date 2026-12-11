@@ -118,7 +118,12 @@ level, percent and last transition, plus the observation stamp and consecutive
 sampling failures); the field stays absent until the first successful sample and
 feeds in-memory coordinator state only, without persistence. Only enabled
 pressure resources populate their optional `memory` or `disk` message; disabled
-resources are omitted. InspectNode reads
+resources are omitted. A rejecting heartbeat can also carry
+`admission_blockers` from its current local admission decision. The list
+can contain several reasons and distinguishes pressure thresholds from
+resource-ledger overcommit. An empty list on a rejecting heartbeat provides no
+cause information. Coordinator can add its own admission gates when serving the
+node-scoped autoscaling management query. InspectNode reads
 the complete authoritative catalog only for the current registered session with
 allocation admission closed. Startup uses the reconciliation flag; a validated
 live session closes allocation admission for periodic inspection while preserving
@@ -199,6 +204,7 @@ request, from Coordinator-owned CreationSummary. CREATE, GetEnvironment and the
 existing directory stream carry it with the current record. StartAssignedEnvironmentRequest
 passes the same identity to adxlet so central and local-first CREATE return it
 without an additional lookup. Node lifecycle commits cannot replace this metadata.
+The Coordinator also supplies `EnvironmentRecord.creation_generation` from its stored first assignment. Directory consumers may use a nonzero value to identify the logical lifetime across assignment transfers. Older producers leave it zero.
 Successful receipts bind incoming request IDs to Env names; replay resolves the
 current tenant-owned record, including same-name recreation. Assignment generation
 continues to fence execution, not to classify CREATE replay as terminal.
@@ -247,3 +253,6 @@ new request field and omits the response ID, and also checks nonempty mismatches
 and recovery by replay. The API replay test covers service replacement after a
 cached validation error. These verify wire behavior and retry semantics, not a
 mixed-release binary deployment or Kubernetes upgrade.
+
+Environment directory snapshot and large-delta transfer semantics are defined in
+[directory synchronization](directory-sync.md).

@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -59,7 +61,8 @@ class Layout:
 
 def discover(repo: Path, cache_root: Path | None = None, rustc: str = "rustc") -> Layout:
     repo = Path(command("git", "-C", str(repo), "rev-parse", "--show-toplevel")).resolve()
-    common = Path(command("git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+    common = Path(command("git", "-C", str(repo), "rev-parse", "--git-common-dir"))
+    common = (repo / common).resolve()
     primary = common.parent
     configured = cache_root or (
         Path(os.environ["ADX_BUILD_CACHE_ROOT"]) if os.environ.get("ADX_BUILD_CACHE_ROOT") else None
@@ -102,6 +105,7 @@ def human_size(size: int) -> str:
 
 
 def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path.cwd())
     parser.add_argument("--cache-root", type=Path)
@@ -121,21 +125,21 @@ def main() -> int:
 
     layout = discover(args.repo, args.cache_root, args.rustc)
     if args.command == "cache-root":
-        print(layout.cache_root)
+        logging.info("%s", layout.cache_root)
         return 0
     if args.command == "cache-key":
-        print(layout.cache_key)
+        logging.info("%s", layout.cache_key)
         return 0
     if args.command == "target-dir":
-        print(layout.shared_target if args.mode == "shared" else layout.isolated_target)
+        logging.info("%s", layout.shared_target if args.mode == "shared" else layout.isolated_target)
         return 0
     if args.command == "env":
         values = environment(layout, args.mode)
         if args.format == "json":
-            print(json.dumps(values, indent=2, sort_keys=True))
+            logging.info("%s", json.dumps(values, indent=2, sort_keys=True))
         else:
             for key, value in sorted(values.items()):
-                print(f"export {key}={shlex.quote(value)}")
+                logging.info("export %s=%s", key, shlex.quote(value))
         return 0
 
     target_dir = (args.target_dir or layout.shared_target).expanduser().resolve()
@@ -151,10 +155,10 @@ def main() -> int:
         "sccache_available": bool(shutil.which("sccache")),
     }
     if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True))
+        logging.info("%s", json.dumps(report, indent=2, sort_keys=True))
     else:
         for key, value in report.items():
-            print(f"{key}={human_size(value) if key.endswith('_bytes') else value}")
+            logging.info("%s=%s", key, human_size(value) if key.endswith('_bytes') else value)
     return 0
 
 

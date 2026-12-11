@@ -27,7 +27,7 @@ Ingress 校验 API Key 与归属，Relay 核对运行时绑定，再转发给 Ex
 | `entrypoint.poll` | 可选 `wait_timeout` | 继承入口的运行／退出／错误状态 |
 | `file.read` | `path`、可选 `binary` | `data`、`error`；二进制为十六进制字符串 |
 | `file.write` | `path`、`data`、可选 `binary`、`append`（默认 false）、`create_if_missing`（默认 true） | 文件名称、路径、类型、写后大小、`error` |
-| `file.write_chunk` | `path`、十六进制 `data`、可选 `offset` | `bytes_written`、`offset`、`error`；offset=0 创建或截断 |
+| `file.write_chunk` | `path`、十六进制 `data`、可选 `offset` | `bytes_written` 为本次实际写入字节数，发生部分写入错误时也保留。`offset` 为请求的起点，0 创建或截断 |
 | `file.read_chunk` | `path`、可选 `offset`、`limit` | 十六进制 `data`、`bytes_read`、`eof`、`error` |
 | `file.list` | `path`、可选整数 `depth`（1–64，缺省 1） | `entries`、`error`；EntryInfo 含权限、大小、修改时间 |
 | `file.search` | `path`，可选 `pattern`、`exclude_patterns`、`depth`、`max_results`、`max_entries`、`timeout_ms` | 按路径排序的 `entries`、`scanned_entries`、`error`；失败无部分结果 |
@@ -35,7 +35,7 @@ Ingress 校验 API Key 与归属，Relay 核对运行时绑定，再转发给 Ex
 | `file.remove` | `path` | `error`；目录递归删除 |
 | `file.rename` | `old_path`、`new_path` | 新路径的 EntryInfo 与 `error` |
 | `file.mkdir` / `file.make_dir` | `path`、可选布尔 `recursive`（缺省 true） | `created`、`error`；缺省创建缺失父目录；false 仅创建末级目录；已存在目录 created=false |
-| `file.stat` | `path` | EntryInfo 与 `error` |
+| `file.stat` | `path` | 返回路径条目本身的 EntryInfo 与 `error`，符号链接的目标可不存在 |
 | `shell.create` | `session_id`、可选 `shell` | `error`；创建持久 PTY shell，默认 `/bin/bash` |
 | `shell.run` | `session_id`、`command`、兼容 `timeout` | 提交结果 `error`；之后 poll 读取执行结果 |
 | `shell.poll` | `session_id`、兼容 `wait_timeout` | `running`／`done`／`error`；完成时有输出与 exit_code |

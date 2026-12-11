@@ -1,10 +1,23 @@
 use super::*;
 use adx_coordinator::storage::{BusinessCounters, RedisStore};
 
+const COUNTER_TIMEOUT: Duration = Duration::from_secs(5);
+
 // These are state/convergence tests, with synchronous AOF enabled. Allow fsync
 // on a shared CI filesystem without turning its latency into a storage failure.
 async fn counter_store(rig: &common::Redis) -> RedisStore {
-    RedisStore::connect(&rig.url, "test", std::time::Duration::from_secs(5))
+    RedisStore::connect(&rig.url, "test", COUNTER_TIMEOUT)
+        .await
+        .unwrap()
+}
+
+async fn counter_seed_connection(rig: &common::Redis) -> redis::aio::MultiplexedConnection {
+    // The 1000-object seed transactions also fsync. Use the store's bounded
+    // budget instead of the driver's 500 ms default for these durable writes.
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let config = redis::AsyncConnectionConfig::new().set_response_timeout(Some(COUNTER_TIMEOUT));
+    client
+        .get_multiplexed_async_connection_with_config(&config)
         .await
         .unwrap()
 }
@@ -99,6 +112,94 @@ async fn concurrent_retirement_and_delete_replay_preserve_counts_across_redis_re
     assert_eq!(restarted.business_counters().await.unwrap(), expected);
     assert!(restarted.snapshot().await.unwrap().environments.is_empty());
     assert!(business_fields(&rig).await.len() <= 64);
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn node_retirement_facts_survive_restart_and_merge_once_per_generation() {
+    let mut rig = common::Redis::new().await;
+    let session = counter_store(&rig).await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let deleted = deletion(create(&session, "reused", 1).await);
+    session
+        .commit_releasing(deleted.clone(), "boot", &[])
+        .await
+        .unwrap();
+    session
+        .commit_releasing(deleted.clone(), "boot", &[])
+        .await
+        .unwrap();
+    let next = create(&session, "reused", 2).await;
+    assert!(session
+        .commit_releasing(deleted, "boot", &[])
+        .await
+        .is_err());
+    session
+        .commit_releasing(deletion(next), "boot", &[])
+        .await
+        .unwrap();
+    let pending = business_fields(&rig).await;
+    assert_eq!(pending.len(), 2);
+    assert!(pending
+        .iter()
+        .all(|field| field.starts_with("retired-pending:")));
+    let expected = session.business_counters().await.unwrap();
+    assert_eq!(expected.creations, [2, 0, 0]);
+
+    rig.crash();
+    rig.start().await;
+    let restarted = counter_store(&rig).await.begin(1).await.unwrap();
+    assert_eq!(restarted.business_counters().await.unwrap(), expected);
+    assert!(session.compact_pending_retirement(0).await.is_err());
+    let mut cursor = 0;
+    loop {
+        (cursor, _) = restarted.compact_pending_retirement(cursor).await.unwrap();
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(restarted.business_counters().await.unwrap(), expected);
+    assert!(restarted.snapshot().await.unwrap().environments.is_empty());
+    assert!(business_fields(&rig)
+        .await
+        .iter()
+        .all(|field| field.starts_with("retired:")));
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn lifecycle_cache_cas_mismatch_reloads_exact_counter_bytes() {
+    let rig = common::Redis::new().await;
+    let session = counter_store(&rig).await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let record = create(&session, "changed-counter", 1).await;
+    let raw_counters = BusinessCounters {
+        creations: [5, 0, 0],
+        ..Default::default()
+    };
+    let client = redis::Client::open(rig.url.as_str()).unwrap();
+    let mut connection = client.get_multiplexed_async_connection().await.unwrap();
+    redis::cmd("HSET")
+        .arg("adx:{test}:control:v1:business")
+        .arg("environment:changed-counter")
+        .arg(serde_json::to_string(&raw_counters).unwrap())
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+
+    let deleted = deletion(record);
+    session
+        .commit_releasing(deleted.clone(), "boot", &[])
+        .await
+        .unwrap();
+    session
+        .commit_releasing(deleted, "boot", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        session.business_counters().await.unwrap().creations,
+        [5, 0, 0]
+    );
 }
 
 #[tokio::test]
@@ -441,4 +542,321 @@ async fn rpc_startup_keeps_epoch_fencing_fatal() {
     )
     .await;
     assert!(matches!(result, Err(Error::Conflict)));
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn summary_reads_are_fixed_and_reconciliation_repairs_missed_notifications() {
+    let mut rig = common::Redis::new().await;
+    let store = counter_store(&rig).await;
+    let session = store.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let record = create(&session, "live", 1).await;
+    let mut connection = counter_seed_connection(&rig).await;
+    // Inject 100k durable active facts, simulating a recovered large journal.
+    let value = serde_json::to_string(&BusinessCounters {
+        creations: [1, 0, 0],
+        ..Default::default()
+    })
+    .unwrap();
+    let template = serde_json::to_value(session.get("live").await.unwrap()).unwrap();
+    let populate = std::time::Instant::now();
+    for chunk in 0..100 {
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for i in chunk * 1000..(chunk + 1) * 1000 {
+            let id = format!("scale-{i}");
+            let mut environment = template.clone();
+            environment["spec"]["id"] = id.clone().into();
+            environment["assignment"]["environment_id"] = id.clone().into();
+            environment["result"]["spec"]["id"] = id.clone().into();
+            environment["result"]["assignment"]["environment_id"] = id.clone().into();
+            environment["result"]["runtime"]["id"] = adx_core::runtime_id(&id, 1).into();
+            if !environment["volume_execution"].is_null() {
+                environment["volume_execution"]["runtime_id"] = adx_core::runtime_id(&id, 1).into();
+            }
+            pipe.cmd("HSET")
+                .arg("adx:{test}:control:v1")
+                .arg(format!("environment:{id}"))
+                .arg(environment.to_string())
+                .ignore();
+            pipe.cmd("HSET")
+                .arg("adx:{test}:control:v1:business")
+                .arg(format!("environment:scale-{i}"))
+                .arg(&value)
+                .ignore();
+        }
+        pipe.query_async::<()>(&mut connection).await.unwrap();
+    }
+    eprintln!(
+        "counter_summary redis_populate_100k_ms={}",
+        populate.elapsed().as_millis()
+    );
+    let start = std::time::Instant::now();
+    let expected = session.reconcile_business_counters().await.unwrap();
+    eprintln!(
+        "counter_summary reconcile_100k_ms={}",
+        start.elapsed().as_millis()
+    );
+    assert_eq!(expected.creations, [100001, 0, 0]);
+    redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    for _ in 0..16 {
+        assert_eq!(session.business_counters().await.unwrap(), expected);
+    }
+    eprintln!(
+        "counter_summary summary_16_reads_us={}",
+        start.elapsed().as_micros()
+    );
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    assert!(!stats.contains("cmdstat_hvals:"));
+    assert!(!stats.contains("cmdstat_hscan:"));
+    assert!(stats.contains("cmdstat_hgetall:calls=16,"));
+    eprintln!("counter_summary summary_read_stats={stats}");
+    // Duplicate commits, pending retirement and folding cannot change totals.
+    session.commit(record.clone()).await.unwrap();
+    session
+        .commit_releasing(deletion(record), "boot", &[])
+        .await
+        .unwrap();
+    redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    let (_, pending) = session.compact_pending_retirement(0).await.unwrap();
+    assert_eq!(pending, 1);
+    assert_eq!(session.business_counters().await.unwrap(), expected);
+    // Corrupt only the summary: explicit authoritative reconciliation repairs it
+    // without depending on any broadcast subscriber or notification history.
+    redis::cmd("HSET")
+        .arg("adx:{test}:control:v1:business:summary")
+        .arg("0")
+        .arg("0")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.reconcile_business_counters().await.unwrap(),
+        expected
+    );
+    drop(connection);
+    rig.crash();
+    rig.start().await;
+    let restarted = counter_store(&rig).await.begin(1).await.unwrap();
+    assert_eq!(restarted.business_counters().await.unwrap(), expected);
+    assert_eq!(
+        restarted.snapshot().await.unwrap().environments.len(),
+        100000
+    );
+    assert_eq!(
+        restarted.reconcile_business_counters().await.unwrap(),
+        expected
+    );
+}
+
+// Kept identical in the base/head comparison checkout.
+#[tokio::test]
+#[ignore = "requires dedicated real Redis; cumulative counter read benchmark"]
+async fn measure_counter_summary_and_pending_index_read_volume() {
+    let rig = common::Redis::new().await;
+    let session = counter_store(&rig).await.begin(1).await.unwrap();
+    let mut connection = counter_seed_connection(&rig).await;
+    let value = serde_json::to_string(&BusinessCounters {
+        creations: [1, 0, 0],
+        ..Default::default()
+    })
+    .unwrap();
+    for chunk in 0..100 {
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for i in chunk * 1000..(chunk + 1) * 1000 {
+            pipe.cmd("HSET")
+                .arg("adx:{test}:control:v1:business")
+                .arg(format!("environment:read-{i}"))
+                .arg(&value)
+                .ignore();
+        }
+        pipe.query_async::<()>(&mut connection).await.unwrap();
+    }
+    assert_eq!(
+        session.business_counters().await.unwrap().creations,
+        [100000, 0, 0]
+    );
+    redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    let mut times = Vec::new();
+    for _ in 0..8 {
+        let start = std::time::Instant::now();
+        assert_eq!(
+            session.business_counters().await.unwrap().creations,
+            [100000, 0, 0]
+        );
+        times.push(start.elapsed().as_micros());
+    }
+    times.sort();
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    eprintln!(
+        "counter_reads redis_reads=8 records=100000 read_p50_us={} read_p95_us={} stats={stats}",
+        times[3], times[6]
+    );
+    redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query_async::<()>(&mut connection)
+        .await
+        .unwrap();
+    let start = std::time::Instant::now();
+    let mut cursor = 0;
+    let mut pages = 0;
+    let mut entries = 0;
+    loop {
+        let (next, count) = session.compact_pending_retirement(cursor).await.unwrap();
+        cursor = next;
+        pages += 1;
+        entries += count;
+        if cursor == 0 {
+            break;
+        }
+    }
+    assert_eq!(entries, 0);
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(&mut connection)
+        .await
+        .unwrap();
+    eprintln!("counter_reads pending_empty_active=100000 pages={pages} returned_entries={entries} elapsed_us={} stats={stats}",start.elapsed().as_micros());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
+async fn reconciliation_progresses_while_lifecycle_commits_continue() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let rig = common::Redis::new().await;
+    let session = counter_store(&rig).await.begin(1).await.unwrap();
+    register(&session, "node").await;
+    let mut live = create(&session, "live", 1).await;
+    let mut admin = counter_seed_connection(&rig).await;
+    let business = "adx:{test}:control:v1:business";
+    let value = serde_json::to_string(&BusinessCounters {
+        creations: [1, 0, 0],
+        ..Default::default()
+    })
+    .unwrap();
+    for chunk in 0..100 {
+        let mut pipe = redis::pipe();
+        pipe.atomic();
+        for i in chunk * 1000..(chunk + 1) * 1000 {
+            pipe.cmd("HSET")
+                .arg(business)
+                .arg(format!("environment:scale-{i}"))
+                .arg(&value)
+                .ignore();
+        }
+        pipe.query_async::<()>(&mut admin).await.unwrap();
+    }
+    assert_eq!(
+        session
+            .reconcile_business_counters()
+            .await
+            .unwrap()
+            .creations[0],
+        100001
+    );
+    redis::cmd("HSET")
+        .arg(format!("{business}:summary"))
+        .arg("0")
+        .arg("0")
+        .query_async::<()>(&mut admin)
+        .await
+        .unwrap();
+    redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query_async::<()>(&mut admin)
+        .await
+        .unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let flag = running.clone();
+    let writer = session.clone();
+    let commits = tokio::spawn(async move {
+        let mut clock = tokio::time::interval(Duration::from_millis(20));
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut writes = 0;
+        let mut creations = 0;
+        let mut latencies = Vec::new();
+        while flag.load(Ordering::Relaxed) {
+            clock.tick().await;
+            live.revision += 1;
+            let started = std::time::Instant::now();
+            writer.commit(live.clone()).await.unwrap();
+            latencies.push(started.elapsed().as_micros());
+            writes += 1;
+            if writes % 8 == 0 {
+                creations += 1;
+                let record = create(&writer, &format!("churn-{creations}"), creations + 1).await;
+                // A replay and retirement are not another creation.
+                writer.commit(record.clone()).await.unwrap();
+                writer
+                    .commit_releasing(deletion(record), "boot", &[])
+                    .await
+                    .unwrap();
+                writer.compact_pending_retirement(0).await.unwrap();
+            }
+        }
+        latencies.sort_unstable();
+        let p95 = latencies[(latencies.len() * 95).div_ceil(100) - 1];
+        let p50 = latencies[latencies.len() / 2];
+        (writes, creations, p50, p95)
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let start = std::time::Instant::now();
+    let repaired = session.reconcile_business_counters().await;
+    let elapsed_ms = start.elapsed().as_millis();
+    running.store(false, Ordering::Relaxed);
+    let (writes, creations, commit_p50_us, commit_p95_us) = commits.await.unwrap();
+    let stats: String = redis::cmd("INFO")
+        .arg("commandstats")
+        .query_async(&mut admin)
+        .await
+        .unwrap();
+    let scan_stats = stats
+        .lines()
+        .find(|line| line.starts_with("cmdstat_hscan:"))
+        .unwrap();
+    let scans: usize = scan_stats
+        .split("calls=")
+        .nth(1)
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    eprintln!("counter_reconciliation elapsed_ms={elapsed_ms} commits={writes} creations={creations} scans={scans} commit_p50_us={commit_p50_us} commit_p95_us={commit_p95_us} result={repaired:?}");
+    assert!(writes > 0);
+    repaired.unwrap();
+    // A fixed number of passes, not up to 32 rescans of 100k facts.
+    assert!(scans <= 600, "{scan_stats}");
+    let current = session.business_counters().await.unwrap();
+    assert_eq!(current.creations[0], 100001 + creations);
+    let authoritative = session.reconcile_business_counters().await.unwrap();
+    assert_eq!(current, authoritative);
+    assert_eq!(session.compact_pending_retirement(0).await.unwrap().1, 0);
 }

@@ -38,7 +38,8 @@ curl --fail --silent --show-error \
 All responses use ordinary JSON. Query values must be URL encoded. Unknown
 routes return 404. Invalid, blank or duplicate query parameters return 400;
 unknown Environment-query parameters also return 400. A missing node returns
-404. Unavailable state or Redis returns 503, never a successful empty result.
+404. Unavailable authoritative state returns 503. Scheduling writes also return
+503 when Redis is unavailable.
 Timeouts return 504 when a response can still be delivered. Errors have the form
 `{"error":{"code":"...","message":"..."}}`. A lost write response does not
 prove that the scheduling change failed; query the node again.
@@ -111,6 +112,9 @@ wake wait while the original node is administratively paused; removing the pause
 allows the existing pending demand to proceed. Existing Running Environments
 continue serving traffic.
 
+The durable pause also advances the ownership claim fence atomically. A delayed
+claim prepared while the node was open must recheck admission before assigning it.
+
 Pause does not cancel allocations or lifecycle operations already accepted before
 the pause. These may finish afterward. It does not migrate or delete existing
 Environments and does not report drain completion. An autoscaler must inspect
@@ -119,6 +123,17 @@ the node. Local-only recovery data is allowed to be lost when a node is removed;
 subsequent recovery requiring those bytes can fail.
 
 ## Environment query
+
+Ownership queries use the committed in-memory publication snapshot. The last
+committed view can be served during a Redis outage while the scheduler and
+catalog still consider it authoritative. The query returns 503 while either
+requires recovery.
+When querying a specific paused node, the response also includes accepted local
+and central assignments in memory awaiting their first published result.
+An unconfirmed ownership write or conflicting assignment for that node returns
+HTTP 503. Keep the worker and repeat the query. Read `count` from a fresh
+unfiltered node response when checking for zero Sandboxes. Its `revision` tracks
+the committed catalog and does not version memory-only reservations.
 
 | Query parameter | Contract |
 | --- | --- |
@@ -130,7 +145,7 @@ subsequent recovery requiring those bytes can fail.
 
 Filters are applied before pagination. `tenant_id=system` filters the literal
 `system` tenant. Results are sorted by Environment ID. `count` is the total
-number matching all filters in this request's authoritative storage snapshot;
+number matching all filters in this request's committed publication snapshot;
 `instanceInfos` is the requested page. A page beyond the end is empty while
 `count` remains the matching total. `epoch` and `revision` identify the observed
 Coordinator session and control snapshot. Pages are separate observations, not
@@ -161,7 +176,10 @@ Example response (illustrative):
   "node": {
     "node_id": "node-a",
     "scheduling_paused": true,
-    "accepting_allocations": false
+    "accepting_allocations": false,
+    "admission_blockers": ["administrative_pause", "disk_overcommit"],
+    "admission_session_id": "boot-a",
+    "admission_heartbeat_age_millis": 1200
   }
 }
 ```
@@ -173,12 +191,29 @@ includes pending recovery reservations; `status` alone does not determine
 capacity release. The response excludes execution environment variables and
 checkpoint credentials.
 
-With `node_id`, `node` reports the persisted administrative flag and effective
-admission based on the recorded capacity admission, session, live heartbeat and
-reconciliation state. Without a node filter, this field is omitted. Neither
-zero allocatable capacity nor a paused administrative state proves a node is
-empty. The caller decides how to handle remaining records, including Paused
-Environments whose execution resources are released.
+With `node_id`, `node.scheduling_paused` includes both operator and upgrade-task
+pauses. `administrative_pause` identifies an operator pause; `upgrading` can
+come from the persisted task pause or the worker. Both reasons can apply.
+The node reports effective admission using recorded capacity admission, the
+registered session, the live heartbeat, and reconciliation state. For rejecting nodes, `admission_blockers` describes
+the decision. For example, `disk_pressure` and `memory_pressure` come from
+the worker's pressure gate, and `disk_overcommit` is a separate capacity
+check. During reconciliation, the worker reports the reconciliation gate and
+skips sampling other admission gates that require locks. Outside reconciliation,
+a stopping worker reports `stopping` before inspecting upgrade state. When a
+lifecycle gate already blocks admission, the worker includes resource blockers
+only if it can read the ledger immediately. A worker blocker is included only
+when the heartbeat is fresh and matches the registered session and sequence.
+`admission_session_id` and `admission_heartbeat_age_millis` identify that
+heartbeat when available. A refusal without a known cause includes
+`unknown`, for example when an older worker omits its blocker list.
+Releasing an operator or upgrade pause restores admission only with a fresh,
+matching heartbeat that confirms the worker accepts allocations. A worker still
+reporting a blocker stays unavailable until it reports recovery.
+
+Without a node filter, `node` is omitted. Use the Environment ownership
+records to establish whether the node is empty, including Paused Environments
+whose execution resources are released.
 
 ## Validation
 

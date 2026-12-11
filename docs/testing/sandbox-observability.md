@@ -45,13 +45,13 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 
 | 指标 | 类型/单位 | 标签和边界 | 上报位置 |
 | --- | --- | --- | --- |
-| `adx_environment_create_requests_total` | counter/调用 | 原有 source=http、embedded；HTTP 在鉴权前 | API Server |
+| `adx_environment_create_requests_total` | counter/调用 | `source="http"`；HTTP 在鉴权前 | API Server |
 | `adx_environment_create_responses_total` | counter/调用 | 原有 outcome=success、failure、unknown、cancelled；含重试与重放 | API Server create 完成/取消 |
 | `adx_environment_create_in_flight` | gauge/调用 | 原有；只表示活跃调用 | API Server |
 | `adx_environment_create_duration_seconds` | histogram/秒 | 原有混合结果调用耗时 | API Server |
 | `adx_environment_create_success_call_duration_seconds` | histogram/秒 | 新增，成功实际新建调用；无业务 ID 标签 | API Server 完整 create 调用成功时 |
 | `adx_environment_create_errors_total` | counter/调用 | 新增 outcome=failure、unknown、cancelled；stage、reason 有限分类 | API Server 调用结束 |
-| `adx_environment_create_rejections_total` | counter/请求 | 新增 reason 有限分类；不属于 create 调用结果分母 | API Server HTTP/embedded 入口 |
+| `adx_environment_create_rejections_total` | counter/请求 | 新增 reason 有限分类；不属于 create 调用结果分母 | API Server HTTP 入口 |
 | `adx_environment_owned_creation_results_total` | counter/env | 新增 outcome=success、failure、timeout；已持久化的初次结果 | Coordinator 与 env 结果同 Redis CAS |
 | `adx_environment_creating` | gauge/env | 新增 state=queued、starting；中央队列或已分配未裁定 | Coordinator 当前目录 |
 | `adx_environment_create_oldest_wait_seconds` | gauge/秒 | 新增 state=queued、starting；任一起点未知时该状态年龄样本缺失 | Coordinator 当前目录 |
@@ -68,9 +68,15 @@ unknown、失败和取消不进入成功耗时样本；后续确认成功不补�
 | `adx_node_pressure_last_transition_unix_seconds` | gauge/Unix 秒 | 新增 resource=memory、disk；从未观测时为 0 | adxlet 当前板值 |
 | `adx_node_pressure_observed_at_unix_seconds` | gauge/Unix 秒 | 新增；从未成功采样时为 0，该组 gauge 仅在至少启用一种压力采样资源的节点存在 | adxlet 当前板值 |
 | `adx_node_pressure_consecutive_failures` | gauge/轮数 | 新增；连续采样失败轮数，成功采样归零；等级冻结仍可见 | adxlet 当前板值 |
+| `adx_observability_directory_updated_timestamp_seconds` | gauge/Unix 秒 | 最近一次 Environment 观测发布的时间；随已提交 old/new 更新 | Coordinator 分片观测目录 |
+| `adx_environment_create_wait_clock_skew` | gauge/布尔 | state=queued、starting；存在未来时间时为 1，并省略该状态的未知年龄数量和最老等待时间 | Coordinator |
+| `adx_node_environment_resource_sample_available` | gauge/布尔 | runtime_class 固定维度；当前执行全部有 45 秒内样本时为 1 | adxlet |
+| `adx_node_environment_missing_samples` | gauge/env | 当前执行缺失样本数，与 stale_samples 分开 | adxlet |
 | `adx_observability_snapshot_age_seconds` | gauge/秒 | 新增；距成功读取持久化累计数的本地时间 | Coordinator，约每秒刷新 |
 | `adx_observability_history_known` | gauge/布尔 | 新增；是否具有可信统计覆盖起点，尚未确认起点时为 0 | Coordinator |
 | `adx_observability_started_timestamp_seconds` | gauge/Unix 秒 | 新增；可信统计覆盖起点，未知时不导出 | Coordinator |
+
+Grafana 的 Wait Age Validity 面板同时显示未知年龄计数与时钟偏移标志。存在未来创建时间时，计数不可用；使用 `clock_skew=1` 判断原因，不能把缺失样本补成 0。
 
 `pressure.memory_enabled` 和 `pressure.disk_enabled` 默认均为 `true`。
 `resource="memory"` 的 pressure 百分比来自 `/proc/meminfo` 的整节点
@@ -93,6 +99,18 @@ Coordinator 业务累计数与权威状态原子写入 Redis，重连、普通�
 源数据建立前的历史不补计。人工清库或重建 namespace 后计数重新开始；普通 Coordinator epoch
 变化只隔离旧写入。旧 exporter 被新 epoch 隔离后 `/metrics` 返回 503。
 Redis 读取失败时保留旧累计快照并增加 snapshot_age，不能将陈旧值视为恢复。
+普通 `/metrics` 从提交时维护的分片汇总读取状态、创建中、恢复中和未知操作数量，
+队列数量及最早时间也按变更维护；每次抓取不扫描 Environment 或队列全集。
+累计计数在现有对象 CAS 中同时应用固定维度摘要增量，每秒只读摘要。
+对象原始计数及历史 7 列原因解码继续作为权威核对来源；退役归并只搬移事实，不增加累计值。
+pending retirement 使用单独 hash，并随创建/完成原子维护。启动及每 300 秒分批 HSCAN 核对，
+通过 epoch、header 和摘要 revision 比较后安装；并发变化时延后重试，保留旧快照及年龄。
+不支持与写入旧存储格式的 Coordinator 混跑。
+
+adxlet 采样独立于抓取，最多并发 32 个 runtime stats 请求；单次请求由 operation_timeout 限时。
+每实例明细继续导出原样本及年龄；汇总样本缺失、过期或不完整时省略内存用量与限额，
+通过 resource_sample_available、missing_samples 和 stale_samples 表达状态，不能补零。
+尚无 CPU 样本的类别也不导出累计 CPU 零值。
 旧 Header 的覆盖起点缺失或为 0 时，Coordinator 在当前 epoch 完整读取并校验统计后，
 通过 Header CAS 持久化当前时间 T0；仅从 T0 向后声明可信覆盖，不补齐此前历史，也不清空已有计数。
 已有非零起点保持不变。初始化暂时失败沿用统计刷新重试，不将未知历史宣称为已知，也不阻断业务启动。
@@ -109,7 +127,7 @@ adxlet 在准备、启动、readiness、路由及发布阶段更新 `observation
 `adx-create-stage`、`adx-create-reason`。只有已确认发布的终态 Failed 才设置 `adx-create-terminal`。
 普通 Unavailable/DeadlineExceeded 不因为错误码相同就升级为确定创建失败。
 
-运行中断 reason：oom、runtime_exit、probe_failed、execution_missing、node_unreachable、
+运行中断 reason：oom、runtime_exit、runtime_stopped、probe_failed、execution_missing、node_unreachable、
 control_unhealthy、unknown。保留原退出码，不按 137 等单一退出码推断 OOM；用户命令非零退出
 不属于 runtime 退出。runtime_class 只有 runsc、firecracker、runc、other。
 现有 sandboxd adapter 的 OOM 分类依赖 backend 明确的 OOM 消息；没有这份证据时保留一般退出分类。
@@ -134,20 +152,33 @@ resolved_at_unix_millis。无法知道准确发生时间时 occurred_at 为 null
 event_id 按旧执行的 generation/runtime 固定，与 environment_id 一起关联；节点 incident_id
 按 worker/session/跨重启唯一序号固定。原始 failure 可在恢复时清除，中断证据与最近摘要保留。
 
-控制 header 记录统计覆盖起点。累计数保存在同 namespace 的 `:business` hash。
-活动 Environment 的结果、最近摘要及其对象计数在同一个 epoch-fenced Lua 事务内更新，
-普通对象提交只比较该对象版本。Environment 退役和节点失联提交将相关计数原子归并到
-按对象身份散列的 64 个固定 `retired:<bucket>` 字段，并删除已归并的对象计数字段；
-归并只额外比较目标桶的旧值，不改变全局控制 header。所有 u64 加法在 Rust 中检查，
-Lua 仅比较和写入序列化字节。删除回放、同名重建及 Redis/Coordinator 重启均保持累计口径。
-Coordinator 启动时在新 epoch 下归并已有孤立计数字段；崩溃后的重试不会重复归并。
-无法解码的字段或暂未收敛的桶保留原值并告警，不阻塞控制状态恢复；有效字段继续归并。
-损坏计数修复前，统计刷新报告失败并保留旧快照，不将不完整累计数发布为有效统计。
-只有确认新 epoch 已隔离本次会话时才中止启动归并。
-RPC 服务首次读取业务统计失败时以未初始化快照继续启动，后台刷新循环在数据修复后恢复统计；
-控制状态读取和 epoch 隔离错误仍中止启动。
-历史计数有效且归并完成后，指标刷新读取当前对象计数和至多 64 个退役累计桶，读取规模随当前对象数量变化，
-不随历史退役对象总数持续增长，也不扫描全部控制目录。
+控制 header 记录统计覆盖起点。权威对象累计数保存在同 namespace 的 `:business` hash。
+活动 Environment 的结果、最近摘要和对象计数在同一个 epoch-fenced Lua 提交内更新，
+普通提交只比较该对象版本。Environment 退役将计数记录搬到独立 pending 索引，
+后台归并到 64 个固定 `retired:<bucket>` 字段；节点历史也按对象身份归并。
+搬移和重复提交不重复累计。历史 7 列中断原因计数仍按原标签解码。
+
+同次提交维护 39 个固定维度的累计摘要。Lua 使用十进制字符串精确相加，保留完整 u64 范围；
+摘要溢出只令统计不可用，不拒绝独立有效的生命周期提交。后台每秒读取固定摘要更新共享缓存，
+不再读取全部活跃对象的累计数。刷新失败保留旧快照并显示增长的缓存年龄；
+未初始化缓存不可用，不以零代替缺失历史。epoch 隔离仍使旧会话失效。
+
+启动及约每 300 秒核对权威事实。核对先按 COUNT 512 分批复制累计记录；复制期间的业务变化
+在原提交内同步到临时副本，插入、删除和退役归并均保留。复制完成后固定该副本，在锁外解码求和，
+并在安装时加上求和期间同次业务提交记录的固定维度增量。pending 副本在求和期间继续接收搬移，
+与累计摘要一起原子安装。核对不要求整个扫描期间停止提交，不因普通对象更新重扫全集。
+这仍有两次 O(E) 分批遍历及临时 Redis 记录副本的内存成本，临时 pending 索引与待归并记录数成正比。
+计算用记录副本、增量和所有权的日常写入不进入 AOF/复制流，避免每轮核对新增全量日志写入；
+pending 副本保持持久化，保证安装时重命名在恢复和副本上有效。正式对象和摘要的持久化策略不变。
+生命周期提交不增加网络往返，也不等待核对所有权；没有核对时仅增加一次固定元数据查询。
+
+同一 namespace 同时只有一个核对执行；已有摘要仍可读取，摘要不可用时竞争核对的刷新者保留旧缓存。
+临时记录与所有权使用 60 秒租期，只有核对进度续期；
+业务写入沿用剩余期限，避免取消或进程中断后永久占用记录。安装及所有权切换检查 epoch 与核对身份，
+旧核对不能发布数据或清除新核对的所有权。Redis 进程身份改变时废弃未完成的扫描游标，重新核对。
+成功安装后解除正式 pending 索引的临时过期时间。
+服务首次读取业务统计失败时以未初始化快照继续启动；数据修复后后台可恢复统计。
+无法解码的字段保留权威原值，核对失败不会把不完整累计数发布为有效统计。
 `StoredNode.last_incident_id` 用于当前失联周期的事件回放去重，重新确认可路由后清除；
 仅重连但仍在 reconciliation 的心跳不结束该失联周期。
 生命周期提交返回确认的完整 StoredEnvironment，同步内存中的中断和恢复摘要；
@@ -209,10 +240,23 @@ curl --fail 'http://127.0.0.1:19090/observability/environments?operation_unknown
 include_resolved、cursor、limit（默认 100，最大 1000）。operation_unknown 模式仅支持 worker_id
 和分页，用于定位正常操作期间失联的对象。过滤值非法返回 400；目录不可用返回 503。
 
-返回 snapshot_at_unix_millis、coordinator_epoch、coverage、pagination、total_environments、
-total_workers、next_cursor、items。总数在分页前按当前过滤结果去重；items 含 env ID、当前 worker、
-当前状态、最近摘要和操作意图。按 env ID 游标分页是 live_current_snapshot，跨页期间状态可变，
-不承诺历史一致性快照。接口位于私有监控网，包含业务定位信息，部署方限制访问。
+返回 snapshot_at_unix_millis（响应时间）、directory_updated_at_unix_millis（最近发布）、
+coordinator_epoch、coverage、pagination、totals_exact、total_environments、total_workers、
+scanned_candidates、scan_limit、next_cursor、items。items 含 env ID、当前 worker、当前状态、最近摘要和操作意图。
+查询读独立观测视图，复制每页最多 64 个候选后在锁外过滤和构造 JSON，不占 State。
+每次至多复制/检查 1024 个候选，返回至多 limit 条。reason、worker_id、recovery_state、incident_id
+和默认未解决集合有索引，选择最小的候选集合；时间范围和复合过滤在有界候选上检查。
+
+默认集合、include_resolved=true 的全集、operation_unknown 集合，以及不含额外筛选条件的单索引查询，
+总数从索引聚合读取，totals_exact=true。复合条件或时间范围无法直接从单个索引取得总数时，
+totals_exact=false，两个 total 字段为 null；调用方必须保留未知状态。
+全局 worker 去重需要读取索引的 worker 汇总，成本随节点数增长，不扫描 Environment。
+
+pagination=live_sharded_cursor；cursor 是不透明字符串，续页必须保留过滤条件并 URL 编码，
+例如 `curl --get --data-urlencode "cursor=$cursor" --data-urlencode 'limit=100' <endpoint>`。
+空 items 仍可能有 next_cursor，需继续读取；next_cursor=null 才表示本轮完成。
+跨页期间状态可变，不承诺历史一致性快照或全局 env ID 排序。
+接口位于私有监控网，包含业务定位信息，部署方限制访问。
 
 事件累计和当前影响范围必须分开展示：同 env 两次中断是 2 次事件，当前查询最多 1 个 env；
 一个 worker 故障影响 20 个运行 env 是 1 次 worker 事故、20 次执行中断和当前最多 20 个关联 env。

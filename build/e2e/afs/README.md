@@ -17,6 +17,40 @@
   `acceptance/test_ownerfs_meta_storage.py`只测参数构造和拒绝，不启动SSH／FUSE，不能代替真实恢复验收。
 - `scripts/dfs/r1_e2e.py`：DFS R=1 小规模本地 E2E 驱动。
 - `scripts/ownerfs/`：OwnerFs workspace 控制，以及 bind ON 两节点 local-file 恢复验证入口。
+- 现有两节点 AgentOS 部署的卸载重装验收使用 [reinstall.py](scripts/ownerfs/reinstall.py)。
+  先在隔离环境启动旧包，给两个节点准备已解包的旧包与候选包，再运行下列入口。A 运行 Meta 与 Node，B 运行独立 Node。
+
+  ```bash
+  python3 -B build/e2e/afs/scripts/ownerfs/reinstall.py --config /path/to/reinstall.json --output /path/to/new-result
+  ```
+
+  配置中的 `old`、`new` 各含 `commit`（完整源码 SHA）、`package`（两个节点内均可读取的解包根绝对路径）、
+  `manifest_sha256`（从冻结发布制品取得的 `manifest.json` 文件摘要）和 `target`（如 `x86_64-unknown-linux-gnu`）。
+  两个制品都须标记 `with_afs=true` 和 `dirty=false`，且 `target` 相同。两端在停机前核对候选包 AFS ELF 的
+  摘要及架构，架构须与对应运行中的基线 ELF 一致。
+  `storage.home_root` 是 A 的 OwnerFs 原生存储根绝对路径，`storage.home_nfs_source` 是 B 应使用的 A 端 NFS 导出，
+  例如 `172.20.64.10:/home/agentos/.users`。
+  `roles.A`、`roles.B` 是透传参数及标准输入的节点命令前缀，如 `["ssh", "root@afs-a"]`。
+  `lifecycle.down`、`uninstall`、`install` 和 `up` 各是从配置所在目录执行的命令数组，如
+  `["./site-deploy", "uninstall"]`。这些命令须等两端的实际部署步骤完成再返回；安装命令选择候选包。
+  站点命令负责远端操作的完成与超时取消。控制器等待超时后记录状态 `UNKNOWN`，由环境所有者确认状态后再操作。
+  节点需要 Python 3、AgentOS 的 `agentos-afs-node.service`（A 还需 `agentos-afs-meta.service`）、
+  `pgrep`、util-linux 和执行私有挂载的权限。需启用两端 workspace API 与原生 outlet，B 需能挂载 A 的 NFS 导出。
+  A 需要 `exportfs`。AgentOS `uninstall` 保留数据、TLS 与二进制。验收确认进程停止、两端原服务单元文件移除，
+  以及 A 端配置的 Home NFS 导出撤销。
+  可用 `api` 覆盖节点内默认的 `http://127.0.0.1:18889`。
+
+  用例核对运行中的 ELF 和制品摘要，由 A 请求创建工作区。若 Meta 将刚创建的空工作区放到 B，用例按该工作区的
+  epoch 删除。删除前从 B 记录其出口及原生目录，删除后两端确认 API 记录和出口消失，并确认 B 的原生目录消失。
+  清理通过后才换一个测试名重新申请。最多申请 16 次，找到归属 A 的工作区后固定其身份，
+  通过 API 返回的 `access_path` 写入并同步随机文件。
+  重装后，两端节点身份必须保持，A 保留原存储根和工作区目录，两端查询到的 Home 仍是原来的 A。
+  B 在访问前核对出口实际位于 A 的 NFS 导出。两端核对字节、UID/GID 和权限，
+  再验证 B 的新写入对 A 可见。B 在私有挂载命名空间内用同名空目录
+  遮住入口，确认出口确实指向该空目录，捕获旧文件不存在，并在恢复视图后再次读回原文。
+  成功后先核对并移除两个测试文件，再按当前 epoch 删除本次创建的工作区。两端确认 API 记录及 outlet 消失，
+  A 同时确认旧工作区原生路径已移除。失败时 `result.json`
+  保留专属工作区名、首错和已执行阶段，供环境所有者取证与回收。
 - `scripts/check-rdma-cancellation.py`：RDMA 取消路径辅助检查。
 - `nydus_startup/` 包含 [Nydus 启动工具](../../../tools/nydus-startup/README.md)的回归测试。
   在仓库根目录运行 `python3 -m unittest discover -s build/e2e/afs/nydus_startup -v`。
@@ -56,6 +90,8 @@ python3 build/e2e/afs/scripts/ownerfs/bind-two-node-localfile.py --help
 `ownerfs_acceptance.py`（R-OWN2）要求每个角色使用全新的运行目录，重复的
 `--run-id` 不会卸载或覆盖旧现场。挂载就绪以精确挂载点、`afs-ownerfs` source
 和 FUSE 类型核对，不要求挂载根中再有一个 `ownerfs` 子目录。
+调用者必须通过 `--meta-ip`、`--node-a-ip`、`--node-b-ip` 提供非回环集群地址；
+Node ID 由地址派生，三个地址共同组成默认 `cluster_nodes`。
 每个角色的运行目录创建后通过远端 `realpath` 绑定物理路径，目录别名不替代
 精确挂载检查。REST 判定保留完整正文后解析，不能把日志摘要的截断用于归属判断；
 非法 JSON 或错误的 root/Home 身份仍使验收失败，日志 tail 仍保持原上限。
@@ -83,7 +119,7 @@ sudo python3 build/e2e/afs/scripts/ownerfs/bind-two-node-localfile.py \
   --work-root "/var/tmp/adx-dfs-bind-two-node-$(date +%Y%m%dT%H%M%S)"
 ```
 
-前置条件：Linux root 权限、`/dev/fuse` 可用、`openssl`、`findmnt`、`fusermount3` 可执行，`127.0.0.1/2/3` 上 `26400/26401/26500/26501` 端口空闲，`--work-root` 父目录至少 1GiB 可用空间。脚本会在 work root 写入 `identity.json`、`checks.json`、`waits.json`、进程日志和最终 `result.json`。
+前置条件：Linux root 权限、`/dev/fuse` 可用、`openssl`、`findmnt`、`fusermount3`、`ip`、`nsenter`、`iptables` 可执行，`--work-root` 父目录至少 1GiB 可用空间。脚本在 `10.203.0.0/24` 内建立测试网络命名空间，仅对本次临时桥增加 FORWARD 放行并在结束时删除；每个 Meta/Node 使用独立源 IP、证书和 Node ID，REST 仍只监听各自回环地址。业务挂载保留在公共挂载命名空间。脚本会在 work root 写入 `identity.json`、`checks.json`、`waits.json`、进程日志和最终 `result.json`。
 
 ### DFS 一写多读最小入口
 

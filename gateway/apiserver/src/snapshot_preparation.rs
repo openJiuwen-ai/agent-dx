@@ -1,18 +1,48 @@
 //! Native Environment adapter for a fixed Platform preparation identity.
 use crate::environment_service::EnvironmentService;
-use adx_agent_core::prewarm::SeedResult;
 use adx_observability::trace;
 use adx_protocol::control as pb;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tonic::{Code, Status};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SnapshotOwner {
+    Template {
+        name: String,
+        version: String,
+    },
+    Binding {
+        binding_id: String,
+        environment_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SnapshotChange {
+    Acquire { owner: SnapshotOwner },
+    AcquireBinding { owner: SnapshotOwner, revision: u64 },
+    CancelPending { owner: SnapshotOwner, revision: u64 },
+    Release { owner: SnapshotOwner },
+    Retire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SeedResult {
+    Pending,
+    Ready { snapshot_id: String },
+    Failed,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     environment: Value,
-    volume: adx_agent_core::volumes::VolumeSpec,
+    volume: Value,
 }
 
 pub(crate) fn snapshot_admission_stale(status: &Status) -> bool {
@@ -28,9 +58,8 @@ impl EnvironmentService {
         &self,
         caller: &pb::CallerContext,
         id: &str,
-        change: &adx_agent_core::environment::SnapshotChange,
+        change: &SnapshotChange,
     ) -> Result<(), Status> {
-        use adx_agent_core::environment::{SnapshotChange, SnapshotOwner};
         use pb::{snapshot_reference::Owner, update_snapshot_reference_request::Change};
         let reference = |owner: &SnapshotOwner| pb::SnapshotReference {
             owner: Some(match owner {
@@ -133,16 +162,26 @@ impl EnvironmentService {
         let bytes = serde_json::to_vec(&input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
         let registration = format!("adx-agent-{id}-{:x}", Sha256::digest(bytes));
-        let input: Input = serde_json::from_value(input)
+        let mut input: Input = serde_json::from_value(input)
             .map_err(|_| Status::invalid_argument("invalid snapshot preparation input"))?;
         let volume_id = format!("adx-agent-seed-{id}");
-        if input.volume.id != volume_id
-            || input.volume.access_mode != adx_agent_core::volumes::AccessMode::Exclusive
-            || !input.volume.create_if_missing
+        let volume_obj = input
+            .volume
+            .as_object_mut()
+            .ok_or_else(|| Status::invalid_argument("invalid seed Volume definition"))?;
+        if volume_obj.contains_key("tenant_id") {
+            return Err(Status::invalid_argument("invalid seed Volume definition"));
+        }
+        volume_obj.insert("tenant_id".into(), Value::String(caller.tenant_id.clone()));
+        let seed_volume: adx_core::volumes::VolumeSpec = serde_json::from_value(input.volume)
+            .map_err(|_| Status::invalid_argument("invalid seed Volume definition"))?;
+        if seed_volume.id != volume_id
+            || seed_volume.access_mode != adx_core::volumes::AccessMode::Exclusive
+            || !seed_volume.create_if_missing
         {
             return Err(Status::invalid_argument("dedicated seed Volume required"));
         }
-        input.volume.validate().map_err(Status::invalid_argument)?;
+        seed_volume.validate().map_err(adx_protocol::status)?;
         let mounts = input
             .environment
             .get("mounts")
@@ -156,15 +195,11 @@ impl EnvironmentService {
         {
             return Err(Status::invalid_argument("invalid seed launch geometry"));
         }
-        let mut volume = json!(input.volume);
-        volume["tenant_id"] = json!(caller.tenant_id);
-        let seed_volume: adx_core::volumes::VolumeSpec = serde_json::from_value(volume)
-            .map_err(|_| Status::invalid_argument("invalid seed Volume definition"))?;
-        seed_volume.validate().map_err(adx_protocol::status)?;
-        let spec = crate::contract::create_spec_with_environment(
+        let spec = crate::contract::create_spec_with_oversubscription(
             input.environment,
             caller,
             self.clients.config.runtime_profile.as_ref(),
+            self.clients.config.oversubscription.as_ref(),
         )?;
         let mut client =
             pb::snapshot_preparation_service_client::SnapshotPreparationServiceClient::new(

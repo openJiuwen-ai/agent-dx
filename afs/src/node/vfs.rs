@@ -356,8 +356,7 @@ pub trait Backend: Send + Sync {
         self: std::sync::Arc<Self>,
         _ctx: types::RequestContext,
         _handle: types::FileHandle,
-        _offset: u64,
-        _size: usize,
+        _read: types::ReadRequest,
         _deadline: std::time::Instant,
         _lifetime: crate::node::read::admission::ReadLifetime,
     ) -> Result<Option<crate::node::read::admission::ReadReplyFuture>> {
@@ -370,10 +369,10 @@ pub trait Backend: Send + Sync {
         &self,
         ctx: &types::RequestContext,
         handle: types::FileHandle,
-        offset: u64,
-        size: usize,
+        read: types::ReadRequest,
     ) -> Result<prost::bytes::Bytes> {
-        self.read_owned(ctx, handle, offset, size).map(Into::into)
+        self.read_owned(ctx, handle, read.offset, read.size)
+            .map(Into::into)
     }
 
     /// 返回底层确认的实际字节数；不能把部分成功或未知结果报成整笔成功。

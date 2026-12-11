@@ -116,6 +116,70 @@ def test_initial_registry_read_shares_the_wait_deadline(service, asynchronous):
     assert service.waits == [2]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_initial_read_recovers_transient_failure_without_resubmitting_command(service, monkeypatch, asynchronous):
+    attempts = []
+
+    async def sleep(seconds):
+        service.now += seconds
+
+    def invoke(environment, action, args, **kwargs):
+        attempts.append((action, args, kwargs.get("_deadline")))
+        if len(attempts) == 1:
+            raise httpx.ReadTimeout("response head did not arrive")
+        return {"command_id": "cmd-active", "status": "SUCCEEDED", "exit_code": 0, "stdout": "done"}
+
+    service.invoke = invoke
+    monkeypatch.setattr(commands.asyncio, "sleep", sleep)
+    handle = CommandHandle("cmd-active", service, "environment")
+    result = asyncio.run(handle.wait_async(25)) if asynchronous else handle.wait(25)
+
+    assert result.stdout == "done"
+    assert result.status == CommandStatus.SUCCEEDED
+    assert attempts == [
+        ("process.get", {"command_id": "cmd-active"}, 10),
+        ("process.get", {"command_id": "cmd-active"}, 11),
+    ]
+    assert service.waits == []
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("timeout", "consume_budget", "deadlines", "elapsed"), [
+    pytest.param(300, False, [10, 11, 12], 2, id="attempt-limit"),
+    pytest.param(12, True, [10, 12], 12, id="caller-deadline"),
+    pytest.param(0, False, [10], 0, id="zero-wait"),
+])
+def test_initial_read_failure_respects_retry_limits(
+    service, monkeypatch, asynchronous, timeout, consume_budget, deadlines, elapsed,
+):
+    attempts = []
+    failure = httpx.ReadTimeout("response head did not arrive")
+
+    async def sleep(seconds):
+        service.now += seconds
+
+    def invoke(_environment, action, args, **kwargs):
+        assert (action, args) == ("process.get", {"command_id": "cmd-active"})
+        attempts.append(kwargs["_deadline"])
+        if consume_budget:
+            service.now = kwargs["_deadline"]
+        raise failure
+
+    service.invoke = invoke
+    monkeypatch.setattr(commands.asyncio, "sleep", sleep)
+    handle = CommandHandle("cmd-active", service, "environment")
+    with pytest.raises(httpx.ReadTimeout) as error:
+        if asynchronous:
+            asyncio.run(handle.wait_async(timeout))
+        else:
+            handle.wait(timeout)
+
+    assert error.value is failure
+    assert attempts == deadlines
+    assert service.now == elapsed
+    assert service.waits == []
+
+
 def test_registry_read_retries_share_the_wait_deadline(service, monkeypatch):
     requests = []
 

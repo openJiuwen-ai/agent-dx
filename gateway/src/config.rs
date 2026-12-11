@@ -1,13 +1,30 @@
+pub use crate::common::transfer::TransferPolicy;
 use std::env;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::BufReader;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
 pub const INGRESS_ETCD_ENDPOINTS_ENV: &str = "ADX_DATA_PLANE_INGRESS_ETCD_ENDPOINTS";
-pub const DEFAULT_CONTROL_PLANE_ROUTES: &str = "exact:/,exact:/healthz,prefix:/terminal,prefix:/api/instances,prefix:/api/admin/v1/keys,prefix:/api/jobs,prefix:/api/environment,prefix:/functions,prefix:/api-docs,prefix:/admin/v1/functions,prefix:/serverless/v1/functions,prefix:/serverless/v1/stream,prefix:/serverless/v1/componentshealth,prefix:/serverless/v1/posix,prefix:/frontend/v1/instance,prefix:/datasystem/v1,prefix:/serverless/v2,prefix:/app/v1,prefix:/client/v1/lease,prefix:/invocations,prefix:/global-scheduler";
+const CONTROL_PLANE_ADDRESS_ENV: &str = "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS";
+const CONTROL_PLANE_CA_FILE_ENV: &str = "ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_CA_FILE";
+pub const DEFAULT_CONTROL_PLANE_ROUTES: &str = "exact:/,exact:/healthz,prefix:/terminal,prefix:/api/instances,prefix:/api/admin,prefix:/api/jobs,prefix:/api/environment,prefix:/functions,prefix:/api-docs,prefix:/admin/v1/functions,prefix:/serverless/v1/functions,prefix:/serverless/v1/stream,prefix:/serverless/v1/componentshealth,prefix:/serverless/v1/posix,prefix:/frontend/v1/instance,prefix:/datasystem/v1,prefix:/serverless/v2,prefix:/app/v1,prefix:/client/v1/lease,prefix:/invocations,prefix:/global-scheduler";
+
+/// Host-side Ingress/Relay listeners default to loopback; the code-level
+/// default does not enable the public `0.0.0.0:8443` Ingress entry. Built-in
+/// profile templates may set it explicitly for container port publishing.
+/// When `ADX_DATA_PLANE_INGRESS_LISTENERS` is unset, the Ingress still starts
+/// its TLS capability listener on this loopback default and requires
+/// certificate material. Deployments that need cross-node or sandbox-network
+/// reachability must set the corresponding listeners/binds explicitly, and a
+/// `0.0.0.0` fallback must be recorded in the deployment report/`up` output.
+pub const DEFAULT_INGRESS_TLS_BIND: &str = "127.0.0.1:8443";
+pub const DEFAULT_INGRESS_PLAIN_BIND: &str = "127.0.0.1:8080";
+pub const DEFAULT_RELAY_BIND: &str = "127.0.0.1:8443";
 
 /// Strongly typed process configuration for the Ingress.
 ///
@@ -25,6 +42,7 @@ pub struct IngressConfig {
     pub tls_cert: String,
     pub tls_key: String,
     pub frontend_address: String,
+    pub control_plane_ca_file: Option<PathBuf>,
     pub reverse_proxy: crate::ingress::ReverseProxyConfig,
     pub proxy_routes: Vec<crate::ingress::ProxyRoute>,
     pub control_plane_routes: Vec<crate::ingress::StaticRoute>,
@@ -50,6 +68,11 @@ pub struct IngressConfig {
     pub backend_http_idle_timeout: Duration,
     pub backend_http_acquire_timeout: Duration,
     pub drain_timeout: Duration,
+    pub transfer_observation: TransferPolicy,
+    /// Controls how existing long-lived frontend connections behave when
+    /// the Ingress starts draining: WebSocket/command-watch/CONNECT
+    /// tunnels and built-in SSH terminals. See [`WsDrainMode`].
+    pub ws_drain_mode: WsDrainMode,
     pub allowed_client_networks: Vec<ipnet::IpNet>,
     pub allow_any_client: bool,
     pub command_watch_max_subscriptions: usize,
@@ -93,6 +116,7 @@ pub struct RelayConfig {
     pub activity_interval: Duration,
     pub gateway_epoch: String,
     pub drain_timeout: Duration,
+    pub transfer_observation: TransferPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,9 +137,42 @@ impl std::str::FromStr for IngressNodeSecurityMode {
     }
 }
 
+/// How the Ingress treats already-open long-lived frontend connections —
+/// WebSocket/command-watch/CONNECT tunnels and built-in SSH terminals —
+/// once it enters the draining state. The default lets them finish within
+/// the drain budget (an established SSH terminal keeps relaying until the
+/// budget expires, then receives a protocol-level disconnect);
+/// `CloseImmediate` cancels outstanding backend streams so they close at
+/// drain start. Client recovery varies by connection class: the resumable
+/// tunnel and command-watch reconnect and resume on their own, while PTY
+/// and SSH terminals are stateful sessions that end at the cut — pick the
+/// mode against that matrix. Business-level reconnect/recovery semantics
+/// (D2/D3) are out of scope for this knob and remain caller-side
+/// responsibilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WsDrainMode {
+    #[default]
+    ContinueUntilDeadline,
+    CloseImmediate,
+}
+
+impl std::str::FromStr for WsDrainMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "continue" | "continue_until_deadline" => Ok(Self::ContinueUntilDeadline),
+            "close" | "close_immediate" => Ok(Self::CloseImmediate),
+            _ => Err(format!(
+                "expected continue_until_deadline or close_immediate, got {value}"
+            )),
+        }
+    }
+}
+
 impl RelayConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let bind = parse_env("ADX_DATA_PLANE_RELAY_BIND", "0.0.0.0:8443")?;
+        let bind = parse_env("ADX_DATA_PLANE_RELAY_BIND", DEFAULT_RELAY_BIND)?;
         let advertise_address =
             env::var("ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS").unwrap_or_default();
         let health_bind = parse_env("ADX_DATA_PLANE_RELAY_HEALTH_BIND", "127.0.0.1:18443")?;
@@ -161,6 +218,7 @@ impl RelayConfig {
         let drain_timeout =
             Duration::from_secs(parse_env("ADX_DATA_PLANE_RELAY_DRAIN_TIMEOUT_SEC", "30")?);
         Ok(Self {
+            transfer_observation: transfer_policy()?,
             bind,
             advertise_address,
             health_bind,
@@ -191,8 +249,11 @@ impl RelayConfig {
 impl IngressConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         let etcd_endpoints = Vec::new();
-        let tls_bind = parse_env("ADX_DATA_PLANE_INGRESS_TLS_BIND", "0.0.0.0:8443")?;
-        let plain_bind = parse_env("ADX_DATA_PLANE_INGRESS_PLAIN_BIND", "0.0.0.0:8080")?;
+        let tls_bind = parse_env("ADX_DATA_PLANE_INGRESS_TLS_BIND", DEFAULT_INGRESS_TLS_BIND)?;
+        let plain_bind = parse_env(
+            "ADX_DATA_PLANE_INGRESS_PLAIN_BIND",
+            DEFAULT_INGRESS_PLAIN_BIND,
+        )?;
         let health_bind = parse_env("ADX_DATA_PLANE_INGRESS_HEALTH_BIND", "127.0.0.1:18080")?;
         let tls_cert = env::var("ADX_DATA_PLANE_INGRESS_TLS_CERT").unwrap_or_default();
         let tls_key = env::var("ADX_DATA_PLANE_INGRESS_TLS_KEY").unwrap_or_default();
@@ -223,13 +284,19 @@ impl IngressConfig {
                 "Ingress TLS listener requires a certificate and key".into(),
             ));
         }
-        let frontend_address = env::var("ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS")
-            .unwrap_or_else(|_| "127.0.0.1:8888".into());
-        if frontend_address.trim().is_empty() {
-            return Err(ConfigError::Invalid(
-                "Ingress upstream address is required".into(),
-            ));
-        }
+        let frontend_address = match env::var(CONTROL_PLANE_ADDRESS_ENV) {
+            Ok(value) => value,
+            Err(env::VarError::NotPresent) => "127.0.0.1:8888".into(),
+            Err(error) => {
+                return Err(ConfigError::Invalid(format!(
+                    "{CONTROL_PLANE_ADDRESS_ENV}: {error}"
+                )))
+            }
+        };
+        let (frontend_address, control_plane_ca_file) = parse_control_plane_upstream(
+            &frontend_address,
+            env::var_os(CONTROL_PLANE_CA_FILE_ENV),
+        )?;
         let control_plane_routes = crate::ingress::parse_static_routes(
             &env::var("ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ROUTES")
                 .unwrap_or_else(|_| DEFAULT_CONTROL_PLANE_ROUTES.into()),
@@ -372,7 +439,11 @@ impl IngressConfig {
             ));
         }
         let drain_timeout =
-            Duration::from_secs(parse_env("ADX_DATA_PLANE_INGRESS_DRAIN_TIMEOUT_SEC", "30")?);
+            Duration::from_secs(parse_env("ADX_DATA_PLANE_INGRESS_DRAIN_TIMEOUT_SEC", "15")?);
+        let ws_drain_mode = env::var("ADX_DATA_PLANE_INGRESS_WS_DRAIN_MODE")
+            .unwrap_or_default()
+            .parse()
+            .map_err(|error: String| ConfigError::Invalid(error))?;
         let allowed_client_networks =
             parse_cidrs("ADX_DATA_PLANE_INGRESS_ALLOWED_CLIENT_CIDRS", false)?;
         let allow_any_client = parse_bool_env("ADX_DATA_PLANE_INGRESS_ALLOW_ANY_CLIENT", false)?;
@@ -415,6 +486,7 @@ impl IngressConfig {
             ));
         }
         Ok(Self {
+            transfer_observation: transfer_policy()?,
             etcd_endpoints,
             listeners,
             tls_bind,
@@ -423,6 +495,7 @@ impl IngressConfig {
             tls_cert,
             tls_key,
             frontend_address,
+            control_plane_ca_file,
             reverse_proxy,
             proxy_routes,
             control_plane_routes,
@@ -447,6 +520,7 @@ impl IngressConfig {
             backend_http_idle_timeout,
             backend_http_acquire_timeout,
             drain_timeout,
+            ws_drain_mode,
             allowed_client_networks,
             allow_any_client,
             command_watch_max_subscriptions,
@@ -515,7 +589,10 @@ impl IngressConfig {
                     .add(certificate)
                     .map_err(|error| ConfigError::Invalid(format!("add node TLS CA: {error}")))?;
             }
-            let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+            let builder = rustls::ClientConfig::builder_with_protocol_versions(
+                adx_transport::tls::tls_protocol_versions(),
+            )
+            .with_root_certificates(roots);
             let mut cert_reader =
                 BufReader::new(File::open(&self.node_tls_client_cert).map_err(|error| {
                     ConfigError::Invalid(format!("open Relay TLS client certificate: {error}"))
@@ -548,8 +625,13 @@ impl IngressConfig {
             connections_per_node: self.connections_per_node,
             max_connections_per_node: self.max_connections_per_node,
             tls_config,
+            // `auto` derives the SNI from each target node address so a fleet
+            // addressed by node IP validates per-node IP SANs.
             tls_server_name: (self.node_security_mode == IngressNodeSecurityMode::Mtls)
-                .then(|| self.node_tls_server_name.clone()),
+                .then(|| self.node_tls_server_name.clone())
+                .filter(|name| {
+                    !name.trim().is_empty() && !adx_transport::tls::is_auto_server_name(name)
+                }),
             ..Default::default()
         })
     }
@@ -696,9 +778,103 @@ fn fd_based_stream_budget() -> Result<usize, ConfigError> {
     Ok(budget)
 }
 
+fn transfer_policy() -> Result<TransferPolicy, ConfigError> {
+    let seconds: u64 = parse_env("ADX_DATA_PLANE_SLOW_TRANSFER_SECONDS", "10")?;
+    if !(1..=86400).contains(&seconds) {
+        return Err(ConfigError::Invalid(
+            "ADX_DATA_PLANE_SLOW_TRANSFER_SECONDS must be 1 through 86400".into(),
+        ));
+    }
+    Ok(TransferPolicy {
+        slow_after: Duration::from_secs(seconds),
+        min_bytes_per_second: parse_env(
+            "ADX_DATA_PLANE_SLOW_TRANSFER_MIN_BYTES_PER_SECOND",
+            "65536",
+        )?,
+        logs_per_minute: parse_env("ADX_DATA_PLANE_SLOW_TRANSFER_LOGS_PER_MINUTE", "60")?,
+    })
+}
+
+fn parse_control_plane_upstream(
+    address: &str,
+    ca_file: Option<OsString>,
+) -> Result<(String, Option<PathBuf>), ConfigError> {
+    let address = address.trim();
+    let ca_file = ca_file.filter(|path| !path.is_empty()).map(PathBuf::from);
+    crate::ingress::reverse_proxy::validate_control_plane_origin(address, ca_file.as_deref())
+        .map_err(|error| {
+            ConfigError::Invalid(format!(
+                "{CONTROL_PLANE_ADDRESS_ENV} / {CONTROL_PLANE_CA_FILE_ENV}: {error}"
+            ))
+        })?;
+    Ok((address.to_owned(), ca_file))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_plane_address_trims_only_surrounding_whitespace() {
+        let ca = PathBuf::from("/secrets/ca.pem");
+        assert_eq!(
+            parse_control_plane_upstream(
+                " \thttps://apiserver:8888 \n",
+                Some(ca.clone().into_os_string())
+            ),
+            Ok(("https://apiserver:8888".into(), Some(ca)))
+        );
+        assert_eq!(
+            parse_control_plane_upstream(" 127.0.0.1:8888 ", None),
+            Ok(("127.0.0.1:8888".into(), None))
+        );
+        for address in [" \t ", "127.0. 0.1:8888"] {
+            assert!(parse_control_plane_upstream(address, None).is_err());
+        }
+    }
+
+    #[test]
+    fn control_plane_ca_file_treats_empty_as_unset() {
+        for value in [None, Some(std::ffi::OsString::new())] {
+            assert_eq!(
+                parse_control_plane_upstream("127.0.0.1:8888", value.clone()),
+                Ok(("127.0.0.1:8888".into(), None))
+            );
+            let error = parse_control_plane_upstream("https://apiserver:8888", value).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("HTTPS control plane upstream requires a CA file"));
+        }
+        let ca = PathBuf::from("/secrets/ca.pem");
+        assert_eq!(
+            parse_control_plane_upstream(
+                "https://apiserver:8888",
+                Some(ca.clone().into_os_string())
+            ),
+            Ok(("https://apiserver:8888".into(), Some(ca.clone())))
+        );
+        assert!(parse_control_plane_upstream("127.0.0.1:8888", Some(ca.into_os_string())).is_err());
+    }
+
+    #[test]
+    fn control_plane_address_rejects_invalid_explicit_ports() {
+        let ca = PathBuf::from("/secrets/ca.pem").into_os_string();
+        for host in ["apiserver", "[::1]"] {
+            for port in ["", "abc", "99999", "0", "+443"] {
+                let address = format!("https://{host}:{port}");
+                let error = parse_control_plane_upstream(&address, Some(ca.clone())).unwrap_err();
+                assert!(
+                    error.to_string().contains("invalid port"),
+                    "{address}: {error}"
+                );
+            }
+            for suffix in ["", ":8888", ":65535"] {
+                let address = format!("https://{host}{suffix}");
+                assert!(parse_control_plane_upstream(&address, Some(ca.clone())).is_ok());
+            }
+        }
+        assert!(parse_control_plane_upstream("127.0.0.1:99999", None).is_err());
+    }
 
     #[test]
     fn explicit_http_listener_limits_methods_and_route_boundaries() {
@@ -737,6 +913,24 @@ mod tests {
     }
 
     #[test]
+    fn ws_drain_mode_parses_known_values_and_defaults_to_continue() {
+        assert_eq!(WsDrainMode::default(), WsDrainMode::ContinueUntilDeadline);
+        for (input, expected) in [
+            ("", WsDrainMode::ContinueUntilDeadline),
+            ("continue", WsDrainMode::ContinueUntilDeadline),
+            (
+                "continue_until_deadline",
+                WsDrainMode::ContinueUntilDeadline,
+            ),
+            ("CLOSE", WsDrainMode::CloseImmediate),
+            ("close_immediate", WsDrainMode::CloseImmediate),
+        ] {
+            assert_eq!(input.parse::<WsDrainMode>().unwrap(), expected, "{input:?}");
+        }
+        assert!("close_immediately".parse::<WsDrainMode>().is_err());
+    }
+
+    #[test]
     fn parses_and_normalizes_etcd_endpoints() {
         let endpoints =
             IngressConfig::parse_etcd_endpoints(" http://etcd-1:2379, ,https://etcd-2:2379 ")
@@ -749,6 +943,24 @@ mod tests {
         assert_eq!(
             IngressConfig::parse_etcd_endpoints(" , ").unwrap_err(),
             ConfigError::EmptyEtcdEndpoints
+        );
+    }
+
+    #[test]
+    fn listener_defaults_are_loopback() {
+        // Host-side TLS/plain/Relay listeners must not default to a wildcard;
+        // cross-node reachability is an explicit deployment choice.
+        assert_eq!(
+            DEFAULT_INGRESS_TLS_BIND.parse::<SocketAddr>().unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 8443))
+        );
+        assert_eq!(
+            DEFAULT_INGRESS_PLAIN_BIND.parse::<SocketAddr>().unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 8080))
+        );
+        assert_eq!(
+            DEFAULT_RELAY_BIND.parse::<SocketAddr>().unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 8443))
         );
     }
 

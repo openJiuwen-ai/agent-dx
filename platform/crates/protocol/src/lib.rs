@@ -1,8 +1,10 @@
 //! Generated transport contracts and validated conversions, without services.
 mod admission;
 mod checkpoint_cleanup;
+pub mod directory;
 mod envd;
 mod environment_control;
+pub mod inspection;
 pub use admission::{scheduling_deadline, scheduling_failure};
 mod runtime_profile;
 mod snapshots;
@@ -32,9 +34,39 @@ impl From<adx_core::Resources> for control::Resources {
     }
 }
 
+impl From<adx_core::oversubscription::Oversubscription> for control::ResourceOversubscription {
+    fn from(value: adx_core::oversubscription::Oversubscription) -> Self {
+        Self {
+            cpu: value.cpu,
+            memory: value.memory,
+            disk: value.disk,
+        }
+    }
+}
+
+impl TryFrom<control::ResourceOversubscription> for adx_core::oversubscription::Oversubscription {
+    type Error = Error;
+    fn try_from(value: control::ResourceOversubscription) -> Result<Self> {
+        let policy = Self {
+            cpu: value.cpu,
+            memory: value.memory,
+            disk: value.disk,
+        };
+        policy
+            .validate()
+            .map_err(|message| Error::Invalid(message.into()))?;
+        Ok(policy)
+    }
+}
+
 impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
     type Error = Error;
     fn try_from(value: control::EnvironmentSpec) -> Result<Self> {
+        if value.snapshot_oversubscription.is_some() {
+            return Err(Error::Invalid(
+                "snapshot resources must be normalized before admission".into(),
+            ));
+        }
         let resources = value
             .resources
             .ok_or_else(|| Error::Invalid("resources are required".into()))?;
@@ -79,6 +111,7 @@ impl TryFrom<control::EnvironmentSpec> for adx_core::EnvironmentSpec {
 impl From<adx_core::EnvironmentSpec> for control::EnvironmentSpec {
     fn from(value: adx_core::EnvironmentSpec) -> Self {
         Self {
+            snapshot_oversubscription: None,
             run_policy: value.run_policy.map(Into::into),
             envd: value.envd.map(Into::into),
             compatibility: value.compatibility.map(Into::into),
@@ -376,6 +409,7 @@ impl TryFrom<adx_core::EnvironmentRecord> for control::EnvironmentRecord {
         Ok(Self {
             // Filled from Coordinator-owned creation metadata on public reads/CREATE.
             creation_request_id: String::new(),
+            creation_generation: 0,
             spec: Some(v.spec.into()),
             assignment: Some(v.assignment.try_into()?),
             state: state as i32,
@@ -396,6 +430,33 @@ impl TryFrom<adx_core::EnvironmentRecord> for control::EnvironmentRecord {
         })
     }
 }
+/// Trailer metadata marking a rejection as "not accepted": the request was
+/// refused before any effect, so the same request may be retried, against
+/// another replica or the next primary, with the same identity. Callers must
+/// distinguish this from an ordinary `Unavailable`, which may follow an
+/// applied write (outcome unknown).
+pub const NOT_ACCEPTED_METADATA: &str = "adx-not-accepted";
+
+/// A structured "handover or drain in progress; not accepted" rejection.
+/// Used by a coordinator draining for handover and by replicas rejecting
+/// work while shutting down.
+pub fn not_accepted(message: impl Into<String>) -> tonic::Status {
+    let mut status = tonic::Status::unavailable(message);
+    status.metadata_mut().insert(
+        NOT_ACCEPTED_METADATA,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+/// Whether a status is a structured "not accepted" rejection.
+pub fn not_accepted_status(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(NOT_ACCEPTED_METADATA)
+        .is_some_and(|value| value.as_bytes() == b"true")
+}
+
 pub fn status(error: adx_core::Error) -> tonic::Status {
     match error {
         Error::UnsupportedCapability(capability) => {
@@ -444,6 +505,7 @@ pub fn status(error: adx_core::Error) -> tonic::Status {
                 message: message.clone(),
                 exit_code: None,
                 probe_failure: None,
+                quota: None,
             };
             match serde_json::to_vec(&failure) {
                 Ok(details) => tonic::Status::with_details(
@@ -532,6 +594,17 @@ pub fn deadline_failure(status: &tonic::Status) -> Option<adx_core::RuntimeFailu
     serde_json::from_slice::<adx_core::RuntimeFailure>(status.details())
         .ok()
         .filter(|failure| failure.reason == adx_core::RuntimeFailureReason::DeadlineExceeded)
+}
+
+/// A recovery attempt against a quota-terminated Failed record: a terminal
+/// rejection the caller must not retry or rebuild under a new identity.
+pub fn quota_recovery_blocked(status: &tonic::Status) -> Option<adx_core::RuntimeFailure> {
+    if status.code() != tonic::Code::FailedPrecondition {
+        return None;
+    }
+    serde_json::from_slice::<adx_core::RuntimeFailure>(status.details())
+        .ok()
+        .filter(|failure| failure.reason == adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded)
 }
 
 impl From<adx_core::RestorePoint> for control::RestorePoint {
@@ -745,9 +818,11 @@ impl TryFrom<control::RuntimeFailure> for adx_core::RuntimeFailure {
         let reason = match Wire::try_from(value.reason) {
             Ok(Wire::OomKilled) => Reason::OomKilled,
             Ok(Wire::Exited) => Reason::Exited,
+            Ok(Wire::RuntimeStopped) => Reason::RuntimeStopped,
             Ok(Wire::Missing) => Reason::Missing,
             Ok(Wire::ProbeFailed) => Reason::ProbeFailed,
             Ok(Wire::DeadlineExceeded) => Reason::DeadlineExceeded,
+            Ok(Wire::WorkspaceQuotaExceeded) => Reason::WorkspaceQuotaExceeded,
             _ => return Err(Error::Invalid("invalid runtime failure reason".into())),
         };
         let probe_failure = value.probe_failure.map(TryInto::try_into).transpose()?;
@@ -756,11 +831,18 @@ impl TryFrom<control::RuntimeFailure> for adx_core::RuntimeFailure {
                 "runtime probe failure metadata does not match reason".into(),
             ));
         }
+        let quota = value.quota.map(TryInto::try_into).transpose()?;
+        if (reason == Reason::WorkspaceQuotaExceeded) != quota.is_some() {
+            return Err(Error::Invalid(
+                "workspace quota metadata does not match reason".into(),
+            ));
+        }
         Ok(Self {
             reason,
             exit_code: value.exit_code,
             message: value.message,
             probe_failure,
+            quota,
         })
     }
 }
@@ -771,19 +853,67 @@ impl From<adx_core::RuntimeFailure> for control::RuntimeFailure {
         let reason = match value.reason {
             Reason::OomKilled => Wire::OomKilled,
             Reason::Exited => Wire::Exited,
+            Reason::RuntimeStopped => Wire::RuntimeStopped,
             Reason::Missing => Wire::Missing,
             Reason::ProbeFailed => Wire::ProbeFailed,
             Reason::DeadlineExceeded => Wire::DeadlineExceeded,
+            Reason::WorkspaceQuotaExceeded => Wire::WorkspaceQuotaExceeded,
         };
         Self {
             reason: reason as i32,
             exit_code: value.exit_code,
             message: value.message,
             probe_failure: value.probe_failure.map(Into::into),
+            quota: value.quota.map(Into::into),
         }
     }
 }
 
+impl TryFrom<control::WorkspaceQuota> for adx_core::WorkspaceQuota {
+    type Error = Error;
+    fn try_from(value: control::WorkspaceQuota) -> Result<Self> {
+        Ok(Self {
+            host_path: value.host_path,
+            quota_bytes: value.quota_bytes,
+            usage_bytes: value.usage_bytes,
+            sampled_at_unix_millis: value.sampled_at_unix_millis,
+        })
+    }
+}
+impl From<adx_core::WorkspaceQuota> for control::WorkspaceQuota {
+    fn from(value: adx_core::WorkspaceQuota) -> Self {
+        Self {
+            host_path: value.host_path,
+            quota_bytes: value.quota_bytes,
+            usage_bytes: value.usage_bytes,
+            sampled_at_unix_millis: value.sampled_at_unix_millis,
+        }
+    }
+}
+
+impl TryFrom<control::Termination> for adx_core::RuntimeFailure {
+    type Error = Error;
+    fn try_from(value: control::Termination) -> Result<Self> {
+        use control::termination::TerminationReason as Wire;
+        let quota = match Wire::try_from(value.reason) {
+            Ok(Wire::WorkspaceQuotaExceeded) => {
+                let evidence = value
+                    .quota
+                    .ok_or_else(|| Error::Invalid("termination requires quota evidence".into()))?;
+                let quota: adx_core::WorkspaceQuota = evidence.try_into()?;
+                Some(quota)
+            }
+            _ => return Err(Error::Invalid("unknown termination reason".into())),
+        };
+        Ok(Self {
+            reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+            exit_code: None,
+            probe_failure: None,
+            quota,
+            message: value.message,
+        })
+    }
+}
 impl TryFrom<Box<control::RuntimeFailure>> for adx_core::RuntimeFailure {
     type Error = Error;
     fn try_from(value: Box<control::RuntimeFailure>) -> Result<Self> {

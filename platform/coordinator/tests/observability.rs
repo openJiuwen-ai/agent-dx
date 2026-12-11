@@ -75,7 +75,10 @@ async fn coordinator(store: &RedisStore) -> CoordinatorRpc {
         adx_protocol::auth::Peers::new(
             std::iter::empty::<(Vec<u8>, adx_protocol::auth::Principal)>(),
         ),
-        tonic::transport::ClientTlsConfig::new(),
+        adx_transport::rpc::RpcClient::tls(
+            tonic::transport::ClientTlsConfig::new(),
+            adx_protocol::auth::Principal::Node("node".into()),
+        ),
         Duration::from_secs(2),
     )
     .await
@@ -168,7 +171,17 @@ async fn private_metrics_and_latest_impact_are_collected_by_prometheus() {
     let rpc = coordinator(&store).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(adx_coordinator::metrics::serve(listener, rpc.clone()));
+    let lease = adx_coordinator::lease::CoordinatorLease::new(
+        &redis.url,
+        "observability-test",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    let server = tokio::spawn(adx_coordinator::metrics::serve(
+        listener,
+        rpc.clone(),
+        lease,
+    ));
     let mut collector = prometheus::Collector::start("coordinator", address).await;
     collector
         .wait_value(

@@ -3,7 +3,7 @@ use crate::storage::Session;
 use adx_core::{Error, Result};
 use adx_protocol::{
     auth::{Peers, Principal},
-    control as pb, status,
+    control as pb, not_accepted, status,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -80,10 +80,7 @@ impl CredentialMetadata {
 }
 impl Credential {
     pub fn validate(&self) -> Result<()> {
-        if self.tenant_id.trim().is_empty()
-            || self.tenant_id.len() > 256
-            || self.tenant_id.chars().any(char::is_control)
-        {
+        if !adx_core::is_valid_tenant_id(&self.tenant_id) {
             return Err(Error::Invalid("credential tenant required".into()));
         }
         if let Some(metadata) = &self.metadata {
@@ -115,10 +112,41 @@ fn new_api_key() -> String {
 pub struct AuthRpc {
     session: Session,
     peers: Peers,
+    draining: tokio::sync::watch::Receiver<bool>,
 }
 impl AuthRpc {
     pub fn new(session: Session, peers: Peers) -> Self {
-        Self { session, peers }
+        Self {
+            session,
+            peers,
+            draining: tokio::sync::watch::channel(false).1,
+        }
+    }
+    /// Construct with the handover draining flag shared with the RPC
+    /// admission gate (see `CoordinatorRpc::begin_drain` and
+    /// `CoordinatorRpc::draining_receiver`).
+    pub fn with_draining(
+        session: Session,
+        peers: Peers,
+        draining: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Self {
+            session,
+            peers,
+            draining,
+        }
+    }
+    /// Handover admission gate for credential writes; same contract as
+    /// `CoordinatorRpc::admission`.
+    #[allow(clippy::result_large_err)] // Preserve tonic Status at the RPC admission boundary.
+    fn admission(&self) -> std::result::Result<(), Status> {
+        if *self.draining.borrow() {
+            Err(not_accepted(
+                "Coordinator handover in progress; operation not accepted",
+            ))
+        } else {
+            Ok(())
+        }
     }
 }
 #[tonic::async_trait]
@@ -127,10 +155,12 @@ impl pb::auth_service_server::AuthService for AuthRpc {
         &self,
         request: Request<pb::VerifyApiKeyRequest>,
     ) -> std::result::Result<Response<pb::VerifyApiKeyResponse>, Status> {
-        if !matches!(
-            self.peers.authenticate(&request)?,
-            Principal::ApiServer | Principal::Ingress
-        ) {
+        // Node-level peers intentionally represent the whole node; per the
+        // design there is no per-component authorization matrix, so a
+        // trusted node certificate may use the API Server/Ingress endpoints.
+        let principal = self.peers.authenticate(&request)?;
+        if !(principal.satisfies(&Principal::ApiServer) || principal.satisfies(&Principal::Ingress))
+        {
             return Err(Status::permission_denied(
                 "trusted ingress identity required",
             ));
@@ -165,7 +195,11 @@ impl AuthRpc {
         request: &Request<T>,
         caller: Option<&pb::CallerContext>,
     ) -> std::result::Result<(), Status> {
-        if self.peers.authenticate(request)? != Principal::ApiServer {
+        if !self
+            .peers
+            .authenticate(request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("Frontend identity required"));
         }
         if !caller.is_some_and(|c| c.administrator && !c.tenant_id.trim().is_empty()) {
@@ -181,6 +215,7 @@ impl pb::credential_service_server::CredentialService for AuthRpc {
         request: Request<pb::CreateTenantKeyRequest>,
     ) -> std::result::Result<Response<pb::CreateTenantKeyResponse>, Status> {
         self.admin(&request, request.get_ref().caller.as_ref())?;
+        self.admission()?;
         let r = request.into_inner();
         let api_key = new_api_key();
         let metadata = r
@@ -274,6 +309,7 @@ impl pb::credential_service_server::CredentialService for AuthRpc {
         request: Request<pb::RevokeTenantKeyRequest>,
     ) -> std::result::Result<Response<pb::RevokeTenantKeyResponse>, Status> {
         self.admin(&request, request.get_ref().caller.as_ref())?;
+        self.admission()?;
         let r = request.into_inner();
         if ((!r.id.is_empty()) as u8 + (!r.public_id.is_empty()) as u8) != 1 {
             return Err(Status::invalid_argument(
@@ -348,5 +384,39 @@ mod tests {
         assert!(metadata("adx_").validate().is_ok());
         assert!(metadata("e2b_").validate().is_ok());
         assert!(metadata("custom_").validate().is_err());
+    }
+
+    #[test]
+    fn credential_validate_matches_shared_tenant_id_contract() {
+        let cred = |tenant: &str| super::Credential {
+            tenant_id: tenant.into(),
+            administrator: false,
+            expires_at_unix_seconds: 0,
+            metadata: None,
+        };
+        let max_len = "a".repeat(adx_core::MAX_TENANT_ID_BYTES);
+        for valid in ["org:team", "team@example.com", max_len.as_str()] {
+            assert!(
+                cred(valid).validate().is_ok(),
+                "expected valid tenant {valid}"
+            );
+        }
+        let over_len = "a".repeat(adx_core::MAX_TENANT_ID_BYTES + 1);
+        for invalid in [
+            "",
+            " team",
+            "team ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "team\nid",
+            over_len.as_str(),
+        ] {
+            assert!(
+                cred(invalid).validate().is_err(),
+                "expected invalid tenant {invalid:?}"
+            );
+        }
     }
 }

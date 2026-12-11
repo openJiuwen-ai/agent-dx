@@ -7,14 +7,22 @@ extern crate self as adx_coordinator;
 pub use adx_core::snapshots;
 pub mod auth;
 pub mod autoscaling;
+#[cfg(test)]
+mod central_round_tests;
+mod host_path_policy;
 mod journal;
+pub mod lease;
+pub mod memory;
 pub mod metrics;
+mod published_metrics;
 mod queue;
+pub mod readiness;
 #[cfg(test)]
 mod recovery_tests;
 pub mod routes;
 pub mod rpc;
 mod shard;
+pub mod standby;
 pub mod storage;
 
 use adx_core::{Assignment, EnvironmentSpec, Error, Result};
@@ -55,6 +63,37 @@ pub struct RoundOutcome {
     /// Earlier successful reservations remain valid if a later plugin fails.
     pub error: Option<Error>,
 }
+/// Pinned placement/Worker metadata with independently observed resource
+/// ledgers. This diagnostic never proves that a request was not assigned;
+/// only cancel_pending under the caller's State guard supplies that proof.
+pub(crate) struct SchedulingFailureView {
+    snapshot: Arc<Snapshot>,
+    shards: Vec<shard::ShardFailureView>,
+    placement: Option<VolumePlacement>,
+}
+
+impl SchedulingFailureView {
+    pub(crate) fn diagnose(
+        &self,
+        spec: &EnvironmentSpec,
+    ) -> Result<adx_core::scheduling::SchedulingFailure> {
+        spec.validate()?;
+        let mut failure = adx_core::scheduling::SchedulingFailure {
+            snapshot_revision: self.snapshot.revision,
+            requested: spec.resources,
+            compatible_resources: Some(Default::default()),
+            ..Default::default()
+        };
+        for shard in &self.shards {
+            shard.diagnose(spec, &self.snapshot, &mut failure, self.placement.as_ref())?;
+        }
+        if failure.node_count == 0 {
+            failure.rejections.insert("no_workers".into(), 1);
+        }
+        Ok(failure)
+    }
+}
+
 pub struct Coordinator {
     shards: Vec<ShardScheduler>,
     node_shards: BTreeMap<String, usize>,
@@ -92,6 +131,68 @@ pub struct PendingRequest {
     pub enqueue_time_millis: u64,
 }
 
+/// Shared publication handles, updated by scheduler mutations rather than a
+/// scrape or periodic State snapshot. Individual entities are observed at
+/// different instants; this is not a globally atomic scheduling snapshot.
+pub(crate) struct PublishedSchedulerMetrics {
+    shards: Vec<Arc<shard::PublishedShardMetrics>>,
+}
+
+impl PublishedSchedulerMetrics {
+    pub(crate) fn snapshot(&self) -> SchedulerMetrics {
+        SchedulerMetrics {
+            shards: self.shards.iter().map(|shard| shard.snapshot()).collect(),
+        }
+    }
+
+    pub(crate) fn pending_summary(&self) -> (usize, Option<u64>, Option<u64>, usize) {
+        self.shards
+            .iter()
+            .map(|s| s.pending_summary())
+            .fold((0, None, None, 0), |a, b| {
+                (
+                    a.0 + b.0,
+                    a.1.into_iter().chain(b.1).min(),
+                    a.2.into_iter().chain(b.2).max(),
+                    a.3 + b.3,
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_times(&self) -> Vec<(String, u64)> {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.pending_times())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_changes(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.pending_changes())
+            .sum()
+    }
+}
+
+pub(crate) struct SchedulerMetrics {
+    shards: Vec<shard::ShardMetrics>,
+}
+
+impl SchedulerMetrics {
+    pub(crate) fn metrics_excluding(
+        &self,
+        unavailable: &BTreeSet<String>,
+    ) -> adx_observability::metrics::Text {
+        let mut text = adx_observability::metrics::Text::default();
+        for (id, shard) in self.shards.iter().enumerate() {
+            shard.write(&mut text, id, unavailable);
+        }
+        text
+    }
+}
+
 impl Coordinator {
     pub(crate) fn use_generation_source(&mut self, session: storage::Session) {
         self.generation_source = Some(Arc::new(move || session.next_generation()));
@@ -103,11 +204,27 @@ impl Coordinator {
         &self,
         unavailable: &BTreeSet<String>,
     ) -> adx_observability::metrics::Text {
-        let mut text = adx_observability::metrics::Text::default();
-        for (id, shard) in self.shards.iter().enumerate() {
-            shard.metrics(&mut text, id, unavailable);
+        self.metrics_snapshot().metrics_excluding(unavailable)
+    }
+
+    pub(crate) fn metrics_snapshot(&self) -> SchedulerMetrics {
+        SchedulerMetrics {
+            shards: self
+                .shards
+                .iter()
+                .map(ShardScheduler::metrics_snapshot)
+                .collect(),
         }
-        text
+    }
+
+    pub(crate) fn published_metrics(&self) -> Arc<PublishedSchedulerMetrics> {
+        Arc::new(PublishedSchedulerMetrics {
+            shards: self
+                .shards
+                .iter()
+                .map(ShardScheduler::published_metrics)
+                .collect(),
+        })
     }
 
     /// Rebuild only persisted allocations. Waiting requests are intentionally
@@ -255,13 +372,13 @@ impl Coordinator {
             }
         }
         let id = spec.id.clone();
-        let shard = self.submit(spec)?;
+        let shard = self.submit_kind(spec, true)?;
         self.recovery_requests.insert(id);
         Ok(shard)
     }
 
-    /// Publish the durable spec after recovery placement. Required-node filters
-    /// added for checkpoint access and source exclusion are only placement inputs;
+    /// Publish the durable spec after recovery placement. Node selectors added
+    /// for checkpoint access, source preference and exclusions are placement inputs;
     /// claims and execution grants must see the unchanged Environment identity.
     /// Reject any other spec change or a different assignment without mutation.
     pub(crate) fn finish_recovery_placement(
@@ -279,6 +396,17 @@ impl Coordinator {
         }
         let mut canonical = queued.clone();
         canonical.scheduling.required_node = spec.scheduling.required_node.clone();
+        if !canonical
+            .scheduling
+            .preferred_node
+            .starts_with(&spec.scheduling.preferred_node)
+        {
+            return Err(Error::Conflict);
+        }
+        canonical
+            .scheduling
+            .preferred_node
+            .truncate(spec.scheduling.preferred_node.len());
         if canonical != *spec {
             return Err(Error::Conflict);
         }
@@ -290,16 +418,22 @@ impl Coordinator {
     }
 
     pub fn submit(&mut self, spec: EnvironmentSpec) -> Result<usize> {
+        self.submit_kind(spec, false)
+    }
+    fn submit_kind(&mut self, spec: EnvironmentSpec, recovery: bool) -> Result<usize> {
         spec.validate()?;
         if self.retired.contains(&spec.id) {
             return Err(Error::Conflict);
         }
         if let Some((shard, existing)) = self.requests.get(&spec.id) {
-            return if *existing == spec {
-                Ok(*shard)
-            } else {
-                Err(Error::Conflict)
-            };
+            let shard = *shard;
+            if *existing != spec {
+                return Err(Error::Conflict);
+            }
+            if recovery {
+                self.shards[shard].mark_recovery(&spec.id);
+            }
+            return Ok(shard);
         }
         let preferred = if spec.snapshot_id.is_some() {
             self.candidate_shard(&spec, &BTreeSet::new(), None)?
@@ -313,7 +447,7 @@ impl Coordinator {
             shard
         });
         self.requests.insert(spec.id.clone(), (shard, spec.clone()));
-        self.shards[shard].enqueue(spec);
+        self.shards[shard].enqueue(spec, recovery);
         self.wake(shard);
         Ok(shard)
     }
@@ -412,23 +546,19 @@ impl Coordinator {
         spec: &EnvironmentSpec,
     ) -> Result<adx_core::scheduling::SchedulingFailure> {
         spec.validate()?;
-        let mut failure = adx_core::scheduling::SchedulingFailure {
-            snapshot_revision: self.snapshot.revision,
-            requested: spec.resources,
-            ..Default::default()
-        };
-        for shard in &self.shards {
-            shard.diagnose(
-                spec,
-                &self.snapshot,
-                &mut failure,
-                self.volume_placement.get(&spec.id),
-            )?;
-        }
-        if failure.node_count == 0 {
-            failure.rejections.insert("no_workers".into(), 1);
-        }
-        Ok(failure)
+        self.scheduling_failure_view(&spec.id)?.diagnose(spec)
+    }
+
+    pub(crate) fn scheduling_failure_view(&self, id: &str) -> Result<SchedulingFailureView> {
+        Ok(SchedulingFailureView {
+            snapshot: Arc::clone(&self.snapshot),
+            shards: self
+                .shards
+                .iter()
+                .map(|shard| shard.failure_view(&self.snapshot))
+                .collect::<Result<_>>()?,
+            placement: self.volume_placement.get(id).cloned(),
+        })
     }
 
     /// Remove an unassigned request after its central queue deadline.
@@ -516,6 +646,22 @@ impl Coordinator {
         node: &str,
         devices: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<bool> {
+        self.exact_candidate(spec, node, devices, false)
+    }
+
+    /// The upgrade caller must authorize this exact worker and its session.
+    /// The exception is local to this candidate evaluation.
+    pub(crate) fn migration_candidate(&self, spec: &EnvironmentSpec, node: &str) -> Result<bool> {
+        self.exact_candidate(spec, node, &[], true)
+    }
+
+    fn exact_candidate(
+        &self,
+        spec: &EnvironmentSpec,
+        node: &str,
+        devices: &[adx_core::scheduling::DeviceAllocation],
+        planned_migration: bool,
+    ) -> Result<bool> {
         if self
             .volume_placement
             .get(&spec.id)
@@ -526,7 +672,7 @@ impl Coordinator {
         let Some(shard) = self.node_shards.get(node) else {
             return Ok(false);
         };
-        self.shards[*shard].local_candidate(spec, node, devices, &self.snapshot)
+        self.shards[*shard].local_candidate(spec, node, devices, &self.snapshot, planned_migration)
     }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.snapshot.clone()
@@ -593,16 +739,29 @@ impl Coordinator {
     }
     /// A returned reservation must be kept until the node confirms cleanup.
     pub fn schedule(&mut self, shard: usize) -> Result<Option<Assignment>> {
-        let mut round = self.run_round(shard, 1)?;
+        let mut round = self.run_round(shard, 1, None)?;
         if let Some(error) = round.error {
             return Err(error);
         }
         Ok(round.assignments.pop())
     }
     pub fn schedule_round(&mut self, shard: usize) -> Result<RoundOutcome> {
-        self.run_round(shard, usize::MAX)
+        self.run_round(shard, usize::MAX, None)
     }
-    fn run_round(&mut self, shard: usize, max_assignments: usize) -> Result<RoundOutcome> {
+    /// Bounded central round; expired or cancelled tickets never reserve capacity.
+    pub(crate) fn schedule_batched_round(
+        &mut self,
+        shard: usize,
+        admissible: &dyn Fn(&str) -> bool,
+    ) -> Result<RoundOutcome> {
+        self.run_round(shard, usize::MAX, Some(admissible))
+    }
+    fn run_round(
+        &mut self,
+        shard: usize,
+        max_assignments: usize,
+        admissible: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<RoundOutcome> {
         let d = self.shards.get_mut(shard).ok_or(Error::NotFound)?;
         self.ready.retain(|id| *id != shard);
         d.begin_round();
@@ -614,10 +773,18 @@ impl Coordinator {
             snapshot_revision: base.revision,
             ..Default::default()
         };
+        let (max_attempts, max_duration) = if admissible.is_some() {
+            (
+                self.config.max_attempts.min(64),
+                self.config.max_duration.min(Duration::from_millis(1)),
+            )
+        } else {
+            (self.config.max_attempts, self.config.max_duration)
+        };
         while self.shards[shard].remaining_sweep() {
-            if outcome.attempted >= self.config.max_attempts
+            if outcome.attempted >= max_attempts
                 || outcome.assignments.len() >= max_assignments
-                || started.elapsed() >= self.config.max_duration
+                || started.elapsed() >= max_duration
             {
                 outcome.yielded = true;
                 break;
@@ -634,13 +801,23 @@ impl Coordinator {
                 }
             };
             outcome.attempted += 1;
+            // Central ownership is checked per selected ticket, rather than by
+            // scanning the whole backlog before each bounded round.
+            let central_admissible = |id: &str| {
+                admissible.is_none_or(|check| check(id))
+                    && !self.recovery_requests.contains(id)
+                    && !self.volume_placement.contains_key(id)
+            };
             match self.shards[shard].attempt(
                 shard,
                 generation,
                 &self.snapshot,
                 &self.journal,
                 &self.config,
-                &self.volume_placement,
+                &shard::SelectionScope {
+                    volumes: &self.volume_placement,
+                    admissible: admissible.map(|_| &central_admissible as &dyn Fn(&str) -> bool),
+                },
             ) {
                 Ok(Attempt::Assigned(assignment, spec)) => {
                     self.generation = generation;
@@ -695,7 +872,11 @@ impl Coordinator {
         self.shards
             .get_mut(assignment.shard_id)
             .ok_or(Error::NotFound)?
-            .retry(assignment, spec)?;
+            .retry(
+                assignment,
+                spec,
+                self.recovery_requests.contains(&assignment.environment_id),
+            )?;
         Arc::make_mut(&mut self.snapshot).remove(&assignment.environment_id);
         self.journal.record(&assignment.node_id);
         self.wake_pending(None);
@@ -732,18 +913,84 @@ impl Coordinator {
             .get_mut(assignment.shard_id)
             .ok_or(Error::NotFound)?
             .release(assignment)?;
+        self.remove_placement(assignment);
+        self.publish_released_workers(std::iter::once(&assignment.node_id));
+        Ok(())
+    }
+
+    fn remove_placement(&mut self, assignment: &Assignment) {
         self.requests.remove(&assignment.environment_id);
         self.recovery_requests.remove(&assignment.environment_id);
         Arc::make_mut(&mut self.snapshot).remove(&assignment.environment_id);
-        self.journal.record(&assignment.node_id);
+    }
+
+    pub(crate) fn detach_worker_release(
+        &mut self,
+        assignment: &Assignment,
+    ) -> Result<shard::WorkerRelease> {
+        let release = self
+            .shards
+            .get_mut(assignment.shard_id)
+            .ok_or(Error::NotFound)?
+            .detach_worker_release(assignment)?;
+        self.remove_placement(assignment);
+        Ok(release)
+    }
+
+    pub(crate) fn publish_released_workers<'a>(
+        &mut self,
+        workers: impl IntoIterator<Item = &'a String>,
+    ) {
+        for id in workers {
+            self.journal.record(id);
+        }
         self.wake_pending(None);
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_release_keeps_capacity_reserved_until_its_ledger_is_updated() {
+        let mut spec = spec();
+        let mut scheduler = Coordinator::new(1, Placement::Spread).unwrap();
+        for id in ["a", "b"] {
+            scheduler
+                .register(Node {
+                    id: id.into(),
+                    capacity: spec.resources,
+                    available: true,
+                    labels: Default::default(),
+                    devices: vec![],
+                    runtime_classes: vec![spec.runtime_class.clone()],
+                })
+                .unwrap();
+        }
+        scheduler.submit(spec.clone()).unwrap();
+        let first = scheduler.schedule(0).unwrap().unwrap();
+        let release = scheduler.detach_worker_release(&first).unwrap();
+        assert!(scheduler.detach_worker_release(&first).is_err());
+        assert_eq!(
+            scheduler
+                .node_resources(&first.node_id)
+                .unwrap()
+                .1
+                .cpu_millis,
+            0
+        );
+        spec.id = "second".into();
+        scheduler.submit(spec.clone()).unwrap();
+        let second = scheduler.schedule(0).unwrap().unwrap();
+        assert_ne!(first.node_id, second.node_id);
+        release.apply().unwrap();
+        scheduler.publish_released_workers(std::iter::once(&first.node_id));
+        assert_eq!(
+            scheduler.node_resources(&first.node_id).unwrap().1,
+            spec.resources
+        );
+    }
 
     fn spec() -> EnvironmentSpec {
         serde_json::from_value(serde_json::json!({

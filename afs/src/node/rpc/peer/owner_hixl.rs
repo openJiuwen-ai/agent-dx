@@ -3,29 +3,34 @@
 //! Only read-only remote opens are eligible. A READ that misses the open's
 //! window asks Home to prepare `[offset, offset + size)` of that open handle,
 //! pulls every exported slot through one native batch READ, verifies each slot
-//! digest and parks the release on the session: the next prepare of that
-//! session carries it, or an idle flush sends it. The verified bytes become
+//! digest and parks the release on the request slot: the next prepare using
+//! that slot carries it, or an idle flush sends it. The verified bytes become
 //! the open's window: later READs inside it are local copies. Like the OPEN
 //! prefetch, a window is the Home content at prepare time, reused only by the
 //! same open and dropped at release or after this node writes the same file.
 
 mod batch;
+mod lane_sessions;
+use lane_sessions::LaneSessions;
 
 mod read_session;
 mod write;
+mod write_budget;
 pub(super) use read_session::{OwnerReadSession, WindowRead};
 
 use super::hixl::{
-    bind_engines, connect_lanes, engine_transport_parameters, lane_is_valid, least_used_lane,
-    remaining,
+    bind_engine, connect_lane, engine_transport_parameters, lane_is_valid, remaining,
 };
-use crate::config::DataMode;
+use crate::config::{
+    DataMode, MAX_OWNERFS_HIXL_READ_GROUP_BYTES, MAX_OWNERFS_HIXL_SLOTS_PER_POOL,
+    MAX_OWNERFS_HIXL_WINDOWS_PER_HOME,
+};
 use crate::node::data_plane::hixl::{
     Completion, HixlMetrics, Operation, ReadWindow, SlotChecksum, TransferRuntime,
     checked_slot_length, observe_optional, read_batch,
 };
 use crate::node::rpc::OwnerRpcMetrics;
-use crate::node::rpc::hixl::{HIXL_PROTOCOL_VERSION, is_unsupported};
+use crate::node::rpc::hixl::is_unsupported;
 use afs_protocol::node_data::{
     HixlLane, HixlReleaseOutcome, OwnerCloseHixlRequest, OwnerHandle, OwnerHixlSlot,
     OwnerNegotiateHixlReply, OwnerNegotiateHixlRequest, OwnerPrepareBatchHixlReply,
@@ -53,10 +58,7 @@ const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60);
 /// keeps nothing Home still serves and may be evicted.
 const HOME_POOL_IDLE: Duration = Duration::from_secs(60);
 const PREPARE_ATTEMPTS: usize = 3;
-/// Leave room below Home's bounded replay table while rotating busy sessions.
-const MAX_SESSION_WRITE_TICKETS: usize = 1024;
-/// Mirrors the `[hixl].ownerfs_sessions_per_home` configuration bound.
-const MAX_OWNER_HIXL_SESSIONS_PER_HOME: usize = 4;
+
 const RELEASE_ATTEMPTS: usize = 3;
 /// A parked release that no prepare of its session carries within this long
 /// is sent on its own, so idle slots return to Home promptly.
@@ -81,8 +83,7 @@ pub struct OwnerHixlPolicy {
     pub min_write_bytes: usize,
     /// Local receive slots of each lane: one native batch READ needs one per slot.
     pub receive_slots: usize,
-    /// Control sessions per Home. Each session admits one window fetch, so
-    /// N sessions let N opens of one Home prepare and transfer concurrently.
+    /// Maximum number of concurrent read and write windows for one Home.
     pub sessions_per_home: usize,
     /// Reader reuse limit. Home closes its own inactive sessions separately.
     pub session_idle: Duration,
@@ -91,8 +92,14 @@ pub struct OwnerHixlPolicy {
     pub batch_max_file_bytes: u64,
 }
 
-/// Process-wide reader state: one control session per Home, engine bindings,
-/// lane bindings and the shared window budget.
+/// Writable Open checks the write capability before a file handle exists.
+#[derive(Clone, Copy)]
+enum LeaseUse<'a> {
+    Read,
+    Write(Option<&'a OwnerHandle>),
+}
+
+/// Process-wide reader state: lane sessions by Home, engine bindings and window budget.
 pub struct OwnerHixlReader {
     // Most nodes never see an indeterminate write; keep their read hot path lock-free here.
     uncertain_files: std::sync::OnceLock<StdMutex<UncertainFiles>>,
@@ -105,7 +112,6 @@ pub struct OwnerHixlReader {
     /// Homes with a background warm in flight; a second warm of one is skipped.
     warming: StdMutex<HashSet<String>>,
     engines: StdMutex<HashMap<SocketAddr, (String, u64)>>,
-    lane_bindings: StdMutex<HashMap<String, usize>>,
     next_read: AtomicU64,
     release_park: Duration,
     metrics: Option<HixlMetrics>,
@@ -168,11 +174,12 @@ impl OwnerHixlReader {
         if !matches!(policy.mode, DataMode::Auto | DataMode::Hixl)
             || timeout.is_zero()
             || timeout > Duration::from_secs(300)
+            || native.lane_count() > policy.sessions_per_home
             || native.lane_count() == 0
-            || policy.max_group_bytes == 0
-            || policy.receive_slots == 0
+            || !(1..=MAX_OWNERFS_HIXL_READ_GROUP_BYTES).contains(&policy.max_group_bytes)
+            || !(1..=MAX_OWNERFS_HIXL_SLOTS_PER_POOL).contains(&policy.receive_slots)
             || !(1..=2).contains(&policy.max_inflight)
-            || !(1..=MAX_OWNER_HIXL_SESSIONS_PER_HOME).contains(&policy.sessions_per_home)
+            || !(1..=MAX_OWNERFS_HIXL_WINDOWS_PER_HOME).contains(&policy.sessions_per_home)
             || !(Duration::from_millis(1)..=MAX_SESSION_IDLE).contains(&policy.session_idle)
         {
             return Err(afs_error::Error::coded(
@@ -190,7 +197,6 @@ impl OwnerHixlReader {
             homes: StdMutex::new(HashMap::new()),
             warming: StdMutex::new(HashSet::new()),
             engines: StdMutex::new(HashMap::new()),
-            lane_bindings: StdMutex::new(HashMap::new()),
             next_read: AtomicU64::new(1),
             release_park: RELEASE_PARK,
             metrics: None,
@@ -234,16 +240,6 @@ impl OwnerHixlReader {
         self.native.info().window_bytes
     }
 
-    /// Binds a Home to the least-used lane.
-    fn bind_lane(&self, home: &str) -> usize {
-        least_used_lane(
-            &self.lane_bindings,
-            home,
-            self.native.lane_count(),
-            MAX_OWNER_HIXL_HOMES * 4,
-        )
-    }
-
     fn next_read_id(&self) -> afs_error::Result<String> {
         let sequence = self
             .next_read
@@ -280,14 +276,17 @@ impl OwnerHixlReader {
         if homes.len() >= MAX_OWNER_HIXL_HOMES {
             return None;
         }
-        let pool = Arc::new(HomePool::new(self.policy.sessions_per_home));
+        let pool = Arc::new(HomePool::new(
+            self.policy.sessions_per_home,
+            self.native.lane_count(),
+        ));
         homes.insert(home.to_owned(), pool.clone());
         Some(pool)
     }
 
-    /// Negotiates and connects one session of `home` in the background, so
-    /// the first window fetch does not pay the native connect. The connection
-    /// outlives the session: a later renegotiation only exchanges identities.
+    /// Prepares the shared lane sessions in the background.
+    /// A native connection outlives its session: a later renegotiation only
+    /// exchanges identities.
     /// Failures are logged and left to the read path, which retries on demand.
     fn warm(
         self: &Arc<Self>,
@@ -307,10 +306,7 @@ impl OwnerHixlReader {
         let reader = self.clone();
         handle.spawn(async move {
             let warmed = match Instant::now().checked_add(reader.timeout) {
-                Some(deadline) => reader
-                    .acquire(&home, &client, &access, deadline)
-                    .await
-                    .map(|lease| lease.is_some()),
+                Some(deadline) => reader.warm_lanes(&home, &client, &access, deadline).await,
                 None => Err(protocol_error("OwnerFs HIXL deadline overflow")),
             };
             reader
@@ -336,8 +332,8 @@ impl OwnerHixlReader {
 
     /// Leases one of the Home's control sessions, negotiating it when absent,
     /// stale or about to expire on Home. `None` means Home lacks the
-    /// capability. The pool permit bounds concurrent fetches per Home; the
-    /// slot guard proves every earlier window of that session was released.
+    /// capability. A permit bounds windows in flight per Home. The slot guard
+    /// protects this window's tickets; other slots can share its lane session.
     async fn acquire(
         &self,
         home: &str,
@@ -345,7 +341,8 @@ impl OwnerHixlReader {
         access: &RootAccess,
         deadline: Instant,
     ) -> afs_error::Result<Option<HomeLease>> {
-        self.acquire_for(home, client, access, deadline, None).await
+        self.acquire_for(home, client, access, deadline, LeaseUse::Read)
+            .await
     }
 
     async fn acquire_for(
@@ -354,7 +351,7 @@ impl OwnerHixlReader {
         client: &OwnerFilesClient<Channel>,
         access: &RootAccess,
         deadline: Instant,
-        writer: Option<&OwnerHandle>,
+        purpose: LeaseUse<'_>,
     ) -> afs_error::Result<Option<HomeLease>> {
         let pool = self.home_pool(home).ok_or_else(|| {
             afs_error::Error::coded(
@@ -371,144 +368,25 @@ impl OwnerHixlReader {
                 "OwnerFs HIXL Home admission exceeded the read deadline",
             )
         };
-        let permit =
-            tokio::time::timeout(remaining(deadline)?, pool.permits.clone().acquire_owned())
-                .await
-                .map_err(|_| admission())?
-                .map_err(|_| protocol_error("OwnerFs HIXL Home pool is closed"))?;
-        // One permit per slot, and a lease drops its slot guard before its
-        // permit, so a permit holder always finds an unlocked slot.
-        // Prefer a usable session or an empty slot to retrying a failed release.
-        // Keep the latter available when there is no other free slot.
-        let mut recovery_slot = None;
-        let guard = pool
-            .slots
-            .iter()
-            .find_map(|slot| {
-                let guard = slot.clone().try_lock_owned().ok()?;
-                if guard.parked.is_some()
-                    && guard.session.as_ref().is_some_and(|session| {
-                        session.poisoned.load(Ordering::Acquire)
-                            && session.reply.home_session_id == access.home_session_id
-                    })
-                {
-                    if recovery_slot.is_none() {
-                        recovery_slot = Some(guard);
-                    }
-                    None
-                } else {
-                    Some(guard)
-                }
-            })
-            .or(recovery_slot);
-        let mut guard = match guard {
-            Some(guard) => guard,
-            None => tokio::time::timeout(remaining(deadline)?, pool.slots[0].clone().lock_owned())
-                .await
-                .map_err(|_| admission())?,
-        };
-        if pool.unsupported(&access.home_session_id) {
-            return Ok(None);
+        let budget = remaining(deadline)?;
+        let acquire = pool.permits.clone().acquire_owned();
+        let started = Instant::now();
+        let acquisition = tokio::time::timeout(budget, acquire).await;
+        self.observe(
+            Operation::WindowPermitWait,
+            started.elapsed(),
+            matches!(&acquisition, Ok(Ok(_))),
+        );
+        let permit = acquisition
+            .map_err(|_| admission())?
+            .map_err(|_| protocol_error("OwnerFs HIXL Home pool is closed"))?;
+        if let Some(metrics) = &self.metrics {
+            metrics.observe_shared_read_permits_in_use(
+                self.policy.sessions_per_home - pool.permits.available_permits(),
+            );
         }
-        let idle = guard
-            .touched
-            .is_some_and(|touched| touched.elapsed() >= self.policy.session_idle);
-        // Return a grant before another file or a READ takes this lease. A
-        // failed return fences the old session before any new body transfer.
-        if let Some(session) = guard.session.clone()
-            && guard.write_window.as_ref().is_some_and(|window| {
-                idle || writer.is_none_or(|handle| !window.can_reuse(access, handle))
-                    || session.poisoned.load(Ordering::Acquire)
-                    || session.reply.home_session_id != access.home_session_id
-                    || guard.write_tickets >= MAX_SESSION_WRITE_TICKETS
-            })
-        {
-            let _ = guard
-                .return_write_window(&session, remaining(deadline)?)
-                .await;
-        }
-        let stale = guard.session.as_ref().is_some_and(|session| {
-            session.poisoned.load(Ordering::Acquire)
-                || session.reply.home_session_id != access.home_session_id
-                || guard.write_tickets >= MAX_SESSION_WRITE_TICKETS
-                || idle
-        });
-        if stale && let Some(session) = guard.session.clone() {
-            if session.reply.home_session_id == access.home_session_id {
-                // Keep the session and its ticket if the release is not acknowledged.
-                // Closing it while Home still owns an export would quarantine Home.
-                tokio::time::timeout(
-                    remaining(deadline)?,
-                    guard.flush_parked(&session, self.timeout, self.metrics.as_ref()),
-                )
-                .await
-                .map_err(|_| admission())??;
-            }
-            // A retired session needs no Close. An unconfirmed ticket belongs
-            // to the previous Home generation and cannot be released here.
-            let session_to_close = guard
-                .session
-                .take()
-                .filter(|_| guard.parked.take().is_none());
-            if let Some(session) = session_to_close {
-                let metrics = self.metrics.clone();
-                let timeout = self.timeout;
-                let cleanup = tokio::spawn(async move {
-                    let started = Instant::now();
-                    let closed = close_session(&session, timeout).await;
-                    observe_optional(
-                        metrics.as_ref(),
-                        Operation::Close,
-                        started.elapsed(),
-                        closed.is_ok(),
-                    );
-                });
-                tokio::time::timeout(remaining(deadline)?, cleanup)
-                    .await
-                    .map_err(|_| {
-                        afs_error::Error::coded(
-                            afs_error::CLIENT_DEADLINE_EXCEEDED,
-                            "OwnerFs HIXL timed out waiting for an old session to close",
-                        )
-                    })?
-                    .map_err(|error| {
-                        afs_error::Error::coded(afs_error::CLIENT_WORKER_FAILED, error.to_string())
-                    })?;
-            }
-        }
-        if guard.session.is_none() {
-            match self.establish(home, client, access, deadline).await? {
-                Some(session) => {
-                    guard.session = Some(Arc::new(session));
-                    guard.write_tickets = 0;
-                    pool.set_unsupported(None);
-                }
-                None => {
-                    pool.set_unsupported(
-                        Instant::now()
-                            .checked_add(UNSUPPORTED_RETRY)
-                            .map(|until| (access.home_session_id.clone(), until)),
-                    );
-                    return Ok(None);
-                }
-            }
-        }
-        let session = guard
-            .session
-            .clone()
-            .ok_or_else(|| protocol_error("OwnerFs HIXL session was not published"))?;
-        guard.touched = Some(Instant::now());
-        Ok(Some(HomeLease {
-            session,
-            guard,
-            flush: ParkedFlush {
-                pool,
-                park: self.release_park,
-                timeout: self.timeout,
-                metrics: self.metrics.clone(),
-            },
-            _permit: permit,
-        }))
+        self.acquire_lane(pool, home, client, access, deadline, permit, purpose)
+            .await
     }
 
     async fn establish(
@@ -517,21 +395,22 @@ impl OwnerHixlReader {
         client: &OwnerFilesClient<Channel>,
         access: &RootAccess,
         deadline: Instant,
+        lane: usize,
     ) -> afs_error::Result<Option<HomeSession>> {
         let info = self.native.info();
-        let (transport, buffer_pool_count, buffer_pool_size_mib, hccs_domain_id) =
-            engine_transport_parameters(&info)?;
+        let parameters = engine_transport_parameters(&info)?;
         let lane_count = u32::try_from(self.native.lane_count())
             .map_err(|_| protocol_error("OwnerFs HIXL lane count overflow"))?;
         let mut request = afs_tracing::request_with_current_context(OwnerNegotiateHixlRequest {
             access: Some(access.clone()),
             client_engine_id: info.engine_id.clone(),
             client_engine_generation: info.generation,
-            protocol_version: HIXL_PROTOCOL_VERSION,
-            transport: transport as i32,
-            buffer_pool_count,
-            buffer_pool_size_mib,
-            hccs_domain_id,
+            protocol_version: parameters.protocol_version,
+            transport: parameters.transport as i32,
+            memory_kind: parameters.memory_kind as i32,
+            buffer_pool_count: parameters.buffer_pool_count,
+            buffer_pool_size_mib: parameters.buffer_pool_size_mib,
+            hccs_domain_id: parameters.hccs_domain_id,
             lane_count,
             slot_checksum_algorithms: SlotChecksum::OFFER
                 .iter()
@@ -554,12 +433,18 @@ impl OwnerHixlReader {
         // Home registered this session when it answered; every failure from
         // here on must close it instead of leaving it to the Home TTL.
         let session = HomeSession {
+            write_budget: write_budget::WriteTicketBudget::default(),
+            lane,
+            last_home_activity: StdMutex::new(started),
             reply,
             client,
             poisoned: Arc::new(AtomicBool::new(false)),
+            release_fenced: AtomicBool::new(false),
+            unresolved_io: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         };
         if let Err(error) = self
-            .admit_negotiated(home, &session.reply, access, deadline)
+            .admit_negotiated(home, &session.reply, access, deadline, lane)
             .await
         {
             session.poisoned.store(true, Ordering::Release);
@@ -569,30 +454,37 @@ impl OwnerHixlReader {
         Ok(Some(session))
     }
 
-    /// Validates a negotiated reply, binds its engines and connects its lanes.
+    /// Validates the complete reply, then binds and connects the selected lane.
     async fn admit_negotiated(
         &self,
         home: &str,
         reply: &OwnerNegotiateHixlReply,
         access: &RootAccess,
         deadline: Instant,
+        lane: usize,
     ) -> afs_error::Result<()> {
         self.validate_negotiation(reply, access)?;
-        bind_engines(
+        let remote = reply
+            .lanes
+            .get(lane)
+            .ok_or_else(|| protocol_error("OwnerFs HIXL lane is not negotiated"))?;
+        bind_engine(
             &mut self
                 .engines
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-            reply.lanes.iter().map(|lane| {
-                (
-                    lane.engine_id.as_str(),
-                    (home.to_owned(), lane.engine_generation),
-                )
-            }),
+            &remote.engine_id,
+            (home.to_owned(), remote.engine_generation),
             MAX_OWNER_HIXL_ENGINES,
         )?;
         let started = Instant::now();
-        let connected = connect_lanes(self.native.clone(), reply.lanes.clone(), deadline).await;
+        let connected = connect_lane(
+            self.native.clone(),
+            lane,
+            remote.engine_id.clone(),
+            deadline,
+        )
+        .await;
         self.observe(Operation::Connect, started.elapsed(), connected.is_ok());
         connected
     }
@@ -603,15 +495,18 @@ impl OwnerHixlReader {
         access: &RootAccess,
     ) -> afs_error::Result<()> {
         let local = self.native.infos();
-        let (transport, count, size, domain) = engine_transport_parameters(&self.native.info())?;
+        let parameters = engine_transport_parameters(&self.native.info())?;
         if reply.session_id == 0
-            || reply.protocol_version != HIXL_PROTOCOL_VERSION
+            || !parameters.matches_wire(
+                reply.protocol_version,
+                reply.transport,
+                reply.memory_kind,
+                reply.buffer_pool_count,
+                reply.buffer_pool_size_mib,
+                reply.hccs_domain_id,
+            )
             || SlotChecksum::from_reply(reply.slot_checksum_algorithm).is_none()
             || reply.home_session_id != access.home_session_id
-            || reply.transport != transport as i32
-            || reply.buffer_pool_count != count
-            || reply.buffer_pool_size_mib != size
-            || reply.hccs_domain_id != domain
             || local.is_empty()
             || reply.lanes.len() != local.len()
         {
@@ -621,7 +516,10 @@ impl OwnerHixlReader {
         }
         let mut endpoints = HashSet::new();
         for (index, lane) in reply.lanes.iter().enumerate() {
-            if !lane_is_valid(lane, index, &mut endpoints) {
+            let windows = self.windows_per_lane(index, reply.lanes.len());
+            if !lane_is_valid(lane, index, &mut endpoints)
+                || u64::from(lane.export_slots) < windows as u64
+            {
                 return Err(protocol_error(
                     "OwnerFs HIXL lane identity or capacity is invalid",
                 ));
@@ -630,12 +528,18 @@ impl OwnerHixlReader {
         Ok(())
     }
 
+    fn windows_per_lane(&self, index: usize, lanes: usize) -> usize {
+        // Slots are assigned round robin by index. Avoid underflow even if
+        // runtime lane information changes after policy validation.
+        self.policy.sessions_per_home / lanes
+            + usize::from(index < self.policy.sessions_per_home % lanes)
+    }
+
     fn read_lane(
         &self,
-        home: &str,
         session: &HomeSession,
     ) -> afs_error::Result<(usize, HixlLane, usize, usize)> {
-        let lane_id = self.bind_lane(home);
+        let lane_id = session.lane;
         let remote = session
             .reply
             .lanes
@@ -648,7 +552,7 @@ impl OwnerHixlReader {
         let slots = window_slots(
             usize::try_from(remote.export_slots).unwrap_or(0),
             self.policy.receive_slots,
-            self.policy.sessions_per_home,
+            self.windows_per_lane(lane_id, session.reply.lanes.len()),
         );
         Ok((lane_id, remote, slot_bytes, slots))
     }
@@ -680,7 +584,7 @@ impl OwnerHixlReader {
         else {
             return Ok(Fetched::Fallback);
         };
-        let (lane_id, remote, slot_bytes, slots) = self.read_lane(&request.home, &lease.session)?;
+        let (lane_id, remote, slot_bytes, slots) = self.read_lane(&lease.session)?;
         let capacity = slot_bytes.saturating_mul(slots);
         let length = request.size.min(capacity);
         if length == 0 {
@@ -723,7 +627,7 @@ impl OwnerHixlReader {
             .ok_or_else(|| protocol_error("OwnerFs HIXL slot checksum is not negotiated"))?;
         if let Err(error) = validate_prepare(&prepare, &reply, &remote, slot_bytes, slots, checksum)
         {
-            self.reject_prepare(&lease.session, &attempt).await;
+            self.reject_prepare(&mut lease, &attempt).await;
             return Err(error);
         }
         if reply.read == 0 {
@@ -828,21 +732,15 @@ impl OwnerHixlReader {
             &mut possibly_admitted,
         )
         .await;
+        if result.is_ok() {
+            lease.session.record_home_activity(started);
+        }
         self.observe(Operation::Prepare, started.elapsed(), result.is_ok());
         if let Err(error) = &result {
             lease.restore_prior_release(prior_release);
             // The lease stays held until cleanup finishes. A later request must
             // not close this session or reuse it while an export may still exist.
-            let recovered = possibly_admitted
-                && self
-                    .release(
-                        &lease.session,
-                        attempt,
-                        HixlReleaseOutcome::NotSubmitted,
-                        false,
-                    )
-                    .await
-                    .is_ok();
+            let recovered = possibly_admitted && self.cancel_prepare(lease, attempt).await;
             let recovered_transport_failure = recovered
                 && (retries_prepare(error) || error.code() == afs_error::CLIENT_DEADLINE_EXCEEDED);
             if (possibly_admitted && !recovered)
@@ -856,54 +754,56 @@ impl OwnerHixlReader {
 
     /// Fences a session that returned an invalid reply. Only the locally
     /// known attempt identity is safe to use for cleanup.
-    async fn reject_prepare(&self, session: &HomeSession, attempt: &ReadTicket) {
-        session.poisoned.store(true, Ordering::Release);
-        let _ = self
-            .release(session, attempt, HixlReleaseOutcome::NotSubmitted, false)
-            .await;
+    async fn reject_prepare(&self, lease: &mut HomeLease, attempt: &ReadTicket) {
+        lease.session.poisoned.store(true, Ordering::Release);
+        self.cancel_prepare(lease, attempt).await;
     }
 
-    /// Releases in the background while still holding the Home lease, so the
-    /// verified window reaches the caller one control round trip earlier and
-    /// the next fetch on this Home still observes every slot released.
+    async fn cancel_prepare(&self, lease: &mut HomeLease, attempt: &ReadTicket) -> bool {
+        let request = attempt.release(HixlReleaseOutcome::NotSubmitted, false);
+        let started = Instant::now();
+        let result = release_slots(&lease.session, &request, self.timeout).await;
+        self.observe(Operation::Release, started.elapsed(), result.is_ok());
+        if result.is_err() {
+            lease.guard.cleanup = Some(request);
+        }
+        result.is_ok()
+    }
+
+    /// Reports the outcome in the background while holding this window's lease.
+    /// Other windows may proceed on a healthy lane. A failed Release keeps the
+    /// original ticket attached to this slot for retry, including an Unknown
+    /// report that tells Home to retain the exports.
     fn release_detached(
         &self,
-        lease: HomeLease,
+        mut lease: HomeLease,
         reply: ReadTicket,
         outcome: HixlReleaseOutcome,
         content_validated: bool,
     ) {
+        let request = reply.release(outcome, content_validated);
+        if outcome == HixlReleaseOutcome::Unknown {
+            lease.session.unresolved_io.store(true, Ordering::Release);
+            lease.session.poisoned.store(true, Ordering::Release);
+        }
         let timeout = self.timeout;
         let metrics = self.metrics.clone();
         let task = async move {
             let started = Instant::now();
-            let result =
-                release_slots(&lease.session, &reply, outcome, content_validated, timeout).await;
+            let result = release_slots(&lease.session, &request, timeout).await;
             observe_optional(
                 metrics.as_ref(),
                 Operation::Release,
                 started.elapsed(),
                 result.is_ok(),
             );
-            if result.is_err() || outcome == HixlReleaseOutcome::Unknown {
+            if result.is_err() {
+                lease.guard.cleanup = Some(request);
                 lease.session.poisoned.store(true, Ordering::Release);
             }
             drop(lease);
         };
         tokio::spawn(task);
-    }
-
-    async fn release(
-        &self,
-        session: &HomeSession,
-        reply: &ReadTicket,
-        outcome: HixlReleaseOutcome,
-        content_validated: bool,
-    ) -> afs_error::Result<()> {
-        let started = Instant::now();
-        let result = release_slots(session, reply, outcome, content_validated, self.timeout).await;
-        self.observe(Operation::Release, started.elapsed(), result.is_ok());
-        result.map(|_| ())
     }
 }
 
@@ -942,61 +842,99 @@ impl ReadOutcome {
 struct HomeSlot {
     session: Option<Arc<HomeSession>>,
     touched: Option<Instant>,
-    write_tickets: usize,
     write_window: Option<write::WriteWindow>,
     /// Completed release of the session's last read, not yet acknowledged by Home.
     parked: Option<ReadTicket>,
+    /// Keep the new attempt separate from a release carried by Prepare.
+    cleanup: Option<OwnerReleaseHixlReadRequest>,
     /// A ticket starts one bounded background flush, even when a failed
     /// Prepare carries it and then parks it again.
     scheduled_release: Option<String>,
 }
 
 impl HomeSlot {
+    fn has_pending_read_release(&self) -> bool {
+        self.parked.is_some() || self.cleanup.is_some()
+    }
+
+    fn next_release_id(&self) -> Option<&str> {
+        self.parked
+            .as_ref()
+            .map(|ticket| ticket.read_id.as_str())
+            .or_else(|| {
+                self.cleanup
+                    .as_ref()
+                    .map(|request| request.read_id.as_str())
+            })
+    }
+
     async fn flush_parked(
         &mut self,
         session: &HomeSession,
         timeout: Duration,
         metrics: Option<&HixlMetrics>,
     ) -> afs_error::Result<()> {
-        let Some(ticket) = &self.parked else {
-            return Ok(());
-        };
-        let started = Instant::now();
-        let result = release_slots(
-            session,
-            ticket,
-            HixlReleaseOutcome::Completed,
-            true,
-            timeout,
-        )
-        .await;
-        observe_optional(
-            metrics,
-            Operation::Release,
-            started.elapsed(),
-            result.is_ok(),
-        );
-        let acknowledgement = result?;
-        self.parked = None;
-        if acknowledgement == ReadReleaseAck::SessionRetired {
+        let parked = self
+            .parked
+            .as_ref()
+            .map(|ticket| ticket.release(HixlReleaseOutcome::Completed, true));
+        let mut failed = None;
+        for (carried, request) in [(true, parked), (false, self.cleanup.clone())] {
+            let Some(request) = request else {
+                continue;
+            };
+            let started = Instant::now();
+            let result = release_slots(session, &request, timeout).await;
+            observe_optional(
+                metrics,
+                Operation::Release,
+                started.elapsed(),
+                result.is_ok(),
+            );
+            match result {
+                Ok(ReadReleaseAck::SessionRetired) => {
+                    // The acknowledgement covers every ticket for this grant.
+                    self.parked = None;
+                    self.cleanup = None;
+                    failed = None;
+                    break;
+                }
+                Ok(ReadReleaseAck::Accepted) => {}
+                Err(error) => {
+                    failed.get_or_insert(error);
+                    continue;
+                }
+            }
+            if carried {
+                self.parked = None;
+            } else {
+                self.cleanup = None;
+            }
+        }
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        if self.write_window.is_none() {
             self.session = None;
         }
         Ok(())
     }
 }
 
-/// Up to `sessions_per_home` control sessions of one Home.
+/// One Home's window admission slots and per-lane control sessions.
 struct HomePool {
+    lanes: LaneSessions,
     permits: Arc<tokio::sync::Semaphore>,
     slots: Vec<Arc<Mutex<HomeSlot>>>,
     unsupported_until: StdMutex<Option<(String, Instant)>>,
 }
 
 impl HomePool {
-    fn new(sessions: usize) -> Self {
+    fn new(sessions: usize, lane_count: usize) -> Self {
         let sessions = sessions.max(1);
         Self {
             permits: Arc::new(tokio::sync::Semaphore::new(sessions)),
+            lanes: LaneSessions::new(lane_count),
             slots: (0..sessions)
                 .map(|_| Arc::new(Mutex::new(HomeSlot::default())))
                 .collect(),
@@ -1012,6 +950,14 @@ impl HomePool {
             .is_some_and(|(session, until)| session == generation && Instant::now() < *until)
     }
 
+    fn remember_unsupported(&self, generation: &str) {
+        self.set_unsupported(
+            Instant::now()
+                .checked_add(UNSUPPORTED_RETRY)
+                .map(|until| (generation.to_owned(), until)),
+        );
+    }
+
     fn set_unsupported(&self, until: Option<(String, Instant)>) {
         *self
             .unsupported_until
@@ -1019,40 +965,74 @@ impl HomePool {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = until;
     }
 
-    /// No lease holds a slot, no release is parked, and every session left
-    /// in a slot is one Home has already closed.
+    /// No active slot, pending release, or unresolved DMA fence may be evicted.
     fn is_idle(&self) -> bool {
+        if !self.lanes.is_idle() {
+            return false;
+        }
         self.slots.iter().all(|slot| {
             slot.try_lock().is_ok_and(|slot| {
-                slot.parked.is_none()
+                !slot.has_pending_read_release()
                     && slot.write_window.is_none()
-                    && (slot.session.is_none()
-                        || slot
-                            .touched
-                            .is_none_or(|touched| touched.elapsed() >= HOME_POOL_IDLE))
+                    && slot.session.as_ref().is_none_or(|session| {
+                        !session.unresolved_io.load(Ordering::Acquire)
+                            && !session.release_fenced.load(Ordering::Acquire)
+                            && slot
+                                .touched
+                                .is_none_or(|touched| touched.elapsed() >= HOME_POOL_IDLE)
+                    })
             })
         })
     }
 }
 
-/// Slots one window may use. Every pooled session can hold a window on the
-/// Home lane at once, so the sessions split that lane's export pool; one
-/// native batch READ needs one local receive slot per window slot.
-fn window_slots(remote_export_slots: usize, receive_slots: usize, sessions: usize) -> usize {
-    (remote_export_slots / sessions.max(1))
+/// Divide a lane's export slots among its admitted windows.
+fn window_slots(remote_export_slots: usize, receive_slots: usize, windows: usize) -> usize {
+    (remote_export_slots / windows.max(1))
         .min(receive_slots)
         .min(MAX_BATCH_WINDOWS)
 }
 
 struct HomeSession {
+    write_budget: write_budget::WriteTicketBudget,
+    last_home_activity: StdMutex<Instant>,
+    lane: usize,
     reply: OwnerNegotiateHixlReply,
     client: OwnerFilesClient<Channel>,
     poisoned: Arc<AtomicBool>,
+    /// Release or Close was not acknowledged. Rotate only after all
+    /// leases and pending Releases for this lane drop their references.
+    release_fenced: AtomicBool,
+    /// Unknown DMA permanently fences this lane for the lifetime of this
+    /// runtime. Even an acknowledged Unknown report only retains exports;
+    /// a new Home authorization does not establish DMA completion.
+    unresolved_io: AtomicBool,
+    /// Home confirmed this grant has no published slots and is already gone.
+    retired: AtomicBool,
 }
 
-/// Holding the guard proves every earlier window of this session was
-/// released, except the one release parked in the slot. Fields drop in
-/// order: the slot unlocks before its permit returns.
+impl HomeSession {
+    fn home_idle(&self) -> Duration {
+        self.last_home_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .elapsed()
+    }
+
+    // Use the start of an acknowledged RPC as a lower bound on when Home saw it.
+    // Replies on a shared wire can arrive out of order.
+    fn record_home_activity(&self, started: Instant) {
+        let mut last = self
+            .last_home_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = (*last).max(started);
+    }
+}
+
+/// Admission drains failed attempts before reusing a slot; one validated
+/// window may stay parked for the next Prepare. The guard unlocks before the
+/// permit returns.
 struct HomeLease {
     session: Arc<HomeSession>,
     guard: OwnedMutexGuard<HomeSlot>,
@@ -1101,16 +1081,19 @@ impl Drop for HomeLease {
                 window.expires(),
             ));
         }
-        let Some(ticket) = self.guard.parked.as_ref() else {
+        let Some(read_id) = self.guard.next_release_id() else {
+            if self.guard.write_window.is_none() {
+                self.guard.session = None;
+            }
             return;
         };
-        if self.guard.scheduled_release.as_ref() == Some(&ticket.read_id) {
+        if self.guard.scheduled_release.as_deref() == Some(read_id) {
             return;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let read_id = ticket.read_id.clone();
+        let read_id = read_id.to_owned();
         self.guard.scheduled_release = Some(read_id.clone());
         let deadline = tokio::time::Instant::now() + RELEASE_RETRY_BUDGET;
         let slot = OwnedMutexGuard::mutex(&self.guard).clone();
@@ -1150,10 +1133,8 @@ impl ParkedFlush {
                 let Ok(mut guard) = slot.clone().try_lock_owned() else {
                     continue;
                 };
-                if guard
-                    .parked
-                    .as_ref()
-                    .is_none_or(|ticket| ticket.read_id != read_id)
+                if guard.scheduled_release.as_ref() != Some(&read_id)
+                    || !guard.has_pending_read_release()
                 {
                     return;
                 }
@@ -1166,7 +1147,7 @@ impl ParkedFlush {
                 {
                     Ok(()) => return,
                     Err(error) => {
-                        session.poisoned.store(true, Ordering::Release);
+                        session.release_fenced.store(true, Ordering::Release);
                         if !retries_release(&error) {
                             return;
                         }
@@ -1177,6 +1158,16 @@ impl ParkedFlush {
         // A deadline leaves the ticket parked without asserting that Home
         // released its exports. Home can still fence the unconfirmed session.
         let _ = tokio::time::timeout_at(deadline, flush).await;
+        // Hand a still-parked ticket back to the foreground. Never clear a newer task's marker.
+        let mut guard = slot.lock().await;
+        if guard.scheduled_release.as_ref() == Some(&read_id) {
+            if guard.has_pending_read_release()
+                && let Some(session) = &guard.session
+            {
+                session.release_fenced.store(true, Ordering::Release);
+            }
+            guard.scheduled_release = None;
+        }
     }
 }
 
@@ -1200,6 +1191,13 @@ enum Fetched {
     Window(FetchedWindow),
     /// Home lacks the capability; Auto may try the next backend.
     Fallback,
+}
+
+fn unresolved_session() -> afs_error::Error {
+    afs_error::Error::coded(
+        afs_error::NODE_TRANSFER_UNAVAILABLE,
+        "OwnerFs HIXL read session is fenced",
+    )
 }
 
 fn unsupported_read() -> afs_error::Error {
@@ -1393,12 +1391,11 @@ enum ReadReleaseAck {
 
 async fn release_slots(
     session: &HomeSession,
-    reply: &ReadTicket,
-    outcome: HixlReleaseOutcome,
-    content_validated: bool,
+    request: &OwnerReleaseHixlReadRequest,
     timeout: Duration,
 ) -> afs_error::Result<ReadReleaseAck> {
-    let request = reply.release(outcome, content_validated);
+    let started = Instant::now();
+    let pinned = request.outcome == HixlReleaseOutcome::Unknown as i32;
     let mut last = None;
     for _ in 0..RELEASE_ATTEMPTS {
         let mut command = afs_tracing::request_with_current_context(request.clone());
@@ -1408,24 +1405,21 @@ async fn release_slots(
             Ok(Ok(response)) => {
                 let response = response.into_inner();
                 if response.session_retired {
-                    if outcome != HixlReleaseOutcome::Completed
-                        || !content_validated
-                        || !response.consumed
-                        || !response.already_released
-                    {
+                    if pinned || !response.consumed || !response.already_released {
                         return Err(protocol_error(
                             "OwnerFs HIXL invalid session retirement reply",
                         ));
                     }
+                    session.retired.store(true, Ordering::Release);
                     session.poisoned.store(true, Ordering::Release);
                     return Ok(ReadReleaseAck::SessionRetired);
                 }
-                let pinned = outcome == HixlReleaseOutcome::Unknown;
                 if response.consumed == pinned {
                     return Err(protocol_error(
                         "OwnerFs HIXL release result differs from the reported outcome",
                     ));
                 }
+                session.record_home_activity(started);
                 return Ok(ReadReleaseAck::Accepted);
             }
             Ok(Err(status)) => status_to_error(status),
@@ -1450,15 +1444,23 @@ fn retries_release(error: &afs_error::Error) -> bool {
 }
 
 async fn close_session(session: &HomeSession, timeout: Duration) -> afs_error::Result<()> {
+    // A lost Close may already have changed Home state. Keep the local fence
+    // until the caller receives a drained reply and replaces the grant.
+    session.release_fenced.store(true, Ordering::Release);
     let mut request = afs_tracing::request_with_current_context(OwnerCloseHixlRequest {
         session_id: session.reply.session_id,
         home_session_id: session.reply.home_session_id.clone(),
     });
     request.set_timeout(timeout);
     let mut client = session.client.clone();
-    let reply = client
-        .close_hixl(request)
+    let reply = tokio::time::timeout(timeout, client.close_hixl(request))
         .await
+        .map_err(|_| {
+            afs_error::Error::coded(
+                afs_error::CLIENT_DEADLINE_EXCEEDED,
+                "OwnerFs HIXL Close RPC timed out",
+            )
+        })?
         .map_err(status_to_error)?
         .into_inner();
     if !reply.drained {

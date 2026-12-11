@@ -35,10 +35,11 @@ use afs_protocol::meta::{
     RootCommand, RootCommandBatchCompacted, RootCommandBatchEvents, RootCommandBatchReply,
     RootCommandBatchUnsupported, RootCommandRecoveryCursor, RootCommandRecoveryReason,
     RootCommandType, RootLocation, RootReservation, RootRight as PbRootRight,
-    SyncDfsInodeMetadataReply, SyncDfsInodeMetadataRequest, ValidateDfsReplicaWriteReply,
-    ValidateDfsReplicaWriteRequest, ValidateRootAccessReply, ValidateRootAccessRequest,
-    WatchRootCommandsRequest, dfs_meta_server::DfsMeta as DfsMetaService,
-    meta_server::Meta as MetaService, owner_roots_server::OwnerRoots as OwnerRootsService,
+    SyncDfsInodeMetadataReply, SyncDfsInodeMetadataRequest, UpdateRootQuotaReply,
+    UpdateRootQuotaRequest, ValidateDfsReplicaWriteReply, ValidateDfsReplicaWriteRequest,
+    ValidateRootAccessReply, ValidateRootAccessRequest, WatchRootCommandsRequest,
+    dfs_meta_server::DfsMeta as DfsMetaService, meta_server::Meta as MetaService,
+    owner_roots_server::OwnerRoots as OwnerRootsService,
 };
 use std::{pin::Pin, sync::Arc, time::Duration};
 use tokio_stream::Stream;
@@ -83,17 +84,24 @@ fn authenticated_node_id<T>(
     if !meta.enforce_peer_identity {
         return Ok(None);
     }
-    let certs = afs_transport::grpc::peer_certificates(request).ok_or_else(|| {
-        permission_denied("mTLS peer certificate is required for Meta authority RPC")
-    })?;
-    let leaf = certs.first().ok_or_else(|| {
-        permission_denied("mTLS peer certificate chain did not contain a leaf certificate")
-    })?;
-    let node_id = meta
-        .trusted_nodes_by_der
+    if let Some(node_id) = afs_transport::grpc::peer_node_id(request) {
+        return Ok(Some(node_id));
+    }
+    if meta.test_peer_nodes_by_der.is_empty() {
+        return Err(permission_denied(
+            "mTLS connection has no authenticated AFS node identity",
+        ));
+    }
+    let leaf = afs_transport::grpc::peer_certificates(request)
+        .and_then(|certs| certs.first().cloned())
+        .ok_or_else(|| {
+            permission_denied("test peer certificate is required for identity mapping")
+        })?;
+    meta.test_peer_nodes_by_der
         .get(leaf.as_ref())
-        .ok_or_else(|| permission_denied("mTLS peer certificate is not trusted for any node"))?;
-    Ok(Some(node_id.clone()))
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| permission_denied("test mTLS peer certificate is not mapped"))
 }
 
 fn validate_root_access_identities(
@@ -233,6 +241,9 @@ fn wire_location(root: super::store::RootRecord) -> RootLocation {
         // (lookup_root, outlet snapshots) is an arbitrary authenticated node
         // and must not receive it.
         local_prepare_id: String::new(),
+        // 0 表示未启用磁盘硬配额；配额身份（projid 由 root_epoch 派生）与
+        // 位置一同返回，供查询侧读取账面。
+        quota_limit_bytes: root.quota_limit_bytes.unwrap_or(0),
     }
 }
 
@@ -470,6 +481,14 @@ impl OwnerRootsService for OwnerRootsRpc {
                     requester_session_id: reservation.requester_session_id,
                 },
                 local_prepare_id: request.local_prepare_id,
+                // 0 表示未启用；门禁在 Home 已 fail-closed 生效的配额随
+                // 激活进入 RootRecord。
+                quota_limit_bytes: (request.quota_limit_bytes > 0)
+                    .then_some(request.quota_limit_bytes),
+                // Home 上报的 statvfs 当前可用字节，配额启用时做容量准入。
+                capacity_available_bytes: request.capacity_available_bytes,
+                // 存量纳管激活豁免容量线；新建恒为 false。
+                adopted: request.adopted,
             })
             .await
             .map_err(afs_transport::grpc::error_status::error_to_status)?;
@@ -590,6 +609,41 @@ impl OwnerRootsService for OwnerRootsRpc {
             .await
             .map_err(afs_transport::grpc::error_status::error_to_status)?;
         Ok(Response::new(afs_protocol::meta::RootTombstonesReply {}))
+    }
+
+    async fn update_root_quota(
+        &self,
+        request: Request<UpdateRootQuotaRequest>,
+    ) -> Result<Response<UpdateRootQuotaReply>, Status> {
+        let authenticated = authenticated_node_id(&self.0, &request)?;
+        let request = request.into_inner();
+        require_text(&request.request_id, "request_id")?;
+        require_text(&request.root_id, "root_id")?;
+        require_text(&request.home_node_id, "home_node_id")?;
+        require_text(&request.home_session_id, "home_session_id")?;
+        if let Some(authenticated) = authenticated
+            && authenticated != request.home_node_id
+        {
+            return Err(permission_denied(format!(
+                "authenticated node {authenticated} does not match home_node_id {}",
+                request.home_node_id
+            )));
+        }
+        self.0
+            .owner_roots
+            .update_root_quota(super::owner_roots::UpdateRootQuotaInput {
+                request_id: request.request_id,
+                root_id: request.root_id,
+                root_epoch: request.root_epoch,
+                home_node_id: request.home_node_id,
+                home_session_id: request.home_session_id,
+                quota_limit_bytes: request.quota_limit_bytes,
+                // Home 上报的 statvfs 当前可用字节；提额过同一容量准入。
+                capacity_available_bytes: request.capacity_available_bytes,
+            })
+            .await
+            .map_err(afs_transport::grpc::error_status::error_to_status)?;
+        Ok(Response::new(UpdateRootQuotaReply {}))
     }
 
     async fn lookup_root(
@@ -793,9 +847,18 @@ impl OwnerRootsService for OwnerRootsRpc {
         &self,
         request: Request<WatchRootCommandsRequest>,
     ) -> Result<Response<Self::WatchRootCommandsStream>, Status> {
+        let authenticated = authenticated_node_id(&self.0, &request)?;
         let request = request.into_inner();
         require_text(&request.node_id, "node_id")?;
         require_text(&request.session_id, "session_id")?;
+        if let Some(authenticated) = authenticated
+            && authenticated != request.node_id
+        {
+            return Err(permission_denied(format!(
+                "authenticated node {authenticated} does not match node_id {}",
+                request.node_id
+            )));
+        }
         let ownership = self
             .0
             .watch_budget

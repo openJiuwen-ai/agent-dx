@@ -378,13 +378,6 @@ impl Sandboxd {
         generation: u64,
         devices: &[adx_core::scheduling::DeviceAllocation],
     ) -> Result<Request<proto::StartRequest>> {
-        if spec.execution.user.is_some() || spec.execution.group.is_some() {
-            adx_observability::warn!(
-                environment_id = %spec.id,
-                runtime_class = %spec.runtime_class,
-                "sandboxd ignores tool user/group overrides and uses its configured identity"
-            );
-        }
         let mut config = self.config.clone();
         // Runtime capability metadata owns the guest paths. Never inherit caller
         // values that could redirect the privileged checkpoint handoff.
@@ -696,6 +689,7 @@ impl Sandboxd {
                     reason: RuntimeFailureReason::Missing,
                     exit_code: None,
                     message: "backend execution is absent".into(),
+                    quota: None,
                 }),
             });
         };
@@ -713,8 +707,7 @@ impl Sandboxd {
                     .clone()
                     .wait(self.request(proto::WaitRequest { id: physical }))
                     .await
-                    .map_err(unavailable)?
-                    .into_inner();
+                    .map_err(unavailable)?;
                 Ok(crate::RuntimeStatus {
                     running: false,
                     failure: Some(runtime_failure(result)),
@@ -753,14 +746,22 @@ pub fn start_request(
     devices: &[adx_core::scheduling::DeviceAllocation],
     config: &Config,
 ) -> Result<proto::StartRequest> {
-    build_start_request(
+    let mut request = build_start_request(
         spec,
         runtime_id,
         ownership_generation,
         devices,
         config,
         true,
-    )
+    )?;
+    request.process_user = spec
+        .execution
+        .numeric_process_user()?
+        .map(|user| proto::ProcessUser {
+            uid: user.uid,
+            gid: user.gid,
+        });
+    Ok(request)
 }
 
 pub(crate) fn build_start_request(
@@ -889,6 +890,12 @@ pub(crate) fn build_start_request(
         envs.insert("EXECD_TUNNEL_HTTP_PORT".into(), port.to_string());
         envs.insert("EXECD_TUNNEL_WS_PORT".into(), (port - 1).to_string());
     }
+    if let Some(limit) = options.tunnel_max_inflight {
+        envs.insert("ADX_TUNNEL_MAX_INFLIGHT".into(), limit.to_string());
+    }
+    if let Some(seconds) = options.tunnel_http_timeout_seconds {
+        envs.insert("ADX_TUNNEL_HTTP_TIMEOUT".into(), seconds.to_string());
+    }
     // Only the typed constructor option may configure runtime initialization.
     envs.remove("ADX_ENVIRONMENT_CWD");
     if let Some(cwd) = &options.cwd {
@@ -983,6 +990,7 @@ pub(crate) fn build_start_request(
         .transpose()?
         .unwrap_or_default();
     Ok(proto::StartRequest {
+        prefer_image_path: options.prefer_image_path.unwrap_or(false),
         xpu_allocations: xpu
             .into_iter()
             .map(|(kind, mut device_ids)| {
@@ -1602,8 +1610,7 @@ impl RuntimeDriver for Sandboxd {
             .clone()
             .wait(Request::new(proto::WaitRequest { id }))
             .await
-            .map_err(unavailable)?
-            .into_inner();
+            .map_err(unavailable)?;
         Ok(runtime_failure(result))
     }
     async fn observe(&self, runtime_id: &str) -> Result<crate::RuntimeStatus> {
@@ -1788,23 +1795,28 @@ impl Sandboxd {
     }
 }
 
-fn runtime_failure(result: proto::WaitResponse) -> adx_core::RuntimeFailure {
-    let oom = result
-        .message
-        .contains("sandbox was oom-killed by the kernel");
+fn runtime_failure(response: tonic::Response<proto::WaitResponse>) -> adx_core::RuntimeFailure {
+    use adx_core::RuntimeFailureReason::{Exited, OomKilled, RuntimeStopped};
+    let result = response.get_ref();
+    let (reason, message) = match response.metadata().get("sandboxd-exit-reason") {
+        Some(value) if value == "runtime_stopped" => (
+            RuntimeStopped,
+            "environment backend stopped before reporting the workload exit status",
+        ),
+        Some(value) if value == "oom_killed" => (OomKilled, "environment backend was OOM-killed"),
+        None if result.message
+            == "sandbox was oom-killed by the kernel (memory cgroup limit exceeded)" =>
+        {
+            (OomKilled, "environment backend was OOM-killed")
+        }
+        _ => (Exited, "environment backend exited"),
+    };
     adx_core::RuntimeFailure {
         probe_failure: None,
-        reason: if oom {
-            adx_core::RuntimeFailureReason::OomKilled
-        } else {
-            adx_core::RuntimeFailureReason::Exited
-        },
+        reason,
         exit_code: Some(result.exit_code),
-        message: if oom {
-            "environment backend was OOM-killed".into()
-        } else {
-            "environment backend exited".into()
-        },
+        message: message.into(),
+        quota: None,
     }
 }
 
@@ -2064,6 +2076,25 @@ mod tests {
         assert_eq!(request.envs["USER_ENV"], "kept");
         assert_eq!(request.envs["USER_VALUE"], "preserved");
         assert!(start_request(&spec, "i-7", 0, &[], &config).is_err());
+        let deployment_default = Config {
+            env: HashMap::from([("ADX_TUNNEL_HTTP_TIMEOUT".into(), "900".into())]),
+            ..Config::default()
+        };
+        let mut tunneled = spec.clone();
+        tunneled.execution.tunnel_http_port = Some(8766);
+        let inherited = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        assert_eq!(inherited.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "900");
+        tunneled.execution.tunnel_http_timeout_seconds = Some(3600);
+        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        assert_eq!(explicit.envs["ADX_TUNNEL_HTTP_TIMEOUT"], "3600");
+        tunneled.execution.tunnel_max_inflight = Some(32);
+        let explicit = start_request(&tunneled, "i-7", 7, &[], &deployment_default).unwrap();
+        assert_eq!(explicit.envs["ADX_TUNNEL_MAX_INFLIGHT"], "32");
+        tunneled.execution.tunnel_max_inflight = Some(65);
+        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
+        tunneled.execution.tunnel_max_inflight = Some(32);
+        tunneled.execution.tunnel_http_timeout_seconds = Some(0);
+        assert!(start_request(&tunneled, "i-7", 7, &[], &deployment_default).is_err());
         assert!(request.sandbox_id.is_empty());
         assert_eq!(request.labels["adx.runtime_id"], "i-7");
         assert_eq!(request.labels["adx.generation"], "7");

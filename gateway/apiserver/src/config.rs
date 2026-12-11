@@ -14,6 +14,9 @@ fn poll() -> u64 {
 fn unknown_create_retention() -> u64 {
     600
 }
+fn shutdown_timeout_seconds() -> u64 {
+    15
+}
 #[derive(Clone, Copy, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CreateMode {
@@ -56,9 +59,14 @@ pub struct WorkspaceAffinity {
     #[serde(default)]
     pub on_error: WorkspaceAffinityErrorPolicy,
 }
+pub use adx_core::oversubscription::Oversubscription;
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// An explicit object enables limit-derived requests; absence preserves caller requests.
+    #[serde(default)]
+    pub oversubscription: Option<Oversubscription>,
     #[serde(default)]
     pub e2b: Option<crate::e2b::Config>,
     #[serde(default)]
@@ -75,6 +83,12 @@ pub struct Config {
     /// Private Prometheus listener, independent of the public HTTP API.
     #[serde(default)]
     pub metrics_listen: Option<SocketAddr>,
+    /// Optional plain-HTTP `/readyz` listener for kubelet probes, for mtls
+    /// deployments where the main listener requires client certificates an
+    /// httpGet probe cannot present. Serves the same admission semantics as
+    /// the main listener's `/readyz`.
+    #[serde(default)]
+    pub readiness_listen: Option<SocketAddr>,
     #[serde(default)]
     pub create_mode: CreateMode,
     /// Persist a pre-execution Claim when local-first placement is enabled.
@@ -82,6 +96,12 @@ pub struct Config {
     pub persist_local_claim: bool,
     #[serde(default)]
     pub loopback_http: bool,
+    /// Explicit HTTP listener; user authentication is configured independently.
+    #[serde(default)]
+    pub allow_http_credentials: bool,
+    /// Trusted single-tenant deployment: all requests use this tenant with administrator access.
+    #[serde(default)]
+    pub unauthenticated_tenant: Option<String>,
     #[serde(default)]
     pub coordinator_address: String,
     pub discovery: Option<Discovery>,
@@ -100,6 +120,11 @@ pub struct Config {
     #[serde(default = "unknown_create_retention")]
     pub create_unknown_retention_seconds: u64,
     pub auth_cache_ttl_seconds: u64,
+    /// Graceful shutdown budget for in-flight management HTTP connections
+    /// and (when `ingress_mode: "embedded"`) the embedded Ingress drain.
+    /// Must cover the embedded Ingress `drain_timeout` in co-process deployments.
+    #[serde(default = "shutdown_timeout_seconds")]
+    pub shutdown_timeout_seconds: u64,
     #[serde(default)]
     pub agent_address: String,
     #[serde(default)]
@@ -111,6 +136,18 @@ pub struct Config {
 }
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(oversubscription) = &self.oversubscription {
+            oversubscription.validate()?;
+        }
+        if self
+            .unauthenticated_tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant.is_empty() || tenant != tenant.trim())
+        {
+            return Err(
+                "unauthenticated_tenant must be nonempty without surrounding whitespace".into(),
+            );
+        }
         if let Some(e2b) = &self.e2b {
             if let Err(error) = e2b.validate(self.runtime_profile.as_ref()) {
                 return Err(error.message.into());
@@ -141,6 +178,7 @@ impl Config {
             || self.auth_cache_ttl_seconds == 0
             || self.cache_entries == 0
             || self.create_unknown_retention_seconds == 0
+            || self.shutdown_timeout_seconds == 0
             || self.discovery.as_ref().is_some_and(|d| d.poll_seconds == 0)
         {
             return Err("positive RPC/cache bounds, TLS name and exactly one Coordinator discovery source required".into());
@@ -156,6 +194,15 @@ impl Config {
                 return Err("standalone Ingress must not configure ingress_control".into())
             }
             _ => {}
+        }
+        if self
+            .ingress_control
+            .as_ref()
+            .is_some_and(|control| control.unauthenticated_tenant != self.unauthenticated_tenant)
+        {
+            return Err(
+                "embedded Ingress and API Server must use the same unauthenticated_tenant".into(),
+            );
         }
         if !self.agent_address.is_empty() {
             let url = url::Url::parse(&self.agent_address)?;
@@ -190,5 +237,8 @@ impl Config {
     }
     pub fn timeout(&self) -> Duration {
         Duration::from_secs(self.rpc_timeout_seconds)
+    }
+    pub fn shutdown_timeout(&self) -> Duration {
+        Duration::from_secs(self.shutdown_timeout_seconds)
     }
 }

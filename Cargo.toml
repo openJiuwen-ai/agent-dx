@@ -1,12 +1,7 @@
 [workspace]
 resolver = "2"
+exclude = ["recipes/adx-run"]
 default-members = [
-    "agent/console",
-    "agent/crates/core",
-    "agent/crates/store",
-    "agent/activator",
-    "agent/api",
-    "agent/cli",
     "gateway/apiserver",
     "gateway",
     "crates/error",
@@ -24,12 +19,6 @@ default-members = [
     "platform/adxlet",
 ]
 members = [
-    "agent/console",
-    "agent/crates/core",
-    "agent/crates/store",
-    "agent/activator",
-    "agent/api",
-    "agent/cli",
     "gateway/apiserver",
     "gateway",
     "crates/error",

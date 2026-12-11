@@ -1,6 +1,6 @@
 # adxadmin
 
-`adxadmin` manages an ADX cluster through its public HTTPS administration API.
+`adxadmin` manages an ADX cluster through its public administration API.
 
 ```sh
 pipx install ./adxadmin-0.1.0rc2-py3-none-any.whl
@@ -8,8 +8,11 @@ adxadmin key create --tenant team-a
 adxadmin key list --tenant team-a
 ```
 
-HTTPS certificate and hostname verification is skipped by default; HTTPS and
-administrator API Key authentication are still required for remote endpoints.
+`--token-file` / `ADX_ADMIN_TOKEN_FILE` is optional: the client sends a configured
+Key or omits Authorization, and the server enforces authentication. HTTP is
+permitted without a Key; sending a Key over remote HTTP requires
+`--allow-http-credentials` on a deployment-controlled network.
+HTTPS certificate and hostname verification is skipped by default.
 Pass `--verify-tls` to trust system CAs, or `--ca` to enable verification with a
 PEM CA file.
 

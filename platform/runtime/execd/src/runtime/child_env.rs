@@ -62,7 +62,7 @@ pub(crate) fn apply_pty(command: &mut portable_pty::CommandBuilder) {
 }
 
 pub(crate) fn is_reserved(key: &OsStr) -> bool {
-    key.to_string_lossy().starts_with("ADX_")
+    key != "ADX_TOKEN" && key.to_string_lossy().starts_with("ADX_")
 }
 
 pub(crate) fn validate_override(key: &str) -> Result<(), String> {
@@ -87,14 +87,28 @@ mod tests {
                 OsString::from("/tmp/spec"),
             ),
             (OsString::from("USER_VALUE"), OsString::from("ok")),
+            (
+                OsString::from("ADX_TOKEN"),
+                OsString::from("application-token"),
+            ),
+            (
+                OsString::from("ADX_TOKEN_EXTRA"),
+                OsString::from("reserved"),
+            ),
         ]);
-        assert_eq!(values.len(), 2);
+        assert_eq!(values.len(), 3);
+        assert!(values.contains(&(
+            OsString::from("ADX_TOKEN"),
+            OsString::from("application-token")
+        )));
         assert!(values.iter().all(|(key, _)| !is_reserved(key)));
     }
 
     #[test]
     fn rejects_reserved_user_override() {
         assert!(validate_override("ADX_INTERNAL").is_err());
+        assert!(validate_override("ADX_TOKEN_EXTRA").is_err());
+        assert!(validate_override("ADX_TOKEN").is_ok());
         assert!(validate_override("USER_VALUE").is_ok());
     }
 }

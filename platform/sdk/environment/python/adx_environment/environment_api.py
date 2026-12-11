@@ -24,6 +24,7 @@ from .types import (
     ConnectionConfig,
     DataPlaneSecurityPolicy,
     Mount,
+    ProcessUser,
     VolumeSpec,
     VolumeInfo,
     _volume_id,
@@ -43,6 +44,7 @@ from .types import (
 )
 
 from .probes import ReadinessProbe, HealthcheckProbe
+from .tunnel_protocol import DEFAULT_MAX_INFLIGHT, validate_max_inflight
 
 logger = logging.getLogger(__name__)
 
@@ -200,9 +202,9 @@ class Environment:
     ) -> "Environment":
         """Create a new environment by restoring a READY reusable Snapshot.
 
-        Resource fields omitted from ``kwargs`` are inherited from the
-        Snapshot. Explicit resource fields must be compatible with its runtime;
-        the current Firecracker backend requires the original resource geometry.
+        Source defaults and explicit resource fields use the server's current
+        creation policy, including enabled oversubscription. Explicit runtime
+        limits must be compatible with restoring the saved execution.
         """
         value = snapshot_id.snapshot_id if isinstance(snapshot_id, SnapshotInfo) else snapshot_id
         explicit_resource_fields = frozenset(kwargs).intersection(_SNAPSHOT_RESOURCE_FIELDS)
@@ -211,6 +213,35 @@ class Environment:
             _snapshot_resource_fields=explicit_resource_fields,
             **kwargs,
         )
+
+    @classmethod
+    def list(
+        cls,
+        *,
+        page_token: Optional[str] = None,
+        page_size: Optional[int] = None,
+        timeout: float = 60,
+        connection: Optional[ConnectionConfig] = None,
+    ) -> Tuple[List[EnvironmentInfo], str]:
+        """List one directory page with bounded retries for transient read failures."""
+        if page_token is not None and not isinstance(page_token, str):
+            raise TypeError("page_token must be a string or None")
+        if page_size is not None and (type(page_size) is not int or not 1 <= page_size <= 1000):
+            raise ValueError("page_size must be between 1 and 1000")
+        client = EnvironmentClient(connection=connection) if connection is not None else EnvironmentClient()
+        try:
+            page = client.list_environments(page_token=page_token, page_size=page_size, timeout=timeout)
+            try:
+                items = [EnvironmentInfo(
+                    id=str(info["id"]), state=str(info["status"]), cpu=info.get("required_cpu"),
+                    memory=info.get("required_mem"), image=info.get("image"),
+                    failure=EnvironmentFailure(**info["failure"]) if info.get("failure") else None,
+                ) for info in page["items"]]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise EnvironmentError("environment list returned an invalid record") from exc
+            return items, str(page.get("nextPageToken") or "")
+        finally:
+            client.close()
 
     @staticmethod
     def _volume_info(payload: Mapping[str, Any]) -> VolumeInfo:
@@ -385,6 +416,8 @@ class Environment:
         detached: bool = False,
         node_id: Optional[str] = None,
         *,
+        tunnel_http_timeout_seconds: Optional[int] = None,
+        tunnel_max_inflight: Optional[int] = None,
         rootfs_readonly: Optional[bool] = None,
         labels: Optional[Dict[str, str]] = None,
         schedule_affinities: Optional[List[Dict[str, Any]]] = None,
@@ -394,6 +427,8 @@ class Environment:
         pause_policy: Optional[PausePolicy] = None,
         failover: bool = False,
         inherit_entrypoint: bool = False,
+        prefer_image_path: Optional[bool] = None,
+        process_user: Optional[ProcessUser] = None,
         readiness_probe: Optional[ReadinessProbe] = None,
         healthcheck_probe: Optional[HealthcheckProbe] = None,
         init_timeout: int = 30,
@@ -420,9 +455,9 @@ class Environment:
                 setting, including when replacing the source with *image* or
                 *rootfs*.
             user: Tool runtime POSIX user name or decimal UID; requires group.
-                Supported by Conch; unsupported runtimes fail explicitly.
+                Sandboxd accepts decimal IDs; Conch also resolves POSIX names.
             group: Tool runtime POSIX group name or decimal GID. Cannot combine
-                with an inherited entrypoint or a snapshot identity override.
+                with process_user, an inherited entrypoint or a snapshot override.
             runtime: Environment isolation runtime identifier. Defaults to
                 ``runsc`` and is validated by the runtime layer.
             cpu: CPU scheduling request in milli-cores (default 1000).
@@ -453,20 +488,35 @@ class Environment:
                 frontend derives the WebSocket tunnel port as
                 ``proxy_port - 1``. Defaults to 8766.
             tunnel_connect_timeout: Seconds to wait for the tunnel WebSocket.
+            tunnel_max_inflight: Maximum concurrent tunnel requests (1–64, default 32).
+                Requires upstream; fixed at creation and inherited on snapshot restore.
+            tunnel_http_timeout_seconds: HTTP wait for this new environment's
+                Execd and TunnelClient, from 1 through 86400 seconds. Requires
+                an upstream and cannot override a captured snapshot setting.
             detached: If True, ``kill()`` / context-manager exit skips teardown.
             xpu: Optional whole-device XPU request in ``type:model:count``
                 format. Leave ``model`` empty to accept any model. The first
                 version supports one ``gpu`` or ``npu`` request.
-            storage_mb: Temporary writable root filesystem capacity in MiB.
-                ``None`` uses the cluster default.
-            storage_limit_mb: Writable root filesystem hard limit in MiB. ``0``
-                uses *storage_mb* (or the cluster default when *storage_mb* is
-                omitted).
+            storage_mb: Writable root filesystem scheduling request in MiB.
+                With an explicit cluster oversubscription policy, API Server
+                instead derives the request from the effective limit and ratio.
+            storage_limit_mb: Writable root filesystem hard limit in MiB.
+                ``0`` uses *storage_mb*, or zero when both are omitted. With an
+                explicit cluster policy, a positive limit takes precedence over
+                *storage_mb*; otherwise a limit below the request is rejected.
+                Snapshot restores retain the saved resource geometry.
             failover: Restore this environment on the same node from its latest
                 local anonymous checkpoint after a environment failure.
             inherit_entrypoint: Start the effective ``Entrypoint`` and ``Cmd``
                 configured by an image and manage it as the environment workload.
                 This option is valid for fresh image or registered-template creates.
+            prefer_image_path: Prefer the image PATH over the request fallback
+                when True. Omitted keeps request precedence on fresh starts and
+                inherits the saved setting when restoring a snapshot.
+            process_user: Numeric UID/GID for sandboxd's initial process. Omitted
+                preserves the base OCI user on fresh starts and inherits on restore.
+                ProcessUser(uid=0, gid=0) explicitly selects root. Restored live
+                credentials and compatibility checks belong to the runtime.
             readiness_probe: One-time Execd startup check. Requires
                 ``inherit_entrypoint=True``; retries until first success or
                 ``init_timeout``. Failure raises ``EnvironmentError`` with
@@ -522,6 +572,12 @@ class Environment:
             raise TypeError("failover must be a boolean")
         if not isinstance(inherit_entrypoint, bool):
             raise TypeError("inherit_entrypoint must be a boolean")
+        if prefer_image_path is not None and not isinstance(prefer_image_path, bool):
+            raise TypeError("prefer_image_path must be a boolean or None")
+        if process_user is not None and not isinstance(process_user, ProcessUser):
+            raise TypeError("process_user must be a ProcessUser or None")
+        if process_user is not None and user is not None:
+            raise ValueError("process_user cannot be combined with user/group")
         if inherit_entrypoint and image is None:
             raise ValueError("inherit_entrypoint requires an image rootfs")
         if inherit_entrypoint and snapshot_id is not None:
@@ -566,8 +622,6 @@ class Environment:
             raise TypeError("storage_limit_mb must be an integer")
         if storage_limit_mb < 0:
             raise ValueError("storage_limit_mb must be 0 or greater")
-        if storage_mb is not None and 0 < storage_limit_mb < storage_mb:
-            raise ValueError("storage_limit_mb must be greater than or equal to storage_mb")
         if network is not None and not isinstance(network, NetworkPolicy):
             raise TypeError("network must be a NetworkPolicy or None")
         if connection is not None and not isinstance(connection, ConnectionConfig):
@@ -588,6 +642,20 @@ class Environment:
             raise TypeError("proxy_port must be an integer")
         if not 2 <= proxy_port <= 65535:
             raise ValueError("proxy_port must be between 2 and 65535")
+
+        if tunnel_max_inflight is not None:
+            validate_max_inflight(tunnel_max_inflight)
+            if upstream is None:
+                raise ValueError("tunnel_max_inflight requires upstream")
+            if snapshot_id is not None:
+                raise ValueError("tunnel_max_inflight cannot be combined with snapshot_id")
+        if tunnel_http_timeout_seconds is not None:
+            if type(tunnel_http_timeout_seconds) is not int or not 1 <= tunnel_http_timeout_seconds <= 86400:
+                raise ValueError("tunnel_http_timeout_seconds must be an integer between 1 and 86400")
+            if upstream is None:
+                raise ValueError("tunnel_http_timeout_seconds requires upstream")
+            if snapshot_id is not None:
+                raise ValueError("tunnel_http_timeout_seconds cannot be combined with snapshot_id")
 
         # ── port_forwardings ──────────────────────────────────────────────
         self._forwarded_ports: set = set()
@@ -652,6 +720,10 @@ class Environment:
             body["cwd"] = cwd
         if inherit_entrypoint:
             body["inheritEntrypoint"] = True
+        if prefer_image_path is not None:
+            body["preferImagePath"] = prefer_image_path
+        if process_user is not None:
+            body["processUser"] = process_user.to_dict()
         if readiness_probe is not None:
             body["readinessProbe"] = readiness_probe.to_dict()
         if healthcheck_probe is not None:
@@ -717,6 +789,10 @@ class Environment:
             # forwarded ports and EXECD_TUNNEL_* env injection, then returns a
             # stable /tunnel/{safeID} URL path.
             body["tunnel"] = {"enabled": True, "proxyPort": proxy_port}
+            if tunnel_http_timeout_seconds is not None:
+                body["tunnel"]["httpTimeoutSeconds"] = tunnel_http_timeout_seconds
+            if tunnel_max_inflight is not None:
+                body["tunnel"]["maxInflight"] = tunnel_max_inflight
 
         self._detached = detached
         self._image = image
@@ -744,6 +820,10 @@ class Environment:
         try:
             if readiness_probe is not None or healthcheck_probe is not None:
                 self._client.require_workload_probes()
+            if tunnel_http_timeout_seconds is not None:
+                self._client.require_tunnel_http_timeout()
+            if tunnel_max_inflight is not None:
+                self._client.require_tunnel_concurrency()
             create_info = self._create(body)
             environment_id = create_info.get("environmentId")
             if not isinstance(environment_id, str) or not environment_id:
@@ -760,6 +840,14 @@ class Environment:
                 tunnel_info = create_info.get("tunnel") or {}
                 if not isinstance(tunnel_info, dict):
                     tunnel_info = {}
+                confirmed_inflight = tunnel_info.get("maxInflight")
+                if tunnel_max_inflight is not None and confirmed_inflight != tunnel_max_inflight:
+                    raise RuntimeError("Environment API did not confirm the requested tunnel concurrency")
+                max_inflight = DEFAULT_MAX_INFLIGHT if confirmed_inflight is None else confirmed_inflight
+                validate_max_inflight(max_inflight)
+                confirmed_timeout = tunnel_info.get("httpTimeoutSeconds")
+                if tunnel_http_timeout_seconds is not None and confirmed_timeout != tunnel_http_timeout_seconds:
+                    raise RuntimeError("Environment API did not confirm the requested tunnel HTTP timeout")
                 self._tunnel_url = tunnel_info.get("proxyUrl") or f"http://127.0.0.1:{proxy_port}"
                 tunnel_url = tunnel_info.get("url") or tunnel_info.get("path")
                 safe_id = self._client._safe_id(self._sid)
@@ -777,7 +865,11 @@ class Environment:
                 # Only carry the JWT over a TLS tunnel. Plaintext mode is for
                 # auth-disabled local/dev frontends.
                 tunnel_token = self._client.token if tls else None
-                self._tunnel_client = TunnelClient(upstream, token=tunnel_token, environment_id=self._sid)
+                timeout_options = {} if confirmed_timeout is None else {"http_timeout_seconds": confirmed_timeout}
+                self._tunnel_client = TunnelClient(
+                    upstream, token=tunnel_token, environment_id=self._sid,
+                    max_inflight=max_inflight, **timeout_options,
+                )
                 logger.info(
                     "Starting TunnelClient: environment_id=%s name=%s url=%s timeout=%.1fs",
                     safe_id,
@@ -842,11 +934,15 @@ class Environment:
         environment_id: str,
         *,
         connection: Optional[ConnectionConfig] = None,
+        require_running: bool = True,
     ) -> "Environment":
         """Reconstruct a local handle for an existing environment by ID.
 
         The returned object owns only its local clients. ``close()`` never
         deletes the remote environment; use :meth:`delete` for explicit teardown.
+        ``require_running=False`` additionally attaches to a paused environment
+        so the caller can resume it explicitly. Every other non-running state
+        is still rejected.
         """
         if not isinstance(environment_id, str) or not environment_id.strip():
             raise ValueError("environment_id must be a non-empty string")
@@ -856,7 +952,8 @@ class Environment:
         client = EnvironmentClient() if connection is None else EnvironmentClient(connection=connection)
         try:
             info = client.environment_info(environment_id)
-            if str(info.get("status", "")).lower() != "running":
+            status = str(info.get("status", "")).lower()
+            if status != "running" and (require_running or status != "paused"):
                 raise RuntimeError(f"environment {environment_id} is not running: {info.get('status', 'unknown')}")
             environment = cls.__new__(cls)
             environment._sid = environment_id

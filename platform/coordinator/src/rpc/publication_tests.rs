@@ -93,15 +93,23 @@ async fn publication_race(action: &str) {
                 last_seen: tokio::time::Instant::now(),
                 inspected: true,
                 report: pb::RegisterNodeRequest::default(),
+                create_channel: Default::default(),
             },
         );
         state.scheduler.submit(spec.clone()).unwrap();
         state.specs.insert(spec.id.clone(), spec.clone());
         state
-            .create_requests
+            .lifecycle
+            .requests
             .insert(spec.id.clone(), ["review-request".into()].into());
         state.drive().await.unwrap();
-        state.environments[&spec.id].assignment.clone()
+        state
+            .lifecycle
+            .environments
+            .get(&spec.id)
+            .unwrap()
+            .assignment
+            .clone()
     };
     let record = EnvironmentRecord {
         observation: None,
@@ -137,6 +145,7 @@ async fn publication_race(action: &str) {
             .state
             .lock()
             .await
+            .lifecycle
             .environments
             .contains_key(&spec.id));
         assert_eq!(session.get(&spec.id).await.unwrap_err(), Error::NotFound);
@@ -165,9 +174,10 @@ async fn publication_race(action: &str) {
         }
         {
             let mut state = rpc.0.state.lock().await;
-            state.needs_recovery = true;
-            state.recover_authoritative_state().await.unwrap();
-            assert!(!state.environments.contains_key(&spec.id));
+            state.set_recovery(true);
+            drop(state);
+            let state = rpc.0.recovered_state().await.unwrap();
+            assert!(!state.lifecycle.environments.contains_key(&spec.id));
             assert!(!state
                 .scheduler
                 .snapshot()
@@ -184,19 +194,25 @@ async fn publication_race(action: &str) {
             let mut state = rpc.0.state.lock().await;
             if action == "local-rebuild" {
                 state
-                    .local_reservation_deadlines
+                    .lifecycle
+                    .deadlines
                     .insert(spec.id.clone(), (assignment.clone(), deadline));
             }
-            state.needs_recovery = true;
-            state.recover_authoritative_state().await.unwrap();
+            state.set_recovery(true);
+            drop(state);
+            let state = rpc.0.recovered_state().await.unwrap();
             assert_eq!(
-                state.environments.get(&spec.id).map(|e| &e.assignment),
-                Some(&assignment),
+                state
+                    .lifecycle
+                    .environments
+                    .get(&spec.id)
+                    .map(|e| e.assignment.clone()),
+                Some(assignment.clone()),
                 "catalog repair must retain an assignment already handed to a node"
             );
             assert_eq!(state.scheduler.pending(0).unwrap(), 0);
             if action == "local-rebuild" {
-                assert_eq!(state.local_reservation_deadlines[&spec.id].1, deadline);
+                assert_eq!(state.lifecycle.deadlines.get(&spec.id).unwrap().1, deadline);
             }
             assert!(state
                 .scheduler
@@ -209,13 +225,7 @@ async fn publication_race(action: &str) {
             rpc.commit(record.clone(), "boot".into()).await.unwrap(),
             record
         );
-        assert!(rpc
-            .0
-            .state
-            .lock()
-            .await
-            .local_reservation_deadlines
-            .is_empty());
+        assert!(rpc.0.state.lock().await.lifecycle.deadlines.is_empty());
         assert_eq!(session.get(&spec.id).await.unwrap().result, Some(record));
         return;
     }
@@ -243,6 +253,7 @@ async fn publication_race(action: &str) {
             .create_locks
             .lock()
             .unwrap()
+            .entries
             .get("publication:review-race")
             .and_then(std::sync::Weak::upgrade)
             .is_some(),
@@ -261,7 +272,7 @@ async fn publication_race(action: &str) {
             } else if action == "rebuild" {
                 let mut state = rpc.0.state.lock().await;
                 state.scheduler.retry(&assignment).unwrap();
-                state.environments.remove(&id);
+                state.lifecycle.environments.remove(&id);
             } else {
                 rpc.retry_initial(&id, &assignment).await?;
             }
@@ -286,10 +297,11 @@ async fn publication_race(action: &str) {
     let state = rpc.0.state.lock().await;
     assert_eq!(
         state
+            .lifecycle
             .environments
             .get(&spec.id)
-            .and_then(|entry| entry.result.as_ref()),
-        Some(&record),
+            .and_then(|entry| entry.result.clone()),
+        Some(record.clone()),
         "successful durable execution must remain in the authoritative reconciliation directory"
     );
     assert!(
@@ -307,10 +319,11 @@ async fn publication_race(action: &str) {
             .state
             .lock()
             .await
+            .lifecycle
             .environments
-            .get_mut(&spec.id)
-            .unwrap()
-            .result = None;
+            .update(&spec.id, |stored| {
+                Arc::make_mut(stored.unwrap()).result = None
+            });
         let changed = rpc.0.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();

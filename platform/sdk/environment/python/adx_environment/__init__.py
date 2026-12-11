@@ -13,6 +13,7 @@ from .types import (
     VolumeSpec,
     VolumeInfo,
     CreateOptions,
+    ProcessUser,
     NetworkPolicy,
     NetworkRule,
     NodeInfo,
@@ -41,6 +42,7 @@ SDK_CAPABILITIES = frozenset(
         "tunnel-proxy-port",
         "recoverable-commands",
         "multiplexed-command-watch",
+        "attach-paused-environment",
     }
 )
 
@@ -88,6 +90,7 @@ __all__ = [
     "VolumeSpec",
     "VolumeInfo",
     "CreateOptions",
+    "ProcessUser",
     "NetworkPolicy",
     "NetworkRule",
     "PortRange",

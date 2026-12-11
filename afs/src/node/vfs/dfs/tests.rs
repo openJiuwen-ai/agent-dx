@@ -489,6 +489,7 @@ impl DfsMeta for RecordingMeta {
         _: u64,
         inode_id: &InodeId,
         _: Option<(&InodeId, &[u8])>,
+        _: bool,
     ) -> Result<super::OpenedForRead> {
         let Some((registered, meta_term, writer_elsewhere)) =
             self.open_read_replies.lock().unwrap().pop_front()
@@ -1187,7 +1188,7 @@ impl ReadSourceProvider for CurrentExternalFixture {
                             },
                             data_endpoint: None,
                             load_hint: 0,
-                            read_grant: DfsReadGrant {
+                            grant: crate::dfs::SourceGrant::Copy(DfsReadGrant {
                                 namespace_id: request.namespace_id.clone(),
                                 file_version_id: request.file_version_id.clone(),
                                 layout_root_id: request.layout_root_id.clone(),
@@ -1196,7 +1197,7 @@ impl ReadSourceProvider for CurrentExternalFixture {
                                 expires_at_unix_ms: u64::MAX,
                                 fence: 1,
                                 token: "test-token".into(),
-                            },
+                            }),
                         }],
                     })
                 })
@@ -1322,9 +1323,9 @@ impl ChunkSink for FakeS3Store {
         Ok(staged
             .into_iter()
             .map(|chunk| {
-                self.puts.fetch_add(1, Ordering::SeqCst);
                 self.fixture
                     .insert_chunk(chunk.chunk.clone(), chunk.bytes().to_vec());
+                self.puts.fetch_add(1, Ordering::SeqCst);
                 StoredChunk::unreleased(ChunkReceipt {
                     operation_id: chunk.operation_id.clone(),
                     external_commit: Some(crate::dfs::ExternalCommitReceipt {
@@ -1931,3 +1932,5 @@ mod view_references;
 mod write_pipeline_ops;
 mod write_semantics;
 mod write_state;
+
+mod http_range_sources;

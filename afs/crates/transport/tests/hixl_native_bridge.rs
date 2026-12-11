@@ -1,4 +1,4 @@
-//! Runs the real bridge with fake CANN entrypoints and official SDK headers.
+//! Runs the real bridge with fake CANN and Fabric provider entrypoints and official SDK headers.
 #![cfg(feature = "hixl")]
 
 use std::{fs, path::PathBuf, process::Command};
@@ -22,6 +22,7 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         .arg("-std=c++17")
         .arg("-DAFS_HIXL_TEST_FAULT_INJECTION")
         .arg(format!("-I{}", sdk.join("include").display()))
+        // The fixture supplies Provider member definitions for this executable.
         .arg(root.join("tests/native/hixl_bridge_test.cc"))
         .arg(root.join("native/hixl.cc"))
         .arg(root.join("native/hixl_numa.cc"));
@@ -79,6 +80,10 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
     for scenario in [
         "roce",
         "roce-max-listen-port",
+        "roce-initialize-failure",
+        "roce-connect-failure",
+        "roce-pool-initialize-failure",
+        "roce-pool-connect-failure",
         "roce-pool-completed",
         "roce-pool-listen-port",
         "roce-pool-timeout",
@@ -106,6 +111,39 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
         "hccs-unknown-domain",
         "hccs-negative-domain",
         "reserve-export",
+        "roce-default-slot-count",
+        "fabric-capacity",
+        "fabric-invalid-pool",
+        "fabric-listen-port",
+        "fabric-sdk-tuning",
+        "fabric-sdk-partial",
+        "fabric-sdk-invalid",
+        "roce-rejects-fabric-sdk-options",
+        "fabric-unsupported-soc",
+        "fabric-unknown-domain",
+        "fabric-provider-unavailable",
+        "fabric-register-null-adxl-90",
+        "fabric-register-null-adxl-unknown",
+        "fabric-register-null-adxl-91",
+        "fabric-start-quarantine",
+        "fabric-register-timeout",
+        "fabric-initialize-timeout",
+        "fabric-connect-timeout",
+        "fabric-connect-failure",
+        "fabric-connect-exception",
+        "fabric-pinned-drain",
+        "fabric-deregister-retry",
+        "fabric-disconnect-timeout",
+        "fabric-peer-already-disconnected",
+        "fabric-deregister-timeout",
+        "fabric-free-retry",
+        "fabric-free-exception",
+        "fabric-free-unknown",
+        "fabric-write-timeout",
+        "roce-host-pool-limit",
+        "large-host-pool-alloc-failure",
+        "hccs-large-host-pool-alloc-failure",
+        "hccs-host-slot-pool-limit",
     ] {
         run(scenario);
     }
@@ -114,6 +152,62 @@ fn bridge_enforces_device_roce_direction_and_uncertain_submission_retention() {
     const PCI_UNKNOWN: &[(&str, &str)] = &[("0001:3a:0b.2", "-1\n")];
     const PCI_AMBIGUOUS: &[(&str, &str)] = &[("0000:3a:0b.2", "3\n"), ("0001:3a:0b.2", "4\n")];
     let mut failures = Vec::new();
+    for (scenario, affinity_case) in [
+        ("fabric-completed", "bind"),
+        ("fabric-partial-allocate", "bind"),
+        ("fabric-partial-register", "bind"),
+        ("fabric-allocate-exception", "bind"),
+        ("fabric-register-exception", "bind"),
+        ("fabric-completed", "no-overlap"),
+        ("fabric-completed", "unknown-pci"),
+        ("fabric-completed", "unknown-cpu"),
+        ("fabric-completed", "query-rejected"),
+        ("fabric-completed", "set-rejected"),
+        ("fabric-completed", "restore-rejected"),
+        ("fabric-register-null-vmm", "vmm"),
+    ] {
+        let topology = scratch.path().join(format!("{scenario}-{affinity_case}"));
+        let pci_root = topology.join("pci");
+        let cpu_root = topology.join("cpu");
+        let pci_devices = if affinity_case == "unknown-pci" {
+            PCI_UNKNOWN
+        } else {
+            PCI_KNOWN
+        };
+        for (bdf, node) in pci_devices {
+            let device = pci_root.join(bdf);
+            fs::create_dir_all(&device).unwrap();
+            fs::write(device.join("numa_node"), node).unwrap();
+        }
+        // 321 is on the device node but excluded by the owner mask.
+        for (cpu, node) in [(320, 3), (321, 3), (324, 3), (359, 4)] {
+            let cpu_dir = cpu_root.join(format!("cpu{cpu}"));
+            fs::create_dir_all(&cpu_dir).unwrap();
+            if affinity_case != "unknown-cpu" || node != 3 {
+                fs::create_dir(cpu_dir.join(format!("node{node}"))).unwrap();
+            }
+        }
+        let allowed: &[&str] = match affinity_case {
+            "no-overlap" => &["359"],
+            _ => &["320", "324", "359"],
+        };
+        let output = Command::new(&executable)
+            .arg(scenario)
+            .arg(pci_root)
+            .arg(cpu_root)
+            .arg(affinity_case)
+            .args(allowed)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            failures.push(format!(
+                "{scenario}/{affinity_case}: {}\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+
     let worker = ("worker_cpu", 4, "preferred");
     let pci = ("pci", 3, "preferred");
     let unknown = ("unknown", -1, "inherited");

@@ -33,8 +33,8 @@ use super::{
     types::{
         AttributeChange, BackendInode, CreatedFile, DirectoryEntry, DirectoryHandle, Entry,
         FileAttributes, FileHandle, FileKind, FileLockConflict, FileLockKind, FileLockOwner,
-        FileLockType, FilesystemCapacity, OpenOptions, ReleaseKind, RenameFlags, RequestContext,
-        SetAttrOptions, SpecialFileKind, SyncMode, WriteOptions,
+        FileLockType, FilesystemCapacity, OpenOptions, ReadRequest, ReleaseKind, RenameFlags,
+        RequestContext, SetAttrOptions, SpecialFileKind, SyncMode, WriteOptions,
     },
 };
 use crate::node::storage::{
@@ -51,6 +51,8 @@ pub(crate) const OPEN_PREFETCH_LIMIT: u64 = 4096;
 pub(crate) mod fuse_policy;
 mod mount_manager;
 mod native_home;
+/// ext4 project-quota 内核封装；`pub(crate)` 供 Node 装配注入配额设置。
+pub(crate) mod quota;
 pub mod remote;
 pub mod root;
 
@@ -162,6 +164,33 @@ impl OwnerFs {
         epoch: u64,
     ) -> Result<(FileAttributes, bool)> {
         self.require_local()?.workspace_attributes(id, epoch)
+    }
+
+    /// Disk hard-quota accounting of a workspace on this Home, for callers that
+    /// already hold Meta's authoritative location (the local workspace API).
+    /// `None` means the workspace has no quota; the limit is authoritative in
+    /// Meta, the used bytes come from the kernel project-quota accounting.
+    ///
+    /// 调用方已拿到 Meta 快照，因此这里不再重复 `lookup_root`：两次查询之间
+    /// 若发生删除重建，第二份快照会指向另一代次并把一次普通查询变成错误。
+    /// 远端 API 节点只有 root id 与 epoch，走 `OwnerFsPeerExecutor` 的同名
+    /// 方法（必须自己取一次 Meta）。
+    pub(crate) fn workspace_quota_at(
+        &self,
+        location: &root::RootLocation,
+    ) -> Result<Option<root::QuotaState>> {
+        self.require_local()?.workspace_quota_at(location)
+    }
+
+    /// 5.5 动态调额（Home 侧执行，调用方已持有 Meta 权威位置）：内核先生效
+    /// 并读回校验，再持久化 Meta；`None` 表示该 workspace 未启用配额。
+    pub(crate) fn update_workspace_quota_at(
+        &self,
+        location: &root::RootLocation,
+        limit: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.require_local()?
+            .update_workspace_quota_at(location, limit)
     }
 
     pub(crate) fn maintain_workspace_deletions(&self) -> Result<()> {
@@ -600,6 +629,28 @@ impl OwnerFsPeerExecutor {
         epoch: u64,
     ) -> Result<(FileAttributes, bool)> {
         self.local.workspace_attributes(id, epoch)
+    }
+
+    /// Workspace disk hard-quota accounting for an authenticated API node:
+    /// reads the kernel accounting on this Home. `None` means the workspace
+    /// has no quota; errors surface quota support/availability failures.
+    pub(crate) fn workspace_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.local.workspace_quota(id, epoch)
+    }
+
+    /// 5.5 动态调额（为认证 API 节点执行）：Home 内核先生效并读回校验，
+    /// 再持久化 Meta；`None` 表示该 workspace 未启用配额。
+    pub(crate) fn update_workspace_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+        limit: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.local.update_workspace_quota(id, epoch, limit)
     }
 
     pub(crate) fn workspace_outlet_layouts(
@@ -1441,10 +1492,10 @@ impl Backend for OwnerFs {
         &self,
         _: &RequestContext,
         handle: FileHandle,
-        offset: u64,
-        size: usize,
+        read: ReadRequest,
     ) -> Result<prost::bytes::Bytes> {
-        self.require_local()?.read_reply(handle, offset, size)
+        self.require_local()?
+            .read_reply(handle, read.offset, read.size)
     }
 
     fn write(
@@ -1828,6 +1879,82 @@ impl LocalOwnerFs {
             Some(_) => Err(stale("workspace epoch changed")),
             None => Err(stale("workspace is offline on Home")),
         }
+    }
+
+    /// 查询 workspace 的磁盘硬配额账面（本 Home 执行）。limit 以 Meta 记录
+    /// 为准，used 来自内核 project quota 账目；`None` 表示未启用配额。
+    fn workspace_quota(&self, id: &RootId, epoch: u64) -> Result<Option<root::QuotaState>> {
+        if id.0.is_empty() || epoch == 0 {
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                "workspace epoch must be positive",
+            ));
+        }
+        let Some(location) = self.roots.lookup_root_location(id)? else {
+            return Err(stale("workspace is offline on Home"));
+        };
+        if location.epoch != epoch {
+            return Err(stale("workspace epoch changed"));
+        }
+        self.roots.workspace_quota(&location)
+    }
+
+    /// 5.5 动态调额（本 Home 执行）：先查 Meta 权威位置，再走
+    /// [`RootManager::update_workspace_quota`] 的门禁顺序。
+    fn update_workspace_quota(
+        &self,
+        id: &RootId,
+        epoch: u64,
+        limit: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        if id.0.is_empty() || epoch == 0 {
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                "workspace epoch must be positive",
+            ));
+        }
+        let Some(location) = self.roots.lookup_root_location(id)? else {
+            return Err(stale("workspace is offline on Home"));
+        };
+        if location.epoch != epoch {
+            return Err(stale("workspace epoch changed"));
+        }
+        self.roots.update_workspace_quota(&location, limit)
+    }
+
+    /// 账面查询（调用方已持有 Meta 权威位置）：只校验本机是否仍是该代次的
+    /// Home，不再重复问 Meta。
+    fn workspace_quota_at(
+        &self,
+        location: &root::RootLocation,
+    ) -> Result<Option<root::QuotaState>> {
+        self.require_local_epoch(location)?;
+        self.roots.workspace_quota(location)
+    }
+
+    /// 调额（调用方已持有 Meta 权威位置）：理由同 [`Self::workspace_quota_at`]。
+    fn update_workspace_quota_at(
+        &self,
+        location: &root::RootLocation,
+        limit: u64,
+    ) -> Result<Option<root::QuotaState>> {
+        self.require_local_epoch(location)?;
+        self.roots.update_workspace_quota(location, limit)
+    }
+
+    /// 调用方带来的 Meta 位置必须属于本机。`RootManager` 会在 workspace 锁内
+    /// 再次核对缓存代次，这里只拒绝明显的外来/空身份。
+    fn require_local_epoch(&self, location: &root::RootLocation) -> Result<()> {
+        if location.id.0.is_empty() || location.epoch == 0 {
+            return Err(Error::coded(
+                afs_error::CLIENT_ARGUMENT_INVALID,
+                "workspace epoch must be positive",
+            ));
+        }
+        if location.home_node_id != self.roots.node_id() {
+            return Err(stale("workspace belongs to another Home"));
+        }
+        Ok(())
     }
 
     fn delete_workspace(&self, location: &root::RootLocation) -> Result<()> {
@@ -5341,6 +5468,9 @@ impl LocalOwnerFs {
                 uid: ctx.uid,
                 gid: ctx.gid,
                 mode,
+                // FUSE 根目录 mkdir 不带显式配额请求：启用配额时由 Home
+                // 门禁回落到默认 limit。
+                quota_limit_bytes: None,
             };
             let reservation = self.roots.reserve_workspace(name)?;
             if reservation.home_node_id == self.roots.node_id() {
@@ -8850,7 +8980,11 @@ mod tests {
             Ok(reservation)
         }
 
-        fn activate_root(&self, prepared: &PreparedRoot) -> Result<RootGrant> {
+        fn activate_root(
+            &self,
+            prepared: &PreparedRoot,
+            _capacity_available_bytes: u64,
+        ) -> Result<RootGrant> {
             let reservation = prepared.reservation();
             let pending = self.pending.lock().unwrap().remove(&reservation.id);
             if pending.as_ref() != Some(reservation) {
@@ -8862,6 +8996,7 @@ mod tests {
             self.active.lock().unwrap().insert(
                 reservation.id.clone(),
                 root::RootLocation {
+                    quota_limit_bytes: None,
                     id: reservation.id.clone(),
                     epoch: reservation.epoch,
                     home_node_id: self.node_id.clone(),
@@ -8982,6 +9117,7 @@ mod tests {
             self.active.lock().unwrap().insert(
                 record.id.clone(),
                 root::RootLocation {
+                    quota_limit_bytes: None,
                     id: record.id.clone(),
                     epoch: record.epoch,
                     home_node_id: self.node_id.clone(),
@@ -9032,7 +9168,11 @@ mod tests {
             Err(Error::coded(afs_error::NODE_VFS_UNIMPLEMENTED, "test"))
         }
 
-        fn activate_root(&self, _: &PreparedRoot) -> Result<RootGrant> {
+        fn activate_root(
+            &self,
+            _: &PreparedRoot,
+            _capacity_available_bytes: u64,
+        ) -> Result<RootGrant> {
             Err(Error::coded(afs_error::NODE_VFS_UNIMPLEMENTED, "test"))
         }
 
@@ -9049,6 +9189,7 @@ mod tests {
                 return Ok(None);
             }
             Ok(Some(root::RootLocation {
+                quota_limit_bytes: None,
                 id: id.clone(),
                 epoch: self.epoch.load(Ordering::SeqCst),
                 home_node_id: "node-a".to_owned(),
@@ -13162,12 +13303,7 @@ mod tests {
         struct TestPeer;
 
         impl PeerAuthenticator for TestPeer {
-            fn authenticate(
-                &self,
-                _: &tonic::metadata::MetadataMap,
-                _: Option<std::net::SocketAddr>,
-                _: Option<&[u8]>,
-            ) -> Result<String> {
+            fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> Result<String> {
                 Ok("node-b".into())
             }
         }
@@ -15741,6 +15877,7 @@ mod tests {
             active.insert(
                 id.clone(),
                 root::RootLocation {
+                    quota_limit_bytes: None,
                     id: id.clone(),
                     epoch,
                     home_node_id: "node-a".into(),
@@ -15843,6 +15980,7 @@ mod tests {
         meta.active.lock().unwrap().insert(
             id.clone(),
             root::RootLocation {
+                quota_limit_bytes: None,
                 id,
                 epoch,
                 home_node_id: "node-a".into(),

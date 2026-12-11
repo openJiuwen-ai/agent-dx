@@ -36,7 +36,15 @@ macro_rules! service_impl {
 }
 
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
+    type InspectNodeStream = futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
+    async fn inspect_node(&self, _: Request<pb::InspectNodeRequest>) -> Result<Response<Self::InspectNodeStream>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     type WatchNodesStream = futures_util::stream::Empty<Result<pb::NodeDirectory, Status>>;
+    type WatchHostPathPolicyStream = futures_util::stream::Empty<Result<pb::HostPathPolicyFrame, Status>>;
+    async fn watch_host_path_policy(&self, _: Request<pb::WatchHostPathPolicyRequest>) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     async fn watch_nodes(&self, _: Request<pb::WatchNodesRequest>) -> Result<Response<Self::WatchNodesStream>, Status> {
         Err(Status::unimplemented("network fixture has no node watch"))
     }
@@ -52,7 +60,10 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
 }, [
     reserve_local_environment(ClaimEnvironmentRequest) -> ClaimEnvironmentResponse,
     ensure_running(EnsureRunningRequest) -> GetEnvironmentResponse,
-    retire_dormant(GetEnvironmentRequest) -> EnvironmentResult,
+    retire_dormant(RetireDormantRequest) -> EnvironmentResult,
+    add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,
+    remove_denied_host_path(RemoveDeniedHostPathRequest) -> RemoveDeniedHostPathResponse,
+    list_denied_host_paths(ListDeniedHostPathsRequest) -> ListDeniedHostPathsResponse,
     get_environment_control(GetEnvironmentControlRequest) -> EnvironmentControlRecord,
     batch_get_environment_control(BatchGetEnvironmentControlRequest) -> BatchGetEnvironmentControlResponse,
     update_environment_control(UpdateEnvironmentControlRequest) -> EnvironmentControlRecord,
@@ -63,7 +74,6 @@ service_impl!(pb::coordinator_service_server::CoordinatorService, {
     forward_create(LocalEnvironmentCreateRequest) -> EnvironmentResult,
     unregister_node(UnregisterNodeRequest) -> UnregisterNodeResponse,
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
-    inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     create_environment(CreateEnvironmentRequest) -> EnvironmentResult,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
 ]);
@@ -194,6 +204,7 @@ service_impl!(pb::node_service_server::NodeService, {
     create_local_environment(LocalEnvironmentCreateRequest) -> EnvironmentResult,
     apply_node_upgrade_control(NodeUpgradeControl) -> NodeUpgradeInspection,
     inspect_node_upgrade(NodeUpgradeInspectRequest) -> NodeUpgradeInspection,
+    check_node_recovery_admission(NodeRecoveryAdmissionRequest) -> NodeRecoveryAdmissionResponse,
     wake_node_reconciliation(WakeNodeReconciliationRequest) -> WakeNodeReconciliationResponse,
     recover_environment(RecoverEnvironmentRequest) -> EnvironmentResult,
     get_session(GetNodeSessionRequest) -> GetNodeSessionResponse,

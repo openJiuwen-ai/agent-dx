@@ -241,7 +241,7 @@ fn source(chunk: &ChunkObject, key: String) -> SourceCandidate {
         },
         data_endpoint: None,
         load_hint: 0,
-        read_grant: DfsReadGrant {
+        grant: crate::dfs::SourceGrant::Copy(DfsReadGrant {
             namespace_id: NamespaceId::new("namespace"),
             file_version_id: FileVersionId::new("version"),
             layout_root_id: LayoutRootId::new("layout"),
@@ -250,7 +250,7 @@ fn source(chunk: &ChunkObject, key: String) -> SourceCandidate {
             expires_at_unix_ms: u64::MAX,
             fence: 1,
             token: "validated-by-engine".into(),
-        },
+        }),
     }
 }
 
@@ -1225,13 +1225,12 @@ fn corrupt_ready_cache_is_removed_and_refetched() {
     let mut out = [0; 8];
     assert_eq!(store.read_at(&staged.chunk.id, 0, &mut out).unwrap(), 8);
     let path = cache_path(dir.path(), "generation-1", &staged.chunk);
-    wait_for_file(&path);
-    store
-        .cache
-        .as_ref()
-        .unwrap()
-        .shared
-        .clear_resident_for_test();
+    let cache = store.cache.as_ref().unwrap();
+    let key = CacheKey::new("filesystem-a", "generation-1", &staged.chunk);
+    // File installation precedes Ready publication. A Pending read would
+    // return verified memory instead of checking the corrupted disk payload.
+    wait_for_ready_entry(cache, &key);
+    cache.shared.clear_resident_for_test();
     std::fs::write(&path, b"mutated!").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     out.fill(0);

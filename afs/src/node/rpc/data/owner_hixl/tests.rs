@@ -1,5 +1,6 @@
 use super::test_support::{MemoryExports, MemorySource, OPEN_HANDLE, memory_home};
 use super::*;
+use crate::node::rpc::hixl::HIXL_PROTOCOL_VERSION;
 use afs_protocol::node_data::{HixlSlotChecksumAlgorithm, OwnerHandle, RootAccess};
 use std::sync::atomic::Ordering;
 
@@ -36,6 +37,7 @@ fn negotiate_request(root: &str) -> OwnerNegotiateHixlRequest {
         client_engine_id: "127.0.0.1:7940".to_owned(),
         client_engine_generation: 3,
         protocol_version: HIXL_PROTOCOL_VERSION,
+        memory_kind: afs_protocol::node_data::HixlMemoryKind::ClassicHost as i32,
         transport: afs_protocol::node_data::HixlTransport::Roce as i32,
         buffer_pool_count: 0,
         buffer_pool_size_mib: 0,
@@ -135,13 +137,67 @@ fn session(service: &OwnerHixlService) -> u64 {
         .session_id
 }
 
+fn negotiate_from_peer(
+    service: &OwnerHixlService,
+    peer: &str,
+) -> Result<OwnerNegotiateHixlReply, Status> {
+    let mut request = negotiate_request("root-a");
+    request.access.as_mut().unwrap().holder_node_id = peer.to_owned();
+    service.negotiate_blocking(peer, request)
+}
+
+#[test]
+fn session32_home_limits_live_sessions_per_peer_and_keeps_global_limit() {
+    let (service, exports, _) = fixture(SLOT, 128);
+    let mut ids = Vec::new();
+    for _ in 0..32 {
+        let lease = negotiate_from_peer(&service, "node-b").unwrap();
+        assert_eq!(lease.lanes[0].export_slots, 128);
+        ids.push(lease.session_id);
+    }
+    assert_eq!(exports.active(), 0);
+    assert_eq!(
+        negotiate_from_peer(&service, "node-b").unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    for _ in 0..32 {
+        negotiate_from_peer(&service, "node-c").unwrap();
+    }
+    assert_eq!(
+        negotiate_from_peer(&service, "node-d").unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert!(
+        service
+            .close_blocking(
+                "node-b",
+                OwnerCloseHixlRequest {
+                    session_id: ids[0],
+                    home_session_id: "home-session-a".to_owned(),
+                },
+            )
+            .unwrap()
+            .drained
+    );
+    assert!(negotiate_from_peer(&service, "node-b").unwrap().session_id > ids[31]);
+}
+
 #[test]
 fn negotiation_reports_the_full_export_pool() {
-    let (service, _, _) = fixture(SLOT, 128);
-    let reply = service
+    use crate::config::MAX_OWNERFS_HIXL_SLOTS_PER_POOL;
+
+    for slots in [256, MAX_OWNERFS_HIXL_SLOTS_PER_POOL] {
+        let (service, _, _) = fixture(SLOT, slots);
+        let reply = service
+            .negotiate_blocking("node-b", negotiate_request("root-a"))
+            .unwrap();
+        assert_eq!(usize::try_from(reply.lanes[0].export_slots).unwrap(), slots);
+    }
+    let (service, _, _) = fixture(SLOT, MAX_OWNERFS_HIXL_SLOTS_PER_POOL + 1);
+    let error = service
         .negotiate_blocking("node-b", negotiate_request("root-a"))
-        .unwrap();
-    assert_eq!(reply.lanes[0].export_slots, 128);
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
 }
 
 #[test]
@@ -197,6 +253,129 @@ fn a_late_batch_prepare_cannot_publish_after_release() {
         },
         false,
     );
+}
+
+#[test]
+fn prepare_pin_survives_unrelated_release_history_churn() {
+    for batch in [false, true] {
+        let (service, exports, _) = batch_fixture(8);
+        let session_id = session(&service);
+        let (entered, resume) = exports.pause_next_export();
+        std::thread::scope(|scope| {
+            let prepare = |read_id: &str| {
+                if batch {
+                    service
+                        .prepare_batch_blocking("node-b", batch_request(session_id, read_id, "", 1))
+                        .map(|reply| OwnerReleaseHixlReadRequest {
+                            session_id,
+                            read_id: reply.read_id,
+                            engine_generation: reply.engine_generation,
+                            outcome: HixlReleaseOutcome::Completed as i32,
+                            content_validated: true,
+                        })
+                } else {
+                    prepare_window(&service, session_id, read_id, 0, SLOT as u64)
+                        .map(|reply| release_request(&reply, HixlReleaseOutcome::Completed))
+                }
+            };
+            let late = scope.spawn(move || prepare("slow"));
+            let churn = (|| {
+                entered.recv_timeout(Duration::from_secs(3))?;
+                for i in 0..=MAX_OWNER_HIXL_RELEASE_TOMBSTONES {
+                    let reply = prepare_window(&service, session_id, &format!("fast-{i}"), 0, 1)?;
+                    service.release_blocking(
+                        "node-b",
+                        release_request(&reply, HixlReleaseOutcome::Completed),
+                    )?;
+                }
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })();
+            resume.send(()).unwrap();
+            churn.unwrap();
+            let release = late.join().unwrap().unwrap();
+            assert_eq!(prepare("slow").unwrap(), release);
+            assert!(
+                service
+                    .release_blocking("node-b", release)
+                    .unwrap()
+                    .consumed
+            );
+        });
+        assert_eq!(exports.active(), 0);
+        assert_eq!(exports.quarantines.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn prepare_pin_is_bounded_and_reclaims_failed_attempts() {
+    let (service, exports, _) = batch_fixture(8);
+    let session_id = session(&service);
+    let active = {
+        let mut registry = service.lock_registry().unwrap();
+        let active = (0..MAX_OWNER_HIXL_PREPARING_READS_PER_SESSION)
+            .map(|_| service.track_read_prepare(&mut registry, "node-b", session_id, "same-id"))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(registry.sessions[&session_id].preparing_reads.len(), 1);
+        active
+    };
+    let error = prepare_window(&service, session_id, "overflow", 0, SLOT as u64).unwrap_err();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    drop(active);
+
+    exports.fail_export_at.store(1, Ordering::SeqCst);
+    let request = batch_request(session_id, "retry-batch", "", 1);
+    assert!(
+        service
+            .prepare_batch_blocking("node-b", request.clone())
+            .is_err()
+    );
+    {
+        let registry = service.lock_registry().unwrap();
+        assert!(registry.sessions[&session_id].preparing_reads.is_empty());
+        assert_eq!(registry.sessions[&session_id].preparing_count, 0);
+    }
+    assert_eq!(exports.active(), 0);
+    assert!(
+        !service
+            .prepare_batch_blocking("node-b", request)
+            .unwrap()
+            .slots
+            .is_empty()
+    );
+}
+
+#[test]
+fn prepare_pin_close_prevents_publication_and_rolls_back() {
+    for batch in [false, true] {
+        let (service, exports, _) = batch_fixture(8);
+        let session_id = session(&service);
+        let (entered, resume) = exports.pause_next_export();
+        std::thread::scope(|scope| {
+            let late = scope.spawn(|| {
+                if batch {
+                    service
+                        .prepare_batch_blocking("node-b", batch_request(session_id, "slow", "", 1))
+                        .map(|_| ())
+                } else {
+                    prepare_window(&service, session_id, "slow", 0, SLOT as u64).map(|_| ())
+                }
+            });
+            entered.recv_timeout(Duration::from_secs(3)).unwrap();
+            let close = service.close_blocking(
+                "node-b",
+                OwnerCloseHixlRequest {
+                    session_id,
+                    home_session_id: "home-session-a".into(),
+                },
+            );
+            resume.send(()).unwrap();
+            assert!(close.unwrap().drained);
+            assert!(late.join().unwrap().is_err());
+        });
+        assert_eq!(exports.active(), 0);
+        assert_eq!(exports.quarantines.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]
@@ -258,12 +437,103 @@ fn negotiate_authorizes_the_presented_grant_and_reports_lanes() {
         .negotiate_blocking("node-b", negotiate_request("root-x"))
         .unwrap_err();
     assert!(denied.message().contains("unknown root"));
-    let mut old = negotiate_request("root-a");
-    old.protocol_version += 1;
-    assert!(service.negotiate_blocking("node-b", old).is_err());
+    for version in [0, 2, 3] {
+        let mut unknown = negotiate_request("root-a");
+        unknown.protocol_version = version;
+        let error = service.negotiate_blocking("node-b", unknown).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unimplemented);
+    }
+    let mut unspecified = negotiate_request("root-a");
+    unspecified.memory_kind = 0;
+    let error = service
+        .negotiate_blocking("node-b", unspecified)
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
     let mut lanes = negotiate_request("root-a");
     lanes.lane_count = 2;
     assert!(service.negotiate_blocking("node-b", lanes).is_err());
+}
+
+#[test]
+fn fabric_home_admits_only_authorized_v1_hccs_in_its_verified_domain() {
+    use afs_protocol::node_data::{HixlMemoryKind, HixlTransport};
+    use afs_transport::hixl::ReadTransport;
+
+    let mut info = crate::node::rpc::hixl::test_support::engine("127.0.0.1:7930", 7, SLOT);
+    info.transport = ReadTransport::HccsFabric;
+    info.hccs_domain_id = Some(7);
+    let exports = Arc::new(MemoryExports::with_info(info, 4));
+    let service = OwnerHixlService::from_parts(
+        exports.clone(),
+        Arc::new(MemorySource::new(patterned(SLOT, 0), 3000)),
+    );
+    let mut request = negotiate_request("root-a");
+    request.memory_kind = HixlMemoryKind::FabricHost as i32;
+    request.transport = HixlTransport::Hccs as i32;
+    request.hccs_domain_id = Some(7);
+
+    for invalid in [
+        OwnerNegotiateHixlRequest {
+            memory_kind: HixlMemoryKind::ClassicHost as i32,
+            buffer_pool_count: 4,
+            buffer_pool_size_mib: 8,
+            ..request.clone()
+        },
+        OwnerNegotiateHixlRequest {
+            memory_kind: 0,
+            ..request.clone()
+        },
+        OwnerNegotiateHixlRequest {
+            memory_kind: i32::MAX,
+            ..request.clone()
+        },
+        OwnerNegotiateHixlRequest {
+            transport: HixlTransport::Roce as i32,
+            ..request.clone()
+        },
+        OwnerNegotiateHixlRequest {
+            buffer_pool_count: 4,
+            buffer_pool_size_mib: 8,
+            ..request.clone()
+        },
+        OwnerNegotiateHixlRequest {
+            hccs_domain_id: None,
+            ..request.clone()
+        },
+        OwnerNegotiateHixlRequest {
+            hccs_domain_id: Some(8),
+            ..request.clone()
+        },
+        OwnerNegotiateHixlRequest {
+            client_engine_generation: 0,
+            ..request.clone()
+        },
+    ] {
+        let error = service.negotiate_blocking("node-b", invalid).unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    let denied = OwnerNegotiateHixlRequest {
+        access: Some(access("root-x")),
+        ..request.clone()
+    };
+    let error = service.negotiate_blocking("node-b", denied).unwrap_err();
+    assert!(error.message().contains("unknown root"));
+    assert!(service.lock_registry().unwrap().sessions.is_empty());
+    assert_eq!(exports.active(), 0);
+
+    let (classic, _, _) = fixture(SLOT, 4);
+    let error = classic
+        .negotiate_blocking("node-b", request.clone())
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    let reply = service.negotiate_blocking("node-b", request).unwrap();
+    assert_eq!(reply.protocol_version, 1);
+    assert_eq!(reply.memory_kind, HixlMemoryKind::FabricHost as i32);
+    assert_eq!(reply.transport, HixlTransport::Hccs as i32);
+    assert_eq!(reply.buffer_pool_count, 0);
+    assert_eq!(reply.buffer_pool_size_mib, 0);
+    assert_eq!(reply.hccs_domain_id, Some(7));
+    assert_eq!(reply.lanes[0].engine_generation, 7);
 }
 
 #[test]
@@ -1575,12 +1845,14 @@ fn drained_sessions_leave_room_for_new_clients_but_live_sessions_remain_bounded(
         );
     }
     assert!(service.lock_registry().unwrap().sessions.len() <= 2 * MAX_OWNER_HIXL_SESSIONS);
-    for _ in 0..MAX_OWNER_HIXL_SESSIONS {
-        session(&service);
+    for peer in ["node-b", "node-c"] {
+        for _ in 0..(MAX_OWNER_HIXL_SESSIONS / 2) {
+            negotiate_from_peer(&service, peer).unwrap();
+        }
     }
     assert_eq!(
         service
-            .negotiate_blocking("node-b", negotiate_request("root-a"))
+            .negotiate_blocking("node-d", negotiate_request("root-a"))
             .unwrap_err()
             .code(),
         tonic::Code::ResourceExhausted
@@ -1694,9 +1966,9 @@ fn not_submitted_fences_a_prepare_that_has_not_arrived_and_checks_identity() {
 
 #[test]
 fn not_submitted_rolls_back_a_prepare_already_filling_exports() {
-    let (service, exports, _) = batch_fixture(8);
-    let session_id = session(&service);
     for (read_id, batch) in [("filling-window", false), ("filling-batch", true)] {
+        let (service, exports, _) = batch_fixture(8);
+        let session_id = session(&service);
         let (entered, resume) = exports.pause_next_export();
         std::thread::scope(|scope| {
             let late = scope.spawn(|| {
@@ -1711,6 +1983,13 @@ fn not_submitted_rolls_back_a_prepare_already_filling_exports() {
             entered.recv_timeout(Duration::from_secs(3)).unwrap();
             let result =
                 service.release_blocking("node-b", not_submitted_request(session_id, read_id));
+            service
+                .lock_registry()
+                .unwrap()
+                .session_mut(session_id, "node-b")
+                .unwrap()
+                .tombstones
+                .expire(Instant::now() + OWNER_HIXL_SESSION_TTL);
             resume.send(()).unwrap();
             assert!(result.unwrap().consumed);
             assert_eq!(
@@ -1719,8 +1998,9 @@ fn not_submitted_rolls_back_a_prepare_already_filling_exports() {
             );
         });
         assert_eq!(exports.active(), 0);
+        assert_eq!(exports.quarantines.load(Ordering::SeqCst), 0);
+        assert!(prepare_window(&service, session_id, read_id, 0, SLOT as u64).is_err());
     }
-    assert_eq!(exports.quarantines.load(Ordering::SeqCst), 0);
 }
 
 fn not_submitted_request(session_id: u64, read_id: &str) -> OwnerReleaseHixlReadRequest {

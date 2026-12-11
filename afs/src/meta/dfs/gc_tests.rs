@@ -2849,6 +2849,7 @@ fn open_read(reader: u64, inode_id: &str, name: Option<&str>) -> crate::meta::df
         session_id: "s".into(),
         reader,
         inode_id: InodeId::new(inode_id),
+        share_read_cache: false,
         name: name.map(|name| {
             (
                 NamespaceId::new("ns"),
@@ -3103,6 +3104,7 @@ async fn create_registers_its_handle_in_memory_and_writes_no_reference() {
 
 /// Cross the actual Node reporting path with a reopened Meta store. A transport
 /// delay keeps one low-numbered open reply in flight while a second is delivered.
+#[cfg(feature = "dfs")]
 #[tokio::test]
 async fn a_restart_preserves_a_live_reader_above_the_report_watermark() {
     use crate::node::gc::{GcControl, GcReferences, SoftReader};
@@ -3131,6 +3133,7 @@ async fn a_restart_preserves_a_live_reader_above_the_report_watermark() {
                     reader: entry.reader,
                     inode_id: entry.inode.clone(),
                     version_id: entry.version.clone(),
+                    share_read_cache: entry.shared,
                 })
                 .collect();
             let meta = self.meta.lock().unwrap().clone();

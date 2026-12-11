@@ -3,10 +3,89 @@ use adx_deployment::config::Deployment;
 use clap::{Parser, Subcommand};
 use redis::{aio::MultiplexedConnection, FromRedisValue};
 use serde_json::{json, Value};
-use std::{error::Error, path::PathBuf, time::Duration};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn tls_file(value: Option<&Path>, name: &str) -> redis::RedisResult<Vec<u8>> {
+    let path = value
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "Redis mTLS material is required for rediss://",
+                name.to_owned(),
+            ))
+        })?;
+    std::fs::read(&path).map_err(|error| {
+        redis::RedisError::from((
+            redis::ErrorKind::InvalidClientConfig,
+            "cannot read Redis TLS material",
+            format!("{name}: {}: {error}", path.display()),
+        ))
+    })
+}
+
+/// `rediss://` uses the AgentOS CA plus the ADX internal client identity.
+fn uses_tls(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("rediss:"))
+}
+
+fn redis_client(
+    url: &str,
+    tls_ca: Option<&Path>,
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+) -> redis::RedisResult<redis::Client> {
+    let material_configured = [tls_ca, tls_cert, tls_key]
+        .iter()
+        .any(|path| path.is_some_and(|path| !path.as_os_str().is_empty()));
+    if !uses_tls(url) && material_configured {
+        return Err(redis::RedisError::from((
+            redis::ErrorKind::InvalidClientConfig,
+            "Redis TLS material is configured but redis_url is not rediss://",
+        )));
+    }
+    if uses_tls(url) {
+        let root_cert = tls_file(tls_ca, "ADX_REDIS_TLS_CA")?;
+        let client_cert = tls_file(tls_cert, "ADX_REDIS_TLS_CERT")?;
+        let client_key = tls_file(tls_key, "ADX_REDIS_TLS_KEY")?;
+        // Do not surface the third-party error here: redis-rs may echo the
+        // connection string (which can carry a password) in its Display.
+        redis::Client::build_with_tls(
+            url,
+            redis::TlsCertificates {
+                client_tls: Some(redis::ClientTlsConfig {
+                    client_cert,
+                    client_key,
+                }),
+                root_cert: Some(root_cert),
+            },
+        )
+        .map_err(|_| {
+            redis::RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "invalid Redis mTLS configuration for rediss://",
+            ))
+        })
+    } else {
+        redis::Client::open(url).map_err(|_| {
+            redis::RedisError::from((redis::ErrorKind::InvalidClientConfig, "invalid Redis URL"))
+        })
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -93,10 +172,19 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    let deployment =
-        Deployment::load(&cli.config).map_err(|_| "cannot load ADX deployment configuration")?;
-    let client = redis::Client::open(deployment.redis_url)
-        .map_err(|_| "invalid configured Redis endpoint")?;
+    let deployment = Deployment::load(&cli.config).map_err(|error| {
+        format!(
+            "cannot load ADX deployment configuration {}: {error}",
+            cli.config.display()
+        )
+    })?;
+    let client = redis_client(
+        &deployment.redis_url,
+        deployment.redis_tls_ca.as_deref(),
+        deployment.redis_tls_cert.as_deref(),
+        deployment.redis_tls_key.as_deref(),
+    )
+    .map_err(|error| format!("invalid configured Redis endpoint: {error}"))?;
     let mut connection = match tokio::time::timeout(
         QUERY_TIMEOUT,
         // QUERY_TIMEOUT is the inspection command's authoritative response budget.

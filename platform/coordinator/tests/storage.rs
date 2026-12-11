@@ -11,6 +11,8 @@ mod common;
 mod counter_compaction;
 #[path = "storage/dormancy.rs"]
 mod dormancy;
+#[path = "storage/lease.rs"]
+mod lease;
 #[path = "storage/master_upgrade.rs"]
 mod master_upgrade;
 #[path = "storage/node_retirement.rs"]
@@ -27,8 +29,12 @@ mod publication_regressions;
 mod receipt_expiry;
 #[path = "support/recovery_profile.rs"]
 mod recovery_profile;
+#[path = "common/redis_proxy.rs"]
+pub mod redis_proxy;
 #[path = "storage/snapshot_preparation.rs"]
 mod snapshot_preparation;
+#[path = "storage/standby.rs"]
+mod standby;
 #[path = "storage/transport_recovery.rs"]
 mod transport_recovery;
 use adx_coordinator::{storage::StoredNode, Coordinator, Node, Placement};
@@ -1265,7 +1271,16 @@ async fn sqlite_replays_pause_and_resume_after_redis_and_node_sink_restart() {
     drop(sink);
     rig.start().await;
     let sink = JournalSink::new(tmp.path().join("degraded.sqlite"), upstream);
-    sink.recover(&[initial]).await.unwrap();
+    let recovered = sink.recover(std::slice::from_ref(&initial)).await.unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].record, resumed);
+    assert_eq!(sink.pending().await.unwrap(), 2);
+    assert_eq!(
+        session.snapshot().await.unwrap().environments["journal"].result,
+        Some(initial)
+    );
+    // Recovery reads local facts first; publication follows accounting repair.
+    sink.flush().await.unwrap();
     let snapshot = session.snapshot().await.unwrap();
     assert_eq!(snapshot.environments["journal"].result, Some(resumed));
     assert_eq!(snapshot.routes().unwrap().len(), 1);

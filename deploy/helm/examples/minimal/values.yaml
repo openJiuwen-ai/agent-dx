@@ -1,0 +1,10 @@
+# Replace the images and payload path with matching artifacts before installation.
+images:
+  control: example.invalid/adx-control:v1
+  node: example.invalid/adx-node:v1
+
+runtime_payload_path: /opt/adx/runtime/0000000000000000000000000000000000000000000000000000000000000000.erofs
+
+node:
+  sfs:
+    enabled: false

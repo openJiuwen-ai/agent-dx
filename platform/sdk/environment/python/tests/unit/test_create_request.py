@@ -17,9 +17,41 @@ from adx_environment import (
     LocalRootfs,
     TrafficPolicy,
 )
+from adx_environment._transport import EnvironmentError as SDKEnvironmentError
 
 
 class CreateRequestTests(unittest.TestCase):
+    def test_sandboxd_start_options_reach_http_without_changing_defaults(self):
+        import adx_environment as sdk
+        default_body = self.capture_create()
+        self.assertNotIn("preferImagePath", default_body)
+        self.assertNotIn("processUser", default_body)
+        for prefer, uid, gid in ((True, 1001, 1002), (False, 0, 0)):
+            body = self.capture_create(
+                prefer_image_path=prefer, process_user=sdk.ProcessUser(uid=uid, gid=gid),
+                env={"PATH": "/caller/bin"},
+            )
+            self.assertEqual(body["preferImagePath"], prefer)
+            self.assertEqual(body["processUser"], {"uid": uid, "gid": gid})
+            self.assertEqual(body["env"]["PATH"], "/caller/bin")
+            self.assertNotIn("user", body)
+            self.assertNotIn("group", body)
+
+    def test_invalid_sandboxd_start_options_never_open_transport(self):
+        import adx_environment as sdk
+        for value in (1, "true", []):
+            with self.subTest(value=value), self.assertRaises(TypeError):
+                Environment(image="image", prefer_image_path=value, connection=self.connection)
+        with self.assertRaises(TypeError):
+            Environment(image="image", process_user={"uid": 0, "gid": 0}, connection=self.connection)
+        with self.assertRaises(ValueError):
+            Environment(image="image", user="1001", group="1002",
+                        process_user=sdk.ProcessUser(uid=0, gid=0), connection=self.connection)
+        for uid, gid in ((-1, 0), (0, 4294967295), (True, 0), (0, "1")):
+            with self.subTest(uid=uid, gid=gid), self.assertRaises(ValueError):
+                sdk.ProcessUser(uid=uid, gid=gid)
+        self.assert_no_transport_setup()
+
     def test_local_rootfs_sends_node_path_and_preserves_environment(self):
         with Environment(
             rootfs=LocalRootfs(path="/var/lib/agentos/images/tools/rootfs"),
@@ -66,8 +98,132 @@ class CreateRequestTests(unittest.TestCase):
         self.assertNotIn("autoResume", body)
         self.assertEqual(body["pauseOptions"]["retention"], {"kind": "forever"})
 
+    def create_tunneled_environment(self):
+        return Environment(
+            image="adx-contract-fixture:1",
+            name="shared",
+            detached=True,
+            upstream="http://127.0.0.1:9000",
+            tunnel_http_timeout_seconds=3600,
+            connection=self.connection,
+        )
+
+    def test_tunnel_http_timeout_is_rejected_before_create_if_unsupported(self):
+        self.capabilities = ["workload-probes-v1"]
+        with self.assertRaisesRegex(SDKEnvironmentError, "does not support tunnel HTTP timeouts"):
+            self.create_tunneled_environment()
+        self.assertEqual(
+            [(request.method, request.url.path) for request in self.exchanges],
+            [("GET", "/api/environment/v1/capabilities")],
+        )
+
+    def test_tunnel_http_timeout_requires_confirmation_and_preserves_ownership(self):
+        self.capabilities = ["tunnel-http-timeout-v1"]
+        capability = ("GET", "/api/environment/v1/capabilities")
+        create = ("POST", "/api/environment/v1/environments")
+        delete = ("DELETE", "/api/environment/v1/environments/create-contract")
+        for confirmed, newly_created, expected in (
+            (3600, True, [capability, create]),
+            (None, True, [capability, create, delete]),
+            (600, False, [capability, create]),
+        ):
+            with self.subTest(confirmed=confirmed, newly_created=newly_created):
+                self.create_response["newlyCreated"] = newly_created
+                self.create_response["tunnel"] = (
+                    {} if confirmed is None else {"httpTimeoutSeconds": confirmed}
+                )
+                start = len(self.exchanges)
+                with patch("adx_environment.tunnel_client.TunnelClient") as client:
+                    client.return_value.start.return_value = True
+                    if confirmed == 3600:
+                        with self.create_tunneled_environment():
+                            self.assertEqual(client.call_args.kwargs["http_timeout_seconds"], 3600)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                            self.create_tunneled_environment()
+                        client.assert_not_called()
+                exchanges = self.exchanges[start:]
+                self.assertEqual([(request.method, request.url.path) for request in exchanges], expected)
+                body = json.loads(exchanges[1].content)
+                self.assertEqual(body["tunnel"]["httpTimeoutSeconds"], 3600)
+                self.assertNotIn("ADX_TUNNEL_HTTP_TIMEOUT", body.get("env", {}))
+
+    def create_concurrency_environment(self):
+        return Environment(
+            image="adx-contract-fixture:1",
+            name="shared",
+            detached=True,
+            upstream="http://127.0.0.1:9000",
+            tunnel_max_inflight=32,
+            connection=self.connection,
+        )
+
+    def test_tunnel_max_inflight_is_rejected_before_create_if_unsupported(self):
+        self.capabilities = ["workload-probes-v1"]
+        with self.assertRaisesRegex(SDKEnvironmentError, "does not support tunnel concurrency"):
+            self.create_concurrency_environment()
+        self.assertEqual(
+            [(request.method, request.url.path) for request in self.exchanges],
+            [("GET", "/api/environment/v1/capabilities")],
+        )
+
+    def test_tunnel_max_inflight_requires_confirmation_and_preserves_ownership(self):
+        self.capabilities = ["tunnel-concurrency-v1"]
+        capability = ("GET", "/api/environment/v1/capabilities")
+        create = ("POST", "/api/environment/v1/environments")
+        delete = ("DELETE", "/api/environment/v1/environments/create-contract")
+        for confirmed, newly_created, expected in (
+            (32, True, [capability, create]),
+            (None, True, [capability, create, delete]),
+            (16, False, [capability, create]),
+        ):
+            with self.subTest(confirmed=confirmed, newly_created=newly_created):
+                self.create_response["newlyCreated"] = newly_created
+                self.create_response["tunnel"] = (
+                    {} if confirmed is None else {"maxInflight": confirmed}
+                )
+                start = len(self.exchanges)
+                with patch("adx_environment.tunnel_client.TunnelClient") as client:
+                    client.return_value.start.return_value = True
+                    if confirmed == 32:
+                        with self.create_concurrency_environment():
+                            self.assertEqual(client.call_args.kwargs["max_inflight"], 32)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                            self.create_concurrency_environment()
+                        client.assert_not_called()
+                exchanges = self.exchanges[start:]
+                self.assertEqual([(request.method, request.url.path) for request in exchanges], expected)
+                body = json.loads(exchanges[1].content)
+                self.assertEqual(body["tunnel"]["maxInflight"], 32)
+                self.assertNotIn("ADX_TUNNEL_MAX_INFLIGHT", body.get("env", {}))
+
+    def test_omitted_tunnel_concurrency_uses_persisted_setting(self):
+        for confirmed in (None, 16, 32, 64):
+            with self.subTest(confirmed=confirmed):
+                self.create_response["tunnel"] = {} if confirmed is None else {"maxInflight": confirmed}
+                with patch("adx_environment.tunnel_client.TunnelClient") as client:
+                    client.return_value.start.return_value = True
+                    with Environment(image="image", upstream="localhost:9000", detached=True,
+                                     connection=self.connection):
+                        self.assertEqual(client.call_args.kwargs["max_inflight"], confirmed or 32)
+
+    def test_invalid_tunnel_concurrency_never_opens_transport(self):
+        for value in (0, -1, 65, 1024, True, 1.5, "32"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                Environment(image="image", upstream="localhost:9000", tunnel_max_inflight=value,
+                            connection=self.connection)
+        with self.assertRaisesRegex(ValueError, "requires upstream"):
+            Environment(image="image", tunnel_max_inflight=32, connection=self.connection)
+        with self.assertRaisesRegex(ValueError, "snapshot_id"):
+            Environment(snapshot_id="saved", upstream="localhost:9000", tunnel_max_inflight=32,
+                        connection=self.connection)
+        self.assert_no_transport_setup()
+
     def setUp(self):
         self.exchanges = []
+        self.capabilities = []
+        self.create_response = {"environmentId": "create-contract", "status": "running"}
         self.http_clients = []
         self.connection = ConnectionConfig(server_address="create.adx.test:7443", token="fixture-token")
         self.pool_patch = patch(
@@ -89,8 +245,12 @@ class CreateRequestTests(unittest.TestCase):
 
     def answer_gateway_request(self, request):
         self.exchanges.append(request)
+        if request.method == "GET" and request.url.path == "/api/environment/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": self.capabilities})
+        if request.method == "DELETE" and request.url.path == "/api/environment/v1/environments/create-contract":
+            return httpx.Response(200, json={})
         if request.method == "POST" and request.url.path == "/api/environment/v1/environments":
-            final_event = json.dumps({"environmentId": "create-contract", "status": "running"})
+            final_event = json.dumps(self.create_response)
             return httpx.Response(
                 200,
                 headers={"Content-Type": "text/event-stream"},
@@ -119,8 +279,9 @@ class CreateRequestTests(unittest.TestCase):
         self.assertEqual(self.exchanges, [])
 
     def test_tool_identity_reaches_create_and_is_optional(self):
-        body = self.capture_create(runtime="conch", user="1001", group="1002")
-        self.assertEqual((body["user"], body["group"]), ("1001", "1002"))
+        for runtime in ("conch", "runsc"):
+            body = self.capture_create(runtime=runtime, user="1001", group="1002")
+            self.assertEqual((body["user"], body["group"]), ("1001", "1002"))
         body = self.capture_create()
         self.assertNotIn("user", body)
         self.assertNotIn("group", body)
@@ -294,6 +455,7 @@ class CreateRequestTests(unittest.TestCase):
             ({"storage_mb": 8192}, (8192, 0)),
             ({"storage_mb": 8192, "storage_limit_mb": 12288}, (8192, 12288)),
             ({"storage_mb": 8192, "storage_limit_mb": 8192}, (8192, 8192)),
+            ({"storage_mb": 8192, "storage_limit_mb": 4096}, (8192, 4096)),
             ({"storage_limit_mb": 12288}, (None, 12288)),
         )
         for options, expected in cases:
@@ -312,7 +474,6 @@ class CreateRequestTests(unittest.TestCase):
             ({"storage_limit_mb": True}, TypeError),
             ({"storage_limit_mb": "8192"}, TypeError),
             ({"storage_limit_mb": -8192}, ValueError),
-            ({"storage_mb": 8192, "storage_limit_mb": 4096}, ValueError),
         )
         for options, error_type in cases:
             with self.subTest(options=options), self.assertRaises(error_type):

@@ -27,6 +27,7 @@ _POLL_THRESHOLD = 30
 _POLL_INTERVAL = 10
 _POLL_RETRY_DELAY = 1  # seconds between failed wait calls
 _WAIT_READ_RETRY_BUDGET = 30.0
+_WAIT_INITIAL_READ_ATTEMPTS = 3
 _COMMAND_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _WaitResult = TypeVar("_WaitResult")
 
@@ -140,7 +141,7 @@ class UnsupportedFeature(RuntimeError):
         self.request_id = request_id
 
 
-class ResourceExhausted(RuntimeError):
+class ResourceExhausted(EnvironmentError):
     def __init__(
         self,
         message: str,
@@ -148,11 +149,18 @@ class ResourceExhausted(RuntimeError):
         environment_id: str = "",
         command_id: str = "",
         request_id: Optional[str] = None,
+        response: Optional[EnvironmentHTTPError] = None,
     ):
-        super().__init__(message)
-        self.environment_id = environment_id
+        super().__init__(
+            message, environment_id=environment_id, request_id=request_id,
+            code=response.code if response is not None else "RESOURCE_EXHAUSTED",
+            retry=response.retry if response is not None else None,
+            outcome=response.outcome if response is not None else None,
+            operation_id=response.operation_id if response is not None else None,
+            request_forwarded=response.request_forwarded if response is not None else None,
+        )
+        self.status_code = response.status_code if response is not None else None
         self.command_id = command_id
-        self.request_id = request_id
 
 
 def _validate_command_id(command_id: str) -> str:
@@ -227,6 +235,9 @@ def _result(snapshot: dict) -> CommandResult:
         stdout_truncated=stdout_truncated,
         stderr_truncated=stderr_truncated,
         exit_signal=snapshot.get("exit_signal"),
+        output_complete=snapshot.get("output_complete"),
+        stdout_end_reason=snapshot.get("stdout_end_reason"),
+        stderr_end_reason=snapshot.get("stderr_end_reason"),
     )
 
 
@@ -399,15 +410,19 @@ class CommandHandle:
         finally:
             task.cancel()
 
-    def _wait_snapshot(self, deadline: Optional[float]) -> dict:
+    def _wait_snapshot(self, deadline: Optional[float], *, max_attempts: Optional[int] = None) -> dict:
         retry_deadline = time.monotonic() + _WAIT_READ_RETRY_BUDGET
         if deadline is not None:
             retry_deadline = min(retry_deadline, deadline)
+        attempts = 0
         while True:
+            attempts += 1
             try:
                 return self._raw_snapshot(deadline=min(time.monotonic() + _POLL_INTERVAL, retry_deadline))
             except (httpx.TransportError, EnvironmentError) as error:
                 if not _retryable_wait_read(error):
+                    raise
+                if max_attempts is not None and attempts >= max_attempts:
                     raise
                 remaining = retry_deadline - time.monotonic()
                 if remaining <= 0:
@@ -416,16 +431,20 @@ class CommandHandle:
                 if time.monotonic() >= retry_deadline:
                     raise
 
-    async def _wait_snapshot_async(self, deadline: Optional[float]) -> dict:
+    async def _wait_snapshot_async(self, deadline: Optional[float], *, max_attempts: Optional[int] = None) -> dict:
         retry_deadline = time.monotonic() + _WAIT_READ_RETRY_BUDGET
         if deadline is not None:
             retry_deadline = min(retry_deadline, deadline)
+        attempts = 0
         while True:
+            attempts += 1
             try:
                 read_deadline = min(time.monotonic() + _POLL_INTERVAL, retry_deadline)
                 return await self._wait_in_worker(partial(self._raw_snapshot, deadline=read_deadline), read_deadline)
             except (httpx.TransportError, EnvironmentError) as error:
                 if not _retryable_wait_read(error):
+                    raise
+                if max_attempts is not None and attempts >= max_attempts:
                     raise
                 remaining = retry_deadline - time.monotonic()
                 if remaining <= 0:
@@ -438,8 +457,10 @@ class CommandHandle:
         """Wait with periodic activity reads without killing the command.
 
         Deadline expiry during a retryable periodic read returns the last
-        observed running state with ``WAIT_TIMEOUT``. Initial read failures
-        and nonretryable errors still raise.
+        observed running state with ``WAIT_TIMEOUT``. Watch-backed waits make
+        at most three initial read attempts within the existing retry budget;
+        exhausted reads and nonretryable errors still raise. A zero timeout
+        remains a one-shot status query.
         """
         increment("command_wait_total")
         started = time.monotonic()
@@ -449,7 +470,10 @@ class CommandHandle:
         # foreground execution to recover a terminal result).
         read_deadline = started + _POLL_INTERVAL if deadline == started else deadline
         try:
-            snapshot = self._raw_snapshot(deadline=read_deadline if connection is not None else None)
+            if connection is None or deadline == started:
+                snapshot = self._raw_snapshot(deadline=read_deadline if connection is not None else None)
+            else:
+                snapshot = self._wait_snapshot(deadline, max_attempts=_WAIT_INITIAL_READ_ATTEMPTS)
             if str(snapshot.get("status", "")).upper() in ("PENDING", "RUNNING"):
                 if connection is None:
                     try:
@@ -502,6 +526,7 @@ class CommandHandle:
         caller activity visible while the remote command is still running.
         A retryable periodic read reaching the wait deadline returns the last
         observed running state with ``WAIT_TIMEOUT``, as in :meth:`wait`.
+        Initial reads use the same bounded retries and zero-timeout behavior.
         """
         started = time.monotonic()
         deadline = None if timeout is None else started + max(0, timeout)
@@ -512,7 +537,14 @@ class CommandHandle:
 
         increment("command_wait_total")
         try:
-            snapshot = await self._wait_in_worker(partial(self._raw_snapshot, deadline=read_deadline), read_deadline)
+            if deadline == started:
+                snapshot = await self._wait_in_worker(
+                    partial(self._raw_snapshot, deadline=read_deadline), read_deadline,
+                )
+            else:
+                snapshot = await self._wait_snapshot_async(
+                    deadline, max_attempts=_WAIT_INITIAL_READ_ATTEMPTS,
+                )
             if str(snapshot.get("status", "")).upper() in ("PENDING", "RUNNING"):
                 from ._command_watch import manager_for
 
@@ -631,9 +663,10 @@ class Commands:
                         command_id=stable_id,
                         request_id=error.request_id,
                     ) from error
-                if error.status_code in (429, 503):
+                if error.code == "RESOURCE_EXHAUSTED" and error.status_code in (429, 503):
                     raise ResourceExhausted(
                         str(error.payload.get("error", error)),
+                        response=error,
                         environment_id=self._sid,
                         command_id=stable_id,
                         request_id=error.request_id,
@@ -645,7 +678,7 @@ class Commands:
                         command_id=stable_id,
                         request_id=error.request_id,
                     ) from error
-                raise RuntimeError(str(error.payload.get("error", error))) from error
+                raise error
             except Exception as error:
                 if (
                     isinstance(error, EnvironmentError)
@@ -721,10 +754,11 @@ class Commands:
                     if error.status_code != 400 or error.payload.get("error_code") != "COMMAND_NOT_RUNNING":
                         raise
                     # EXECD may reach its execution deadline before the local
-                    # wait expires. Return that authoritative terminal result.
-                    return handle.wait(0)
+                    # wait expires. Allow one normal observation interval for
+                    # result publication without renewing the execution budget.
+                    return handle.wait(_POLL_INTERVAL)
                 if not killed:
-                    return handle.wait(0)
+                    return handle.wait(_POLL_INTERVAL)
                 return CommandResult(
                     "",
                     f"Command timed out after {timeout} seconds",

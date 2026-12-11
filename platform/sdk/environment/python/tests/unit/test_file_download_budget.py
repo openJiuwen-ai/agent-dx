@@ -100,6 +100,24 @@ def _file_stat(size, *, entry_type="file"):
     })
 
 
+def test_download_propagates_filesystem_evidence_and_request_identity(client_for):
+    requests = []
+
+    def handler(request):
+        requests.append(request.headers["x-adx-request-id"])
+        return httpx.Response(404, json={
+            "error": "file not found", "error_code": "FILE_NOT_FOUND",
+            "retry": "never", "outcome": "terminal", "filesystem": {"operation": "open", "errno": 2},
+        })
+
+    with pytest.raises(_transport.EnvironmentHTTPError) as caught:
+        client_for(handler).download_bytes_direct("env", "/missing")
+    error = caught.value
+    assert (error.code, error.status_code, error.environment_id) == ("FILE_NOT_FOUND", 404, "env")
+    assert requests == [error.request_id]
+    assert error.filesystem == {"operation": "open", "errno": 2}
+
+
 def _chunked_file(body, clock):
     return httpx.Response(
         200, headers={"Transfer-Encoding": "chunked"}, stream=TimedStream(clock, [(0, body)]),
@@ -182,14 +200,17 @@ def test_authoritative_deferral_and_backoff_share_file_deadline(client_for, cloc
     assert target.read_bytes() == b"finished"
 
 
-def test_authoritative_retry_after_cannot_outlive_remaining_budget(client_for, clock, monkeypatch, tmp_path):
+@pytest.mark.parametrize("resuming", [False, True], ids=["gateway-status", "environment-resuming"])
+def test_retry_after_cannot_outlive_remaining_budget(client_for, clock, monkeypatch, tmp_path, resuming):
     monkeypatch.setattr(_transport.random, "uniform", lambda *_: 0)
     seen = []
 
     def handler(request):
         seen.append(request)
         clock.advance(6)
-        return _resuming_response(request, "5", clock)
+        if resuming:
+            return _resuming_response(request, "5", clock)
+        return httpx.Response(503, headers={"Retry-After": "5"}, text="temporarily unavailable")
 
     target = tmp_path / "out.bin"
     with pytest.raises(_transport.EnvironmentError) as error:
@@ -254,6 +275,167 @@ def test_streamed_error_body_uses_the_same_download_deadline(client_for, clock, 
     assert raised.value.code == "DOWNLOAD_TIMEOUT"
     assert clock.now == 6
     assert not target.exists()
+
+
+@pytest.mark.parametrize(("failure", "with_prefix"), [
+    (502, False), (503, True), (504, False), ("short_body", False), ("short_body", True),
+])
+def test_download_recovers_with_remaining_budget_and_preserves_file(
+    client_for, clock, monkeypatch, tmp_path, failure, with_prefix,
+):
+    monkeypatch.setattr(_transport.random, "uniform", lambda *_: 0)
+    seen = []
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"previous")
+    part = target.with_suffix(".bin.part")
+    prefix = b"abcd" if with_prefix else b""
+    if prefix:
+        part.write_bytes(prefix)
+
+    def handler(request):
+        seen.append((request.headers.get("range"), request.extensions["timeout"]["read"]))
+        assert target.read_bytes() == b"previous"
+        assert (part.read_bytes() if part.exists() else b"") == prefix
+        body = b"efgh" if with_prefix else b"abcdefgh"
+        if len(seen) == 1:
+            clock.advance(1)
+            if failure != "short_body":
+                return httpx.Response(failure, text="gateway connection stopped")
+            body = body[:2]
+        return httpx.Response(
+            206 if with_prefix else 200,
+            headers={"Content-Range": "bytes 4-7/8"} if with_prefix else {},
+            stream=TimedStream(clock, [(0, body)]),
+        )
+
+    client_for(handler).download_file_direct(
+        "environment", "/tmp/out.bin", str(target), rpc_timeout=5, expected_size=8,
+    )
+
+    delay = 0 if failure == "short_body" else 0.1
+    range_header = "bytes=4-" if with_prefix else None
+    assert seen == [(range_header, 5), (range_header, pytest.approx(4 - delay))]
+    assert clock.now == pytest.approx(1 + delay)
+    assert target.read_bytes() == b"abcdefgh"
+    assert not part.exists()
+
+
+def test_gateway_status_retry_after_and_backoff_share_download_budget(client_for, clock, monkeypatch, tmp_path):
+    monkeypatch.setenv("ADX_RESUME_MAX_RETRIES", "3")
+    monkeypatch.setattr(_transport.random, "uniform", lambda *_: 0)
+    seen = []
+
+    def handler(request):
+        seen.append(request.extensions["timeout"]["read"])
+        if len(seen) == 1:
+            return httpx.Response(503, headers={"Retry-After": "35"}, text="temporarily unavailable")
+        if len(seen) == 2:
+            return httpx.Response(502, text="temporarily unavailable")
+        return httpx.Response(200, content=b"finished")
+
+    target = tmp_path / "out.bin"
+    client_for(handler).download_file_direct("environment", "/tmp/out.bin", str(target), rpc_timeout=40)
+
+    assert seen == [30, 5, pytest.approx(4.8)]
+    assert clock.now == pytest.approx(35.2)
+    assert target.read_bytes() == b"finished"
+
+
+@pytest.mark.parametrize("retry_after", [None, "86400"])
+def test_download_without_total_timeout_caps_retry_waits(client_for, clock, monkeypatch, tmp_path, retry_after):
+    monkeypatch.setenv("ADX_RESUME_MAX_RETRIES", "20")
+    monkeypatch.setattr(_transport.random, "uniform", lambda *_: 0.1)
+    waits = []
+    calls = []
+
+    def sleep(seconds):
+        assert seconds <= 30
+        waits.append(seconds)
+        clock.advance(seconds)
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) <= 20:
+            headers = {"Retry-After": retry_after} if retry_after is not None else {}
+            return httpx.Response(503, headers=headers, text="temporarily unavailable")
+        return httpx.Response(200, content=b"finished")
+
+    monkeypatch.setattr(_transport.time, "sleep", sleep)
+    target = tmp_path / "out.bin"
+    client_for(handler).download_file_direct("environment", "/tmp/out.bin", str(target), rpc_timeout=-1)
+
+    assert len(waits) == 20
+    assert waits[-1] == 30
+    assert len(calls) == 21
+    assert target.read_bytes() == b"finished"
+
+
+@pytest.mark.parametrize("first_failure", ["gateway", "short_body", "transport"])
+def test_gateway_status_shares_resume_retry_limit_and_preserves_error(
+    client_for, clock, monkeypatch, tmp_path, first_failure,
+):
+    monkeypatch.setattr(_transport.random, "uniform", lambda *_: 0)
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) == 1 and first_failure != "gateway":
+            error = httpx.ReadError("interrupted", request=request) if first_failure == "transport" else None
+            return httpx.Response(200, stream=TimedStream(clock, [(0, b"abcd")], error))
+        return httpx.Response(502, json={"error": {
+            "code": "GATEWAY_TRANSIENT", "retry": "same_operation", "outcome": "unknown",
+            "requestId": "gateway-request", "message": "connection stopped",
+        }})
+
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"previous")
+    with pytest.raises(_transport.EnvironmentHTTPError) as error:
+        client_for(handler).download_file_direct("environment", "/tmp/out.bin", str(target), expected_size=8)
+
+    assert len(calls) == 2  # all failure types share the fixture's one retry
+    assert error.value.status_code == 502
+    assert error.value.code == "GATEWAY_TRANSIENT"
+    assert error.value.request_id == "gateway-request"
+    assert target.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize(("status", "detail"), [
+    (403, {}), (500, {}),
+    (502, {"retry": "never"}), (503, {"outcome": "terminal"}),
+])
+def test_download_does_not_retry_permanent_http_errors(client_for, clock, tmp_path, status, detail):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(status, json={"error": detail})
+
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"previous")
+    with pytest.raises(_transport.EnvironmentHTTPError) as error:
+        client_for(handler).download_file_direct("environment", "/tmp/out.bin", str(target))
+
+    assert error.value.status_code == status
+    assert len(calls) == 1
+    assert clock.now == 0
+    assert target.read_bytes() == b"previous"
+
+
+def test_upload_does_not_replay_after_plain_gateway_failure(client_for, clock):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(502, text="response lost after upload")
+
+    with pytest.raises(_transport.EnvironmentHTTPError) as error:
+        client_for(handler).upload_bytes_direct("environment", b"payload", "/tmp/out.bin")
+
+    assert error.value.status_code == 502
+    assert len(calls) == 1
+    assert calls[0].method == "POST"
+    assert calls[0].content == b"payload"
+    assert clock.now == 0
 
 
 @pytest.mark.parametrize(
@@ -322,6 +504,27 @@ def test_clean_short_range_stream_restores_partial_file(client_for, clock, tmp_p
     assert part.read_bytes() == b"abcd"
 
 
+def test_clean_short_download_retries_share_total_budget(client_for, clock, tmp_path):
+    read_timeouts = []
+
+    def handler(request):
+        read_timeouts.append(request.extensions["timeout"]["read"])
+        elapsed = 2 if len(read_timeouts) == 1 else 1
+        return httpx.Response(200, stream=TimedStream(clock, [(elapsed, b"ab")]))
+
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"previous")
+    with pytest.raises(_transport.EnvironmentError) as error:
+        client_for(handler).download_file_direct(
+            "environment", "/tmp/out.bin", str(target), rpc_timeout=3, expected_size=8,
+        )
+
+    assert error.value.code == "DOWNLOAD_TIMEOUT"
+    assert read_timeouts == [3, 1]
+    assert clock.now == 3
+    assert target.read_bytes() == b"previous"
+
+
 def test_full_empty_response_replaces_partial_file_when_range_is_ignored(client_for, tmp_path):
     def handler(request):
         assert request.headers["range"] == "bytes=4-"
@@ -338,9 +541,12 @@ def test_full_empty_response_replaces_partial_file_when_range_is_ignored(client_
 
 
 def test_copy_to_local_preserves_existing_file_after_clean_short_response(client_for, clock, tmp_path):
+    downloads = []
+
     def handler(request):
         if request.url.path.endswith("/invoke"):
             return _file_stat(8)
+        downloads.append(request)
         return _chunked_file(b"abcd", clock)
 
     target = tmp_path / "out.bin"
@@ -351,6 +557,7 @@ def test_copy_to_local_preserves_existing_file_after_clean_short_response(client
 
     assert error.value.code == "INVALID_DOWNLOAD_RESPONSE"
     assert target.read_bytes() == b"previous"
+    assert len(downloads) == 2  # one shared resume retry
 
 
 @pytest.mark.parametrize("body", [b"abcdefgh", b""], ids=["matching-size", "empty-file"])

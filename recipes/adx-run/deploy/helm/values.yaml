@@ -1,0 +1,67 @@
+# Supply images.run or component image overrides and the connection settings from your Core release.
+deployment_component: all
+
+images:
+  run: ''
+  activator: ''
+  run-ingress: ''
+
+core:
+  # Match the Core chart's internal_security. An empty URL uses its default Service.
+  internal_security: mtls
+  apiserver_url: ''
+  platform_namespace: ''
+  redis_host: redis:6379
+  # For trusted single-tenant deployments, match the Core chart's auth.unauthenticated_tenant.
+  unauthenticated_tenant: ''
+
+run:
+  namespace: ''
+  redis_host: ''
+  redis_db: 1
+  timeout_seconds: 120
+
+secrets:
+  core: runtime-credentials
+  ingress_cert_key: ingress.pem
+  ingress_private_key: ingress.key
+  registry: adx-registry-credentials
+
+bootstrap:
+  enabled: true
+
+components:
+  activator:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 250m
+        memory: 256Mi
+  run-ingress:
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
+sandbox_network:
+  enabled: false
+  sandbox_cidrs:
+  - 10.233.16.0/20
+  internal_cidrs: []
+  public_egress: false
+  egress_allow: []
+
+kubernetes_scheduling:
+  node_names: []
+
+ssh:
+  enabled: false
+  port: 2222
+  secret: ''

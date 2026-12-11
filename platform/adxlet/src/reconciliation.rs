@@ -137,7 +137,7 @@ impl Adxlet {
         records: Vec<EnvironmentRecord>,
         snapshots: Vec<Snapshot>,
     ) -> Result<()> {
-        self.reconcile_authority(records, snapshots, None, None)
+        self.reconcile_authority(records, snapshots, || None, None)
             .await
     }
     /// `retained_artifacts` must include all globally referenced artifacts,
@@ -149,25 +149,42 @@ impl Adxlet {
         snapshots: Vec<Snapshot>,
         retained_artifacts: Vec<adx_core::CheckpointArtifact>,
     ) -> Result<()> {
-        self.reconcile_authority(records, snapshots, Some(retained_artifacts), None)
-            .await
+        self.reconcile_authority(
+            records,
+            snapshots,
+            move || {
+                Some(
+                    retained_artifacts
+                        .into_iter()
+                        .map(|a| ((a.storage.clone(), a.location.clone()), a))
+                        .collect(),
+                )
+            },
+            None,
+        )
+        .await
     }
     pub(crate) async fn reconcile_recovery(
         &self,
         records: Vec<EnvironmentRecord>,
         snapshots: Vec<Snapshot>,
-        retained_artifacts: Vec<adx_core::CheckpointArtifact>,
+        retained_artifacts: controller::CheckpointReferences,
         journal: Option<&crate::journal::JournalSink>,
     ) -> Result<()> {
-        self.reconcile_authority(records, snapshots, Some(retained_artifacts), journal)
-            .await
+        self.reconcile_authority(
+            records,
+            snapshots,
+            move || Some(retained_artifacts),
+            journal,
+        )
+        .await
     }
 
     async fn reconcile_authority(
         &self,
         records: Vec<EnvironmentRecord>,
         snapshots: Vec<Snapshot>,
-        retained_artifacts: Option<Vec<adx_core::CheckpointArtifact>>,
+        retained_artifacts: impl FnOnce() -> Option<controller::CheckpointReferences> + Send + 'static,
         journal: Option<&crate::journal::JournalSink>,
     ) -> Result<()> {
         let _recovery = self.recovery.lock().await;
@@ -199,9 +216,10 @@ impl Adxlet {
         }
         let Catalog {
             records: catalog,
-            mut retained,
+            retained: artifacts,
             references,
-        } = Catalog::new(&self.node_id, records, snapshots, retained_artifacts)?;
+        } = Catalog::build(self.node_id.clone(), records, snapshots, retained_artifacts).await?;
+        let mut retained = Vec::new();
         let pending = match journal {
             Some(journal) => {
                 journal
@@ -366,6 +384,13 @@ impl Adxlet {
         });
         if failure.is_none() && inputs_ready && known_inputs {
             if let Some(checkpoint) = &self.services.checkpoint {
+                let retained = tokio::task::spawn_blocking(move || {
+                    let mut complete: Vec<_> = artifacts.values().cloned().collect();
+                    complete.extend(retained);
+                    complete
+                })
+                .await
+                .map_err(|_| Error::Unavailable("retained artifact builder failed".into()))?;
                 if let Err(error) = checkpoint.store.reconcile_local(&retained).await {
                     adx_observability::warn!(%error, "idle checkpoint cache maintenance deferred");
                 }
@@ -552,6 +577,28 @@ impl Adxlet {
             operation_id: format!("recover-{}", record.assignment.generation),
             expected_revision: record.revision,
         };
+        // The Coordinator may reassign an invalidated shared pause to the same
+        // healthy node at a fresh generation. Retire the old controller in
+        // its serial queue and leave cached checkpoint data to the catalog GC.
+        let previous = self
+            .environments
+            .lock()
+            .expect("shared state lock poisoned")
+            .get(&record.spec.id)
+            .filter(|(_, owner, _)| owner.generation < record.assignment.generation)
+            .map(|(_, owner, handle)| (owner.clone(), handle.clone()));
+        if let Some((owner, handle)) = previous {
+            self.reconcile_controller(
+                owner,
+                handle,
+                controller::AuthorityCheck {
+                    record: Some(record.clone()),
+                    references: None,
+                    recover: false,
+                },
+            )
+            .await?;
+        }
         let handle = {
             let now = tokio::time::Instant::now();
             let mut retired = self

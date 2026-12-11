@@ -144,7 +144,7 @@ pub async fn handle(
     let path = raw_path.trim_end_matches('/').to_owned();
     let query = request.uri().query().unwrap_or("").to_owned();
     let result = if super::keys::route(&path) {
-        super::keys::handle(&api, request, &path, &caller).await
+        Box::pin(super::keys::handle(&api, request, &path, &caller)).await
     } else {
         match (request.method().as_str(), path.as_str()) {
             // Creating a sandbox builds a large lifecycle/RPC future. Keep that
@@ -153,12 +153,12 @@ pub async fn handle(
                 .await
                 .map(|v| (201, v)),
             ("GET", _) if raw_path.starts_with(TEMPLATE_ALIAS_PREFIX) => {
-                template_alias_lookup(&api, &raw_path, &caller)
+                Box::pin(template_alias_lookup(&api, &raw_path, &caller))
                     .await
                     .map(|v| (200, v))
             }
             ("POST", "/v3/templates") => match decode(request).await {
-                Ok(input) => super::template_api::register(&api, input, &caller)
+                Ok(input) => Box::pin(super::template_api::register(&api, input, &caller))
                     .await
                     .map(|value| (202, value)),
                 Err(error) => Err(error),
@@ -170,11 +170,11 @@ pub async fn handle(
                 let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
                 if parts.len() == 5 && parts[3] == "builds" {
                     match decode(request).await {
-                        Ok(input) => {
-                            super::template_api::start(&api, parts[2], parts[4], input, &caller)
-                                .await
-                                .map(|value| (202, value))
-                        }
+                        Ok(input) => Box::pin(super::template_api::start(
+                            &api, parts[2], parts[4], input, &caller,
+                        ))
+                        .await
+                        .map(|value| (202, value)),
                         Err(error) => Err(error),
                     }
                 } else {
@@ -184,16 +184,22 @@ pub async fn handle(
             ("GET", _) if path.starts_with("/templates/") && path.ends_with("/status") => {
                 let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
                 if parts.len() == 5 && parts[2] == "builds" {
-                    super::template_api::status(&api, parts[1], parts[3], &caller)
-                        .await
-                        .map(|value| (200, value))
+                    Box::pin(super::template_api::status(
+                        &api, parts[1], parts[3], &caller,
+                    ))
+                    .await
+                    .map(|value| (200, value))
                 } else {
                     Err(Status::not_found("template route not found"))
                 }
             }
-            ("GET", "/v2/sandboxes") => list(&api, &query, &caller).await.map(|v| (200, v)),
-            ("GET", "/snapshots") => snapshots(&api, &query, &caller).await.map(|v| (200, v)),
-            _ => action(&api, request, &path, &caller).await,
+            ("GET", "/v2/sandboxes") => Box::pin(list(&api, &query, &caller))
+                .await
+                .map(|v| (200, v)),
+            ("GET", "/snapshots") => Box::pin(snapshots(&api, &query, &caller))
+                .await
+                .map(|v| (200, v)),
+            _ => Box::pin(action(&api, request, &path, &caller)).await,
         }
     };
     let mut response = match result {
@@ -350,6 +356,23 @@ fn list_token(after: Option<String>, digest: &str) -> Result<String, Status> {
     .map(|bytes| URL_SAFE_NO_PAD.encode(bytes))
     .map_err(|_| Status::internal("list cursor serialization failed"))
 }
+fn runtime_resources(spec: &pb::EnvironmentSpec) -> Result<pb::Resources, Status> {
+    let mut resources = spec
+        .resources
+        .ok_or_else(|| Status::data_loss("missing environment resources"))?;
+    if let Some(limits) = spec
+        .execution
+        .as_ref()
+        .and_then(|execution| execution.limits)
+    {
+        // Match adxlet's effective limits; zero limits retain the recorded request.
+        resources.cpu_millis = limits.cpu_millis.max(resources.cpu_millis);
+        resources.memory_bytes = limits.memory_bytes.max(resources.memory_bytes);
+        resources.disk_bytes = limits.disk_bytes.max(resources.disk_bytes);
+    }
+    Ok(resources)
+}
+
 fn list_summary(
     record: &pb::EnvironmentRecord,
     control: &pb::EnvironmentControlRecord,
@@ -366,10 +389,7 @@ fn list_summary(
         .envd
         .as_ref()
         .ok_or_else(|| Status::data_loss("missing envd configuration"))?;
-    let resources = spec
-        .resources
-        .as_ref()
-        .ok_or_else(|| Status::data_loss("missing resources"))?;
+    let resources = runtime_resources(spec)?;
     Ok(SandboxSummary {
         template_id: compatibility.template_id.clone(),
         sandbox_id: spec.id.clone(),
@@ -527,39 +547,46 @@ async fn action(
         return Err(Status::not_found("route not found"));
     }
     match (request.method().as_str(), prefix, operation) {
-        ("PUT", "sandbox", "network") => update_network(api, request, id, caller).await,
-        ("GET", "sandbox", "") => Ok((
-            200,
-            sandbox_detail(
-                api,
-                &api.clients.environment_control(id, caller).await?,
-                caller,
-            )
-            .await?,
-        )),
+        ("PUT", "sandbox", "network") => Box::pin(update_network(api, request, id, caller)).await,
+        ("GET", "sandbox", "") => {
+            let control = Box::pin(api.clients.environment_control(id, caller)).await?;
+            Ok((200, Box::pin(sandbox_detail(api, &control, caller)).await?))
+        }
         ("DELETE", "sandbox", "") => {
-            sandbox_owner(api, id, caller, true).await?;
-            api.environment_service
-                .execute(Kind::Delete, id, &operation_id("delete"), json!({}), caller)
-                .await?;
+            Box::pin(sandbox_owner(api, id, caller, true)).await?;
+            Box::pin(api.environment_service.execute(
+                Kind::Delete,
+                id,
+                &operation_id("delete"),
+                json!({}),
+                caller,
+            ))
+            .await?;
             Ok((204, Value::Null))
         }
         ("POST", "sandbox", "timeout") => {
             let input: TimeoutRequest = decode(request).await?;
             input.validate().map_err(validation)?;
-            sandbox_owner(api, id, caller, true).await?;
-            api.clients
-                .update_environment_control(id, caller, input.timeout, false)
-                .await?;
+            Box::pin(sandbox_owner(api, id, caller, true)).await?;
+            Box::pin(
+                api.clients
+                    .update_environment_control(id, caller, input.timeout, false),
+            )
+            .await?;
             Ok((204, Value::Null))
         }
         ("POST", "sandbox", "pause") => {
             let input = pause_request(body(request.into_body(), BODY_LIMIT).await?)?;
             input.validate().map_err(validation)?;
-            sandbox_owner(api, id, caller, true).await?;
-            api.environment_service
-                .execute(Kind::Pause, id, &operation_id("pause"), json!({}), caller)
-                .await?;
+            Box::pin(sandbox_owner(api, id, caller, true)).await?;
+            Box::pin(api.environment_service.execute(
+                Kind::Pause,
+                id,
+                &operation_id("pause"),
+                json!({}),
+                caller,
+            ))
+            .await?;
             Ok((204, Value::Null))
         }
         ("POST", "sandbox", "snapshots") => {
@@ -575,32 +602,33 @@ async fn action(
                 ))
             })?;
             input.validate().map_err(validation)?;
-            sandbox_owner(api, id, caller, true).await?;
-            let value = api
-                .environment_service
-                .execute(
-                    Kind::Snapshot,
-                    id,
-                    &operation_id("snapshot"),
-                    snapshot_payload(input),
-                    caller,
-                )
-                .await?;
+            Box::pin(sandbox_owner(api, id, caller, true)).await?;
+            let value = Box::pin(api.environment_service.execute(
+                Kind::Snapshot,
+                id,
+                &operation_id("snapshot"),
+                snapshot_payload(input),
+                caller,
+            ))
+            .await?;
             Ok((
                 201,
                 json!({"snapshotID": value["snapshotId"], "names": value["names"]}),
             ))
         }
-        ("POST", "v2", "connect") => connect(api, request, id, caller).await,
-        ("POST", "sandbox", "resume") => resume(api, request, id, caller).await,
-        ("GET", "template", "") => {
-            super::template_api::detail(api, id, request.uri().query().unwrap_or(""), caller)
-                .await
-                .map(|value| (200, value))
-        }
+        ("POST", "v2", "connect") => Box::pin(connect(api, request, id, caller)).await,
+        ("POST", "sandbox", "resume") => Box::pin(resume(api, request, id, caller)).await,
+        ("GET", "template", "") => Box::pin(super::template_api::detail(
+            api,
+            id,
+            request.uri().query().unwrap_or(""),
+            caller,
+        ))
+        .await
+        .map(|value| (200, value)),
         ("DELETE", "template", "") => {
-            if !super::template_api::delete(api, id, caller).await? {
-                delete_snapshot(api, id, caller).await?;
+            if !Box::pin(super::template_api::delete(api, id, caller)).await? {
+                Box::pin(delete_snapshot(api, id, caller)).await?;
             }
             Ok((204, Value::Null))
         }
@@ -864,16 +892,12 @@ async fn sandbox_detail(
     let record = owner
         .record
         .ok_or_else(|| Status::data_loss("missing environment record"))?;
-    let resources = record
+    let spec = record
         .spec
         .as_ref()
-        .and_then(|s| s.resources.as_ref())
-        .ok_or_else(|| Status::data_loss("missing environment resources"))?;
-    let metadata = record
-        .spec
-        .as_ref()
-        .and_then(|spec| spec.scheduling.as_ref())
-        .map(|policy| &policy.labels);
+        .ok_or_else(|| Status::data_loss("missing environment spec"))?;
+    let resources = runtime_resources(spec)?;
+    let metadata = spec.scheduling.as_ref().map(|policy| &policy.labels);
     let state = if record.state == pb::EnvironmentState::Paused as i32 {
         "paused"
     } else if record.state == pb::EnvironmentState::Running as i32 {
@@ -881,15 +905,13 @@ async fn sandbox_detail(
     } else {
         return Err(Status::failed_precondition("sandbox is not available"));
     };
-    let compatibility = record
-        .spec
+    let compatibility = spec
+        .compatibility
         .as_ref()
-        .and_then(|spec| spec.compatibility.as_ref())
         .ok_or_else(|| Status::not_found("E2B sandbox not found"))?;
-    let envd = record
-        .spec
+    let envd = spec
+        .envd
         .as_ref()
-        .and_then(|spec| spec.envd.as_ref())
         .ok_or_else(|| Status::data_loss("sandbox envd configuration missing"))?;
     let domain = api
         .clients
@@ -1186,6 +1208,58 @@ mod tests {
         let native = URL_SAFE_NO_PAD
             .encode(br#"{"after":"one","tenant_id":"tenant","administrator":false}"#);
         assert!(list_after(&native, &digest).is_err());
+    }
+
+    #[test]
+    fn list_summary_uses_runtime_limits_and_falls_back_per_resource() {
+        for (cpu, execution, expected) in [
+            (
+                250,
+                Some(pb::ExecutionOptions {
+                    limits: Some(pb::ResourceLimits {
+                        cpu_millis: 1000,
+                        memory_bytes: 512 << 20,
+                        disk_bytes: 1024 << 20,
+                    }),
+                    ..Default::default()
+                }),
+                (1, 512, 1024),
+            ),
+            (
+                2000,
+                Some(pb::ExecutionOptions {
+                    limits: Some(pb::ResourceLimits {
+                        memory_bytes: 512 << 20,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                (2, 512, 128),
+            ),
+            (2000, Some(pb::ExecutionOptions::default()), (2, 256, 128)),
+            (2000, None, (2, 256, 128)),
+        ] {
+            let record = pb::EnvironmentRecord {
+                state: pb::EnvironmentState::Running as i32,
+                spec: Some(pb::EnvironmentSpec {
+                    resources: Some(pb::Resources {
+                        cpu_millis: cpu,
+                        memory_bytes: 256 << 20,
+                        disk_bytes: 128 << 20,
+                    }),
+                    execution,
+                    compatibility: Some(pb::EnvironmentCompatibility::default()),
+                    envd: Some(pb::EnvdServiceConfig::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let summary = list_summary(&record, &pb::EnvironmentControlRecord::default()).unwrap();
+            assert_eq!(
+                (summary.cpu_count, summary.memory_mb, summary.disk_size_mb),
+                expected,
+            );
+        }
     }
 
     #[test]

@@ -422,6 +422,7 @@ fn v1_heartbeat_bytes_never_carry_the_disposition_field() {
         labels: Default::default(),
         devices: vec![],
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
     };
     let bytes = request.encode_to_vec();
     assert!(

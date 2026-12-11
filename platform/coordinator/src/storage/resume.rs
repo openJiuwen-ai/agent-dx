@@ -10,26 +10,53 @@ pub(crate) enum ResumeAdmission {
 }
 
 impl Session {
-    pub async fn retire_dormant(&self, expected: &StoredEnvironment) -> Result<EnvironmentRecord> {
+    /// Whether a stored record may be retired while dormant. Pure: the caller
+    /// passes the snapshot it already holds, so the RPC layer can reject an
+    /// ineligible request before closing global recovery state. The durable CAS
+    /// in `retire_dormant` remains the final authority.
+    pub fn retirable(stored: &StoredEnvironment) -> bool {
+        if !stored.invalidated || stored.resources_held() {
+            return false;
+        }
+        // A dormant record is retirable either while still Paused or once a
+        // quota termination settled it as Failed. The second shape exists
+        // because a plain delete must still release the name when the original
+        // node never returns: the terminal commit already released every hold,
+        // so no node participation is required to finish it.
+        stored.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Paused || stored.quota_failed_retirement_settled()
+        })
+    }
+
+    pub async fn retire_dormant(
+        &self,
+        expected: &StoredEnvironment,
+        termination: Option<adx_core::RuntimeFailure>,
+    ) -> Result<EnvironmentRecord> {
         let stored = self.get(&expected.spec.id).await?;
-        if stored != *expected
-            || !stored.invalidated
-            || stored.resources_held()
-            || stored
-                .result
-                .as_ref()
-                .is_none_or(|r| r.state != EnvironmentState::Paused)
-        {
+        if stored != *expected || !Self::retirable(&stored) {
             return Err(Error::Conflict);
         }
-        let mut deleted = stored.result.ok_or(Error::Conflict)?;
-        deleted.state = EnvironmentState::Deleted;
-        deleted.revision = deleted.revision.checked_add(1).ok_or(Error::Conflict)?;
-        deleted.checkpoint = None;
-        deleted.snapshot_source = None;
-        deleted.execution_artifacts.clear();
-        deleted.last_operation = None;
-        self.commit(deleted).await
+        let mut retired = stored.result.ok_or(Error::Conflict)?;
+        retired.revision = retired.revision.checked_add(1).ok_or(Error::Conflict)?;
+        retired.checkpoint = None;
+        retired.snapshot_source = None;
+        retired.execution_artifacts.clear();
+        retired.last_operation = None;
+        match termination {
+            // A quota termination keeps the record Failed with its failure
+            // evidence, so same-name create still conflicts on the retained
+            // record until an explicit plain delete releases it.
+            Some(failure) => {
+                retired.state = EnvironmentState::Failed;
+                retired.failure = Some(failure);
+            }
+            None => {
+                retired.state = EnvironmentState::Deleted;
+                retired.failure = None;
+            }
+        }
+        self.commit(retired).await
     }
     /// Record ordinary wake demand. Upgrade-aware RPC callers use admission
     /// directly so a read-only migration fence can wait within their deadline.
@@ -163,7 +190,7 @@ impl Session {
         Err(Error::Unavailable("resume demand contention".into()))
     }
 
-    /// Only call after the node returned NoCapacity before invoking restore.
+    /// Only call after the node definitively rejected resume without a running execution.
     pub async fn reject_local_resume(
         &self,
         assignment: &Assignment,

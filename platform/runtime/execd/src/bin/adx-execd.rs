@@ -12,6 +12,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fork-based warm starts hold here until the child is ready. Refresh the
     // restored environment before constructing Tokio or reading runtime args.
     adx_execd::startup::prepare_environment()?;
+    // runsc fixes the sandbox mask at 0022; deployments may tighten it. Apply it
+    // before threads or workload commands so every child and file inherits it.
+    adx_execd::umask::apply(adx_execd::umask::from_env()?);
     let _logging_guard = adx_observability::logging::init("adx-execd", false)?;
     build_runtime()?.block_on(run())
 }
@@ -46,8 +49,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .ok()
             .and_then(|p| p.parse::<u16>().ok())
             .unwrap_or(8766);
-        adx_execd::runtime::serve_tunnel_only(ws_port, http_port).await;
-        return Ok(());
+        return adx_execd::runtime::serve_tunnel_only(ws_port, http_port).await;
     }
     adx_execd::runtime::run().await
 }

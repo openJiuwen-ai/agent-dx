@@ -9,7 +9,10 @@
 use afs_error::{Error, Result};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, net::SocketAddr, path::PathBuf};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+};
 
 /// Default kernel entry/attribute TTL of DFS mounts, in milliseconds.
 pub const DEFAULT_DFS_KERNEL_CACHE_TTL_MS: u64 = 1_000;
@@ -30,10 +33,15 @@ mod tls;
 
 pub use outlet::{DEFAULT_MOUNT_OPTIONS, OutletConfig};
 
+pub use hixl::{HixlConfig, HixlDeviceConfig, HixlFabricMemUnfold, HixlTransport};
 #[cfg(feature = "ownerfs")]
-pub(crate) use hixl::MAX_OWNERFS_HIXL_SLOTS_PER_POOL;
-pub use hixl::{HixlConfig, HixlDeviceConfig, HixlTransport};
+pub(crate) use hixl::{MAX_OWNERFS_HIXL_SESSIONS_PER_HOME, MAX_OWNERFS_HIXL_SLOTS_PER_POOL};
+pub use tls::node_id_for_ipv4;
+#[cfg(test)]
 pub use tls::read_certificate_der;
+
+/// Maximum in-flight OwnerFs read and buffered write windows per Home.
+pub(crate) const MAX_OWNERFS_HIXL_WINDOWS_PER_HOME: usize = 128;
 
 /// Whether `id` is safe to embed in filesystem paths and request keys.
 ///
@@ -84,6 +92,15 @@ pub enum DataMode {
     Rdma,
     Hixl,
     Auto,
+}
+
+/// How AFS establishes Node identity for internal connections.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Plain,
+    #[default]
+    Mtls,
 }
 
 /// Maximum OwnerFs HIXL group size accepted by configuration and Home Prepare.
@@ -328,8 +345,8 @@ pub struct Cli {
     pub rest_listen: Option<SocketAddr>,
     #[arg(long)]
     pub meta_endpoint: Option<String>,
-    /// Meta authority: local-file (default, new-format directory), redis, etcd
-    /// or volatile memory.
+    /// Meta authority: etcd (default, needs meta_etcd_endpoints), local-file,
+    /// redis or volatile memory.
     #[arg(long, value_enum)]
     pub meta_store: Option<MetaStoreBackend>,
     /// Redis URL of the `redis` Meta log (required with it, rejected otherwise).
@@ -400,17 +417,22 @@ pub struct Cli {
     /// 对外发布的本 Node gRPC URI；监听 0.0.0.0 时必须显式指定。
     #[arg(long)]
     pub advertise_endpoint: Option<String>,
-    /// Encrypt AFS internal traffic after mutual certificate authentication (default false).
+    /// Encrypt AFS internal traffic after mutual certificate authentication.
+    /// Defaults to true for mTLS and false for Plain; authentication-only
+    /// plaintext requires an explicit false.
     #[arg(long)]
     pub tls_encryption_enabled: Option<bool>,
+    /// Internal transport identity mode: plain or mtls.
+    #[arg(long, value_enum)]
+    pub auth_mode: Option<AuthMode>,
     #[arg(long)]
     pub tls_ca_certificate: Option<PathBuf>,
     #[arg(long)]
     pub tls_identity_certificate: Option<PathBuf>,
     #[arg(long)]
     pub tls_identity_private_key: Option<PathBuf>,
-    #[arg(long)]
-    pub tls_server_name: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    pub cluster_nodes: Option<Vec<Ipv4Addr>>,
     #[arg(long)]
     pub fs: Option<String>,
     #[arg(long, value_enum)]
@@ -427,6 +449,19 @@ pub struct Cli {
     /// pre-existing data, point it at the parent of those directories.
     #[arg(long)]
     pub ownerfs_data_dir: Option<PathBuf>,
+    /// OwnerFs workspace disk hard quota (ext4 project quota) fail-closed
+    /// switch. Default false: the volume has to be prepared for project quota
+    /// (mkfs features plus a prjquota mount) before this can be turned on, so
+    /// enabling it is an explicit deployment decision. Once enabled, quota
+    /// setup or verification failure keeps the workspace out of the writable
+    /// path.
+    #[arg(long)]
+    pub ownerfs_quota_enforced: Option<bool>,
+    /// Default workspace disk hard quota in bytes when a create request omits
+    /// `quota_limit_bytes`. Default 20 GiB; the volume must have project
+    /// quota enabled for enforcement to work.
+    #[arg(long)]
+    pub ownerfs_quota_default_limit_bytes: Option<u64>,
     #[arg(long)]
     pub uds_path: Option<PathBuf>,
     #[arg(long)]
@@ -646,6 +681,9 @@ struct FileConfig {
     dfs_read_cache_bytes: Option<u64>,
     dfs_read_cache_queue_bytes: Option<u64>,
     dfs_read_cache_partial_bytes: Option<u64>,
+    dfs_read_share_concurrent: Option<bool>,
+    dfs_holder_ttl_ms: Option<u64>,
+    dfs_holder_wait_ms: Option<u32>,
     id: Option<String>,
     grpc_listen: Option<SocketAddr>,
     rest_listen: Option<SocketAddr>,
@@ -674,18 +712,19 @@ struct FileConfig {
     peer_endpoint: Option<String>,
     advertise_endpoint: Option<String>,
     tls_encryption_enabled: Option<bool>,
+    auth_mode: Option<AuthMode>,
     tls_ca_certificate: Option<PathBuf>,
     tls_identity_certificate: Option<PathBuf>,
     tls_identity_private_key: Option<PathBuf>,
-    tls_server_name: Option<String>,
-    /// TLS 验证后再用证书 DER 的完整字节绑定 Node ID；仅由受信管理配置设置。
-    trusted_node_certs: Option<HashMap<String, PathBuf>>,
+    cluster_nodes: Option<Vec<Ipv4Addr>>,
     fs: Option<String>,
     data_mode: Option<DataMode>,
     rdma_device: Option<String>,
     dfs_rdma_require_server_generation: Option<bool>,
     data_dir: Option<PathBuf>,
     ownerfs_data_dir: Option<PathBuf>,
+    ownerfs_quota_enforced: Option<bool>,
+    ownerfs_quota_default_limit_bytes: Option<u64>,
     uds_path: Option<PathBuf>,
     ownerfs_mount: Option<PathBuf>,
     experimental_ownerfs_workspace_bind: Option<bool>,
@@ -796,6 +835,17 @@ pub struct Config {
     /// Partial read cache bodies being assembled (default 32 MiB; 0 or
     /// 4MiB..=1GiB, 0 disables assembling bodies from separate reads).
     pub dfs_read_cache_partial_bytes: u64,
+    /// H2 step 2 (default false; needs `dfs_read_cache_bytes`): register read
+    /// opens as shared readers so other readers of the same version may read
+    /// this Node's read-cache copies of it, and read from theirs.
+    pub dfs_read_share_concurrent: bool,
+    /// How long a reader keeps the holder list of a version (default 250 ms,
+    /// 50..=5000). Used only with `dfs_read_share_concurrent`.
+    pub dfs_holder_ttl_ms: u64,
+    /// How long a reader asks a holder ranked above it to wait for a Chunk
+    /// that holder is fetching (default 30, 0..=500; 0 never asks). Used only
+    /// with `dfs_read_share_concurrent` (review/19).
+    pub dfs_holder_wait_ms: u32,
     pub id: String,
     pub grpc_listen: SocketAddr,
     pub rest_listen: SocketAddr,
@@ -825,12 +875,12 @@ pub struct Config {
     pub ownerfs_adopt_on_startup: bool,
     pub peer_endpoint: Option<String>,
     pub advertise_endpoint: Option<String>,
+    pub auth_mode: AuthMode,
     pub tls_encryption_enabled: bool,
     pub tls_ca_certificate: Option<PathBuf>,
     pub tls_identity_certificate: Option<PathBuf>,
     pub tls_identity_private_key: Option<PathBuf>,
-    pub tls_server_name: Option<String>,
-    pub trusted_node_certs: HashMap<String, PathBuf>,
+    pub cluster_nodes: Vec<Ipv4Addr>,
     pub ownerfs: bool,
     pub hixl: HixlConfig,
     pub dfs: bool,
@@ -839,6 +889,10 @@ pub struct Config {
     pub dfs_rdma_require_server_generation: bool,
     pub data_dir: PathBuf,
     pub ownerfs_data_dir: PathBuf,
+    /// OwnerFs workspace disk hard quota fail-closed switch (default false).
+    pub ownerfs_quota_enforced: bool,
+    /// Default workspace disk hard quota bytes (default 20 GiB).
+    pub ownerfs_quota_default_limit_bytes: u64,
     pub uds_path: PathBuf,
     pub ownerfs_mount: Option<PathBuf>,
     pub experimental_ownerfs_workspace_bind: bool,
@@ -907,6 +961,18 @@ pub struct Config {
     #[serde(skip)]
     pub print_config: bool,
 }
+
+impl Cli {
+    /// Apply defaults used by production entrypoints without changing library-call semantics.
+    #[must_use]
+    pub fn with_production_defaults(mut self) -> Self {
+        if self.config.is_none() {
+            self.auth_mode.get_or_insert(AuthMode::Mtls);
+        }
+        self
+    }
+}
+
 impl Config {
     /// 按默认值 < TOML < 显式 CLI 合并；所有可发现的配置错误在监听服务之前返回。
     /// Meta 可以没有文件后端；Node 至少启用一个。未指定 fs 时使用当前编译进去的集合。
@@ -916,6 +982,13 @@ impl Config {
     /// messages and defaults are those of the single function this replaced.
     pub fn resolve(role: Role, mut cli: Cli) -> Result<Self> {
         let mut file = common::read_file(cli.config.as_deref())?;
+        let auth_mode = cli.auth_mode.or(file.auth_mode).unwrap_or_else(|| {
+            if cli.config.is_some() {
+                AuthMode::default()
+            } else {
+                AuthMode::Plain
+            }
+        });
         common::reject_node_meta_options(role, &cli, &file)?;
         let id = common::resolve_id(role, &mut cli, &mut file)?;
         let (ownerfs, dfs) = common::resolve_filesystems(role, &mut cli, &mut file)?;
@@ -926,7 +999,7 @@ impl Config {
         let fuse = fuse::resolve(&cli, &mut file)?;
         let version_cache = dfs::resolve_version_cache(role, &cli, &file)?;
         let tuning = dfs::resolve_tuning(&cli, &file)?;
-        let meta = meta::resolve(&cli, &file);
+        let meta = meta::resolve(role, &cli, &file);
         // Hoisted out of `merge` because the outlet layer advertises an NFS
         // address and derives its default from this node's own listen host.
         let grpc_listen: SocketAddr = cli.grpc_listen.or(file.grpc_listen).unwrap_or_else(|| {
@@ -935,6 +1008,7 @@ impl Config {
         let outlet = outlet::resolve(&cli, &file, grpc_listen)?;
         let resolved = Resolved {
             id,
+            auth_mode,
             ownerfs,
             dfs,
             data_mode,
@@ -948,7 +1022,14 @@ impl Config {
             grpc_listen,
             outlet,
         };
-        let cfg = Self::merge(role, cli, file, resolved);
+        let meta_store_named = cli.meta_store.is_some() || file.meta_store.is_some();
+        let mut cfg = Self::merge(role, cli, file, resolved);
+        let hixl_enabled = cfg.hixl.enabled(cfg.data_mode, cfg.ownerfs);
+        cfg.hixl.resolve_endpoints(
+            cfg.advertise_endpoint.as_deref(),
+            cfg.grpc_listen,
+            hixl_enabled,
+        )?;
         dfs::validate_storage(role, &cfg)?;
         common::validate_process(&cfg)?;
         ownerfs::validate(role, &cfg)?;
@@ -957,7 +1038,7 @@ impl Config {
         tls::validate(&cfg)?;
         cross::validate_read_crc(&cfg)?;
         cfg.meta_log_limits()?;
-        cfg.meta_store_target()?;
+        cfg.meta_store_target(role, meta_store_named)?;
         if cfg.connectors.enabled()
             && (role != Role::Node || !cfg.dfs || cfg.dfs_external_backend.is_some())
         {
@@ -973,6 +1054,7 @@ impl Config {
     fn merge(role: Role, cli: Cli, file: FileConfig, resolved: Resolved) -> Self {
         let Resolved {
             id,
+            auth_mode,
             ownerfs,
             dfs,
             data_mode,
@@ -994,6 +1076,14 @@ impl Config {
             .ownerfs_data_dir
             .or(file.ownerfs_data_dir)
             .unwrap_or_else(|| data_dir.join("ownerfs"));
+        let ownerfs_quota_enforced = cli
+            .ownerfs_quota_enforced
+            .or(file.ownerfs_quota_enforced)
+            .unwrap_or(false);
+        let ownerfs_quota_default_limit_bytes = cli
+            .ownerfs_quota_default_limit_bytes
+            .or(file.ownerfs_quota_default_limit_bytes)
+            .unwrap_or(20 * 1024 * 1024 * 1024);
         Self {
             hixl: file.hixl.unwrap_or_default(),
             grpc_listen,
@@ -1008,6 +1098,9 @@ impl Config {
             dfs_read_cache_bytes: file.dfs_read_cache_bytes.unwrap_or(0),
             dfs_read_cache_queue_bytes: read.dfs_read_cache_queue_bytes,
             dfs_read_cache_partial_bytes: read.dfs_read_cache_partial_bytes,
+            dfs_read_share_concurrent: read.dfs_read_share_concurrent,
+            dfs_holder_ttl_ms: read.dfs_holder_ttl_ms,
+            dfs_holder_wait_ms: read.dfs_holder_wait_ms,
             meta_store: meta.meta_store,
             meta_redis_url: meta.meta_redis_url,
             meta_etcd_endpoints: meta.meta_etcd_endpoints,
@@ -1034,10 +1127,11 @@ impl Config {
                 .unwrap_or(false),
             peer_endpoint: cli.peer_endpoint.or(file.peer_endpoint),
             advertise_endpoint: cli.advertise_endpoint.or(file.advertise_endpoint),
+            auth_mode,
             tls_encryption_enabled: cli
                 .tls_encryption_enabled
                 .or(file.tls_encryption_enabled)
-                .unwrap_or(false),
+                .unwrap_or(auth_mode == AuthMode::Mtls),
             tls_ca_certificate: cli.tls_ca_certificate.or(file.tls_ca_certificate),
             tls_identity_certificate: cli
                 .tls_identity_certificate
@@ -1045,10 +1139,11 @@ impl Config {
             tls_identity_private_key: cli
                 .tls_identity_private_key
                 .or(file.tls_identity_private_key),
-            tls_server_name: cli.tls_server_name.or(file.tls_server_name),
-            trusted_node_certs: file.trusted_node_certs.unwrap_or_default(),
+            cluster_nodes: cli.cluster_nodes.or(file.cluster_nodes).unwrap_or_default(),
             data_dir,
             ownerfs_data_dir,
+            ownerfs_quota_enforced,
+            ownerfs_quota_default_limit_bytes,
             uds_path: cli
                 .uds_path
                 .or(file.uds_path)
@@ -1154,6 +1249,7 @@ impl Config {
 /// Values resolved and range-checked before the configuration literal.
 struct Resolved {
     id: String,
+    auth_mode: AuthMode,
     ownerfs: bool,
     dfs: bool,
     data_mode: DataMode,
@@ -1181,11 +1277,46 @@ mod certificate_tests {
     /// range-checked when the configuration is resolved.
     #[cfg(feature = "dfs")]
     #[test]
+    fn h2_read_sharing_defaults_off_and_holder_ttl_is_range_checked() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        let resolve = |text: &str| {
+            std::fs::write(path, format!("auth_mode='plain'\n{text}")).unwrap();
+            Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--config", path]))
+        };
+        let config = resolve("fs = 'dfs'\n").unwrap();
+        assert!(!config.dfs_read_share_concurrent);
+        assert_eq!(config.dfs_holder_ttl_ms, 250);
+        let config =
+            resolve("fs = 'dfs'\ndfs_read_share_concurrent = true\ndfs_holder_ttl_ms = 50\n")
+                .unwrap();
+        assert!(config.dfs_read_share_concurrent);
+        assert_eq!(config.dfs_holder_ttl_ms, 50);
+        assert_eq!(
+            config.dfs_holder_wait_ms, 30,
+            "30 ms by default (review/19)"
+        );
+        let config = resolve("fs = 'dfs'\ndfs_holder_wait_ms = 0\n").unwrap();
+        assert_eq!(config.dfs_holder_wait_ms, 0);
+        let config = resolve("fs = 'dfs'\ndfs_holder_wait_ms = 200\n").unwrap();
+        assert_eq!(config.dfs_holder_wait_ms, 200);
+        for bad in [
+            "dfs_holder_ttl_ms = 49",
+            "dfs_holder_ttl_ms = 5001",
+            "dfs_holder_wait_ms = 501",
+        ] {
+            let error = resolve(&format!("fs = 'dfs'\n{bad}\n")).unwrap_err();
+            assert!(error.to_string().contains("holder"), "{bad}: {error}");
+        }
+    }
+
+    #[cfg(feature = "dfs")]
+    #[test]
     fn dfs_read_cache_budgets_default_and_are_range_checked() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let path = file.path().to_str().unwrap();
         let resolve = |text: &str| {
-            std::fs::write(path, text).unwrap();
+            std::fs::write(path, format!("auth_mode='plain'\n{text}")).unwrap();
             Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--config", path]))
         };
         let config = resolve("fs = 'dfs'\n").unwrap();
@@ -1213,13 +1344,13 @@ mod certificate_tests {
     fn dfs_rdma_generation_requirement_defaults_to_compatible_and_accepts_overrides() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let path = file.path().to_str().unwrap();
-        std::fs::write(path, "fs = 'dfs'\n").unwrap();
+        std::fs::write(path, "auth_mode='plain'\nfs = 'dfs'\n").unwrap();
         let config =
             Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--config", path])).unwrap();
         assert!(!config.dfs_rdma_require_server_generation);
         std::fs::write(
             path,
-            "fs = 'dfs'\ndfs_rdma_require_server_generation = true\n",
+            "auth_mode='plain'\nfs = 'dfs'\ndfs_rdma_require_server_generation = true\n",
         )
         .unwrap();
         let config =
@@ -1244,7 +1375,7 @@ mod certificate_tests {
     fn read_config_delivery_defaults_and_overrides() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("node.toml");
-        std::fs::write(&config, "id = 'b'\nfs = 'dfs'\n").unwrap();
+        std::fs::write(&config, "auth_mode='plain'\nid = 'b'\nfs = 'dfs'\n").unwrap();
         let cfg = Cli::try_parse_from(["afs-node", "--config", config.to_str().unwrap()]).unwrap();
         let cfg = Config::resolve(Role::Node, cfg).unwrap();
         assert_eq!(cfg.dfs_read_pipeline.max_reply_bytes, 256 * 1024 * 1024);
@@ -1266,7 +1397,7 @@ mod certificate_tests {
             0
         );
         for bytes in [8, 256, 512] {
-            std::fs::write(&config, format!("id = 'b'\nfs = 'dfs'\nfuse_max_readahead_bytes = 0\n[dfs_read_pipeline]\nmax_reply_bytes = {}\n", bytes * 1024 * 1024)).unwrap();
+            std::fs::write(&config, format!("auth_mode='plain'\nid = 'b'\nfs = 'dfs'\nfuse_max_readahead_bytes = 0\n[dfs_read_pipeline]\nmax_reply_bytes = {}\n", bytes * 1024 * 1024)).unwrap();
             let cfg = Config::resolve(
                 Role::Node,
                 Cli::try_parse_from(["afs-node", "--config", config.to_str().unwrap()]).unwrap(),
@@ -1443,7 +1574,8 @@ mod crc_read_modes_contract_tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            r#"fs = "dfs"
+            r#"auth_mode = "plain"
+fs = "dfs"
 data_mode = "grpc"
 dfs_read_crc_mode = "receiver"
 "#,
@@ -1475,7 +1607,7 @@ mod gc_grace_config_tests {
     #[test]
     fn gc_grace_accepts_file_and_cli_overrides() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), "dfs_gc_grace_ms = 5000\n").unwrap();
+        std::fs::write(file.path(), "auth_mode='plain'\ndfs_gc_grace_ms = 5000\n").unwrap();
         let cli = Cli::parse_from([
             "afs-meta",
             "--meta-store",
@@ -1500,6 +1632,60 @@ mod gc_grace_config_tests {
             ]),
         );
         assert!(result.is_err());
+    }
+}
+
+#[cfg(test)]
+mod ownerfs_quota_default_tests {
+    use super::*;
+
+    /// 配额开关默认关闭：启用前提是数据卷已按 `mkfs.ext4 -O quota,project` 制备
+    /// 并以 `prjquota` 挂载，这属于部署侧决策，不能由默认值替运维担保。默认打开
+    /// 会让未制备卷上的每个 create 都 503。
+    #[test]
+    fn quota_is_disabled_unless_configured() {
+        let cfg =
+            Config::resolve(Role::Node, Cli::parse_from(["afs-node", "--fs", "ownerfs"])).unwrap();
+        assert!(
+            !cfg.ownerfs_quota_enforced,
+            "workspace quota must stay off unless the operator opts in"
+        );
+    }
+
+    /// 显式开启仍然生效（CLI 与配置文件两条路径都验一遍）。
+    #[test]
+    fn quota_can_be_enabled_explicitly() {
+        let cfg = Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--ownerfs-quota-enforced",
+                "true",
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.ownerfs_quota_enforced);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "auth_mode='plain'\nownerfs_quota_enforced = true\n",
+        )
+        .unwrap();
+        let cfg = Config::resolve(
+            Role::Node,
+            Cli::parse_from([
+                "afs-node",
+                "--fs",
+                "ownerfs",
+                "--config",
+                file.path().to_str().unwrap(),
+            ]),
+        )
+        .unwrap();
+        assert!(cfg.ownerfs_quota_enforced);
     }
 }
 
@@ -1598,7 +1784,12 @@ mod crc_read_default_receiver_tests {
         #[cfg(not(feature = "ownerfs"))]
         let roles = [Role::Meta];
         for role in roles {
-            let cfg = Config::resolve(role, Cli::parse_from(["afs", "--fs", "ownerfs"])).unwrap();
+            // Meta selects the etcd default unless it names a store.
+            let mut args = vec!["afs", "--fs", "ownerfs"];
+            if role == Role::Meta {
+                args.extend(["--meta-store", "local-file"]);
+            }
+            let cfg = Config::resolve(role, Cli::parse_from(args)).unwrap();
             assert_eq!(cfg.dfs_read_crc_mode, DfsReadCrcMode::Both);
         }
         #[cfg(feature = "dfs")]
@@ -1618,7 +1809,7 @@ mod crc_read_default_receiver_tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
             file.path(),
-            "fs = \"dfs\"\ndata_mode = \"grpc\"\ndfs_read_crc_mode = \"receiver\"\n",
+            "auth_mode = \"plain\"\nfs = \"dfs\"\ndata_mode = \"grpc\"\ndfs_read_crc_mode = \"receiver\"\n",
         )
         .unwrap();
         let path = file.path().to_str().unwrap();

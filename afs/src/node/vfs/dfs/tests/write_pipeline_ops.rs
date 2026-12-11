@@ -210,6 +210,24 @@ fn native_wait_uploads(fs: &DistributedFs, completed: u64) {
     }
 }
 
+#[track_caller]
+fn assert_native_upload_body_released(budget: &DirtyBudget) {
+    // Result harvesting can precede the upload worker dropping its last Arc.
+    // Wait for that allocation to retire before reading the final budget.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut snapshot = budget.snapshot();
+    while snapshot.live_bytes != 0 && Instant::now() < deadline {
+        snapshot = budget.wait_for_change(
+            snapshot.epoch,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+    }
+    assert_eq!(
+        snapshot.live_bytes, 0,
+        "published upload body was not released: {snapshot:?}"
+    );
+}
+
 #[test]
 fn native_stalled_upload_keeps_ordinary_write_off_the_fuse_receiver() {
     let (_temp, _meta, fs, _runtime, store) = native_pipeline_fixture(true, 4 * 1024 * 1024, 8);
@@ -424,7 +442,7 @@ fn p2_w2_nonrequired_upload_keeps_body_until_publication_and_pressure_progresses
     fs.fsync(&context(), file.handle, SyncMode::Full).unwrap();
     assert_eq!(meta.commits.lock().unwrap().len(), 2);
     let pipeline = fs.write_resources.pipeline.as_ref().unwrap();
-    assert_eq!(pipeline.budget.snapshot().live_bytes, 0);
+    assert_native_upload_body_released(&pipeline.budget);
     assert!(pipeline.metadata.state.lock().unwrap().pressure_live > 0);
     fs.release(&context(), file.handle).unwrap();
 }
@@ -564,16 +582,8 @@ fn p2_w2_unknown_request_keeps_original_identity_and_body_until_exact_retry() {
         "a real frozen read holder must keep its allocation live after publish"
     );
     drop(owner);
-    assert_eq!(
-        fs.write_resources
-            .pipeline
-            .as_ref()
-            .unwrap()
-            .budget
-            .snapshot()
-            .live_bytes,
-        0
-    );
+    let pipeline = fs.write_resources.pipeline.as_ref().unwrap();
+    assert_native_upload_body_released(&pipeline.budget);
     fs.release(&context(), file.handle).unwrap();
 }
 
@@ -1035,7 +1045,7 @@ fn p2_w2_upload_error_is_owned_by_its_inode_while_drain_still_aggregates() {
         assert_eq!(commits[0].chunk_receipts[0].chunk, chunk);
     }
     drop(upload);
-    assert_eq!(pipeline.budget.snapshot().live_bytes, 0);
+    assert_native_upload_body_released(&pipeline.budget);
     assert!(pipeline.budget.snapshot().live_peak_bytes <= 16 * 1024 * 1024);
     // B has its own unpublished tail. Drain must publish B successfully,
     // but retain A's error even if B's preparation would harvest that task.
@@ -2040,7 +2050,6 @@ fn a_file_at_its_dirty_limit_does_not_commit_another_file() {
     // With two open writers, the 32 MiB Node limit gives each 16 MiB.
     let (_temp, meta, fs, _runtime, _store) = native_pipeline_fixture(true, 8 * chunk, 8);
     *meta.files.lock().unwrap() = Some(HashMap::new());
-    let fs = fs.with_write_timeout(Duration::from_secs(1));
     let (oldest, oldest_inode) = r91_open_dirty(&fs, "r91-owner-limit-oldest");
     let (writer, writer_inode) = r91_open_dirty(&fs, "r91-owner-limit-writer");
     // Leave four separate builders partially filled, with no upload ready.
@@ -2070,7 +2079,9 @@ fn a_file_at_its_dirty_limit_does_not_commit_another_file() {
 
     // The next builder fits on the Node, but exceeds this file's limit.
     // Without a periodic pass, the original admission loop times out.
-    let result = fs.write(&context(), writer, 4 * COMMIT_CHUNK_BYTES, &body);
+    let result = crate::node::call_deadline::within_timeout(Duration::from_secs(1), || {
+        fs.write(&context(), writer, 4 * COMMIT_CHUNK_BYTES, &body)
+    });
     assert!(
         meta.commits.lock().unwrap().is_empty(),
         "a per-file limit must not trigger an early commit"

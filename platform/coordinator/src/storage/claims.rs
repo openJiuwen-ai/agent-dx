@@ -131,8 +131,10 @@ impl Session {
                 ])
                 .await?;
             let header = self.header(&header_value)?;
-            let node = self.get_node(&candidate.node_id).await?;
-            let _ = node_value;
+            let mut node = self.get_node(&candidate.node_id).await?;
+            // A heartbeat overlay can lag the durable pause that supplied this fence.
+            let durable: StoredNode = decode(node_value.as_deref().ok_or(Error::NotFound)?)?;
+            node.scheduling_paused |= durable.scheduling_paused;
             if node.node.id != candidate.node_id
                 || node.shard_id >= header.shards
                 || node
@@ -293,7 +295,17 @@ impl Session {
                 .flatten()
                 .unwrap_or_else(|| "0".into());
             let mut catalog = if uses_volumes {
-                let catalog = self.volume_catalog().await?;
+                let catalog = self
+                    .volume_slice(
+                        claims
+                            .iter()
+                            .filter(|(spec, _)| volumes::has_volumes(spec))
+                            .map(|(spec, _)| spec),
+                        claims
+                            .iter()
+                            .map(|(_, candidate)| candidate.node_id.as_str()),
+                    )
+                    .await?;
                 if catalog.header_value != header_value {
                     continue;
                 }
@@ -315,8 +327,9 @@ impl Session {
                 let Some(value) = by_field.remove(field).flatten() else {
                     continue;
                 };
-                let node: StoredNode = decode(&value)?;
-                let node = self.get_node(&node.node.id).await?;
+                let durable: StoredNode = decode(&value)?;
+                let mut node = self.get_node(&durable.node.id).await?;
+                node.scheduling_paused |= durable.scheduling_paused;
                 nodes.insert(node.node.id.clone(), node);
             }
             let snapshot_ids: BTreeSet<_> = claims
@@ -481,10 +494,70 @@ impl Session {
 }
 
 fn claim_admission(node: &StoredNode) -> Result<()> {
-    if !node.node.available || node.session.as_ref().is_none_or(|s| !s.routable) {
+    if node.scheduling_paused
+        || !node.node.available
+        || node.session.as_ref().is_none_or(|s| !s.routable)
+    {
         return Err(Error::Unavailable(
             "node is not accepting ownership claims".into(),
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn ordinary_scheduling_pause_fences_a_delayed_ownership_cas() {
+        let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
+        let store = redis.store().await;
+        let session = store.begin(1).await.unwrap();
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id":"n", "capacity":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0},
+            "available":true,"labels":{},"devices":[],"runtime_classes":["runsc"]
+        }))
+        .unwrap();
+        session
+            .register_session(
+                node,
+                "n:1".into(),
+                "n:2".into(),
+                Some(NodeSession {
+                    id: "boot".into(),
+                    sequence: 1,
+                    routable: true,
+                }),
+            )
+            .await
+            .unwrap();
+        let [fence] = store.fields(["claim-fence".into()]).await.unwrap();
+        // The candidate already passed admission. Its exact claim command was
+        // delayed until after the caller observed the stored pause.
+        for _ in 0..2 {
+            session.set_node_scheduling("n", true, false).await.unwrap();
+            let mut delayed = redis::cmd("EVAL");
+            delayed
+                .arg(CLAIM_BATCH)
+                .arg(3)
+                .arg(&store.key)
+                .arg(session.snapshots_key())
+                .arg(session.volumes_key())
+                .arg(session.epoch())
+                .arg(1)
+                .arg(0)
+                .arg("")
+                .arg(fence.as_deref().unwrap_or("0"))
+                .arg("environment:delayed")
+                .arg("unexpected-late-assignment")
+                .arg(1)
+                .arg("node-session:n")
+                .arg("boot")
+                .arg("")
+                .arg("")
+                .arg(0);
+            assert_eq!(store.query::<u8>(delayed).await.unwrap(), 0);
+        }
+    }
 }

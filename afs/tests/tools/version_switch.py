@@ -15,12 +15,16 @@ from suites.operations import wait_read
 SEED = b"old build: confirmed before switch\n" * 8192
 AFTER = b"new build: written after switch\n" * 8192
 CATALOG_CASE = "ownerfs.version.catalog_compatibility"
+DFS_IN_PLACE_CASE = "dfs.version.in_place_rollback"
 
 
-def quiesce(cluster):
+def quiesce(cluster, *, require_running=False):
     for role in reversed(cluster.roles):
         channel = cluster.channel(role)
         state = channel.call("status").get(role)
+        if require_running and (state is None or state["returncode"] is not None):
+            cluster.record("exited_before_stop." + role, state)
+            raise AssertionError(f"{role} was not running before the offline switch: {state}")
         if state is None:
             continue
         try:
@@ -180,6 +184,62 @@ def config_identity(cluster):
         role: cluster.channel(role).call("hash", path=remote_join(cluster.role_dir(role), "config.toml"))
         for role in cluster.roles
     }
+
+
+def dfs_in_place_rollback(cluster, old_inputs, new_inputs, old, new, phases):
+    """Switch all binaries offline and reopen the same stores in both directions."""
+    before_name = "written-before-upgrade"
+    upgraded_name = "written-after-upgrade"
+    rollback_name = "written-after-rollback"
+    rollback_data = b"old build: confirmed after rollback\n" * 8192
+    original_state = cluster.record("in_place.initial_state", state_identity(cluster))
+    original_config = cluster.record("in_place.initial_config", config_identity(cluster))
+
+    def read(phase, role, name, data):
+        actual = wait_read(cluster, role, name, data)
+        cluster.record(f"in_place.{phase}.read.{name}", actual)
+
+    def switch(phase, inputs, identity):
+        quiesce(cluster, require_running=True)
+        if state_identity(cluster) != original_state or config_identity(cluster) != original_config:
+            raise AssertionError("persistent directories or configuration changed while stopping")
+        install(cluster, inputs, identity)
+        data_dirs = {}
+        for role in cluster.roles:
+            name = "afs-meta" if role == "M" else "afs-node"
+            binary = remote_join(cluster.root(role), "bin", name)
+            config_path = remote_join(cluster.role_dir(role), "config.toml")
+            output = cluster.command(role, [binary, "--config", config_path, "--print-config"])
+            data_dirs[role] = json.loads(output["stdout"])["data_dir"]
+            if data_dirs[role] != remote_join(cluster.role_dir(role), "state"):
+                raise AssertionError(f"{role} resolved a different persistent directory in {phase}")
+        cluster.record(f"in_place.{phase}.effective_data_dirs", data_dirs)
+        start_all(cluster, identity)
+        state = cluster.record(f"in_place.{phase}.state", state_identity(cluster))
+        if state != original_state:
+            raise AssertionError(f"a persistent data directory was replaced in {phase}")
+
+    def seed():
+        cluster.write("A", before_name, SEED)
+        read("baseline", "B", before_name, SEED)
+
+    def upgrade():
+        switch("upgraded", new_inputs, new)
+        read("upgraded", "B", before_name, SEED)
+        cluster.write("B", upgraded_name, AFTER)
+        read("upgraded", "A", upgraded_name, AFTER)
+
+    def rollback():
+        switch("rolled_back", old_inputs, old)
+        read("rolled_back", "B", before_name, SEED)
+        read("rolled_back", "A", upgraded_name, AFTER)
+        cluster.write("A", rollback_name, rollback_data)
+        read("rolled_back", "B", rollback_name, rollback_data)
+
+    for label, operation in (("baseline", seed), ("upgrade", upgrade), ("rollback", rollback)):
+        run_phase(phases, label, operation)
+        if phases[label]["status"] != "passed":
+            break
 
 
 def prepare_catalog_case(cluster):
@@ -515,9 +575,13 @@ def selected_cases(requested, *, same_commit=False):
         return DEFAULT_CASES
     if requested == "ownerfs.version.old_root_command":
         return (("ownerfs", "old_root_command"),)
+    if requested == DFS_IN_PLACE_CASE:
+        return (("dfs", "in_place_rollback"),)
     if requested == CATALOG_CASE:
         return CATALOG_CONTROL if same_commit else CATALOG_CASES
-    raise ValueError(f"expected {CATALOG_CASE}, ownerfs.version.old_root_command or an unset selector")
+    raise ValueError(
+        f"expected {CATALOG_CASE}, {DFS_IN_PLACE_CASE}, ownerfs.version.old_root_command or an unset selector"
+    )
 
 
 def exercise(config, old_inputs, new_inputs, output, *, selection=DEFAULT_CASES):
@@ -548,6 +612,8 @@ def exercise(config, old_inputs, new_inputs, output, *, selection=DEFAULT_CASES)
                 catalog_recovery(cluster, old_inputs, new_inputs, old, new, result["phases"])
             elif suffix == "catalog_rejections":
                 catalog_rejections(cluster, new_inputs, new, result["phases"])
+            elif (mode, suffix) == ("dfs", "in_place_rollback"):
+                dfs_in_place_rollback(cluster, old_inputs, new_inputs, old, new, result["phases"])
             else:
                 exercise_switch(cluster, old_inputs, new_inputs, old, new, result["phases"])
             if all(phase["status"] == "passed" for phase in result["phases"].values()):

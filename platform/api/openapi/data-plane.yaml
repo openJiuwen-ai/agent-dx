@@ -89,8 +89,12 @@ paths:
             schema:
               $ref: "#/components/schemas/InvokeRequest"
       responses:
+        "507":
+          $ref: "#/components/responses/RuntimeError"
         "503":
           $ref: "#/components/responses/DemandUnavailable"
+        "504":
+          $ref: "#/components/responses/InvokeGatewayTimeout"
         "200":
           description: Action-specific JSON result.
           content:
@@ -129,6 +133,8 @@ paths:
               contentMediaType: application/octet-stream
               contentEncoding: binary
       responses:
+        "507":
+          $ref: "#/components/responses/RuntimeError"
         "503":
           $ref: "#/components/responses/DemandUnavailable"
         "200":
@@ -154,7 +160,7 @@ paths:
         "503":
           $ref: "#/components/responses/DemandUnavailable"
         "200":
-          description: Current committed offset and upload identity.
+          description: Byte offset retained in the staged part and upload identity. A status read waits for an in-flight append to the same staged part to finish.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/UploadStatus"}
@@ -174,6 +180,8 @@ paths:
         - $ref: "#/components/parameters/UploadIdRequired"
         - $ref: "#/components/parameters/TotalSize"
       responses:
+        "507":
+          $ref: "#/components/responses/RuntimeError"
         "503":
           $ref: "#/components/responses/DemandUnavailable"
         "200":
@@ -412,6 +420,27 @@ components:
               - $ref: "#/components/schemas/RuntimeError"
         text/plain:
           schema: {type: string}
+    InvokeGatewayTimeout:
+      description: |
+        A gateway timeout during direct invoke. RELAY_CONNECT_TIMEOUT with the
+        Ingress-owned marker, matching header and JSON request IDs, and
+        requestForwarded=false confirms that this attempt ended before forwarding.
+        The SDK accounts for earlier attempts separately.
+      headers:
+        X-ADX-Error-Code:
+          schema: {type: string, const: RELAY_CONNECT_TIMEOUT}
+          description: The native Ingress strips this header from upstream replies.
+        X-Request-Id:
+          schema: {type: string}
+          description: Original Request ID echoed by Ingress on a Relay CONNECT timeout.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/GatewayError"
+              - $ref: "#/components/schemas/RuntimeError"
+        text/plain:
+          schema: {type: string}
   schemas:
     GatewayError:
       type: object
@@ -421,7 +450,9 @@ components:
           type: object
           required: [code, message, retry, outcome, requestForwarded]
           properties:
-            code: {type: string, enum: [ENV_RESUMING, ENV_UNAVAILABLE, PROCESSING_DEADLINE_EXCEEDED]}
+            code:
+              type: string
+              enum: [ENV_RESUMING, ENV_UNAVAILABLE, PROCESSING_DEADLINE_EXCEEDED, RELAY_CONNECT_TIMEOUT]
             message: {type: string}
             retry: {type: string, enum: [same_operation, never]}
             outcome: {type: string, enum: [not_started, unknown]}
@@ -502,7 +533,10 @@ components:
         timeout:
           type: number
           minimum: 0
-          description: Execution timeout; omitted or zero disables it.
+          description: >-
+            Execution and output-capture budget in seconds, measured from command
+            launch. Omitted or zero disables the execution deadline; output capture
+            then lasts up to 600 seconds after process exit, completing early at EOF.
       required: []
       additionalProperties: false
     CommandIdentity:
@@ -555,7 +589,9 @@ components:
         timeout:
           type: number
           minimum: 0
-          description: Wait deadline only; timeout leaves the process running. Omission waits without a deadline.
+          description: >-
+            Wait budget for process exit and output capture. Expiry does not cancel
+            the command or capture; omission waits for the result without a wait deadline.
       required: []
       additionalProperties: false
       anyOf:
@@ -904,6 +940,20 @@ components:
       additionalProperties: false
     CommandRecord:
       type: object
+      description: >-
+        Recoverable commands remain RUNNING until the tracked process exits and
+        both output streams finish capture. Get returns immediately; wait and
+        poll respect their caller-specified wait deadlines. Capture shares the
+        original execution deadline, or lasts up to 600 seconds after process
+        exit when no execution timeout is configured. EOF completes capture
+        early. Result TTL and capacity eviction still apply.
+        Stable command records use uppercase status; PID-only lookup uses
+        running/done/error. Spawn failure is FAILED/SPAWN_FAILED with null
+        exit_code and an error_message. Terminal output may be truncated; byte
+        counters describe the retained suffix. COMMAND_STATE_UNAVAILABLE is an
+        observation error with status FAILED (error for PID clients), nullable
+        exit_code and exit_signal, retry=same_operation and outcome=unknown;
+        it does not establish that the child exited.
       properties:
         command_id:
           type: string
@@ -968,10 +1018,21 @@ components:
           format: int64
         stdout_truncated:
           type: boolean
+          description: Retained stdout may be incomplete because of a size limit, drain deadline or read error.
         stderr_truncated:
           type: boolean
+          description: Retained stderr may be incomplete because of a size limit, drain deadline or read error.
         truncated:
           type: boolean
+        output_complete:
+          type: boolean
+          description: Both output streams reached normal EOF; retained prefixes may still be size-limited.
+        stdout_end_reason:
+          type: string
+          enum: [reading, eof, deadline, read_error]
+        stderr_end_reason:
+          type: string
+          enum: [reading, eof, deadline, read_error]
         stdout_total_bytes:
           type: integer
           format: int64
@@ -1008,11 +1069,6 @@ components:
       - exit_code
       - exit_signal
       additionalProperties: false
-      description: Stable command records use uppercase status; PID-only lookup uses running/done/error. Spawn failure
-        is FAILED/SPAWN_FAILED with null exit_code and an error_message. Terminal output may be truncated; byte
-        counters describe the retained suffix. COMMAND_STATE_UNAVAILABLE is an observation error with status
-        FAILED (error for PID clients), nullable exit_code and exit_signal, retry=same_operation and outcome=unknown;
-        it does not establish that the child exited.
     CommandWaitTimeout:
       type: object
       properties:
@@ -1994,7 +2050,18 @@ components:
         error: {type: string}
         error_code:
           type: [string, "null"]
-          description: Stable command error such as COMMAND_NOT_FOUND, COMMAND_EXPIRED, COMMAND_CONFLICT or RESOURCE_EXHAUSTED.
+          description: Stable command or file error, including FILESYSTEM_NO_SPACE, FILESYSTEM_QUOTA_EXCEEDED and ARCHIVE_EXTRACTION_FAILED.
+        retry: {type: string, enum: [never, same_operation, after_backoff]}
+        outcome: {type: string, enum: [terminal, not_started, unknown]}
+        filesystem:
+          type: object
+          required: [operation, scope]
+          properties:
+            scope: {type: string, const: filesystem}
+            operation: {type: string}
+            errno: {type: integer}
+            available_bytes: {type: integer, minimum: 0}
+            available_inodes: {type: integer, minimum: 0}
         error_message: {type: [string, "null"]}
         command_id: {type: string}
         pid: {type: integer, format: int64}

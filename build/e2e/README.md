@@ -167,6 +167,33 @@ run that scenario alone. The phase uses isolated local-file Meta state and
 switches binaries after stopping the processes. Rollback restores the
 pre-upgrade Meta and Node data with the baseline binaries.
 
+For a DFS version pair that supports reopening the same on-disk format in both
+directions, such as protocol 11 to 12 and back, use the same target with
+`AFS_E2E_UPGRADE_CASE=dfs.version.in_place_rollback` and the baseline and candidate
+artifact settings above. The case stops all roles for each switch and verifies
+that Meta and the Nodes reopen their original directories. After rollback it
+reads files synced by both builds, then syncs a new file on the baseline and
+reads it from a different Node. Use a pair that accepts the same test configuration.
+
+To run the same selected case directly on Linux, use an existing AFS fixture
+configuration, two binary directories containing `afs-meta`, `afs-node` and
+`artifact-identity.json`, and a new result directory. Run from the repository root.
+
+```sh
+PYTHONPATH=afs/tests python3 -B - fixture.json baseline-binaries candidate-binaries new-result-dir <<'PY'
+import json
+from pathlib import Path
+import sys
+
+from tools.version_switch import exercise, selected_cases
+
+config, baseline, candidate, output = map(Path, sys.argv[1:])
+selection = selected_cases('dfs.version.in_place_rollback')
+cases, cleanup_errors = exercise(json.loads(config.read_text()), baseline, candidate, output, selection=selection)
+sys.exit(0 if all(case['status'] == 'passed' for case in cases) and not cleanup_errors else 1)
+PY
+```
+
 `ADX_E2E_TARGET_CASE=afs-component-mixed-protocols` uses the same baseline
 and candidate artifact parameters. To check rejection of an incompatible Node,
 choose `AFS_E2E_PROTOCOL_ADMISSION=old-meta` or `new-meta` and supply
@@ -591,41 +618,6 @@ and generated data. Retain one frozen package/identity and original failure
 evidence. Follow the VM provider's normal close/release procedure; do not clean
 other projects or shared caches.
 
-## Activator deployment acceptance
-
-The native Linux Docker driver supports complete Activator deployment acceptance in
-both independent and embedded modes. Add `--activator` to the `prepare.py` command
-above to include a digest-verified inherited HTTP workload. Use a newly built
-package containing `bin/adx-activator`, API Server, Coordinator, adxlet, Execd and
-Redis, plus the pinned sandboxd backend. Then run both modes:
-
-```sh
-make activator-e2e BUNDLE=/absolute/path/to/bundle OUT=/absolute/path/to/new-results
-```
-
-Set `E2E_CGROUPNS=host` when the Docker host requires the host cgroup namespace
-(the same option as `run.py --cgroupns host`).
-
-Each mode gets its own isolated two-node deployment and writes `result.json`,
-`activator-result.json`, JUnit and component logs. Both public HTTPS Agent
-entrypoints share real Redis. Independent mode starts one `adx-activator` process
-per node and exercises both private control endpoints; embedded mode runs one
-Activator inside each API Server. The tests publish a Template, reject foreign
-traffic before side effects, send concurrent cold HTTP traffic, compare durable
-AgentBinding and Platform identities, inspect the real sandboxd label/inventory,
-run installed SDK commands and binary file operations through Execd, refresh the
-binding cache, restart both Activators, delete and recreate the binding, and
-require empty backend inventories and no remaining bindings/Environments.
-
-The independent restart sends SIGTERM to the Activator; the embedded restart
-restarts its API Server process through the supervisor. Stable binding generation,
-Environment ID, runtime identity, backend inventory and workload boot ID must all
-survive. These are logical two-node tests on one Docker host; they do not establish
-cross-host or Kubernetes acceptance. Individual modes can be run with
-`run.py --profile standalone --case activator-standalone` or
-`--case activator-embedded`. They are additional targeted groups and do not replace
-the eleven-group standalone profile.
-
 ## Installed example reproduction
 
 [Installed example acceptance](example/README.md) runs the shipped complete
@@ -982,7 +974,7 @@ contracts are assigned to the Firecracker profile. Resource observations read th
 limits and filesystem with infrastructure reservations; this fixture is not
 the production sandboxd collector.
 
-sandboxd is locked to PR #56 through `third_party/sandboxd/source.json`. A
+sandboxd source and OBS bundles are locked through `third_party/sandboxd/source.json` and `third_party/sandboxd/artifacts.json`. A
 single-platform EXECD manifest is published within the test network (the pinned
 backend's image-index lookup defaults to AMD64). OCI storage is a child of a
 tmpfs mount to avoid nested OverlayFS depth and allow sandboxd to reset its

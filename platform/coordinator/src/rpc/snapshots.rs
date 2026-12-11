@@ -25,7 +25,11 @@ impl CoordinatorRpc {
                     ready.then(|| (id.clone(), (node.address.clone(), live.session.clone())))
                 })
                 .collect();
-            (state.session.clone(), state.environments.clone(), nodes)
+            (
+                state.session.clone(),
+                state.lifecycle.environments.snapshot(),
+                nodes,
+            )
         };
         let candidates = {
             let snapshots = session.retained_snapshots().await?;
@@ -147,6 +151,7 @@ impl CoordinatorRpc {
                             snapshot: Some(snapshot.clone().try_into()?),
                             node_session_id,
                             delegated,
+                            coordinator_epoch: session.epoch(),
                         })
                         .await
                         .map_err(|_| {
@@ -184,6 +189,7 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
             adx_observability::trace::Trace::rpc("coordinator.snapshot.publish_snapshot", &request);
         trace
             .run_result(async {
+                self.admission()?;
                 let principal = self.0.peers.authenticate(&request)?;
                 let Principal::Node(node_id) = principal else {
                     return Err(Status::permission_denied(
@@ -225,6 +231,7 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                     ));
                 }
                 let source = state
+                    .lifecycle
                     .environments
                     .get(&snapshot.template.id)
                     .ok_or_else(|| {
@@ -296,6 +303,20 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
             .run_result(async {
                 let principal = self.0.peers.authenticate(&request)?;
                 let r = request.into_inner();
+                // The shared per-node certificate is also used by the API
+                // Server. Frontend requests carry a caller context and an empty
+                // node session; source-node requests carry a non-empty
+                // node_session_id and no caller. Treat the former as the
+                // node-level ApiServer role permitted by this release's trust
+                // model, while keeping the source-session check for the latter.
+                let principal = if principal.node_id().is_some()
+                    && r.caller.is_some()
+                    && r.node_session_id.is_empty()
+                {
+                    Principal::ApiServer
+                } else {
+                    principal
+                };
                 let state = self.0.state.lock().await;
                 state.healthy().map_err(status)?;
                 match &principal {
@@ -337,7 +358,7 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                                 && !live.report.reconciling
                                 && live.last_seen.elapsed() < self.0.heartbeat_timeout
                         }) && (id == snapshot.source_node_id
-                            || state.environments.values().any(|e| {
+                            || state.lifecycle.environments.values().any(|e| {
                                 e.assignment.node_id == id
                                     && e.spec.snapshot_id.as_deref() == Some(snapshot.id.as_str())
                             })) => {}
@@ -359,7 +380,12 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
             adx_observability::trace::Trace::rpc("coordinator.snapshot.list_snapshots", &request);
         trace
             .run_result(async {
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("Frontend identity required"));
                 }
                 let r = request.into_inner();
@@ -430,9 +456,15 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
         &self,
         request: Request<pb::UpdateSnapshotReferenceRequest>,
     ) -> std::result::Result<Response<pb::ReusableSnapshot>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("Frontend identity required"));
         }
+        self.admission()?;
         let r = request.into_inner();
         let state = self.0.state.lock().await;
         state.healthy().map_err(status)?;
@@ -515,7 +547,13 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
             adx_observability::trace::Trace::rpc("coordinator.snapshot.delete_snapshot", &request);
         trace
             .run_result(async {
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                self.admission()?;
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("Frontend identity required"));
                 }
                 let r = request.into_inner();
@@ -546,7 +584,7 @@ impl pb::snapshot_service_server::SnapshotService for CoordinatorRpc {
                 }
                 let state = self.0.state.lock().await;
                 state.healthy().map_err(status)?;
-                for environment in state.environments.values() {
+                for environment in state.lifecycle.environments.values() {
                     if environment.result.as_ref().is_some_and(|record| {
                         record.execution_artifacts.contains(&snapshot.artifact)
                             || record

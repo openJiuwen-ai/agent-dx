@@ -2,6 +2,7 @@ schema_version: 1
 package_dir: /opt/adx/current
 state_dir: /opt/adx/run/coordinator
 redis_url: redis://redis.internal:6379/
+# rediss:// requires redis_tls_ca/redis_tls_cert/redis_tls_key (or ADX_REDIS_TLS_{CA,CERT,KEY})
 namespace: adx
 restart_delay_ms: 1000
 stop_timeout_seconds: 90
@@ -10,8 +11,10 @@ services:
   - id: coordinator
     role: coordinator
     config:
-      listen: 0.0.0.0:19000
+      listen: 10.0.0.10:19000
       scheduler_shards: 1
+      memory:
+        reclaim_interval_seconds: 0
       placement: pack
       rpc_timeout_seconds: 30
       # Optional legacy_checkpoint_proofs entries require audited capture facts
@@ -33,7 +36,7 @@ services:
         ca: /opt/adx/config/tls/ca.pem
         certificate: /opt/adx/config/tls/coordinator.pem
         private_key: /opt/adx/config/tls/coordinator.key
-        server_name: adx.internal
+        server_name: auto
         peers:
           apiserver: /opt/adx/config/tls/apiserver.der
           node:node-1: /opt/adx/config/tls/node-1.der

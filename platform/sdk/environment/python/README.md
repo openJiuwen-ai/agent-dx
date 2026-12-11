@@ -44,6 +44,42 @@ On sandboxd, a custom OCI image supplies its own `PATH`. Pass
 `env={"PATH": "/opt/tools/bin:/usr/bin:/bin"}` when creating an Environment to
 set the request's `PATH` explicitly.
 
+## Read-only control queries and retries
+
+Control-plane GET queries for Environment details, resource capacity, capabilities,
+Volumes and Snapshots retry transient connection/read/write failures and HTTP
+429/502/503/504. A response with `retry="never"` or `outcome="terminal"` stops
+immediately; other HTTP errors, including authentication and not-found errors,
+are not retried. Mutations, command execution and file streams keep their own
+existing retry policies.
+
+Reads allow at most **12 attempts** within a **10-second retry window**, shortened
+by a smaller caller timeout. Attempts and sleeps share the same monotonic budget;
+each HTTPX network phase receives the remaining time as its timeout. This is a
+retry budget, not a hard wall-clock cancellation of a blocking HTTP request.
+Backoff starts at 0.1–0.2 seconds, doubles to a maximum of 1–2 seconds, and uses
+random jitter. Numeric and HTTP-date `Retry-After` values are respected; if the
+requested delay cannot fit the remaining budget, the current error is returned
+without another attempt. Exhausted HTTP retries preserve the final status,
+request ID, retry/outcome fields and `first_error`; exhausted transport errors
+retain their original HTTPX exception type.
+
+`Environment.list()` reads one directory page through the same retry policy:
+
+```python
+items, token = Environment.list(page_size=100, timeout=10)
+while token:
+    next_items, token = Environment.list(page_size=100, page_token=token, timeout=10)
+    items.extend(next_items)
+```
+
+The result is `(list[EnvironmentInfo], next_page_token)`. `page_size` is 1–1000;
+pass `connection=ConnectionConfig(...)` for an explicit endpoint. Retries preserve
+the page cursor. Each page has its own budget; pagination is not a transaction
+across directory revisions. During Coordinator reconnect, a 503 for an invalid
+local directory can be retried until a complete snapshot is available. A lasting
+outage still surfaces as an error; successful retries increase end-to-end latency.
+
 ## OOM diagnostics
 
 Command results and background-command info preserve `exit_signal`, such as
@@ -56,7 +92,7 @@ contains an `EnvironmentFailure(reason="OomKilled", exit_code=..., message=...)`
 after the terminal state is committed. A failed direct invocation can raise
 `EnvironmentError` with `code="ENVIRONMENT_OOM"`, `retry="never"`, `outcome="terminal"`
 and `failure` details. A committed Failed record with another structured reason
-raises `ENVIRONMENT_FAILED` with the same terminal contract. These exceptions
+raises `ENVIRONMENT_FAILED` with the same terminal contract. A backend that stops before reporting the workload status yields `failure.reason="RuntimeStopped"` and preserves the backend code. These exceptions
 retain `request_id`, `operation_id`, `environment_id` and `first_error` (the first
 transport failure). An unavailable route known not to have accepted the operation
 raises `ENVIRONMENT_UNAVAILABLE` / `same_operation` / `not_started`. Otherwise,
@@ -257,11 +293,11 @@ entrypoint; snapshots without one report an `EnvironmentError` from Execd.
 clone = Environment.create(
     snapshot,
     name="worker-2",
-    # Omitted resources inherit the snapshot; explicit values must match it.
+    # Source defaults and explicit resources use the current server creation policy.
 )
 ```
 
-The Coordinator inherits omitted image/runtime/scalar resources and validates explicit values against the source geometry. It does not resize a restored VM. Environment overrides and placement constraints are carried into the new Environment; local-only snapshots require the source node.
+The Coordinator inherits the source image/runtime and resolves resource overrides before scheduling. With server oversubscription enabled, explicit limit, explicit request, then saved effective limit determine each new limit; requests are recalculated with the current ratios. Without that policy, omitted requests and limits inherit independently. Explicit limits remain subject to runtime restore compatibility. Environment overrides and placement constraints are carried into the new Environment; local-only snapshots require the source node.
 
 For S3, AFS and JuiceFS snapshots, omitting placement constraints automatically adds a soft preference for the snapshot's source node, including selection of its scheduling shard. This can reuse a node-local cache, but does not guarantee a cache hit. If the source is unavailable, lacks resources or fails a hard constraint, another eligible node can restore from shared storage without waiting for the source. Explicit placement policies take precedence over this default. Snapshot-based creates use Coordinator scheduling even when the API Server enables `local_first`; no extra SDK argument is required. Concurrent creates retain independent identities and reservations, while retries of one identity reuse its assignment.
 
@@ -373,14 +409,15 @@ forwarding, Ingress returns HTTP 503 with `X-ADX-Error-Code: ENV_RESUMING`,
 `Retry-After: 1`, and a JSON `error` containing `code: ENV_RESUMING`,
 `retry: same_operation`, `outcome: not_started`, `requestForwarded: false`,
 `requestId`, and `environmentId`. The durable restore continues independently.
-SDK retries retain the request ID and body. An ordinary invoke gives each
-allowed retry the configured timeout plus communication margin. Reads during a
-bounded command wait use the remaining wait budget. Retry count is configurable via
+Direct invoke retries retain the request ID and body and share the original
+processing and HTTP deadlines. The communication margin applies to the HTTP
+deadline. Reads during a bounded command wait also respect the remaining wait
+budget. Retry count is configurable via
 `ConnectionConfig.request_max_attempts` / `ADX_REQUEST_MAX_ATTEMPTS` (default 3,
 including the first data-path attempt). Connection failures and absent direct
 routes never trigger an implicit control-plane invoke: the current API Server
-does not implement that operation. After bounded direct retries, the SDK checks
-the authenticated Environment catalog and preserves a confirmed OOM or runtime
+does not implement that operation. After ordinary transport retries, the SDK
+checks the authenticated Environment catalog and preserves a confirmed OOM or runtime
 failure, including the original operation identity and first transport failure.
 A terminal gateway `ENV_UNAVAILABLE` rejection also checks the catalog once for
 this cause without retrying the rejected operation. If no backend failure is
@@ -397,6 +434,17 @@ between demand retries.
 Exhaustion raises `EnvironmentHTTPError` with the same `ENV_RESUMING` contract; callers
 can choose to try again. No sticky Ingress routing is required: replicas share the
 Coordinator intent and independently subscribe to the committed route.
+
+On the native direct invoke endpoint, Ingress returns HTTP 504
+`RELAY_CONNECT_TIMEOUT` when Relay terminates CONNECT before any application
+bytes are sent. The SDK requires the reserved `X-ADX-Error-Code` marker and
+matching `X-Request-Id` and JSON `requestId`. If every attempt was confirmed
+unsent, it raises an `EnvironmentHTTPError` with `retry="same_operation"`,
+`outcome="not_started"`, and `request_forwarded=False`. A plain 504, a missing
+marker, or a lost response remains ambiguous even if a later attempt receives
+a confirmed rejection. For a command status read, this error describes the
+read operation. Callers can continue observing the same command ID within their
+wait budget.
 
 HTTP 504 after forwarding carries `PROCESSING_DEADLINE_EXCEEDED`, `outcome: unknown`,
 `requestForwarded: true`, and `retry: never`; it is not a safe demand retry. If
@@ -523,10 +571,18 @@ Temporary writable storage is specified in MiB:
 Environment(storage_mb=153600, storage_limit_mb=153600)
 ```
 
-`storage_limit_mb=0` uses `storage_mb`, or the cluster default when
-`storage_mb` is omitted. A nonzero limit cannot be below `storage_mb`. The
-request controls scheduling while the limit is passed separately to sandboxd's
-writable-layer enforcement.
+The SDK sends resource fields unchanged. With API Server `oversubscription`
+omitted or `null`, `storage_mb` is the scheduling request, a zero limit follows
+that request, and a positive limit below the request is rejected by API Server.
+
+With an explicit cluster policy, for fresh creates a positive `storage_limit_mb` is the writable-layer limit
+and takes precedence over `storage_mb`. With a zero limit, `storage_mb` becomes
+the limit; omitting both leaves the disk limit at zero. API Server derives the
+scheduling request as `ceil(limit in bytes / oversubscription.disk)` while
+preserving the runtime limit. CPU and memory use the same precedence with their
+own cluster ratios. The SDK sends the supplied fields unchanged; it does not
+apply the cluster ratios. Snapshot restores retain their captured resources.
+See the [create contract](../../../api/http/environment-create.md).
 
 ## Rootfs and mounts
 
@@ -573,6 +629,72 @@ passing `None` clears it. Adxlet reserves the EXECD control port and declared
 published ports with the highest rule priority so a user default-deny policy
 cannot cut the control route. User priorities must be in `1..UINT32_MAX-1`.
 Enforcement is provided by sandboxd's network policy implementation.
+
+To configure concurrent reverse-tunnel requests, pass `tunnel_max_inflight=32`
+with `upstream=` when creating an Environment. The default is 32; the supported
+range is 1–64. The server must advertise `tunnel-concurrency-v1` and confirm the
+requested setting. The SDK uses that value for its upstream HTTP connection
+pool as well as tunnel admission. Streaming LLM responses hold their slot until
+completion or cancellation; requests beyond the negotiated limit receive 429.
+
+```python
+with Environment(
+    image="your-image:latest",
+    upstream="http://127.0.0.1:9000",
+    tunnel_max_inflight=32,
+    connection=connection,
+) as env:
+    # All subagents in this environment use the same reverse-tunnel proxy.
+    print(env.get_tunnel_url())
+```
+
+The limit is fixed at creation. Snapshot restores inherit the saved setting;
+passing `tunnel_max_inflight` with `snapshot_id` is rejected. Reusing a named
+Environment returns the existing setting; explicitly requesting a different
+value raises an error without deleting the existing Environment. When omitted,
+the SDK adopts the server-confirmed value, or 32 on an older server.
+An existing Environment with a persisted limit of 16 keeps that limit. An older
+peer advertising 16 still negotiates 16 with the updated default-32 client.
+Standalone `TunnelClient(max_inflight=32)` applies the same range; if omitted,
+`ADX_TUNNEL_MAX_INFLIGHT` configures that client process, defaulting to 32.
+Standalone Execd accepts the same startup environment variable and rejects
+invalid values. Managed Environments use the persisted creation option.
+The two peers negotiate their smaller limit. This per-environment bound does
+not establish the total capacity of a shared SDK host or upstream LLM service.
+
+Tunnel recovery and upstream HTTP pooling run in the Python SDK. Deploy the
+updated SDK on the host that owns `TunnelClient` to receive these fixes; updating
+Execd alone does not repair an older client's recovery behavior. Existing
+Environment calls can omit the new option. Explicit concurrency configuration
+requires a supporting server, and values above 64 are rejected.
+
+**Upgrading standalone tunnels:** earlier versions accepted
+`ADX_TUNNEL_MAX_INFLIGHT` values up to 1024 and capped larger values. Standalone
+Execd also fell back to the default for malformed or non-positive values;
+the Python client already rejected those values. The supported range is now
+strictly 1–64: invalid values fail `TunnelClient` initialization or Execd
+startup. Before upgrading, check this
+variable on both the SDK host and the standalone Execd process. Set it to an
+integer from 1 through 64, or remove it to use the default of 32. For example,
+replace an old value of 128 with 64 on both peers; changing only one peer does
+not make the other peer's invalid configuration valid. Existing persisted
+Environment limits of 16 remain unchanged. Standalone Execd also exits with
+a nonzero status if either tunnel listener port is already occupied.
+
+During reconnection, each response replays its unacknowledged data in its own
+task while the receive loop continues processing window updates and heartbeats.
+Credits are renewed for the new connection. Failed upstream responses release
+their retained response state. These changes use the existing tunnel protocol.
+
+To set the HTTP wait for a fresh Environment and its SDK-side TunnelClient,
+pass `tunnel_http_timeout_seconds=3600` together with `upstream=` when creating
+the Environment. This option accepts integer seconds from 1 through 86400 and
+requires a server that confirms the configured value. It is separate from
+`tunnel_connect_timeout`, which controls WebSocket setup. Snapshot restores
+inherit the captured server setting. If the option is omitted and the server
+has no explicit setting to confirm, the client continues to use its process
+`ADX_TUNNEL_HTTP_TIMEOUT` configuration (600 seconds by default). Deployment
+defaults for Execd are configured separately via adxlet `execd_env`.
 
 Reverse tunnels also retain their server-owned WS listener (default 8765;
 `upstream` HTTP port minus one). The HTTP proxy remains guest-loopback only.
@@ -632,6 +754,12 @@ A fast PTY child may finish before the initial resize. The SDK drains queued
 terminal frames when that resize encounters an already closed connection; a
 closed connection without terminal status still raises `PtyError`.
 
+`get_port_auth_headers()` returns headers built from the configured token. The
+caller chooses whether to attach them according to the port-forwarding policy;
+optional port authentication refers to that policy. WSS reverse tunnels also use
+the configured token. `token_provider` refreshes credentials for pooled HTTP
+requests, command watch connections, and explicitly configured PTY sessions.
+
 ## Build and test
 
 From this directory:
@@ -689,6 +817,62 @@ See [`TODO.md`](TODO.md) for remaining SDK work.
 
 ## File listing and concurrent transfers
 
+`files.stream_file(path, *, chunk_size=262144, timeout=None)` returns a synchronous
+byte iterator with `close()`, `closed`, `completed`, and context-manager support. It reads on
+demand, yields nonempty `bytes` no larger than `chunk_size`, and neither writes
+local files nor starts a background reader. Chunks may be shorter than requested:
+
+```python
+import hashlib
+
+digest = hashlib.sha256()
+with environment.files.stream_file("/workspace/output.zip", timeout=1800) as chunks:
+    for chunk in chunks:
+        digest.update(chunk)
+    if not chunks.completed:
+        raise RuntimeError("file stream was cancelled before completion")
+artifact_sha256 = digest.hexdigest()
+```
+
+The source must remain unchanged from metadata lookup until iteration completes;
+rotate active logs or finish writing artifacts before streaming them. Direct
+streams use the authenticated `/direct` download route and the same gateway-error
+and retry budgets as file copies. Interrupted or short responses resume at the
+number of bytes already delivered to the caller. After bytes have been delivered,
+an ignored Range (HTTP 200), conflicting Content-Range, changed size, non-identity
+encoding, or excess data fails with `EnvironmentError(code="INVALID_DOWNLOAD_RESPONSE")`;
+bytes are never replayed. Normal EOF succeeds only when the known length matches.
+A transport error after all bytes of a known-length response have been delivered
+also completes the stream; it does not request a range beyond the file end.
+Symlinks follow the download endpoint and use response length information instead
+of the link's own stat size. Length checks cannot detect same-size modifications.
+Explicit non-direct clients use bounded `file.read_chunk` RPC requests instead.
+
+The total timeout defaults to `ADX_DIRECT_DOWNLOAD_TIMEOUT` (300 seconds), starts
+on first iteration, and includes metadata, retries, and consumer waits. A negative
+timeout disables that deadline. Direct body reads retain
+`ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` (30 seconds). Deadlines are checked between
+network reads and delivered chunks; an already running network operation remains
+subject to its transport timeout. Expiry raises `EnvironmentError(code="DOWNLOAD_TIMEOUT")`.
+
+Use `with` or `close()` when stopping early; `break` alone does not close a retained
+stream. One thread may iterate while another closes it. Close releases the active
+download response without closing the shared HTTP client, prevents subsequent
+reads/retries, and lets an in-progress reader clean up when its network call
+returns. Metadata and RPC calls already in progress also finish within their
+transport budgets. There is no watchdog while a consumer is idle, so explicit
+close is required on cancellation. An incomplete HTTP connection may be discarded.
+`closed` describes resource cleanup, including failure and cancellation.
+`completed` becomes true only after successful iteration and available length
+checks; closing an unfinished stream leaves it false, even if iteration then
+ends without an exception. Closing a completed stream preserves that result.
+
+SDK buffering is independent of file size; total process memory also includes
+transport buffers and queues or multipart bodies retained by the consumer. For
+multipart uploads, complete the object only when `stream.completed` is true,
+and abort unfinished uploads on failure or cancellation. The SDK does not manage
+the destination object. See [`examples/stream_file.py`](examples/stream_file.py).
+
 `files.list()` raises `FileNotFoundError`, `NotADirectoryError`, or `PermissionError`
 when Execd returns the corresponding typed filesystem error. The exception includes
 both the requested path and the original HTTP error. Other failures remain SDK errors.
@@ -705,12 +889,33 @@ responses use chunked framing without a fixed Content-Length. The server can
 emit a valid ending chunk after an in-place truncation. For a direct regular-file
 `files.copy_to_local()`, the SDK checks the received length against the size from
 the initial `file.stat`, even when the response uses chunked framing. A length
-mismatch raises `EnvironmentError` and preserves any existing destination.
-A transfer interrupted before the ending chunk remains eligible for Range
-resume. Copy and resume require the source length to stay stable from the
-metadata lookup through the transfer. Size checks cannot detect changes that
-preserve the file length. The stat size of a symbolic link describes the link
+mismatch never publishes the destination. A clean response that ends short
+rolls back bytes written by that attempt and retries using the existing
+`ADX_RESUME_MAX_RETRIES` limit (default 3) and remaining download budget. A
+retry can use Range from the retained partial-file offset. Exhaustion raises
+`EnvironmentError(code="INVALID_DOWNLOAD_RESPONSE")` and preserves any existing
+destination. Invalid ranges, conflicting lengths and excess response bytes
+fail without these retries. A transfer interrupted before the ending chunk
+also remains eligible for Range resume. Copy and resume require the source length
+to stay stable from the metadata lookup through the transfer. Size checks cannot
+detect changes that preserve the file length. The stat size of a symbolic link describes the link
 itself, so a copy through a link uses the response's length information.
+
+Regular-file downloads also retry HTTP 502/503/504 unless the error explicitly
+declares `retry="never"` or `outcome="terminal"`. These failures share the
+`ADX_RESUME_MAX_RETRIES` allowance with interrupted and short-body attempts;
+the SDK retains the partial-file offset and original download deadline. Gateway
+status retries use exponential backoff starting at 0.1 seconds, capped at
+30 seconds, plus 0–0.1 seconds of jitter. With a total timeout, the SDK waits at
+least the numeric `Retry-After` delay when supplied; if that delay cannot fit the
+remaining budget, it fails with `DOWNLOAD_TIMEOUT` before sleeping or sending
+another request. When a negative total timeout disables the deadline, each retry
+wait is capped at 30 seconds, including `Retry-After` and jitter. Exhausting the
+retry count preserves the final HTTP status and error metadata. Other HTTP
+errors remain immediate failures. This policy applies to regular-file copies and
+`stream_file()`; complete in-memory reads and directory tar downloads retain their existing policy.
+Ordinary uploads do not acquire these gateway-status retries. Resumable uploads
+retain their existing upload-ID and progress-query recovery.
 
 For a direct ordinary-file copy, `ADX_DIRECT_DOWNLOAD_IDLE_TIMEOUT` defaults
 to 30 seconds of HTTP read inactivity. `ADX_DIRECT_DOWNLOAD_TIMEOUT` defaults
@@ -802,6 +1007,35 @@ Environment variables. `CommandResult.truncated`, `stdout_truncated`, and
 redirect it to a file and download that file. Increasing the stream limits retains
 the independent command-registry memory budget.
 
+Recoverable commands share their execution timeout with stdout/stderr capture:
+if the tracked process exits early, capture uses the remaining time from the
+original launch deadline. With no execution timeout, capture continues for up
+to 600 seconds after the tracked process exits. Both streams complete early at
+EOF. Repeated reads do not restart these budgets.
+
+While output is pending, `poll()` returns `RUNNING` promptly and `wait(timeout)`
+respects its own wait deadline. A shorter wait returns `WAIT_TIMEOUT` without
+stopping the command or discarding its remaining output. Once capture ends,
+repeated reads return the same captured result. A stream that has not reached
+EOF at the capture deadline is marked truncated; the process exit code and
+signal are preserved. Existing result TTL and capacity limits still apply;
+eviction wakes pending waits and releases their output budget for other commands.
+
+Output written after the capture deadline is discarded from the command result.
+To retain output beyond that budget, redirect it to a file and download it.
+The capture deadline does not terminate a background child that outlives the
+tracked process. The `run()` and `wait()` call signatures are unchanged. Use SDK
+0.1.0rc18 or later for foreground runs: after the local execution deadline it
+allows one normal observation interval to retrieve a result still being
+published. This does not renew the execution or output-capture budget.
+
+`CommandResult.output_complete` reports whether both streams reached EOF;
+output size limits can still make `truncated=True` when `output_complete=True`.
+`stdout_end_reason` and `stderr_end_reason` identify `eof`, `deadline`,
+`read_error`, or `reading`. These three optional fields are `None` when the
+server does not provide capture metadata. Existing `run()` and `wait()` calls
+require no additional retries or exception handling for incomplete capture.
+
 The SDK process does not persist command handles. Generate a command ID and
 persist the `(environment_id, command_id)` pair in the caller's own database before
 submission, then bind fresh handles after a restart:
@@ -840,7 +1074,12 @@ the running command; automatic idle checkpointing waits for client activity to e
 For watch-backed waits with a positive `timeout`, the initial registry read,
 watch intervals, subsequent reads and transport retries share the same deadline.
 For `wait_async()`, this includes waiting for a thread to run the registry read.
-If the initial read fails, its exception is preserved; an async timer expiry
+Transient failures of the initial status read get at most three read attempts,
+one second apart, within the existing 30-second read-retry ceiling and caller
+deadline. Each attempt is capped at the 10-second poll interval. These reads
+query the same command ID and do not resubmit the command; underlying transport
+retries still share each attempt's budget. The first successful read needs no
+additional RPC. Exhaustion preserves the read exception; an async timer expiry
 before the first observation reports `COMMAND_STATE_UNAVAILABLE` with an unknown
 outcome. HTTP request timeouts are enforced per network phase. Retryable failures
 in periodic reads during a checkpoint or transport interruption keep their
@@ -853,7 +1092,8 @@ queued for a worker. This result ends only the local wait; it does not confirm
 the command's current state. The same handle can wait again for its authoritative
 result. Terminal and nonretryable errors, and read retries exhausted before the
 caller's wait deadline, preserve their exception metadata. `wait(0)` and
-`wait_async(0)` query the registry without opening a watch.
+`wait_async(0)` remain one-shot registry queries without opening a watch or
+adding these initial-read retries.
 A client restart also
 does not terminate the remote command. `CommandHandle.kill()` and
 `environment.commands.kill()` return `False` when the command is absent or already
@@ -865,6 +1105,16 @@ reconnect the watch for the same command, without starting it again. The SDK
 uses a 30-second continuous-outage budget; an Ingress WebSocket handshake alone
 does not reset it. Receipt of an actual PENDING/RUNNING or terminal command state
 resets the budget. Authorization and permanent subscription errors fail directly.
+When that transport budget expires, the SDK wakes every waiting command to read
+its HTTP registry state instead of failing the waits. Periodic reads keep their
+existing ten-second interval and caller deadline; the next wait interval can
+reconnect the shared watch. A watch outage never resubmits or kills the command,
+and HTTP registry errors retain their normal retry and failure semantics.
+
+Subscriptions on the shared watch initialize independently. A stalled environment
+handshake does not delay other environments' subscriptions or state notifications
+on that connection. Unsubscribing cancels pending initialization, and disconnecting
+releases the connection's pending and active subscriptions.
 
 
 ### Placement
@@ -888,12 +1138,39 @@ filesystem must already grant that UID/GID access; ADX does not recursively chow
 mounted data. Omitted fields preserve the runtime deployment's identity.
 
 Conch requires `python3` in the guest template's PATH for its native privilege-drop
-wrapper. For sandboxd, adxlet logs that it ignored the pair and proceeds with the
-identity configured by the sandboxd runtime template. The pair cannot be combined
-with `inherit_entrypoint=True` or a snapshot identity override;
-image entrypoint `process.user` retains its separate meaning. Use matching API
-Server, Coordinator, adxlet, and SDK versions so the typed identity is preserved
-across the complete create path. Unknown account resolution fails creation.
+wrapper. Sandboxd accepts decimal UID/GID through the same pair, for example
+`Environment(image="tools:v1", runtime="runsc", user="1001", group="1002")`.
+It configures the initial OCI process without looking up names. Supervisor rejects
+the pair. The pair cannot be combined with `process_user`,
+`inherit_entrypoint=True`, or a snapshot identity override. Image entrypoint
+`process.user` retains its separate meaning. Use matching API Server,
+Coordinator, adxlet, and SDK versions so identity is preserved across the complete
+create path. Unknown Conch account resolution fails creation.
+
+Sandboxd also supports a typed initial-process identity and image PATH selection:
+
+```python
+from adx_environment import Environment, ProcessUser
+
+environment = Environment(
+    image="tools:v1",
+    runtime="runsc",
+    process_user=ProcessUser(uid=1001, gid=1002),
+    prefer_image_path=True,
+)
+```
+
+Both IDs are required integers from 0 to 4294967294. `ProcessUser(uid=0, gid=0)`
+explicitly selects root; omitting `process_user` preserves the base OCI identity.
+The selected identity needs access to the bootstrap and mounted paths; ADX does
+not change existing ownership. `prefer_image_path=True` lets the OCI image's
+PATH override the request PATH; absent image PATH still falls back to the request.
+False or omission on fresh creation preserves existing PATH precedence, including
+omission of the built-in profile PATH for a custom rootfs. On snapshot creation,
+omitted options inherit the source settings; explicit `False` and explicit
+`ProcessUser` configure the target. The runtime owns restored credentials and
+compatibility checks. Conch and Supervisor reject `process_user` and
+`prefer_image_path=True`.
 
 ## Managed Volumes
 
@@ -975,3 +1252,11 @@ stored Environment specification. Unmarked mounts and other runtimes are unchang
 Source observation failure or an unresolved autofs mount fails creation/restore;
 the node and sandboxd must share the same source-path mount view. Existing snapshots
 retain their captured options and must be checked before changing their mount policy.
+
+### Filesystem and command capacity errors
+
+A direct filesystem failure exposes `EnvironmentHTTPError.code` and `filesystem`. HTTP 507 carries `FILESYSTEM_NO_SPACE` or `FILESYSTEM_QUOTA_EXCEEDED` with the reported errno and operation. ENOSPC may include sampled available bytes and inodes. A failed upload may have written part of its destination. Resumable uploads honor a terminal error and restart reads at the server's confirmed offset after a lost response. A full command registry reports its request, environment and command IDs, HTTP 429, and the service's retry and outcome fields on `ResourceExhausted`.
+
+Resumable uploads require a nonnegative integer offset in each status reply and chunk acknowledgement. If the value is missing, malformed or outside the attempted byte range, the SDK stops before commit with `INVALID_UPLOAD_RESPONSE` and exposes the upload ID as `operation_id`. Other command-start service errors retain their HTTP status and code, including rate limiting and service unavailability.
+
+Create failures can include `EnvironmentHTTPError.stage`. Scheduling diagnostics in `scheduling_failure["compatibleResources"]` include the count of workers that fit the whole request at total capacity after non-scalar placement filtering.

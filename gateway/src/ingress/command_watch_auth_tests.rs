@@ -1,6 +1,10 @@
 //! Command terminal notifications through an authenticated Execd WebSocket and real Relay.
 use super::*;
-use crate::{common::protocol::GatewayPolicy, node::Relay};
+use crate::{
+    common::protocol::GatewayPolicy,
+    ingress::{H2PoolConfig, RouteStore},
+    node::Relay,
+};
 use std::time::Duration;
 
 struct RuntimeAuth;
@@ -70,14 +74,39 @@ async fn command_watch_authenticates_runtime_and_delivers_terminal_state() {
             }
         })
     };
-    let backend = Arc::new(RuntimeBackend {
-        queries: std::sync::atomic::AtomicUsize::new(0),
-        inner: Backend::default(),
-        port,
-    });
-    let (gateway, api, routes) = fixture_with_backend(backend.clone()).await;
-    let gateway = Arc::new(with_files(&gateway, backend));
-    let id = create_environment(api.as_ref()).await;
+    let routes = Arc::new(RouteStore::new());
+    routes.set_ready(true);
+    #[derive(Debug)]
+    struct AcceptTenant;
+    #[async_trait::async_trait]
+    impl super::super::auth::CredentialVerifier for AcceptTenant {
+        async fn verify(
+            &self,
+            key: &str,
+        ) -> Result<super::super::auth::AuthenticatedIdentity, super::super::auth::AuthError>
+        {
+            Ok(super::super::auth::AuthenticatedIdentity {
+                tenant_id: key.into(),
+                expires_at_unix: None,
+            })
+        }
+    }
+    let gateway = Arc::new(
+        Ingress::new(
+            Arc::new(IngressRouteResolver::new(routes.clone())),
+            DataPlaneL4Connector::new(H2PoolConfig::default()),
+            IngressAuthenticator::with_verifier(Arc::new(AcceptTenant)),
+            50090,
+            8765,
+            "127.0.0.1:1",
+            vec![],
+        )
+        .with_execd_access(Arc::new(
+            super::super::environment_files::ExecdAccess::new(port, "runtime-only-secret".into())
+                .unwrap(),
+        )),
+    );
+    let id = uuid::Uuid::new_v4().to_string();
     let route: crate::common::route::RouteInfo = serde_json::from_value(serde_json::json!({"instanceID":id,"instanceStatus":{"code":3},"tenantID":"tenant","environmentID":"runtime","environmentIP":"127.0.0.1","nodeProxyAddress":address.to_string()})).unwrap();
     node.activate_route(
         route.instance_id.clone(),
@@ -91,6 +120,12 @@ async fn command_watch_authenticates_runtime_and_delivers_terminal_state() {
         .resolve_route(&id, port, AccessKind::Direct, "watch-test".into())
         .await
         .unwrap();
+    assert!(gateway.authorize(&route, "other-tenant").is_err());
+    assert!(gateway
+        .command_watch
+        .subscribe(&gateway, route.clone(), "command-a".into(), "other-tenant")
+        .await
+        .is_err());
     gateway.authorize(&route, "tenant").unwrap();
     let mut subscription = gateway
         .command_watch

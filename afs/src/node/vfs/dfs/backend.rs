@@ -801,8 +801,7 @@ impl Backend for DistributedFs {
         }
         if let Some(data) = self.lazy_read(
             &snapshot,
-            offset,
-            out.len(),
+            &ReadRequest::new(offset, out.len()),
             Instant::now() + self.read_engine.read_pipeline_timeout(),
         )? {
             out[..data.len()].copy_from_slice(&data);
@@ -832,21 +831,20 @@ impl Backend for DistributedFs {
         self: Arc<Self>,
         _ctx: RequestContext,
         handle: FileHandle,
-        offset: u64,
-        size: usize,
+        read: ReadRequest,
         deadline: Instant,
         lifetime: crate::node::read::admission::ReadLifetime,
     ) -> Result<Option<crate::node::read::admission::ReadReplyFuture>> {
-        self.prepare_native_async_read(handle, offset, size, deadline, lifetime)
+        self.prepare_native_async_read(handle, read, deadline, lifetime)
     }
 
     fn read_reply(
         &self,
         ctx: &RequestContext,
         handle: FileHandle,
-        offset: u64,
-        size: usize,
+        read: ReadRequest,
     ) -> Result<prost::bytes::Bytes> {
+        let (offset, size) = (read.offset, read.size);
         if self.read_engine.has_external_backend() {
             return self.read_owned(ctx, handle, offset, size).map(Into::into);
         }
@@ -856,8 +854,7 @@ impl Backend for DistributedFs {
         }
         if let Some(data) = self.lazy_read(
             &snapshot,
-            offset,
-            size,
+            &read,
             Instant::now() + self.read_engine.read_pipeline_timeout(),
         )? {
             return Ok(data);
@@ -878,8 +875,7 @@ impl Backend for DistributedFs {
         }
         if let Some(data) = self.lazy_read(
             &snapshot,
-            offset,
-            size,
+            &ReadRequest::new(offset, size),
             Instant::now() + self.read_engine.read_pipeline_timeout(),
         )? {
             return Ok(data.to_vec());

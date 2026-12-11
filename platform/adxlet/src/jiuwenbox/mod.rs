@@ -48,7 +48,9 @@ pub struct Bootstrap {
 #[serde(deny_unknown_fields)]
 pub struct Process {
     pub args: Vec<String>,
+    #[serde(default)]
     pub cwd: String,
+    #[serde(default)]
     pub user: String,
 }
 
@@ -203,11 +205,10 @@ impl Config {
                     if p.args.is_empty()
                         || p.args[0].trim().is_empty()
                         || p.args.iter().any(|s| s.contains('\0'))
-                        || !absolute(Path::new(&p.cwd)) && p.cwd != "/"
-                        || p.user.trim().is_empty()
+                        || (!p.cwd.is_empty() && !absolute(Path::new(&p.cwd)) && p.cwd != "/")
                     {
                         return Err(Error::Invalid(
-                            "image process requires argv, absolute cwd and user".into(),
+                            "image process requires argv and an absolute cwd when specified".into(),
                         ));
                     }
                 }
@@ -489,6 +490,11 @@ impl Jiuwenbox {
         devices: &[DeviceAllocation],
         root: &Path,
     ) -> Result<(Value, Value)> {
+        if spec.execution.prefer_image_path == Some(true) || spec.execution.process_user.is_some() {
+            return Err(Error::Invalid(
+                "preferImagePath and processUser require sandboxd".into(),
+            ));
+        }
         if !spec.execution.protected_ingress.is_empty() {
             return Err(Error::Invalid(
                 "protected ingress requires an ACL-capable runtime".into(),
@@ -662,6 +668,12 @@ impl Jiuwenbox {
         }
         // Match the YuanRong executors: creation env belongs to backend policy,
         // while the create API env stays absent from SandboxRef / sandbox ls.
+        // The backend policy is persisted as {sandbox_id}_sandbox_policy.yaml
+        // and its environment becomes bwrap --setenv arguments visible in the
+        // host process list, so control credentials reach execd through the
+        // exec request (daemon IPC env) only and never enter the policy.
+        const CONTROL_CREDENTIAL_ENV_KEYS: [&str; 2] =
+            ["ADX_RUNTIME_CONTROL_TOKEN", "JIUWENSWARM_ADX_API_TOKEN"];
         let environment = if spec.runtime_class == "conch" {
             &mut backend_policy["conch"]["env"]
         } else {
@@ -677,6 +689,7 @@ impl Jiuwenbox {
                 request
                     .envs
                     .iter()
+                    .filter(|(key, _)| !CONTROL_CREDENTIAL_ENV_KEYS.contains(&key.as_str()))
                     .map(|(key, value)| (key.clone(), json!(value))),
             );
         let mut body = json!({"sandbox_id":sandbox_id(id),"sandbox_runtime":if spec.runtime_class=="conch"{"conch"}else{"bwrap"},"policy_mode":"append","policy":backend_policy});
@@ -1080,6 +1093,7 @@ impl RuntimeDriver for Jiuwenbox {
                         exit_code: None,
                         probe_failure: None,
                         message: "runtime backend restarted".into(),
+                        quota: None,
                     }),
                 });
             }

@@ -96,12 +96,19 @@ async fn fixture() -> (
                 last_seen: tokio::time::Instant::now(),
                 inspected: true,
                 report: report.clone(),
+                create_channel: Default::default(),
             },
         );
         state.scheduler.submit(spec.clone()).unwrap();
         state.specs.insert(spec.id.clone(), spec.clone());
         state.drive().await.unwrap();
-        state.environments[&spec.id].assignment.clone()
+        state
+            .lifecycle
+            .environments
+            .get(&spec.id)
+            .unwrap()
+            .assignment
+            .clone()
     };
     let artifact = adx_core::CheckpointArtifact {
         storage: "shared".into(),
@@ -211,6 +218,7 @@ async fn slow_snapshot_publication_does_not_block_a_live_heartbeat() {
                         .inspect_node(node_request(pb::InspectNodeRequest {
                             node_id: "node".into(),
                             session_id: "boot".into(),
+                            ..Default::default()
                         }))
                         .await;
                 }

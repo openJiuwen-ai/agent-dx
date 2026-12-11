@@ -17,6 +17,7 @@ impl Controller {
                     failure.reason,
                     adx_core::RuntimeFailureReason::Missing
                         | adx_core::RuntimeFailureReason::Exited
+                        | adx_core::RuntimeFailureReason::RuntimeStopped
                 )
             })
     }
@@ -43,6 +44,9 @@ impl Controller {
             |failure| match failure.reason {
                 adx_core::RuntimeFailureReason::OomKilled => InterruptionReason::Oom,
                 adx_core::RuntimeFailureReason::Exited => InterruptionReason::RuntimeExit,
+                adx_core::RuntimeFailureReason::RuntimeStopped => {
+                    InterruptionReason::RuntimeStopped
+                }
                 adx_core::RuntimeFailureReason::Missing => InterruptionReason::ExecutionMissing,
                 adx_core::RuntimeFailureReason::ProbeFailed => InterruptionReason::ProbeFailed,
                 _ => InterruptionReason::Unknown,

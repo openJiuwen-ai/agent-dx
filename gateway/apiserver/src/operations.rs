@@ -10,6 +10,7 @@ use tonic::{Code, Status};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Delete,
+    Stop,
     Pause,
     Resume,
     Snapshot,
@@ -24,12 +25,12 @@ impl Kind {
             Self::Snapshot => pb::LifecycleKind::Snapshot,
             Self::Network => pb::LifecycleKind::Network,
             Self::Reload => pb::LifecycleKind::Reload,
-            Self::Delete => pb::LifecycleKind::Unspecified,
+            Self::Delete | Self::Stop => pb::LifecycleKind::Unspecified,
         }) as i32
     }
     fn state(self) -> i32 {
         (match self {
-            Self::Delete => pb::EnvironmentState::Deleted,
+            Self::Delete | Self::Stop => pb::EnvironmentState::Deleted,
             Self::Pause => pb::EnvironmentState::Paused,
             _ => pb::EnvironmentState::Running,
         }) as i32
@@ -59,6 +60,12 @@ impl Operations {
             pending: Mutex::new(HashMap::new()),
         }
     }
+    async fn forget_pending(&self, key: Option<&OperationKey>) {
+        if let Some(key) = key {
+            self.pending.lock().await.remove(key);
+        }
+    }
+
     /// Supply a one-run duration through the same native owner recovery path.
     pub async fn resume_with_run_timeout(
         &self,
@@ -146,15 +153,23 @@ impl Operations {
         } else {
             None
         };
-        self.execute_inner(
+        // Keep the large lifecycle future out of the by-value tracing wrappers
+        // and the caller's polling frame. It remains in this task for cancellation.
+        let operation = Box::pin(self.execute_inner(
             kind,
             id,
             request_id,
             OperationInput { body, network },
             caller,
             None,
-        )
-        .await
+        ));
+        if kind == Kind::Delete {
+            let trace = trace::Trace::child("apiserver.delete_operation");
+            trace.attribute("environment.id", id.to_owned());
+            trace.run_result(operation).await
+        } else {
+            operation.await
+        }
     }
 
     /// Update a typed policy only if a fresh lookup still has `required_revision`.
@@ -169,7 +184,8 @@ impl Operations {
         if let Some(network) = &network {
             network.validate().map_err(adx_protocol::status)?;
         }
-        self.execute_inner(
+        // Keep the same stack boundary as execute() for the revision-checked path.
+        Box::pin(self.execute_inner(
             Kind::Network,
             id,
             request_id,
@@ -179,7 +195,7 @@ impl Operations {
             },
             caller,
             Some(required_revision),
-        )
+        ))
         .await
     }
 
@@ -193,7 +209,18 @@ impl Operations {
         required_revision: Option<u64>,
     ) -> Result<Value, Status> {
         let OperationInput { body, network } = input;
-        let seconds = number(&body, "timeoutSeconds", 300, 3600)?;
+        let termination = if kind == Kind::Delete {
+            crate::contract::delete_termination(&body, caller)?
+        } else {
+            None
+        };
+        // Delete never forwards a stop budget to the node, so it keeps the fixed
+        // default instead of accepting a field that would be silently dropped.
+        let seconds = if kind == Kind::Delete {
+            300
+        } else {
+            number(&body, "timeoutSeconds", 300, 3600)?
+        };
         let name = body
             .get("name")
             .map(|n| {
@@ -215,43 +242,76 @@ impl Operations {
         } else {
             pb::SnapshotKind::Regular
         };
+        let expected_generation = if kind == Kind::Stop {
+            Some(
+                body.get("generation")
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        Status::invalid_argument("a positive assignment generation is required")
+                    })?,
+            )
+        } else {
+            None
+        };
         let clients = &self.clients;
         // Workload checkpoint acknowledges publication before the directory watch
         // necessarily catches up. Reload must start from the committed revision.
-        let mut owner = clients
-            .owner(
+        let mut owner = if kind == Kind::Delete {
+            Box::pin(clients.delete_owner(id, caller)).await?
+        } else {
+            Box::pin(clients.owner(
                 id,
                 caller,
-                kind == Kind::Reload || required_revision.is_some(),
-            )
-            .await?;
-        if kind == Kind::Delete
-            && owner
-                .record
-                .as_ref()
-                .is_some_and(|r| r.state == pb::EnvironmentState::Paused as i32)
-        {
+                matches!(kind, Kind::Stop | Kind::Reload) || required_revision.is_some(),
+            ))
+            .await?
+        };
+        // Dormant records retire at the Coordinator: a Paused environment, or a
+        // quota termination that already settled as Failed. The second shape
+        // must still be releasable by a plain delete after its node is lost,
+        // and its terminal commit released every hold, so the node has nothing
+        // left to do. Terminating commands keep flowing to the node below.
+        let dormant = owner.record.as_ref().is_some_and(|r| {
+            r.state == pb::EnvironmentState::Paused as i32
+                || (termination.is_none() && quota_failed_settled(r))
+        });
+        if kind == Kind::Delete && dormant {
             let mut coordinator = pb::coordinator_service_client::CoordinatorServiceClient::new(
                 clients.coordinator().await?,
             );
             match clients
                 .rpc(
                     "apiserver.retire_dormant",
-                    coordinator.retire_dormant(trace::inject(pb::GetEnvironmentRequest {
+                    coordinator.retire_dormant(trace::inject(pb::RetireDormantRequest {
                         environment_id: id.into(),
                         caller: Some(caller.clone()),
+                        termination: termination.clone(),
                     })),
                 )
                 .await
             {
                 Ok(deleted) => {
+                    if termination.is_some() {
+                        let record = deleted
+                            .record
+                            .as_ref()
+                            .ok_or_else(|| Status::unavailable("retirement result missing"))?;
+                        validate_termination(record)?;
+                        let value = termination_result(id, record)?;
+                        owner.record = deleted.record;
+                        clients.put_owner(owner).await?;
+                        return Ok(value);
+                    }
                     owner.record = deleted.record;
                     clients.put_owner(owner).await?;
                     return Ok(Value::Null);
                 }
                 Err(error) if error.code() == Code::NotFound => return Ok(Value::Null),
                 Err(error) if error.code() == Code::FailedPrecondition => {
-                    owner = clients.owner(id, caller, true).await?;
+                    owner = trace::Trace::child("apiserver.delete_owner_refresh")
+                        .run_result(Box::pin(clients.owner(id, caller, true)))
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -260,6 +320,16 @@ impl Operations {
             .record
             .as_ref()
             .ok_or_else(|| Status::unavailable("environment directory returned no record"))?;
+        if expected_generation.is_some_and(|generation| {
+            record
+                .assignment
+                .as_ref()
+                .is_none_or(|a| a.generation != generation || a.environment_id != id)
+        }) {
+            return Err(Status::failed_precondition(
+                "environment assignment changed before stop",
+            ));
+        }
         let default_retention = record
             .spec
             .as_ref()
@@ -288,31 +358,44 @@ impl Operations {
         {
             return Ok(Value::Null);
         }
-        let key = (caller.tenant_id.clone(), id.into(), request_id.into());
-        let operation = {
-            let mut pending = self.pending.lock().await;
-            if let Some(operation) = pending.get(&key) {
-                operation.clone()
-            } else {
-                // Retained retry identities are not admission slots. Completed
-                // cache capacity must not reject an independent lifecycle request.
-                let expected = record
-                    .last_operation
-                    .as_ref()
-                    .filter(|operation| operation.id == request_id && operation.kind == kind.code())
-                    .map_or(record.revision, |operation| operation.expected_revision);
-                let operation = Arc::new(Mutex::new(Operation {
-                    assignment: record.assignment.clone().ok_or_else(|| {
-                        Status::unavailable("environment record returned no assignment")
-                    })?,
-                    expected,
-                    kind,
-                    body: body.clone(),
-                    network: network.clone(),
-                }));
-                pending.insert(key.clone(), operation.clone());
-                operation
+        // A quota-terminated record already carries the requested terminal
+        // state; replaying the stop is neither possible nor required. The
+        // record is only replayable after cleanup released every hold and
+        // dropped its checkpoint: a failed cleanup must fall through to the
+        // node so it can retry instead of masking resources_held/checkpoint
+        // behind an idempotent 200.
+        if termination.is_some() && replayable_termination(record) {
+            validate_termination(record)?;
+            return termination_result(id, record);
+        }
+        // The caller fences every strict stop with the worker generation. Only
+        // other lifecycle commands use the gateway's request replay cache.
+        let key =
+            (kind != Kind::Stop).then(|| (caller.tenant_id.clone(), id.into(), request_id.into()));
+        let make_operation = || -> Result<_, Status> {
+            let expected = record
+                .last_operation
+                .as_ref()
+                .filter(|last| last.id == request_id && last.kind == kind.code())
+                .map_or(record.revision, |last| last.expected_revision);
+            Ok(Arc::new(Mutex::new(Operation {
+                assignment: record.assignment.clone().ok_or_else(|| {
+                    Status::unavailable("environment record returned no assignment")
+                })?,
+                expected,
+                kind,
+                body: body.clone(),
+                network: network.clone(),
+            })))
+        };
+        let operation = if let Some(key) = &key {
+            use std::collections::hash_map::Entry;
+            match self.pending.lock().await.entry(key.clone()) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => entry.insert(make_operation()?).clone(),
             }
+        } else {
+            make_operation()?
         };
         let operation = operation.lock().await;
         if operation.kind != kind
@@ -336,40 +419,42 @@ impl Operations {
             let caller_context = Some(caller.clone());
             let mut snapshot = None;
             let result = match kind {
-                Kind::Delete => {
-                    clients
-                        .rpc(
-                            "apiserver.delete",
-                            node.delete_environment(trace::inject(pb::DeleteEnvironmentRequest {
-                                expected_revision: None,
-                                failed_revision: None,
-                                node_session_id: String::new(),
-                                assignment,
-                                caller: caller_context,
-                            })),
-                        )
-                        .await
+                Kind::Delete | Kind::Stop => {
+                    Box::pin(clients.rpc(
+                        "apiserver.delete",
+                        node.delete_environment(trace::inject(pb::DeleteEnvironmentRequest {
+                            expected_revision: None,
+                            failed_revision: None,
+                            node_session_id: String::new(),
+                            assignment,
+                            caller: caller_context,
+                            // API Server commands are not Coordinator-primary
+                            // commands; the node fences only Coordinator calls.
+                            coordinator_epoch: 0,
+                            termination: termination.clone(),
+                        })),
+                    ))
+                    .await
                 }
                 Kind::Pause => {
-                    clients
-                        .rpc_with_timeout(
-                            "apiserver.pause",
-                            clients.config.timeout() + Duration::from_secs(seconds),
-                            node.pause_environment(trace::inject(pb::PauseEnvironmentRequest {
-                                assignment,
-                                caller: caller_context,
-                                operation_id: request_id.into(),
-                                expected_revision: operation.expected,
-                                retention: Some(retention.into()),
-                                timeout_seconds: seconds,
-                                node_session_id: String::new(),
-                            })),
-                        )
-                        .await
+                    Box::pin(clients.rpc_with_timeout(
+                        "apiserver.pause",
+                        clients.config.timeout() + Duration::from_secs(seconds),
+                        node.pause_environment(trace::inject(pb::PauseEnvironmentRequest {
+                            assignment,
+                            caller: caller_context,
+                            operation_id: request_id.into(),
+                            expected_revision: operation.expected,
+                            retention: Some(retention.into()),
+                            timeout_seconds: seconds,
+                            node_session_id: String::new(),
+                        })),
+                    ))
+                    .await
                 }
                 Kind::Resume => Err(Status::internal("resume requires the Coordinator entry")),
-                Kind::Snapshot => match clients
-                    .rpc_with_timeout(
+                Kind::Snapshot => {
+                    match Box::pin(clients.rpc_with_timeout(
                         "apiserver.snapshot",
                         clients.config.timeout() + Duration::from_secs(seconds),
                         node.create_snapshot(trace::inject(pb::CreateSnapshotRequest {
@@ -385,46 +470,46 @@ impl Operations {
                             },
                             timeout_seconds: seconds,
                             kind: snapshot_kind as i32,
+                            // API Server commands are not Coordinator-primary
+                            // commands; the node fences only Coordinator calls.
+                            coordinator_epoch: 0,
                         })),
-                    )
+                    ))
                     .await
-                {
-                    Ok(result) => {
-                        snapshot = result.snapshot;
-                        result
-                            .environment
-                            .ok_or_else(|| Status::data_loss("missing snapshot result"))
+                    {
+                        Ok(result) => {
+                            snapshot = result.snapshot;
+                            result
+                                .environment
+                                .ok_or_else(|| Status::data_loss("missing snapshot result"))
+                        }
+                        Err(error) => Err(error),
                     }
-                    Err(error) => Err(error),
-                },
+                }
                 Kind::Network => {
-                    clients
-                        .rpc(
-                            "apiserver.update_network_policy",
-                            node.update_network_policy(trace::inject(
-                                pb::UpdateNetworkPolicyRequest {
-                                    assignment,
-                                    caller: caller_context,
-                                    operation_id: request_id.into(),
-                                    expected_revision: operation.expected,
-                                    network: operation.network.clone(),
-                                },
-                            )),
-                        )
-                        .await
+                    Box::pin(clients.rpc(
+                        "apiserver.update_network_policy",
+                        node.update_network_policy(trace::inject(pb::UpdateNetworkPolicyRequest {
+                            assignment,
+                            caller: caller_context,
+                            operation_id: request_id.into(),
+                            expected_revision: operation.expected,
+                            network: operation.network.clone(),
+                        })),
+                    ))
+                    .await
                 }
                 Kind::Reload => {
-                    clients
-                        .rpc(
-                            "apiserver.reload",
-                            node.reload_environment(trace::inject(pb::ReloadEnvironmentRequest {
-                                assignment,
-                                caller: caller_context,
-                                operation_id: request_id.into(),
-                                expected_revision: operation.expected,
-                            })),
-                        )
-                        .await
+                    Box::pin(clients.rpc(
+                        "apiserver.reload",
+                        node.reload_environment(trace::inject(pb::ReloadEnvironmentRequest {
+                            assignment,
+                            caller: caller_context,
+                            operation_id: request_id.into(),
+                            expected_revision: operation.expected,
+                        })),
+                    ))
+                    .await
                 }
             };
             match result {
@@ -434,17 +519,25 @@ impl Operations {
                         .as_ref()
                         .ok_or_else(|| Status::unavailable("operation result missing"))?;
                     authorize(caller, Some(record))?;
+                    let expected_state = if kind == Kind::Delete && termination.is_some() {
+                        pb::EnvironmentState::Failed as i32
+                    } else {
+                        kind.state()
+                    };
                     if result.durability != pb::Durability::Published as i32
                         || record.assignment.as_ref() != Some(&operation.assignment)
-                        || record.state != kind.state()
+                        || record.state != expected_state
                     {
                         return Err(Status::unavailable("operation is not durably confirmed"));
                     }
-                    if kind == Kind::Delete {
+                    if matches!(kind, Kind::Delete | Kind::Stop) {
                         if record.resources_held {
                             return Err(Status::unavailable(
                                 "deleted instance still holds resources",
                             ));
+                        }
+                        if termination.is_some() {
+                            validate_termination(record)?;
                         }
                     } else if record.last_operation.as_ref().is_none_or(|last| {
                         last.id != request_id
@@ -454,7 +547,20 @@ impl Operations {
                         return Err(Status::unavailable("operation result version mismatch"));
                     }
                     let value = match kind {
-                        Kind::Delete => Value::Null,
+                        Kind::Delete => {
+                            if termination.is_some() {
+                                termination_result(id, record)?
+                            } else {
+                                Value::Null
+                            }
+                        }
+                        Kind::Stop => json!({
+                            "environmentId": operation.assignment.environment_id,
+                            "generation": operation.assignment.generation,
+                            "requestId": request_id,
+                            "state": "deleted",
+                            "resourcesHeld": false,
+                        }),
                         Kind::Pause => {
                             let checkpoint = record
                                 .checkpoint
@@ -508,18 +614,25 @@ impl Operations {
                     };
                     // The node owns execution state; creation identity remains
                     // Coordinator-owned metadata for this verified Assignment.
-                    let creation_request_id = owner
-                        .record
-                        .as_ref()
-                        .map(|record| record.creation_request_id.clone())
-                        .unwrap_or_default();
                     let mut record = result.record;
-                    if let Some(record) = record.as_mut() {
-                        record.creation_request_id = creation_request_id;
+                    if let (Some(updated), Some(previous)) =
+                        (record.as_mut(), owner.record.as_ref())
+                    {
+                        updated
+                            .creation_request_id
+                            .clone_from(&previous.creation_request_id);
+                        updated.creation_generation = previous.creation_generation;
                     }
                     owner.record = record;
-                    clients.put_owner(owner).await?;
-                    self.pending.lock().await.remove(&key);
+                    let update = clients.put_owner(owner);
+                    if kind == Kind::Delete {
+                        trace::Trace::child("apiserver.delete_directory_update")
+                            .run_result(Box::pin(update))
+                            .await?;
+                    } else {
+                        update.await?;
+                    }
+                    self.forget_pending(key.as_ref()).await;
                     return Ok(value);
                 }
                 Err(error) => {
@@ -531,20 +644,27 @@ impl Operations {
                                     Code::NotFound | Code::FailedPrecondition
                                 ));
                     if !retryable {
-                        self.pending.lock().await.remove(&key);
+                        self.forget_pending(key.as_ref()).await;
                         return Err(error);
                     }
                     if attempt == 1 {
                         return Err(error);
                     }
-                    owner = clients.owner(id, caller, true).await?;
+                    let lookup = clients.owner(id, caller, true);
+                    owner = if kind == Kind::Delete {
+                        trace::Trace::child("apiserver.delete_owner_refresh")
+                            .run_result(Box::pin(lookup))
+                            .await?
+                    } else {
+                        lookup.await?
+                    };
                     if owner
                         .record
                         .as_ref()
                         .and_then(|record| record.assignment.as_ref())
                         != Some(&operation.assignment)
                     {
-                        self.pending.lock().await.remove(&key);
+                        self.forget_pending(key.as_ref()).await;
                         return Err(Status::failed_precondition(
                             "ownership changed; original operation cannot be replayed",
                         ));
@@ -615,6 +735,80 @@ fn capture_kind(body: &Value) -> Result<pb::SnapshotKind, Status> {
     }
 }
 
+fn quota_failure(failure: &pb::RuntimeFailure) -> bool {
+    failure.reason == pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32
+}
+
+/// A retained quota failure is only replayable after cleanup succeeded. Any
+/// remaining hold or checkpoint must go back to the node for another cleanup
+/// attempt rather than be reported as a completed termination.
+fn replayable_termination(record: &pb::EnvironmentRecord) -> bool {
+    record.state == pb::EnvironmentState::Failed as i32
+        && record
+            .failure
+            .as_ref()
+            .is_some_and(|failure| quota_failure(failure))
+        && !record.resources_held
+        && record.checkpoint.is_none()
+}
+
+/// A quota termination that fully settled and therefore needs no node to finish
+/// a plain delete. The Coordinator refuses to retire it while a restart is
+/// still pending, so the gateway must not route that shape away from the node.
+fn quota_failed_settled(record: &pb::EnvironmentRecord) -> bool {
+    replayable_termination(record) && !record.restart_pending
+}
+
+/// The terminated delete contract: Failed with the quota failure retained and
+/// every hold released.
+fn validate_termination(record: &pb::EnvironmentRecord) -> Result<(), Status> {
+    if record.resources_held {
+        return Err(Status::unavailable(
+            "terminated record still holds resources",
+        ));
+    }
+    if record.checkpoint.is_some() {
+        return Err(Status::unavailable(
+            "terminated record still holds a checkpoint",
+        ));
+    }
+    if record.state != pb::EnvironmentState::Failed as i32
+        || !record
+            .failure
+            .as_ref()
+            .is_some_and(|failure| quota_failure(failure) && failure.quota.is_some())
+    {
+        return Err(Status::unavailable("terminated record is not Failed"));
+    }
+    Ok(())
+}
+
+fn termination_result(id: &str, record: &pb::EnvironmentRecord) -> Result<Value, Status> {
+    let spec = record
+        .spec
+        .as_ref()
+        .ok_or_else(|| Status::data_loss("environment record returned no spec"))?;
+    let assignment = record
+        .assignment
+        .as_ref()
+        .ok_or_else(|| Status::data_loss("environment record returned no assignment"))?;
+    let failure = record
+        .failure
+        .clone()
+        .ok_or_else(|| Status::data_loss("terminated record returned no failure"))?;
+    let failure: adx_core::RuntimeFailure = failure.try_into().map_err(adx_protocol::status)?;
+    Ok(json!({
+        "environmentId": id,
+        "status": "failed",
+        "failure": failure,
+        "recoveryBlocked": true,
+        "revision": record.revision,
+        "generation": assignment.generation,
+        "nodeId": assignment.node_id,
+        "tenantId": spec.tenant_id,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +826,45 @@ mod tests {
                 Code::InvalidArgument
             );
         }
+    }
+
+    fn terminated_record() -> pb::EnvironmentRecord {
+        pb::EnvironmentRecord {
+            state: pb::EnvironmentState::Failed as i32,
+            failure: Some(Box::new(pb::RuntimeFailure {
+                reason: pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32,
+                quota: Some(pb::WorkspaceQuota::default()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn termination_replay_requires_released_resources_and_no_checkpoint() {
+        let record = terminated_record();
+        assert!(replayable_termination(&record));
+        assert!(validate_termination(&record).is_ok());
+
+        let mut held = record.clone();
+        held.resources_held = true;
+        assert!(!replayable_termination(&held));
+        assert_eq!(
+            validate_termination(&held).unwrap_err().code(),
+            Code::Unavailable
+        );
+
+        let mut checkpoint = record.clone();
+        checkpoint.checkpoint = Some(pb::RestorePoint::default());
+        assert!(!replayable_termination(&checkpoint));
+        assert_eq!(
+            validate_termination(&checkpoint).unwrap_err().code(),
+            Code::Unavailable
+        );
+
+        let mut other = record;
+        other.failure.as_mut().unwrap().reason = pb::runtime_failure::Reason::OomKilled as i32;
+        assert!(!replayable_termination(&other));
     }
 
     #[test]
@@ -692,5 +925,75 @@ mod tests {
             snapshot_value(&snapshot, &foreign).unwrap_err().code(),
             Code::PermissionDenied
         );
+    }
+}
+
+#[cfg(test)]
+mod dormant_routing_tests {
+    use super::*;
+
+    fn record(
+        state: pb::EnvironmentState,
+        failure: Option<pb::RuntimeFailure>,
+    ) -> pb::EnvironmentRecord {
+        pb::EnvironmentRecord {
+            state: state as i32,
+            resources_held: false,
+            checkpoint: None,
+            restart_pending: false,
+            failure: failure.map(Box::new),
+            ..Default::default()
+        }
+    }
+
+    fn quota_failure() -> pb::RuntimeFailure {
+        pb::RuntimeFailure {
+            reason: pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32,
+            exit_code: None,
+            message: "workspace usage exceeds quota".into(),
+            probe_failure: None,
+            quota: Some(pb::WorkspaceQuota {
+                host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+                quota_bytes: 1,
+                usage_bytes: 2,
+                sampled_at_unix_millis: 3,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_settled_quota_failure_is_routable_to_the_coordinator() {
+        let settled = record(pb::EnvironmentState::Failed, Some(quota_failure()));
+        assert!(quota_failed_settled(&settled));
+    }
+
+    #[test]
+    fn an_ordinary_failure_is_not_routable_to_the_coordinator() {
+        let ordinary = record(
+            pb::EnvironmentState::Failed,
+            Some(pb::RuntimeFailure {
+                reason: pb::runtime_failure::Reason::OomKilled as i32,
+                ..quota_failure()
+            }),
+        );
+        assert!(!quota_failed_settled(&ordinary));
+    }
+
+    #[test]
+    fn a_quota_failure_that_still_holds_something_stays_on_the_node() {
+        // A pending restart, a retained resource or a checkpoint all mean the
+        // node still has work to do, so the Coordinator must not take over.
+        for mutate in [
+            |r: &mut pb::EnvironmentRecord| r.restart_pending = true,
+            |r: &mut pb::EnvironmentRecord| r.resources_held = true,
+            |r: &mut pb::EnvironmentRecord| {
+                r.checkpoint = Some(Default::default());
+            },
+            |r: &mut pb::EnvironmentRecord| r.state = pb::EnvironmentState::Running as i32,
+        ] {
+            let mut blocked = record(pb::EnvironmentState::Failed, Some(quota_failure()));
+            mutate(&mut blocked);
+            assert!(!quota_failed_settled(&blocked));
+        }
     }
 }

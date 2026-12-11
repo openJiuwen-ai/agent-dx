@@ -15,6 +15,12 @@ service CoordinatorService {
   rpc BatchGetEnvironmentControl(BatchGetEnvironmentControlRequest) returns (BatchGetEnvironmentControlResponse);
   rpc UpdateEnvironmentControl(UpdateEnvironmentControlRequest) returns (EnvironmentControlRecord);
   rpc WatchNodes(WatchNodesRequest) returns (stream NodeDirectory);
+  // Authoritative host path admission policy for Environment creation. Mutations
+  // are administrator-only and the API Server caches complete frames.
+  rpc AddDeniedHostPath(AddDeniedHostPathRequest) returns (AddDeniedHostPathResponse);
+  rpc RemoveDeniedHostPath(RemoveDeniedHostPathRequest) returns (RemoveDeniedHostPathResponse);
+  rpc ListDeniedHostPaths(ListDeniedHostPathsRequest) returns (ListDeniedHostPathsResponse);
+  rpc WatchHostPathPolicy(WatchHostPathPolicyRequest) returns (stream HostPathPolicyFrame);
   rpc GetSchedulingQueue(GetSchedulingQueueRequest) returns (GetSchedulingQueueResponse);
   rpc SetNodeScheduling(SetNodeSchedulingRequest) returns (NodeSchedulingState);
   rpc PrepareCreate(LocalEnvironmentCreateRequest) returns (PreparedEnvironment);
@@ -24,12 +30,12 @@ service CoordinatorService {
   rpc ForwardCreate(LocalEnvironmentCreateRequest) returns (EnvironmentResult);
   rpc UnregisterNode(UnregisterNodeRequest) returns (UnregisterNodeResponse);
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
-  rpc InspectNode(InspectNodeRequest) returns (InspectNodeResponse);
+  rpc InspectNode(InspectNodeRequest) returns (stream InspectNodeResponse);
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (EnvironmentResult);
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
   rpc EnsureRunning(EnsureRunningRequest) returns (GetEnvironmentResponse);
   // Retire a dormant Environment whose original execution ownership is invalidated.
-  rpc RetireDormant(GetEnvironmentRequest) returns (EnvironmentResult);
+  rpc RetireDormant(RetireDormantRequest) returns (EnvironmentResult);
   // Node-owned state decisions are persisted by Coordinator. This does not transfer
   // ownership of the Environment lifecycle to Coordinator.
   rpc CommitEnvironment(CommitEnvironmentRequest) returns (CommitEnvironmentResponse);
@@ -51,6 +57,8 @@ service NodeService {
   // Coordinator-only maintenance fencing. Grants are scoped to one process session.
   rpc ApplyNodeUpgradeControl(NodeUpgradeControl) returns (NodeUpgradeInspection);
   rpc InspectNodeUpgrade(NodeUpgradeInspectRequest) returns (NodeUpgradeInspection);
+  // Read-only admission of an immediate restore on a bound upgrade receiver.
+  rpc CheckNodeRecoveryAdmission(NodeRecoveryAdmissionRequest) returns (NodeRecoveryAdmissionResponse);
   // Wake the ordinary authority comparison after a durable ownership transfer.
   // A reply acknowledges the wake only, not a change in Environment ownership.
   rpc WakeNodeReconciliation(WakeNodeReconciliationRequest) returns (WakeNodeReconciliationResponse);
@@ -75,6 +83,9 @@ message NodeGetEnvironmentControlRequest {
   Assignment assignment = 1;
   CallerContext caller = 2;
   string node_session_id = 3;
+  // Primary epoch of the issuing Coordinator; adxlet rejects a command whose
+  // epoch trails the highest epoch it has already observed.
+  uint64 coordinator_epoch = 4;
 }
 message NodeBatchGetEnvironmentControlRequest { repeated NodeGetEnvironmentControlRequest requests = 1; }
 message NodeUpdateEnvironmentControlRequest {
@@ -83,11 +94,15 @@ message NodeUpdateEnvironmentControlRequest {
   string node_session_id = 3;
   uint64 timeout_seconds = 4;
   bool extend_only = 5;
+  // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
+  uint64 coordinator_epoch = 6;
 }
 message RecoverEnvironmentRequest {
   EnvironmentRecord record = 1; string node_session_id = 2;
   // One-run duration from the durable resume intent; separate from the RPC budget.
   optional uint64 run_timeout_seconds = 3;
+  // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
+  uint64 coordinator_epoch = 4;
 }
 message EnsureRunningRequest {
   string environment_id = 1; CallerContext caller = 2; reserved 3;
@@ -102,6 +117,8 @@ message EnsureEnvironmentRunningRequest {
   optional uint64 run_timeout_seconds = 4;
   // An upgrade restore must still own this exact Pause when it reaches the actor.
   optional uint64 expected_revision = 5;
+  // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
+  uint64 coordinator_epoch = 6;
 }
 
 message GetNodeSessionRequest {}
@@ -129,6 +146,33 @@ message RegisterNodeRequest {
   // Node-level pressure disposal state; see NodePressureDisposition.
   // v1: never set by adxlet, never read by the coordinator.
   NodePressureDisposition pressure_disposition = 15;
+  // Active node-local gates for this heartbeat's accepting_allocations decision.
+  // An empty list on a rejecting report means the reason was not reported.
+  repeated NodeAdmissionBlocker admission_blockers = 16;
+}
+
+enum NodeAdmissionBlocker {
+  NODE_ADMISSION_BLOCKER_UNKNOWN = 0;
+  NODE_ADMISSION_BLOCKER_DISK_PRESSURE = 1;
+  NODE_ADMISSION_BLOCKER_MEMORY_PRESSURE = 2;
+  NODE_ADMISSION_BLOCKER_DISK_OVERCOMMIT = 3;
+  NODE_ADMISSION_BLOCKER_MEMORY_OVERCOMMIT = 4;
+  NODE_ADMISSION_BLOCKER_CPU_OVERCOMMIT = 5;
+  NODE_ADMISSION_BLOCKER_PRESSURE_RECOVERY = 6;
+  NODE_ADMISSION_BLOCKER_MAINTENANCE = 7;
+  NODE_ADMISSION_BLOCKER_SANDBOXD_UNHEALTHY = 8;
+  NODE_ADMISSION_BLOCKER_NODE_NOT_READY = 9;
+  NODE_ADMISSION_BLOCKER_UPGRADING = 10;
+  NODE_ADMISSION_BLOCKER_RECONCILING = 11;
+  NODE_ADMISSION_BLOCKER_DRAINING = 12;
+  NODE_ADMISSION_BLOCKER_STOPPING = 13;
+  NODE_ADMISSION_BLOCKER_RUNTIME_UNAVAILABLE = 14;
+  NODE_ADMISSION_BLOCKER_RESOURCE_OBSERVATION_MISSING = 15;
+  // Coordinator-side blockers are returned by the management API only.
+  NODE_ADMISSION_BLOCKER_ADMINISTRATIVE_PAUSE = 16;
+  NODE_ADMISSION_BLOCKER_SESSION_UNROUTABLE = 17;
+  NODE_ADMISSION_BLOCKER_HEARTBEAT_UNAVAILABLE = 18;
+  NODE_ADMISSION_BLOCKER_INSPECTION_PENDING = 19;
 }
 
 // Node-local resource pressure snapshot from local hysteresis. The level is
@@ -208,6 +252,11 @@ message StartAssignedEnvironmentRequest {
   Assignment assignment = 2;
   string node_session_id = 3;
   uint64 create_deadline_unix_millis = 5;
+  // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
+  // Field 6 is upstream's creation_request_id (merged first). A mixed-version
+  // window skips the unrecognized field on both sides, which is the designed
+  // epoch=0 upgrade-window behavior.
+  uint64 coordinator_epoch = 7;
 }
 
 message DeleteEnvironmentRequest {
@@ -219,7 +268,35 @@ message DeleteEnvironmentRequest {
   reserved 5;
   // Coordinator-owned preparation cleanup: exact lifecycle revision, with session fencing.
   optional uint64 expected_revision = 6;
+  // Upstream retired upgrade_task_id=7/upgrade_epoch=8 in 137e2a3d and reserved
+  // both tags; this epoch therefore takes 9. A mixed-version window skips the
+  // unrecognized field on both sides, which is the designed epoch=0
+  // upgrade-window behavior.
   reserved 7, 8;
+  // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
+  uint64 coordinator_epoch = 9;
+  // Present only for a quota termination; absence keeps the plain delete semantics.
+  Termination termination = 10;
+}
+
+// Why a caller asked a delete to end in Failed instead of Deleted. The message
+// is retained verbatim in the resulting failure record.
+message Termination {
+  enum TerminationReason {
+    TERMINATION_REASON_UNSPECIFIED = 0;
+    TERMINATION_REASON_WORKSPACE_QUOTA_EXCEEDED = 1;
+  }
+  TerminationReason reason = 1;
+  string message = 2;
+  // Set exactly when reason is TERMINATION_REASON_WORKSPACE_QUOTA_EXCEEDED.
+  WorkspaceQuota quota = 3;
+}
+
+message RetireDormantRequest {
+  string environment_id = 1;
+  CallerContext caller = 2;
+  // Present only for a quota termination; absence keeps the Deleted retirement.
+  Termination termination = 3;
 }
 
 message CommitEnvironmentRequest {
@@ -239,6 +316,8 @@ message CollectCheckpointCleanupRequest {
   CheckpointCleanup cleanup = 1;
   string node_session_id = 2;
   bool delegated = 3;
+  // Primary epoch of the issuing Coordinator; see NodeGetEnvironmentControlRequest.
+  uint64 coordinator_epoch = 4;
 }
 message CollectCheckpointCleanupResponse {
   string environment_id = 1;
@@ -248,9 +327,38 @@ message CollectCheckpointCleanupResponse {
 
 message CommitEnvironmentResponse { EnvironmentRecord record = 1; }
 
-message InspectNodeRequest { string node_id = 1; string session_id = 2; }
+// One stream carries a fixed view bound to the current node session.
+message InspectNodeRequest {
+  string node_id = 1;
+  string session_id = 2;
+  string references_version = 3;
+  reserved 4, 5;
+}
 
-message InspectNodeResponse { repeated EnvironmentRecord records = 1; uint64 coordinator_epoch = 2; repeated ReusableSnapshot snapshots = 3; repeated CheckpointArtifact retained_artifacts = 4; }
+message InspectNodeResponse {
+  reserved 1, 3, 4, 5, 6;
+  uint64 coordinator_epoch = 2;
+  // Concatenate each byte stream, then decode only after complete=true.
+  bytes reference_chunk = 14;
+  bytes catalog_chunk = 15;
+  uint32 chunk_index = 7;
+  bool complete = 8;
+  string references_version = 9;
+  bool references_reset = 10;
+  // Compare these with coordinator_epoch independently of references_version.
+  uint64 node_directory_version = 11;
+  uint64 snapshot_directory_version = 12;
+  uint64 recovery_generation = 13;
+}
+message ArtifactIdentity { string storage = 1; string location = 2; }
+message ArtifactReferenceDelta {
+  repeated CheckpointArtifact upsert = 1;
+  repeated ArtifactIdentity removed = 2;
+}
+message NodeInspectionRecords {
+  repeated EnvironmentRecord records = 1;
+  repeated ReusableSnapshot snapshots = 2;
+}
 
 message PauseEnvironmentRequest { Assignment assignment = 1; CallerContext caller = 2; string operation_id = 3; uint64 expected_revision = 4; reserved 5; uint64 timeout_seconds = 6; RetentionPolicy retention = 7; reserved 8; string node_session_id = 9; }
 
@@ -291,6 +399,52 @@ message NodeEndpoint {
   string relay_address = 10;
 }
 message NodeDirectory { uint64 epoch = 1; repeated NodeEndpoint nodes = 2; uint64 valid_for_millis = 3; }
+
+// Denied host path admission policy. An entry denies its own path and every
+// component-level descendant; it never matches a sibling sharing a name prefix.
+// The API Server only forwards administrator calls and caches published frames,
+// so the Coordinator is the single authority for this set.
+message DeniedHostPath {
+  string path = 1;
+  string reason = 2;
+  string comment = 3;
+  // When the path first became denied; an overwrite keeps the original moment.
+  uint64 created_at_unix_millis = 4;
+}
+// Every frame is a complete policy view: the entry set is bounded, so a caller
+// replaces its cache atomically instead of tracking deltas.
+message HostPathPolicyFrame {
+  uint64 epoch = 1;
+  uint64 revision = 2;
+  repeated DeniedHostPath entries = 3;
+}
+// A complete frame carries no cursor, so the request has no fields; a caller
+// that missed frames or lost the stream resubscribes for the current view.
+message WatchHostPathPolicyRequest {}
+message AddDeniedHostPathRequest {
+  CallerContext caller = 1;
+  string path = 2;
+  string reason = 3;
+  string comment = 4;
+}
+message AddDeniedHostPathResponse {
+  DeniedHostPath entry = 1;
+  uint64 revision = 2;
+  // False when an existing entry was overwritten instead of created.
+  bool created = 3;
+}
+message RemoveDeniedHostPathRequest { CallerContext caller = 1; string path = 2; }
+message RemoveDeniedHostPathResponse {
+  uint64 revision = 1;
+  // Removing an absent path changes nothing, including the revision.
+  bool removed = 2;
+}
+// The set is bounded, so a listing is one message rather than a cursor walk.
+message ListDeniedHostPathsRequest { CallerContext caller = 1; }
+message ListDeniedHostPathsResponse {
+  repeated DeniedHostPath entries = 1;
+  uint64 revision = 2;
+}
 message GetSchedulingQueueRequest {}
 message PendingEnvironment { EnvironmentSpec spec = 1; uint64 enqueue_time_millis = 2; }
 message GetSchedulingQueueResponse { repeated PendingEnvironment environments = 1; }
@@ -345,6 +499,15 @@ message NodeUpgradeInspectRequest {
   string node_session_id = 3;
   string environment_id = 4;
 }
+message NodeRecoveryAdmissionRequest {
+  string task_id = 1;
+  uint64 epoch = 2;
+  string node_session_id = 3;
+  uint64 control_revision = 4;
+  string runtime_class = 5;
+  Resources resources = 6;
+}
+message NodeRecoveryAdmissionResponse {}
 message WakeNodeReconciliationRequest { string node_session_id = 1; }
 message WakeNodeReconciliationResponse {}
 message NodeUpgradeInspection {

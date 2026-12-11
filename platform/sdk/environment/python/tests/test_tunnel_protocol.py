@@ -74,7 +74,7 @@ class HelloFrameTests(unittest.TestCase):
                 "type": "hello",
                 "protocol_version": 2,
                 "max_stream_chunk": 65536,
-                "max_inflight": 16,
+                "max_inflight": 32,
                 "stream_window_frames": 16,
                 "max_body_size": 536870912,
                 "max_ws_message_size": 8388608,

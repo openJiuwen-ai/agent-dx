@@ -11,8 +11,8 @@ Runtime command and file operations use the separate
 
 **Support boundary:** the API Server maps the Environment schema into the typed
 Environment contract. It supports S3 rootfs and mounts, image-backed mounts,
-entrypoint inheritance, `extra_config`, independent resource request/limit
-values, published ports, per-Environment data-plane security, creation/runtime
+entrypoint inheritance, `extra_config`, cluster-derived resource requests and execution
+limits, published ports, per-Environment data-plane security, creation/runtime
 network policy, `failover=true`, and reload. Caller-prepared Local rootfs paths are supported. Paths must be absolute and contain no control characters or `.`/`..` components. A Local directory has no inherited image entrypoint: pass `process.commands` for a workload, or omit it for an Execd-only tool environment. Local mounts accept `host_path`
 (or `hostPath`) alongside the existing image/S3 source alternatives. `upstream` reverse
 tunnel is carried by the create contract; the legacy `/invoke` compatibility
@@ -34,9 +34,15 @@ omitted or empty namespace uses `default`.
 depend on the selected sandboxd runtime. Jiuwenbox Supervisor and Conch do not
 support nonempty `extra_config` objects. Such requests return `INVALID_ARGUMENT`
 before assignment; an empty object configures no additional options. Top-level
-`user` and `group` select the tool identity and are supported only by Conch;
-other resolved runtimes reject the pair during the same request validation.
-The workload's `process.user` is a separate option.
+`user` and `group` select the tool identity: sandboxd accepts decimal UID/GID,
+Conch also resolves POSIX names, and Supervisor rejects the pair. Sandboxd's
+typed `processUser: {uid, gid}` selects the initial OCI process identity and
+cannot be combined with `user`/`group`. Omission preserves its base OCI identity;
+explicit `0:0` selects root. The workload's `process.user` is a separate option.
+`preferImagePath=true` enables image PATH precedence in sandboxd; omission or
+false preserves fresh-create defaults. Snapshot creates inherit omitted
+`processUser`/`preferImagePath` settings and pass explicit target settings to the
+runtime. Conch and Supervisor reject `processUser` and `preferImagePath=true`.
 
 Omit `restartPolicy` to disable automatic restart through that policy. An explicit
 policy requires `maxAttempts` from 1 through 4294967295, a positive
@@ -77,16 +83,22 @@ the available operation/instance identities. Clients must follow those fields
 instead of inferring retry safety from HTTP status or message text. See the
 [management-plane error contract](../../../platform/api/http/error-contract.md).
 
+Create requests may include `env.ADX_TOKEN`; its value is passed to the workload.
+The request identity and tenant are still determined by API-key authentication.
+Other `ADX_` keys, `EXECD_HTTP_TOKEN`, and `EXECD_TUNNEL_` keys return HTTP 400
+`INVALID_ARGUMENT` (`reserved environment key`).
+
 ## Routes
 
 | Operation | Method and path | Request body | Decoded successful `data` |
 | --- | --- | --- | --- |
-| Probe capability | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1"]}` (authenticated; no envelope) |
+| Capabilities | `GET /api/environment/v1/capabilities` | none | plain JSON `{"capabilities":["workload-probes-v1","tunnel-http-timeout-v1","tunnel-concurrency-v1"]}` (authenticated; no envelope) |
 | Create environment | `POST /api/environment/v1/environments` | create fields, including optional `snapshotId` and `failover` | `{"environmentId":"default-name","environmentId":"default-name","status":"running","requestId":"..."}`; `tunnel` is included when requested |
 | Create reusable snapshot | `POST /api/environment/v1/environments/{environmentID}/snapshots` | `{"name":"optional","timeoutSeconds":300}` | `{"snapshotId":"...","names":["optional"]}` |
 | Get reusable snapshot | `GET /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
 | List reusable snapshots | `GET /api/environment/v1/snapshots?name=&environmentId=&pageToken=&pageSize=` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService; a non-empty `environmentId` keeps only snapshots captured from that source Environment |
 | Delete reusable snapshot | `DELETE /api/environment/v1/snapshots/{snapshotID}` | none | tenant-scoped catalog JSON returned by the Rust Coordinator SnapshotService |
+| Confirm worker stop | `POST /api/environment/v1/environments/{environmentID}/stop` | `{"generation":7}` | `{"environmentId":"...","generation":7,"requestId":"...","state":"deleted","resourcesHeld":false}` |
 | Pause | `POST /api/environment/v1/environments/{environmentID}/pause` | `{"retention":{"kind":"ttl","ttlSeconds":90000},"timeoutSeconds":300}` | `{"environmentId":"...","snapshotId":"...","size":8192,"state":"paused","expiresAt":...}` |
 | Resume | `POST /api/environment/v1/environments/{environmentID}/resume` | none | `{"environmentId":"...","state":"running","routeAddress":"host:port","functionProxyId":"...","nodeId":"...","portMappings":{}}` |
 | Reload latest recovery point | `POST /api/environment/v1/environments/{environmentID}/reload` | none | `{"success":true}` after a new backend execution reaches Running and is published |
@@ -98,7 +110,20 @@ directory triggers a read-only Coordinator lookup; both paths enforce tenant
 ownership, while administrator keys can read all tenants. The query does not
 acquire a lifecycle operation lock or invoke the workload. Deleted or absent IDs
 return 404. Views include runtime identity, assignment generation, runtime class,
-revision, failure and restart evidence.
+revision, failure and restart evidence. `creation_generation` identifies the first
+assignment of this lifetime. It remains stable across cross-node resume and changes
+on same-name recreation. CREATE also returns the confirmed assignment as `generation`
+and its known first assignment as `creationGeneration`, so an owning handle can
+fence a later stop from its original create response. A missing or null value means continuity is unknown.
+
+For exclusive handoff or resource release, send the observed positive assignment
+generation to `/stop` with a stable `X-Request-Id`. The gateway checks the fresh
+Coordinator assignment and sends that exact assignment to the worker. Only a
+published worker result for that assignment with no resources held yields the
+receipt above, encoded in the usual success envelope. A stale assignment, missing
+worker or unknown outcome leaves teardown unconfirmed, including for a paused
+environment. A client requiring proof must validate the receipt before releasing
+resources. The idempotent DELETE endpoint remains available for ordinary deletion.
 
 Administrator queries by ID additionally return `execution` (native mounts,
 readiness/healthcheck probes and workload process) and `env_vars`. These selected
@@ -108,7 +133,7 @@ omit them. Queries by ID use `Cache-Control: no-store`.
 
 `snapshotId` on the normal create route creates a new environment from a reusable
 snapshot. The snapshot is reusable; creating from it does not consume it.
-The Rust Coordinator resolves the tenant-scoped Ready snapshot, protects it with a restore reference and applies compatible template fields. A local-only artifact pins the clone to the source node; shared storage permits normal scheduling. A deleting snapshot admits only an already-held reference. Explicit image, runtime and scalar resource geometry must match the snapshot; omitted resources inherit. Clones receive independent Environment/backend identities and artifact copies. See [snapshot storage](../../../docs/testing/snapshot-storage.md).
+The Rust Coordinator resolves the tenant-scoped Ready snapshot, protects it with a restore reference and applies compatible template fields. A local-only artifact pins the clone to the source node; shared storage permits normal scheduling. A deleting snapshot admits only an already-held reference. Explicit image and runtime must match the snapshot. Resource overrides follow the new-create policy after snapshot defaults are resolved; runtime restore compatibility still applies. Clones receive independent Environment/backend identities and artifact copies. See [snapshot storage](../../../docs/testing/snapshot-storage.md).
 
 Create uses the ordinary `X-Request-Id` header. It is optional: when absent,
 API Server derives the request ID from the trace ID, echoes it as `X-Request-Id`,
@@ -230,9 +255,9 @@ uses the same timeout code with `outcome=unknown` / `retry=same_operation`;
 disconnections and lost replies retain `OUTCOME_UNKNOWN`. User commands use the
 separate EXECD HTTP data path.
 
-For snapshot creation, omitted/zero resource values inherit the source. Positive CPU/memory/disk values must equal its resource geometry; restoring with larger limits or resizing is rejected. This applies to the new Rust resolver even though the HTTP handler can encode positive overrides.
+For snapshot creation, the enabled oversubscription policy derives each new request from an explicit limit, an explicit request used as the limit, or the saved effective limit, in that order. Without the policy, omitted/zero requests and limits inherit independently and explicit values may change. Limits must cover requests, and runtime restore compatibility is checked separately. Existing Environments and resumes retain their recorded resources.
 
-Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent, prefers original-node admission, and transfers a shared checkpoint only after definitive NoCapacity or owner invalidation. An ambiguous RPC retains the owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
+Public resume and authenticated Ingress demand call Coordinator EnsureRunning. It persists one intent and prefers original-node admission. After owner invalidation, a healthy compatible source remains preferred for a shared checkpoint under a fresh assignment generation. An unavailable source or a definitive rejection allows another compatible node to restore. An ambiguous RPC retains the assigned owner. Paused objects stay dormant on node loss. `failover=true` enables same-node recovery from the latest unexpired checkpoint after an unexpected backend exit; no checkpoint means Failed and no cold start. Reload explicitly replaces a Running backend from that same latest recovery point.
 
 ## Idle pause and auto resume
 
@@ -270,7 +295,7 @@ snapshot belongs to the verified API Key identity. The service replaces incoming
 
 Raw `timeoutSeconds` is honored for reusable snapshots and pause: it defaults
 to 300 and must be from 1 through 3600 when supplied. API Server encodes it into the Node checkpoint RPC timeout. The RPC context additionally includes the configured transport timeout. Pause accepts optional `retention`; omission inherits the creation policy.
-The capture budget does not bound subsequent OBS publication or the entire pause. Snapshot and Pause are currently the only lifecycle bodies with a
+The capture budget includes waiting for a node checkpoint slot. Expiring in that queue returns unavailable before workload preparation or route retirement. Subsequent OBS and state publication run after capture with their own limits. Snapshot and Pause are currently the only lifecycle bodies with a
 caller-provided logical timeout; SDK HTTP transport waits use that logical
 value plus a 30-second buffer. Reusable Snapshot uses one SDK transport
 attempt, while Pause uses the lifecycle retry policy.
@@ -302,11 +327,22 @@ alphanumeric and the remaining suffix may use alphanumerics, `.`, `_`, or
 callers may supply a matching value. Pause additionally requires that its
 returned `snapshotId` match that header value.
 
-Create replay is separate from lifecycle IDs: it keys a request on tenant plus
-`X-Request-Id` and compares the decoded create request. A changed decoded
-request under that identity conflicts, as does a named create already in
-flight under another identity. JSON object key order does not change the digest; omission, explicit zero and null are distinct request shapes. The cache is an HTTP create boundary, not a guarantee
-about an unknown network outcome outside API Server.
+Create replay is separate from lifecycle IDs: a request is keyed by tenant plus
+`X-Request-Id`, not by a digest of its arguments. While that identity is retained,
+a valid retry resolves the Environment ID associated with the original request,
+even if its supplied name or configuration differs. The retry does not create the
+newly supplied name or modify the existing Environment. Ordinary input validation
+and tenant authorization still apply; this is not permission to submit malformed
+options or access another tenant's Environment.
+
+A distinct request for an already Running name returns that current Environment,
+its original creation request ID, and `newlyCreated: false`; different image or
+resource arguments do not reconfigure or restart it. Concurrent requests still
+arbitrate one execution through Coordinator and Worker ownership. Pending requests
+retain their accepted configuration, while Paused and terminal results keep the
+responses described below. Use the corresponding explicit lifecycle operation to
+change an existing Environment. The API process cache is bounded; durable receipt
+retention and expiry are described in the Environment create contract.
 
 Completed CREATE requests remain in a bounded 600-second cache, keyed by tenant
 and the incoming request ID. Replays read the current Env from the existing local
@@ -357,6 +393,16 @@ SDK behavior is deliberately not identical to raw HTTP behavior:
   environment or `EnvironmentError`; callers needing the HTTP status and error message
   should use the REST response.
 
+## Resource view consistency
+
+The resource listing endpoints read the subscribed Node directory. Capacity
+notifications can arrive after an allocation or release has been confirmed, so
+this monitoring view is eventually consistent; it is not the authoritative
+resource reservation ledger. A resource-baseline check must wait for the view to
+converge and fail on a bounded timeout, rather than capture a stale allocation as
+its expected baseline. This does not weaken lifecycle acknowledgement or permit
+capacity to be reused before Coordinator has recorded its release.
+
 ## Create HTTP versus SSE
 
 `POST /api/environment/v1/environments` returns the ordinary JSON envelope unless its
@@ -376,7 +422,7 @@ final event—not a later HTTP status—is the completion boundary.
 
 ## Pause, resume, and publication
 
-Pause requires a complete checkpoint, positive size, matching request/snapshot ID and a published Paused record. Object-storage upload must finish before submission. A local SQLite Journaled result means cluster publication is pending and returns an unavailable error, not pause success.
+Pause requires a complete checkpoint, positive size, matching request/snapshot ID and a published Paused record. Object-storage upload must finish before submission. The node retries a temporarily unavailable Paused commit with bounded backoff. A local SQLite Journaled result means cluster publication is pending and returns an unavailable error.
 
 Resume requires a matching Running record, completed EXECD readiness and Relay binding, followed by Coordinator/Redis submission. `functionProxyId` is a retained HTTP field populated with the node ID; it does not imply a FunctionProxy process. Current `portMappings` is empty. Coordinator route publication and Ingress receiving that update are asynchronous; a successful operation does not guarantee every Ingress already has the new route.
 
@@ -503,7 +549,7 @@ using path-component matching: `/mnt/sfs/workspaces-backup` is outside
 this check, independent of runtime class or administrator status. A denied source
 rejects the whole create request with `PERMISSION_DENIED` (HTTP 403), before
 scheduling or directory creation. Mount options and initialization attributes are
-preserved. HTTP, embedded Agent and E2B/template creation share this admission.
+preserved. HTTP and E2B/template creation share this admission.
 
 The policy matches the requested source path lexically; the API Server does not
 access the worker's filesystem or resolve symlinks on that worker. Operators must

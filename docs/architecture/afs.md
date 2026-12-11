@@ -465,11 +465,19 @@ OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客�
 尚未退役的槽。提交前超时会关掉 Commit 入口。Close 校验 peer、会话编号和 Home 代际，
 重启前的 Close 无法关闭同号新会话。
 
-HIXL 的链路与中转池分别由 `transport` 和 `buffer_pool` 选择。RoCE 直传注册 Host 窗口；RoCE 和 HCCS 的中转路径使用 HIXL Buffer Pool。HCCS 只支持中转路径，并校验两端 A3 设备的 super-pod。两端须匹配链路和中转池设置。设备工作线程对每批 READ 或 WRITE 调用一次 `TransferSync`。
+HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。设备工作线程对每批 READ 或 WRITE 调用一次 `TransferSync`。
 
-每条 HIXL lane 的 ACL owner 线程在启动时为接收槽和导出槽分配普通 Host 内存。节点选择优先使用 NPU 的 PCI NUMA 节点。只有无法确定 PCI 节点时，才在实际分配槽的 owner 线程上用 `sched_getaffinity` 读取该线程允许使用的 CPU；仅当掩码非空且其中每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。
+Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。版本条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。主模块 `libafs_hixl.so` 从自身所在目录加载 `libafs_hixl_fabric.so`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。`NegotiateHixl` 请求和应答均须显式携带有类型的 `memory_kind`，并在两端匹配；缺省、`unspecified`（`0`）和未知值均会被拒绝。Fabric 协商还须确认 HCCS、无中转池、相同 super-pod、lane 数及引擎代际。运行时健康状态报告实际窗口内存模式。
+
+所有 HIXL 模式每条 lane 默认使用 4 MiB 窗口、256 个接收槽和 `32 × 8` 个导出槽（`export_slots_per_session × ownerfs_sessions_per_home`），合计 2 GiB 窗口内存。启用中转池时另计默认 64 MiB HBM/lane；Fabric 不使用该中转池。配置校验和运行时启动共用 Host 窗口预算检查：全部 lane 的 Host 窗口总量超限时，在启动第一条 lane 前拒绝。
+
+在普通 Host 模式下，每条 HIXL lane 的 ACL owner 线程在启动时分配接收槽和导出槽。普通 Host 的节点选择优先使用 NPU 的 PCI NUMA 节点。只有无法确定 PCI 节点时，才在实际分配槽的 owner 线程上用 `sched_getaffinity` 读取该线程允许使用的 CPU；仅当掩码非空且其中每个 CPU 都能确认属于同一个 NUMA 节点时，才用该节点。
 
 选出节点且线程使用默认内存策略时，在 `aclrtMallocHost` 和首次触页期间临时设置 `MPOL_PREFERRED`，随后恢复原策略，再注册内存。未选出节点、线程已有非默认策略或无法设置优先策略时，沿用原策略。该机制不自动绑定 CPU、不新增 TOML 配置，也不保证物理页落在优先节点。启动日志 `AFS_HIXL_NUMA` 中，`source=pci|worker_cpu|unknown` 表示节点来源，`policy=preferred|inherited` 表示首个接收槽分配时的策略。
+
+A3 Fabric 使用 ADXL 分配时，每条 lane 的 owner 线程把接收和导出两块 slab 的分配、首次清零和注册放在同一个临时 CPU 亲和范围内。目标掩码是 owner 线程原允许 CPU 与本卡已知 PCI NUMA 节点 CPU 的交集；无可用拓扑或原掩码、交集为空、或亲和设置失败时，沿用原亲和，不按 owner CPU 推断 PCI 节点。临时设置成功后，无论初始化成功还是失败都要尝试恢复原掩码；恢复失败则启动失败。仅在缺少 ADXL 分配接口且支持外部注册的 HDK 26.0 及以上环境中，才走 ACL VMM 回退；其按 A3 物理设备选择 NUMA 和页型的行为不变，也不应用上述临时 CPU 亲和。
+
+Fabric 启动日志 `AFS_HIXL_NUMA` 保留 `source=sdk-managed|acl-vmm`，增加 `cpu_affinity=local|inherited` 与 `pci_node`（未知 PCI 节点或 ACL VMM 为 `-1`）。`local` 表示初始化期间应用了临时绑核，`inherited` 表示沿用原亲和。这个字段不测量物理页落点。
 
 Node 停机在退场广播前冻结 Home HIXL 新协商和新 Prepare，gRPC 继续处理已认证的 Release 和
 Prepare 携带的 `prior_release`。Home 等待已发布的导出槽归还，并确认在途 Prepare 完成或回滚。
@@ -490,17 +498,20 @@ Writer 向槽提交 native `WRITE`，确认设备完成后以同一票据调用 
 Commit 重试复用原会话及 `write_id`。设备 WRITE 完成后，Writer 用剩余期限的一半重试 Commit，余下时间用于向 Home 查询同一票据的结果。Home 可回放已有回执（包括实际短写字节数），或封住尚未执行的 Commit 并回收槽。恢复请求本身不执行文件写入。无法取得确定回执时，应用仍得到写结果未知。关闭文件时，写槽清理跳过忙碌会话，等待总计最多 100 ms，并受请求超时配置约束。空闲回收继续处理剩余窗口。本节点按 Home 和文件身份停用可复用的读数据，包括批量切片与 Open 预取；同一读句柄在 Home 延迟写入完成后能看到新字节。设备结果未知时隔离槽位。持久化仍由文件 `Fsync` 契约处理。
 
 DFS 的 `ChunkTransfer` 和 `ReplicaDataPlane` 继续接入 gRPC/RDMA。
-启用快照读后，预读组目标大小是 `ownerfs_read_group_bytes`（默认 32 MiB，即八个 4 MiB 窗口）。Home 在协商中公布
-各 lane 的总导出槽数，reader 按会话分摊，再与本地接收槽数和单次 64 个描述符的上限取最小值。
+
+OwnerFs 每条设备 lane 对同一 Home 按需建立并复用一条控制会话。读与启用的 HIXL 缓冲写共用该会话，各自持有独立票据。`ownerfs_sessions_per_home` 是本节点到同一 Home 跨所有 lane 的在途读写窗口总预算，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。每条 lane 使用独立设备引擎和槽池。未知 READ 的隔离范围是故障 lane；Home 保留对应导出槽，其他 lane 仍可接受 Prepare。只有能够证明 DMA 完成或未提交的票据才能用于清理。
+
+启用快照读后，预读组目标大小是 `ownerfs_read_group_bytes`。默认 32 MiB 满组取回占用一个在途窗口名额，本地接收池和所选对端 lane 的导出池各需八个 4 MiB 槽。Home 在协商中公布
+各 lane 的总导出槽数。每条 lane 的导出池按 `export_slots_per_session × ownerfs_sessions_per_home` 配置，
+默认 `32 × 8 = 256`。每条 lane 的接收池和导出池各最多 4,096 槽。多个 Home 可共享同一 lane 的池，会话按需建立，不独占导出槽。reader 还受本地接收槽数
+和单次 64 个描述符的限制，读组最多 128 MiB。
 实际槽大小取两端窗口大小的较小值。同一打开认领窗口后，可复用其切片，本节点写入、setattr 或 `O_TRUNC` 打开使窗口失效。FUSE READ 完全落在窗口内时
 直接共享窗口内存，不再分配和拷贝。小文件另按目录批量取回：Home 用一次 `PrepareBatchHixl` 把
 同一目录下锚点之后的一串整文件装入导出槽（文件不跨槽），reader 按 file identity 与版本认领切片，
 认领四分之一后预取下一批。父目录路径失效时按已打开的文件句柄继续读取。驻留批量合计不超过
 `max(4 × ownerfs_read_group_bytes, ownerfs_read_group_host_budget_bytes / 2)`：空间不足时只淘汰
 1 秒内无人读取的批量或未被认领的预取批量，不挤掉其他目录正在读的批量；被丢弃的预取批量让其目录
-回到锚点重来。已发出的共享切片仍占用进程字节预算，直到最后一个引用释放。每个 Home 默认
-2 条控制会话，每条同时只准入一次取回。reader 按 `session_idle_ms` 复用空闲会话。取回校验通过后不单独发
-`ReleaseHixlRead`：释放停放在会话上，由该会话下一次 `PrepareReadHixl`／`PrepareBatchHixl` 的
+回到锚点重来。已发出的共享切片仍占用进程字节预算，直到最后一个引用释放。Reader 按 `session_idle_ms` 复用空闲会话。取回校验通过后，释放票据可暂存在该 lane 上，由同一会话的下一次 `PrepareReadHixl`／`PrepareBatchHixl` 的
 `prior_release` 携带，Home 在准入前先释放（被拒绝的 Prepare 同样生效，重放命中释放墓碑）。
 Home 发布导出槽时再次确认 read ID 的释放历史，回滚迟到重放自己占用的槽。
 10 ms 内没有下一次 Prepare，或会话要关闭时，reader 再单独发送。单独发送的已完成票据会保留到 Home 确认，同一代的会话在释放确认前不会因续用而关闭。传输失败、校验失败等路径仍立即
@@ -508,25 +519,25 @@ Home 发布导出槽时再次确认 read ID 的释放历史，回滚迟到重放
 Home 在窗口和目录批量 Prepare 时，使用普通缓冲定位读，按文件偏移经页缓存填充导出槽。
 reader 仍通过 HIXL 拉取导出槽中的数据并校验槽摘要。
 
-所有启用 OwnerFs 或 DFS 权威能力的 Meta 都要求双向证书身份认证和
-`trusted_node_certs`。CA 只证明证书链可信；Meta 还把握手得到的叶证书 DER 精确
-映射到一个 Node ID，并校验 RPC 中声明的 caller／holder／owner 身份。DFS-only
-部署与 OwnerFs 部署执行同一身份绑定，不能用另一张同 CA 证书冒充目标 Node。
-读授权按单一信任域（M0）：DFS 元数据读、`Ping` 与 `LookupNode` 只要求受信 Node 证书，
+所有启用 OwnerFs 或 DFS 权威能力的 Meta 都要求非空 `cluster_nodes` 和一种节点身份模式。
+无证书 Plain 直接从实际 TCP 对端 IP 推导 Node ID；证书模式同时验证证书链和客户端证书
+IP SAN。DFS-only 部署与 OwnerFs 部署执行同一连接级身份绑定。
+读授权按单一信任域（M0）：DFS 元数据读、`Ping` 与 `LookupNode` 只要求已确认的 Node，
 不绑定调用者、会话或 namespace；REST 是只读本机运维面，只监听回环。
-Node 的 Meta、peer control 和 data 诊断请求复用同一生产认证及加密配置，诊断不绕过证书认证。
-这里的 Node ID 绑定发生在服务端对调用方的校验中；客户端仍按 CA 和
-`tls_server_name` 验证服务端，不承诺按目标 Node ID 对服务端证书逐一 pinning。
+Node 的 Meta、peer control 和 data 诊断请求复用同一生产认证及传输配置。
+证书模式由客户端按 CA、目标 IP 和服务端证书 IP SAN 验证服务端；三种模式都在拨号前
+拒绝 `cluster_nodes` 之外的目标地址。
 
-组件间 TCP/gRPC 统一使用 `tls_encryption_enabled`（默认 false）。配置完整证书时，
-false 保留真实 mTLS 身份握手，在受认证的 AFS1 模式协商和 ACK/GO 屏障后传输明文；
-true 在握手后继续使用标准 TLS。Node、Meta、读写、副本、控制和诊断复用公共
+enterprise 在 `security.certificate_path` 非空时渲染 `auth_mode="mtls"`、证书和
+`tls_encryption_enabled=true`。路径为空时渲染 `auth_mode="plain"` 并跳过证书准备。
+AFS 的 `auth_mode` 默认 `mtls`，因此缺少证书且未显式选择 Plain 时启动失败。
+Node、Meta、读写、副本、控制和诊断复用公共
 `afs-transport` 接线；模式不兼容不自动降级，切换配置需要重启。
-未配置身份的旧本地诊断模式不能通过现有权威能力启动检查。
 
-关闭持续加密也关闭后续消息的密码学完整性保护；正文、请求头、Meta及控制消息
-可被观察或主动修改。初始证书身份不等于明文流的持续防篡改，CRC不能替代该保护。
-默认模式适用于受控且无主动攻击者的网络；需要抵抗链路攻击时统一开启加密。
+`auth_mode="plain"` 要求无证书且 `tls_encryption_enabled=false`。
+`auth_mode="mtls"` 要求完整证书，`tls_encryption_enabled=false` 表示认证后 Plain。
+Plain 的正文、请求头、Meta 及控制消息可被观察或主动修改。无证书 Plain 的 Node ID
+仅来自实际 TCP 源 IP 和 `cluster_nodes`，不提供密码学身份认证。
 
 ### 持久格式与协议版本规则
 
@@ -556,7 +567,7 @@ Bao sidecar、Peer cache 条目与目录标记、外部对象 key 前缀、Owner
   停机升级后所有 Node 都是新 session，旧记录不会再被重放比对。
 - **未上线不做兼容**：旧格式直接拒绝，不提供迁移或旧版本识别分支。
 - **协议**：`RegisterNodeRequest.protocol_version` 是集群线协议代际（Node↔Meta 注册、Node↔Node service
-  布局），当前为 11（5 为 `ReadDir` 分页，6 为降级写策略，7 为代理同步回执携带代理句柄的已提交版本，8 为元数据复合操作：setattr 可不带客户端 revision、create 并入首个写代引用、复合打开，9 为 OwnerFs Workspace API RPCs，10 为 workspace 准备携带调用者身份、请求内 `uid`/`gid` 仅 root 可作为不同属主，11 为 workspace 删除 tombstone：`ListOwnerRoots` 返回 tombstone、新增 `MarkRootTombstonesIsolated` 与 `ClearRootTombstones`，同时覆盖 Node 间新增的 `OwnerControl.WorkspaceOutletLayouts`），定义在 `afs_protocol::CLUSTER_PROTOCOL_VERSION`；由 Node 填当前版本，Meta 在读写任何状态前校验，
+  布局），当前为 13（5 为 `ReadDir` 分页，6 为降级写策略，7 为代理同步回执携带代理句柄的已提交版本，8 为元数据复合操作：setattr 可不带客户端 revision、create 并入首个写代引用、复合打开，9 为 OwnerFs Workspace API RPCs，10 为 workspace 准备携带调用者身份、请求内 `uid`/`gid` 仅 root 可作为不同属主，11 为 workspace 删除 tombstone：`ListOwnerRoots` 返回 tombstone、新增 `MarkRootTombstonesIsolated` 与 `ClearRootTombstones`，同时覆盖 Node 间新增的 `OwnerControl.WorkspaceOutletLayouts`，12 为 DFS 版本持有者：共享读者登记、持有者授权与 `ReadRanges` 的持有者形态，13 为 OwnerFS workspace 磁盘硬配额：Node 间新增 `OwnerControl.WorkspaceQuota` 配额查询与 `OwnerControl.WorkspaceQuotaUpdate` 动态调额转发，Meta 侧新增 `OwnerRoots.UpdateRootQuota` 调额持久化），定义在 `afs_protocol::CLUSTER_PROTOCOL_VERSION`；由 Node 填当前版本，Meta 在读写任何状态前校验，
   不符（含缺省 0）返回 `META_NODE_PROTOCOL_VERSION`（`0x03050001`，FailedPrecondition）且不登记会话，
   Node 初始注册不重试该错误。DFS 与 OwnerFs Node 走同一注册路径。Node↔Node 通道本身不握手，
   依赖经 Meta 准入的同版本部署，service 布局或节点间消息语义变化必须升代际；RDMA 握手版本沿用 `NODE_RDMA_HANDSHAKE_VERSION`。
@@ -737,6 +748,24 @@ S3 后端不走异步读（`async_read_enabled` 要求没有外部后端）：�
 `backend_read_data` → `node/vfs/dfs/backend.rs::read_reply` → `read_owned` →
 `node/read/engine.rs::read_batch` → `node/read/engine/external.rs::read_external_batch`
 （`sources_for` 取授权）→ `read_external_authorized_selection` → `node/external_chunk/`。
+
+### 原生 DFS 并发读者共享
+
+`dfs_read_share_concurrent` 默认关闭。启用原生读缓存和共享后，Meta 向同一固定版本的共享读者提供
+持有者名单及版本授权。每个 Chunk 按 Chunk ID 与 Node ID 的 rendezvous 顺序，在名单与本读者中
+选出一个取源者。读者优先尝试已发布的读缓存。如果取源者是自己，由副本供数。远端取源者是唯一新增
+的持有者候选，其次是持久副本。排除当前被降级的持有者后重新选举。不同版本引用同一个 Chunk 时共用
+同一排序，等待只沿排序由低向高，名单不同也不会形成等待环。
+
+持有者先核对对端身份，再验证 Meta 授权和固定版本的布局范围。除已安装正文外，带有绑定到 Meta 对象
+描述符的 CRC 表、并且覆盖请求所需完整 CRC 段的部分体也可供数。部分体按 Chunk ID 和本地 Node epoch
+查找。覆盖不足且相关区间仍在途时，单块读可等到段到达或耗尽预算。段从前台交给拼装通道时仍有在途标记，
+拼满后的内存体在安装期间仍可供数。取读槽后复查授权时效和共享状态，核验覆盖段后，从内存发送授权的
+精确范围。失去覆盖和在途状态返回 `NODE_TRANSFER_NOT_READY`，读者换源时保留该持有者。
+真实校验错误继续按数据损坏处理。
+
+跨块读不等待持有者。若取源者尚未开始读，其他读者回退副本。共享使用协议 12 的既有字段。
+开关关闭时不创建部分体供数索引，也不注册范围等待或唤醒。
 
 ## DFS 原生写正文所有权
 
@@ -1161,9 +1190,59 @@ workspace 创建按原始 mkdir 调用者授权：非 Home 入口通过 OwnerFil
 把调用者及其 umask、附加组转给 Home，Home 在挂载根上重做与本地 FUSE mkdir 相同的
 创建权限检查，默认由调用者推导 workspace 属主。非 root 调用者不得指定其他属主；
 root 调用者可显式指定属主，与 `chown(2)` 一致，供管理员启用的 Workspace API 为目标用户创建。
-节点间 mTLS 只认证发起请求的节点，调用者身份由入口节点转述；被攻陷的节点可以谎报本机用户，
+节点间传输只确认发起请求的 Node（Plain 按实际 TCP 源 IP，证书模式按 mTLS 身份），
+调用者身份由入口节点转述；被攻陷的节点可以谎报本机用户，
 此信任边界与其余 OwnerFiles 数据路径相同，防止该情形需要节点侧用户身份证明。
 检查失败时 Home 不创建目录，也不写 catalog 或 Meta。
+
+OwnerFs workspace 可启用基于 ext4 project quota 的磁盘硬配额（`ownerfs_quota_enforced`，默认关闭）：
+create 按请求的 `quota_limit_bytes` 或 `ownerfs_quota_default_limit_bytes` 在 Home 卷上
+apply/set/verify 内核限额，任何一步失败都拒绝创建（fail-closed），workspace 不进入可写路径。
+默认关闭是因为启用前提必须由部署侧先行满足：数据卷要用 `mkfs.ext4 -O quota,project` 制备，
+并以 `prjquota` 挂载，两者缺一都无法靠运行期修复。显式开启时节点启动先验证这些前提
+（以及默认额度不超过卷容量派生的上限），不满足即带诊断启动失败：配额是运维显式打开的，
+不允许节点带着"限额存进去了但不生效"的状态提供服务。运行期卷被重挂成不带 `prjquota` 后，
+create / 纳管 / 调额在改动任何目录之前按实时挂载表判定能力，一律 503（`quota_not_supported`）
+——不会先给整棵树打标、再在设限处失败。
+启用配额时 Meta 还做容量准入：以 Home 节点会话启动时 statvfs 的 `f_bavail` 快照为静态容量线，
+在提交事务内复检该 Home 活跃根限额之和；新建与提额超出容量线即返回
+`META_OWNER_QUOTA_CAPACITY`（503，确定性拒绝），降额与持平不受容量线约束。
+存量目录纳管（adopt）豁免该准入——目录里的数据已占用物理空间，拒绝只会让存量业务不可用；
+限额仍按默认额度写入，Meta 超线时只记 `ownerfs.quota.adopt_overcommitted` 观测日志。
+因此容量线是新建/提额准入线而非物理预留：单根仍受内核 project quota 硬限，多根争抢到物理满时
+以 ENOSPC 兜底。已落盘 workspace 的限额由内核执行；调额按方向选择顺序：提额由 Home
+先经 Meta `OwnerRoots.UpdateRootQuota` 做容量准入并持久化，再在本地卷上 set+verify；
+降额/持平先本地 set+verify，再落 Meta（不校验容量）。内核步骤失败时 Home 回滚；
+回滚不完整时保留“内核限额不高于 Meta”的欠配状态，不封闭 workspace，由重试或重启
+reconcile 按 Meta 权威值收敛。入口节点通过
+`OwnerControl.WorkspaceQuotaUpdate` 把调额请求转发给 Home，通过
+`OwnerControl.WorkspaceQuota` 查询 Home 的内核账目。降额时 Meta 落账失败按结果确定性分流：
+确定未提交（容量准入、参数、身份/代次不符）恢复内核旧值；提交结果未知（超时、传输中断、
+内部错误）保留较严的新内核额度，再按 Meta 权威值收敛——新值即按生效，旧值恢复内核，
+出现第三个值则把内核压到它，查不到则保持较严额度交由重启 reconcile 收敛。
+
+重启 reconcile 以第一轮 `ListOwnerRoots` 的清单为权威快照：第二轮逐根查询失败时按快照
+继续复核，已声明限额却无法复核的根移出授权缓存（读写拒绝），不会因为一次查询失败就放行成
+无保护可写；同节点的普通根不受影响，缓存重建时门禁重放，环境恢复后重新准入。
+
+Meta 的 `RootRecord.quota_limit_bytes` 是限额的唯一权威来源。卷容量变小（换盘、缩容）后，
+重启 reconcile 只在日志里记 `root.reconcile.quota_limit_exceeds_volume`，不把内核限额
+改成卷上限——截断会让 `GET /quota` 报一个内核并不执行的额度，且每次重启都再截一次，
+等于悄悄缩小运维配置的额度。需要收敛时由运维用 `PUT /v1/workspaces/{owner}/quota` 显式下调；
+收敛前的写入仍受内核 project quota 硬限，超出卷容量时由 ENOSPC 兜底。
+
+管理接口：`POST /v1/workspaces` 接受可选 `quota_limit_bytes`；Home 不执行配额时显式正数
+额度返回 503 `quota_not_supported`，同名重复创建若显式额度与已生效额度不一致返回 409，
+避免用成功响应暗示一个未落实的硬限。`GET /v1/workspaces/{owner}/quota` 与
+`PUT /v1/workspaces/{owner}/quota` 查询/调整单个 workspace 的配额；lookup/list 响应内嵌
+`quota` 状态块（limit、used、usage_ratio、near_limit、over_quota）。
+
+删除时的配额回收只认**权威记录**：Meta 该代次有 `quota_limit_bytes`，或本进程刚完成打标
+（容量拒绝补偿）。没有记录时一个字节都不碰——配额账目按 project id 在卷上共享、不按目录，
+而配额关闭（默认部署）时 AFS 从不触碰 xattr，目录上的号必然是外部打上去的（继承或人工），
+它可能恰好等于本代次派生值；此时清零会取消外部业务在同一号上的限额。有记录却对不上号
+说明我们的号被人改过，失败关闭。代价是 Meta 记录已注销的 tombstone 不再清账，残留由运维
+`setquota -P <projid> 0 0` 清零。
 
 workspace 可以从任意节点的 OwnerFs FUSE 路径删除：Home 在本机执行；非 Home 入口通过
 OwnerFiles `RmdirRoot` 转发给 Home，结果未知时不重放。只删除空 workspace，Home 侧物理目录

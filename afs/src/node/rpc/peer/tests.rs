@@ -448,7 +448,7 @@ pub(super) fn disk_stream_batch(
                 },
                 data_endpoint: Some(endpoint),
                 load_hint: 0,
-                read_grant: DfsReadGrant {
+                grant: crate::dfs::SourceGrant::Copy(DfsReadGrant {
                     namespace_id: NamespaceId::new("test"),
                     file_version_id: FileVersionId::new("version"),
                     layout_root_id: LayoutRootId::new("layout"),
@@ -457,7 +457,7 @@ pub(super) fn disk_stream_batch(
                     expires_at_unix_ms: u64::MAX,
                     fence: 1,
                     token: "test-token".into(),
-                },
+                }),
             },
         }],
     }
@@ -1614,7 +1614,7 @@ async fn endpoint_client_applies_tls_policy_before_connecting() {
             ca_certificate: "missing-ca.pem".into(),
             identity_certificate: "missing-client.pem".into(),
             identity_private_key: "missing-client-key.pem".into(),
-            server_name: String::new(),
+            allowed_node_ips: vec![],
         },
     })
     .await;
@@ -1624,7 +1624,6 @@ async fn endpoint_client_applies_tls_policy_before_connecting() {
         Err(error) => error,
     };
     assert_eq!(error.code(), afs_error::CLIENT_ARGUMENT_INVALID);
-    assert!(error.to_string().contains("server_name"));
 }
 
 #[derive(Clone, Copy)]
@@ -2240,7 +2239,6 @@ async fn owner_prefetch_cache_hits_do_not_count_as_client_rpc_or_payload() {
     client.prefetched_reads.lock().unwrap().entries.insert(
         file.handle.clone(),
         super::PrefetchedOwnerRead {
-            #[cfg(feature = "dfs")]
             identity: file.identity.0.clone(),
             bytes: b"cached".to_vec(),
         },
@@ -2285,12 +2283,7 @@ struct AllowPeer;
 
 #[cfg(feature = "ownerfs")]
 impl PeerAuthenticator for AllowPeer {
-    fn authenticate(
-        &self,
-        _metadata: &tonic::metadata::MetadataMap,
-        _remote_addr: Option<std::net::SocketAddr>,
-        _peer_cert_der: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok("node-b".to_owned())
     }
 }
@@ -2645,6 +2638,9 @@ fn range_request() -> DfsReadRangesRequest {
                 destination_offset: u64::from(index),
                 source_copy_id: format!("copy-{index}"),
                 grant: None,
+                holder_grant: None,
+                wait_ms: 0,
+                fetch_if_absent: false,
             })
             .collect(),
     }
@@ -3969,6 +3965,9 @@ mod dfs_rdma_tests {
                 destination_offset: 0,
                 source_copy_id: "copy".into(),
                 grant: None,
+                holder_grant: None,
+                wait_ms: 0,
+                fetch_if_absent: false,
             }],
         };
         let reply = afs_protocol::node_data::DfsReadRangesRdmaReply {
@@ -4050,7 +4049,7 @@ mod dfs_rdma_tests {
                         },
                         data_endpoint: Some("http://127.0.0.1:1".into()),
                         load_hint: 0,
-                        read_grant: DfsReadGrant {
+                        grant: crate::dfs::SourceGrant::Copy(DfsReadGrant {
                             namespace_id: NamespaceId::new("ns"),
                             file_version_id: FileVersionId::new("version"),
                             layout_root_id: LayoutRootId::new("layout"),
@@ -4059,7 +4058,7 @@ mod dfs_rdma_tests {
                             expires_at_unix_ms: u64::MAX,
                             fence: 1,
                             token: "fixture".into(),
-                        },
+                        }),
                     },
                 })
                 .collect(),

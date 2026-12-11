@@ -1100,6 +1100,9 @@ fn read_mounts() -> Vec<super::topology::Mount> {
 /// - 导出路径必须等于 `users_root`。这条对主机名场景同样有效，是"同一台
 ///   机器但挂错目录"的唯一检测手段。源整条解析不出来时放弃比对，与旧行为
 ///   一致——宁可放过，也不自激。
+/// - 本机 bind 先比 `root` 字段、再比 `(ino, dev)`。前者是文件系统内路径，
+///   数据根落在挂载点之下时与 `users_root` 字面不等，必须由后者定案。
+///   只留前者会让每个配额卷（独立设备）的节点每 250ms 拆一次挂载。
 fn mount_check<'a>(
     mounts: &'a [super::topology::Mount],
     point: &Path,
@@ -1125,7 +1128,16 @@ fn mount_check<'a>(
         // bind 的源在 mountinfo 的 `root` 字段（第 4 列），不是 `source`——
         // 后者是设备名（实测 `/dev/vda1`）。比 `source` 会让每条正常挂载
         // 都判成"挂错了"，然后每 250ms 拆一次重挂（真机上立刻暴露）。
-        return if same_export(&entry.root, users_root) {
+        //
+        // `root` 是**文件系统内路径**，`users_root` 是整机路径。两者只有在
+        // 数据根位于根文件系统的普通目录时才字面相等；数据根落在某个挂载点
+        // 之下时（配额卷是独立设备，数据根是它的子目录），`root` 会省掉挂载
+        // 点前缀，字面永不相等。因此字面比对只是快路径，不等时必须以
+        // `(ino, dev)` 判定——那才是"同一个目录"的权威判据。
+        if same_export(&entry.root, users_root) {
+            return MountCheck::Matches;
+        }
+        return if bind_still_mounted(point, users_root) {
             MountCheck::Matches
         } else {
             MountCheck::Mismatched(entry)
@@ -1166,7 +1178,11 @@ fn same_export(actual: &[u8], expected: &Path) -> bool {
     trim(actual) == trim(expected.as_os_str().as_bytes())
 }
 
-/// 本地 bind 的二次确认：挂载点的 `(st_ino, st_dev)` 是否等于挂载源。
+/// 本地 bind 是否指向同一个目录：挂载点与源的 `(st_ino, st_dev)` 是否相等。
+///
+/// 两个场景共用这一判据：mountinfo 里找不到挂载点时确认"其实已挂载"；
+/// 找到时确认"挂的是同一个目录"——后者不能靠比路径字符串，因为挂载点的
+/// `root` 字段是文件系统内路径，数据根落在挂载点之下时字面并不相等。
 ///
 /// 必要性：某个路径被反复 mount/umount 上万次之后，它的 dentry 会退化——
 /// 实测某节点上该路径在 `/proc/self/mountinfo` 里只有约 30% 的时间可见，
@@ -1571,6 +1587,102 @@ mod tests {
         ));
     }
 
+    /// 数据根落在某个挂载点之下时，bind 的 `root` 字段是文件系统内路径
+    /// （如 `/ownerfs`），与配置里的 `users_root`（如
+    /// `/mnt/adxquota/ownerfs`）字面不等，但两者是同一个目录。
+    ///
+    /// 这类配置的典型来源：配额要求独立设备（prjquota），数据根是该设备的
+    /// 子目录。字面比对会把每条正常挂载判成挂错，然后每 250ms 拆一次重挂。
+    #[test]
+    fn a_local_bind_under_a_mount_point_is_matched_by_identity() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = tempfile::tempdir().unwrap();
+        let users_root = base.path().join("ownerfs");
+        std::fs::create_dir_all(&users_root).unwrap();
+        let point = base.path().join("imports/node-a/users");
+        std::fs::create_dir_all(&point).unwrap();
+
+        // 只有能真的 bind 才能构造"root 字段被改写"的现场。
+        let bound = std::process::Command::new("mount")
+            .arg("--bind")
+            .arg(&users_root)
+            .arg(&point)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !bound {
+            // 无挂载权限的环境（CI 容器常见）交给真机验证。
+            return;
+        }
+
+        // `root` 填一个与 `users_root` 字面不同的值，模拟"数据根在挂载点之下"
+        // 时内核给出的文件系统内路径。
+        let entry = super::super::topology::Mount {
+            root: b"/ownerfs".to_vec(),
+            mount_point: point.as_os_str().as_bytes().to_vec(),
+            fs_type: "ext4".to_owned(),
+            source: "/dev/loop1".to_owned(),
+            shared: false,
+        };
+        let matched = matches!(
+            super::mount_check(
+                std::slice::from_ref(&entry),
+                &point,
+                super::super::imports::MountKind::Local,
+                None,
+                &users_root
+            ),
+            super::MountCheck::Matches
+        );
+        let _ = std::process::Command::new("umount").arg(&point).status();
+        assert!(matched, "字面不等但指向同一目录的 bind 必须判为已挂载");
+    }
+
+    /// 回归：源真的挂错时必须仍然检出，不能被上一用例的身份比对放过。
+    #[test]
+    fn a_local_bind_pointing_elsewhere_stays_mismatched_by_identity() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = tempfile::tempdir().unwrap();
+        let users_root = base.path().join("ownerfs");
+        let elsewhere = base.path().join("elsewhere");
+        std::fs::create_dir_all(&users_root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let point = base.path().join("imports/node-a/users");
+        std::fs::create_dir_all(&point).unwrap();
+
+        let bound = std::process::Command::new("mount")
+            .arg("--bind")
+            .arg(&elsewhere)
+            .arg(&point)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !bound {
+            return;
+        }
+
+        // root 字段同样伪装成字面不等，确保判定只能靠身份比对得出。
+        let entry = super::super::topology::Mount {
+            root: b"/ownerfs".to_vec(),
+            mount_point: point.as_os_str().as_bytes().to_vec(),
+            fs_type: "ext4".to_owned(),
+            source: "/dev/loop1".to_owned(),
+            shared: false,
+        };
+        let matched = matches!(
+            super::mount_check(
+                std::slice::from_ref(&entry),
+                &point,
+                super::super::imports::MountKind::Local,
+                None,
+                &users_root
+            ),
+            super::MountCheck::Matches
+        );
+        let _ = std::process::Command::new("umount").arg(&point).status();
+        assert!(!matched, "挂到别处的 bind 必须判为挂错（身份不同）");
+    }
+
     /// 挂载点空着：Absent，不是"挂错了"。
     #[test]
     fn an_empty_import_point_is_absent() {
@@ -1754,6 +1866,7 @@ mod tests {
             root_epoch: 1,
             home_node_id: home.to_owned(),
             home_nfs_addr: addr.to_owned(),
+            quota_limit_bytes: None,
         }
     }
 
@@ -2080,6 +2193,7 @@ mod tests {
         fn activate_root(
             &self,
             _prepared: &crate::node::vfs::ownerfs::root::PreparedRoot,
+            _capacity_available_bytes: u64,
         ) -> Result<crate::node::vfs::ownerfs::root::RootGrant> {
             unreachable!("not exercised by mirror tests")
         }
@@ -2160,13 +2274,16 @@ mod tests {
             // 远程挂载又需要地址（没有地址会走 no_nfs_addr 分支直接跳过）。
             // 这些用例测的是发布语义，给个假地址让 FakeMounter 正常返回即可。
             home_nfs_addr: format!("{home}.test"),
+            quota_limit_bytes: None,
         }
     }
 
-    fn config(root: &Path) -> MirrorConfig {
+    fn prepared_config(root: &Path) -> MirrorConfig {
+        let public_root = root.join("public");
+        prepare(&public_root).unwrap();
         MirrorConfig {
-            public_root: root.to_path_buf(),
-            import_root: "/imports".into(),
+            public_root,
+            import_root: root.join("imports").to_str().unwrap().to_owned(),
             interval: Duration::from_millis(10),
         }
     }
@@ -2191,17 +2308,17 @@ mod tests {
     #[test]
     fn round_publishes_active_roots() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![full("d1", vec![node("root-61", 7, "node-a")])]);
         let mut digest = None;
         let mut roots = Vec::new();
 
-        let applied = converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        let applied = converge(&config, &meta, &mut digest, &mut roots).unwrap();
         assert_eq!(applied, 1);
-        let link = dir.path().join("a");
+        let link = config.public_root.join("a");
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
-            Path::new("/imports/node-a/users/a")
+            Path::new(&config.import_root).join("node-a/users/a")
         );
         assert_eq!(digest.as_deref(), Some("d1"));
     }
@@ -2210,19 +2327,19 @@ mod tests {
     #[test]
     fn unchanged_reply_keeps_the_previous_snapshot() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![
             full("d1", vec![node("root-61", 7, "node-a")]),
             converged("d1"),
         ]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
-        let applied = converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
+        let applied = converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
         assert_eq!(applied, 0, "unchanged round must do nothing");
         assert!(
-            dir.path().join("a").symlink_metadata().is_ok(),
+            config.public_root.join("a").symlink_metadata().is_ok(),
             "H14: an unchanged reply must not be read as 'no active roots'"
         );
         // 第二轮必须把上一轮的 digest 传上去，否则服务端永远回全量。
@@ -2237,19 +2354,19 @@ mod tests {
     #[test]
     fn generation_change_keeps_the_link_target() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![
             full("d1", vec![node("root-61", 7, "node-a")]),
             full("d2", vec![node("root-61", 8, "node-a")]),
         ]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
         assert_eq!(
-            std::fs::read_link(dir.path().join("a")).unwrap(),
-            Path::new("/imports/node-a/users/a")
+            std::fs::read_link(config.public_root.join("a")).unwrap(),
+            Path::new(&config.import_root).join("node-a/users/a")
         );
     }
 
@@ -2257,17 +2374,18 @@ mod tests {
     #[test]
     fn removed_root_is_unlinked() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![
             full("d1", vec![node("root-61", 7, "node-a")]),
             full("d2", Vec::new()),
         ]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
+        assert!(config.public_root.join("a").symlink_metadata().is_ok());
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
-        assert!(dir.path().join("a").symlink_metadata().is_err());
+        assert!(config.public_root.join("a").symlink_metadata().is_err());
     }
 
     /// 非 UTF-8 名字本轮不发布（P0 延后）：既不创建也不发布替代字符版本。
@@ -2276,7 +2394,7 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         // hex(b"utf8cafe\xe9") = 7574663863616665e9，与 OwnerFs 的编码一致。
         let meta = ScriptedMeta::new(vec![
             full("d1", vec![node("root-7574663863616665e9", 3, "node-a")]),
@@ -2284,10 +2402,10 @@ mod tests {
         ]);
         let mut digest = None;
         let mut roots = Vec::new();
-        let applied = converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        let applied = converge(&config, &meta, &mut digest, &mut roots).unwrap();
         assert_eq!(applied, 0, "non-UTF-8 roots stay unpublished");
 
-        let on_disk = scan_public(dir.path()).unwrap();
+        let on_disk = scan_public(&config.public_root).unwrap();
         let exact = OsString::from_vec(b"utf8cafe\xe9".to_vec());
         assert!(
             !on_disk.contains_key(&exact),
@@ -2300,7 +2418,7 @@ mod tests {
         );
 
         // 第二轮同样不应产生动作。
-        let applied = converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        let applied = converge(&config, &meta, &mut digest, &mut roots).unwrap();
         assert_eq!(applied, 0, "converged state must be a no-op");
     }
 
@@ -2308,22 +2426,22 @@ mod tests {
     #[test]
     fn foreign_directory_is_quarantined_not_destroyed() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
-        let ghost = dir.path().join("a");
+        let config = prepared_config(dir.path());
+        let ghost = config.public_root.join("a");
         std::fs::create_dir(&ghost).unwrap();
         std::fs::write(ghost.join("evidence"), b"x").unwrap();
 
         let meta = ScriptedMeta::new(vec![full("d1", vec![node("root-61", 7, "node-a")])]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
         // 名字现在是 symlink，原目录被移入隔离区而不是被删掉。
         assert_eq!(
-            std::fs::read_link(dir.path().join("a")).unwrap(),
-            Path::new("/imports/node-a/users/a")
+            std::fs::read_link(config.public_root.join("a")).unwrap(),
+            Path::new(&config.import_root).join("node-a/users/a")
         );
-        let quarantined: Vec<_> = std::fs::read_dir(dir.path().join(QUARANTINE_DIR))
+        let quarantined: Vec<_> = std::fs::read_dir(config.public_root.join(QUARANTINE_DIR))
             .unwrap()
             .flatten()
             .collect();
@@ -2335,17 +2453,17 @@ mod tests {
     #[test]
     fn meta_failure_preserves_published_names() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![full("d1", vec![node("root-61", 7, "node-a")])]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
         // 第二次调用时脚本已耗尽 → 返回错误。
-        let result = converge(&config(dir.path()), &meta, &mut digest, &mut roots);
+        let result = converge(&config, &meta, &mut digest, &mut roots);
         assert!(result.is_err());
         assert!(
-            dir.path().join("a").symlink_metadata().is_ok(),
+            config.public_root.join("a").symlink_metadata().is_ok(),
             "a failed round must not retract names"
         );
     }
@@ -2354,12 +2472,12 @@ mod tests {
     #[test]
     fn reserved_directories_survive_a_round() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![full("d1", Vec::new())]);
-        converge(&config(dir.path()), &meta, &mut None, &mut Vec::new()).unwrap();
+        converge(&config, &meta, &mut None, &mut Vec::new()).unwrap();
 
-        assert!(dir.path().join(STAGING_DIR).is_dir());
-        assert!(dir.path().join(QUARANTINE_DIR).is_dir());
+        assert!(config.public_root.join(STAGING_DIR).is_dir());
+        assert!(config.public_root.join(QUARANTINE_DIR).is_dir());
     }
 
     /// 启动残留的 staging 链接被清掉，避免后续 symlinkat 撞 EEXIST。
@@ -2435,16 +2553,16 @@ mod tests {
     #[test]
     fn diagnosis_does_not_disturb_published_names() {
         let dir = tempfile::tempdir().unwrap();
-        prepare(dir.path()).unwrap();
+        let config = prepared_config(dir.path());
         let meta = ScriptedMeta::new(vec![full("d1", vec![node("root-61", 7, "node-a")])]);
         let mut digest = None;
         let mut roots = Vec::new();
-        converge(&config(dir.path()), &meta, &mut digest, &mut roots).unwrap();
+        converge(&config, &meta, &mut digest, &mut roots).unwrap();
 
-        // import 根下什么都没有 → 应当报告，但名字面不受影响。
-        let findings = diagnose(&config(dir.path()), b"");
+        // import 根下没有实际挂载 → 应当报告，但名字面不受影响。
+        let findings = diagnose(&config, b"");
         assert!(
-            dir.path().join("a").symlink_metadata().is_ok(),
+            config.public_root.join("a").symlink_metadata().is_ok(),
             "diagnosis must never retract names"
         );
         // 该临时目录不是 tmpfs 挂载点，因此 public 也应有 finding。

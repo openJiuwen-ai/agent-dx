@@ -349,12 +349,7 @@ struct AllowOwnerTestPeer;
 
 #[cfg(feature = "ownerfs")]
 impl PeerAuthenticator for AllowOwnerTestPeer {
-    fn authenticate(
-        &self,
-        _: &MetadataMap,
-        _: Option<SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok("node-b".into())
     }
 }
@@ -730,12 +725,7 @@ async fn spawn_grpc_server() -> (tempfile::TempDir, String, tokio::task::JoinHan
 struct AllowDfsTestPeer;
 #[cfg(feature = "dfs")]
 impl PeerAuthenticator for AllowDfsTestPeer {
-    fn authenticate(
-        &self,
-        _: &MetadataMap,
-        _: Option<SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok("reader".into())
     }
 }
@@ -911,12 +901,7 @@ async fn dfs_replica_grpc_stream_durable_retry_and_malformed_body() {
 struct FixtureReplicaPeer(String);
 #[cfg(feature = "dfs")]
 impl PeerAuthenticator for FixtureReplicaPeer {
-    fn authenticate(
-        &self,
-        _: &MetadataMap,
-        _: Option<SocketAddr>,
-        _: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok(self.0.clone())
     }
 }
@@ -1523,6 +1508,7 @@ async fn grpc_unknown_repair_fixture() -> (
         DfsChunkTransportResources {
             rdma_sessions: super::super::control::RdmaSessionRegistry::new(None),
             payload_metrics: Some(metrics),
+            holders: None,
         },
     );
     let target_server = tokio::spawn(async move {
@@ -2074,7 +2060,7 @@ async fn memory_read_authority_fixture() -> (
         .await
         .unwrap();
     let source = &sources.chunks[0].sources[0];
-    let grant = &source.read_grant;
+    let grant = source.grant.copy().unwrap();
     let request = DfsReadRangesRequest {
         include_blake3_outboard: false,
         read_id: "read".into(),
@@ -2098,6 +2084,9 @@ async fn memory_read_authority_fixture() -> (
                 fence: grant.fence,
                 token: grant.token.clone(),
             }),
+            holder_grant: None,
+            wait_ms: 0,
+            fetch_if_absent: false,
         }],
     };
     (meta, local, temp, request)
@@ -2503,6 +2492,7 @@ async fn dfs_replica_posted_rdma_deadline_has_unknown_outcome() {
         DfsChunkTransportResources {
             rdma_sessions: rdma_registry.clone(),
             payload_metrics: Some(metrics.clone()),
+            holders: None,
         },
     );
     let server = tokio::spawn(async move {
@@ -2840,6 +2830,7 @@ async fn dfs_product_rdma_replica_and_read_real_verbs_with_mode(
                 server_rdma.then(|| device.clone()),
             ),
             payload_metrics: Some(metrics.clone()),
+            holders: None,
         },
     );
     let server = tokio::spawn(async move {
@@ -2915,7 +2906,7 @@ async fn dfs_product_rdma_replica_and_read_real_verbs_with_mode(
                 },
                 data_endpoint: Some(endpoint.clone()),
                 load_hint: 0,
-                read_grant: crate::dfs::DfsReadGrant {
+                grant: crate::dfs::SourceGrant::Copy(crate::dfs::DfsReadGrant {
                     namespace_id: crate::dfs::NamespaceId::new(wire.namespace_id.clone()),
                     file_version_id: crate::dfs::FileVersionId::new(wire.file_version_id.clone()),
                     layout_root_id: crate::dfs::LayoutRootId::new(wire.layout_root_id.clone()),
@@ -2924,7 +2915,7 @@ async fn dfs_product_rdma_replica_and_read_real_verbs_with_mode(
                     expires_at_unix_ms: wire.expires_at_unix_ms,
                     fence: wire.fence,
                     token: wire.token.clone(),
-                },
+                }),
             },
         }],
     };
@@ -3085,6 +3076,9 @@ fn dfs_read_request(chunk_id: String, length: u64) -> DfsReadRangesRequest {
                 fence: 1,
                 token: "fixture-grant".into(),
             }),
+            holder_grant: None,
+            wait_ms: 0,
+            fetch_if_absent: false,
         }],
     }
 }
@@ -3464,6 +3458,7 @@ fn dfs_reuse_test_service(
         rdma_sessions: crate::node::rpc::control::RdmaSessionRegistry::new(None),
         payload_metrics: None,
         suspect_reviews: Default::default(),
+        holders: None,
     }
 }
 
@@ -4096,6 +4091,7 @@ async fn dfs_range_service_requires_authority_and_streams_bounded_frames() {
         rdma_sessions: crate::node::rpc::control::RdmaSessionRegistry::new(None),
         payload_metrics: None,
         suspect_reviews: Default::default(),
+        holders: None,
     };
     assert!(
         denied
@@ -4117,6 +4113,7 @@ async fn dfs_range_service_requires_authority_and_streams_bounded_frames() {
         rdma_sessions: crate::node::rpc::control::RdmaSessionRegistry::new(None),
         payload_metrics: None,
         suspect_reviews: Default::default(),
+        holders: None,
     };
     let mut stream = allowed
         .read_ranges(Request::new(request))
@@ -4305,6 +4302,7 @@ async fn dfs_replica_receive_admission_waits_for_a_slot_until_the_deadline() {
         rdma_sessions: crate::node::rpc::control::RdmaSessionRegistry::new(None),
         payload_metrics: Some(DfsPayloadMetrics::register(&registry).unwrap()),
         suspect_reviews: Default::default(),
+        holders: None,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -4420,6 +4418,7 @@ async fn dfs_replica_sender_retries_receiver_backpressure_within_its_deadline() 
         rdma_sessions: crate::node::rpc::control::RdmaSessionRegistry::new(None),
         payload_metrics: Some(DfsPayloadMetrics::register(&registry).unwrap()),
         suspect_reviews: Default::default(),
+        holders: None,
     };
     let server = tokio::spawn(async move {
         Server::builder()
@@ -4470,3 +4469,6 @@ async fn dfs_replica_sender_retries_receiver_backpressure_within_its_deadline() 
 
 #[cfg(feature = "dfs")]
 mod opposite_replica;
+
+#[cfg(feature = "dfs")]
+mod holder_serve;

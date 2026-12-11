@@ -1,5 +1,8 @@
 //! Node-local admission and serial Environment lifecycle ownership.
 
+#[cfg(test)]
+extern crate self as adxlet;
+
 pub mod activity;
 pub mod admin;
 pub mod checkpoint;
@@ -32,6 +35,7 @@ use adx_core::{
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, ResourceLedger,
     Resources, Result,
 };
+use adx_protocol::control::NodeAdmissionBlocker;
 use async_trait::async_trait;
 pub use controller::EnvironmentHandle;
 use std::collections::BTreeMap;
@@ -68,6 +72,56 @@ struct RetiredEnvironment {
     result: Option<OperationResult>,
     coordinator_delete_fence: Option<RetiredDeleteFence>,
     expires_at: Instant,
+}
+
+/// Highest Coordinator primary epoch this node process has observed. Commands
+/// whose epoch trails this record come from a deposed primary and are rejected.
+#[derive(Debug, Default)]
+pub(crate) struct CoordinatorEpochFence {
+    max: std::sync::atomic::AtomicU64,
+}
+
+/// Outcome of fencing one node command against the observed primary epochs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EpochFence {
+    /// Command accepted; carries the highest observed epoch after acceptance.
+    Accepted(u64),
+    /// Command epoch trails the recorded maximum: a late command from a
+    /// deposed Coordinator primary.
+    Stale { command: u64, observed: u64 },
+}
+
+impl CoordinatorEpochFence {
+    /// Record an epoch observed in a RegisterNode or InspectNode response.
+    /// Zero is the proto default for an absent field and never lowers the record.
+    pub(crate) fn observe(&self, epoch: u64) {
+        self.max
+            .fetch_max(epoch, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Fence one node command. An absent epoch (zero) cannot fence and is
+    /// accepted without advancing the record; a command epoch equal to or
+    /// above the record is accepted and advances it.
+    pub(crate) fn fence(&self, epoch: u64) -> EpochFence {
+        if epoch == 0 {
+            return EpochFence::Accepted(self.max.load(std::sync::atomic::Ordering::Relaxed));
+        }
+        let observed = self
+            .max
+            .fetch_max(epoch, std::sync::atomic::Ordering::Relaxed);
+        if epoch < observed {
+            EpochFence::Stale {
+                command: epoch,
+                observed,
+            }
+        } else {
+            EpochFence::Accepted(epoch)
+        }
+    }
+
+    pub(crate) fn observed(&self) -> u64 {
+        self.max.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,26 +492,58 @@ pub(crate) struct Admission {
     devices_valid_until: Option<Instant>,
     valid_until: Option<Instant>,
     maintenance: bool,
-    pressure: bool,
+    pressure_blockers: [Option<NodeAdmissionBlocker>; 2],
     sandboxd_healthy: bool,
     runtime_classes: Option<std::collections::BTreeSet<String>>,
 }
 
 impl Admission {
-    fn reserve(&mut self, id: &str, spec: &EnvironmentSpec, assignment: &Assignment) -> Result<()> {
+    fn allocation_blockers(&self) -> impl Iterator<Item = NodeAdmissionBlocker> {
+        use NodeAdmissionBlocker as Blocker;
+
+        let used = self.ledger.used();
+        let capacity = self.ledger.capacity();
+        [
+            self.maintenance.then_some(Blocker::Maintenance),
+            self.pressure_blockers[0],
+            self.pressure_blockers[1],
+            (!self.sandboxd_healthy).then_some(Blocker::SandboxdUnhealthy),
+            (used.cpu_millis > capacity.cpu_millis).then_some(Blocker::CpuOvercommit),
+            (used.memory_bytes > capacity.memory_bytes).then_some(Blocker::MemoryOvercommit),
+            (used.disk_bytes > capacity.disk_bytes).then_some(Blocker::DiskOvercommit),
+            self.runtime_classes
+                .as_ref()
+                .is_some_and(|classes| classes.is_empty())
+                .then_some(Blocker::RuntimeUnavailable),
+            self.valid_until
+                .is_none()
+                .then_some(Blocker::ResourceObservationMissing),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn check_runtime(&self, runtime_class: &str) -> Result<()> {
         if self.stopping.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Unavailable("node is stopping".into()));
         }
         if self.maintenance
-            || self.pressure
+            || self.pressure_blockers.iter().any(Option::is_some)
             || !self.sandboxd_healthy
             || self
                 .runtime_classes
                 .as_ref()
-                .is_some_and(|classes| !classes.contains(&spec.runtime_class))
+                .is_some_and(|classes| !classes.contains(runtime_class))
             || self.valid_until.is_none()
-            || (!spec.scheduling.devices.is_empty() && self.devices_valid_until.is_none())
         {
+            return Err(Error::NoCapacity);
+        }
+        Ok(())
+    }
+
+    fn reserve(&mut self, id: &str, spec: &EnvironmentSpec, assignment: &Assignment) -> Result<()> {
+        self.check_runtime(&spec.runtime_class)?;
+        if !spec.scheduling.devices.is_empty() && self.devices_valid_until.is_none() {
             return Err(Error::NoCapacity);
         }
         let mut scalar = self.ledger.clone();
@@ -479,6 +565,9 @@ impl Admission {
     }
 }
 
+/// Default per-adxlet limit for concurrent lifecycle checkpoints.
+pub const DEFAULT_MAX_CONCURRENT_CHECKPOINTS: usize = 100;
+
 pub(crate) struct Services {
     runtime: Arc<dyn RuntimeDriver>,
     runtime_control: Option<runtime_control::RuntimeControlClient>,
@@ -492,6 +581,7 @@ pub(crate) struct Services {
     pressure_pause_ledger: Arc<Mutex<PressurePauseLedger>>,
     operation_timeout: Duration,
     checkpoint: Option<Arc<checkpoint::CheckpointServices>>,
+    checkpoint_slots: Arc<tokio::sync::Semaphore>,
     snapshots: Option<Arc<dyn checkpoint::SnapshotCatalog>>,
     metrics: metrics::Metrics,
     health_failure_threshold: Option<u32>,
@@ -536,9 +626,12 @@ pub struct Adxlet {
     recovery: Arc<tokio::sync::Mutex<()>>,
     authority_reconciling: Arc<std::sync::atomic::AtomicBool>,
     authority_initialized: Arc<std::sync::atomic::AtomicBool>,
+    inspection_references: Arc<Mutex<Arc<node_reconciliation::references::Published>>>,
+    reporting_fenced: Arc<std::sync::atomic::AtomicBool>,
     /// Set once at startup when node pressure sampling is configured; the
     /// metrics gauge family exists exactly when this is set.
     pressure_configured: Arc<std::sync::atomic::AtomicBool>,
+    coordinator_epoch: Arc<CoordinatorEpochFence>,
     retired_environments: Arc<Mutex<BTreeMap<String, RetiredEnvironment>>>,
     services: Arc<Services>,
     environments: Arc<Mutex<EnvironmentDirectory>>,
@@ -553,6 +646,19 @@ impl Adxlet {
             .checkpoint
             .as_ref()
             .map(|c| c.store.storage_alias())
+    }
+    /// Record a Coordinator primary epoch from a RegisterNode or InspectNode
+    /// response (also available to tests and diagnostics).
+    pub fn observe_coordinator_epoch(&self, epoch: u64) {
+        self.coordinator_epoch.observe(epoch);
+    }
+    /// Fence a node command against the observed Coordinator primary epochs.
+    pub(crate) fn fence_coordinator_epoch(&self, epoch: u64) -> EpochFence {
+        self.coordinator_epoch.fence(epoch)
+    }
+    /// Highest Coordinator primary epoch this node has observed (diagnostics, tests).
+    pub fn observed_coordinator_epoch(&self) -> u64 {
+        self.coordinator_epoch.observed()
     }
     pub fn new(
         node_id: String,
@@ -571,7 +677,10 @@ impl Adxlet {
             recovery: Arc::default(),
             authority_reconciling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             authority_initialized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            inspection_references: Arc::default(),
+            reporting_fenced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pressure_configured: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            coordinator_epoch: Arc::new(CoordinatorEpochFence::default()),
             retired_environments: Arc::default(),
             services: Arc::new(Services {
                 runtime,
@@ -586,7 +695,7 @@ impl Adxlet {
                     devices_valid_until: None,
                     valid_until: None,
                     maintenance: false,
-                    pressure: false,
+                    pressure_blockers: [None; 2],
                     sandboxd_healthy: true,
                     runtime_classes: None,
                 })),
@@ -596,6 +705,9 @@ impl Adxlet {
                 pressure_pause_ledger: Arc::new(Mutex::new(PressurePauseLedger::default())),
                 operation_timeout: Duration::from_secs(30),
                 checkpoint: None,
+                checkpoint_slots: Arc::new(tokio::sync::Semaphore::new(
+                    DEFAULT_MAX_CONCURRENT_CHECKPOINTS,
+                )),
                 snapshots: None,
                 metrics: metrics::Metrics::default(),
                 health_failure_threshold: None,
@@ -652,6 +764,20 @@ impl Adxlet {
         Arc::get_mut(&mut self.services)
             .ok_or(Error::Conflict)?
             .snapshots = Some(catalog);
+        Ok(self)
+    }
+
+    /// Limit concurrent lifecycle checkpoints before creating Environment handles.
+    /// Returns Invalid for a zero limit or a value exceeding semaphore capacity.
+    pub fn with_max_concurrent_checkpoints(mut self, limit: usize) -> Result<Self> {
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit) {
+            return Err(Error::Invalid(
+                "max_concurrent_checkpoints is out of range".into(),
+            ));
+        }
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .checkpoint_slots = Arc::new(tokio::sync::Semaphore::new(limit));
         Ok(self)
     }
 
@@ -802,11 +928,29 @@ impl Adxlet {
     /// written unconditionally so it always shows the present, and the
     /// payload-free signal rings only when either resource level is high.
     pub fn set_pressure_state(&self, update: &resources::PressureUpdate) {
+        use resources::PressureLevel;
+        use NodeAdmissionBlocker as Blocker;
+
+        let memory_high =
+            update.state.memory.enabled && update.state.memory.level == PressureLevel::High;
+        let disk_high = update.state.disk.enabled && update.state.disk.level == PressureLevel::High;
+        let blockers = if update.accepting {
+            // Failed observations can retain an old HIGH level while reopening the gate.
+            [None; 2]
+        } else if memory_high || disk_high {
+            [
+                memory_high.then_some(Blocker::MemoryPressure),
+                disk_high.then_some(Blocker::DiskPressure),
+            ]
+        } else {
+            // A closed gate waits for all enabled resources to reach low water.
+            [Some(Blocker::PressureRecovery), None]
+        };
         self.services
             .admission
             .lock()
             .expect("shared state lock poisoned")
-            .pressure = !update.accepting;
+            .pressure_blockers = blockers;
         *self
             .services
             .pressure
@@ -831,34 +975,60 @@ impl Adxlet {
         self.services.pressure_signal.subscribe()
     }
 
-    pub fn accepting_allocations(&self) -> bool {
-        !self
-            .authority_reconciling
+    fn authority_pending(&self) -> bool {
+        self.reporting_fenced
             .load(std::sync::atomic::Ordering::Acquire)
-            && self.locally_accepting_allocations()
+            || self
+                .authority_reconciling
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn locally_accepting_allocations(&self) -> bool {
-        if self.is_stopping()
-            || !self.services.upgrade.accepting_allocations()
-            || !self.lifecycle_ready.try_read().is_ok_and(|ready| *ready)
-        {
-            return false;
+    pub fn accepting_allocations(&self) -> bool {
+        self.node_allocation_blocker().is_none()
+            && self
+                .services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned")
+                .allocation_blockers()
+                .next()
+                .is_none()
+    }
+
+    fn node_allocation_blocker(&self) -> Option<NodeAdmissionBlocker> {
+        use NodeAdmissionBlocker as Blocker;
+
+        if self.authority_pending() {
+            Some(Blocker::Reconciling)
+        } else if self.is_stopping() {
+            Some(Blocker::Stopping)
+        } else if !self.services.upgrade.accepting_allocations() {
+            Some(Blocker::Upgrading)
+        } else if !self.lifecycle_ready.try_read().is_ok_and(|ready| *ready) {
+            Some(Blocker::NodeNotReady)
+        } else {
+            None
         }
-        let admission = self
-            .services
-            .admission
-            .lock()
-            .expect("shared state lock poisoned");
-        !admission.maintenance
-            && !admission.pressure
-            && admission.sandboxd_healthy
-            && admission.ledger.used().fits(&admission.ledger.capacity())
-            && admission
-                .runtime_classes
-                .as_ref()
-                .is_none_or(|classes| !classes.is_empty())
-            && admission.valid_until.is_some()
+    }
+
+    fn allocation_blockers(&self) -> Vec<i32> {
+        let mut blockers = Vec::new();
+        let admission = if let Some(blocker) = self.node_allocation_blocker() {
+            blockers.push(i32::from(blocker));
+            // Admission is already closed. Include current resource reasons
+            // only if the ledger can be sampled without delaying the heartbeat.
+            let Ok(admission) = self.services.admission.try_lock() else {
+                return blockers;
+            };
+            admission
+        } else {
+            self.services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned")
+        };
+        blockers.extend(admission.allocation_blockers().map(i32::from));
+        blockers
     }
 
     pub fn used(&self) -> Resources {
@@ -1021,10 +1191,7 @@ impl Adxlet {
             }
             environments.remove(&spec.id);
         }
-        if self
-            .authority_reconciling
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if self.authority_pending() {
             return Err(Error::Unavailable(
                 "node authority reconciliation pending".into(),
             ));
@@ -1191,5 +1358,66 @@ impl Adxlet {
             }
         }
         error.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod coordinator_epoch_fence_tests {
+    use super::*;
+
+    #[test]
+    fn command_below_the_observed_epoch_is_rejected() {
+        let fence = CoordinatorEpochFence::default();
+        fence.observe(5);
+        assert_eq!(
+            fence.fence(4),
+            EpochFence::Stale {
+                command: 4,
+                observed: 5
+            },
+            "a command from an already superseded primary must be rejected"
+        );
+        assert_eq!(
+            fence.observed(),
+            5,
+            "a rejected command must not advance the record"
+        );
+    }
+
+    #[test]
+    fn equal_or_higher_epoch_is_accepted_and_advances_the_record() {
+        let fence = CoordinatorEpochFence::default();
+        fence.observe(3);
+        assert_eq!(fence.fence(3), EpochFence::Accepted(3));
+        assert_eq!(fence.fence(9), EpochFence::Accepted(9));
+        assert_eq!(fence.observed(), 9);
+        assert_eq!(
+            fence.fence(4),
+            EpochFence::Stale {
+                command: 4,
+                observed: 9
+            }
+        );
+    }
+
+    #[test]
+    fn absent_epoch_zero_is_accepted_without_advancing_the_record() {
+        let fence = CoordinatorEpochFence::default();
+        assert_eq!(
+            fence.fence(0),
+            EpochFence::Accepted(0),
+            "an absent field must not reject before any epoch is observed"
+        );
+        fence.observe(7);
+        assert_eq!(
+            fence.fence(0),
+            EpochFence::Accepted(7),
+            "an absent field must not reject an observed node"
+        );
+        assert_eq!(
+            fence.observed(),
+            7,
+            "an absent epoch must neither raise nor lower the record"
+        );
     }
 }

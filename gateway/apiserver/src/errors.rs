@@ -13,6 +13,8 @@ pub struct ErrorDetail<'a> {
     pub probe_failure: Option<adx_core::probes::ProbeFailure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheduling_failure: Option<adx_core::scheduling::SchedulingFailure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<adx_core::observation::CreateStage>,
     pub code: ErrorCode,
     pub retry: RetryDirective,
     pub outcome: OperationOutcome,
@@ -37,6 +39,13 @@ impl<'a> ErrorDetail<'a> {
             .ok()
             .filter(|v| v["code"] == "SNAPSHOT_IN_USE");
         let scheduling_failure = adx_protocol::scheduling_failure(status);
+        use adx_core::observation::CreateStage;
+        let stage = status
+            .metadata()
+            .get("adx-create-stage")
+            .and_then(|value| CreateStage::parse(value.to_str().ok()?).ok())
+            .or_else(|| scheduling_failure.as_ref().map(|_| CreateStage::Scheduling))
+            .or_else(|| probe_failure.as_ref().map(|_| CreateStage::Readiness));
         let terminal_deadline = adx_protocol::deadline_failure(status).is_some();
         let (code, retry, outcome) = if blockers.is_some() {
             (
@@ -45,6 +54,16 @@ impl<'a> ErrorDetail<'a> {
                 OperationOutcome::NotStarted,
             )
         } else if crate::snapshot_preparation::snapshot_admission_stale(status) {
+            (
+                ErrorCode::Unavailable,
+                RetryDirective::SameOperation,
+                OperationOutcome::NotStarted,
+            )
+        } else if adx_protocol::not_accepted_status(status) {
+            // A coordinator handover rejection carries the guarantee the
+            // operation was not accepted: the same identity may be retried
+            // against the next primary, regardless of what the operation
+            // would have done once started.
             (
                 ErrorCode::Unavailable,
                 RetryDirective::SameOperation,
@@ -167,6 +186,7 @@ impl<'a> ErrorDetail<'a> {
                 .unwrap_or_default(),
             probe_failure,
             scheduling_failure,
+            stage,
             code,
             retry,
             outcome,
@@ -180,6 +200,23 @@ impl<'a> ErrorDetail<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_stage_requires_bounded_producer_evidence() {
+        for (marker, expected) in [
+            ("runtime_start", Some("runtime_start")),
+            ("future-stage", None),
+        ] {
+            let mut status = tonic::Status::unavailable("stage words in a message");
+            status
+                .metadata_mut()
+                .insert("adx-create-stage", marker.parse().unwrap());
+            let detail = ErrorDetail::from_status(&status, "request", None, None, true);
+            let value = serde_json::to_value(detail).unwrap();
+            assert_eq!(value["stage"].as_str(), expected);
+            assert_eq!(value["outcome"], "unknown");
+        }
+    }
 
     #[test]
     fn backend_resource_rejection_is_terminal_while_admission_remains_retryable() {
@@ -266,6 +303,21 @@ mod tests {
         assert!(status
             .message()
             .contains("backend preparation/runtime start"));
+    }
+
+    #[test]
+    fn handover_not_accepted_is_same_operation_not_started() {
+        let status = adx_protocol::not_accepted("Coordinator handover in progress");
+        let detail = ErrorDetail::from_status(
+            &status,
+            "request-a",
+            Some("pause-a"),
+            Some("instance-a"),
+            true,
+        );
+        assert_eq!(detail.code, ErrorCode::Unavailable);
+        assert_eq!(detail.retry, RetryDirective::SameOperation);
+        assert_eq!(detail.outcome, OperationOutcome::NotStarted);
     }
 
     #[test]

@@ -1,9 +1,16 @@
 //! Real Redis and gRPC; runtime memory and object storage are controlled fixtures.
+#[path = "common/inspection.rs"]
+mod inspection;
+use inspection::inspect as receive_inspection;
 mod common;
 #[path = "common/mounts.rs"]
 mod mounts;
+#[path = "common/node_reporting.rs"]
+mod node_reporting;
 #[path = "support/recovery_profile.rs"]
 mod recovery_profile;
+#[path = "common/redis_proxy.rs"]
+pub mod redis_proxy;
 #[path = "on_demand/retarget.rs"]
 mod retarget;
 #[path = "on_demand/source_session.rs"]
@@ -82,6 +89,9 @@ struct Backend {
     running: Mutex<BTreeMap<String, adxlet::RuntimeObservation>>,
     restored: AtomicUsize,
     inventory_hold_ms: AtomicUsize,
+    fail_inventory: AtomicBool,
+    unsupported_checkpoint: AtomicBool,
+    missing_recovery_profile: AtomicBool,
     checkpoint_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     checkpoint_entered: tokio::sync::Notify,
     restore_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -101,9 +111,15 @@ impl RuntimeDriver for Backend {
         })
     }
     fn recovery_profile(&self, spec: &EnvironmentSpec) -> Result<BTreeMap<String, String>> {
+        if self.missing_recovery_profile.load(Ordering::SeqCst) {
+            return Ok(BTreeMap::new());
+        }
         Ok(recovery_profile::qualify(&mut spec.clone()))
     }
     async fn inventory(&self) -> Result<Vec<adxlet::RuntimeObservation>> {
+        if self.fail_inventory.load(Ordering::SeqCst) {
+            return Err(adx_core::Error::Unavailable("inventory unavailable".into()));
+        }
         let delay = self.inventory_hold_ms.load(Ordering::SeqCst);
         if delay != 0 {
             tokio::time::sleep(Duration::from_millis(delay as u64)).await;
@@ -150,6 +166,11 @@ impl RuntimeDriver for Backend {
         Ok(())
     }
     async fn checkpoint_supported(&self, _: &str) -> Result<()> {
+        if self.unsupported_checkpoint.load(Ordering::SeqCst) {
+            return Err(adx_core::Error::UnsupportedCapability(
+                adx_core::UnsupportedCapability::CheckpointRestore,
+            ));
+        }
         Ok(())
     }
     async fn checkpoint(&self, _: &str, path: &Path, _: Duration) -> Result<()> {
@@ -378,6 +399,15 @@ async fn worker(
     remote: Arc<object_store::memory::InMemory>,
     address: Option<&str>,
 ) -> Worker {
+    worker_with_gate(id, coordinator, remote, address, None).await
+}
+async fn worker_with_gate(
+    id: &str,
+    coordinator: &str,
+    remote: Arc<object_store::memory::InMemory>,
+    address: Option<&str>,
+    gate: Option<std::path::PathBuf>,
+) -> Worker {
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(Backend::default());
     let session = format!("{id}-{}", uuid::Uuid::new_v4());
@@ -411,7 +441,10 @@ async fn worker(
         )
         .with_checkpointing(store.clone(), backend.clone())
         .unwrap()
-        .with_upgrade_control(dir.path().join("upgrade.json"), session.clone())
+        .with_upgrade_control(
+            gate.unwrap_or_else(|| dir.path().join("upgrade.json")),
+            session.clone(),
+        )
         .unwrap(),
     );
     manager
@@ -469,14 +502,18 @@ async fn register(address: &str, worker: &mut Worker) {
         channel(address, Principal::Node(worker.report.node_id.clone())).await,
     );
     client.register_node(worker.report.clone()).await.unwrap();
-    let catalog = client
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: worker.report.node_id.clone(),
-            session_id: worker.report.session_id.clone(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let catalog = receive_inspection(
+        client
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: worker.report.node_id.clone(),
+                session_id: worker.report.session_id.clone(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     worker
         .manager
         .reconcile(
@@ -524,6 +561,15 @@ impl Rig {
     ) -> Self {
         let redis = common::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
+        Self::with_session(timeout, ttl_seconds, specification, redis, session).await
+    }
+    async fn with_session(
+        timeout: Duration,
+        ttl_seconds: u64,
+        specification: EnvironmentSpec,
+        redis: common::Redis,
+        session: Session,
+    ) -> Self {
         let rpc = CoordinatorRpc::new(
             session.clone(),
             Placement::Pack,
@@ -604,15 +650,33 @@ impl Rig {
         }
     }
     async fn restart_coordinator(&mut self, register_nodes: bool) {
+        self.restart_coordinator_with(
+            register_nodes,
+            Duration::from_secs(30),
+            3,
+            Duration::from_secs(600),
+        )
+        .await;
+    }
+    async fn restart_coordinator_with(
+        &mut self,
+        register_nodes: bool,
+        heartbeat_timeout: Duration,
+        unconfirmed_probe_failures: u32,
+        unconfirmed_retention: Duration,
+    ) {
         self.server.abort();
         let _ = (&mut self.server).await;
         self.session = self._redis.store().await.begin(1).await.unwrap();
-        self.rpc = CoordinatorRpc::new(
+        self.rpc = CoordinatorRpc::with_node_recovery_limits(
             self.session.clone(),
             Placement::Pack,
             Peers::network(),
             RpcClient::network(Principal::Coordinator),
             Duration::from_secs(2),
+            heartbeat_timeout,
+            unconfirmed_probe_failures,
+            unconfirmed_retention,
         )
         .await
         .unwrap();
@@ -685,11 +749,16 @@ async fn upgrade_response(
 ) -> (u16, serde_json::Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/v1/node-upgrades/{path}")
+    };
     let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
     socket
         .write_all(
             format!(
-                "{method} /v1/node-upgrades/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )
             .as_bytes(),
@@ -768,6 +837,14 @@ async fn drain_abort_settles_an_accepted_resume_before_fencing_the_source() {
     ));
     let frozen = post_upgrade(address, "tasks/drain/abort", freeze).await;
     assert_eq!(frozen["nodes"]["a"]["phase"], "evacuating");
+    let mut reporting_node = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::Node(source.node_id.clone())).await,
+    );
+    let mut report = source.clone();
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = false;
+    report.admission_blockers = vec![pb::NodeAdmissionBlocker::DiskPressure as i32];
+    reporting_node.register_node(report.clone()).await.unwrap();
     post_upgrade(
         address,
         "tasks/drain/abort",
@@ -783,6 +860,21 @@ async fn drain_abort_settles_an_accepted_resume_before_fencing_the_source() {
     .await;
     assert_eq!(aborted["phase"], "Aborted");
     assert!(rig.source.manager.accepting_allocations());
+    let snapshot = rig.session.snapshot().await.unwrap();
+    let restored = &snapshot.nodes["a"];
+    assert!(!restored.scheduling_paused);
+    assert!(restored.upgrade_pause.is_none());
+    assert!(!restored.node.available);
+
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = true;
+    report.admission_blockers.clear();
+    reporting_node.register_node(report).await.unwrap();
+    assert!(
+        rig.session.snapshot().await.unwrap().nodes["a"]
+            .node
+            .available
+    );
     server.abort();
 }
 
@@ -843,11 +935,10 @@ async fn report(
     let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
         channel(coordinator, Principal::Node(worker.report.node_id.clone())).await,
     );
-    adxlet::node_reconciliation::reconcile_node(
+    node_reporting::reconcile(
         &mut client,
         &mut worker.report,
         &worker.manager,
-        None,
         Duration::from_secs(2),
         period,
     )
@@ -1001,6 +1092,16 @@ async fn coordinator_autoscaling_http_queries_authoritative_node_ownership_witho
             serde_json::from_str(body).unwrap(),
         )
     }
+    let mut redis = redis::Client::open(rig._redis.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let _: String = redis::cmd("CONFIG")
+        .arg("RESETSTAT")
+        .query_async(&mut redis)
+        .await
+        .unwrap();
     let base = "/instance-manager/query-tenant-instances";
     let (code, page) = call(address, "GET", &format!("{base}?node_id=a&page_size=1")).await;
     assert_eq!(code, 200);
@@ -1045,6 +1146,15 @@ async fn coordinator_autoscaling_http_queries_authoritative_node_ownership_witho
             .await
             .0,
         404
+    );
+    let stats: redis::InfoDict = redis::cmd("INFO")
+        .arg("COMMANDSTATS")
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    assert!(
+        stats.get::<String>("cmdstat_hgetall").is_none(),
+        "autoscaling sampling must use committed publication"
     );
     let (code, queue) = call(address, "GET", "/global-scheduler/scheduling_queue").await;
     assert_eq!(code, 200);
@@ -1138,11 +1248,55 @@ async fn coordinator_autoscaling_http_queries_authoritative_node_ownership_witho
         .0,
         404
     );
+    let mut reporting_node = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(
+            &rig.address,
+            Principal::Node(rig.target.report.node_id.clone()),
+        )
+        .await,
+    );
+    let mut report = rig.target.report.clone();
+    report.heartbeat_sequence += 1;
+    report.accepting_allocations = false;
+    report.admission_blockers = vec![
+        pb::NodeAdmissionBlocker::DiskPressure as i32,
+        pb::NodeAdmissionBlocker::MemoryPressure as i32,
+        pb::NodeAdmissionBlocker::DiskOvercommit as i32,
+    ];
+    reporting_node.register_node(report.clone()).await.unwrap();
+    let (code, page) = call(address, "GET", &format!("{base}?node_id=b")).await;
+    assert_eq!(code, 200);
+    assert_eq!(page["node"]["scheduling_paused"], false);
+    assert_eq!(page["node"]["accepting_allocations"], false);
+    assert_eq!(
+        page["node"]["admission_blockers"],
+        serde_json::json!(["disk_overcommit", "disk_pressure", "memory_pressure"])
+    );
+    assert_eq!(page["node"]["admission_session_id"], report.session_id);
+    assert!(page["node"]["admission_heartbeat_age_millis"].is_u64());
+    report.heartbeat_sequence += 1;
+    report.admission_blockers.clear();
+    reporting_node.register_node(report).await.unwrap();
+    let (code, page) = call(address, "GET", &format!("{base}?node_id=b")).await;
+    assert_eq!(code, 200);
+    assert_eq!(page["node"]["accepting_allocations"], false);
+    assert_eq!(
+        page["node"]["admission_blockers"],
+        serde_json::json!(["unknown"])
+    );
     rig._redis.crash();
-    let (code, error) = call(address, "GET", &format!("{base}?node_id=a")).await;
+    let (code, page) = call(address, "GET", &format!("{base}?node_id=a")).await;
+    assert_eq!(code, 200);
+    assert_eq!(page["count"], 2);
+    assert_eq!(page["node"]["scheduling_paused"], false);
+    let (code, error) = call(
+        address,
+        "POST",
+        "/global-scheduler/node/localschedulingstatus?node_id=a",
+    )
+    .await;
     assert_eq!(code, 503);
     assert_eq!(error["error"]["code"], "Unavailable");
-    assert!(error.get("count").is_none());
     task.abort();
 }
 
@@ -1286,14 +1440,18 @@ async fn definite_local_capacity_rejection_restores_same_state_on_another_node()
         .register_node(rig.source.report.clone())
         .await
         .unwrap();
-    let catalog = client
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "a".into(),
-            session_id: rig.source.report.session_id.clone(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let catalog = receive_inspection(
+        client
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "a".into(),
+                session_id: rig.source.report.session_id.clone(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap()
+    .into_inner();
     rig.source
         .manager
         .reconcile_retained(
@@ -1310,7 +1468,8 @@ async fn definite_local_capacity_rejection_restores_same_state_on_another_node()
                 .collect::<Result<Vec<_>>>()
                 .unwrap(),
             catalog
-                .retained_artifacts
+                .delta
+                .upsert
                 .into_iter()
                 .map(adx_core::CheckpointArtifact::try_from)
                 .collect::<Result<Vec<_>>>()
@@ -1460,11 +1619,16 @@ async fn ambiguous_resume_deadline_retains_owner_and_never_starts_another_node()
 #[tokio::test]
 #[ignore = "requires dedicated real Redis"]
 async fn sleeping_node_loss_only_restores_after_demand() {
-    let rig = Rig::new(Duration::from_secs(2)).await;
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
     rig.session
         .invalidate_node("a", &rig.source.report.session_id)
         .await
         .unwrap();
+    // Load the staged loss into the live catalog and only rejoin the survivor.
+    // Production invalidation updates both storage and the live Coordinator.
+    rig.restart_coordinator(false).await;
+    rig.target.report.heartbeat_sequence += 1;
+    register(&rig.address, &mut rig.target).await;
     assert_eq!(
         rig.session
             .get("sleep")
@@ -1551,8 +1715,122 @@ async fn redis_restart_preserves_pending_wake_and_restore_point() {
     .await
     .unwrap();
     assert_eq!(after, pending);
+    // Drive the production maintenance phase that repairs a reconnected store.
+    assert_eq!(rig.rpc.expire_nodes().await.unwrap(), 0);
     assert_eq!(rig.rpc.resume_pending().await.unwrap(), 1);
     assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
+}
+
+/// relay-01: a Coordinator restart must not destroy the Envs of a node that
+/// is alive but has not re-registered within the heartbeat grace. Ownership
+/// is retained while the node is unconfirmed; a late registration confirms
+/// it without a new identity.
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn restart_retains_unconfirmed_node_ownership_until_registration() {
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
+    let before = rig.session.get("sleep").await.unwrap();
+    // Restart without re-registering, with a registration grace far shorter
+    // than the node's report cadence: the false-invalidation window.
+    rig.restart_coordinator_with(
+        false,
+        Duration::from_millis(300),
+        3,
+        Duration::from_secs(600),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Past the grace the node is unconfirmed, not lost. The liveness probe
+    // finds the node process at its stored address; ownership survives.
+    assert_eq!(rig.rpc.expire_nodes().await.unwrap(), 0);
+    let retained = rig.session.get("sleep").await.unwrap();
+    assert!(!retained.invalidated);
+    assert_eq!(retained.assignment, before.assignment);
+    assert_eq!(retained.result, before.result);
+    // A registration that arrives past the grace confirms the node; the
+    // record is unchanged by the whole cycle.
+    rig.source.report.heartbeat_sequence += 1;
+    register(&rig.address, &mut rig.source).await;
+    let confirmed = rig.session.get("sleep").await.unwrap();
+    assert!(!confirmed.invalidated);
+    assert_eq!(confirmed.assignment, before.assignment);
+    assert_eq!(confirmed.result, before.result);
+}
+
+/// relay-01 negative: retention is bounded by evidence, not permanent. An
+/// unconfirmed node whose stored address stops answering is declared lost
+/// after the configured consecutive probe failures, while a live peer
+/// retained in the same pass stays untouched.
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn unconfirmed_node_declared_lost_after_failed_probes() {
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
+    // The node process is gone and will not register again; the peer stays
+    // alive so the per-node isolation of the verdict is visible.
+    rig.source.task.abort();
+    let _ = (&mut rig.source.task).await;
+    rig.restart_coordinator_with(
+        false,
+        Duration::from_millis(300),
+        2,
+        Duration::from_secs(600),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // First pass: one failed probe; retention holds.
+    assert_eq!(rig.rpc.expire_nodes().await.unwrap(), 0);
+    assert!(!rig.session.get("sleep").await.unwrap().invalidated);
+    // The second consecutive failure reaches the limit: the lost node's
+    // ownership is revoked while the answering peer is retained.
+    assert_eq!(rig.rpc.expire_nodes().await.unwrap(), 1);
+    assert!(rig.session.get("sleep").await.unwrap().invalidated);
+}
+
+/// relay-01 negative: a node that answers probes but never registers again
+/// cannot be retained forever — the hard cap revokes its ownership.
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn unconfirmed_retention_cap_expires_a_never_registering_node() {
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
+    rig.restart_coordinator_with(
+        false,
+        Duration::from_millis(200),
+        1000,
+        Duration::from_millis(1500),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Alive, answering, still inside the cap: retained.
+    assert_eq!(rig.rpc.expire_nodes().await.unwrap(), 0);
+    assert!(!rig.session.get("sleep").await.unwrap().invalidated);
+    // Past the cap the ownership is revoked even though the probes succeed.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rig.rpc.expire_nodes().await.unwrap(), 2);
+    assert!(rig.session.get("sleep").await.unwrap().invalidated);
+}
+
+/// relay-01 guard: the fix must not turn real failures off. A node that
+/// registered under this process and then went silent is expired by the
+/// pre-existing heartbeat rule, immediately, without a probe.
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn registered_node_silence_still_expires_without_probing() {
+    let mut rig = Rig::new(Duration::from_secs(2)).await;
+    rig.restart_coordinator_with(
+        true,
+        Duration::from_millis(300),
+        3,
+        Duration::from_secs(600),
+    )
+    .await;
+    rig.source.task.abort();
+    let _ = (&mut rig.source.task).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Refresh the peer so only the silent node is expired.
+    rig.target.report.heartbeat_sequence += 1;
+    register(&rig.address, &mut rig.target).await;
+    assert_eq!(rig.rpc.expire_nodes().await.unwrap(), 1);
+    assert!(rig.session.get("sleep").await.unwrap().invalidated);
 }
 
 #[tokio::test]
@@ -2124,6 +2402,8 @@ async fn delete_serializes_with_restore_and_fences_its_late_result() {
         failed_revision: None,
 
         node_session_id: String::new(),
+        coordinator_epoch: 0,
+        termination: None,
     }));
     assert!(futures_util::poll!(deleting.as_mut()).is_pending());
     gate.notify_one();
@@ -2191,9 +2471,10 @@ async fn deletion_and_expiry_retire_dormancy_when_the_source_is_lost() {
                 channel(&rig.address, Principal::ApiServer).await,
             );
             let result = client
-                .retire_dormant(pb::GetEnvironmentRequest {
+                .retire_dormant(pb::RetireDormantRequest {
                     environment_id: "sleep".into(),
                     caller: caller(),
+                    termination: None,
                 })
                 .await
                 .unwrap()
@@ -2210,6 +2491,313 @@ async fn deletion_and_expiry_retire_dormancy_when_the_source_is_lost() {
         assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 0);
         assert!(rig.resume(true).await.is_err());
     }
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn quota_termination_retire_keeps_the_failed_record_and_blocks_recovery() {
+    let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    // Make the retained checkpoint local so retirement must enqueue its
+    // deletion: a shared artifact is already covered by the registry, while a
+    // local one has no other owner after the references are cleared.
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut paused = stored.result.clone().unwrap();
+    paused.revision += 1;
+    let checkpoint = paused.checkpoint.as_mut().unwrap();
+    checkpoint.artifact.storage = "local".into();
+    checkpoint.artifact.scope.clear();
+    let local_artifact = checkpoint.artifact.clone();
+    rig.session.commit(paused).await.unwrap();
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    let result = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: Some(pb::Termination {
+                reason: pb::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
+                message: "workspace usage exceeds quota".into(),
+                quota: Some(pb::WorkspaceQuota {
+                    host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+                    quota_bytes: 1_099_511_627_776,
+                    usage_bytes: 1_154_483_189_186,
+                    sampled_at_unix_millis: 1_767_168_000_000,
+                }),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let record = result.record.unwrap();
+    assert_eq!(record.state, pb::EnvironmentState::Failed as i32);
+    let failure = record.failure.unwrap();
+    assert_eq!(
+        failure.reason,
+        pb::runtime_failure::Reason::WorkspaceQuotaExceeded as i32
+    );
+    assert_eq!(failure.quota.unwrap().quota_bytes, 1_099_511_627_776);
+    // Clearing the local checkpoint reference and enqueuing its deletion are
+    // one durable commit: the outbox must retain the retired artifact.
+    let cleanups = rig.session.checkpoint_cleanups().await.unwrap();
+    assert!(
+        cleanups
+            .iter()
+            .any(|cleanup| cleanup.artifacts.contains(&local_artifact)),
+        "local checkpoint missing from cleanup outbox: {cleanups:?}"
+    );
+    // The retained Failed record still answers reads and still blocks resume.
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(
+        stored.result.as_ref().unwrap().state,
+        adx_core::EnvironmentState::Failed
+    );
+    assert!(rig.resume(true).await.is_err());
+    // EnsureRunning answers as a structured terminal rejection.
+    let error = client
+        .ensure_running(pb::EnsureRunningRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            timeout_seconds: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(adx_protocol::quota_recovery_blocked(&error).is_some());
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn quota_terminated_record_is_releasable_by_plain_delete_after_node_loss() {
+    let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    let terminated = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: Some(pb::Termination {
+                reason: pb::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
+                message: "workspace usage exceeds quota".into(),
+                quota: Some(pb::WorkspaceQuota {
+                    host_path: "/mnt/sfs/workspaces/tenant-a/user-1".into(),
+                    quota_bytes: 1_099_511_627_776,
+                    usage_bytes: 1_154_483_189_186,
+                    sampled_at_unix_millis: 1_767_168_000_000,
+                }),
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        terminated.record.unwrap().state,
+        pb::EnvironmentState::Failed as i32
+    );
+    // The original node stays invalidated: a plain delete must still release
+    // the Failed record and its name without any node participation.
+    let released = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        released.record.unwrap().state,
+        pb::EnvironmentState::Deleted as i32
+    );
+    assert_eq!(
+        rig.session.get("sleep").await,
+        Err(adx_core::Error::NotFound)
+    );
+    // The name is free again: a same-name create must land on the surviving
+    // node. The denied host path is not on the denylist here, so admission
+    // itself is not what this case exercises; it proves the retained record no
+    // longer owns the identity.
+    let recreated = client
+        .create_environment(pb::CreateEnvironmentRequest {
+            request_id: String::new(),
+            spec: Some(spec().into()),
+            caller: caller(),
+            schedule_timeout_seconds: 3,
+            create_timeout_seconds: 10,
+            create_deadline_unix_millis: 0,
+            expected_assignment: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let record = recreated.record.unwrap();
+    assert_eq!(record.spec.as_ref().unwrap().id, "sleep");
+    assert_eq!(
+        record.assignment.as_ref().unwrap().node_id,
+        "b",
+        "the replacement must avoid the invalidated node"
+    );
+    assert_ne!(
+        record.state,
+        pb::EnvironmentState::Failed as i32,
+        "the replacement must not inherit the quota failure"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn rejecting_a_live_node_retirement_leaves_global_recovery_untouched() {
+    let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    // A settled quota failure whose node is still valid. The retirement is
+    // ineligible because nothing invalidated the node, and that refusal must
+    // not close the global gate: doing so clears node session authority and
+    // stalls unrelated control-plane work.
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut record = stored.result.clone().unwrap();
+    record.revision += 1;
+    record.state = adx_core::EnvironmentState::Failed;
+    record.resources_held = false;
+    record.checkpoint = None;
+    record.failure = Some(adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+        exit_code: None,
+        probe_failure: None,
+        quota: Some(adx_core::WorkspaceQuota {
+            host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+            quota_bytes: 1,
+            usage_bytes: 2,
+            sampled_at_unix_millis: 3,
+        }),
+        message: "workspace usage exceeds quota".into(),
+    });
+    rig.session.commit(record).await.unwrap();
+    assert!(
+        rig.rpc.environment_metrics().await.is_ok(),
+        "recovery must be healthy before the rejected retirement"
+    );
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    let error = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        rig.rpc.environment_metrics().await.is_ok(),
+        "an expected refusal must not close the global recovery gate"
+    );
+    // The refused record is untouched, so the record and its name still stand.
+    assert_eq!(
+        rig.session
+            .get("sleep")
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .state,
+        adx_core::EnvironmentState::Failed
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn ordinary_failure_is_not_retirable_without_its_node() {
+    let rig = Rig::with_ttl(Duration::from_secs(2), 3600).await;
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut record = stored.result.clone().unwrap();
+    record.revision += 1;
+    record.state = adx_core::EnvironmentState::Failed;
+    record.resources_held = false;
+    record.checkpoint = None;
+    record.failure = Some(adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::OomKilled,
+        exit_code: Some(137),
+        probe_failure: None,
+        quota: None,
+        message: "environment backend was OOM-killed".into(),
+    });
+    rig.session.commit(record).await.unwrap();
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    let mut client = pb::coordinator_service_client::CoordinatorServiceClient::new(
+        channel(&rig.address, Principal::ApiServer).await,
+    );
+    // Only a settled quota termination may bypass the node; an ordinary failure
+    // keeps requiring it so the restart policy stays authoritative.
+    let error = client
+        .retire_dormant(pb::RetireDormantRequest {
+            environment_id: "sleep".into(),
+            caller: caller(),
+            termination: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        rig.session
+            .get("sleep")
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .state,
+        adx_core::EnvironmentState::Failed
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn quota_failed_checkpoint_is_not_recovered_or_cleared() {
+    let rig = Rig::new(Duration::from_secs(2)).await;
+    let stored = rig.session.get("sleep").await.unwrap();
+    let mut record = stored.result.clone().unwrap();
+    record.revision += 1;
+    record.state = adx_core::EnvironmentState::Failed;
+    record.failure = Some(adx_core::RuntimeFailure {
+        reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+        exit_code: None,
+        probe_failure: None,
+        quota: Some(adx_core::WorkspaceQuota {
+            host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+            quota_bytes: 1,
+            usage_bytes: 2,
+            sampled_at_unix_millis: 3,
+        }),
+        message: "workspace usage exceeds quota".into(),
+    });
+    rig.session.commit(record).await.unwrap();
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+
+    assert_eq!(rig.rpc.recover_environments().await.unwrap(), 0);
+    let stored = rig.session.get("sleep").await.unwrap();
+    assert_eq!(stored.assignment.node_id, "a");
+    let record = stored.result.unwrap();
+    assert_eq!(record.state, adx_core::EnvironmentState::Failed);
+    assert_eq!(
+        record.failure.as_ref().map(|failure| failure.reason),
+        Some(adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded)
+    );
+    assert!(record.checkpoint.is_some());
 }
 
 #[tokio::test]
@@ -2234,15 +2822,15 @@ async fn background_resume_round_does_not_starve_later_intents() {
         rig.session.request_resume(&id, 1).await.unwrap();
     }
     rig.session.request_resume("sleep", 1).await.unwrap();
-    // Only the source rejoins. The staged intents on b remain blocked and
-    // must not prevent the next bounded round from reaching the live source.
+    // Only the source rejoins. The blocked intents must not prevent two bounded
+    // rounds from reaching it, regardless of the randomized catalog shard order.
     rig.restart_coordinator(false).await;
     rig.source.report.heartbeat_sequence += 1;
     rig.source.report.reconciling = true;
     register(&rig.address, &mut rig.source).await;
-    rig.rpc.resume_pending().await.unwrap();
-    assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 0);
-    rig.rpc.resume_pending().await.unwrap();
+    let completed =
+        rig.rpc.resume_pending().await.unwrap() + rig.rpc.resume_pending().await.unwrap();
+    assert_eq!(completed, 1);
     assert_eq!(rig.source.backend.restored.load(Ordering::SeqCst), 1);
     assert!(rig.session.get("sleep").await.unwrap().resume.is_none());
 }
@@ -2291,6 +2879,7 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
             dynamic_nodes: false,
             backend_id: backend,
             node_roots: BTreeMap::from([("a".into(), "/".into())]),
+            base_path: None,
             tenant_paths: BTreeMap::from([("tenant".into(), relative.clone())]),
         },
     )]);
@@ -2452,6 +3041,8 @@ async fn local_checkpoint_waits_for_volume_without_rejecting_its_owner_node() {
         caller: caller(),
         failed_revision: None,
         node_session_id: String::new(),
+        coordinator_epoch: 0,
+        termination: None,
     })
     .await
     .unwrap();

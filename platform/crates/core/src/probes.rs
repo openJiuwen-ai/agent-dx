@@ -148,6 +148,7 @@ impl From<ProbeFailure> for crate::RuntimeFailure {
             exit_code: failure.exit_code,
             message: failure.message.clone(),
             probe_failure: Some(failure),
+            quota: None,
         }
     }
 }

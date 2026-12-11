@@ -4,21 +4,46 @@ use adx_transport::rpc::RpcClient;
 type RpcFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
 
 mod artifacts;
+mod authoritative_recovery;
+#[cfg(test)]
+mod authoritative_recovery_tests;
 mod autoscaling;
+mod central_batch;
 mod checkpoint_cleanup;
 mod claims;
 mod cloning;
 mod collection;
+mod commit_apply;
+mod commit_preflight;
+mod create_dispatch;
+mod create_inspection;
+mod create_recovery;
+mod create_replay;
 mod environment_control;
+mod host_path_policy;
+#[cfg(test)]
+mod inspect_node_tests;
+mod inspection_sync;
+mod lifecycle;
+mod maintenance;
 mod metrics;
+mod node_directory;
 mod node_retirement;
+#[cfg(test)]
+mod observability_latency_tests;
+#[cfg(test)]
+mod observability_load_tests;
 mod observation;
 mod recovery;
 mod resume;
+mod scheduling;
 mod snapshot_preparation;
 mod snapshots;
+#[cfg(test)]
+mod stack_safety_tests;
 mod upgrade;
 mod volumes;
+mod worker_release;
 use crate::{
     storage::{ClaimOutcome, LocalClaim, NodeSession, Session, StoredEnvironment, StoredNode},
     Coordinator, Node, Placement,
@@ -26,7 +51,7 @@ use crate::{
 use adx_core::{EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Result};
 use adx_protocol::{
     auth::{tenant, Peers, Principal},
-    control as pb, status,
+    control as pb, not_accepted, status,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,14 +61,18 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
-use tonic::{transport::Endpoint, Request, Response, Status};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, OnceCell};
+use tonic::{
+    transport::{Channel, Endpoint},
+    Request, Response, Status,
+};
 
 impl TryFrom<&StoredEnvironment> for pb::EnvironmentRecord {
     type Error = Error;
 
     fn try_from(stored: &StoredEnvironment) -> Result<Self> {
         let mut record: Self = stored.effective_record().try_into()?;
+        record.creation_generation = stored.creation_generation;
         record.creation_request_id = stored
             .creation
             .as_ref()
@@ -53,6 +82,13 @@ impl TryFrom<&StoredEnvironment> for pb::EnvironmentRecord {
     }
 }
 
+/// relay-01: consecutive failed liveness probes before an unconfirmed
+/// recovered node is declared lost.
+const DEFAULT_UNCONFIRMED_PROBE_FAILURES: u32 = 3;
+/// relay-01: hard cap on retaining an unconfirmed recovered node's Env
+/// ownership, measured from process start.
+const DEFAULT_UNCONFIRMED_RETENTION: Duration = Duration::from_secs(600);
+
 struct LiveNode {
     expired: bool,
     session: String,
@@ -60,6 +96,203 @@ struct LiveNode {
     last_seen: tokio::time::Instant,
     inspected: bool,
     report: pb::RegisterNodeRequest,
+    create_channel: Arc<OnceCell<Channel>>,
+}
+
+impl LiveNode {
+    fn fresh_heartbeat_age(&self, timeout: Duration) -> Option<Duration> {
+        let age = self.last_seen.elapsed();
+        (!self.expired && age < timeout).then_some(age)
+    }
+
+    fn matches_registration(&self, node: &StoredNode) -> bool {
+        node.session.as_ref().is_some_and(|session| {
+            session.id == self.session
+                && session.sequence == self.sequence
+                && self.report.node_id == node.node.id
+                && self.report.session_id == self.session
+                && self.report.heartbeat_sequence == self.sequence
+        })
+    }
+
+    fn reports_accepting(&self) -> bool {
+        self.inspected && !self.report.reconciling && self.report.accepting_allocations
+    }
+
+    fn confirms_admission(&self, node: &StoredNode, timeout: Duration) -> bool {
+        node.session
+            .as_ref()
+            .is_some_and(|session| session.routable)
+            && self.matches_registration(node)
+            && self.fresh_heartbeat_age(timeout).is_some()
+            && self.reports_accepting()
+    }
+
+    fn channel_for_registration(&self, report: &pb::RegisterNodeRequest) -> Arc<OnceCell<Channel>> {
+        if !self.expired
+            && self.session == report.session_id
+            && self.report.node_address == report.node_address
+        {
+            Arc::clone(&self.create_channel)
+        } else {
+            Arc::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod create_channel_tests {
+    use super::*;
+
+    #[test]
+    fn heartbeats_retain_a_channel_only_for_the_same_live_session_and_address() {
+        let mut report = pb::RegisterNodeRequest {
+            session_id: "current".into(),
+            node_address: "127.0.0.1:17001".into(),
+            ..Default::default()
+        };
+        let mut live = LiveNode {
+            expired: false,
+            session: report.session_id.clone(),
+            sequence: 1,
+            last_seen: tokio::time::Instant::now(),
+            inspected: true,
+            report: report.clone(),
+            create_channel: Default::default(),
+        };
+        report.heartbeat_sequence = 2;
+        assert!(Arc::ptr_eq(
+            &live.create_channel,
+            &live.channel_for_registration(&report)
+        ));
+        report.node_address = "127.0.0.1:17002".into();
+        assert!(!Arc::ptr_eq(
+            &live.create_channel,
+            &live.channel_for_registration(&report)
+        ));
+        report.node_address.clone_from(&live.report.node_address);
+        report.session_id = "replacement".into();
+        assert!(!Arc::ptr_eq(
+            &live.create_channel,
+            &live.channel_for_registration(&report)
+        ));
+        report.session_id.clone_from(&live.session);
+        live.expired = true;
+        assert!(!Arc::ptr_eq(
+            &live.create_channel,
+            &live.channel_for_registration(&report)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod preflight_authority_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn observed_commit_authority_requires_the_matching_routable_stored_session() {
+        let redis = cancellation_test_redis::Redis::new().await;
+        let session = redis.store().await.begin(1).await.unwrap();
+        let rpc = CoordinatorRpc::new(
+            session,
+            Placement::Spread,
+            Peers::network(),
+            RpcClient::network(Principal::Coordinator),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let stored: StoredEnvironment = serde_json::from_value(serde_json::json!({
+            "spec": {"id": "environment", "tenant_id": "tenant", "image": "image",
+                "runtime_class": "runsc", "priority": 0,
+                "resources": {"cpu_millis": 100, "memory_bytes": 128, "disk_bytes": 0}},
+            "assignment": {"environment_id": "environment", "node_id": "node",
+                "shard_id": 0, "generation": 1, "devices": []},
+            "creation_generation": 1, "result": null
+        }))
+        .unwrap();
+        let mut record = stored.effective_record();
+        record.state = EnvironmentState::Running;
+        record.revision = 1;
+        let node: StoredNode = serde_json::from_value(serde_json::json!({
+            "node": {"id": "node", "capacity": record.spec.resources,
+                "available": true, "labels": {}, "devices": [], "runtime_classes": ["runsc"]},
+            "shard_id": 0, "address": "127.0.0.1:1", "proxy_address": "127.0.0.1:2",
+            "session": {"id": "session", "sequence": 1, "routable": true}
+        }))
+        .unwrap();
+        let lifecycle = Arc::clone(&rpc.0.lifecycle);
+        lifecycle
+            .environments
+            .insert(record.spec.id.clone(), stored);
+        let authorized = || lifecycle.prepare(&record, "session", Duration::from_secs(30));
+        let mut state = rpc.0.state.lock().await;
+        state.live.insert(
+            "node".into(),
+            LiveNode {
+                expired: false,
+                session: "session".into(),
+                sequence: 1,
+                last_seen: tokio::time::Instant::now(),
+                inspected: true,
+                report: Default::default(),
+                create_channel: Default::default(),
+            },
+        );
+        state.nodes.insert("node".into(), node);
+        state.observe_live("node");
+        assert!(authorized().is_some());
+        state
+            .nodes
+            .get_mut("node")
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .routable = false;
+        state.observe_live("node");
+        assert!(authorized().is_none());
+        let session = state
+            .nodes
+            .get_mut("node")
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap();
+        session.routable = true;
+        session.id = "replacement".into();
+        state.observe_live("node");
+        assert!(authorized().is_none());
+        state
+            .nodes
+            .get_mut("node")
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .id = "session".into();
+        state.observe_live("node");
+        assert!(authorized().is_some());
+        state.set_recovery(true);
+        state.set_recovery(false);
+        assert!(
+            authorized().is_none(),
+            "recovery must discard old authority"
+        );
+        state.observe_live("node");
+        assert!(authorized().is_some());
+    }
+}
+
+/// A restored node that has not registered with this process yet. Heartbeat
+/// timestamps cannot survive a Coordinator restart, so its silence measures
+/// nothing (relay-01): ownership is retained until the node registers, a
+/// liveness probe rules it lost, or the retention cap expires.
+#[derive(Clone, Copy)]
+struct RecoveryWatch {
+    since: tokio::time::Instant,
+    probe_failures: u32,
 }
 
 fn confirmed_create_failure(status: &Status) -> bool {
@@ -77,24 +310,26 @@ struct State {
     session: Session,
     scheduler: Coordinator,
     specs: BTreeMap<String, EnvironmentSpec>,
-    environments: BTreeMap<String, StoredEnvironment>,
+    lifecycle: Arc<lifecycle::Lifecycle>,
+    metrics: Arc<metrics::Published>,
     failed_environments: BTreeSet<String>,
     nodes: BTreeMap<String, StoredNode>,
     needs_recovery: bool,
+    recovery_generation: u64,
+    recovery_generation_exhausted: bool,
+    recovery_backoff: claims::RecoveryBackoff,
     placement: Placement,
-    recovery_cursor: Option<String>,
-    resume_cursor: Option<String>,
     collection_cursor: Option<String>,
+    volume_reference_cursor: u64,
     checkpoint_cleanup_cursor: Option<String>,
     live: BTreeMap<String, LiveNode>,
-    recovering: BTreeMap<String, tokio::time::Instant>,
+    recovering: BTreeMap<String, RecoveryWatch>,
     retired_sessions: BTreeSet<(String, String)>,
     scheduling_deadlines: BTreeMap<String, tokio::time::Instant>,
     // Local ownership CAS batches run outside the state lock. Cancellation must
     // wait until their result has been synchronized or authoritatively fenced.
-    claims_in_flight: BTreeMap<String, usize>,
-    create_requests: BTreeMap<String, BTreeSet<String>>,
-    local_reservation_deadlines: BTreeMap<String, (adx_core::Assignment, tokio::time::Instant)>,
+    claims_in_flight: BTreeMap<String, BTreeMap<String, usize>>,
+    claims_by_node: BTreeMap<String, usize>,
     volume_waiters: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -195,6 +430,62 @@ fn attach_retry_metadata(
 }
 
 impl State {
+    fn set_recovery(&mut self, required: bool) {
+        if required {
+            match self.recovery_generation.checked_add(1) {
+                Some(generation) => self.recovery_generation = generation,
+                None => self.recovery_generation_exhausted = true,
+            }
+        }
+        let required = required || self.recovery_generation_exhausted;
+        self.lifecycle.set_recovering(required);
+        self.needs_recovery = required;
+        self.lifecycle.publish_recovery_view(
+            self.session.epoch(),
+            self.recovery_generation,
+            !required,
+        );
+    }
+
+    /// Mirror only authority confirmed by both the live heartbeat and storage.
+    /// Callers hold State; this takes no async lock and never reacquires State.
+    fn observe_live(&self, id: &str) {
+        self.observe_metric_node(id);
+        if let Some(live) = self.live.get(id) {
+            if self
+                .nodes
+                .get(id)
+                .and_then(|node| node.session.as_ref())
+                .is_some_and(|session| session.routable && session.id == live.session)
+            {
+                self.lifecycle.observe(id, live);
+                return;
+            }
+        }
+        self.lifecycle.revoke(id);
+    }
+
+    /// Publish one changed node; metric reads never reacquire State.
+    fn observe_metric_node(&self, id: &str) {
+        if let Some(node) = self.nodes.get(id) {
+            self.metrics
+                .observe_node(id, node, self.live.get(id), self.recovering.get(id));
+        } else {
+            self.metrics.remove_node(id);
+        }
+    }
+
+    fn forget_committed_delete(&mut self, id: &str) -> lifecycle::RetiredDelete {
+        self.failed_environments.remove(id);
+        self.scheduling_deadlines.remove(id);
+        lifecycle::RetiredDelete {
+            _environment: self.lifecycle.environments.remove_retired(id),
+            _spec: self.specs.remove(id),
+            _deadline: self.lifecycle.deadlines.remove_retired(id),
+            _requests: self.lifecycle.requests.remove_retired(id),
+        }
+    }
+
     fn remember_environment(&mut self, stored: StoredEnvironment) {
         let id = stored.spec.id.clone();
         if stored
@@ -206,16 +497,21 @@ impl State {
         } else {
             self.failed_environments.remove(&id);
         }
-        self.environments.insert(id, stored);
+        self.lifecycle.environments.insert(id, stored);
     }
-    fn overdue(&self, id: &str, timeout: Duration) -> bool {
+    /// A node that registered during this process's life and then went
+    /// silent: its silence is evidence, exactly as before relay-01.
+    fn heartbeat_expired(&self, id: &str, timeout: Duration) -> bool {
         self.live
             .get(id)
             .is_some_and(|live| !live.expired && live.last_seen.elapsed() >= timeout)
-            || self
-                .recovering
-                .get(id)
-                .is_some_and(|since| since.elapsed() >= timeout)
+    }
+    /// A restored node whose registration grace has passed. It is
+    /// unconfirmed, not lost: its stored heartbeat predates this process.
+    fn unconfirmed(&self, id: &str, grace: Duration) -> bool {
+        self.recovering
+            .get(id)
+            .is_some_and(|watch| watch.since.elapsed() >= grace)
     }
     fn healthy(&self) -> Result<()> {
         if self.needs_recovery {
@@ -230,12 +526,15 @@ impl State {
         self.invalidate_node_with_departure(id, false).await
     }
     async fn invalidate_node_with_departure(&mut self, id: &str, departed: bool) -> Result<()> {
+        // Fence independent preflights before changing local or durable owners.
+        self.lifecycle.revoke(id);
         let mut node = self.nodes.get(id).ok_or(Error::Conflict)?.clone();
         let session_id = node.session.as_ref().ok_or(Error::Conflict)?.id.clone();
         node.node.available = false;
         node.session.as_mut().ok_or(Error::Conflict)?.routable = false;
         self.scheduler.register(node.node.clone())?;
         self.nodes.insert(id.to_owned(), node);
+        self.observe_metric_node(id);
         let saved = match self
             .session
             .invalidate_node_with_departure(id, &session_id, departed)
@@ -243,11 +542,12 @@ impl State {
         {
             Ok(saved) => saved,
             Err(error) => {
-                self.needs_recovery = true;
+                self.set_recovery(true);
                 return Err(error);
             }
         };
         self.nodes.insert(id.to_owned(), saved.nodes[id].clone());
+        self.observe_metric_node(id);
         self.scheduler.generation = self.scheduler.generation.max(saved.generation);
         for (environment_id, stored) in saved.environments {
             if stored.assignment.node_id == id && stored.invalidated {
@@ -258,7 +558,7 @@ impl State {
                     .contains_key(&environment_id)
                 {
                     if let Err(error) = self.scheduler.release(&stored.assignment) {
-                        self.needs_recovery = true;
+                        self.set_recovery(true);
                         return Err(error);
                     }
                 }
@@ -272,199 +572,86 @@ impl State {
             live.inspected = false;
             live.expired = true;
         }
+        self.observe_metric_node(id);
         Ok(())
     }
-    async fn drive(&mut self) -> Result<bool> {
-        self.healthy()?;
-        let Some(shard) = self.scheduler.take_ready_shard() else {
-            return Ok(false);
-        };
-        // A round may serve multiple requests; it has no single request parent.
-        let round = self.scheduler.schedule_round(shard)?;
-        // A Snapshot may have moved to another shard without an assignment.
-        // Keep driving ready work instead of waiting for an unrelated event.
-        let progress =
-            round.yielded || !round.assignments.is_empty() || !self.scheduler.ready.is_empty();
-        for assignment in round.assignments {
-            let spec = self
-                .specs
-                .get(&assignment.environment_id)
-                .ok_or(Error::Conflict)?
-                .clone();
-            let recovery_now = recovery::now()?;
-            let recovery = self
-                .environments
-                .get(&spec.id)
-                .filter(|i| i.invalidated || i.resume_point(recovery_now).is_some())
-                .cloned();
-            let current = self.environments.get(&spec.id).cloned();
-            let upgrade = if current.as_ref().is_some_and(|stored| {
-                !stored.invalidated
-                    && stored.resume.is_none()
-                    && stored
-                        .result
-                        .as_ref()
-                        .is_some_and(|record| record.state == EnvironmentState::Paused)
-            }) {
-                self.session.upgrade_task().await?
-            } else {
-                None
-            };
-            let migration = current.as_ref().and_then(|old| {
-                upgrade
-                    .as_ref()?
-                    .migration_operation(&old.assignment, &assignment)
-            });
-            let saved = if let Some(operation) = migration {
-                self.session
-                    .reserve_migration(
-                        &current.as_ref().ok_or(Error::Conflict)?.assignment,
-                        assignment.clone(),
-                        recovery_now,
-                        operation.was_running,
-                        &operation.source_session_id,
-                        &operation.target_session_id,
-                    )
-                    .await
-            } else if let Some(old) = recovery {
-                self.session
-                    .reserve_recovery(&old.assignment, assignment.clone(), recovery::now()?)
-                    .await
-            } else if current.is_some_and(|stored| stored.result.is_some()) {
-                // A stale or aborted recovery queue must never recreate an
-                // already-published Environment as a fresh execution.
-                Err(Error::Conflict)
-            } else if crate::storage::has_volumes(&spec) {
-                self.session
-                    .reserve_with_request(
-                        spec.clone(),
-                        assignment.clone(),
-                        self.create_requests
-                            .get(&spec.id)
-                            .and_then(|ids| ids.first())
-                            .map_or("", String::as_str),
-                    )
-                    .await
-            } else {
-                Ok(StoredEnvironment {
-                    creation_generation: assignment.generation,
-                    creation: Some(crate::storage::CreationSummary::new(
-                        self.create_requests
-                            .get(&spec.id)
-                            .and_then(|ids| ids.first())
-                            .map_or("", String::as_str),
-                    )?),
-                    last_interruption: None,
-                    volume_execution: None,
-                    resume: None,
-                    failed_since_unix_seconds: None,
-                    recovery: None,
-                    invalidated: false,
-                    spec: spec.clone(),
-                    assignment: assignment.clone(),
-                    result: None,
-                })
-            };
-            match saved {
-                Ok(record) => {
-                    if record.recovery.is_some() {
-                        if let Err(error) = self.scheduler.finish_recovery_placement(
-                            &record.spec,
-                            &record.assignment,
-                            record.resources_held(),
-                        ) {
-                            // Redis already owns the new assignment. Rebuild
-                            // before accepting claims or scheduling more work.
-                            self.needs_recovery = true;
-                            return Err(error);
-                        }
-                    }
-                    if let Some(source) = record
-                        .recovery
-                        .as_ref()
-                        .filter(|recovery| {
-                            migration.is_none()
-                                && recovery.source.node_id != record.assignment.node_id
-                        })
-                        .and_then(|recovery| self.live.get_mut(&recovery.source.node_id))
-                    {
-                        // Keep the former-owner fence for ordinary recovery.
-                        // Planned transfer already fenced and stopped its source.
-                        source.inspected = false;
-                    }
-                    self.remember_environment(record);
-                }
-                Err(Error::VolumeBusy(uid)) => {
-                    let queued = self
-                        .scheduler
-                        .requests
-                        .get(&spec.id)
-                        .ok_or(Error::Conflict)?
-                        .1
-                        .clone();
-                    let mut placement = self
-                        .scheduler
-                        .volume_placement
-                        .get(&spec.id)
-                        .ok_or(Error::Conflict)?
-                        .clone();
-                    self.scheduler.release(&assignment)?;
-                    self.scheduler.submit(queued)?;
-                    placement.waiting_for = Some(uid.clone());
-                    self.scheduler.set_volume_placement(&spec.id, placement);
-                    self.volume_waiters
-                        .entry(uid)
-                        .or_default()
-                        .insert(spec.id.clone());
-                }
-                Err(Error::Conflict)
-                    if self
-                        .environments
-                        .get(&assignment.environment_id)
-                        .is_some_and(|i| i.invalidated) =>
-                {
-                    self.scheduler.release(&assignment)?;
-                    let fresh = self.session.get(&assignment.environment_id).await?;
-                    self.environments
-                        .insert(assignment.environment_id.clone(), fresh);
-                }
-                Err(Error::Conflict) => {
-                    // Rebuild the whole precomputed round after a competing owner
-                    // or generation wins. Only uncommitted work is requeued.
-                    self.needs_recovery = true;
-                    self.recover_authoritative_state().await?;
-                    return Ok(true);
-                }
-                Err(error) => {
-                    self.needs_recovery = true;
-                    return Err(error);
-                }
-            }
+}
+#[derive(Default)]
+struct CreateLocks {
+    entries: BTreeMap<String, std::sync::Weak<Mutex<()>>>,
+    new_entries: usize,
+}
+
+impl CreateLocks {
+    const CLEANUP_INTERVAL: usize = 256;
+
+    fn get(&mut self, key: String) -> Arc<Mutex<()>> {
+        if let Some(lock) = self.entries.get(&key).and_then(std::sync::Weak::upgrade) {
+            return lock;
         }
-        if let Some(error) = round.error {
-            return Err(error);
+        if self.new_entries == Self::CLEANUP_INTERVAL {
+            self.entries.retain(|_, lock| lock.strong_count() > 0);
+            self.new_entries = 0;
         }
-        Ok(progress)
+        let lock = Arc::new(Mutex::new(()));
+        self.entries.insert(key, Arc::downgrade(&lock));
+        self.new_entries += 1;
+        lock
     }
 }
+
+#[cfg(test)]
+#[test]
+fn create_lock_cleanup_preserves_live_identity() {
+    let mut locks = CreateLocks::default();
+    let live = locks.get("live".into());
+    for index in 0..CreateLocks::CLEANUP_INTERVAL {
+        locks.get(format!("expired:{index}"));
+    }
+    assert!(Arc::ptr_eq(&live, &locks.get("live".into())));
+    assert!(!locks.entries.contains_key("expired:0"));
+    assert_eq!(locks.entries.len(), 2);
+}
+
 struct Inner {
     business: Arc<std::sync::RwLock<Option<observation::BusinessSnapshot>>>,
     business_fenced: Arc<std::sync::atomic::AtomicBool>,
     volume_domains: std::sync::RwLock<BTreeMap<String, adx_core::volumes::StorageDomain>>,
     upgrade_lock: Mutex<()>,
+    recovery_lock: Arc<Mutex<()>>,
+    #[cfg(test)]
+    recovery_build_pause: StdMutex<Option<Arc<authoritative_recovery_tests::BuildPause>>>,
     created: std::sync::atomic::AtomicU64,
     reclaimers: std::sync::RwLock<adx_checkpoint_storage::reclaim::Reclaimers>,
     resume_admission: Arc<tokio::sync::Semaphore>,
     resume_locks: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
     state: Mutex<State>,
-    create_locks: std::sync::Mutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
+    lifecycle: Arc<lifecycle::Lifecycle>,
+    metrics: Arc<metrics::Published>,
+    maintenance_cursors: maintenance::Cursors,
+    create_locks: std::sync::Mutex<CreateLocks>,
+    create_inspections: create_inspection::Inspections,
+    inspection_sync: inspection_sync::SyncCache,
     claim_sender: mpsc::Sender<PendingClaim>,
+    central_admissions: mpsc::Sender<central_batch::Pending>,
+    commit_preflights: mpsc::Sender<commit_preflight::Pending>,
+    commit_applies: mpsc::Sender<commit_apply::Pending>,
+    worker_releases: worker_release::Releases,
+    /// Host path admission policy. It keeps its own lock and revision instead of
+    /// living in `state`: the set is published independently of scheduler
+    /// recovery, so a Coordinator that is still reconciling can answer it.
+    host_path_policy: Arc<crate::host_path_policy::HostPathPolicy>,
     changed: Notify,
+    node_directory: watch::Sender<Option<node_directory::Published>>,
     closing: watch::Sender<bool>,
+    draining: watch::Sender<bool>,
     peers: Peers,
     node_tls: RpcClient,
+    session: Session,
     timeout: Duration,
     heartbeat_timeout: Duration,
+    unconfirmed_probe_failures: u32,
+    unconfirmed_retention: Duration,
 }
 
 async fn current_registration_control(
@@ -578,23 +765,63 @@ fn create_deadline(
 
 #[derive(Clone)]
 pub struct CoordinatorRpc(Arc<Inner>);
+/// Scalar ownership counts, not heap byte estimates. State maps are sampled
+/// under State; lifecycle catalogs use fixed-shard nonblocking observations and
+/// may change independently. None means a catalog lock was unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoordinatorMemorySnapshot {
+    /// Environment records retained by the lifecycle catalog.
+    pub lifecycle_environments: Option<usize>,
+    /// Environment keys with pending create request-ID sets, not request-ID count.
+    pub lifecycle_requests: Option<usize>,
+    /// Environment keys with local reservation deadlines.
+    pub lifecycle_deadlines: Option<usize>,
+    /// Specs retained for scheduling or current durable ownership.
+    pub specs: usize,
+    /// Environment IDs eligible for terminal-failure collection scans.
+    pub failed_environments: usize,
+    /// Environment keys with central scheduling deadlines.
+    pub scheduling_deadlines: usize,
+    /// LiveNode entries, including expired entries awaiting retirement.
+    pub live_nodes: usize,
+    /// Node records retained by State, including offline registrations.
+    pub nodes: usize,
+}
 impl CoordinatorRpc {
+    /// Observe scalar map lengths without record traversal, payload clones or IO.
+    /// Awaiting State can be cancelled by the caller's observation budget.
+    pub async fn memory_snapshot(&self) -> CoordinatorMemorySnapshot {
+        let state = self.0.state.lock().await;
+        CoordinatorMemorySnapshot {
+            lifecycle_environments: state.lifecycle.environments.try_len(),
+            lifecycle_requests: state.lifecycle.requests.try_len(),
+            lifecycle_deadlines: state.lifecycle.deadlines.try_len(),
+            specs: state.specs.len(),
+            failed_environments: state.failed_environments.len(),
+            scheduling_deadlines: state.scheduling_deadlines.len(),
+            live_nodes: state.live.len(),
+            nodes: state.nodes.len(),
+        }
+    }
+
     /// Session must be acquired once by process startup. Restored nodes start
     /// unavailable and must register again before receiving new assignments.
     pub async fn new(
         session: Session,
         placement: Placement,
         peers: Peers,
-        node_tls: impl Into<RpcClient>,
+        node_tls: RpcClient,
         timeout: Duration,
     ) -> Result<Self> {
-        Self::with_heartbeat_timeout(
+        Self::with_node_recovery_limits(
             session,
             placement,
             peers,
             node_tls,
             timeout,
             Duration::from_secs(30),
+            DEFAULT_UNCONFIRMED_PROBE_FAILURES,
+            DEFAULT_UNCONFIRMED_RETENTION,
         )
         .await
     }
@@ -602,21 +829,51 @@ impl CoordinatorRpc {
         session: Session,
         placement: Placement,
         peers: Peers,
-        node_tls: impl Into<RpcClient>,
+        node_tls: RpcClient,
         timeout: Duration,
         heartbeat_timeout: Duration,
+    ) -> Result<Self> {
+        Self::with_node_recovery_limits(
+            session,
+            placement,
+            peers,
+            node_tls,
+            timeout,
+            heartbeat_timeout,
+            DEFAULT_UNCONFIRMED_PROBE_FAILURES,
+            DEFAULT_UNCONFIRMED_RETENTION,
+        )
+        .await
+    }
+    /// `unconfirmed_probe_failures` consecutive failed liveness probes
+    /// declare a recovered node that never re-registered lost;
+    /// `unconfirmed_retention` is the hard cap on retaining its ownership,
+    /// measured from process start. Both bound the relay-01 retention state.
+    #[allow(clippy::too_many_arguments)] // Keep explicit runtime dependencies and recovery limits at construction.
+    pub async fn with_node_recovery_limits(
+        session: Session,
+        placement: Placement,
+        peers: Peers,
+        node_tls: RpcClient,
+        timeout: Duration,
+        heartbeat_timeout: Duration,
+        unconfirmed_probe_failures: u32,
+        unconfirmed_retention: Duration,
     ) -> Result<Self> {
         Box::pin(Self::with_heartbeat_timeout_inner(
             session,
             placement,
             peers,
-            node_tls.into(),
+            node_tls,
             timeout,
             heartbeat_timeout,
+            unconfirmed_probe_failures,
+            unconfirmed_retention,
         ))
         .await
     }
 
+    #[allow(clippy::too_many_arguments)] // Shared constructor receives the same runtime and recovery settings.
     async fn with_heartbeat_timeout_inner(
         session: Session,
         placement: Placement,
@@ -624,11 +881,19 @@ impl CoordinatorRpc {
         node_tls: RpcClient,
         timeout: Duration,
         heartbeat_timeout: Duration,
+        unconfirmed_probe_failures: u32,
+        unconfirmed_retention: Duration,
     ) -> Result<Self> {
         if timeout.is_zero() || heartbeat_timeout.is_zero() {
             return Err(Error::Invalid("RPC timeout must be positive".into()));
         }
-        let mut saved = session.snapshot().await?;
+        if unconfirmed_probe_failures == 0 || unconfirmed_retention <= heartbeat_timeout {
+            return Err(Error::Invalid(
+                "unconfirmed node retention requires positive probe failures and a cap beyond the heartbeat timeout"
+                    .into(),
+            ));
+        }
+        let saved = session.snapshot().await?;
         session.refresh_inspection_inventory().await?;
         // The pending queues are intentionally memory-only. Release their old
         // source pins after a new Coordinator epoch has fenced all previous writers.
@@ -641,29 +906,17 @@ impl CoordinatorRpc {
                 }
             }
         }
-        // Persist unreachability before exposing a recovered routing snapshot.
-        for node in saved.nodes.values_mut() {
-            node.node.available = false;
-            node.session
-                .get_or_insert(NodeSession {
-                    id: String::new(),
-                    sequence: 0,
-                    routable: false,
-                })
-                .routable = false;
-            if node.retirement.as_ref().is_some_and(|r| r.unregistered) {
-                continue;
-            }
-            *node = session
-                .register_session_with_scopes(
-                    node.node.clone(),
-                    node.address.clone(),
-                    node.proxy_address.clone(),
-                    node.session.clone(),
-                    node.checkpoint_scopes.clone(),
-                )
-                .await?;
-        }
+        // Handover preserves valid routes: stored node sessions keep their
+        // identity, sequence, and routability, so `Snapshot::routes()` stays
+        // non-empty and Ingress keeps forwarding through the primary change.
+        // A node that did not restart continues under its stored session
+        // (see `register_node`); a node that actually restarts registers a
+        // new session id and reconciles as before. Monotonic heartbeat
+        // timestamps cannot survive a process restart, so every recovered
+        // node gets one bounded registration grace instead — and a node that
+        // stays silent past it becomes unconfirmed, not lost: ownership is
+        // retained until it registers, a liveness probe rules it lost, or
+        // the retention cap expires (see `expire_nodes`).
         let mut scheduler = Coordinator::restore(&saved, placement)?;
         scheduler.use_generation_source(session.clone());
         let specs = saved
@@ -671,15 +924,34 @@ impl CoordinatorRpc {
             .iter()
             .map(|(id, i)| (id.clone(), i.spec.clone()))
             .collect();
-        // Monotonic heartbeat timestamps cannot survive a process restart. Give
-        // recovered nodes one bounded registration grace, with routes kept closed.
         let now = tokio::time::Instant::now();
-        let recovering = saved.nodes.keys().map(|id| (id.clone(), now)).collect();
+        let recovering: BTreeMap<String, RecoveryWatch> = saved
+            .nodes
+            .iter()
+            // An unregistered node is administratively departed, not
+            // unconfirmed: it must not consume probe cycles (or risk
+            // revocation) in `recovering`; its retirement record governs.
+            .filter(|(_, node)| {
+                !node
+                    .retirement
+                    .as_ref()
+                    .is_some_and(|retirement| retirement.unregistered)
+            })
+            .map(|(id, _)| {
+                (
+                    id.clone(),
+                    RecoveryWatch {
+                        since: now,
+                        probe_failures: 0,
+                    },
+                )
+            })
+            .collect();
         let (claim_sender, claim_requests) = mpsc::channel(CLAIM_BATCH_CAPACITY);
         tokio::spawn(run_claim_batches(session.clone(), claim_requests));
         let volume_changes = session.committed_changes();
         let monitoring = session.clone();
-        let business = match monitoring.business_counters().await {
+        let business = match monitoring.reconcile_business_counters().await {
             Ok(counters) => Some(observation::BusinessSnapshot {
                 counters,
                 refreshed: std::time::Instant::now(),
@@ -691,15 +963,39 @@ impl CoordinatorRpc {
             }
         };
         let departed_sessions = session.departed_node_sessions().await?;
+        let (central_admissions, central_queue) = mpsc::channel(central_batch::INPUT_CAPACITY);
+        let (commit_preflights, preflight_queue) = mpsc::channel(commit_preflight::QUEUE_CAPACITY);
+        let (commit_applies, apply_queue) = mpsc::channel(commit_apply::QUEUE_CAPACITY);
+        let (worker_releases, release_lanes) = worker_release::Releases::new();
+        let published_metrics = Arc::new(metrics::Published::new(&scheduler));
+        for (id, node) in &saved.nodes {
+            published_metrics.observe_node(id, node, None, recovering.get(id));
+        }
+        let lifecycle = Arc::new(lifecycle::Lifecycle::default());
+        // The policy set is not persisted: the monitor replays every denial it
+        // still observes, so a restart starts empty under a new epoch instead of
+        // reconciling a second copy of the truth.
+        let host_path_policy = Arc::new(crate::host_path_policy::HostPathPolicy::new(
+            session.epoch(),
+        ));
         let service = Self(Arc::new(Inner {
             business: Arc::new(std::sync::RwLock::new(business)),
             business_fenced: Default::default(),
             upgrade_lock: Mutex::new(()),
+            recovery_lock: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            recovery_build_pause: Default::default(),
             created: Default::default(),
             create_locks: Default::default(),
+            create_inspections: create_inspection::Inspections::start(session.clone()),
+            inspection_sync: Default::default(),
             reclaimers: Default::default(),
             resume_admission: Arc::new(tokio::sync::Semaphore::new(1024)),
             resume_locks: std::sync::Mutex::new(BTreeMap::new()),
+            session: session.clone(),
+            lifecycle: Arc::clone(&lifecycle),
+            metrics: Arc::clone(&published_metrics),
+            maintenance_cursors: Default::default(),
             state: Mutex::new(State {
                 session,
                 scheduler,
@@ -714,34 +1010,121 @@ impl CoordinatorRpc {
                     })
                     .map(|(id, _)| id.clone())
                     .collect(),
-                environments: saved.environments,
+                lifecycle: {
+                    lifecycle.environments.replace(saved.environments);
+                    lifecycle
+                },
                 nodes: saved.nodes,
+                metrics: published_metrics,
                 needs_recovery: false,
+                recovery_generation: 0,
+                recovery_generation_exhausted: false,
+                recovery_backoff: Default::default(),
                 placement,
-                recovery_cursor: None,
-                resume_cursor: None,
                 collection_cursor: None,
+                volume_reference_cursor: 0,
                 checkpoint_cleanup_cursor: None,
                 live: BTreeMap::new(),
                 recovering,
                 retired_sessions: departed_sessions,
                 scheduling_deadlines: BTreeMap::new(),
                 claims_in_flight: BTreeMap::new(),
-                create_requests: BTreeMap::new(),
-                local_reservation_deadlines: BTreeMap::new(),
+                claims_by_node: BTreeMap::new(),
                 volume_waiters: BTreeMap::new(),
             }),
             volume_domains: Default::default(),
             claim_sender,
+            worker_releases,
+            central_admissions,
+            commit_preflights,
+            commit_applies,
+            host_path_policy,
             changed: Notify::new(),
+            node_directory: watch::channel(None).0,
             closing: watch::channel(false).0,
+            draining: watch::channel(false).0,
             peers,
             node_tls,
             timeout,
             heartbeat_timeout,
+            unconfirmed_probe_failures,
+            unconfirmed_retention,
         }));
+        service
+            .0
+            .lifecycle
+            .publish_recovery_view(service.0.session.epoch(), 0, true);
+        node_directory::start(Arc::downgrade(&service.0));
+        release_lanes.start(Arc::downgrade(&service.0));
+        tokio::spawn(commit_apply::run(Arc::downgrade(&service.0), apply_queue));
+        tokio::spawn(central_batch::run(
+            Arc::downgrade(&service.0),
+            central_queue,
+        ));
+        tokio::spawn(commit_preflight::run(
+            Arc::downgrade(&service.0),
+            preflight_queue,
+        ));
         let weak = Arc::downgrade(&service.0.business);
         let fenced = service.0.business_fenced.clone();
+        let retirement_owner = Arc::downgrade(&service.0);
+        let retirement = monitoring.clone();
+        tokio::spawn(async move {
+            let mut cursor = 0;
+            let mut found = false;
+            while retirement_owner.strong_count() != 0 {
+                match retirement.compact_pending_retirement(cursor).await {
+                    Ok((next, entries)) => {
+                        cursor = next;
+                        found |= entries != 0;
+                        if cursor == 0 {
+                            let delay = if found {
+                                Duration::from_millis(25)
+                            } else {
+                                Duration::from_secs(1)
+                            };
+                            found = false;
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    Err(Error::Conflict) => break,
+                    Err(error) => {
+                        adx_observability::warn!(%error, "pending retirement compaction deferred");
+                        cursor = 0;
+                        found = false;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        });
+        // Reconciliation can span many bounded pages while writes continue.
+        // Keep it independent of the one-second scalar-cache reader, and let
+        // only that reader publish snapshots so an older audit result cannot
+        // overwrite a newer read.
+        let audit_owner = weak.clone();
+        let audit = monitoring.clone();
+        tokio::spawn(async move {
+            let mut reconciled = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if audit_owner.strong_count() == 0 {
+                    break;
+                }
+                if reconciled.elapsed() < Duration::from_secs(300) {
+                    continue;
+                }
+                reconciled = std::time::Instant::now();
+                match audit.reconcile_business_counters().await {
+                    Ok(_) => (),
+                    Err(Error::Conflict) => break,
+                    Err(error) => {
+                        adx_observability::warn!(%error, "business summary reconciliation deferred")
+                    }
+                }
+            }
+        });
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -772,6 +1155,33 @@ impl CoordinatorRpc {
     pub fn close_subscriptions(&self) {
         self.0.closing.send_replace(true);
     }
+    /// Stop admitting new mutating work (handover drain): in-flight
+    /// operations keep running and the lease keeps being renewed while they
+    /// finish, so the process stays primary — and its storage writes stay
+    /// authoritative — until it releases the lease.
+    pub fn begin_drain(&self) {
+        self.0.draining.send_replace(true);
+    }
+    /// Handover admission gate: while draining, new mutating operations are
+    /// rejected as a structured "not accepted" (guaranteed not enqueued, so
+    /// the same request may be retried against the next primary). Read
+    /// paths, already-admitted in-flight work, and the node-side callbacks
+    /// that finish that work (execution commit, volume initialization)
+    /// stay served — those tails are continuations, not new operations.
+    /// Subscribe to the same flag with `draining_receiver` (Auth RPC).
+    pub fn draining_receiver(&self) -> watch::Receiver<bool> {
+        self.0.draining.subscribe()
+    }
+    #[allow(clippy::result_large_err)] // Preserve tonic Status at the RPC admission boundary.
+    fn admission(&self) -> std::result::Result<(), Status> {
+        if *self.0.draining.borrow() {
+            Err(not_accepted(
+                "Coordinator handover in progress; operation not accepted",
+            ))
+        } else {
+            Ok(())
+        }
+    }
 
     pub fn with_reclaimers(self, reclaimers: adx_checkpoint_storage::reclaim::Reclaimers) -> Self {
         *self
@@ -781,25 +1191,118 @@ impl CoordinatorRpc {
             .expect("reclaimer registry lock poisoned") = reclaimers;
         self
     }
-    /// Invalidate expired executions and their routes before admitting a returning node.
+    /// Invalidate expired executions and their routes before admitting a
+    /// returning node. Driven by the binary's single maintenance loop. A
+    /// node registered under this process that goes silent expires exactly
+    /// as before, while a recovered node that has not re-registered is
+    /// unconfirmed, not lost (relay-01): its ownership is retained until it
+    /// registers, a liveness probe rules it lost, or the retention cap
+    /// expires. A restored record without a stored session (pre-session
+    /// legacy data; every current registration persists one) sits outside
+    /// the unconfirmed cycle on purpose: `invalidate_node` fences by
+    /// session id and would reject it with Conflict, failing this whole
+    /// tick instead of revoking anything — and restore already marks it
+    /// unavailable, so nothing routes there while it waits. A legacy node
+    /// that returns registers fresh and leaves `recovering` on its own.
     pub async fn expire_nodes(&self) -> Result<usize> {
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
-        state.healthy()?;
-        let ids: Vec<_> = state
-            .nodes
-            .keys()
-            .filter(|id| state.overdue(id, self.0.heartbeat_timeout))
-            .cloned()
-            .collect();
-        for id in &ids {
-            let result = state.invalidate_node(id).await;
+        let mut invalidated = 0;
+        let unconfirmed: Vec<_> = {
+            let mut state = self.0.recovered_state().await?;
+            state.healthy()?;
+            let expired: Vec<_> = state
+                .nodes
+                .keys()
+                .filter(|id| state.heartbeat_expired(id, self.0.heartbeat_timeout))
+                .cloned()
+                .collect();
+            for id in &expired {
+                let result = state.invalidate_node(id).await;
+                self.0.changed.notify_waiters();
+                result?;
+            }
+            invalidated += expired.len();
+            state
+                .nodes
+                .iter()
+                .filter(|(id, node)| {
+                    node.session.is_some() && state.unconfirmed(id, self.0.heartbeat_timeout)
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        for id in unconfirmed {
+            let alive = self.probe_unconfirmed_node(&id).await;
+            let lost = {
+                // The node may have registered while the probe was in
+                // flight; retention then ended on its own.
+                let mut state = self.0.state.lock().await;
+                let Some(watch) = state.recovering.get_mut(&id) else {
+                    continue;
+                };
+                if alive {
+                    watch.probe_failures = 0;
+                } else {
+                    watch.probe_failures += 1;
+                }
+                (!alive && watch.probe_failures >= self.0.unconfirmed_probe_failures)
+                    || watch.since.elapsed() >= self.0.unconfirmed_retention
+            };
+            if !lost {
+                adx_observability::info!(
+                    "unconfirmed node {id} retained (probe alive={alive}); waiting for registration"
+                );
+                continue;
+            }
+            adx_observability::warn!(
+                "unconfirmed node {id} declared lost (probe alive={alive}); revoking ownership"
+            );
+            let mut state = self.0.state.lock().await;
+            // Re-check under the same lock: a registration that arrived
+            // after the probe must not be invalidated as lost, and a state
+            // that needs recovery must not be invalidated against.
+            state.healthy()?;
+            if !state.recovering.contains_key(&id) {
+                continue;
+            }
+            let result = state.invalidate_node(&id).await;
             self.0.changed.notify_waiters();
             result?;
+            invalidated += 1;
         }
-        drop(state);
         self.expire_local_reservations().await?;
-        Ok(ids.len())
+        Ok(invalidated)
+    }
+
+    /// Liveness probe for an unconfirmed recovered node: the process at its
+    /// stored address must answer and identify as the same node. A restarted
+    /// node answers with a new session id; that is still the node, and its
+    /// registration reconciles the facts.
+    async fn probe_unconfirmed_node(&self, id: &str) -> bool {
+        let address = {
+            let state = self.0.state.lock().await;
+            match state.nodes.get(id) {
+                Some(node) if !node.address.is_empty() => node.address.clone(),
+                _ => return false,
+            }
+        };
+        let Ok(endpoint) = self.0.node_tls.endpoint(&address) else {
+            return false;
+        };
+        let Ok(channel) = endpoint
+            .connect_timeout(self.0.timeout)
+            .timeout(self.0.timeout)
+            .connect()
+            .await
+        else {
+            return false;
+        };
+        match pb::node_service_client::NodeServiceClient::new(self.0.node_tls.wrap(channel))
+            .get_session(pb::GetNodeSessionRequest {})
+            .await
+        {
+            Ok(actual) => actual.into_inner().node_id == id,
+            Err(_) => false,
+        }
     }
 
     async fn expire_local_reservations(&self) -> Result<()> {
@@ -808,24 +1311,26 @@ impl CoordinatorRpc {
             .state
             .lock()
             .await
-            .local_reservation_deadlines
-            .iter()
-            .filter(|(_, (_, deadline))| *deadline <= tokio::time::Instant::now())
-            .map(|(id, (assignment, _))| (id.clone(), assignment.clone()))
+            .lifecycle
+            .deadlines
+            .snapshot()
+            .into_iter()
+            .filter(|(_, entry)| entry.1 <= tokio::time::Instant::now())
+            .map(|(id, entry)| (id, entry.0.clone()))
             .collect();
         for (id, assignment) in expired {
             let _publication = self.create_guard(format!("publication:{id}")).await;
             let mut state = self.0.state.lock().await;
+            state.healthy()?;
             if state
-                .local_reservation_deadlines
+                .lifecycle
+                .deadlines
                 .get(&id)
-                .is_none_or(|(current, deadline)| {
-                    current != &assignment || *deadline > tokio::time::Instant::now()
-                })
+                .is_none_or(|entry| entry.0 != assignment || entry.1 > tokio::time::Instant::now())
             {
                 continue;
             }
-            let spec = match state.environments.get(&id) {
+            let spec = match state.lifecycle.environments.get(&id) {
                 Some(record) if record.assignment == assignment && record.result.is_none() => {
                     Some(record.spec.clone())
                 }
@@ -833,17 +1338,17 @@ impl CoordinatorRpc {
                 _ => None,
             };
             if spec.is_none() {
-                state.local_reservation_deadlines.remove(&id);
+                state.lifecycle.deadlines.remove(&id);
                 continue;
             }
             if spec.as_ref().is_some_and(crate::storage::has_volumes) {
-                state.local_reservation_deadlines.remove(&id);
+                state.lifecycle.deadlines.remove(&id);
                 continue;
             }
             // A persistent opt-in may still have an unfinished Claim. This CAS
             // cannot erase a result or a replacement assignment.
             if let Err(error) = state.session.abandon_initial(&assignment).await {
-                state.needs_recovery = true;
+                state.set_recovery(true);
                 return Err(error);
             }
             drop(state);
@@ -891,20 +1396,11 @@ impl CoordinatorRpc {
     }
 
     fn create_lock(&self, key: String) -> Arc<Mutex<()>> {
-        let mut locks = self
-            .0
+        self.0
             .create_locks
             .lock()
-            .expect("create lock registry poisoned");
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        match locks.get(&key).and_then(std::sync::Weak::upgrade) {
-            Some(lock) => lock,
-            None => {
-                let lock = Arc::new(Mutex::new(()));
-                locks.insert(key, Arc::downgrade(&lock));
-                lock
-            }
-        }
+            .expect("create lock registry poisoned")
+            .get(key)
     }
     async fn create_guard(&self, key: String) -> tokio::sync::OwnedMutexGuard<()> {
         self.create_lock(key).lock_owned().await
@@ -930,62 +1426,15 @@ impl CoordinatorRpc {
             .spec
             .ok_or_else(|| Status::invalid_argument("spec required"))?;
         tenant(r.caller.as_ref(), &raw.tenant_id)?;
-        let session = {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
-            state.healthy().map_err(status)?;
-            state.session.clone()
-        };
-        if let Some(record) = session
-            .published_request_stored(&raw.tenant_id, &request_id)
-            .await
-            .map_err(status)?
-        {
-            return Ok(Response::new(pb::EnvironmentResult {
-                newly_created: false,
-                record: Some((&record).try_into().map_err(status)?),
-                durability: pb::Durability::Published as i32,
-                ..Default::default()
-            }));
-        }
-        let spec = match session.get(&raw.id).await {
-            Ok(stored) if stored.spec.tenant_id != raw.tenant_id => {
-                return Err(Status::not_found("environment not found"));
-            }
-            Ok(stored) if stored.result.is_some() => {
-                let record = stored
-                    .result
-                    .clone()
-                    .ok_or_else(|| Status::internal("confirmed result missing"))?;
-                let stored = if record.state == EnvironmentState::Running {
-                    // Keep the replay transaction off the RPC future's stack.
-                    Box::pin(session.publish_existing(record, &request_id))
-                        .await
-                        .map_err(status)?
-                } else {
-                    stored
-                };
-                return Ok(Response::new(pb::EnvironmentResult {
-                    newly_created: false,
-                    record: Some((&stored).try_into().map_err(status)?),
-                    durability: pb::Durability::Published as i32,
-                    ..Default::default()
-                }));
-            }
-            Ok(_) | Err(Error::NotFound) => {
-                cloning::normalize(&session, raw).await.map_err(status)?
-            }
-            Err(error) => return Err(status(error)),
-        };
         let service = self.clone();
-        let environment_id = spec.id.clone();
+        let environment_id = raw.id.clone();
         // Keep the large creation future behind a pointer before adding trace wrappers.
         // The task remains detached from cancellation of the RPC response wait.
         let creation = Box::pin(async move {
             adx_observability::trace::attribute("environment.id", environment_id);
             let result = service
                 .create(
-                    spec,
+                    raw,
                     schedule_timeout,
                     deadline,
                     expected_assignment,
@@ -1019,7 +1468,7 @@ impl CoordinatorRpc {
 
     async fn create(
         &self,
-        spec: EnvironmentSpec,
+        raw: pb::EnvironmentSpec,
         schedule_timeout: Duration,
         create_deadline: adx_transport::deadline::Deadline,
         _expected_assignment: Option<adx_core::Assignment>,
@@ -1027,29 +1476,53 @@ impl CoordinatorRpc {
     ) -> std::result::Result<pb::EnvironmentResult, Status> {
         // Lock identities before selecting an execution. No scheduler lock is
         // held while another operation, storage, or a remote node is awaited.
-        let request_key = serde_json::to_string(&("request", &spec.tenant_id, &request_id))
+        let request_key = serde_json::to_string(&("request", &raw.tenant_id, &request_id))
             .map_err(|_| Status::invalid_argument("invalid request identity"))?;
         let _request = if request_id.is_empty() {
             None
         } else {
-            Some(
-                tokio::time::timeout_at(create_deadline.instant(), self.create_guard(request_key))
+            let lock = self.create_lock(request_key);
+            let guard = match Arc::clone(&lock).try_lock_owned() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    if let Some(result) =
+                        Box::pin(self.replay_contended_create(&raw, &request_id, create_deadline))
+                            .await?
+                    {
+                        return Ok(result);
+                    }
+                    tokio::time::timeout_at(create_deadline.instant(), lock.lock_owned())
+                        .await
+                        .map_err(|_| {
+                            Status::deadline_exceeded("create deadline waiting for request")
+                        })?
+                }
+            };
+            Some(guard)
+        };
+        let lock = self.create_lock(format!("environment:{}", raw.id));
+        let _environment = match Arc::clone(&lock).try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(result) =
+                    Box::pin(self.replay_contended_create(&raw, &request_id, create_deadline))
+                        .await?
+                {
+                    return Ok(result);
+                }
+                tokio::time::timeout_at(create_deadline.instant(), lock.lock_owned())
                     .await
                     .map_err(|_| {
-                        Status::deadline_exceeded("create deadline waiting for request")
-                    })?,
-            )
+                        Status::deadline_exceeded("create deadline waiting for environment")
+                    })?
+            }
         };
-        let _environment = tokio::time::timeout_at(
-            create_deadline.instant(),
-            self.create_guard(format!("environment:{}", spec.id)),
-        )
-        .await
-        .map_err(|_| Status::deadline_exceeded("create deadline waiting for environment"))?;
+        let mut prepared_spec = None;
         let outcome = match tokio::time::timeout_at(
             create_deadline.instant() + adx_transport::deadline::CREATE_RESPONSE_GRACE,
             Box::pin(self.create_attempt(
-                spec.clone(),
+                raw,
+                &mut prepared_spec,
                 schedule_timeout,
                 create_deadline,
                 request_id,
@@ -1063,88 +1536,34 @@ impl CoordinatorRpc {
             )),
         };
         if outcome.is_err() {
-            self.discard_unconfirmed(&spec).await;
+            if let Some(spec) = &prepared_spec {
+                self.discard_unconfirmed(spec).await;
+            }
         }
         outcome
     }
 
-    async fn discard_unconfirmed(&self, spec: &EnvironmentSpec) {
-        let _publication = self.create_guard(format!("publication:{}", spec.id)).await;
-        self.discard_unconfirmed_locked(spec).await;
-    }
-
-    async fn discard_unconfirmed_locked(&self, spec: &EnvironmentSpec) {
-        let mut state = self.0.state.lock().await;
-        if state.recover_authoritative_state().await.is_err() {
-            return;
-        }
-        let session = state.session.clone();
-        // Read and install under the state lock so node invalidation cannot
-        // advance the catalog between the durable read and memory update.
-        match session.get(&spec.id).await {
-            Ok(stored) => {
-                let _ = state.accept_stored_claim(stored);
-                return;
-            }
-            Err(Error::NotFound) => (),
-            Err(_) => {
-                state.needs_recovery = true;
-                return;
-            }
-        }
-        if state.environments.get(&spec.id).is_some_and(|e| {
-            e.result
-                .as_ref()
-                .is_some_and(|r| r.state == EnvironmentState::Running)
-        }) {
-            return;
-        }
-        if state.scheduler.retire_claim(&spec.id).is_err() {
-            state.needs_recovery = true;
-            return;
-        }
-        if state.scheduler.forget_deleted(&spec.id).is_err() {
-            state.needs_recovery = true;
-            return;
-        }
-        state.environments.remove(&spec.id);
-        state.specs.remove(&spec.id);
-        state.scheduling_deadlines.remove(&spec.id);
-        state.create_requests.remove(&spec.id);
-        state.local_reservation_deadlines.remove(&spec.id);
-        drop(state);
-        if let Some(snapshot_id) = &spec.snapshot_id {
-            let _ = session
-                .release_snapshot(
-                    snapshot_id,
-                    adx_core::snapshots::Reference::Restore {
-                        environment_id: spec.id.clone(),
-                    },
-                )
-                .await;
-        }
-        self.0.changed.notify_waiters();
-    }
-
     async fn create_attempt(
         &self,
-        spec: EnvironmentSpec,
+        raw: pb::EnvironmentSpec,
+        prepared_spec: &mut Option<EnvironmentSpec>,
         schedule_timeout: Duration,
         create_deadline: adx_transport::deadline::Deadline,
         request_id: String,
     ) -> std::result::Result<pb::EnvironmentResult, Status> {
         let stats = Arc::new(ScheduleStats::default());
         let trace = adx_observability::trace::Trace::child("coordinator.schedule");
-        let environment_id = spec.id.clone();
+        let environment_id = raw.id.clone();
         trace.attribute("environment.id", environment_id.clone());
         let mut result = trace
-            .scope_result(self.create_attempt_inner(
-                spec,
+            .scope_result(Box::pin(self.create_attempt_inner(
+                raw,
+                prepared_spec,
                 schedule_timeout,
                 create_deadline,
                 request_id,
                 Arc::clone(&stats),
-            ))
+            )))
             .await;
         let attempts = stats.attempts.load(Ordering::Relaxed);
         let rounds = stats.rounds.load(Ordering::Relaxed);
@@ -1193,31 +1612,52 @@ impl CoordinatorRpc {
 
     async fn create_attempt_inner(
         &self,
-        spec: EnvironmentSpec,
+        raw: pb::EnvironmentSpec,
+        prepared_spec: &mut Option<EnvironmentSpec>,
         schedule_timeout: Duration,
         create_deadline: adx_transport::deadline::Deadline,
         request_id: String,
         stats: Arc<ScheduleStats>,
     ) -> std::result::Result<pb::EnvironmentResult, Status> {
-        let inspection = self.create_guard(format!("publication:{}", spec.id)).await;
-        let session = { self.0.state.lock().await.session.clone() };
-        if let Some(record) = session
-            .published_request_stored(&spec.tenant_id, &request_id)
-            .await
-            .map_err(status)?
+        let inspection = self.create_guard(format!("publication:{}", raw.id)).await;
+        let session = self.0.session.clone();
+        if !session.inspection_ready().await || session.missing_publication_hint(&raw.id).is_none()
         {
-            return Ok(pb::EnvironmentResult {
-                newly_created: false,
-                record: Some((&record).try_into().map_err(status)?),
-                durability: pb::Durability::Published as i32,
-                ..Default::default()
-            });
+            let state = self.0.recovered_state().await.map_err(status)?;
+            state.healthy().map_err(status)?;
         }
-        match session.get(&spec.id).await {
-            Ok(stored) if stored.spec.tenant_id != spec.tenant_id => {
+        let inspection_result = if self.ordinary_create_known_missing(&raw, &request_id) {
+            crate::storage::CreateInspection::Current(None)
+        } else if request_id.is_empty() {
+            match session.get(&raw.id).await {
+                Ok(stored) => crate::storage::CreateInspection::Current(Some(stored)),
+                Err(Error::NotFound) => crate::storage::CreateInspection::Current(None),
+                Err(error) => return Err(status(error)),
+            }
+        } else {
+            self.0
+                .create_inspections
+                .inspect(&raw.tenant_id, &request_id, &raw.id)
+                .await
+                .map_err(status)?
+        };
+        let environment = match inspection_result {
+            crate::storage::CreateInspection::Current(environment) => environment,
+            crate::storage::CreateInspection::Replay(record) => {
+                let record = session.resolve_receipt(record).await.map_err(status)?;
+                return Ok(pb::EnvironmentResult {
+                    newly_created: false,
+                    record: Some((&record).try_into().map_err(status)?),
+                    durability: pb::Durability::Published as i32,
+                    ..Default::default()
+                });
+            }
+        };
+        let missing = match environment {
+            Some(stored) if stored.spec.tenant_id != raw.tenant_id => {
                 return Err(Status::not_found("environment not found"))
             }
-            Ok(stored) if stored.result.is_some() => {
+            Some(stored) if stored.result.is_some() => {
                 let record = stored
                     .result
                     .clone()
@@ -1236,29 +1676,58 @@ impl CoordinatorRpc {
                     ..Default::default()
                 });
             }
-            Err(Error::NotFound) => {
-                let mut state = self.0.state.lock().await;
-                if state
+            None => true,
+            Some(_) => false,
+        };
+        // Resolve replay before normalizing a snapshot request: the source
+        // snapshot can already be gone when the same request is retried.
+        let spec = cloning::normalize(&session, raw).await.map_err(status)?;
+        *prepared_spec = Some(spec.clone());
+        let (inspection, mut schedule_deadline, prepared_dispatch) =
+            if missing && spec.snapshot_id.is_none() && !crate::storage::has_volumes(&spec) {
+                let (deadline, plan) = self
+                    .0
+                    .batch_admit(
+                        central_batch::Admission {
+                            spec: spec.clone(),
+                            request_id: request_id.clone(),
+                            queue_timeout: schedule_timeout,
+                            deadline: create_deadline,
+                            stats: Arc::clone(&stats),
+                        },
+                        inspection,
+                    )
+                    .await?;
+                (None, deadline, plan)
+            } else {
+                (Some(inspection), None, None)
+            };
+        if schedule_deadline.is_none() {
+            let mut state = self.0.state.lock().await;
+            state.healthy().map_err(status)?;
+            if inspection.is_some()
+                && missing
+                && state
+                    .lifecycle
                     .environments
                     .get(&spec.id)
                     .is_some_and(|e| e.result.is_some())
-                {
-                    state.scheduler.retire_claim(&spec.id).map_err(status)?;
-                    state.scheduler.forget_deleted(&spec.id).map_err(status)?;
-                    state.environments.remove(&spec.id);
-                    state.specs.remove(&spec.id);
-                    state.create_requests.remove(&spec.id);
-                }
+            {
+                state.scheduler.retire_claim(&spec.id).map_err(status)?;
+                state.scheduler.forget_deleted(&spec.id).map_err(status)?;
+                state.lifecycle.environments.remove(&spec.id);
+                state.specs.remove(&spec.id);
+                state.lifecycle.requests.remove(&spec.id);
             }
-            Ok(_) => (),
-            Err(error) => return Err(status(error)),
-        }
-        {
-            let state = self.0.state.lock().await;
             if state.specs.get(&spec.id).is_some_and(|old| old != &spec) {
                 return Err(Status::already_exists(
                     "environment ID has a different pending specification",
                 ));
+            }
+            if spec.snapshot_id.is_none() {
+                state.lifecycle.requests.upsert(&spec.id, |ids| {
+                    ids.insert(request_id.clone());
+                });
             }
         }
         // Snapshot reference IO is serialized by this Environment's lock rather
@@ -1286,16 +1755,33 @@ impl CoordinatorRpc {
         } else {
             None
         };
-        self.0
-            .state
-            .lock()
-            .await
-            .create_requests
-            .entry(spec.id.clone())
-            .or_default()
-            .insert(request_id);
+        if prepared_snapshot.is_some() {
+            self.0
+                .state
+                .lock()
+                .await
+                .lifecycle
+                .requests
+                .upsert(&spec.id, |ids| {
+                    ids.insert(request_id);
+                });
+        }
         drop(inspection);
-        let mut schedule_deadline = None;
+        if let Some(plan) = prepared_dispatch {
+            if let Some(result) = self
+                .dispatch_prepared(
+                    &spec,
+                    plan,
+                    prepared_snapshot.clone(),
+                    create_deadline,
+                    &stats,
+                )
+                .await?
+            {
+                return Ok(result);
+            }
+        }
+        let mut first_batched_round = schedule_deadline.is_some();
         loop {
             stats.attempt();
             create_deadline.remaining().map_err(|_| {
@@ -1304,11 +1790,28 @@ impl CoordinatorRpc {
             let changed = self.0.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            let volume_publication = if crate::storage::has_volumes(&spec) {
+                Some(self.create_guard(format!("publication:{}", spec.id)).await)
+            } else {
+                None
+            };
+            let volume_evidence = if let Some(guard) = &volume_publication {
+                Some(
+                    self.prepare_volumes_locked(&spec, guard)
+                        .await
+                        .map_err(status)?,
+                )
+            } else {
+                None
+            };
             let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
+            if let Some(evidence) = volume_evidence {
+                evidence.validate(&state).map_err(status)?;
+            }
             if state.claims_in_flight.contains_key(&spec.id) {
                 drop(state);
+                drop(volume_publication);
                 tokio::time::timeout_at(create_deadline.instant(), changed)
                     .await
                     .map_err(|_| {
@@ -1339,11 +1842,6 @@ impl CoordinatorRpc {
                         })
                 });
             } else {
-                let domains = self.volume_domains(&state).map_err(status)?;
-                state
-                    .prepare_volumes(&spec, &domains)
-                    .await
-                    .map_err(status)?;
                 state.scheduler.submit(spec.clone()).map_err(status)?;
                 state.specs.insert(spec.id.clone(), spec.clone());
                 stats.submitted();
@@ -1352,21 +1850,41 @@ impl CoordinatorRpc {
                 state.scheduling_deadlines.insert(spec.id.clone(), deadline);
                 schedule_deadline.get_or_insert(deadline);
             }
-            stats.round();
-            let drive = state.drive().await;
+            let skip = std::mem::take(&mut first_batched_round)
+                && state.lifecycle.environments.inspect(&spec.id, |entry| {
+                    entry.is_some_and(|entry| !entry.invalidated && entry.recovery.is_none())
+                });
+            drop(state);
+            drop(volume_publication);
+            let drive = if skip {
+                Ok(false)
+            } else {
+                stats.round();
+                self.drive_scheduling().await
+            };
+            let mut state = self.0.state.lock().await;
+            state.healthy().map_err(status)?;
             if drive.as_ref().is_err() || drive.as_ref().is_ok_and(|progress| *progress) {
                 self.0.changed.notify_waiters();
             }
             let progress = drive.map_err(status)?;
-            if state.environments.contains_key(&spec.id) {
+            if state.lifecycle.environments.contains_key(&spec.id) {
                 stats.assigned();
                 state.scheduling_deadlines.remove(&spec.id);
                 // Only successful publication is durable; this assignment is held in memory.
                 let stored = state
+                    .lifecycle
                     .environments
                     .get(&spec.id)
-                    .ok_or_else(|| Status::not_found("environment reservation disappeared"))?
-                    .clone();
+                    .ok_or_else(|| Status::not_found("environment reservation disappeared"))?;
+                if stored.spec.tenant_id != spec.tenant_id {
+                    return Err(Status::not_found("environment not found"));
+                }
+                if stored.spec != spec {
+                    return Err(Status::already_exists(
+                        "environment specification changed during scheduling",
+                    ));
+                }
                 if stored.invalidated || stored.recovery.as_ref().is_some_and(|r| r.pending) {
                     return Err(Status::failed_precondition(
                         "existing environment requires recovery/query",
@@ -1389,7 +1907,7 @@ impl CoordinatorRpc {
                     }
                     return Ok(pb::EnvironmentResult {
                         newly_created: false,
-                        record: Some((&stored).try_into().map_err(status)?),
+                        record: Some(stored.as_ref().try_into().map_err(status)?),
                         durability: pb::Durability::Published as i32,
                         ..Default::default()
                     });
@@ -1420,130 +1938,34 @@ impl CoordinatorRpc {
                     continue;
                 }
                 let snapshot = prepared_snapshot.clone();
-                drop(state);
-                let endpoint = self
-                    .0
-                    .node_tls
-                    .endpoint(&node.address)
-                    .map_err(|_| Status::invalid_argument("invalid node address"))?
-                    .connect_timeout(self.0.timeout.min(create_deadline.remaining()?))
-                    .timeout(adx_transport::deadline::create_response_timeout(
-                        create_deadline.remaining()?,
-                    ));
-                let channel = match endpoint.connect().await {
-                    Ok(channel) => channel,
-                    Err(_) => {
-                        stats.retry(
-                            i32::from(tonic::Code::Unavailable).to_string(),
-                            "node channel connect failed".into(),
-                        );
-                        self.retry_initial(&spec.id, &stored.assignment).await?;
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                let request = pb::StartAssignedEnvironmentRequest {
-                    creation_request_id: stored
-                        .creation
-                        .as_ref()
-                        .map(|creation| creation.request_id.clone())
-                        .unwrap_or_default(),
-                    create_deadline_unix_millis: create_deadline.unix_millis(),
-                    snapshot,
-                    node_session_id: node
-                        .session
-                        .as_ref()
-                        .ok_or_else(|| Status::unavailable("node session missing"))?
-                        .id
-                        .clone(),
-                    spec: Some(spec.clone().into()),
-                    assignment: Some(stored.assignment.clone().try_into().map_err(status)?),
-                };
-                let mut request = adx_observability::trace::inject(request);
-                request.set_timeout(adx_transport::deadline::create_response_timeout(
-                    create_deadline.remaining()?,
-                ));
-                let mut result = match pb::node_service_client::NodeServiceClient::new(
-                    self.0.node_tls.wrap(channel),
-                )
-                .create_environment(request)
-                .await
-                {
-                    Ok(result) => result.into_inner(),
-                    Err(error)
-                        if error.code() == tonic::Code::ResourceExhausted
-                            && error
-                                .metadata()
-                                .get("adx-backend-failure")
-                                .is_none_or(|value| value != "true") =>
-                    {
-                        // A node can hold an as-yet unconfirmed local attempt.
-                        // Keep this confirmed owner; retry admission after that
-                        // attempt resolves, never allocate another generation.
-                        stats.retry(
-                            i32::from(error.code()).to_string(),
-                            error.message().to_owned(),
-                        );
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    Err(error)
-                        if adx_protocol::deadline_failure(&error).is_none()
-                            // A confirmed terminal create failure (for example a
-                            // readiness probe failure) must not be retried as if
-                            // it were a transient transport error.
-                            && !confirmed_create_failure(&error)
-                            && matches!(
-                                error.code(),
-                                tonic::Code::Unavailable
-                                    | tonic::Code::FailedPrecondition
-                                    | tonic::Code::Cancelled
-                                    | tonic::Code::Unknown
-                                    | tonic::Code::DeadlineExceeded
-                            ) =>
-                    {
-                        stats.retry(
-                            i32::from(error.code()).to_string(),
-                            error.message().to_owned(),
-                        );
-                        self.retry_initial(&spec.id, &stored.assignment).await?;
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                let observed = result
-                    .record
-                    .as_mut()
-                    .ok_or_else(|| Status::unavailable("node result missing"))?;
-                let record: EnvironmentRecord = observed.clone().try_into().map_err(status)?;
-                let creation_request_id = stored
-                    .creation
+                let coordinator_epoch = state.session.epoch();
+                let session_id = node
+                    .session
                     .as_ref()
-                    .map_or("", |creation| creation.request_id.as_str());
-                if record.spec != spec
-                    || record.assignment != stored.assignment
-                    || record.state != EnvironmentState::Running
-                    || (!observed.creation_request_id.is_empty()
-                        && observed.creation_request_id != creation_request_id)
+                    .ok_or_else(|| Status::unavailable("node session missing"))?
+                    .id
+                    .clone();
+                let shared = state.live.get(&node.node.id).and_then(|live| {
+                    (!live.expired
+                        && live.session == session_id
+                        && live.report.node_address == node.address)
+                        .then(|| Arc::clone(&live.create_channel))
+                });
+                drop(state);
+                let plan = create_dispatch::Plan {
+                    stored,
+                    node,
+                    session_id,
+                    shared,
+                    coordinator_epoch,
+                };
+                if let Some(result) = self
+                    .dispatch_prepared(&spec, plan, snapshot, create_deadline, &stats)
+                    .await?
                 {
-                    return Err(Status::failed_precondition(
-                        "node returned inconsistent result",
-                    ));
+                    return Ok(result);
                 }
-                if result.durability == pb::Durability::Published as i32 {
-                    let session = self.0.state.lock().await.session.clone();
-                    if session.get(&spec.id).await.map_err(status)?.result.as_ref() != Some(&record)
-                    {
-                        return Err(Status::unavailable("node result has not been committed"));
-                    }
-                } else if result.durability != pb::Durability::Journaled as i32 {
-                    return Err(Status::unavailable("unknown result durability"));
-                }
-                // Older nodes omit this response metadata. The Coordinator owns
-                // its value; spec, assignment, state and durability remain checked.
-                observed.creation_request_id = creation_request_id.to_owned();
-                return Ok(result);
+                continue;
             }
             drop(state);
             let deadline = schedule_deadline.expect("submitted request has a queue deadline");
@@ -1563,79 +1985,19 @@ impl CoordinatorRpc {
         }
     }
 
-    async fn retry_initial(
-        &self,
-        id: &str,
-        assignment: &adx_core::Assignment,
-    ) -> std::result::Result<(), Status> {
-        let _publication = self.create_guard(format!("publication:{id}")).await;
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
-        state.healthy().map_err(status)?;
-        // A timed-out Redis write may have succeeded before its reply was lost.
-        match state.session.get(id).await {
-            Ok(stored) if stored.result.is_some() => {
-                state.accept_stored_claim(stored).map_err(status)?;
-                self.0.changed.notify_waiters();
-                return Ok(());
-            }
-            Ok(stored) => {
-                if stored.assignment != *assignment
-                    || stored.invalidated
-                    || stored.recovery.is_some()
-                {
-                    state.accept_stored_claim(stored).map_err(status)?;
-                    self.0.changed.notify_waiters();
-                    return Ok(());
-                }
-                // Only the optional path has a durable pending owner. Retire its
-                // exact opaque record before selecting a replacement execution.
-                if let Err(error) = state.session.abandon_initial(assignment).await {
-                    state.needs_recovery = true;
-                    return Err(status(error));
-                }
-                match state.session.get(id).await {
-                    Ok(current) => {
-                        state.accept_stored_claim(current).map_err(status)?;
-                        self.0.changed.notify_waiters();
-                        return Ok(());
-                    }
-                    Err(Error::NotFound) => (),
-                    Err(error) => {
-                        state.needs_recovery = true;
-                        return Err(status(error));
-                    }
-                }
-            }
-            Err(Error::NotFound) => (),
-            Err(error) => return Err(status(error)),
-        }
-        if state
-            .environments
-            .get(id)
-            .is_some_and(|e| e.assignment == *assignment && e.result.is_none())
-        {
-            state.scheduler.retry(assignment).map_err(status)?;
-            state.environments.remove(id);
-            state.local_reservation_deadlines.remove(id);
-            self.0.changed.notify_waiters();
-        }
-        Ok(())
-    }
     async fn expire_pending(
         &self,
         spec: &EnvironmentSpec,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<Option<adx_core::scheduling::SchedulingFailure>, Status> {
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         if state.claims_in_flight.contains_key(&spec.id) {
             return Err(Status::deadline_exceeded(
                 "central scheduling queue deadline exceeded with ownership claim in flight; query the same Environment ID",
             ));
         }
-        if state.environments.contains_key(&spec.id)
+        if state.lifecycle.environments.contains_key(&spec.id)
             || state.scheduling_deadlines.get(&spec.id) != Some(&deadline)
         {
             return Ok(None);
@@ -1679,63 +2041,22 @@ impl CoordinatorRpc {
         stopped_runtime_ids: Vec<String>,
         cleanup_artifacts: &[adx_core::CheckpointArtifact],
     ) -> Result<EnvironmentRecord> {
-        let _publication = self
+        let publication = self
             .create_guard(format!("publication:{}", record.spec.id))
             .await;
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await?;
-        state.healthy()?;
-        let id = &record.assignment.node_id;
-        if state.overdue(id, self.0.heartbeat_timeout) {
-            let result = state.invalidate_node(id).await;
-            self.0.changed.notify_waiters();
-            result?;
-        }
-        if state.live.get(id).is_none_or(|live| live.expired) {
-            return Err(Error::Conflict);
-        }
-        if state
-            .nodes
-            .get(&record.assignment.node_id)
-            .and_then(|n| n.session.as_ref())
-            .is_none_or(|s| s.id != session_id)
-        {
-            return Err(Error::Conflict);
-        }
-        let first_create = record.state == EnvironmentState::Running
-            && record.restart_attempts == 0
-            && state
-                .environments
-                .get(&record.spec.id)
-                .is_some_and(|stored| {
-                    stored.result.is_none() && stored.recovery.is_none() && !stored.invalidated
-                });
-        let initial = state
-            .environments
-            .get(&record.spec.id)
-            .is_some_and(|e| e.result.is_none() && e.recovery.is_none());
-        if initial
-            && state
-                .environments
-                .get(&record.spec.id)
-                .is_none_or(|e| e.assignment != record.assignment)
-        {
-            return Err(Error::Conflict);
-        }
-        let session = state.session.clone();
-        let creation = state
-            .environments
-            .get(&record.spec.id)
-            .and_then(|stored| stored.creation.clone());
-        let request_ids = state
-            .create_requests
-            .get(&record.spec.id)
-            .cloned()
-            .unwrap_or_default();
-        drop(state);
+        let commit_preflight::Prepared {
+            session,
+            creation,
+            request_ids,
+            initial,
+            first_create,
+            lifecycle_version,
+            transport,
+        } = self.prepare_commit(&record, &session_id).await?;
         let mut authoritative = None;
-        let mut accepted = if initial && record.state == EnvironmentState::Running {
-            let winner = session
+        let accepted = if initial && record.state == EnvironmentState::Running {
+            let transport_generation = session.transport_generation();
+            let stored = session
                 .publish_initial_observed(
                     record.clone(),
                     &request_ids.into_iter().collect::<Vec<_>>(),
@@ -1743,28 +2064,33 @@ impl CoordinatorRpc {
                     creation,
                 )
                 .await?;
+            let winner = stored.effective_record();
             if winner.assignment != record.assignment || winner.runtime.id != record.runtime.id {
                 session.abandon_initial(&record.assignment).await?;
                 self.discard_unconfirmed_locked(&record.spec).await;
                 return Err(Error::Conflict);
+            }
+            if session.reusable_publication(&stored, transport_generation) {
+                authoritative = Some(stored);
             }
             winner
         } else if initial && !crate::storage::has_volumes(&record.spec) {
             // Retire an optional pending Claim as well as the memory reservation;
             // unsuccessful initial attempts have no durable creation result.
             session.abandon_initial(&record.assignment).await?;
-            let mut state = self.0.state.lock().await;
+            let mut state = self.0.recovered_state().await?;
             if state
+                .lifecycle
                 .environments
                 .get(&record.spec.id)
                 .is_some_and(|e| e.assignment == record.assignment)
             {
                 state.scheduler.retire_claim(&record.spec.id)?;
                 state.scheduler.forget_deleted(&record.spec.id)?;
-                state.environments.remove(&record.spec.id);
+                state.lifecycle.environments.remove(&record.spec.id);
                 state.specs.remove(&record.spec.id);
-                state.create_requests.remove(&record.spec.id);
-                state.local_reservation_deadlines.remove(&record.spec.id);
+                state.lifecycle.requests.remove(&record.spec.id);
+                state.lifecycle.deadlines.remove(&record.spec.id);
                 state.scheduling_deadlines.remove(&record.spec.id);
             }
             self.0.changed.notify_waiters();
@@ -1781,146 +2107,62 @@ impl CoordinatorRpc {
             authoritative = committed.stored;
             committed.result
         };
-        if initial && accepted.state != EnvironmentState::Deleted {
+        if initial && authoritative.is_none() && accepted.state != EnvironmentState::Deleted {
             authoritative = Some(session.get(&accepted.spec.id).await?);
         }
-        let mut state = self.0.state.lock().await;
-        if state.needs_recovery
-            || state
-                .environments
-                .get(&accepted.spec.id)
-                .is_some_and(|stored| {
-                    stored.invalidated
-                        || stored
-                            .result
-                            .as_ref()
-                            .is_some_and(|result| result.revision > accepted.revision)
-                })
-            || (initial
-                && state
-                    .environments
-                    .get(&accepted.spec.id)
-                    .is_none_or(|stored| {
-                        stored.assignment != accepted.assignment
-                            || stored.invalidated
-                            || stored.result.is_some()
-                    }))
+        if self.0.lifecycle.apply_running(
+            &session,
+            transport,
+            lifecycle_version,
+            initial,
+            &mut authoritative,
+            &accepted,
+        ) {
+            if first_create {
+                self.0.created.fetch_add(1, Ordering::Relaxed);
+            }
+            self.0.changed.notify_waiters();
+            return Ok(accepted);
+        }
+        let _publication = if !initial
+            && accepted.state == EnvironmentState::Deleted
+            && !accepted.resources_held
+            && !crate::storage::has_volumes(&accepted.spec)
+            && accepted.spec.snapshot_id.is_none()
+            && accepted.checkpoint.is_none()
+            && cleanup_artifacts.is_empty()
+            && stopped_runtime_ids.is_empty()
         {
-            // Recovery may have rebuilt the catalog while Redis was publishing.
-            // Reinstall the authoritative result before acknowledging success.
-            state.recover_authoritative_state().await?;
-            // A successful deletion has already retired the durable record. Its
-            // receipt was validated by commit_with_state; finish cache cleanup.
-            if accepted.state != EnvironmentState::Deleted {
-                let durable = state.session.get(&accepted.spec.id).await?;
-                accepted = durable.result.clone().ok_or(Error::Conflict)?;
-                authoritative = Some(durable.clone());
-                state.accept_stored_claim(durable)?;
+            let (guard, applied) = self
+                .0
+                .worker_releases
+                .retire(accepted.assignment.clone(), publication)
+                .await?;
+            if applied {
+                return Ok(accepted);
             }
-        }
-        if state
-            .environments
-            .get(&accepted.spec.id)
-            .is_some_and(|e| e.assignment != accepted.assignment)
-        {
-            return Err(Error::Conflict);
-        }
-        if first_create {
-            self.0
-                .created
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        if let Some(stored) =
-            authoritative.filter(|stored| stored.assignment == accepted.assignment)
-        {
-            state.remember_environment(stored);
-        }
-        if let Some(stored) = state.environments.get_mut(&accepted.spec.id) {
-            stored.spec = accepted.spec.clone();
-            stored.result = Some(accepted.clone());
-            if accepted.state != EnvironmentState::Failed {
-                stored.failed_since_unix_seconds = None;
-            }
-            if accepted.state != EnvironmentState::Paused {
-                if let Some(recovery) = &mut stored.recovery {
-                    recovery.pending = false;
-                }
-            }
-        }
-        let held = state
-            .environments
-            .get(&accepted.spec.id)
-            .is_some_and(|s| s.resources_held());
-        if !state.needs_recovery
-            && !held
-            && state
-                .scheduler
-                .snapshot()
-                .environments()
-                .contains_key(&accepted.spec.id)
-        {
-            if let Err(error) = state.scheduler.release(&accepted.assignment) {
-                state.needs_recovery = true;
-                return Err(error);
-            }
-        }
-        if !state.needs_recovery
-            && held
-            && !state
-                .scheduler
-                .snapshot()
-                .environments()
-                .contains_key(&accepted.spec.id)
-        {
-            if let Err(error) = state
-                .scheduler
-                .restore_assignment(&accepted.spec, &accepted.assignment)
-            {
-                state.needs_recovery = true;
-                return Err(error);
-            }
-        }
-        if let Some(stored) = state.environments.get_mut(&accepted.spec.id) {
-            stored.result = Some(accepted.clone());
-        }
-        if accepted.state == EnvironmentState::Deleted {
-            if let Some(snapshot_id) = &accepted.spec.snapshot_id {
-                state
-                    .session
-                    .release_snapshot(
-                        snapshot_id,
-                        adx_core::snapshots::Reference::Restore {
-                            environment_id: accepted.spec.id.clone(),
-                        },
-                    )
-                    .await?;
-            }
-            if !state.needs_recovery {
-                if let Err(error) = state.scheduler.forget_deleted(&accepted.spec.id) {
-                    state.needs_recovery = true;
-                    return Err(error);
-                }
-            }
-            state.environments.remove(&accepted.spec.id);
-            state.failed_environments.remove(&accepted.spec.id);
-            state.specs.remove(&accepted.spec.id);
-            state.scheduling_deadlines.remove(&accepted.spec.id);
-        }
-        if initial || accepted.state == EnvironmentState::Deleted {
-            state.local_reservation_deadlines.remove(&accepted.spec.id);
-            state.create_requests.remove(&accepted.spec.id);
-        }
-        self.0.changed.notify_waiters();
-        Ok(accepted)
+            guard
+        } else {
+            publication
+        };
+        self.0
+            .apply_commit(_publication, accepted, authoritative, initial, first_create)
+            .await
     }
 }
 #[tonic::async_trait]
 impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
     async fn retire_dormant(
         &self,
-        request: Request<pb::GetEnvironmentRequest>,
+        request: Request<pb::RetireDormantRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
-        if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+        self.admission()?;
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
             return Err(Status::permission_denied("API Server required"));
         }
         self.retire_dormant(request.into_inner())
@@ -1931,10 +2173,10 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::EnsureRunningRequest>,
     ) -> std::result::Result<Response<pb::GetEnvironmentResponse>, Status> {
-        if !matches!(
-            self.0.peers.authenticate(&request)?,
-            Principal::ApiServer | Principal::Ingress
-        ) {
+        self.admission()?;
+        let principal = self.0.peers.authenticate(&request)?;
+        if !(principal.satisfies(&Principal::ApiServer) || principal.satisfies(&Principal::Ingress))
+        {
             return Err(Status::permission_denied("API Server or Ingress required"));
         }
         let service = self.clone();
@@ -1976,6 +2218,69 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::WatchNodesRequest>,
     ) -> std::result::Result<Response<Self::WatchNodesStream>, Status> {
+        if !self
+            .0
+            .peers
+            .authenticate(&request)?
+            .satisfies(&Principal::ApiServer)
+        {
+            return Err(Status::permission_denied("API Server required"));
+        }
+        node_directory::subscribe(&self.0).map_err(|error| *error)
+    }
+    async fn add_denied_host_path(
+        &self,
+        request: Request<pb::AddDeniedHostPathRequest>,
+    ) -> std::result::Result<Response<pb::AddDeniedHostPathResponse>, Status> {
+        self.admission()?;
+        self.host_path_admin(&request, request.get_ref().caller.as_ref())?;
+        let request = request.into_inner();
+        let input = crate::host_path_policy::DeniedHostPathInput {
+            path: request.path,
+            reason: request.reason,
+            comment: request.comment,
+        };
+        let (entry, revision, created) = self.0.host_path_policy.add(input).map_err(status)?;
+        Ok(Response::new(pb::AddDeniedHostPathResponse {
+            entry: Some((&entry).into()),
+            revision,
+            created,
+        }))
+    }
+    async fn remove_denied_host_path(
+        &self,
+        request: Request<pb::RemoveDeniedHostPathRequest>,
+    ) -> std::result::Result<Response<pb::RemoveDeniedHostPathResponse>, Status> {
+        self.admission()?;
+        self.host_path_admin(&request, request.get_ref().caller.as_ref())?;
+        let (revision, removed) = self
+            .0
+            .host_path_policy
+            .remove(&request.into_inner().path)
+            .map_err(status)?;
+        Ok(Response::new(pb::RemoveDeniedHostPathResponse {
+            revision,
+            removed,
+        }))
+    }
+    async fn list_denied_host_paths(
+        &self,
+        request: Request<pb::ListDeniedHostPathsRequest>,
+    ) -> std::result::Result<Response<pb::ListDeniedHostPathsResponse>, Status> {
+        self.host_path_admin(&request, request.get_ref().caller.as_ref())?;
+        let (entries, revision) = self.0.host_path_policy.list();
+        Ok(Response::new(pb::ListDeniedHostPathsResponse {
+            entries: entries.iter().map(Into::into).collect(),
+            revision,
+        }))
+    }
+    type WatchHostPathPolicyStream = tokio_stream::wrappers::ReceiverStream<
+        std::result::Result<pb::HostPathPolicyFrame, Status>,
+    >;
+    async fn watch_host_path_policy(
+        &self,
+        request: Request<pb::WatchHostPathPolicyRequest>,
+    ) -> std::result::Result<Response<Self::WatchHostPathPolicyStream>, Status> {
         if self.0.peers.authenticate(&request)? != Principal::ApiServer {
             return Err(Status::permission_denied("API Server required"));
         }
@@ -1983,68 +2288,32 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         if *closing.borrow() {
             return Err(Status::unavailable("Coordinator shutting down"));
         }
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let service = self.clone();
+        // The current frame and the subscription are taken together, so a change
+        // published while this stream starts is delivered exactly once.
+        let (current, mut updates) = self.0.host_path_policy.subscribe();
+        let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
             let forward = async {
+                if tx.send(Ok(current)).await.is_err() {
+                    return;
+                }
                 loop {
-                    let frame =
-                        {
-                            let state = service.0.state.lock().await;
-                            state.healthy().map_err(status).map(|()| pb::NodeDirectory {
-                                epoch: state.session.epoch(),
-                                valid_for_millis: 2500,
-                                nodes: state
-                                    .nodes
-                                    .values()
-                                    .filter(|n| {
-                                        n.session.as_ref().is_some_and(|session| {
-                                            state
-                                                .live_claimant(
-                                                    &n.node.id,
-                                                    &session.id,
-                                                    service.0.heartbeat_timeout,
-                                                )
-                                                .is_ok()
-                                        })
-                                    })
-                                    .filter_map(|n| {
-                                        let (capacity, allocatable) =
-                                            state.scheduler.node_resources(&n.node.id)?;
-                                        let (capacity_devices, allocatable_devices) =
-                                            state.scheduler.node_devices(&n.node.id)?;
-                                        Some(pb::NodeEndpoint {
-                                    node_id: n.node.id.clone(),
-                                    address: n.address.clone(),
-                                    relay_address: n.proxy_address.clone(),
-                                    session_id: n
-                                        .session
-                                        .as_ref()
-                                        .expect("node directory filters entries without a session")
-                                        .id
-                                        .clone(),
-                                    capacity: Some(capacity.into()),
-                                    allocatable: Some(allocatable.into()),
-                                    labels: n.node.labels.clone().into_iter().collect(),
-                                    accepting_allocations: n.node.available,
-                                    capacity_devices: capacity_devices
-                                        .into_iter()
-                                        .map(Into::into)
-                                        .collect(),
-                                    allocatable_devices: allocatable_devices
-                                        .into_iter()
-                                        .map(Into::into)
-                                        .collect(),
-                                })
-                                    })
-                                    .collect(),
-                            })
-                        };
-                    let failed = frame.is_err();
-                    if tx.send(frame).await.is_err() || failed {
-                        break;
+                    let frame = match updates.recv().await {
+                        Ok(frame) => frame,
+                        // A lagging subscriber missed changes, but every frame is a
+                        // complete view: ending the stream costs one resubscribe and
+                        // the caller keeps the frame it already had until then.
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            adx_observability::warn!(
+                                "host path policy subscriber lagged; resubscription required"
+                            );
+                            return;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    };
+                    if tx.send(Ok(frame)).await.is_err() {
+                        return;
                     }
-                    tokio::select! { _ = tx.closed() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => (), _ = service.0.changed.notified() => () }
                 }
             };
             tokio::select! {
@@ -2080,18 +2349,18 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::SetNodeSchedulingRequest>,
     ) -> std::result::Result<Response<pb::NodeSchedulingState>, Status> {
+        self.admission()?;
         let r = request.into_inner();
         if r.node_id.trim().is_empty() {
             return Err(Status::invalid_argument("node_id required"));
         }
-        let mut state = self.0.state.lock().await;
-        state.recover_authoritative_state().await.map_err(status)?;
+        let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         let locally_accepting = state
             .live
             .get(&r.node_id)
-            .filter(|live| !live.expired && live.last_seen.elapsed() < self.0.heartbeat_timeout)
-            .is_some_and(|live| live.report.accepting_allocations && !live.report.reconciling);
+            .zip(state.nodes.get(&r.node_id))
+            .is_some_and(|(live, node)| live.confirms_admission(node, self.0.heartbeat_timeout));
         let saved = state
             .session
             .set_node_scheduling(
@@ -2107,17 +2376,18 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         {
             Ok(shard) => shard,
             Err(error) => {
-                state.needs_recovery = true;
+                state.set_recovery(true);
                 self.0.changed.notify_waiters();
                 return Err(status(error));
             }
         };
         if shard != saved.shard_id {
-            state.needs_recovery = true;
+            state.set_recovery(true);
             self.0.changed.notify_waiters();
             return Err(Status::internal("node shard mismatch; recovery required"));
         }
         state.nodes.insert(r.node_id.clone(), saved);
+        state.observe_metric_node(&r.node_id);
         self.0.changed.notify_waiters();
         Ok(Response::new(pb::NodeSchedulingState {
             node_id: r.node_id,
@@ -2128,6 +2398,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::LocalEnvironmentCreateRequest>,
     ) -> std::result::Result<Response<pb::PreparedEnvironment>, Status> {
+        self.admission()?;
         let Principal::Node(node) = self.0.peers.authenticate(&request)? else {
             return Err(Status::permission_denied("Adxlet required"));
         };
@@ -2141,6 +2412,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
     ) -> std::result::Result<Response<pb::ClaimEnvironmentResponse>, Status> {
         let trace =
             adx_observability::trace::Trace::rpc("coordinator.reserve_local_environment", &request);
+        self.admission()?;
         let Principal::Node(node) = self.0.peers.authenticate(&request)? else {
             return Err(Status::permission_denied("Adxlet required"));
         };
@@ -2160,6 +2432,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         request: Request<pb::ClaimEnvironmentRequest>,
     ) -> std::result::Result<Response<pb::ClaimEnvironmentResponse>, Status> {
         let trace = adx_observability::trace::Trace::rpc("coordinator.claim_environment", &request);
+        self.admission()?;
         let Principal::Node(node) = self.0.peers.authenticate(&request)? else {
             return Err(Status::permission_denied("Adxlet required"));
         };
@@ -2179,13 +2452,13 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         request: Request<pb::LocalEnvironmentCreateRequest>,
     ) -> std::result::Result<Response<pb::EnvironmentResult>, Status> {
         let trace = adx_observability::trace::Trace::rpc("coordinator.forward_create", &request);
+        self.admission()?;
         let Principal::Node(node) = self.0.peers.authenticate(&request)? else {
             return Err(Status::permission_denied("Adxlet required"));
         };
         let request = request.into_inner();
         {
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
+            let state = self.0.recovered_state().await.map_err(status)?;
             state
                 .live_claimant(&node, &request.node_session_id, self.0.heartbeat_timeout)
                 .map_err(status)?;
@@ -2201,11 +2474,13 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         .map_err(|_| Status::internal("forwarded creation task failed"))?
     }
 
+    type InspectNodeStream = inspection_sync::Stream;
+
     async fn inspect_node(
         &self,
         request: Request<pb::InspectNodeRequest>,
-    ) -> std::result::Result<Response<pb::InspectNodeResponse>, Status> {
-        let trace = request
+    ) -> std::result::Result<Response<Self::InspectNodeStream>, Status> {
+        let mut trace = request
             .metadata()
             .contains_key("traceparent")
             .then(|| adx_observability::trace::Trace::rpc("coordinator.inspect_node", &request));
@@ -2215,8 +2490,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             if principal != Principal::Node(r.node_id.clone()) {
                 return Err(Status::permission_denied("node identity mismatch"));
             }
-            let mut state = self.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
+            let state = self.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
             let live = state.live.get(&r.node_id).ok_or_else(|| {
                 Status::failed_precondition("register node before reconciliation")
@@ -2230,96 +2504,146 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 ));
             }
             let session = state.session.clone();
+            let recovery = state.recovery_generation;
+            let lifecycle = state.lifecycle.clone();
+            let channel = live.create_channel.clone();
+            let transport = session.transport_generation();
             drop(state);
-            let (cached_snapshots, holds) = session
-                .node_inspection_inventory(&r.node_id)
+            let (snapshots, snapshot_version) = session
+                .node_snapshot_view(&r.node_id)
                 .await
                 .map_err(status)?;
-            let mut state = self.0.state.lock().await;
-            state.healthy().map_err(status)?;
-            let live = state.live.get(&r.node_id).ok_or_else(|| {
-                Status::failed_precondition("node session changed during inspection")
-            })?;
-            if state.session.epoch() != session.epoch()
-                || live.session != r.session_id
-                || live.expired
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-            {
-                return Err(Status::failed_precondition(
-                    "node session changed during inspection",
-                ));
-            }
-            let mut retained = BTreeMap::new();
-            let mut retain = |artifact: &adx_core::CheckpointArtifact| {
-                if artifact.storage == "local" {
-                    return;
-                }
-                let key = (artifact.storage.clone(), artifact.location.clone());
-                let entry = retained.entry(key).or_insert_with(|| artifact.clone());
-                if artifact.size_bytes > entry.size_bytes {
-                    *entry = artifact.clone();
-                }
-            };
-            for environment in state.environments.values() {
-                if let Some(record) = &environment.result {
-                    for point in record
-                        .checkpoint
-                        .iter()
-                        .chain(record.snapshot_source.iter())
-                    {
-                        retain(&point.artifact);
-                    }
-                    for artifact in &record.execution_artifacts {
-                        retain(artifact);
-                    }
-                }
-            }
-            for hold in holds {
-                for artifact in hold.artifacts {
-                    retain(&artifact);
-                }
-            }
-            let retained_artifacts = retained.into_values().map(Into::into).collect();
-            let records = state
-                .environments
-                .values()
-                .filter(|i| i.assignment.node_id == r.node_id && requires_node_reconciliation(i))
-                .map(|stored| stored.effective_record().try_into())
-                .collect::<Result<Vec<_>>>()
+            let node = lifecycle.environments.node_records(&r.node_id);
+            let shared = session
+                .inspection_reference_views(inspection_sync::parse_version(
+                    &r.references_version,
+                    session.epoch(),
+                ))
+                .await
                 .map_err(status)?;
-            let snapshots = cached_snapshots
-                .into_iter()
-                .map(TryInto::try_into)
-                .collect::<Result<Vec<_>>>()
-                .map_err(status)?;
-            state
-                .live
-                .get_mut(&r.node_id)
-                .ok_or_else(|| Status::unavailable("node heartbeat state disappeared"))?
-                .inspected = true;
-            Ok(Response::new(pb::InspectNodeResponse {
-                records,
-                snapshots,
-                retained_artifacts,
-                coordinator_epoch: state.session.epoch(),
-            }))
+            let references_version = inspection_sync::version(
+                session.epoch(),
+                shared.environments.version,
+                shared.inventory.version,
+            );
+            let reset = shared.changes.is_none();
+            let key = (
+                references_version.clone(),
+                if reset {
+                    String::new()
+                } else {
+                    r.references_version.clone()
+                },
+            );
+            let inner = self.0.clone();
+            let view = tokio::task::spawn_blocking(move || -> Result<_> {
+                use prost::Message;
+                let references = inner.inspection_sync.references(key, || {
+                    inspection_sync::encode_references(
+                        &shared.environments,
+                        &shared.inventory,
+                        shared.changes,
+                    )
+                });
+                let records = node
+                    .records
+                    .iter()
+                    .filter(|i| requires_node_reconciliation(i))
+                    .map(|s| s.as_ref().try_into())
+                    .collect::<Result<Vec<_>>>()?;
+                let snapshots = snapshots
+                    .into_iter()
+                    .map(|s| s.as_ref().clone().try_into())
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Arc::new(inspection_sync::View {
+                    epoch: session.epoch(),
+                    recovery,
+                    transport,
+                    channel,
+                    lifecycle,
+                    owners: node.records,
+                    node_version: node.version,
+                    snapshot_version,
+                    references_version,
+                    reset,
+                    references,
+                    catalog: pb::NodeInspectionRecords { records, snapshots }.encode_to_vec(),
+                }))
+            })
+            .await
+            .map_err(|_| Status::internal("node inspection response task failed"))?
+            .map_err(status)?;
+            let first = view.response(0).map_err(status)?;
+            let version = self
+                .authorize_inspection(&r, &view, view.node_version.clone(), first.complete)
+                .await?;
+            Ok((r, view, version, first))
         };
-        if let Some(trace) = trace {
-            trace.run_result(observation).await
+        let result = if let Some(trace) = trace.as_ref() {
+            trace.scope_future(observation).await
         } else {
-            let result = observation.await;
-            if result.is_err() {
-                let trace = adx_observability::trace::Trace::child("coordinator.inspect_node");
-                trace.scope(adx_observability::trace::error);
+            observation.await
+        };
+        let (r, view, version, first) = match result {
+            Ok(captured) => captured,
+            Err(error) => {
+                inspection_sync::finish_trace(trace.take(), true);
+                return Err(error);
             }
-            result
+        };
+        if first.complete {
+            inspection_sync::finish_trace(trace.take(), false);
         }
+        let next = (!first.complete).then_some(1_u32);
+        let rest = futures_util::stream::try_unfold(
+            (self.clone(), r, view, version, next, trace),
+            |(service, r, view, version, next, mut trace)| async move {
+                let Some(index) = next else {
+                    return Ok(None);
+                };
+                let observation = async {
+                    let frame = view.response(index).map_err(status)?;
+                    let version = service
+                        .authorize_inspection(&r, &view, version, frame.complete)
+                        .await?;
+                    let next = if frame.complete {
+                        None
+                    } else {
+                        Some(index.checked_add(1).ok_or_else(|| {
+                            Status::resource_exhausted("inspection chunk index exhausted")
+                        })?)
+                    };
+                    Ok::<_, Status>((frame, version, next))
+                };
+                let result = if let Some(trace) = trace.as_ref() {
+                    trace.scope_future(observation).await
+                } else {
+                    observation.await
+                };
+                let (frame, version, next) = match result {
+                    Ok(validated) => validated,
+                    Err(error) => {
+                        inspection_sync::finish_trace(trace.take(), true);
+                        return Err(error);
+                    }
+                };
+                if frame.complete {
+                    inspection_sync::finish_trace(trace.take(), false);
+                }
+                Ok(Some((frame, (service, r, view, version, next, trace))))
+            },
+        );
+        use futures_util::StreamExt;
+        let stream: Self::InspectNodeStream =
+            Box::pin(futures_util::stream::once(async { Ok(first) }).chain(rest));
+        Ok(Response::new(stream))
     }
 
     async fn unregister_node(
         &self,
         request: Request<pb::UnregisterNodeRequest>,
     ) -> std::result::Result<Response<pb::UnregisterNodeResponse>, Status> {
+        self.admission()?;
         // Once accepted, complete the ownership transition even if the
         // departing process disconnects or its bounded wait expires.
         let service = self.clone();
@@ -2332,6 +2656,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         &self,
         request: Request<pb::RegisterNodeRequest>,
     ) -> std::result::Result<Response<pb::RegisterNodeResponse>, Status> {
+        self.admission()?;
         // Periodic registration/heartbeats do not create request traces.
         let principal = self.0.peers.authenticate(&request)?;
         let r = request.into_inner();
@@ -2365,8 +2690,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         let service = self.clone();
         tokio::spawn(async move {
             let predecessor = service.replacement_predecessor(&r).await;
-            let mut state = service.0.state.lock().await;
-            state.recover_authoritative_state().await.map_err(status)?;
+            let mut state = service.0.recovered_state().await.map_err(status)?;
             state.healthy().map_err(status)?;
             if state.nodes.get(&r.node_id).is_some_and(|n| {
                 n.retirement.as_ref().is_some_and(|r| r.unregistered)
@@ -2380,7 +2704,11 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             {
                 return Err(Status::failed_precondition("retired node session"));
             }
-            if state.overdue(&r.node_id, service.0.heartbeat_timeout) {
+            // A node registered under this process that went silent and is
+            // now returning still invalidates on arrival. A recovered node
+            // registering late is the confirmation itself (relay-01): its
+            // registration and reconciliation decide the facts.
+            if state.heartbeat_expired(&r.node_id, service.0.heartbeat_timeout) {
                 let result = state.invalidate_node(&r.node_id).await;
                 service.0.changed.notify_waiters();
                 result.map_err(status)?;
@@ -2406,8 +2734,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         )
                         .await
                         .map_err(status)?;
+                        // A global repair clears the derived authority. Reusing
+                        // this exact report does not advance its heartbeat age.
+                        state.observe_live(&r.node_id);
                         return Ok(Response::new(pb::RegisterNodeResponse {
-                            shard_id: state.nodes[&r.node_id].shard_id as u32,
+                            shard_id: u32::try_from(state.nodes[&r.node_id].shard_id)
+                                .map_err(|_| Status::internal("shard overflow"))?,
                             coordinator_epoch: state.session.epoch(),
                             upgrade_control,
                         }));
@@ -2423,10 +2755,95 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                         "another node process is still registered",
                     ));
                 }
+            } else if let Some(stored) = state
+                .nodes
+                .get(&r.node_id)
+                .and_then(|node| node.session.as_ref())
+                .filter(|session| session.routable && session.id == r.session_id)
+            {
+                // Continuation through a primary change: no live entry yet,
+                // but the stored session is this same node process in good
+                // standing. The monotonic sequence under the same session
+                // identity proves the node never restarted, so it continues
+                // serving without a full reconciliation — the Redis record is
+                // authoritative and routes stay open through the handover.
+                match r.heartbeat_sequence.cmp(&stored.sequence) {
+                    std::cmp::Ordering::Greater => inspected = true,
+                    std::cmp::Ordering::Equal => {
+                        // A retry of the report whose registration was
+                        // already persisted (the reply was lost across the
+                        // primary change): answer from the stored record
+                        // without writing — but rebuild the in-memory
+                        // heartbeat entry, so inspection and heartbeat
+                        // supervision on this primary treat the node as
+                        // live again instead of rejecting it until the next
+                        // heartbeat advances the sequence. The retried
+                        // answer carries the same registration upgrade
+                        // control a fresh registration would deliver.
+                        if r.reconciling {
+                            // The stored session is routable, so the report
+                            // that produced it was not reconciling; a
+                            // reconciling retry at the same sequence
+                            // contradicts the persisted record.
+                            return Err(Status::failed_precondition(
+                                "stored session is routable; retry contradicts reconciliation",
+                            ));
+                        }
+                        let shard_id = u32::try_from(state.nodes[&r.node_id].shard_id)
+                            .map_err(|_| Status::internal("shard overflow"))?;
+                        let upgrade_control = current_registration_control(
+                            &state.session,
+                            &state.nodes[&r.node_id],
+                            &r,
+                        )
+                        .await
+                        .map_err(status)?;
+                        state.lifecycle.revoke(&r.node_id);
+                        state.live.insert(
+                            r.node_id.clone(),
+                            LiveNode {
+                                expired: false,
+                                session: r.session_id.clone(),
+                                sequence: r.heartbeat_sequence,
+                                last_seen: tokio::time::Instant::now(),
+                                inspected: true,
+                                report: r.clone(),
+                                create_channel: Default::default(),
+                            },
+                        );
+                        // Rebuild the derived state the full registration
+                        // path maintains: the node leaves recovery, the
+                        // scheduler keeps its stored availability, and the
+                        // volume topology gets one refresh — the Greater
+                        // branch compares against the live entry inserted
+                        // above, so without this refresh a topology gap
+                        // would never be detected as a change.
+                        state.recovering.remove(&r.node_id);
+                        state.observe_metric_node(&r.node_id);
+                        if state.nodes[&r.node_id].node.available {
+                            state.scheduler.reconsider_node(&r.node_id);
+                        }
+                        let domains = service.volume_domains(&state).map_err(status)?;
+                        state.refresh_volume_topology(&domains).map_err(status)?;
+                        state.observe_live(&r.node_id);
+                        service.0.changed.notify_waiters();
+                        return Ok(Response::new(pb::RegisterNodeResponse {
+                            shard_id,
+                            coordinator_epoch: state.session.epoch(),
+                            upgrade_control,
+                        }));
+                    }
+                    std::cmp::Ordering::Less => {
+                        return Err(Status::failed_precondition("stale heartbeat"));
+                    }
+                }
             }
             if !r.reconciling && !inspected {
                 return Err(Status::failed_precondition("node requires reconciliation"));
             }
+            // Session replacement and reconciliation can revoke commit authority.
+            // Fence snapshots before the durable registration can change it.
+            state.lifecycle.revoke(&r.node_id);
             let saved = match state
                 .session
                 .register_session_with_scopes(
@@ -2445,7 +2862,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 Ok(saved) => saved,
                 Err(error) => {
                     if matches!(error, Error::Unavailable(_) | Error::Conflict) {
-                        state.needs_recovery = true;
+                        state.set_recovery(true);
                         service.0.changed.notify_waiters();
                     }
                     return Err(status(error));
@@ -2461,7 +2878,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                 .register_at(saved.node.clone(), saved.shard_id)
                 .map_err(status)?;
             if shard != saved.shard_id {
-                state.needs_recovery = true;
+                state.set_recovery(true);
                 return Err(Status::internal("node shard mismatch; recovery required"));
             }
             if !r.reconciling && inspected && saved.node.available {
@@ -2469,6 +2886,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             }
             state.nodes.insert(saved.node.id.clone(), saved);
             state.recovering.remove(&r.node_id);
+            state.observe_metric_node(&r.node_id);
             if !r.reconciling
                 && inspected
                 && state
@@ -2489,15 +2907,20 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     || old.report.reconciling != r.reconciling
                     || old.report.storage_mounts != r.storage_mounts
             });
-            if let Some(old) = state.live.remove(&r.node_id) {
+            let previous = state.live.remove(&r.node_id);
+            let create_channel = previous
+                .as_ref()
+                .map_or_else(Arc::default, |old| old.channel_for_registration(&r));
+            if let Some(old) = previous {
                 if old.session != r.session_id {
                     state
                         .retired_sessions
                         .insert((r.node_id.clone(), old.session));
                 }
             }
+            let node_id = r.node_id.clone();
             state.live.insert(
-                r.node_id.clone(),
+                node_id.clone(),
                 LiveNode {
                     expired: false,
                     session: r.session_id.clone(),
@@ -2505,12 +2928,14 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     last_seen: tokio::time::Instant::now(),
                     inspected,
                     report: r,
+                    create_channel,
                 },
             );
             if topology_changed {
                 let domains = service.volume_domains(&state).map_err(status)?;
                 state.refresh_volume_topology(&domains).map_err(status)?;
             }
+            state.observe_live(&node_id);
             service.0.changed.notify_waiters();
             Ok(Response::new(pb::RegisterNodeResponse {
                 shard_id: u32::try_from(shard).map_err(|_| Status::internal("shard overflow"))?,
@@ -2532,7 +2957,13 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         }
         trace
             .run_result(async {
-                if self.0.peers.authenticate(&request)? != Principal::ApiServer {
+                self.admission()?;
+                if !self
+                    .0
+                    .peers
+                    .authenticate(&request)?
+                    .satisfies(&Principal::ApiServer)
+                {
                     return Err(Status::permission_denied("Frontend caller required"));
                 }
                 let result = Box::pin(self.create_from_request(request.into_inner())).await;
@@ -2568,12 +2999,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     let state = self.0.state.lock().await;
                     (
                         state.session.clone(),
-                        state.environments.get(&r.environment_id).cloned(),
+                        state.lifecycle.environments.get(&r.environment_id),
                     )
                 };
                 let stored = match cached {
                     Some(stored) if stored.result.is_none() => stored,
-                    _ => session.get(&r.environment_id).await.map_err(status)?,
+                    _ => Arc::new(session.get(&r.environment_id).await.map_err(status)?),
                 };
                 let state = self.0.state.lock().await;
                 match principal {
@@ -2582,6 +3013,12 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     // public endpoint's configured authentication mode.
                     Principal::Ingress => (),
                     Principal::Node(ref id) if id == &stored.assignment.node_id => (),
+                    // Node-level peers also serve API Server/Ingress roles.
+                    // Preserve tenant isolation whenever a caller context is
+                    // present; otherwise only the owner node may read.
+                    Principal::Node(_) if r.caller.is_some() => {
+                        tenant(r.caller.as_ref(), &stored.spec.tenant_id)?
+                    }
                     _ => {
                         return Err(Status::permission_denied(
                             "caller may not read this environment",
@@ -2593,7 +3030,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                     .get(&stored.assignment.node_id)
                     .ok_or_else(|| Status::unavailable("owner node missing"))?;
                 Ok(Response::new(pb::GetEnvironmentResponse {
-                    record: Some((&stored).try_into().map_err(status)?),
+                    record: Some(stored.as_ref().try_into().map_err(status)?),
                     node_address: node.address.clone(),
                     relay_address: node.proxy_address.clone(),
                 }))
@@ -2608,6 +3045,10 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             adx_observability::trace::Trace::rpc("coordinator.commit_environment", &request);
         trace
             .run_result(async {
+                // In-flight tail of an already-admitted create (see
+                // admission()): the environment was accepted before the
+                // drain; the owning node's commit finishes under the
+                // still-held lease.
                 let principal = self.0.peers.authenticate(&request)?;
                 let r = request.into_inner();
                 let record: EnvironmentRecord = r
@@ -2794,10 +3235,14 @@ mod cancellation_tests {
         }
     }
 
-    #[tokio::test]
-    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
-    async fn expiry_waits_for_local_claim_then_preserves_its_assignment() {
-        let mut redis = cancellation_test_redis::Redis::new().await;
+    async fn claim_fixture() -> (
+        cancellation_test_redis::Redis,
+        Session,
+        CoordinatorRpc,
+        EnvironmentSpec,
+        mpsc::Receiver<PendingClaim>,
+    ) {
+        let redis = cancellation_test_redis::Redis::new().await;
         let session = redis.store().await.begin(1).await.unwrap();
         let mut rpc = CoordinatorRpc::new(
             session.clone(),
@@ -2810,7 +3255,7 @@ mod cancellation_tests {
         .unwrap();
         // Replace the batch consumer so persistence is released at an exact
         // boundary, without sleeps or a race against the real batch window.
-        let (sender, mut claims) = mpsc::channel(1);
+        let (sender, claims) = mpsc::channel(1);
         // Volume notifications retain a Weak reference. Rebuild the uniquely
         // owned fixture so replacing the consumer does not require zero Weak refs.
         let mut inner = Arc::try_unwrap(rpc.0).ok().expect("fixture has one owner");
@@ -2856,11 +3301,23 @@ mod cancellation_tests {
                     sequence: 1,
                     last_seen: tokio::time::Instant::now(),
                     inspected: true,
-                    report: pb::RegisterNodeRequest::default(),
+                    report: pb::RegisterNodeRequest {
+                        session_id: "boot".into(),
+                        node_address: "127.0.0.1:1".into(),
+                        ..Default::default()
+                    },
+                    create_channel: Default::default(),
                 },
             );
         }
-        let claiming = tokio::spawn({
+        (redis, session, rpc, spec, claims)
+    }
+
+    fn start_claim(
+        rpc: &CoordinatorRpc,
+        spec: &EnvironmentSpec,
+    ) -> tokio::task::JoinHandle<std::result::Result<pb::ClaimEnvironmentResponse, Status>> {
+        tokio::spawn({
             let service = rpc.clone();
             let spec = spec.clone();
             async move {
@@ -2869,7 +3326,7 @@ mod cancellation_tests {
                         "node".into(),
                         pb::ClaimEnvironmentRequest {
                             create_deadline_unix_millis: 0,
-                            request_id: String::new(),
+                            request_id: "claim-request".into(),
                             spec: Some(spec.into()),
                             node_session_id: "boot".into(),
                             devices: vec![],
@@ -2882,12 +3339,43 @@ mod cancellation_tests {
                     )
                     .await
             }
-        });
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn expiry_waits_for_local_claim_then_preserves_its_assignment() {
+        let (mut redis, session, rpc, spec, mut claims) = claim_fixture().await;
+        let claiming = start_claim(&rpc, &spec);
         let pending = claims.recv().await.unwrap();
+        session
+            .set_node_scheduling("node", true, false)
+            .await
+            .unwrap();
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(crate::autoscaling::serve(listener, rpc.clone()));
+        let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+        socket.write_all(b"GET /instance-manager/query-tenant-instances?node_id=node HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut status_line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::io::BufReader::new(socket).read_line(&mut status_line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(status_line.split_whitespace().nth(1), Some("503"));
+        server.abort();
+        session
+            .set_node_scheduling("node", false, true)
+            .await
+            .unwrap();
         let deadline = tokio::time::Instant::now();
         {
             let mut state = rpc.0.state.lock().await;
-            assert_eq!(state.claims_in_flight[&spec.id], 1);
+            assert_eq!(state.claims_in_flight[&spec.id]["node"], 1);
             state.scheduler.submit(spec.clone()).unwrap();
             state.specs.insert(spec.id.clone(), spec.clone());
             state.scheduling_deadlines.insert(spec.id.clone(), deadline);
@@ -2932,6 +3420,273 @@ mod cancellation_tests {
         assert_eq!(rpc.0.state.lock().await.scheduler.pending(0).unwrap(), 0);
         redis.crash();
     }
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn failed_collection_waits_for_claim_and_does_not_resurrect_its_owner() {
+        let (_redis, session, rpc, spec, mut claims) = claim_fixture().await;
+        let claiming = start_claim(&rpc, &spec);
+        let pending = claims.recv().await.unwrap();
+        let outcome = session
+            .claim(pending.spec, &pending.candidate)
+            .await
+            .unwrap();
+        rpc.0
+            .state
+            .lock()
+            .await
+            .invalidate_node("node")
+            .await
+            .unwrap();
+        // The durable claim succeeded, but the RPC has not consumed its result.
+        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 0);
+        assert!(session.get(&spec.id).await.unwrap().invalidated);
+        pending.response.send(Ok(outcome)).unwrap();
+        assert_eq!(
+            claiming.await.unwrap().unwrap_err().code(),
+            tonic::Code::Unavailable
+        );
+        {
+            let state = rpc.0.state.lock().await;
+            let current = state.lifecycle.environments.get(&spec.id).unwrap();
+            assert!(current.invalidated);
+            assert_eq!(
+                current.result.as_ref().unwrap().state,
+                EnvironmentState::Failed
+            );
+            assert!(!state
+                .scheduler
+                .snapshot()
+                .environments()
+                .contains_key(&spec.id));
+            assert!(state.claims_in_flight.is_empty());
+        }
+        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 1);
+        assert!(matches!(session.get(&spec.id).await, Err(Error::NotFound)));
+        let state = rpc.0.state.lock().await;
+        assert!(!state.lifecycle.environments.contains_key(&spec.id));
+        assert!(!state.lifecycle.requests.contains_key(&spec.id));
+        assert!(!state.lifecycle.deadlines.contains_key(&spec.id));
+        assert!(!state.specs.contains_key(&spec.id));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn completed_recovery_covers_multiple_late_claims_without_rearming() {
+        let (_redis, session, rpc, spec, mut claims) = claim_fixture().await;
+        {
+            let mut state = rpc.0.state.lock().await;
+            let mut node = state.nodes["node"].node.clone();
+            node.capacity.cpu_millis *= 3;
+            node.capacity.memory_bytes *= 3;
+            let stored = session
+                .register_session(
+                    node.clone(),
+                    "127.0.0.1:1".into(),
+                    "127.0.0.1:2".into(),
+                    Some(NodeSession {
+                        id: "boot".into(),
+                        sequence: 1,
+                        routable: true,
+                    }),
+                )
+                .await
+                .unwrap();
+            state.scheduler.register(node).unwrap();
+            state.nodes.insert("node".into(), stored);
+        }
+        let mut delayed = Vec::new();
+        for index in 0..3 {
+            let mut spec = spec.clone();
+            spec.id = format!("recovered-claim-{index}");
+            let claiming = start_claim(&rpc, &spec);
+            let pending = claims.recv().await.unwrap();
+            let outcome = session
+                .claim(pending.spec, &pending.candidate)
+                .await
+                .unwrap();
+            delayed.push((spec.id, claiming, pending.response, outcome));
+        }
+        rpc.0.state.lock().await.set_recovery(true);
+        let generation = {
+            let state = rpc.0.recovered_state().await.unwrap();
+            assert!(!state.needs_recovery);
+            for (id, _, _, outcome) in &delayed {
+                assert_eq!(
+                    state.lifecycle.environments.get(id).unwrap().assignment,
+                    outcome.record().assignment
+                );
+            }
+            state.recovery_generation
+        };
+        for (id, claiming, response, outcome) in delayed {
+            let current = rpc
+                .0
+                .state
+                .lock()
+                .await
+                .lifecycle
+                .environments
+                .get(&id)
+                .unwrap();
+            response.send(Ok(outcome)).unwrap();
+            assert_eq!(
+                claiming.await.unwrap().unwrap_err().code(),
+                tonic::Code::Unavailable
+            );
+            let state = rpc.0.state.lock().await;
+            assert!(!state.needs_recovery);
+            assert_eq!(state.recovery_generation, generation);
+            assert!(Arc::ptr_eq(
+                &current,
+                &state.lifecycle.environments.get(&id).unwrap()
+            ));
+            // An unrelated subsequent request's recovery preflight is a no-op.
+            drop(state);
+            let state = rpc.0.recovered_state().await.unwrap();
+            assert_eq!(state.recovery_generation, generation);
+        }
+        assert!(rpc.0.state.lock().await.claims_in_flight.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn late_claim_missing_from_recovery_still_requires_repair() {
+        for full_recovery in [false, true] {
+            let (_redis, session, rpc, spec, mut claims) = claim_fixture().await;
+            let claiming = start_claim(&rpc, &spec);
+            let pending = claims.recv().await.unwrap();
+            {
+                let mut state = rpc.0.state.lock().await;
+                state.set_recovery(true);
+                if !full_recovery {
+                    state.set_recovery(false);
+                }
+            }
+            {
+                let state = if full_recovery {
+                    rpc.0.recovered_state().await.unwrap()
+                } else {
+                    rpc.0.state.lock().await
+                };
+                assert!(!state.lifecycle.environments.contains_key(&spec.id));
+            }
+            // A Claim can retry its durable write after a recovery barrier.
+            let outcome = session
+                .claim(pending.spec, &pending.candidate)
+                .await
+                .unwrap();
+            pending.response.send(Ok(outcome)).unwrap();
+            assert_eq!(
+                claiming.await.unwrap().unwrap_err().code(),
+                tonic::Code::Unavailable
+            );
+            assert!(rpc.0.state.lock().await.needs_recovery);
+            let state = rpc.0.recovered_state().await.unwrap();
+            assert!(!state.needs_recovery);
+            assert_eq!(
+                state
+                    .lifecycle
+                    .environments
+                    .get(&spec.id)
+                    .unwrap()
+                    .assignment,
+                session.get(&spec.id).await.unwrap().assignment
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; run control-rpc suite"]
+    async fn late_claim_revalidates_its_context_without_blocking_unrelated_progress() {
+        for change in ["unrelated", "running", "reconnected", "recovered"] {
+            let (_redis, session, rpc, spec, mut claims) = claim_fixture().await;
+            let claiming = start_claim(&rpc, &spec);
+            let pending = claims.recv().await.unwrap();
+            let outcome = session
+                .claim(pending.spec, &pending.candidate)
+                .await
+                .unwrap();
+            if change == "running" {
+                let mut running = outcome.record().effective_record();
+                running.state = EnvironmentState::Running;
+                running.revision = 1;
+                running.runtime.ip = Some(std::net::Ipv4Addr::new(10, 0, 0, 1).into());
+                session
+                    .publish_initial(running, &pending.candidate.request_id, "boot")
+                    .await
+                    .unwrap();
+                let current = session.get(&spec.id).await.unwrap();
+                rpc.0
+                    .state
+                    .lock()
+                    .await
+                    .accept_stored_claim(current)
+                    .unwrap();
+            } else {
+                let mut state = rpc.0.state.lock().await;
+                if change == "recovered" {
+                    state.set_recovery(true);
+                    state.set_recovery(false);
+                } else {
+                    let live = state.live.get_mut("node").unwrap();
+                    live.expired = change == "reconnected";
+                    let channel = live.channel_for_registration(&live.report);
+                    assert_eq!(
+                        Arc::ptr_eq(&live.create_channel, &channel),
+                        change == "unrelated"
+                    );
+                    live.create_channel = channel;
+                    live.expired = false;
+                    live.sequence += 1;
+                    live.last_seen = tokio::time::Instant::now();
+                    if change == "unrelated" {
+                        let mut other = spec.clone();
+                        other.id = "unrelated".into();
+                        state.scheduler.submit(other.clone()).unwrap();
+                        state.specs.insert(other.id.clone(), other);
+                        state.scheduler.generation = session.next_generation().unwrap();
+                    }
+                }
+            }
+            pending.response.send(Ok(outcome)).unwrap();
+            let result = claiming.await.unwrap();
+            let state = rpc.0.state.lock().await;
+            assert!(state.claims_in_flight.is_empty());
+            if change == "unrelated" {
+                assert!(matches!(
+                    result.unwrap().outcome,
+                    Some(pb::claim_environment_response::Outcome::Owned(_))
+                ));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    tonic::Code::Unavailable,
+                    "{change}"
+                );
+                if change == "running" {
+                    assert_eq!(
+                        state
+                            .lifecycle
+                            .environments
+                            .get(&spec.id)
+                            .unwrap()
+                            .result
+                            .as_ref()
+                            .unwrap()
+                            .state,
+                        EnvironmentState::Running
+                    );
+                } else {
+                    assert!(!state.lifecycle.environments.contains_key(&spec.id));
+                    assert!(!state
+                        .scheduler
+                        .snapshot()
+                        .environments()
+                        .contains_key(&spec.id));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2940,3 +3695,7 @@ mod checkpoint_gc_tests;
 mod publication_tests;
 #[cfg(test)]
 mod snapshot_publication_tests;
+
+#[cfg(test)]
+#[path = "rpc/memory_tests.rs"]
+mod memory_observation_tests;

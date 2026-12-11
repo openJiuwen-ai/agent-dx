@@ -15,7 +15,7 @@ use afs::{
         store::{Store, local_log::LocalLog},
     },
     node::{
-        rpc::{control::OwnerControlService, data::MtlsPeerAuthenticator, meta::GrpcRootMeta},
+        rpc::{control::OwnerControlService, meta::GrpcRootMeta},
         storage::LocalFs,
         vfs::ownerfs::{
             OwnerFs,
@@ -46,6 +46,28 @@ use tonic::{
 struct Certificates {
     dir: PathBuf,
     trusted: HashMap<Vec<u8>, String>,
+}
+
+struct TestPeerAuthenticator {
+    node_id_by_cert_der: HashMap<Vec<u8>, String>,
+}
+
+impl afs::node::rpc::data::PeerAuthenticator for TestPeerAuthenticator {
+    fn authenticate(
+        &self,
+        peer_cert_der: Option<&[u8]>,
+        _: Option<&str>,
+    ) -> afs_error::Result<String> {
+        peer_cert_der
+            .and_then(|cert_der| self.node_id_by_cert_der.get(cert_der))
+            .cloned()
+            .ok_or_else(|| {
+                afs_error::Error::coded(
+                    afs_error::NODE_OWNER_INVALID_GRANT,
+                    "test peer certificate is not mapped",
+                )
+            })
+    }
 }
 
 impl Certificates {
@@ -163,7 +185,7 @@ impl Certificates {
             ca_certificate: self.dir.join("ca.pem"),
             identity_certificate: self.dir.join(format!("{node}.pem")),
             identity_private_key: self.dir.join(format!("{node}.key")),
-            server_name: "localhost".into(),
+            allowed_node_ips: vec![],
         }
     }
 
@@ -264,7 +286,7 @@ impl Fixture {
         listener: TcpListener,
     ) -> JoinHandle<()> {
         let store = Arc::new(Store::open_log(backend).await.unwrap());
-        let mut meta = Meta::with_store_and_peer_identity(
+        let mut meta = Meta::with_store_and_test_peer_identity(
             "mkdir-test".into(),
             Observability::new().unwrap(),
             store.clone(),
@@ -382,15 +404,9 @@ impl Fixture {
             .unwrap(),
         );
         let fs = OwnerFs::new_local(roots, disk);
-        let authenticator = Arc::new(
-            MtlsPeerAuthenticator::new(
-                self.certs
-                    .trusted
-                    .iter()
-                    .map(|(cert, node)| (node.clone(), cert.clone())),
-            )
-            .unwrap(),
-        );
+        let authenticator = Arc::new(TestPeerAuthenticator {
+            node_id_by_cert_der: self.certs.trusted.clone(),
+        });
         let service = OwnerControlService::new(Default::default())
             .with_owner_locks(fs.peer_executor().unwrap(), authenticator)
             .into_server();
@@ -435,6 +451,7 @@ impl Fixture {
     fn prepare_request(&self, reservation: &RootReservation) -> PrepareOwnerRootRequest {
         let (uid, gid) = process_identity();
         PrepareOwnerRootRequest {
+            quota_limit_bytes: 0,
             reservation: Some(reservation.clone()),
             name: root_name(&reservation.root_id),
             mode: 0o750,
@@ -563,6 +580,7 @@ async fn persistent_mtls_prepare_replay_preserves_identity_and_permissions() {
     fixture.prepare(&home, "node-a", &reservation).await;
     let duplicate = OwnerControlClient::new(fixture.certs.channel(&home.endpoint, "node-a").await)
         .prepare_owner_root(PrepareOwnerRootRequest {
+            quota_limit_bytes: 0,
             reservation: Some(reservation.clone()),
             name: root_name(&reservation.root_id),
             mode: 0o777,
@@ -737,11 +755,14 @@ async fn persistent_mtls_activate_and_abort_cannot_both_commit() {
     let mut activate = fixture.owner_client("node-b").await;
     let mut abort = fixture.owner_client("node-b").await;
     let activate_request = ActivateRootRequest {
+        quota_limit_bytes: 0,
+        capacity_available_bytes: 0,
         request_id: "activate".into(),
         reservation: Some(reservation.clone()),
         local_prepare_id: "persisted-prepare-evidence".into(),
         parent_fsync_generation: 1,
         parent_fsync_complete: true,
+        adopted: false,
     };
     let abort_request = Fixture::abort_request(&reservation, "abort");
     let (activated, aborted) = tokio::join!(

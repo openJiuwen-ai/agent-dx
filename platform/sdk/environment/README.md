@@ -137,3 +137,7 @@ When adding Go/Rust/Java support:
 4. Add CI/build steps explicitly for that language; do not overload the Python
    package build.
 5. Keep root `build.sh` stable unless the release pipeline is updated deliberately.
+
+Read-only control queries use bounded retries for transient failures. The Python
+SDK also exposes `Environment.list()` for paginated directory reads; see
+[read retry semantics](python/README.md#read-only-control-queries-and-retries).

@@ -1,7 +1,7 @@
 //! Recover invalidated executions through normal ShardScheduler placement and a durable
 //! Paused record at a new generation. No image-start fallback is permitted.
 use super::*;
-use adx_core::scheduling::{LabelRequirement, LabelSelector, SelectorOp};
+use adx_core::scheduling::{LabelRequirement, LabelSelector, SelectorOp, WeightedSelector};
 use futures_util::{stream, StreamExt};
 
 pub(super) fn now() -> Result<u64> {
@@ -17,6 +17,33 @@ pub(super) fn checkpoint_spec(
     source: Option<&StoredNode>,
     excluded: &BTreeSet<String>,
     target: Option<&str>,
+) -> Result<EnvironmentSpec> {
+    checkpoint_placement(stored, checkpoint, source, excluded, target, false)
+}
+
+pub(super) fn checkpoint_resume_spec(
+    stored: &StoredEnvironment,
+    checkpoint: &adx_core::RestorePoint,
+    excluded: &BTreeSet<String>,
+    source_available: bool,
+) -> Result<EnvironmentSpec> {
+    checkpoint_placement(
+        stored,
+        Some(checkpoint),
+        None,
+        excluded,
+        None,
+        source_available,
+    )
+}
+
+fn checkpoint_placement(
+    stored: &StoredEnvironment,
+    checkpoint: Option<&adx_core::RestorePoint>,
+    source: Option<&StoredNode>,
+    excluded: &BTreeSet<String>,
+    target: Option<&str>,
+    source_available: bool,
 ) -> Result<EnvironmentSpec> {
     let (alias, scope, profile) = if let Some(point) = checkpoint {
         (
@@ -50,13 +77,21 @@ pub(super) fn checkpoint_spec(
     if spec.scheduling.required_node.is_empty() {
         spec.scheduling.required_node.push(LabelSelector::default());
     }
-    let excluded: Vec<_> = excluded
-        .iter()
-        .cloned()
-        .chain(std::iter::once(stored.assignment.node_id.clone()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let source_id = &stored.assignment.node_id;
+    let mut excluded = excluded.clone();
+    if !source_available {
+        excluded.insert(source_id.clone());
+    }
+    if !excluded.contains(source_id) {
+        spec.scheduling.preferred_node.push(WeightedSelector {
+            selector: LabelSelector {
+                match_labels: [("NODE_ID".into(), source_id.clone())].into(),
+                ..Default::default()
+            },
+            weight: 100,
+        });
+    }
+    let excluded: Vec<_> = excluded.into_iter().collect();
     for selector in &mut spec.scheduling.required_node {
         selector
             .expressions
@@ -65,11 +100,13 @@ pub(super) fn checkpoint_spec(
                 op: SelectorOp::In,
                 values: vec![value.clone()],
             }));
-        selector.expressions.push(LabelRequirement {
-            key: "NODE_ID".into(),
-            op: SelectorOp::NotIn,
-            values: excluded.clone(),
-        });
+        if !excluded.is_empty() {
+            selector.expressions.push(LabelRequirement {
+                key: "NODE_ID".into(),
+                op: SelectorOp::NotIn,
+                values: excluded.clone(),
+            });
+        }
         if let Some(target) = target {
             selector.expressions.push(LabelRequirement {
                 key: "NODE_ID".into(),
@@ -83,76 +120,125 @@ pub(super) fn checkpoint_spec(
 
 impl CoordinatorRpc {
     pub async fn recover_environments(&self) -> Result<usize> {
+        let view = self.0.lifecycle.recovery_view()?;
+        if !view.healthy {
+            return Err(Error::Unavailable("Coordinator recovery pending".into()));
+        }
+        let session = self.0.session.clone();
+        let coordinator_epoch = view.epoch;
+        let recovery_generation = view.generation;
+        if session.epoch() != coordinator_epoch {
+            return Err(Error::Conflict);
+        }
+        let upgrade = session.upgrade_task().await?;
+        let upgrade_owned = |id: &str| {
+            upgrade.as_ref().is_some_and(|task| {
+                task.active()
+                    && task
+                        .operations
+                        .values()
+                        .any(|op| op.environment_id == id && !op.settled())
+            })
+        };
+        let now = now()?;
+        let candidates = self
+            .maintenance_candidates(
+                maintenance::Cursor::RecoveryAdmission,
+                coordinator_epoch,
+                recovery_generation,
+                |record| !upgrade_owned(&record.spec.id) && record.recovery_point(now).is_some(),
+            )
+            .await?;
         let mut blocked = None;
-        let work = {
-            let mut state = self.0.state.lock().await;
-            state.healthy()?;
-            let now = now()?;
-            let upgrade = state.session.upgrade_task().await?;
-            let upgrade_owned = |id: &str| {
-                upgrade.as_ref().is_some_and(|task| {
-                    task.active()
-                        && task
-                            .operations
-                            .values()
-                            .any(|op| op.environment_id == id && !op.settled())
-                })
+        for stored in candidates {
+            let point = stored.recovery_point(now).ok_or(Error::Conflict)?;
+            let point = session.ordinary_recovery_point(&stored.spec, point);
+            let spec = match checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None) {
+                Ok(spec) => spec,
+                Err(error @ Error::Invalid(_)) => {
+                    blocked.get_or_insert(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
-            // v2 extension point — pressure evacuation trigger. The filter
-            // below enumerates failure recovery only (invalidated && Failed
-            // via recovery_point). Pressure evacuation adds a second
-            // predicate over the same execution path (constraint injection,
-            // submit_recovery, reserve_recovery CAS, recover_environment
-            // RPC — all unchanged):
-            //   assignment.node_id in nodes whose live report sets
-            //     pressure_disposition == NODE_PRESSURE_DISPOSITION_RELOCATION
-            //   && state == Paused && !resources_held
-            //   && checkpoint.artifact.storage != "local" && !checkpoint.expired(now)
-            // v1: the coordinator never reads RegisterNodeRequest.pressure_disposition.
-            let candidates: Vec<_> = state
-                .environments
-                .values()
-                .filter(|i| !upgrade_owned(&i.spec.id) && i.recovery_point(now).is_some())
-                .cloned()
-                .collect();
-            for stored in candidates {
-                let domains = self.volume_domains(&state)?;
-                state.prepare_volumes(&stored.spec, &domains).await?;
-                let point = stored.recovery_point(now).ok_or(Error::Conflict)?;
-                let point = state.session.ordinary_recovery_point(&stored.spec, point);
-                let spec =
-                    match checkpoint_spec(&stored, Some(&point), None, &BTreeSet::new(), None) {
-                        Ok(spec) => spec,
-                        Err(error @ Error::Invalid(_)) => {
-                            adx_observability::warn!(environment_id=%stored.spec.id, error=%error,
-                            "checkpoint recovery admission blocked");
-                            blocked.get_or_insert(error);
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                state.scheduler.submit_recovery(spec)?;
-            }
-            // Each ShardScheduler round already has its own attempt/time budget.
-            for _ in 0..state.scheduler.shards.len() {
-                if state.drive().await? {
-                    self.0.changed.notify_waiters();
+            let publication = self
+                .create_guard(format!("publication:{}", stored.spec.id))
+                .await;
+            {
+                let state = self.0.state.lock().await;
+                state.healthy()?;
+                if state.session.epoch() != coordinator_epoch
+                    || state.recovery_generation != recovery_generation
+                    || !state
+                        .lifecycle
+                        .environments
+                        .get(&stored.spec.id)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &stored))
+                {
+                    continue;
                 }
             }
-            let cursor = state.recovery_cursor.clone().unwrap_or_default();
-            let work: Vec<_> = state
-                .environments
-                .values()
-                .filter(|i| i.spec.id > cursor)
-                .chain(state.environments.values().filter(|i| i.spec.id <= cursor))
-                .filter(|i| {
-                    !upgrade_owned(&i.spec.id)
-                        && !i.invalidated
-                        && i.recovery.as_ref().is_some_and(|r| r.pending)
-                })
-                .filter_map(|i| {
-                    let node = state.nodes.get(&i.assignment.node_id)?;
-                    let live = state.live.get(&i.assignment.node_id)?;
+            let volumes = if crate::storage::has_volumes(&stored.spec) {
+                Some(
+                    self.prepare_volumes_locked(&stored.spec, &publication)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let mut state = self.0.state.lock().await;
+            state.healthy()?;
+            if state.session.epoch() != coordinator_epoch
+                || state.recovery_generation != recovery_generation
+                || !state
+                    .lifecycle
+                    .environments
+                    .get(&stored.spec.id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &stored))
+            {
+                continue;
+            }
+            if let Some(evidence) = volumes {
+                evidence.validate(&state)?;
+            }
+            state.scheduler.submit_recovery(spec)?;
+        }
+        let rounds = { self.0.state.lock().await.scheduler.shards.len() };
+        for _ in 0..rounds {
+            self.drive_scheduling().await?;
+        }
+        let candidates = self
+            .maintenance_candidates(
+                maintenance::Cursor::RecoveryExecution,
+                coordinator_epoch,
+                recovery_generation,
+                |record| {
+                    !upgrade_owned(&record.spec.id)
+                        && !record.invalidated
+                        && record
+                            .recovery
+                            .as_ref()
+                            .is_some_and(|recovery| recovery.pending)
+                },
+            )
+            .await?;
+        let work = {
+            let state = self.0.state.lock().await;
+            state.healthy()?;
+            if state.session.epoch() != coordinator_epoch
+                || state.recovery_generation != recovery_generation
+            {
+                return Err(Error::Conflict);
+            }
+            candidates
+                .into_iter()
+                .filter_map(|record| {
+                    let current = state.lifecycle.environments.get(&record.spec.id)?;
+                    if !Arc::ptr_eq(&current, &record) {
+                        return None;
+                    }
+                    let node = state.nodes.get(&record.assignment.node_id)?;
+                    let live = state.live.get(&record.assignment.node_id)?;
                     if !live.inspected
                         || live.report.reconciling
                         || live.expired
@@ -162,24 +248,29 @@ impl CoordinatorRpc {
                     }
                     Some((
                         node.clone(),
-                        i.result.clone()?,
-                        i.resume
+                        record.result.clone()?,
+                        record
+                            .resume
                             .as_ref()
                             .and_then(|intent| intent.run_timeout_seconds),
                     ))
                 })
-                .take(16)
-                .collect();
-            state.recovery_cursor = work.last().map(|(_, record, _)| record.spec.id.clone());
-            work
+                .collect::<Vec<_>>()
         };
         let results = stream::iter(work.into_iter().map(|(node, record, timeout)| {
-            self.recover_record(node, record, timeout, self.0.timeout, false)
+            self.recover_record(
+                node,
+                record,
+                timeout,
+                self.0.timeout,
+                false,
+                coordinator_epoch,
+            )
         }))
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
-        let completed = results.iter().filter(|r| r.is_ok()).count();
+        let completed = results.iter().filter(|result| result.is_ok()).count();
         if let Some(error) = results.into_iter().find_map(Result::err).or(blocked) {
             return Err(error);
         }
@@ -194,6 +285,7 @@ impl CoordinatorRpc {
         run_timeout_seconds: Option<u64>,
         timeout: Duration,
         require_running: bool,
+        coordinator_epoch: u64,
     ) -> RpcFuture<'_, EnvironmentRecord> {
         Box::pin(async move {
             let assignment = record.assignment.clone();
@@ -214,6 +306,7 @@ impl CoordinatorRpc {
                         run_timeout_seconds,
                         record: Some(record.try_into()?),
                         node_session_id: session.clone(),
+                        coordinator_epoch,
                     })
                     .await
                     .map_err(adx_protocol::dependency_status)?
@@ -279,6 +372,60 @@ mod tests {
             runtime_classes: vec!["runsc".into()],
         };
         (stored, point, node)
+    }
+
+    #[test]
+    fn invalidated_resume_prefers_its_source_and_excludes_a_definitive_rejection() {
+        let (mut stored, point, target) = fixture();
+        stored.invalidated = true;
+        let mut source = target.clone();
+        source.id = stored.assignment.node_id.clone();
+        source.labels.insert("NODE_ID".into(), source.id.clone());
+        let mut scheduler = Coordinator::new(1, Placement::Pack).unwrap();
+        scheduler.register(target).unwrap();
+        scheduler.register(source.clone()).unwrap();
+        let mut excluded = BTreeSet::new();
+        let preferred = checkpoint_resume_spec(&stored, &point, &excluded, true).unwrap();
+        assert!(preferred.scheduling.matches_node(&source.labels));
+        assert_eq!(
+            scheduler.recovery_candidate(&preferred).unwrap().as_deref(),
+            Some("source")
+        );
+        let offline = checkpoint_resume_spec(&stored, &point, &excluded, false).unwrap();
+        assert!(!offline.scheduling.matches_node(&source.labels));
+        excluded.insert(source.id.clone());
+        let rejected = checkpoint_resume_spec(&stored, &point, &excluded, true).unwrap();
+        assert!(!rejected.scheduling.matches_node(&source.labels));
+        assert_eq!(
+            scheduler.recovery_candidate(&rejected).unwrap().as_deref(),
+            Some("target")
+        );
+    }
+
+    #[test]
+    fn quota_failed_checkpoint_is_not_a_recovery_candidate() {
+        let (mut stored, point, _) = fixture();
+        stored.invalidated = true;
+        let mut record = stored.effective_record();
+        record.state = EnvironmentState::Failed;
+        record.resources_held = false;
+        record.checkpoint = Some(point);
+        stored.result = Some(record);
+        assert!(stored.recovery_point(0).is_some());
+
+        stored.result.as_mut().unwrap().failure = Some(adx_core::RuntimeFailure {
+            reason: adx_core::RuntimeFailureReason::WorkspaceQuotaExceeded,
+            exit_code: None,
+            probe_failure: None,
+            quota: Some(adx_core::WorkspaceQuota {
+                host_path: "/mnt/sfs/workspaces/tenant-a".into(),
+                quota_bytes: 1,
+                usage_bytes: 2,
+                sampled_at_unix_millis: 3,
+            }),
+            message: "workspace usage exceeds quota".into(),
+        });
+        assert!(stored.recovery_point(0).is_none());
     }
 
     #[test]
@@ -455,6 +602,7 @@ mod tests {
                                     source_generation: 1,
                                     source_revision: 1,
                                     source_stopped_revision: Some(1),
+                                    retry_target_admission: false,
                                     source_session_id: "source-session".into(),
                                     target_session_id: "target-session".into(),
                                     was_running: resume,
@@ -516,9 +664,14 @@ mod tests {
                 session.commit(failed).await.unwrap();
                 state.invalidate_node("source").await.unwrap();
             }
-            for _ in 0..state.scheduler.shards.len() {
-                state.drive().await.unwrap();
+            let rounds = state.scheduler.shards.len();
+            drop(state);
+            for _ in 0..rounds {
+                rpc.drive_scheduling().await.unwrap_or_else(|error| {
+                    panic!("planned transfer resume={resume}, fault={fault}: {error:?}")
+                });
             }
+            let mut state = rpc.0.state.lock().await;
             let current = session.get("move").await.unwrap();
             if fault == "none" {
                 assert_eq!(current.assignment.node_id, "target");
@@ -700,6 +853,7 @@ mod tests {
                     last_seen: tokio::time::Instant::now(),
                     inspected: false,
                     report: pb::RegisterNodeRequest::default(),
+                    create_channel: Default::default(),
                 },
             );
         }

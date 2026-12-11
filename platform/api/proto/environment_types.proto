@@ -26,6 +26,15 @@ message EnvironmentSpec {
   reserved "template_identity";
   RunPolicy run_policy = 15;
   EnvdServiceConfig envd = 16;
+  // Create-only policy from the API Server. Consumed after snapshot defaults
+  // are resolved, before admission; absent from persisted/normalized specs.
+  ResourceOversubscription snapshot_oversubscription = 17;
+}
+
+message ResourceOversubscription {
+  double cpu = 1;
+  double memory = 2;
+  double disk = 3;
 }
 
 // Optional deployment-owned guest service, independent of compatibility routing.
@@ -179,6 +188,10 @@ message WorkloadProcess {
   optional string user = 3;
   optional string cwd = 4;
 }
+message ProcessUser {
+  uint32 uid = 1;
+  uint32 gid = 2;
+}
 message ExecutionOptions {
   RootfsSpec rootfs = 1;
   repeated MountSpec mounts = 2;
@@ -201,6 +214,12 @@ message ExecutionOptions {
   WorkloadProcess process = 17;
   repeated NetworkRule protected_ingress = 18;
   repeated uint32 private_service_ports = 19;
+  // Presence distinguishes the fresh-start default from an explicit restore override.
+  optional bool prefer_image_path = 20;
+  // Missing preserves the OCI user; a present zero-valued message selects root.
+  ProcessUser process_user = 21;
+  optional uint32 tunnel_http_timeout_seconds = 22;
+  optional uint32 tunnel_max_inflight = 23;
 }
 
 enum IdleAction { IDLE_ACTION_DELETE = 0; IDLE_ACTION_PAUSE = 1; }
@@ -243,6 +262,9 @@ message EnvironmentRecord {
   // Coordinator-owned response metadata: the request that created this lifetime.
   // Node lifecycle commits do not set or replace it.
   string creation_request_id = 16;
+  // First assignment of this logical lifetime, retained across recovery.
+  // Zero means the producer does not provide Coordinator-owned identity.
+  uint64 creation_generation = 17;
   ExecutionObservation observation = 15;
   EnvironmentSpec spec = 1;
   Assignment assignment = 2;
@@ -263,10 +285,21 @@ message EnvironmentRecord {
 
 message RuntimeFailure {
   ProbeFailure probe_failure = 4;
-  enum Reason { REASON_UNSPECIFIED = 0; REASON_OOM_KILLED = 1; REASON_EXITED = 2; REASON_MISSING = 3; REASON_PROBE_FAILED = 4; REASON_DEADLINE_EXCEEDED = 5; }
+  enum Reason { REASON_UNSPECIFIED = 0; REASON_OOM_KILLED = 1; REASON_EXITED = 2; REASON_MISSING = 3; REASON_PROBE_FAILED = 4; REASON_DEADLINE_EXCEEDED = 5; REASON_RUNTIME_STOPPED = 6; REASON_WORKSPACE_QUOTA_EXCEEDED = 7; }
   Reason reason = 1;
   optional int32 exit_code = 2;
   string message = 3;
+  // Set exactly when reason is REASON_WORKSPACE_QUOTA_EXCEEDED.
+  WorkspaceQuota quota = 5;
+}
+
+// External quota evidence supplied by the monitoring service that requested a
+// workspace quota termination; retained verbatim in the failure record.
+message WorkspaceQuota {
+  string host_path = 1;
+  uint64 quota_bytes = 2;
+  uint64 usage_bytes = 3;
+  uint64 sampled_at_unix_millis = 4;
 }
 
 message Runtime { string id = 1; string ip = 2; }
@@ -287,6 +320,15 @@ message EnvironmentResult {
   uint32 retry_count = 5;
   string retry_first_error_code = 6;
   string retry_first_error_message = 7;
+  CreateDirectorySeed directory_seed = 8;
+}
+
+// A Coordinator publication snapshot that includes the returned create record.
+message CreateDirectorySeed {
+  uint64 epoch = 1;
+  uint64 revision = 2;
+  string node_address = 3;
+  string relay_address = 4;
 }
 
 message ExecutionObservation {

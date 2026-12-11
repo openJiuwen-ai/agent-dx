@@ -2,6 +2,7 @@ schema_version: 1
 package_dir: /opt/adx/current
 state_dir: /opt/adx/run/node
 redis_url: redis://redis.internal:6379/
+# rediss:// requires redis_tls_ca/redis_tls_cert/redis_tls_key (or ADX_REDIS_TLS_{CA,CERT,KEY})
 namespace: adx
 restart_delay_ms: 1000
 stop_timeout_seconds: 90
@@ -11,14 +12,14 @@ services:
     role: adxlet
     config:
       node_id: node-1
-      listen: 0.0.0.0:19001
+      listen: 10.0.0.10:19001
       advertised_address: node-1.internal:19001
       proxy_address: node-1.internal:19002
       tls:
         ca: /opt/adx/config/tls/ca.pem
         certificate: /opt/adx/config/tls/node-1.pem
         private_key: /opt/adx/config/tls/node-1.key
-        server_name: adx.internal
+        server_name: auto
         peers:
           coordinator: /opt/adx/config/tls/coordinator.der
           apiserver: /opt/adx/config/tls/apiserver.der
@@ -38,6 +39,7 @@ services:
         key_file: /opt/adx/data/runtime-control-key
       execd_env: {}
       checkpoint_dir: /opt/adx/data/checkpoints
+      max_concurrent_checkpoints: 100
       # Cross-node recovery: declare the exact runsc executable used by sandboxd.
       # checkpoint_runtime_binaries:
       #   runsc: /usr/local/bin/runsc
@@ -49,7 +51,7 @@ services:
       metrics_listen: 127.0.0.1:19091
     env:
       ADX_DATA_PLANE_RELAY_ACTIVITY_UDS_DIR: /opt/adx/run/node
-      ADX_DATA_PLANE_RELAY_BIND: 0.0.0.0:19002
+      ADX_DATA_PLANE_RELAY_BIND: 10.0.0.10:19002
       ADX_DATA_PLANE_RELAY_ADVERTISE_ADDRESS: node-1.internal:19002
       ADX_DATA_PLANE_ALLOWED_TARGET_CIDRS: 10.88.0.0/16
       ADX_DATA_PLANE_ALLOWED_INGRESS_CIDRS: 127.0.0.1/32

@@ -5,8 +5,10 @@
 # Meta must not have kept every version.
 set -u
 python3 - "$ROOT/mnt" "$ROOT/mnt-b" <<'PY'
-import os, sys, time, hashlib, json, urllib.request
+import os, sys, time, hashlib, json
 a, b = sys.argv[1], sys.argv[2]
+sys.path.insert(0, os.environ["FAULTS"])
+from ns_http import get_text
 MiB = 1 << 20
 def drop(): open("/proc/sys/vm/drop_caches", "w").write("3\n")
 def whole(fd):
@@ -15,7 +17,7 @@ def whole(fd):
         chunk = os.pread(fd, MiB, off)
         if not chunk: return bytes(out)
         out += chunk; off += len(chunk)
-def store(): return json.loads(urllib.request.urlopen("http://127.0.0.1:7401/v1/store").read())["entities"]
+def store(): return json.loads(get_text(f"{os.environ['META_HTTP_URL']}/v1/store"))["entities"]
 w = os.open(a + "/pinned", os.O_CREAT | os.O_RDWR, 0o644)
 os.write(w, os.urandom(8 * MiB)); os.fsync(w)
 reader = None; expected = None; ok = True

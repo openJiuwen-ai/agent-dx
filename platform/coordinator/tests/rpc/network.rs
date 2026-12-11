@@ -89,6 +89,7 @@ async fn network_create_preserves_tenant_session_and_api_key_checks() {
     let mut register = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
         checkpoint_scopes: vec![],
         storage_mounts: Default::default(),
         runtime_classes: vec![
@@ -113,13 +114,17 @@ async fn network_create_preserves_tenant_session_and_api_key_checks() {
         connect(ma, Principal::Node("node".into())).await,
     );
     worker.register_node(register.clone()).await.unwrap();
-    worker
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "boot-1".into(),
-        })
-        .await
-        .unwrap();
+    receive_inspection(
+        worker
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot-1".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap();
     register.heartbeat_sequence = 2;
     register.reconciling = false;
     register.accepting_allocations = true;
@@ -268,6 +273,7 @@ async fn create_retries_ready_delivery_and_lost_response_within_original_deadlin
     let mut register = pb::RegisterNodeRequest {
         pressure: None,
         pressure_disposition: Default::default(),
+        admission_blockers: vec![],
         storage_mounts: Default::default(),
         runtime_classes: vec!["runc".into()],
         session_id: "boot-1".into(),
@@ -283,13 +289,17 @@ async fn create_retries_ready_delivery_and_lost_response_within_original_deadlin
         checkpoint_scopes: vec![],
     };
     worker.register_node(register.clone()).await.unwrap();
-    worker
-        .inspect_node(pb::InspectNodeRequest {
-            node_id: "node".into(),
-            session_id: "boot-1".into(),
-        })
-        .await
-        .unwrap();
+    receive_inspection(
+        worker
+            .inspect_node(pb::InspectNodeRequest {
+                node_id: "node".into(),
+                session_id: "boot-1".into(),
+                ..Default::default()
+            })
+            .await,
+    )
+    .await
+    .unwrap();
     register.heartbeat_sequence = 2;
     register.reconciling = false;
     register.accepting_allocations = true;
@@ -390,6 +400,8 @@ async fn create_retries_ready_delivery_and_lost_response_within_original_deadlin
             caller: caller(),
             node_session_id: String::new(),
             failed_revision: None,
+            coordinator_epoch: 0,
+            termination: None,
         })
         .await
         .unwrap();

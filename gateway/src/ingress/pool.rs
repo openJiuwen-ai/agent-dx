@@ -26,6 +26,11 @@ const H2_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 const H2_CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
+/// A final response from Relay rejecting the CONNECT stream.
+#[derive(Debug, thiserror::Error)]
+#[error("node proxy rejected CONNECT: {0}")]
+pub(super) struct ConnectRejected(pub StatusCode);
+
 #[derive(Clone)]
 pub struct H2PoolConfig {
     pub connections_per_node: usize,
@@ -145,6 +150,16 @@ impl H2ConnectionPool {
         target: &ConnectTarget,
         passive: bool,
     ) -> io::Result<(h2::SendStream<Bytes>, h2::RecvStream, PoolStreamGuard)> {
+        self.connect_observed(node, target, passive, None).await
+    }
+
+    pub(super) async fn connect_observed(
+        &self,
+        node: &str,
+        target: &ConnectTarget,
+        passive: bool,
+        tunnel_id: Option<&str>,
+    ) -> io::Result<(h2::SendStream<Bytes>, h2::RecvStream, PoolStreamGuard)> {
         let mut last_error = None;
         for _ in 0..2 {
             let (sender, pool) = self.sender_for(node).await?;
@@ -171,6 +186,9 @@ impl H2ConnectionPool {
                 .header(H_TARGET_IP, target.target_ip.to_string())
                 .header(H_TARGET_PORT, target.target_port.to_string())
                 .header(H_REQUEST_ID, &target.request_id);
+            if let Some(tunnel_id) = tunnel_id {
+                request = request.header(crate::common::protocol::H_TUNNEL_ID, tunnel_id);
+            }
             if passive {
                 request = request.header(
                     crate::common::protocol::H_ACTIVITY_CLASS,
@@ -188,10 +206,11 @@ impl H2ConnectionPool {
                 }
             };
             let response = response.await.map_err(io_error)?;
-            if response.status() != StatusCode::OK {
+            let status = response.status();
+            if status != StatusCode::OK {
                 return Err(io::Error::new(
-                    status_to_error_kind(response.status()),
-                    format!("node proxy rejected CONNECT: {}", response.status()),
+                    status_to_error_kind(status),
+                    ConnectRejected(status),
                 ));
             }
             pool.active_streams.fetch_add(1, Ordering::Relaxed);
@@ -282,12 +301,16 @@ impl H2ConnectionPool {
         let tcp = TcpStream::connect(node).await?;
         tcp.set_nodelay(true)?;
         if let Some(tls_config) = &self.config.tls_config {
-            let server_name = self.config.tls_server_name.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "node TLS server name is required",
-                )
-            })?;
+            // Explicit name wins; otherwise derive it from the target node so
+            // IP-SAN certificates are validated per connection.
+            let server_name = match self.config.tls_server_name.as_deref() {
+                Some(name) if !adx_transport::tls::is_auto_server_name(name) => name.to_owned(),
+                _ => node
+                    .rsplit_once(':')
+                    .map(|(host, _)| host)
+                    .unwrap_or(node)
+                    .to_owned(),
+            };
             let server_name = ServerName::try_from(server_name)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
             let io = TlsConnector::from(tls_config.clone())

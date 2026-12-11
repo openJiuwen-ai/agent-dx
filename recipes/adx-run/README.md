@@ -1,0 +1,39 @@
+# adx-run：按需运行 Agent
+
+`adx-run` 是 Agent DX 的可选 Agent 能力。你可以用模板定义 Agent 的镜像、资源和服务端口，为用户分配稳定的绑定，并在首次访问时启动运行环境。业务服务可以通过 HTTP、WebSocket 或 SSH 接入。
+
+## 快速开始
+
+以下步骤使用无 TLS、单租户模式。需要多租户鉴权或 TLS 时，请先选择相应的部署方式。[选择部署方式](deploy/quickstart.md#选择部署方式)
+
+1. 部署执行平台，准备能调度工作负载的节点。[Core Helm 快速部署](../../docs/deployment/helm-quickstart.md)
+2. 在同一命名空间安装 `adx-run`，并将入口转发到本机。[安装 adx-run](deploy/quickstart.md#安装-adx-run)
+3. 构建一个 HTTP 服务镜像，发布模板，再向指定绑定发送第一条请求。[启动第一个 Agent](deploy/quickstart.md#构建一个-http-服务镜像)
+
+可以用业务网关案例练习为账号分配绑定并按需启动 Agent，也可以用 Agent Core 案例按需创建独立的工具沙箱。[快速开始与案例](quickstart.md)
+
+## 模板、绑定与运行环境
+
+| 概念 | 用途 |
+| --- | --- |
+| 模板（`Template`） | 定义 Agent 的镜像、资源、服务端口和运行策略。发布后的模板版本不可变。 |
+| 别名（`Alias`） | 给一组模板版本提供固定名称，按权重分配绑定，便于灰度升级。 |
+| 绑定（`AgentBinding`） | 保存业务实例的逻辑身份及其当前使用的模板版本和 Environment。业务网关可以为每个账号分配一个绑定。 |
+| 运行环境（`Environment`） | 由 Agent DX 平台负责调度、执行、暂停和恢复。首次访问启动环境后，后续请求沿同一绑定访问。 |
+
+## 首次请求如何启动 Agent
+
+1. 请求向 `adx-run-ingress` 提供模板目标（`target`）和绑定 ID（`X-ADX-Binding-Id`）。模板目标可指定数字版本或别名。
+2. `adx-activator` 解析实际模板版本和服务端口，为该身份创建或复用绑定，并通过 Environment API 申请运行环境。
+3. 环境就绪后，入口把请求转发给镜像中的业务服务。再次访问时沿用同一模板目标和绑定 ID。
+
+## 接入与部署资料
+
+| 要了解的内容 | 文档 |
+| --- | --- |
+| 认证、模板和绑定管理、HTTP、WebSocket 与 SSH 接入 | [接口与配置参考](reference.md) |
+| 镜像入口、Golden Snapshot、挂载、受管卷和自动暂停 | [模板与运行环境配置](reference.md#镜像启动与-environment-配置) |
+| Helm 安装、多租户与 TLS | [部署说明](deploy/README.md#helm-部署)、[多租户部署](deploy/README.md#多租户部署)、[TLS 部署](deploy/README.md#tls-部署) |
+| 使用 `adx` 发布模板、发送 HTTP 请求和打开 SSH 终端 | [命令行用法](cli/README.md) |
+| 激活缓存、实例发现和别名收敛 | [Activator](activator/README.md)、[状态存储](crates/store/README.md) |
+| 构建与验证 | [构建步骤](deploy/README.md#构建与打包)、[验证命令](reference.md#验证) |

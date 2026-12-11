@@ -5,14 +5,18 @@ pub(crate) use catalog::{PublicationReset, PublicationValue};
 mod checkpoint_cleanup;
 mod claims;
 mod publication;
+pub(crate) use publication::{CreateIdentity, CreateInspection};
 mod transport;
 pub use claims::{ClaimOutcome, LocalClaim};
 mod artifacts;
-pub use artifacts::ArtifactDeletionGuard;
+pub(crate) use artifacts::{artifact_key, record_artifacts};
+pub use artifacts::{ArtifactDeletionGuard, ArtifactReferenceStatus};
+mod business_summary;
 mod collection;
+mod create_receipts;
 mod credentials;
 mod failure;
-mod inspection;
+pub(crate) mod inspection;
 mod node_retirement;
 mod observability;
 use observability::CounterUpdate;
@@ -20,6 +24,8 @@ mod recovery;
 pub use observability::{
     BusinessCounters, CreationResult, CreationSummary, InterruptionSummary, RecoveryState,
 };
+pub(crate) use recovery::scoped_migration_receiver;
+pub(crate) use recovery::validate_checkpoint_target;
 pub(crate) use recovery::{checkpoint_requirements, recovery_profile_requirements};
 pub use recovery::{LegacyCheckpointProof, LegacyCheckpointProofs};
 #[cfg(test)]
@@ -34,6 +40,7 @@ use crate::Node;
 use adx_core::{
     scheduling::{validate_device_assignment, NODE_HOST_UUID_LABEL},
     Assignment, EnvironmentRecord, EnvironmentSpec, EnvironmentState, Error, Result,
+    RuntimeFailureReason,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -49,7 +56,7 @@ use tokio::{
     sync::{broadcast, Mutex},
     time::timeout,
 };
-pub use upgrade::{UpgradeNode, UpgradeOperation, UpgradeTask};
+pub use upgrade::{ScopedRetirement, UpgradeNode, UpgradeOperation, UpgradeTask};
 pub(crate) use volumes::has_volumes;
 pub use volumes::{
     AuthorizedExecution, Initialization, InitializationAction, InitializationOwner, StoredVolume,
@@ -61,7 +68,7 @@ const CAS: &str = r#"
 local old = redis.call('HGET', KEYS[1], 'header')
 if ARGV[1] == '' then
   if redis.call('HLEN', KEYS[1]) ~= 0 then return 0 end
-  redis.call('DEL',KEYS[3])
+  redis.call('DEL',KEYS[3],KEYS[3]..':summary',KEYS[3]..':pending')
 elseif old ~= ARGV[1] then return 0 end
 if #ARGV == 3 then
   redis.call('HSET', KEYS[1], 'header', ARGV[2], 'epoch', ARGV[#ARGV])
@@ -86,18 +93,19 @@ if ARGV[8] ~= '' and redis.call('HGET',KEYS[1],'header') ~= ARGV[8] then return 
 local facts = cjson.decode(ARGV[7])
 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return 0 end
 if (redis.call('HGET',KEYS[3],facts[4]) or '') ~= facts[5] then return 0 end
-local cleanup_cursor=13 + 2 * tonumber(ARGV[12])
+local cleanup_cursor=12 + 2 * tonumber(ARGV[11])
 if ARGV[cleanup_cursor] ~= '' and redis.call('HEXISTS',KEYS[6],ARGV[cleanup_cursor]) ~= 0 then return 2 end
+business_apply(KEYS[3],facts)
 redis.call('SET', KEYS[2], ARGV[5], 'PX', ARGV[6])
 redis.call('HSET',KEYS[3],facts[4],facts[6])
 redis.call('HDEL',KEYS[3],facts[1])
 redis.call('HDEL', KEYS[1], ARGV[3])
 if ARGV[8] ~= '' then
   redis.call('HSET',KEYS[1],'header',ARGV[9])
-  if ARGV[10] ~= '' then redis.call('HSET',KEYS[5],ARGV[10],ARGV[11]) end
+  if ARGV[10] ~= '' then redis.call('HDEL',KEYS[5],ARGV[10]) end
 end
-local cursor=13
-for _=1,tonumber(ARGV[12]) do
+local cursor=12
+for _=1,tonumber(ARGV[11]) do
   local key=ARGV[cursor]; local value=ARGV[cursor+1]
   if value == '' then redis.call('HDEL',KEYS[4],key) else redis.call('HSET',KEYS[4],key,value) end
   cursor=cursor+2
@@ -356,21 +364,30 @@ impl DeletedReceipt {
 }
 impl StoredEnvironment {
     pub fn failed_collectable(&self, now: u64, retention_seconds: u64) -> bool {
-        self.result
-            .as_ref()
-            .is_some_and(|r| r.state == EnvironmentState::Failed && !r.restart_pending)
-            && !self.recovery.as_ref().is_some_and(|r| r.pending)
+        // A quota termination keeps its record and its name until an explicit
+        // plain delete; automatic GC must never release it.
+        self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && !r
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded)
+        }) && !self.recovery.as_ref().is_some_and(|r| r.pending)
             && self.recovery_point(now).is_none()
             && self
                 .failed_since_unix_seconds
                 .is_some_and(|since| now.saturating_sub(since) >= retention_seconds)
     }
     pub(crate) fn track_failure(&mut self, now: u64) {
-        if self
-            .result
-            .as_ref()
-            .is_some_and(|r| r.state == EnvironmentState::Failed && !r.restart_pending)
-        {
+        if self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && !r
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded)
+        }) {
             self.failed_since_unix_seconds.get_or_insert(now);
         } else {
             self.failed_since_unix_seconds = None;
@@ -390,6 +407,23 @@ impl StoredEnvironment {
         }
         (!self.invalidated && self.recovery.as_ref().is_some_and(|r| r.pending))
             || self.result.as_ref().is_none_or(|r| r.resources_held)
+    }
+    /// A quota termination that has fully settled: the record stays Failed with
+    /// its evidence, no resource or checkpoint is retained, and its node is
+    /// gone. Only this shape may be retired without the original node, because
+    /// the terminal commit already released every hold the node would clear.
+    pub fn quota_failed_retirement_settled(&self) -> bool {
+        if self.resources_held() {
+            return false;
+        }
+        self.result.as_ref().is_some_and(|r| {
+            r.state == EnvironmentState::Failed
+                && !r.restart_pending
+                && r.checkpoint.is_none()
+                && r.failure.as_ref().is_some_and(|failure| {
+                    failure.reason == RuntimeFailureReason::WorkspaceQuotaExceeded
+                })
+        })
     }
     pub(crate) fn effective_record(&self) -> EnvironmentRecord {
         let mut record = self.result.clone().unwrap_or_else(|| EnvironmentRecord {
@@ -643,7 +677,15 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
                 && old
                     .result
                     .as_ref()
-                    .is_none_or(|previous| previous.checkpoint != r.checkpoint)))
+                    .is_none_or(|previous| previous.checkpoint != r.checkpoint)
+                // A quota termination retires a paused record as Failed with
+                // its checkpoint hold released, unlike failures that retain
+                // the checkpoint for their restart policy.
+                && !(r.state == EnvironmentState::Failed
+                    && r.checkpoint.is_none()
+                    && r.failure.as_ref().is_some_and(
+                        |f| f.reason == RuntimeFailureReason::WorkspaceQuotaExceeded,
+                    ))))
     {
         return Err(Error::Conflict);
     }
@@ -699,7 +741,8 @@ fn next_result(old: &StoredEnvironment, r: &EnvironmentRecord) -> Result<bool> {
 
 struct Connection {
     client: redis::Client,
-    current: Mutex<Option<Arc<transport::Lease>>>,
+    current: std::sync::RwLock<Option<Arc<transport::Lease>>>,
+    replacement: Mutex<()>,
     transport_generation: Arc<AtomicU64>,
     timeout: Duration,
     committed_changes: broadcast::Sender<ControlChange>,
@@ -707,6 +750,8 @@ struct Connection {
     active_epoch: AtomicU64,
     live_nodes: std::sync::RwLock<BTreeMap<String, StoredNode>>,
     catalog: std::sync::Mutex<catalog::Catalog>,
+    #[cfg(test)]
+    publication_recovery_pause: std::sync::Mutex<Option<Arc<catalog::RecoveryPause>>>,
     publication_locks:
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<Mutex<()>>>>,
     artifact_locks: std::sync::Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>,
@@ -752,18 +797,23 @@ impl RedisStore {
             return Err(Error::Invalid("invalid Redis namespace or timeout".into()));
         }
         // Do not include connection strings or payloads in errors (may contain secrets).
-        let client = redis::Client::open(url)
-            .map_err(|_| Error::Invalid("invalid Redis endpoint".into()))?;
+        // redis_client() supplies TLS/mTLS settings and maps third-party errors
+        // to fixed text, so its message is safe to surface.
+        let client = adx_discovery::redis_client(url)
+            .map_err(|error| Error::Invalid(format!("invalid Redis endpoint: {error}")))?;
         let (committed_changes, _) = broadcast::channel(1024);
         let store = Self {
             connection: Arc::new(Connection {
                 client,
-                current: Mutex::new(None),
+                current: Default::default(),
+                replacement: Default::default(),
                 transport_generation: Arc::new(AtomicU64::new(0)),
                 timeout: duration,
                 committed_changes,
                 artifact_locks: Default::default(),
                 catalog: Default::default(),
+                #[cfg(test)]
+                publication_recovery_pause: Default::default(),
                 publication_locks: Default::default(),
                 publication_sequence: AtomicU64::new(0),
                 active_epoch: AtomicU64::new(0),
@@ -872,8 +922,37 @@ impl RedisStore {
         counters: Option<&CounterUpdate>,
         checks: &[(String, Option<String>)],
     ) -> Result<bool> {
+        self.object_cas_checked_with_cleanup(header, field, counters, checks, None)
+            .await
+    }
+
+    async fn object_cas_checked_with_cleanup(
+        &self,
+        header: &Header,
+        field: Option<(&str, Option<&str>, String)>,
+        counters: Option<&CounterUpdate>,
+        checks: &[(String, Option<String>)],
+        cleanup: Option<&adx_core::CheckpointCleanup>,
+    ) -> Result<bool> {
         let (name, old, next) = field.ok_or(Error::Conflict)?;
         let values = Self::publication_values([(name, Some(next.as_str()))])?;
+        let facts = if checks.is_empty()
+            && matches!(values.as_slice(), [PublicationValue::Environment(_, Some(env))]
+                if env.result.as_ref().is_some_and(ordinary_lifecycle_record))
+        {
+            counters
+                .map(|counters| -> Result<_> {
+                    Ok(catalog::LifecycleFacts {
+                        header: encode(header)?,
+                        environment: Some(next.clone()),
+                        counter: Some(encode(&counters.value)?),
+                        transport: self.connection.transport_generation.load(Ordering::Acquire),
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
         let references = if name.starts_with("environment:") {
             decode::<StoredEnvironment>(&next)?
                 .result
@@ -894,7 +973,7 @@ impl RedisStore {
             None
         };
         let _access = self.lock_artifacts(&references)?;
-        let membership = if name.starts_with("environment:") {
+        let mut counter_to_advance = if name.starts_with("environment:") {
             let environment: StoredEnvironment = decode(&next)?;
             format!("node-ownership:{}", environment.assignment.node_id)
         } else {
@@ -903,6 +982,12 @@ impl RedisStore {
         let node_session = if name.starts_with("node:") {
             let node: StoredNode = decode(&next)?;
             let previous = old.map(decode::<StoredNode>).transpose()?;
+            // Freeze all claims prepared against an open node in the same
+            // Redis write as the first durable pause, including lost replies.
+            if node.scheduling_paused && previous.as_ref().is_some_and(|old| !old.scheduling_paused)
+            {
+                counter_to_advance = "claim-fence".into();
+            }
             if previous
                 .as_ref()
                 .and_then(|n| n.session.as_ref())
@@ -921,7 +1006,7 @@ impl RedisStore {
             String::new()
         };
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(r#"
+        cmd.arg(format!("{}{}",business_summary::APPLY,r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
             local old = redis.call('HGET',KEYS[1],ARGV[2])
             if ARGV[3] == '' then if old then return 0 end
@@ -934,15 +1019,17 @@ impl RedisStore {
             for field,value in pairs(checks) do
                 if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end
             end
+            business_apply(KEYS[3],facts)
             redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
             if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[9]) end
             if facts[1] ~= '' then redis.call('HSET',KEYS[3],facts[1],facts[3]) end
             if ARGV[5] ~= '' then redis.call('HSET',KEYS[1],'node-session:' .. string.sub(ARGV[2],6),ARGV[5]) end
             if ARGV[6] ~= '' then redis.call('HINCRBY',KEYS[1],ARGV[6],1) end
-            for i=11,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
+            for i=11,#ARGV-2,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
+            if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[4],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
-        "#).arg(3).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key))
-            .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(membership)
+        "#)).arg(4).arg(&self.key).arg(format!("{}:artifacts", self.key)).arg(format!("{}:business", self.key)).arg(format!("{}:checkpoint-cleanups", self.key))
+            .arg(header.epoch.to_string()).arg(name).arg(old.unwrap_or("")).arg(next).arg(node_session).arg(counter_to_advance)
             .arg(counters.map(CounterUpdate::argument).transpose()?.unwrap_or_else(|| r#"["","",""]"#.into()))
             .arg(guarded_header.as_ref().map(|pair| pair.0.as_str()).unwrap_or(""))
             .arg(guarded_header.as_ref().map(|pair| pair.1.as_str()).unwrap_or(""))
@@ -951,11 +1038,24 @@ impl RedisStore {
             cmd.arg(artifacts::artifact_key(&artifact))
                 .arg(encode(&artifact)?);
         }
-        let write = self
-            .publication_write(header.epoch, vec![name.into()])
+        match cleanup {
+            Some(task) => {
+                cmd.arg(task.id()).arg(encode(task)?);
+            }
+            None => {
+                cmd.arg("").arg("");
+            }
+        }
+        let mut write = self
+            .publication_prepare(header.epoch, vec![name.into()])
             .await;
+        if guarded_header.is_some() {
+            write.begin_write();
+        } else {
+            write.begin_object_write();
+        }
         let applied = self.query::<u8>(cmd).await? == 1;
-        write.finish(applied, values);
+        write.finish_with_facts(applied, values, vec![], facts);
         Ok(applied)
     }
     fn deleted_receipt_key(&self, id: &str) -> String {
@@ -1000,7 +1100,7 @@ impl RedisStore {
         let (expected_header, expected_environment) = expected;
         let field = format!("environment:{}", receipt.environment_id);
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(RETIRE_ENVIRONMENT)
+        cmd.arg(format!("{}{}", business_summary::APPLY, RETIRE_ENVIRONMENT))
             .arg(6)
             .arg(&self.key)
             .arg(self.deleted_receipt_key(&receipt.environment_id))
@@ -1018,15 +1118,10 @@ impl RedisStore {
         if let Some(catalog) = catalog {
             cmd.arg(&catalog.header_value)
                 .arg(encode(&catalog.advanced_header()?)?)
-                .arg(&receipt.environment_id)
-                .arg(catalog.reference_value(&receipt.environment_id)?);
+                .arg(&receipt.environment_id);
             catalog.append_writes(&mut cmd)?;
         } else {
-            cmd.arg(expected_header)
-                .arg(encode(header)?)
-                .arg("")
-                .arg("")
-                .arg(0);
+            cmd.arg(expected_header).arg(encode(header)?).arg("").arg(0);
         }
         if let Some(task) = cleanup {
             cmd.arg(task.id()).arg(encode(task)?);
@@ -1034,9 +1129,16 @@ impl RedisStore {
             cmd.arg("").arg("");
         }
         let values = Self::publication_values([(field.as_str(), None)])?;
-        let write = self
-            .publication_write(header.epoch, vec![field.clone()])
+        let mut write = self
+            .publication_prepare(header.epoch, vec![field.clone()])
             .await;
+        if catalog.is_some() || cleanup.is_some() {
+            write.begin_write();
+        } else {
+            // This script compares the exact header bytes and writes the same
+            // validated header back; it cannot change another object's header.
+            write.begin_object_write();
+        }
         let applied: u8 = self.query(cmd).await?;
         if applied == 2 {
             return Err(Error::Conflict);
@@ -1051,6 +1153,14 @@ impl RedisStore {
         );
         Ok(applied == 1)
     }
+    /// Read the full control state without taking an epoch: the standby's
+    /// read-only view. Validates the hash like `begin` would, but never
+    /// writes — the header, and with it the fencing epoch, is untouched.
+    /// An empty hash (no primary has ever run) reports missing metadata.
+    pub async fn read_snapshot(&self) -> Result<StoredSnapshot> {
+        snapshot(&self.raw().await?)
+    }
+
     /// Called once per Coordinator startup, never on a Redis reconnect. A new epoch
     /// rejects old Coordinator writes; this is fencing, not leader election or HA.
     pub async fn begin(&self, shards: usize) -> Result<Session> {
@@ -1133,6 +1243,10 @@ impl RedisStore {
                 let session = Session {
                     store: self.clone(),
                     epoch: h.epoch,
+                    create_receipts: Arc::new(create_receipts::ReceiptHints::new(
+                        self.connection.transport_generation.load(Ordering::Acquire),
+                        raw.is_empty(),
+                    )),
                     inspection: Arc::new(inspection::InspectionCache::new(
                         self.connection.transport_generation.clone(),
                     )),
@@ -1147,8 +1261,17 @@ impl RedisStore {
                 // exposed and all old-epoch Redis writes are now rejected.
                 let active = self.raw().await?;
                 session.header(&active.get(HEADER).cloned())?;
-                self.seed_publication(h.epoch, snapshot(&active)?);
+                self.seed_publication(h.epoch, snapshot(&active)?, active.get(HEADER).cloned());
                 session.compact_retired_counters(&active).await?;
+                if !raw.is_empty() && session.seed_create_receipts().await.is_err() {
+                    // Request inspection remains authoritative when this optional
+                    // membership inventory cannot be established at startup.
+                    session.create_receipts.invalidate();
+                    adx_observability::debug!(
+                        event = "create_receipt_inventory_unavailable",
+                        "Central creates retain authoritative request inspection"
+                    );
+                }
                 return Ok(session);
             }
         }
@@ -1267,6 +1390,7 @@ fn snapshot(raw: &BTreeMap<String, String>) -> Result<StoredSnapshot> {
 pub struct Session {
     store: RedisStore,
     epoch: u64,
+    create_receipts: Arc<create_receipts::ReceiptHints>,
     inspection: Arc<inspection::InspectionCache>,
     generations: Arc<AtomicU64>,
     legacy_checkpoint_proofs: LegacyCheckpointProofs,
@@ -1384,15 +1508,7 @@ impl Session {
     }
 
     pub(crate) async fn get_node(&self, id: &str) -> Result<StoredNode> {
-        if let Some(node) = self
-            .store
-            .connection
-            .live_nodes
-            .read()
-            .expect("node overlay lock poisoned")
-            .get(id)
-            .cloned()
-        {
+        if let Some(node) = self.observed_node(id) {
             node.node.validate()?;
             return Ok(node);
         }
@@ -1405,6 +1521,15 @@ impl Session {
         node.node.validate()?;
         Ok(node)
     }
+    pub(crate) fn observed_node(&self, id: &str) -> Option<StoredNode> {
+        self.store
+            .connection
+            .live_nodes
+            .read()
+            .expect("node overlay lock poisoned")
+            .get(id)
+            .cloned()
+    }
     fn header(&self, value: &Option<String>) -> Result<Header> {
         let header: Header = decode(value.as_deref().ok_or(Error::Conflict)?)?;
         header.validate()?;
@@ -1414,9 +1539,13 @@ impl Session {
         Ok(header)
     }
     pub async fn snapshot(&self) -> Result<StoredSnapshot> {
+        self.snapshot_with_transport().await.map(|(saved, _)| saved)
+    }
+    pub(crate) async fn snapshot_with_transport(&self) -> Result<(StoredSnapshot, u64)> {
         // Never label an older snapshot with a later event sequence: consumers
         // would otherwise skip the event needed to repair that snapshot.
         for _ in 0..ATTEMPTS {
+            let transport = self.transport_generation();
             let before = self
                 .store
                 .connection
@@ -1445,8 +1574,9 @@ impl Session {
                     .connection
                     .publication_sequence
                     .load(Ordering::Acquire)
+                && transport == self.transport_generation()
             {
-                return Ok(saved);
+                return Ok((saved, transport));
             }
         }
         Err(Error::Unavailable(
@@ -1521,9 +1651,14 @@ impl Session {
         self.register_session(node, address, proxy_address, None)
             .await
     }
-    /// Re-enable successful publication after a live process completes recovery.
-    /// Ordinary heartbeats never enter this transition or touch Redis.
-    async fn restore_node_publication(&self, id: &str, session_id: &str) -> Result<()> {
+    /// Re-enable successful publication after a live process completes
+    /// recovery: persist the routable session transition — with the current
+    /// report — to Redis, so a later primary change reads the session back
+    /// routable and the node continues serving without a full
+    /// reconciliation. Ordinary heartbeats never enter this transition or
+    /// touch Redis.
+    async fn restore_node_publication(&self, node: &Node, current: &NodeSession) -> Result<()> {
+        let id = node.id.clone();
         let field = format!("node:{id}");
         let token = format!("node-session:{id}");
         for _ in 0..ATTEMPTS {
@@ -1537,19 +1672,22 @@ impl Session {
             if registered
                 .session
                 .as_ref()
-                .is_none_or(|session| session.id != session_id)
+                .is_none_or(|stored| stored.id != current.id)
             {
                 return Err(Error::Conflict);
             }
-            if active.as_deref() == Some(session_id)
+            if active.as_deref() == Some(current.id.as_str())
                 && registered.last_incident_id.is_none()
                 && registered.retirement.is_none()
+                && registered.session.as_ref() == Some(current)
             {
                 return Ok(());
             }
-            if active.as_deref().is_some_and(|s| s != session_id) {
+            if active.as_deref().is_some_and(|s| s != current.id) {
                 return Err(Error::Conflict);
             }
+            registered.session = Some(current.clone());
+            registered.node = node.clone();
             registered.last_incident_id = None;
             registered.retirement = None;
             let mut command = redis::cmd("EVAL");
@@ -1568,7 +1706,7 @@ impl Session {
                 .arg(&field)
                 .arg(raw)
                 .arg(&token)
-                .arg(session_id)
+                .arg(&current.id)
                 .arg(encode(&registered)?)
                 .arg(active.as_deref().unwrap_or(""));
             let write = self
@@ -1579,7 +1717,7 @@ impl Session {
             write.finish(
                 applied,
                 vec![PublicationValue::Node(
-                    id.into(),
+                    id.clone(),
                     Some(Arc::new(registered)),
                 )],
             );
@@ -1629,7 +1767,9 @@ impl Session {
             {
                 return Err(Error::Conflict);
             }
+            // A returning upgrade worker must see a persisted retirement fence.
             if self.store.connection.active_epoch.load(Ordering::Acquire) == self.epoch
+                && (previous.retirement.is_none() || previous.upgrade_pause.is_none())
                 && previous.address == address
                 && previous.proxy_address == proxy_address
                 && previous.session.as_ref().map(|s| &s.id) == session.as_ref().map(|s| &s.id)
@@ -1638,12 +1778,12 @@ impl Session {
                     &mut node,
                     previous.node.labels.get(NODE_HOST_UUID_LABEL),
                 );
+                node.available &= !previous.scheduling_paused;
                 if let Some(current) = session.as_ref().filter(|current| {
                     current.routable && previous.session.as_ref().is_some_and(|old| !old.routable)
                 }) {
-                    self.restore_node_publication(&node.id, &current.id).await?;
+                    self.restore_node_publication(&node, current).await?;
                 }
-                node.available &= !previous.scheduling_paused;
                 let checkpoint_gc_fenced =
                     previous.checkpoint_gc_fenced && !session.as_ref().is_some_and(|s| s.routable);
                 let record = StoredNode {
@@ -1696,6 +1836,12 @@ impl Session {
                 .as_deref()
                 .map(decode::<UpgradeTask>)
                 .transpose()?;
+            if upgrade
+                .as_ref()
+                .is_some_and(|task| task.fences_retired_registration(&node.id))
+            {
+                return Err(Error::Conflict);
+            }
             if node_value.is_none() {
                 if let Some(raw) = retired_value.as_deref() {
                     let record = self
@@ -1735,13 +1881,13 @@ impl Session {
                     && previous.proxy_address == proxy_address
                     && previous.session.as_ref().map(|s| &s.id) == session.as_ref().map(|s| &s.id)
                 {
+                    node.available &= !previous.scheduling_paused;
                     if let Some(current) = session.as_ref().filter(|current| {
                         current.routable
                             && previous.session.as_ref().is_some_and(|old| !old.routable)
                     }) {
-                        self.restore_node_publication(&node.id, &current.id).await?;
+                        self.restore_node_publication(&node, current).await?;
                     }
-                    node.available &= !previous.scheduling_paused;
                     let checkpoint_gc_fenced = previous.checkpoint_gc_fenced
                         && !session.as_ref().is_some_and(|s| s.routable);
                     let record = StoredNode {
@@ -1797,7 +1943,10 @@ impl Session {
                 (shard, false, false)
             };
             let mut upgrade_pause = previous.as_ref().and_then(|old| old.upgrade_pause.clone());
-            if let Some(task) = upgrade.as_ref().filter(|task| task.active()) {
+            if let Some(task) = upgrade
+                .as_ref()
+                .filter(|task| task.isolates_registration(&node.id))
+            {
                 if upgrade_pause
                     .as_ref()
                     .is_some_and(|owner| owner.task_id != task.task_id || owner.epoch != task.epoch)
@@ -1864,19 +2013,29 @@ impl Session {
                 .zip(record.session.as_ref())
                 .filter(|(previous, next)| previous.id != next.id)
             {
-                let mut catalog = self.volume_catalog().await?;
-                if Some(&catalog.header_value) != header_value.as_ref() {
+                let raw = self.store.raw().await?;
+                if raw.get(HEADER) != header_value.as_ref()
+                    || raw.get(&field) != node_value.as_ref()
+                {
                     continue;
                 }
-                let environments = snapshot(&catalog.control)?.environments;
-                if catalog.control.get(&field) != node_value.as_ref() {
+                let environments: Vec<_> = snapshot(&raw)?
+                    .environments
+                    .into_values()
+                    .filter(|environment| {
+                        environment.assignment.node_id == record.node.id
+                            && !environment.invalidated
+                            && volumes::has_volumes(&environment.spec)
+                    })
+                    .collect();
+                let mut catalog = self
+                    .volume_slice(environments.iter().map(|environment| &environment.spec), [])
+                    .await?;
+                if raw.get(HEADER) != Some(&catalog.header_value) {
                     continue;
                 }
-                for mut environment in environments.into_values().filter(|environment| {
-                    environment.assignment.node_id == record.node.id
-                        && !environment.invalidated
-                        && volumes::has_volumes(&environment.spec)
-                }) {
+                catalog.control = raw;
+                for mut environment in environments {
                     catalog.rebind_execution_session(&mut environment, &previous.id, &next.id)?;
                     fields.push((
                         format!("environment:{}", environment.spec.id),
@@ -1961,15 +2120,16 @@ impl Session {
     }
 
     /// Add/remove only this task's pause. Restore uses the latest administrator
-    /// intent, including after a lost restore response or concurrent manual pause.
+    /// intent and availability from the current node session.
     pub async fn set_upgrade_node_scheduling(
         &self,
         task_id: &str,
         epoch: u64,
         id: &str,
         closed: bool,
+        available: bool,
     ) -> Result<StoredNode> {
-        self.update_node_scheduling(id, closed, !closed, Some((task_id, epoch)))
+        self.update_node_scheduling(id, closed, available, Some((task_id, epoch)))
             .await
     }
 
@@ -2016,6 +2176,9 @@ impl Session {
             if let Some((task_id, epoch)) = owner {
                 let task = upgrade.as_ref().ok_or(Error::Conflict)?;
                 task.fence(task_id, epoch)?;
+                if !task.isolates_registration(id) {
+                    return Err(Error::Conflict);
+                }
                 let original_paused = original_pause(&record, task_id, epoch)?;
                 record.upgrade_pause = paused.then(|| UpgradePause {
                     task_id: task_id.into(),
@@ -2023,7 +2186,7 @@ impl Session {
                     original_paused,
                 });
                 record.scheduling_paused = paused || original_paused;
-                record.node.available = !record.scheduling_paused;
+                record.node.available = available && !record.scheduling_paused;
             } else if let Some(marker) = &mut record.upgrade_pause {
                 let task = upgrade.as_ref().ok_or(Error::Conflict)?;
                 task.fence(&marker.task_id, marker.epoch)?;
@@ -2126,7 +2289,9 @@ impl Session {
                 return Err(Error::Conflict);
             }
             let catalog = if volumes::has_volumes(&record.spec) {
-                let mut catalog = self.volume_catalog().await?;
+                let mut catalog = self
+                    .volume_slice([&record.spec], [record.assignment.node_id.as_str()])
+                    .await?;
                 if Some(&catalog.header_value) != header_value.as_ref() {
                     continue;
                 }
@@ -2203,7 +2368,9 @@ impl Session {
                 return Err(Error::Conflict);
             }
             let mut catalog = if volumes::has_volumes(&stored_environment.spec) {
-                let mut catalog = self.volume_catalog().await?;
+                let mut catalog = self
+                    .volume_slice([&stored_environment.spec], [replacement.node_id.as_str()])
+                    .await?;
                 if Some(&catalog.header_value) != header_value.as_ref() {
                     continue;
                 }
@@ -2363,10 +2530,30 @@ impl Session {
             }
         }
         let field = format!("environment:{}", result.spec.id);
-        for _ in 0..ATTEMPTS {
-            let [header_value, environment_value] =
-                self.store.fields([HEADER.into(), field.clone()]).await?;
-            let mut counters = CounterUpdate::load(&self.store, field.clone()).await?;
+        let eligible = !session.is_empty()
+            && stopped.is_empty()
+            && cleanup_artifacts.is_empty()
+            && ordinary_lifecycle_record(&result);
+        // One speculative comparison in addition to the existing Redis retry
+        // budget. A replay or mismatch must still be read authoritatively.
+        let mut cached = if eligible {
+            self.cached_lifecycle_facts(&result.spec.id, false)
+        } else {
+            None
+        };
+        let attempts = ATTEMPTS + usize::from(cached.is_some());
+        for _ in 0..attempts {
+            let facts = cached.take();
+            let from_cache = facts.is_some();
+            let cached_transport = facts.as_ref().map(|facts| facts.transport);
+            let ([header_value, environment_value], counter) = match facts {
+                Some(facts) => (
+                    [Some(facts.header.clone()), facts.environment.clone()],
+                    facts.counter.clone(),
+                ),
+                None => self.lifecycle_commit_facts(&field).await?,
+            };
+            let mut counters = CounterUpdate::new(field.clone(), counter)?;
             let mut header = self.header(&header_value)?;
             let Some(environment_value) = environment_value.as_deref() else {
                 if result.state == EnvironmentState::Deleted {
@@ -2384,7 +2571,11 @@ impl Session {
                 return Err(Error::NotFound);
             };
             let mut stored_environment: StoredEnvironment = decode(environment_value)?;
-            if !(next_result(&stored_environment, &result)?
+            let next = next_result(&stored_environment, &result);
+            if from_cache && !matches!(next, Ok(true)) {
+                continue;
+            }
+            if !(next?
                 || result.state == EnvironmentState::Running && stored_environment.resume.is_some())
                 && stopped.is_empty()
             {
@@ -2395,7 +2586,9 @@ impl Session {
                 });
             }
             let catalog = if volumes::has_volumes(&result.spec) {
-                let mut catalog = self.volume_catalog().await?;
+                let mut catalog = self
+                    .volume_slice([&result.spec], [result.assignment.node_id.as_str()])
+                    .await?;
                 if Some(&catalog.header_value) != header_value.as_ref() {
                     continue;
                 }
@@ -2412,14 +2605,25 @@ impl Session {
             } else {
                 None
             };
+            // A quota-terminated Paused record is retained as Failed, but its
+            // old checkpoint/snapshot/execution artifacts are dead. Enqueue
+            // them with the same atomic commit that clears the references so a
+            // crash cannot leave an untracked local object behind.
+            let quota_failed_retirement = result.state == EnvironmentState::Failed
+                && result.failure.as_ref().is_some_and(|failure| {
+                    failure.reason == RuntimeFailureReason::WorkspaceQuotaExceeded
+                })
+                && result.checkpoint.is_none()
+                && result.snapshot_source.is_none();
             // Keep artifact exclusion through retirement, including Redis
             // cancellation: a stale cleanup scan must not race a new reference.
-            let prepared_cleanup = if result.state == EnvironmentState::Deleted {
-                self.prepare_checkpoint_cleanup(&stored_environment, &result, cleanup_artifacts)
-                    .await?
-            } else {
-                None
-            };
+            let prepared_cleanup =
+                if result.state == EnvironmentState::Deleted || quota_failed_retirement {
+                    self.prepare_checkpoint_cleanup(&stored_environment, &result, cleanup_artifacts)
+                        .await?
+                } else {
+                    None
+                };
             let cleanup = prepared_cleanup.as_ref().map(|(task, _guards)| task);
             if cleanup.is_some() && catalog.is_none() {
                 header.advance()?;
@@ -2442,7 +2646,19 @@ impl Session {
             stored_environment.track_failure(collection::now()?);
             stored_environment.validate()?;
             let applied = if result.state == EnvironmentState::Deleted {
-                counters.prepare_retirement(&self.store).await?;
+                // A node-reported ordinary deletion can publish its receipt
+                // independently of the shared historical statistics bucket.
+                if !session.is_empty()
+                    && catalog.is_none()
+                    && cleanup.is_none()
+                    && result.spec.snapshot_id.is_none()
+                    && result.checkpoint.is_none()
+                    && stopped.is_empty()
+                {
+                    counters.defer_retirement(result.assignment.generation);
+                } else {
+                    counters.prepare_retirement(&self.store).await?;
+                }
                 self.store
                     .retire_environment_with_cleanup(
                         (
@@ -2455,16 +2671,32 @@ impl Session {
                         catalog.as_ref(),
                         cleanup,
                     )
-                    .await?
+                    .await
             } else {
-                self.assignment_cas(
+                self.assignment_cas_checked_with_cleanup(
                     &header,
                     Some(environment_value),
                     &stored_environment,
                     catalog.as_ref(),
                     Some(&counters),
+                    &[],
+                    cleanup,
                 )
-                .await?
+                .await
+            };
+            let applied = match applied {
+                Ok(applied) => applied,
+                Err(_)
+                    if cached_transport
+                        .is_some_and(|generation| self.store.transport_invalidated(generation)) =>
+                {
+                    // Fence the failed client and repair ambiguous publication
+                    // before re-reading the result or deletion receipt. Never
+                    // replay a speculative EVAL with its old comparison facts.
+                    self.repair_publication().await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             if applied {
                 stored_environment.log_observation_change(previous_observation.as_ref());
@@ -2477,6 +2709,17 @@ impl Session {
             "concurrent environment commit; retry request".into(),
         ))
     }
+}
+
+fn ordinary_lifecycle_record(record: &EnvironmentRecord) -> bool {
+    matches!(
+        record.state,
+        EnvironmentState::Running | EnvironmentState::Deleted
+    ) && !has_volumes(&record.spec)
+        && record.spec.snapshot_id.is_none()
+        && record.checkpoint.is_none()
+        && record.snapshot_source.is_none()
+        && record.execution_artifacts.is_empty()
 }
 
 #[cfg(test)]
@@ -2498,16 +2741,49 @@ mod transport_tests {
         let redis = transport_test_redis::Redis::new().await;
         let store = redis.store().await;
         let before = client_id(&store).await;
+        let generation = store.healthy_transport_generation().unwrap();
         let mut command = redis::cmd("EVAL");
         command
             .arg("return redis.error_reply('validation rejected')")
             .arg(0);
         assert!(store.query::<u8>(command).await.is_err());
+        assert!(!store.transport_invalidated(generation));
         assert_eq!(
             client_id(&store).await,
             before,
             "a command rejection must preserve the transport ordering of other pending writes"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn transport_invalidation_requires_failure_or_replacement() {
+        let redis = transport_test_redis::Redis::new().await;
+        let store = redis.store().await;
+        let generation = store.healthy_transport_generation().unwrap();
+        let lease = store.connection.current.read().unwrap().clone().unwrap();
+        {
+            let _current = store.connection.current.write().unwrap();
+            assert_eq!(store.healthy_transport_generation(), None);
+            assert!(!store.transport_invalidated(generation));
+        }
+        store.discard_connection(&lease).await;
+        assert!(store.transport_invalidated(generation));
+        let _: String = store.query(redis::cmd("PING")).await.unwrap();
+        assert!(store.transport_invalidated(generation));
+        let replacement = store.healthy_transport_generation().unwrap();
+        assert_ne!(generation, replacement);
+        assert!(!store.transport_invalidated(replacement));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Redis; set ADX_TEST_REDIS_SERVER"]
+    async fn healthy_redis_commands_do_not_wait_for_replacement_lock() {
+        let redis = transport_test_redis::Redis::new().await;
+        let store = redis.store().await;
+        let before = client_id(&store).await;
+        let _replacement = store.connection.replacement.lock().await;
+        assert_eq!(client_id(&store).await, before);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2516,7 +2792,7 @@ mod transport_tests {
         let redis = transport_test_redis::Redis::new().await;
         let store = redis.store().await;
         let before = client_id(&store).await;
-        let old = store.connection.current.lock().await.clone().unwrap();
+        let old = store.connection.current.read().unwrap().clone().unwrap();
         let control = RedisStore::connect(&redis.url, "control", Duration::from_secs(2))
             .await
             .unwrap();

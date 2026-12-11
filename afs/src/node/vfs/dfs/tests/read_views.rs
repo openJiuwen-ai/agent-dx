@@ -389,11 +389,21 @@ fn fast_open_fixed_eof_and_attributes_survive_new_shorter_open() {
     assert_eq!(fs.getattr(&context(), inode, Some(old)).unwrap().size, 13);
     assert_eq!(fs.getattr(&context(), inode, Some(new)).unwrap().size, 3);
     assert_eq!(
-        fs.read_reply(&context(), old, 3, 32).unwrap().as_ref(),
+        fs.read_reply(&context(), old, ReadRequest::new(3, 32))
+            .unwrap()
+            .as_ref(),
         b"-open-data"
     );
-    assert!(fs.read_reply(&context(), new, 3, 32).unwrap().is_empty());
-    assert!(fs.read_reply(&context(), old, 13, 32).unwrap().is_empty());
+    assert!(
+        fs.read_reply(&context(), new, ReadRequest::new(3, 32))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fs.read_reply(&context(), old, ReadRequest::new(13, 32))
+            .unwrap()
+            .is_empty()
+    );
     fs.release(&context(), old).unwrap();
     fs.release(&context(), new).unwrap();
 }
@@ -1005,7 +1015,7 @@ fn r7_product_sequential_reads_schedule_one_two_four_objects_and_zero_stays_idle
                             },
                             data_endpoint: Some("http://node-b".into()),
                             load_hint: 0,
-                            read_grant: DfsReadGrant {
+                            grant: crate::dfs::SourceGrant::Copy(DfsReadGrant {
                                 namespace_id: request.namespace_id.clone(),
                                 file_version_id: request.file_version_id.clone(),
                                 layout_root_id: request.layout_root_id.clone(),
@@ -1014,7 +1024,7 @@ fn r7_product_sequential_reads_schedule_one_two_four_objects_and_zero_stays_idle
                                 expires_at_unix_ms: u64::MAX,
                                 fence: 1,
                                 token: "test-token".into(),
-                            },
+                            }),
                         }],
                     })
                     .collect(),

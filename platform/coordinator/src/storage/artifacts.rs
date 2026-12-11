@@ -1,6 +1,5 @@
 //! Durable inventory and execution holds; deletion uses scoped in-memory exclusion.
 use super::*;
-use adx_core::snapshots::Snapshot;
 use adx_core::CheckpointArtifact;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +72,60 @@ impl RedisStore {
     }
 }
 
+/// A complete committed reference answer. Err(Unavailable) means unknown;
+/// candidates still require claim_artifact_deletion before physical deletion.
+#[derive(Debug)]
+pub struct ArtifactReferenceStatus {
+    pub version: String,
+    pub referenced: bool,
+}
+
 impl Session {
+    /// Query a complete committed view under the existing artifact exclusion.
+    /// Unavailable means recovery is required; Conflict means a writer owns the
+    /// artifact or this Coordinator session is obsolete. Neither means zero.
+    pub async fn artifact_reference_status(
+        &self,
+        artifact: &CheckpointArtifact,
+        deleting_snapshot: Option<&str>,
+    ) -> Result<ArtifactReferenceStatus> {
+        let _guard = self
+            .store
+            .lock_artifact_deletions(std::slice::from_ref(artifact))?;
+        self.artifact_reference_status_locked(artifact, deleting_snapshot)
+            .await
+    }
+
+    async fn artifact_reference_status_locked(
+        &self,
+        artifact: &CheckpointArtifact,
+        deleting_snapshot: Option<&str>,
+    ) -> Result<ArtifactReferenceStatus> {
+        let (env_version, environments) = self.environment_reference_count(artifact)?;
+        self.inspection
+            .read(|inventory| {
+                let ignored = deleting_snapshot
+                    .and_then(|id| inventory.snapshots.get(id))
+                    .filter(|s| {
+                        s.collectable()
+                            && s.state != adx_core::snapshots::SnapshotState::Deleted
+                            && same_artifact(&s.artifact, artifact)
+                    })
+                    .map_or(0, |_| 1);
+                let retained = inventory.references.count(artifact);
+                Ok(ArtifactReferenceStatus {
+                    version: format!(
+                        "{}/{}/{}",
+                        self.epoch,
+                        env_version,
+                        inventory.references.view().version
+                    ),
+                    referenced: environments > 0 || retained > ignored,
+                })
+            })
+            .await
+    }
+
     pub async fn execution_holds(&self) -> Result<Vec<ExecutionHold>> {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
@@ -86,15 +138,14 @@ impl Session {
     pub async fn release_execution_holds(&self, node: &str, session: &str) -> Result<()> {
         if self
             .inspection
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|inventory| {
-                !inventory
-                    .holds
-                    .values()
-                    .any(|hold| hold.assignment.node_id == node)
+            .read(|inventory| {
+                Ok(inventory
+                    .holds_by_node
+                    .get(node)
+                    .is_none_or(BTreeSet::is_empty))
             })
+            .await
+            .unwrap_or(false)
         {
             return Ok(());
         }
@@ -122,26 +173,20 @@ impl Session {
         "#).arg(2).arg(&self.store.key).arg(format!("{}:input-holds",self.store.key))
             .arg(self.epoch.to_string()).arg(format!("node:{node}"))
             .arg(raw_node.as_deref().ok_or(Error::Conflict)?).arg(node);
-        let mut inventory = self.inspection.lock().await;
-        let mut committed = inventory.take();
+        let mut inventory_write = self.inspection.begin(format!("holds:{node}")).await;
+        inventory_write.begin_write();
         match self.store.query::<u64>(cmd).await {
             Ok(1) => {
-                if let Some(inventory) = committed.as_mut() {
-                    inventory
-                        .holds
-                        .retain(|_, hold| hold.assignment.node_id != node);
-                }
-                *inventory = committed;
+                inventory_write
+                    .finish(true, |inventory| inventory.release_holds(node))
+                    .await;
                 Ok(())
             }
             Ok(_) => {
-                *inventory = committed;
+                inventory_write.finish(false, |_| {}).await;
                 Err(Error::Conflict)
             }
-            Err(error) => {
-                *inventory = None;
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
     }
     pub async fn shared_artifacts(&self) -> Result<Vec<CheckpointArtifact>> {
@@ -166,59 +211,46 @@ impl Session {
                 .try_write_owned()
                 .map_err(|_| Error::Conflict)?,
         };
-        let raw = self.store.raw().await?;
-        let header = raw.get(HEADER).ok_or(Error::Conflict)?;
-        self.header(&Some(header.clone()))?;
-        let saved = snapshot(&raw)?;
-        if saved.environments.values().any(|e| {
-            e.result.as_ref().is_some_and(|r| {
-                record_references(r)
+        // Force a Redis round-trip before reading in-memory publication state so a
+        // dropped connection updates transport_generation before the cache check.
+        let mut cmd = redis::cmd("HGET");
+        cmd.arg(&self.store.key).arg("epoch");
+        if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
+            return Err(Error::Conflict);
+        }
+        let referenced = if self.inspection_ready().await {
+            self.artifact_reference_status_locked(artifact, deleting_snapshot)
+                .await?
+                .referenced
+        } else {
+            // A storage-only session may not have initialized the inspection cache.
+            // Its authoritative durable reads retain all deletion fences.
+            let (publication, _) = self.publication_snapshot()?;
+            publication.environments.values().any(|environment| {
+                record_references_from_stored(environment)
                     .iter()
                     .any(|a| same_artifact(a, artifact))
-            })
-        }) {
-            return Err(Error::Conflict);
-        }
-        let mut cmd = redis::cmd("HGETALL");
-        cmd.arg(self.snapshots_key());
-        let snapshots: BTreeMap<String, String> = self.store.query(cmd).await?;
-        for (id, value) in &snapshots {
-            let s: Snapshot = decode(value)?;
-            if same_artifact(&s.artifact, artifact)
-                && s.state != adx_core::snapshots::SnapshotState::Deleted
-                && !(deleting_snapshot == Some(id.as_str()) && s.collectable())
-            {
-                return Err(Error::Conflict);
-            }
-        }
-        let mut cmd = redis::cmd("HGETALL");
-        cmd.arg(format!("{}:input-holds", self.store.key));
-        let holds: BTreeMap<String, String> = self.store.query(cmd).await?;
-        for value in holds.values() {
-            if decode::<ExecutionHold>(value)?
-                .artifacts
+            }) || self.retained_snapshots().await?.iter().any(|snapshot| {
+                same_artifact(&snapshot.artifact, artifact)
+                    && !(deleting_snapshot == Some(snapshot.id.as_str()) && snapshot.collectable())
+            }) || self
+                .execution_holds()
+                .await?
                 .iter()
-                .any(|a| same_artifact(a, artifact))
-            {
-                return Err(Error::Conflict);
-            }
-        }
-        let mut cmd = redis::cmd("EVAL");
-        cmd.arg(
-            r#"
-            if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
-            return 1
-        "#,
-        )
-        .arg(3)
-        .arg(&self.store.key)
-        .arg(self.snapshots_key())
-        .arg(format!("{}:input-holds", self.store.key))
-        .arg(self.epoch.to_string())
-        .arg(encode(&snapshots)?)
-        .arg(encode(&holds)?);
-        if self.store.query::<u64>(cmd).await? != 1 {
+                .any(|hold| hold.artifacts.iter().any(|a| same_artifact(a, artifact)))
+        };
+        if referenced {
             return Err(Error::Conflict);
+        }
+        let mut cmd = redis::cmd("HGET");
+        cmd.arg(&self.store.key).arg("epoch");
+        if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
+            return Err(Error::Conflict);
+        }
+        if !self.publication_ready() {
+            return Err(Error::Unavailable(
+                "publication invalidated during deletion check".into(),
+            ));
         }
         Ok(guard)
     }
@@ -235,10 +267,10 @@ impl Session {
         Ok(())
     }
 }
-pub(super) fn artifact_key(a: &CheckpointArtifact) -> String {
+pub(crate) fn artifact_key(a: &CheckpointArtifact) -> String {
     format!("{}:{}", a.storage, a.location)
 }
-pub(super) fn record_artifacts(r: &EnvironmentRecord) -> Vec<CheckpointArtifact> {
+pub(crate) fn record_artifacts(r: &EnvironmentRecord) -> Vec<CheckpointArtifact> {
     record_references(r)
         .into_iter()
         .filter(|a| a.storage != "local")
@@ -261,4 +293,8 @@ pub(super) fn hold_key(a: &Assignment) -> String {
 
 pub(crate) fn same_artifact(a: &CheckpointArtifact, b: &CheckpointArtifact) -> bool {
     a.storage == b.storage && a.location == b.location
+}
+
+pub(super) fn record_references_from_stored(r: &StoredEnvironment) -> Vec<CheckpointArtifact> {
+    r.result.as_ref().map(record_references).unwrap_or_default()
 }

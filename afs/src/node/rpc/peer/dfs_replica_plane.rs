@@ -737,12 +737,7 @@ fn dfs_rdma_full_pool_waits_for_evicted_endpoint() {
 
     struct TestPeer;
     impl PeerAuthenticator for TestPeer {
-        fn authenticate(
-            &self,
-            _: &tonic::metadata::MetadataMap,
-            _: Option<std::net::SocketAddr>,
-            _: Option<&[u8]>,
-        ) -> afs_error::Result<String> {
+        fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
             Ok("reader".into())
         }
     }
@@ -774,6 +769,7 @@ fn dfs_rdma_full_pool_waits_for_evicted_endpoint() {
                         DfsChunkTransportResources {
                             rdma_sessions: RdmaSessionRegistry::new(Some(device.clone())),
                             payload_metrics: None,
+                            holders: None,
                         },
                     ))
                     .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),

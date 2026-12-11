@@ -3,8 +3,8 @@ use http::{header, HeaderValue, Request, Response};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use std::collections::{HashMap, VecDeque};
-use std::future::Future;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::future::{poll_fn, Future};
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::pin::Pin;
@@ -14,6 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,7 +93,7 @@ pub struct BackendHttpPool {
 
 struct PoolInner {
     config: BackendHttpPoolConfig,
-    endpoints: Mutex<HashMap<BackendHttpPoolKey, Arc<EndpointPool>>>,
+    endpoints: Mutex<EndpointRegistry>,
     idle_connections: AtomicUsize,
     opened_total: AtomicU64,
     reused_total: AtomicU64,
@@ -101,15 +102,71 @@ struct PoolInner {
 }
 
 struct EndpointPool {
+    id: u64,
+    registry_invalidated: Arc<std::sync::atomic::AtomicBool>,
     permits: Arc<Semaphore>,
     idle: Mutex<VecDeque<IdleConnection>>,
     valid: std::sync::atomic::AtomicBool,
 }
 
+impl EndpointPool {
+    fn is_valid(&self) -> bool {
+        self.valid.load(Ordering::Acquire) && !self.registry_invalidated.load(Ordering::Acquire)
+    }
+}
+
 struct IdleConnection {
     sender: SendRequest<super::server::ProxyBody>,
+    driver: DriverWatch,
     idle_since: Instant,
     opened_at: Instant,
+    observation: Option<Arc<crate::common::transfer::H2Observation>>,
+}
+
+struct DriverWatch {
+    task: JoinHandle<()>,
+    finished: bool,
+}
+
+impl DriverWatch {
+    fn new(task: JoinHandle<()>) -> Self {
+        Self {
+            task,
+            finished: false,
+        }
+    }
+
+    fn poll_ended(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.finished || Pin::new(&mut self.task).poll(cx).is_ready() {
+            self.finished = true;
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    async fn while_alive<F, T>(&mut self, future: F) -> Result<T, BackendHttpPoolError>
+    where
+        F: Future<Output = Result<T, hyper::Error>>,
+    {
+        tokio::pin!(future);
+        poll_fn(|cx| {
+            if let Poll::Ready(result) = future.as_mut().poll(cx) {
+                return Poll::Ready(result.map_err(BackendHttpPoolError::Request));
+            }
+            if self.poll_ended(cx).is_pending() {
+                return Poll::Pending;
+            }
+            // A reply may have arrived between the first poll and task exit.
+            // Recheck once without a cooperative yield masking a queued reply.
+            // This is only reached after the connection task has stopped.
+            match Pin::new(&mut tokio::task::unconstrained(future.as_mut())).poll(cx) {
+                Poll::Ready(result) => Poll::Ready(result.map_err(BackendHttpPoolError::Request)),
+                Poll::Pending => Poll::Ready(Err(BackendHttpPoolError::DriverStopped)),
+            }
+        })
+        .await
+    }
 }
 
 impl BackendHttpPool {
@@ -118,7 +175,7 @@ impl BackendHttpPool {
         assert!(config.max_idle_connections_per_endpoint > 0);
         let inner = Arc::new(PoolInner {
             config,
-            endpoints: Mutex::new(HashMap::new()),
+            endpoints: Mutex::new(EndpointRegistry::default()),
             idle_connections: AtomicUsize::new(0),
             opened_total: AtomicU64::new(0),
             reused_total: AtomicU64::new(0),
@@ -127,7 +184,7 @@ impl BackendHttpPool {
         });
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&inner);
-            let interval = (inner.config.idle_timeout / 2).max(Duration::from_millis(100));
+            let interval = Duration::from_millis(10);
             runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(interval).await;
@@ -152,13 +209,11 @@ impl BackendHttpPool {
     }
 
     pub fn invalidate_instance(&self, instance_id: &str, before_revision: u64) {
-        self.inner.remove_matching(|key| {
-            key.instance_id == instance_id && key.route_revision < before_revision
-        });
+        self.inner.invalidate_instance(instance_id, before_revision);
     }
 
     pub fn clear(&self) {
-        self.inner.remove_matching(|_| true);
+        self.inner.clear();
     }
 
     pub async fn send<F, Fut, T>(
@@ -183,7 +238,7 @@ impl BackendHttpPool {
     pub async fn send_recoverable<F, Fut, T, V>(
         &self,
         key: BackendHttpPoolKey,
-        mut request: Request<Incoming>,
+        request: Request<Incoming>,
         open: F,
         validate: V,
     ) -> Result<Response<PooledResponseBody>, (BackendHttpPoolError, Option<Request<Incoming>>)>
@@ -191,6 +246,28 @@ impl BackendHttpPool {
         F: FnOnce() -> Fut,
         V: FnOnce() -> io::Result<()>,
         Fut: Future<Output = io::Result<T>>,
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.send_observed_recoverable(
+            key,
+            request,
+            || async { open().await.map(|stream| (stream, None)) },
+            validate,
+        )
+        .await
+    }
+
+    pub(super) async fn send_observed_recoverable<F, Fut, T, V>(
+        &self,
+        key: BackendHttpPoolKey,
+        mut request: Request<Incoming>,
+        open: F,
+        validate: V,
+    ) -> Result<Response<PooledResponseBody>, (BackendHttpPoolError, Option<Request<Incoming>>)>
+    where
+        F: FnOnce() -> Fut,
+        V: FnOnce() -> io::Result<()>,
+        Fut: Future<Output = io::Result<(T, Option<Arc<crate::common::transfer::H2Observation>>)>>,
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         // The pool always opens HTTP/1.1 connections to the sandbox. An
@@ -211,39 +288,55 @@ impl BackendHttpPool {
                 BackendHttpPoolError::Saturated
             })?
             .map_err(|_| BackendHttpPoolError::Closed)?;
-            if !endpoint.valid.load(Ordering::Acquire) {
+            if !endpoint.is_valid() {
                 return Err(BackendHttpPoolError::Closed);
             }
 
-            let (sender, opened_at, reused) = loop {
+            let (sender, driver, opened_at, reused, observation) = loop {
                 let Some(mut idle) = self.inner.take_idle(&endpoint) else {
-                    let stream = open().await.map_err(BackendHttpPoolError::Connect)?;
+                    let (stream, observation) =
+                        open().await.map_err(BackendHttpPoolError::Connect)?;
                     let (sender, connection) =
                         hyper::client::conn::http1::handshake(TokioIo::new(stream))
                             .await
                             .map_err(BackendHttpPoolError::Handshake)?;
                     self.inner.opened_total.fetch_add(1, Ordering::Relaxed);
-                    tokio::spawn(adx_observability::trace::with_current_context(async move {
+                    let task = tokio::spawn(adx_observability::trace::with_current_context(async move {
                         if let Err(error) = connection.await {
                             tracing::debug!(%error, "pooled environment HTTP connection closed");
                         }
                     }));
-                    break (sender, Instant::now(), false);
+                    break (sender, DriverWatch::new(task), Instant::now(), false, observation);
                 };
-                if idle.sender.ready().await.is_ok() {
-                    break (idle.sender, idle.opened_at, true);
+                if idle.driver.while_alive(idle.sender.ready()).await.is_ok() {
+                    break (
+                        idle.sender,
+                        idle.driver,
+                        idle.opened_at,
+                        true,
+                        idle.observation,
+                    );
                 }
                 self.inner.discarded_total.fetch_add(1, Ordering::Relaxed);
             };
 
-            Ok::<_, BackendHttpPoolError>((sender, opened_at, endpoint, permit, reused))
+            Ok::<_, BackendHttpPoolError>((
+                sender,
+                driver,
+                opened_at,
+                endpoint,
+                permit,
+                reused,
+                observation,
+            ))
         }
         .await;
-        let (mut sender, opened_at, endpoint, permit, reused) = match prepared {
-            Ok(value) => value,
-            Err(error) => return Err((error, Some(request))),
-        };
-        if !endpoint.valid.load(Ordering::Acquire) {
+        let (mut sender, mut driver, opened_at, endpoint, permit, reused, observation) =
+            match prepared {
+                Ok(value) => value,
+                Err(error) => return Err((error, Some(request))),
+            };
+        if !endpoint.is_valid() {
             return Err((BackendHttpPoolError::Closed, Some(request)));
         }
         if let Err(error) = validate() {
@@ -252,6 +345,13 @@ impl BackendHttpPool {
         if reused {
             self.inner.reused_total.fetch_add(1, Ordering::Relaxed);
         }
+        let progress = request
+            .extensions()
+            .get::<Arc<crate::common::transfer::TransferProgress>>()
+            .cloned();
+        if let (Some(progress), Some(observation)) = (&progress, observation.as_ref()) {
+            progress.attach_h2(observation.clone());
+        }
         let request_allows_reuse = !has_connection_close(request.headers());
         if let Some(processing) = request
             .extensions()
@@ -259,19 +359,22 @@ impl BackendHttpPool {
         {
             processing.forwarded();
         }
-        let response = sender
-            .send_request(super::processing::forwarding_request(request))
+        let response = driver
+            .while_alive(sender.send_request(super::processing::forwarding_request(request)))
             .await
-            .map_err(|error| (BackendHttpPoolError::Request(error), None))?;
+            .map_err(|error| (error, None))?;
         let response_allows_reuse = !has_connection_close(response.headers());
         let reusable = request_allows_reuse && response_allows_reuse;
         let lease = ConnectionLease {
             sender: Some(sender),
+            driver,
             opened_at,
             endpoint,
             pool: Arc::downgrade(&self.inner),
             permit: Some(permit),
             reusable,
+            observation,
+            progress,
         };
         let (parts, incoming) = response.into_parts();
         let mut body = PooledResponseBody {
@@ -287,51 +390,127 @@ impl BackendHttpPool {
     }
 }
 
+const REAP_ENDPOINT_BATCH: usize = 256;
+const REAP_CONNECTION_BATCH: usize = 16;
+
+#[derive(Default)]
+struct EndpointRegistry {
+    invalidated: Arc<std::sync::atomic::AtomicBool>,
+    endpoints: HashMap<BackendHttpPoolKey, Arc<EndpointPool>>,
+    by_instance: HashMap<String, HashSet<BackendHttpPoolKey>>,
+    reap_order: BTreeMap<u64, BackendHttpPoolKey>,
+    next_id: u64,
+    cursor: Option<u64>,
+    sweep_end: Option<u64>,
+}
+impl EndpointRegistry {
+    fn remove(&mut self, key: &BackendHttpPoolKey) -> Option<Arc<EndpointPool>> {
+        let endpoint = self.endpoints.remove(key)?;
+        self.reap_order.remove(&endpoint.id);
+        if let Some(keys) = self.by_instance.get_mut(&key.instance_id) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.by_instance.remove(&key.instance_id);
+            }
+        }
+        Some(endpoint)
+    }
+    fn candidates(&mut self) -> Vec<(BackendHttpPoolKey, Arc<EndpointPool>)> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        // New endpoints belong to the next sweep, even if older candidates
+        // disappear while this sweep is in progress.
+        if self.sweep_end.is_none() {
+            self.sweep_end = self.reap_order.last_key_value().map(|(&id, _)| id);
+        }
+        let start = self.cursor.map_or(Unbounded, Excluded);
+        let end = self.sweep_end.map_or(Unbounded, Included);
+        let mut last = None;
+        let mut scanned = 0;
+        let candidates = self
+            .reap_order
+            .range((start, end))
+            .take(REAP_ENDPOINT_BATCH)
+            .filter_map(|(&id, key)| {
+                last = Some(id);
+                scanned += 1;
+                self.endpoints
+                    .get(key)
+                    .map(|endpoint| (key.clone(), endpoint.clone()))
+            })
+            .collect();
+        // The fixed boundary may have been removed; exhaustion still ends
+        // the sweep. A full last batch can require one empty follow-up batch.
+        if scanned < REAP_ENDPOINT_BATCH || last == self.sweep_end {
+            self.cursor = None;
+            self.sweep_end = None;
+        } else {
+            self.cursor = last;
+        }
+        candidates
+    }
+}
+
 impl PoolInner {
     fn endpoint(&self, key: &BackendHttpPoolKey) -> Arc<EndpointPool> {
-        self.endpoints
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_insert_with(|| {
-                Arc::new(EndpointPool {
-                    permits: Arc::new(Semaphore::new(self.config.max_connections_per_endpoint)),
-                    idle: Mutex::new(VecDeque::new()),
-                    valid: std::sync::atomic::AtomicBool::new(true),
-                })
-            })
-            .clone()
+        let mut registry = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(endpoint) = registry.endpoints.get(key) {
+            return endpoint.clone();
+        }
+        let id = registry.next_id;
+        registry.next_id = id.checked_add(1).expect("HTTP endpoint identity exhausted");
+        let endpoint = Arc::new(EndpointPool {
+            id,
+            registry_invalidated: registry.invalidated.clone(),
+            permits: Arc::new(Semaphore::new(self.config.max_connections_per_endpoint)),
+            idle: Mutex::new(VecDeque::new()),
+            valid: std::sync::atomic::AtomicBool::new(true),
+        });
+        registry
+            .by_instance
+            .entry(key.instance_id.clone())
+            .or_default()
+            .insert(key.clone());
+        registry.reap_order.insert(id, key.clone());
+        registry.endpoints.insert(key.clone(), endpoint.clone());
+        endpoint
     }
 
     fn take_idle(&self, endpoint: &EndpointPool) -> Option<IdleConnection> {
-        let now = Instant::now();
-        let mut idle = endpoint.idle.lock().unwrap();
-        if !endpoint.valid.load(Ordering::Acquire) {
-            return None;
-        }
-        while let Some(connection) = idle.pop_back() {
-            self.idle_connections.fetch_sub(1, Ordering::Relaxed);
-            if now.duration_since(connection.idle_since) <= self.config.idle_timeout
-                && now.duration_since(connection.opened_at) < self.config.max_connection_lifetime
+        loop {
+            let connection = {
+                let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
+                if !endpoint.is_valid() {
+                    return None;
+                }
+                let connection = idle.pop_back()?;
+                self.idle_connections.fetch_sub(1, Ordering::Relaxed);
+                connection
+            };
+            if connection.idle_since.elapsed() <= self.config.idle_timeout
+                && connection.opened_at.elapsed() < self.config.max_connection_lifetime
                 && !connection.sender.is_closed()
             {
                 return Some(connection);
             }
             self.discarded_total.fetch_add(1, Ordering::Relaxed);
+            // Connection destruction is outside the endpoint's queue lock.
+            drop(connection);
         }
-        None
     }
 
     fn return_idle(
         &self,
         endpoint: &EndpointPool,
         sender: SendRequest<super::server::ProxyBody>,
+        driver: DriverWatch,
         opened_at: Instant,
+        observation: Option<Arc<crate::common::transfer::H2Observation>>,
     ) {
         // Serialize the validity check and insertion with invalidation's queue drain.
-        let mut idle = endpoint.idle.lock().unwrap();
-        if !endpoint.valid.load(Ordering::Acquire)
+        let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if !endpoint.is_valid()
             || sender.is_closed()
+            || driver.finished
             || opened_at.elapsed() >= self.config.max_connection_lifetime
         {
             self.discarded_total.fetch_add(1, Ordering::Relaxed);
@@ -350,75 +529,166 @@ impl PoolInner {
         }
         idle.push_back(IdleConnection {
             sender,
+            driver,
             idle_since: Instant::now(),
             opened_at,
+            observation,
         });
     }
 
     fn reap_idle(&self) {
+        let candidates = self
+            .endpoints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .candidates();
+        for (key, endpoint) in candidates {
+            self.reap_endpoint(&key, &endpoint);
+        }
+    }
+
+    fn reap_endpoint(&self, key: &BackendHttpPoolKey, endpoint: &Arc<EndpointPool>) {
         let now = Instant::now();
-        let mut endpoints = self.endpoints.lock().unwrap();
-        endpoints.retain(|_, endpoint| {
-            let mut idle = endpoint.idle.lock().unwrap();
-            let before = idle.len();
-            idle.retain(|connection| {
-                now.duration_since(connection.idle_since) <= self.config.idle_timeout
+        let discarded = {
+            let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let mut discarded = Vec::new();
+            // Rotate retained connections so continuously reused endpoints
+            // cannot hide an old connection behind the first batch.
+            for _ in 0..idle.len().min(REAP_CONNECTION_BATCH) {
+                let Some(connection) = idle.pop_front() else {
+                    break;
+                };
+                if now.duration_since(connection.idle_since) <= self.config.idle_timeout
                     && now.duration_since(connection.opened_at)
                         < self.config.max_connection_lifetime
                     && !connection.sender.is_closed()
-            });
-            let removed = before - idle.len();
-            if removed > 0 {
-                self.idle_connections.fetch_sub(removed, Ordering::Relaxed);
-                self.discarded_total
-                    .fetch_add(removed as u64, Ordering::Relaxed);
+                {
+                    idle.push_back(connection);
+                } else {
+                    discarded.push(connection);
+                }
             }
-            let keep = !(idle.is_empty()
-                && endpoint.permits.available_permits()
-                    == self.config.max_connections_per_endpoint);
-            if !keep {
-                endpoint.valid.store(false, Ordering::Release);
-                endpoint.permits.close();
-            }
-            keep
-        });
+            self.count_discarded(discarded.len());
+            discarded
+        };
+        // Dropping senders/drivers can wake transport work. No pool lock is held.
+        drop(discarded);
+        self.remove_if_unused(key, endpoint);
     }
 
-    fn remove_matching(&self, predicate: impl Fn(&BackendHttpPoolKey) -> bool) {
-        let mut endpoints = self.endpoints.lock().unwrap();
-        endpoints.retain(|key, endpoint| {
-            if !predicate(key) {
-                return true;
+    fn remove_if_unused(&self, key: &BackendHttpPoolKey, candidate: &Arc<EndpointPool>) {
+        let removed = {
+            let mut registry = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(current) = registry.endpoints.get(key) else {
+                return;
+            };
+            // A candidate can outlive invalidation followed by key reuse.
+            if !Arc::ptr_eq(current, candidate) {
+                return;
             }
-            let mut idle = endpoint.idle.lock().unwrap();
-            endpoint.valid.store(false, Ordering::Release);
-            endpoint.permits.close();
-            let removed = idle.len();
-            idle.clear();
-            if removed > 0 {
-                self.idle_connections.fetch_sub(removed, Ordering::Relaxed);
-                self.discarded_total
-                    .fetch_add(removed as u64, Ordering::Relaxed);
+            let idle = candidate.idle.lock().unwrap_or_else(|e| e.into_inner());
+            if !idle.is_empty()
+                || candidate.permits.available_permits() != self.config.max_connections_per_endpoint
+            {
+                return;
             }
-            false
-        });
+            candidate.valid.store(false, Ordering::Release);
+            candidate.permits.close();
+            registry.remove(key)
+        };
+        drop(removed);
+    }
+
+    fn count_discarded(&self, count: usize) {
+        self.idle_connections.fetch_sub(count, Ordering::Relaxed);
+        self.discarded_total
+            .fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    fn invalidate_instance(&self, instance_id: &str, before_revision: u64) {
+        let removed = {
+            let mut registry = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<_> = registry
+                .by_instance
+                .get(instance_id)
+                .into_iter()
+                .flatten()
+                .filter(|key| key.route_revision < before_revision)
+                .cloned()
+                .collect();
+            keys.iter()
+                .filter_map(|key| {
+                    let endpoint = registry.remove(key)?;
+                    endpoint.valid.store(false, Ordering::Release);
+                    endpoint.permits.close();
+                    Some(endpoint)
+                })
+                .collect::<Vec<_>>()
+        };
+        self.drain_invalidated(removed);
+    }
+
+    fn clear(&self) {
+        // Detach the index in constant time. Existing leases are fenced below;
+        // no request can look up these detached endpoints again.
+        let registry = {
+            let mut current = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+            current.invalidated.store(true, Ordering::Release);
+            let next_id = current.next_id;
+            std::mem::replace(
+                &mut *current,
+                EndpointRegistry {
+                    next_id,
+                    ..Default::default()
+                },
+            )
+        };
+        self.drain_invalidated(registry.endpoints.into_values());
+    }
+
+    fn drain_invalidated(&self, endpoints: impl IntoIterator<Item = Arc<EndpointPool>>) {
+        for endpoint in endpoints {
+            let idle = {
+                let mut idle = endpoint.idle.lock().unwrap_or_else(|e| e.into_inner());
+                endpoint.valid.store(false, Ordering::Release);
+                endpoint.permits.close();
+                let removed = std::mem::take(&mut *idle);
+                self.count_discarded(removed.len());
+                removed
+            };
+            drop(idle);
+        }
     }
 }
 
 struct ConnectionLease {
     sender: Option<SendRequest<super::server::ProxyBody>>,
+    driver: DriverWatch,
     opened_at: Instant,
     endpoint: Arc<EndpointPool>,
     pool: std::sync::Weak<PoolInner>,
     permit: Option<OwnedSemaphorePermit>,
     reusable: bool,
+    observation: Option<Arc<crate::common::transfer::H2Observation>>,
+    progress: Option<Arc<crate::common::transfer::TransferProgress>>,
 }
 
 impl ConnectionLease {
     fn finish(mut self, body_complete: bool) {
+        // Freeze the lease's counters before another request can reuse the
+        // transport, including on another executor thread.
+        if let Some(progress) = &self.progress {
+            progress.finish_h2();
+        }
         if body_complete && self.reusable {
             if let (Some(pool), Some(sender)) = (self.pool.upgrade(), self.sender.take()) {
-                pool.return_idle(&self.endpoint, sender, self.opened_at);
+                pool.return_idle(
+                    &self.endpoint,
+                    sender,
+                    self.driver,
+                    self.opened_at,
+                    self.observation.take(),
+                );
             }
         } else if let Some(pool) = self.pool.upgrade() {
             pool.discarded_total.fetch_add(1, Ordering::Relaxed);
@@ -449,13 +719,34 @@ impl Drop for PooledResponseBody {
 
 impl Body for PooledResponseBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = BackendHttpPoolError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match Pin::new(&mut self.inner).poll_frame(context) {
+        if self.lease.is_none() {
+            return Poll::Ready(None);
+        }
+        let mut result = Pin::new(&mut self.inner).poll_frame(context);
+        if result.is_pending()
+            && self
+                .lease
+                .as_mut()
+                .is_some_and(|lease| lease.driver.poll_ended(context).is_ready())
+        {
+            // Preserve data/EOF published immediately before task exit. The
+            // second poll must not mistake cooperative yielding for lost data.
+            result = Pin::new(&mut tokio::task::unconstrained(poll_fn(|cx| {
+                Pin::new(&mut self.inner).poll_frame(cx)
+            })))
+            .poll(context);
+            if result.is_pending() {
+                self.release();
+                return Poll::Ready(Some(Err(BackendHttpPoolError::DriverStopped)));
+            }
+        }
+        match result {
             Poll::Ready(None) => {
                 self.complete = true;
                 self.release();
@@ -463,7 +754,7 @@ impl Body for PooledResponseBody {
             }
             Poll::Ready(Some(Err(error))) => {
                 self.release();
-                Poll::Ready(Some(Err(error)))
+                Poll::Ready(Some(Err(BackendHttpPoolError::Request(error))))
             }
             Poll::Ready(Some(Ok(frame))) => {
                 if self.inner.is_end_stream() {
@@ -472,12 +763,12 @@ impl Body for PooledResponseBody {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            other => other,
+            Poll::Pending => Poll::Pending,
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.lease.is_none() || self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -497,6 +788,148 @@ pub enum BackendHttpPoolError {
     Handshake(hyper::Error),
     #[error("environment HTTP request: {0}")]
     Request(hyper::Error),
+    #[error("environment HTTP connection task stopped before its pending operation completed")]
+    DriverStopped,
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use http_body_util::{BodyExt, Empty};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn ended_driver() -> DriverWatch {
+        let task = tokio::spawn(async {});
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        DriverWatch::new(task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_driver_releases_a_request_with_a_missing_callback() {
+        for aborted in [false, true] {
+            let mut driver = if aborted {
+                let task = tokio::spawn(std::future::pending::<()>());
+                task.abort();
+                DriverWatch::new(task)
+            } else {
+                ended_driver().await
+            };
+            let result = timeout(
+                Duration::from_secs(1),
+                driver.while_alive(std::future::pending::<Result<(), hyper::Error>>()),
+            )
+            .await
+            .expect("a stopped connection must not leave the request waiting");
+            assert!(matches!(result, Err(BackendHttpPoolError::DriverStopped)));
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_reply_wins_before_or_during_connection_shutdown() {
+        for mut yield_first in [false, true] {
+            let mut driver = ended_driver().await;
+            let reply = poll_fn(move |_cx| {
+                if std::mem::take(&mut yield_first) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok::<_, hyper::Error>(200))
+                }
+            });
+            assert_eq!(driver.while_alive(reply).await.unwrap(), 200);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_body_callback_after_driver_exit_releases_the_connection_lease() {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake::<
+            _,
+            super::super::server::ProxyBody,
+        >(TokioIo::new(client))
+        .await
+        .unwrap();
+        let task = tokio::spawn(connection);
+        let response = sender.send_request(Request::new(
+            Empty::<Bytes>::new()
+                .map_err(|never| -> Box<dyn std::error::Error + Send + Sync> { match never {} })
+                .boxed_unsync(),
+        ));
+        timeout(Duration::from_secs(1), async {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(peer.read_u8().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        peer.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n")
+            .await
+            .unwrap();
+        let incoming = timeout(Duration::from_secs(1), response)
+            .await
+            .unwrap()
+            .unwrap()
+            .into_body();
+        // Keep the real transport open but observe a stopped task independently:
+        // this models a broken dependency that never completes its body callback.
+        let driver = ended_driver().await;
+        let pool = BackendHttpPool::new(BackendHttpPoolConfig {
+            max_connections_per_endpoint: 1,
+            ..Default::default()
+        });
+        let endpoint = pool.inner.endpoint(&BackendHttpPoolKey {
+            route_revision: 1,
+            relay_address: "local".into(),
+            instance_id: "instance".into(),
+            workload_id: "workload".into(),
+            target_ip: "127.0.0.1".parse().unwrap(),
+            target_port: 80,
+        });
+        let permit = endpoint.permits.clone().acquire_owned().await.unwrap();
+        let mut body = PooledResponseBody {
+            inner: incoming,
+            complete: false,
+            lease: Some(ConnectionLease {
+                sender: Some(sender),
+                driver,
+                opened_at: Instant::now(),
+                endpoint: endpoint.clone(),
+                pool: Arc::downgrade(&pool.inner),
+                permit: Some(permit),
+                reusable: true,
+                observation: None,
+                progress: None,
+            }),
+        };
+        let result = timeout(Duration::from_secs(1), body.frame()).await;
+        task.abort();
+        let _ = task.await;
+        assert!(matches!(
+            result.expect("a stopped driver must release a pending body"),
+            Some(Err(BackendHttpPoolError::DriverStopped))
+        ));
+        assert_eq!(endpoint.permits.available_permits(), 1);
+        assert_eq!(pool.metrics().idle_connections, 0);
+        assert_eq!(pool.metrics().discarded_total, 1);
+        assert!(body.is_end_stream());
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_driver_does_not_impose_a_new_response_timeout() {
+        let mut driver = DriverWatch::new(tokio::spawn(std::future::pending::<()>()));
+        let result = driver
+            .while_alive(async {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                Ok::<_, hyper::Error>(200)
+            })
+            .await
+            .unwrap();
+        assert_eq!(result, 200);
+        driver.task.abort();
+    }
 }
 
 fn has_connection_close(headers: &http::HeaderMap) -> bool {
@@ -757,3 +1190,7 @@ mod retry_tests {
         connection.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "http_pool_maintenance_tests.rs"]
+mod maintenance_tests;

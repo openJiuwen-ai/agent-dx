@@ -5,7 +5,7 @@
 use super::super::batch;
 use super::super::*;
 use super::*;
-use crate::node::data_plane::hixl::TransferLane;
+use crate::node::data_plane::hixl::{ExportProvider, TransferLane};
 use crate::node::rpc::data::owner_hixl::test_support::{
     HOME_ENGINE, MemoryExports, MemorySource, OPEN_HANDLE, tree_path,
 };
@@ -30,6 +30,18 @@ use afs_transport::hixl::{
 use std::ffi::OsStr;
 use std::sync::atomic::AtomicUsize;
 use tokio_stream::wrappers::TcpListenerStream;
+
+#[path = "tests/lane_isolation.rs"]
+mod lane_isolation;
+
+#[path = "tests/cleanup_ticket.rs"]
+mod cleanup_ticket;
+
+#[path = "tests/four_lane_wires.rs"]
+mod four_lane_wires;
+
+#[path = "tests/lane_writes.rs"]
+mod lane_writes;
 
 const SLOT: usize = 4096;
 const FILE_BYTES: usize = 50_000;
@@ -177,6 +189,11 @@ impl TransferRuntime for MemoryRuntime {
         (lane == 0).then(|| self.0.clone() as Arc<dyn TransferLane>)
     }
 
+    fn quarantine_lane(&self, lane: usize) -> Result<(), HixlError> {
+        assert_eq!(lane, 0);
+        self.quarantine()
+    }
+
     fn quarantine(&self) -> Result<(), HixlError> {
         self.0.quarantines.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -186,12 +203,7 @@ impl TransferRuntime for MemoryRuntime {
 struct AllowPeer;
 
 impl PeerAuthenticator for AllowPeer {
-    fn authenticate(
-        &self,
-        _metadata: &tonic::metadata::MetadataMap,
-        _remote_addr: Option<std::net::SocketAddr>,
-        _peer_cert_der: Option<&[u8]>,
-    ) -> afs_error::Result<String> {
+    fn authenticate(&self, _: Option<&[u8]>, _: Option<&str>) -> afs_error::Result<String> {
         Ok("node-b".to_owned())
     }
 }
@@ -298,7 +310,15 @@ impl OwnerFilesHandler for FileHandler {
     }
 }
 
+struct ReadReleaseProbe {
+    reject: bool,
+    attempts: Vec<OwnerReleaseHixlReadRequest>,
+}
+
 struct Fixture {
+    reject_next_negotiation: Arc<AtomicBool>,
+    reject_next_read_prepare: Arc<AtomicBool>,
+    read_release_probe: Arc<StdMutex<Option<ReadReleaseProbe>>>,
     client: Arc<OwnerPeerClient>,
     exports: Arc<MemoryExports>,
     source: Arc<MemorySource>,
@@ -308,6 +328,8 @@ struct Fixture {
     write_prepares: Arc<AtomicUsize>,
     lost_read_prepare_replies: Arc<AtomicUsize>,
     lost_read_releases: Arc<AtomicUsize>,
+    stalled_release_session: Arc<AtomicU64>,
+    lost_read_release_session: Arc<AtomicU64>,
     lost_read_release_replies: Arc<AtomicUsize>,
     open_reply_pause: Arc<StdMutex<Option<OpenReplyPause>>>,
     /// The Home window service; attached to the server only with `home_hixl`.
@@ -557,12 +579,33 @@ async fn fixture_with_commit_loss(
     park: Duration,
     lost_commits: Option<CommitLoss>,
 ) -> Fixture {
-    let lost_commits = lost_commits.map(Arc::new);
     let native = memory_reader(
         exports.clone(),
         engine("127.0.0.1:7940", 3, reader_slot),
         HOME_ENGINE,
     );
+    fixture_with_runtime(
+        policy,
+        home_hixl,
+        source,
+        (exports.clone(), native.clone()),
+        (exports, Arc::new(MemoryRuntime(native))),
+        park,
+        lost_commits,
+    )
+    .await
+}
+
+async fn fixture_with_runtime(
+    policy: OwnerHixlPolicy,
+    home_hixl: bool,
+    source: MemorySource,
+    (exports, native): (Arc<MemoryExports>, Arc<MemoryReader>),
+    (provider, runtime): (Arc<dyn ExportProvider>, Arc<dyn TransferRuntime>),
+    park: Duration,
+    lost_commits: Option<CommitLoss>,
+) -> Fixture {
+    let lost_commits = lost_commits.map(Arc::new);
     let source = Arc::new(source);
     let handler = Arc::new(FileHandler {
         source: source.clone(),
@@ -573,10 +616,7 @@ async fn fixture_with_commit_loss(
         provide_open_prefetch: AtomicBool::new(false),
     });
     let mut service = OwnerFilesService::new(handler.clone(), Arc::new(AllowPeer));
-    let home = Arc::new(OwnerHixlService::from_parts(
-        exports.clone(),
-        source.clone(),
-    ));
+    let home = Arc::new(OwnerHixlService::from_parts(provider, source.clone()));
     if home_hixl {
         service = service.with_hixl(home.clone());
     }
@@ -588,10 +628,20 @@ async fn fixture_with_commit_loss(
     let lose_prepare_replies = lost_read_prepare_replies.clone();
     let lost_read_releases = Arc::new(AtomicUsize::new(0));
     let lose_releases = lost_read_releases.clone();
+    let lost_read_release_session = Arc::new(AtomicU64::new(0));
+    let stalled_release_session = Arc::new(AtomicU64::new(0));
+    let stall_release = stalled_release_session.clone();
+    let lose_release_session = lost_read_release_session.clone();
     let lost_read_release_replies = Arc::new(AtomicUsize::new(0));
     let lose_release_replies = lost_read_release_replies.clone();
     let open_reply_pause = Arc::new(StdMutex::new(None::<OpenReplyPause>));
     let pause_open_reply = open_reply_pause.clone();
+    let reject_next_negotiation = Arc::new(AtomicBool::new(false));
+    let reject_negotiation = reject_next_negotiation.clone();
+    let reject_next_read_prepare = Arc::new(AtomicBool::new(false));
+    let reject_read_prepare = reject_next_read_prepare.clone();
+    let read_release_probe = Arc::new(StdMutex::new(None::<ReadReleaseProbe>));
+    let probe_read_release = read_release_probe.clone();
     let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .layer(tower::layer::layer_fn(
@@ -600,8 +650,13 @@ async fn fixture_with_commit_loss(
                     let prepare_count = prepare_count.clone();
                     let lose_prepare_replies = lose_prepare_replies.clone();
                     let lose_releases = lose_releases.clone();
+                    let stall_release = stall_release.clone();
+                    let lose_release_session = lose_release_session.clone();
                     let lose_release_replies = lose_release_replies.clone();
                     let pause_open_reply = pause_open_reply.clone();
+                    let probe_read_release = probe_read_release.clone();
+                    let reject_negotiation = reject_negotiation.clone();
+                    let reject_read_prepare = reject_read_prepare.clone();
                     tower::service_fn(move |request: axum::http::Request<tonic::body::Body>| {
                         use tower::ServiceExt;
                         let lose_prepare_reply =
@@ -635,7 +690,74 @@ async fn fixture_with_commit_loss(
                             .flatten();
                         let inner = inner.clone();
                         let lost_commits = lost_commits.clone();
+                        let stall_release = stall_release.load(Ordering::SeqCst);
+                        let lose_release_session = lose_release_session.load(Ordering::SeqCst);
+                        let probe_read_release = probe_read_release.clone();
+                        let inspect_release = probe_read_release.lock().unwrap().is_some();
+                        let path = request.uri().path();
+                        let negotiation_refused = path.ends_with("/NegotiateHixl")
+                            && reject_negotiation.swap(false, Ordering::SeqCst);
+                        let prepare_refused = path.ends_with("/PrepareReadHixl")
+                            && reject_read_prepare.swap(false, Ordering::SeqCst);
                         async move {
+                            if negotiation_refused || prepare_refused {
+                                let (code, message) = if negotiation_refused {
+                                    (
+                                        afs_error::NODE_TRANSFER_UNSUPPORTED,
+                                        "injected unsupported negotiation",
+                                    )
+                                } else {
+                                    (
+                                        afs_error::NODE_TRANSFER_UNAVAILABLE,
+                                        "injected explicit Prepare refusal",
+                                    )
+                                };
+                                return Ok(afs_transport::grpc::error_status::coded_status(
+                                    code, message,
+                                )
+                                .into_http());
+                            }
+                            let request = if (stall_release != 0
+                                || lose_release_session != 0
+                                || inspect_release)
+                                && request.uri().path().ends_with("/ReleaseHixlRead")
+                            {
+                                let (parts, body) = request.into_parts();
+                                let wire = axum::body::to_bytes(axum::body::Body::new(body), 4096)
+                                    .await
+                                    .unwrap();
+                                // One uncompressed unary gRPC message follows its five-byte header.
+                                assert_eq!(wire[0], 0);
+                                let release =
+                                    <OwnerReleaseHixlReadRequest as prost::Message>::decode(
+                                        &wire[5..],
+                                    )
+                                    .unwrap();
+                                if let Some(probe) = probe_read_release.lock().unwrap().as_mut() {
+                                    probe.attempts.push(release.clone());
+                                    if probe.reject {
+                                        return Ok(tonic::Status::permission_denied(
+                                            "injected terminal read Release refusal",
+                                        )
+                                        .into_http());
+                                    }
+                                }
+                                if release.session_id == stall_release {
+                                    return std::future::pending().await;
+                                }
+                                if release.session_id == lose_release_session {
+                                    return Ok(tonic::Status::unavailable(
+                                        "injected lost read release for one session",
+                                    )
+                                    .into_http());
+                                }
+                                axum::http::Request::from_parts(
+                                    parts,
+                                    tonic::body::Body::new(axum::body::Body::from(wire)),
+                                )
+                            } else {
+                                request
+                            };
                             if lose_release {
                                 return Ok(tonic::Status::unavailable(
                                     "injected lost read release",
@@ -733,15 +855,10 @@ async fn fixture_with_commit_loss(
         .unwrap();
     let registry = afs_metrics::Registry::new();
     let reader = Arc::new(
-        OwnerHixlReader::from_runtime(
-            Arc::new(MemoryRuntime(native.clone())),
-            "node-b".to_owned(),
-            policy,
-            Duration::from_secs(5),
-        )
-        .unwrap()
-        .with_release_park(park)
-        .with_metrics(HixlMetrics::register(&registry).unwrap()),
+        OwnerHixlReader::from_runtime(runtime, "node-b".to_owned(), policy, Duration::from_secs(5))
+            .unwrap()
+            .with_release_park(park)
+            .with_metrics(HixlMetrics::register(&registry).unwrap()),
     );
     let client = owner_files_client_from_channel_with_runtime_and_metrics(
         channel,
@@ -752,6 +869,9 @@ async fn fixture_with_commit_loss(
     .with_hixl(reader.clone(), "node-a".to_owned());
     Fixture {
         client: Arc::new(client),
+        reject_next_negotiation,
+        reject_next_read_prepare,
+        read_release_probe,
         exports,
         source,
         native,
@@ -760,6 +880,8 @@ async fn fixture_with_commit_loss(
         write_prepares,
         lost_read_prepare_replies,
         lost_read_releases,
+        stalled_release_session,
+        lost_read_release_session,
         lost_read_release_replies,
         open_reply_pause,
         home,
@@ -859,33 +981,106 @@ async fn required_offset_zero_and_window_continuations_need_no_streak() {
 }
 
 /// Two opens of one Home prepare concurrently only with a session pool.
-async fn peak_home_prepares(sessions_per_home: usize) -> usize {
-    let mut pooled = policy(DataMode::Hixl);
-    pooled.sessions_per_home = sessions_per_home;
-    let source = MemorySource::new(content(), 3000).with_overlap_probe(2);
-    let fixture = fixture_with(pooled, true, source).await;
-    let readers = (0..2).map(|_| {
-        let client = fixture.client.clone();
-        tokio::task::spawn_blocking(move || {
-            let file = open(&client, libc::O_RDONLY);
-            read(&client, &file, 0, 1000).unwrap()
-        })
-    });
-    for reader in readers.collect::<Vec<_>>() {
-        assert_eq!(reader.await.unwrap(), content()[..1000]);
+#[test]
+fn reader_window_budget_is_independent_of_the_home_control_session_limit() {
+    for (windows, valid) in [(0, false), (1, true), (33, true), (128, true), (129, false)] {
+        let mut policy = policy(DataMode::Hixl);
+        policy.sessions_per_home = windows;
+        let native = memory_reader(
+            Arc::new(MemoryExports::new(SLOT, 128)),
+            engine("127.0.0.1:7940", 3, SLOT),
+            HOME_ENGINE,
+        );
+        let result = OwnerHixlReader::from_runtime(
+            Arc::new(MemoryRuntime(native)),
+            "node-b".to_owned(),
+            policy,
+            Duration::from_secs(5),
+        );
+        if valid {
+            let reader = result.expect("valid window budget");
+            let pool = reader.home_pool("node-a").unwrap();
+            assert_eq!(pool.permits.available_permits(), windows);
+        } else {
+            let Err(error) = result else {
+                panic!("the runtime admitted an invalid window budget of {windows}");
+            };
+            assert_eq!(error.code(), afs_error::NODE_TRANSFER_INVALID);
+        }
     }
-    fixture.wait_released().await;
-    fixture.source.peak_overlap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_session_pool_overlaps_window_prepares_on_one_home() {
-    assert_eq!(peak_home_prepares(1).await, 1);
-    assert_eq!(peak_home_prepares(2).await, 2);
+async fn eight_windows_on_one_wire_split_a_128_slot_export_pool() {
+    const WINDOWS: usize = 8;
+    const EXPORT_SLOTS: usize = 128;
+    const GROUP: usize = 16 * SLOT;
+    const REQUEST: usize = GROUP + SLOT;
+    let mut pooled = policy(DataMode::Hixl);
+    pooled.sessions_per_home = WINDOWS;
+    pooled.max_group_bytes = GROUP;
+    pooled.receive_slots = EXPORT_SLOTS;
+    // Keep the file longer than the requested window so EOF cannot hide a
+    // Prepare that asks Home for more than one admitted window's share of the slots.
+    let content: Vec<u8> = (0..REQUEST + SLOT)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let fixture = fixture_with_exports(
+        pooled,
+        true,
+        MemorySource::new(content.clone(), SLOT),
+        Arc::new(MemoryExports::new(SLOT, EXPORT_SLOTS)),
+        SLOT,
+        RELEASE_PARK,
+    )
+    .await;
+    let file = fixture
+        .with_client(move |client| open(&client, libc::O_RDONLY))
+        .await;
+    let client = fixture.client.cloned_client().unwrap();
+    let access = root_access(&grant());
+    let mut readers = tokio::task::JoinSet::new();
+    fixture.native.hold_read.store(true, Ordering::SeqCst);
+    for _ in 0..WINDOWS {
+        let request = FetchRequest {
+            home: "node-a".to_owned(),
+            client: client.clone(),
+            access: access.clone(),
+            handle: file.handle.clone(),
+            offset: 0,
+            size: REQUEST,
+            deadline: Instant::now() + Duration::from_secs(15),
+        };
+        readers.spawn(fixture.reader.clone().fetch(request, None));
+    }
+    // Each native read has completed Prepare and still holds its Home lease.
+    // Always resume the blocking workers before asserting, including on timeout.
+    let entered = tokio::time::timeout(Duration::from_secs(10), async {
+        while fixture.native.reads_started.load(Ordering::SeqCst) < WINDOWS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let pinned = fixture.exports.active();
+    fixture.native.hold_read.store(false, Ordering::SeqCst);
+    entered.expect("all eight native reads must overlap on one Home");
+    assert_eq!(pinned, EXPORT_SLOTS);
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(fixture.connects(), 1);
+    while let Some(result) = readers.join_next().await {
+        let Fetched::Window(window) = result.unwrap().unwrap() else {
+            panic!("the negotiated HIXL fetch should return a window");
+        };
+        assert!(!window.eof);
+        assert_eq!(window.bytes.as_ref(), &content[..GROUP]);
+    }
+    assert_eq!(fixture.native_read_batches(), WINDOWS);
+    assert_eq!(fixture.exports.exports.load(Ordering::SeqCst), EXPORT_SLOTS);
+    fixture.wait_released().await;
 }
 
 #[test]
-fn pooled_sessions_split_the_remote_export_slots() {
+fn admitted_windows_split_the_remote_export_slots() {
     assert_eq!(window_slots(16, 16, 1), 16);
     assert_eq!(window_slots(16, 16, 4), 4);
     assert_eq!(window_slots(8, 16, 2), 4);
@@ -893,21 +1088,181 @@ fn pooled_sessions_split_the_remote_export_slots() {
     assert_eq!(window_slots(2, 16, 4), 0);
     assert_eq!(window_slots(128, 128, 4), 32);
     assert_eq!(window_slots(128, 128, 1), 64);
+    assert_eq!(window_slots(256, 256, 8), 32);
+    assert_eq!(window_slots(256, 256, 1), MAX_BATCH_WINDOWS);
+}
+
+#[tokio::test]
+async fn classic_reader_checks_version_memory_and_window_capacity_before_connecting() {
+    use afs_protocol::node_data::{HixlMemoryKind, HixlSlotChecksumAlgorithm, HixlTransport};
+
+    let mut reader_policy = policy(DataMode::Hixl);
+    reader_policy.sessions_per_home = 8;
+    let fixture = fixture(reader_policy, true).await;
+    let access = root_access(&grant());
+    let reply = OwnerNegotiateHixlReply {
+        session_id: 1,
+        home_session_id: access.home_session_id.clone(),
+        protocol_version: 1,
+        transport: HixlTransport::Roce as i32,
+        memory_kind: HixlMemoryKind::ClassicHost as i32,
+        slot_checksum_algorithm: HixlSlotChecksumAlgorithm::Blake3 as i32,
+        lanes: vec![HixlLane {
+            lane_id: 0,
+            engine_id: HOME_ENGINE.to_owned(),
+            engine_generation: 7,
+            window_bytes: SLOT as u64,
+            export_slots: u32::try_from(MAX_OWNERFS_HIXL_SLOTS_PER_POOL).unwrap(),
+        }],
+        ..Default::default()
+    };
+    fixture
+        .reader
+        .validate_negotiation(&reply, &access)
+        .unwrap();
+    let mut small = reply.clone();
+    small.lanes[0].export_slots = 7;
+    let error = fixture
+        .reader
+        .admit_negotiated(
+            "node-a",
+            &small,
+            &access,
+            Instant::now() + Duration::from_secs(5),
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), afs_error::CLIENT_PROTOCOL_VIOLATION);
+    assert_eq!(fixture.connects(), 0);
+    small.lanes[0].export_slots = 8;
+    fixture
+        .reader
+        .validate_negotiation(&small, &access)
+        .unwrap();
+    for (version, kind) in [(2, 1), (3, 1), (1, 0), (1, 2), (1, i32::MAX)] {
+        let invalid = OwnerNegotiateHixlReply {
+            protocol_version: version,
+            memory_kind: kind,
+            ..reply.clone()
+        };
+        let error = fixture
+            .reader
+            .admit_negotiated(
+                "node-a",
+                &invalid,
+                &access,
+                Instant::now() + Duration::from_secs(5),
+                0,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), afs_error::CLIENT_PROTOCOL_VIOLATION);
+    }
+    assert_eq!(fixture.connects(), 0);
+}
+
+#[tokio::test]
+async fn fabric_reader_requires_matching_v1_memory_link_pool_and_domain() {
+    use afs_protocol::node_data::{HixlMemoryKind, HixlSlotChecksumAlgorithm, HixlTransport};
+    use afs_transport::hixl::ReadTransport;
+
+    let access = root_access(&grant());
+    let mut info = engine("127.0.0.1:7940", 3, SLOT);
+    info.transport = ReadTransport::HccsFabric;
+    info.hccs_domain_id = Some(7);
+    let exports = Arc::new(MemoryExports::new(SLOT, 256));
+    let native = memory_reader(exports, info, HOME_ENGINE);
+    let reader = OwnerHixlReader::from_runtime(
+        Arc::new(MemoryRuntime(native.clone())),
+        "node-b".to_owned(),
+        policy(DataMode::Hixl),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let reply = OwnerNegotiateHixlReply {
+        session_id: 1,
+        home_session_id: access.home_session_id.clone(),
+        protocol_version: 1,
+        transport: HixlTransport::Hccs as i32,
+        memory_kind: HixlMemoryKind::FabricHost as i32,
+        hccs_domain_id: Some(7),
+        slot_checksum_algorithm: HixlSlotChecksumAlgorithm::Blake3 as i32,
+        lanes: vec![HixlLane {
+            lane_id: 0,
+            engine_id: HOME_ENGINE.to_owned(),
+            engine_generation: 7,
+            window_bytes: SLOT as u64,
+            export_slots: u32::try_from(MAX_OWNERFS_HIXL_SLOTS_PER_POOL).unwrap(),
+        }],
+        ..Default::default()
+    };
+    for invalid in [
+        OwnerNegotiateHixlReply {
+            protocol_version: 2,
+            ..reply.clone()
+        },
+        OwnerNegotiateHixlReply {
+            memory_kind: HixlMemoryKind::ClassicHost as i32,
+            ..reply.clone()
+        },
+        OwnerNegotiateHixlReply {
+            transport: HixlTransport::Roce as i32,
+            ..reply.clone()
+        },
+        OwnerNegotiateHixlReply {
+            buffer_pool_count: 4,
+            buffer_pool_size_mib: 8,
+            ..reply.clone()
+        },
+        OwnerNegotiateHixlReply {
+            hccs_domain_id: None,
+            ..reply.clone()
+        },
+        OwnerNegotiateHixlReply {
+            hccs_domain_id: Some(8),
+            ..reply.clone()
+        },
+    ] {
+        let error = reader
+            .admit_negotiated(
+                "node-a",
+                &invalid,
+                &access,
+                Instant::now() + Duration::from_secs(5),
+                0,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), afs_error::CLIENT_PROTOCOL_VIOLATION);
+    }
+    assert_eq!(native.connects.load(Ordering::SeqCst), 0);
+    reader
+        .admit_negotiated(
+            "node-a",
+            &reply,
+            &access,
+            Instant::now() + Duration::from_secs(5),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(native.connects.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn four_sessions_can_prepare_a_128_mib_group_from_a_128_slot_pool() {
+async fn one_wire_with_eight_admissions_can_prepare_a_128_mib_group() {
     const WINDOW: usize = 4 * 1024 * 1024;
     const GROUP: usize = 32 * WINDOW;
     let mut wide = policy(DataMode::Hixl);
     wide.max_group_bytes = GROUP;
-    wide.receive_slots = 128;
-    wide.sessions_per_home = 4;
+    wide.receive_slots = 256;
+    wide.sessions_per_home = 8;
     let fixture = fixture_with_exports(
         wide,
         true,
         MemorySource::new(content(), 3000),
-        Arc::new(MemoryExports::new(WINDOW, 128)),
+        Arc::new(MemoryExports::new(WINDOW, 256)),
         WINDOW,
         RELEASE_PARK,
     )
@@ -1037,17 +1392,15 @@ async fn auto_fills_only_the_tail_after_an_unsupported_prepare() {
         assert_eq!(data, content()[4000..5000]);
         assert_eq!(fixture.native_read_batches(), 1);
         assert_eq!(fixture.grpc_reads(), 1);
-        let pool = fixture.reader.home_pool("node-a").unwrap();
-        assert!(
-            pool.slots[0]
-                .lock()
-                .await
-                .session
-                .as_ref()
-                .unwrap()
-                .poisoned
-                .load(Ordering::Acquire)
-        );
+        let recovered = fixture
+            .with_open(libc::O_RDONLY, |client, file| {
+                read(&client, &file, (2 * SLOT) as u64, 1000).unwrap()
+            })
+            .await;
+        assert_eq!(recovered, content()[2 * SLOT..2 * SLOT + 1000]);
+        assert_eq!(fixture.negotiations(), 2);
+        assert_eq!(fixture.native_read_batches(), 2);
+        assert_eq!(fixture.grpc_reads(), 1);
         fixture.wait_released().await;
     }
 }
@@ -1268,63 +1621,15 @@ async fn lost_release_reply_recovers_after_home_reaps_the_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_release_does_not_block_another_home_session() {
-    let mut pooled = policy(DataMode::Hixl);
-    pooled.sessions_per_home = 2;
-    let fixture = fixture_parking(
-        pooled,
-        true,
-        MemorySource::new(content(), 3000),
-        SLOT,
-        SLOT,
-        Duration::from_millis(300),
-    )
-    .await;
-    fixture
-        .lost_read_releases
-        .store(2 * RELEASE_ATTEMPTS, Ordering::SeqCst);
-    let file = fixture
-        .with_open(libc::O_RDONLY, |client, file| {
-            assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
-            file
-        })
-        .await;
-    fixture
-        .wait_until("the first session's release failed", |fixture| {
-            operations(&fixture.registry, "release") == 1
-        })
-        .await;
-    assert!(fixture.exports.active() > 0);
-
-    let result = fixture
-        .with_client(move |client| read(&client, &file, SLOT as u64, 1000))
-        .await;
-    assert_eq!(result.unwrap(), content()[SLOT..SLOT + 1000]);
-    assert_eq!(fixture.negotiations(), 2);
-    assert_eq!(fixture.home_quarantines(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lost_release_request_is_retried_while_healthy_session_keeps_reading() {
-    let mut pooled = policy(DataMode::Hixl);
-    pooled.sessions_per_home = 2;
-    pooled.snapshot_reads = false;
-    let fixture = fixture_parking(
-        pooled,
-        true,
-        MemorySource::new(content(), 3000),
-        SLOT,
-        SLOT,
-        Duration::from_millis(300),
-    )
-    .await;
+async fn lost_release_request_is_retried_while_healthy_lane_keeps_reading() {
+    let (fixture, secondary) =
+        lane_isolation::dual_lane_fixture_with_park(Duration::from_millis(300)).await;
     fixture
         .lost_read_releases
         .store(RELEASE_ATTEMPTS, Ordering::SeqCst);
-    let file = fixture
+    fixture
         .with_open(libc::O_RDONLY, |client, file| {
             assert_eq!(read(&client, &file, 0, 1000).unwrap(), content()[..1000]);
-            file
         })
         .await;
     fixture
@@ -1335,18 +1640,21 @@ async fn lost_release_request_is_retried_while_healthy_session_keeps_reading() {
     assert!(fixture.exports.active() > 0);
     assert_eq!(fixture.lost_read_releases.load(Ordering::SeqCst), 0);
 
-    // The connection has recovered. Foreground reads can keep choosing the
-    // second slot and need not revisit the first slot to send its release.
+    // Keep the primary lane independently busy once its original ticket has
+    // been replayed. Demand must keep making progress on the other lane.
     let recovered_at = Instant::now();
-    let crossing_ttl = Duration::from_secs(31);
+    fixture.wait_released().await;
     let pool = fixture.reader.home_pool("node-a").unwrap();
+    let primary = pool.slots[0].lock().await;
+    let crossing_ttl = Duration::from_secs(31);
     let mut completed = 0;
     while recovered_at.elapsed() < crossing_ttl {
         // Let the healthy slot's idle release finish before the next read.
         drop(pool.slots[1].lock().await);
-        let file = file.clone();
         let result = fixture
-            .with_client(move |client| read(&client, &file, SLOT as u64, 1000))
+            .with_open(libc::O_RDONLY, |client, file| {
+                read(&client, &file, SLOT as u64, 1000)
+            })
             .await;
         assert_eq!(
             result.unwrap_or_else(|error| panic!(
@@ -1359,9 +1667,19 @@ async fn lost_release_request_is_retried_while_healthy_session_keeps_reading() {
         completed += 1;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    drop(primary);
     fixture.home.expire().await.unwrap();
     assert_eq!(fixture.home_quarantines(), 0);
-    fixture.wait_released().await;
+    assert_eq!(secondary.exports.quarantines.load(Ordering::SeqCst), 0);
+    fixture
+        .wait_until("the healthy lane released its last window", |_| {
+            secondary.exports.active() == 0
+        })
+        .await;
+    assert!(completed > 1);
+    assert_eq!(secondary.batches.load(Ordering::SeqCst), completed);
+    assert_eq!(fixture.native_read_batches(), 1);
+    assert_eq!(fixture.negotiations(), 2);
     eprintln!(
         "kept reading after recovery for {:?}, {completed} reads, no Home quarantine",
         recovered_at.elapsed(),
@@ -1415,7 +1733,7 @@ async fn configured_session_idle_limit_replaces_an_idle_session() {
         MemorySource::new(content(), 3000),
         SLOT,
         SLOT,
-        Duration::from_secs(30),
+        RELEASE_PARK,
     )
     .await;
     let file = fixture
@@ -1425,8 +1743,22 @@ async fn configured_session_idle_limit_replaces_an_idle_session() {
         })
         .await;
     assert_eq!(fixture.negotiations(), 1);
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    pool.slots[0].try_lock().unwrap().touched = Some(Instant::now() - Duration::from_secs(2));
+    fixture.wait_released().await;
+    let client = fixture.client.cloned_client().unwrap();
+    let lease = fixture
+        .reader
+        .acquire_for(
+            "node-a",
+            &client,
+            &root_access(&grant()),
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Read,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    *lease.session.last_home_activity.lock().unwrap() = Instant::now() - Duration::from_secs(2);
+    drop(lease);
     let next = fixture
         .with_client(move |client| read(&client, &file, SLOT as u64, 1000).unwrap())
         .await;
@@ -2618,12 +2950,14 @@ async fn auto_writer_uses_write_size_before_prepare_or_reusing_a_window() {
     assert_eq!(threshold, 512 * 1024);
     let mut auto = policy(DataMode::Auto);
     auto.min_write_bytes = threshold;
-    let fixture = fixture_windows(
+    // Keep the successor parked while this test checks transfer routing.
+    let fixture = fixture_parking(
         auto,
         true,
         MemorySource::new(content(), threshold),
         threshold,
         threshold,
+        Duration::from_secs(30),
     )
     .await;
 
@@ -3073,6 +3407,9 @@ async fn assert_late_commit_is_visible(path: &'static str, batched: bool) {
             (reader, reopened)
         })
         .await;
+    assert_eq!(fixture.grpc_reads(), 2);
+    assert_eq!(fixture.native_read_batches(), 0);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
     resume.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), home_committed)
         .await
@@ -3101,6 +3438,9 @@ async fn assert_late_commit_is_visible(path: &'static str, batched: bool) {
             );
         })
         .await;
+    assert_eq!(fixture.grpc_reads(), 4);
+    assert_eq!(fixture.native_read_batches(), 0);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3139,11 +3479,29 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
     let file = fixture
         .with_client(move |peer| open(&peer, libc::O_WRONLY))
         .await;
-    let session = {
-        let mut guard = slot.lock().await;
-        guard.write_tickets = MAX_SESSION_WRITE_TICKETS - 1;
-        guard.session.as_ref().unwrap().reply.session_id
-    };
+    let client = fixture.client.cloned_client().unwrap();
+    let lease = fixture
+        .reader
+        .acquire_for(
+            "node-a",
+            &client,
+            &root_access(&grant()),
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Write(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let session = lease.session.reply.session_id;
+    for _ in 1..write_budget::MAX_SESSION_WRITE_TICKETS {
+        lease
+            .session
+            .write_budget
+            .try_reserve()
+            .unwrap()
+            .mark_sent();
+    }
+    drop(lease);
     let (file, written) = fixture
         .with_client(move |peer| {
             let written = peer.write(&grant(), &file, 0, b"first").unwrap();
@@ -3151,21 +3509,33 @@ async fn writer_rolls_session_after_the_last_allowed_ticket() {
         })
         .await;
     assert_eq!(written, 5);
-    {
-        let guard = slot.lock().await;
-        assert_eq!(guard.write_tickets, MAX_SESSION_WRITE_TICKETS);
-        assert_eq!(guard.session.as_ref().unwrap().reply.session_id, session);
-    }
+    assert!(slot.lock().await.write_window.is_none());
+    assert_eq!(fixture.negotiations(), 1);
+    assert_eq!(operations(&fixture.registry, "close"), 0);
     assert_eq!(
         fixture
             .with_client(move |peer| peer.write(&grant(), &file, 5, b"second").unwrap())
             .await,
         6
     );
-    let guard = slot.lock().await;
-    assert_eq!(guard.write_tickets, 1);
-    assert_ne!(guard.session.as_ref().unwrap().reply.session_id, session);
+    let lease = fixture
+        .reader
+        .acquire_for(
+            "node-a",
+            &client,
+            &root_access(&grant()),
+            Instant::now() + fixture.reader.timeout,
+            LeaseUse::Write(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lease.session.write_budget.has_tickets());
+    assert_ne!(lease.session.reply.session_id, session);
+    assert_eq!(fixture.negotiations(), 2);
+    assert_eq!(operations(&fixture.registry, "close"), 1);
     assert_eq!(fixture.native_writes(), 2);
+    assert_eq!(&fixture.source.data.lock().unwrap()[..11], b"firstsecond");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3266,23 +3636,27 @@ async fn writer_close_skips_unrelated_busy_slots() {
         Duration::from_secs(30),
     )
     .await;
+    let file = fixture.with_client(|peer| open(&peer, libc::O_RDWR)).await;
+    let pool = fixture.reader.home_pool("node-a").unwrap();
+    // Force the write into slot 1 so Close encounters the unrelated busy slot first.
+    let busy = pool.slots[0].lock().await;
     let file = fixture
-        .with_open(libc::O_RDWR, |peer, file| {
+        .with_client(move |peer| {
             assert_eq!(peer.write(&grant(), &file, 0, b"body").unwrap(), 4);
             file
         })
         .await;
-    let pool = fixture.reader.home_pool("node-a").unwrap();
-    assert!(pool.slots[0].lock().await.write_window.is_some());
-    let busy = pool.slots[1].lock().await;
+    assert!(pool.slots[1].lock().await.write_window.is_some());
+    assert!(fixture.exports.active() > 0);
     let close = tokio::time::timeout(
         Duration::from_millis(750),
         fixture.with_client(move |peer| peer.release(&grant(), file)),
     )
     .await;
-    drop(busy);
     close.expect("close waited for an unrelated slot").unwrap();
-    fixture.wait_released().await;
+    assert!(pool.slots[1].lock().await.write_window.is_none());
+    assert_eq!(fixture.exports.active(), 0);
+    drop(busy);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

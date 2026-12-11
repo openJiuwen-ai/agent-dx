@@ -8,6 +8,10 @@ use tonic::Status;
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Create {
+    #[serde(rename = "preferImagePath")]
+    prefer_image_path: Option<bool>,
+    #[serde(rename = "processUser")]
+    process_user: Option<adx_core::execution::ProcessUser>,
     process: Option<adx_core::execution::WorkloadProcess>,
     name: String,
     namespace: String,
@@ -137,6 +141,8 @@ impl RawProbe {
 struct Tunnel {
     enabled: bool,
     proxy_port: i64,
+    http_timeout_seconds: Option<u32>,
+    max_inflight: Option<u32>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -355,6 +361,129 @@ pub(crate) fn canonical_local_path(path: &str) -> bool {
     path.starts_with('/')
         && !path.chars().any(char::is_control)
         && !path.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+const TERMINATION_FIELDS: [&str; 3] = ["reason", "message", "quota"];
+const QUOTA_FIELDS: [&str; 4] = [
+    "host_path",
+    "quota_bytes",
+    "usage_bytes",
+    "sampled_at_unix_millis",
+];
+const MAX_TERMINATION_MESSAGE_BYTES: usize = 256;
+
+/// A quota termination body is administrator-only: it carries quota evidence
+/// the caller read from the workspace, retained verbatim in the failure
+/// record. An empty body keeps the plain delete semantics untouched.
+pub fn delete_termination(
+    body: &Value,
+    caller: &pb::CallerContext,
+) -> Result<Option<pb::Termination>, Status> {
+    let Some(reason) = body.get("reason") else {
+        if body.get("quota").is_some() || body.get("message").is_some() {
+            return Err(Status::invalid_argument("termination requires reason"));
+        }
+        return Ok(None);
+    };
+    if reason.as_str() != Some("WorkspaceQuotaExceeded") {
+        return Err(Status::invalid_argument("unsupported termination reason"));
+    }
+    if !caller.administrator {
+        return Err(Status::permission_denied(
+            "administrator required for quota termination",
+        ));
+    }
+    let Some(object) = body.as_object() else {
+        return Err(Status::invalid_argument("invalid termination body"));
+    };
+    for key in object.keys() {
+        if !TERMINATION_FIELDS.contains(&key.as_str()) {
+            return Err(Status::invalid_argument(format!("unknown field {key}")));
+        }
+    }
+    let message = match body.get("message") {
+        None | Some(Value::Null) => String::new(),
+        Some(message) => {
+            let message = message
+                .as_str()
+                .ok_or_else(|| Status::invalid_argument("invalid termination message"))?;
+            if message.len() > MAX_TERMINATION_MESSAGE_BYTES {
+                return Err(Status::invalid_argument(
+                    "termination message exceeds 256 bytes",
+                ));
+            }
+            message.to_string()
+        }
+    };
+    let quota = body
+        .get("quota")
+        .ok_or_else(|| Status::invalid_argument("quota evidence required"))?;
+    let quota_object = quota
+        .as_object()
+        .ok_or_else(|| Status::invalid_argument("invalid quota evidence"))?;
+    for key in quota_object.keys() {
+        if !QUOTA_FIELDS.contains(&key.as_str()) {
+            return Err(Status::invalid_argument(format!("unknown field {key}")));
+        }
+    }
+    let host_path = quota_object
+        .get("host_path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Status::invalid_argument("invalid quota host_path"))?;
+    if !canonical_local_path(host_path) {
+        return Err(Status::invalid_argument(
+            "quota host_path must be a canonical absolute path",
+        ));
+    }
+    let quota_bytes = quota_object
+        .get("quota_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Status::invalid_argument("invalid quota_bytes"))?;
+    let usage_bytes = quota_object
+        .get("usage_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Status::invalid_argument("invalid usage_bytes"))?;
+    if quota_bytes >= 1 << 63 || usage_bytes >= 1 << 63 {
+        return Err(Status::invalid_argument(
+            "quota byte counts exceed the protocol bound",
+        ));
+    }
+    let sampled_at = quota_object
+        .get("sampled_at_unix_millis")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Status::invalid_argument("invalid sampled_at_unix_millis"))?;
+    if sampled_at == 0 {
+        return Err(Status::invalid_argument(
+            "sampled_at_unix_millis must be positive",
+        ));
+    }
+    Ok(Some(pb::Termination {
+        reason: pb::termination::TerminationReason::WorkspaceQuotaExceeded as i32,
+        message,
+        quota: Some(pb::WorkspaceQuota {
+            host_path: host_path.to_string(),
+            quota_bytes,
+            usage_bytes,
+            sampled_at_unix_millis: sampled_at,
+        }),
+    }))
+}
+
+/// A denied host path names one concrete directory. Wildcards, `/`, traversal,
+/// control bytes and empty components are rejected so an entry can only ever
+/// match a canonical Local mount source and cannot widen itself into a rule.
+pub(crate) fn validate_denied_host_path(path: &str) -> Result<(), Status> {
+    if canonical_local_path(path)
+        && path != "/"
+        && !path.contains('*')
+        && !path[1..].split('/').any(str::is_empty)
+    {
+        Ok(())
+    } else {
+        Err(invalid(
+            "denied host path must be a canonical absolute directory",
+        ))
+    }
 }
 
 fn validate_rootfs_object(
@@ -651,6 +780,19 @@ pub fn create_spec_with_environment(
     caller: &pb::CallerContext,
     runtime_profile: Option<&adx_core::runtime_profile::RuntimeProfile>,
 ) -> Result<pb::EnvironmentSpec, Status> {
+    create_spec_with_oversubscription(body, caller, runtime_profile, None)
+}
+
+/// Convert a public create using the deployment-owned resource ratios.
+pub fn create_spec_with_oversubscription(
+    body: Value,
+    caller: &pb::CallerContext,
+    runtime_profile: Option<&adx_core::runtime_profile::RuntimeProfile>,
+    oversubscription: Option<&crate::config::Oversubscription>,
+) -> Result<pb::EnvironmentSpec, Status> {
+    if let Some(oversubscription) = oversubscription {
+        oversubscription.validate().map_err(invalid)?;
+    }
     if let Some(e) = runtime_profile {
         e.validate().map_err(|e| invalid(&e.to_string()))?;
     }
@@ -674,6 +816,28 @@ pub fn create_spec_with_environment(
         root.r#type = "image".into();
     }
     let snapshot = (!r.snapshot_id.trim().is_empty()).then(|| r.snapshot_id.trim().to_string());
+    if r.tunnel.max_inflight.is_some() {
+        if !r.tunnel.enabled {
+            return Err(invalid("tunnel.maxInflight requires an enabled tunnel"));
+        }
+        if snapshot.is_some() {
+            return Err(invalid(
+                "tunnel.maxInflight cannot be combined with snapshotId",
+            ));
+        }
+    }
+    if r.tunnel.http_timeout_seconds.is_some() {
+        if !r.tunnel.enabled {
+            return Err(invalid(
+                "tunnel.httpTimeoutSeconds requires an enabled tunnel",
+            ));
+        }
+        if snapshot.is_some() {
+            return Err(invalid(
+                "tunnel.httpTimeoutSeconds cannot be combined with snapshotId",
+            ));
+        }
+    }
     // Match the native SDK: this option starts a fresh image workload. Restore
     // resumes captured processes and inherits their metadata from the snapshot.
     if snapshot.is_some() && r.inherit {
@@ -725,7 +889,9 @@ pub fn create_spec_with_environment(
         return Err(invalid("storageMb must be positive"));
     }
     let cpu = positive(
-        if r.cpu == 0 && snapshot.is_none() {
+        if oversubscription.is_some() && r.cpu_limit > 0 {
+            r.cpu_limit
+        } else if r.cpu == 0 && snapshot.is_none() {
             1000
         } else {
             r.cpu
@@ -733,22 +899,32 @@ pub fn create_spec_with_environment(
         1,
     )?;
     let memory = positive(
-        if r.memory == 0 && snapshot.is_none() {
+        if oversubscription.is_some() && r.mem_limit > 0 {
+            r.mem_limit
+        } else if r.memory == 0 && snapshot.is_none() {
             2048
         } else {
             r.memory
         },
         1048576,
     )?;
-    let disk = positive(r.storage.unwrap_or(0), 1048576)?;
-    if r.cpu_limit < 0 || r.mem_limit < 0 {
-        return Err(invalid("limits cannot be negative"));
+    let disk = positive(
+        if oversubscription.is_some() && r.storage_limit_mb > 0 {
+            r.storage_limit_mb
+        } else {
+            r.storage.unwrap_or(0)
+        },
+        1048576,
+    )?;
+    if r.cpu < 0 || r.memory < 0 || r.cpu_limit < 0 || r.mem_limit < 0 {
+        return Err(invalid("resources cannot be negative"));
     }
     let policy = affinities(r.affinities, r.labels)?;
-    if r.env
-        .keys()
-        .any(|k| k.starts_with("ADX_") || k == "EXECD_HTTP_TOKEN" || k.starts_with("EXECD_TUNNEL_"))
-    {
+    if r.env.keys().any(|k| {
+        (k.starts_with("ADX_") && k != "ADX_TOKEN")
+            || k == "EXECD_HTTP_TOKEN"
+            || k.starts_with("EXECD_TUNNEL_")
+    }) {
         return Err(invalid("reserved environment key"));
     }
     let restart = r
@@ -793,6 +969,18 @@ pub fn create_spec_with_environment(
     {
         return Err(invalid("resource limits cannot be below requests"));
     }
+    let (cpu, memory, disk) =
+        if let Some(oversubscription) = oversubscription.filter(|_| snapshot.is_none()) {
+            use crate::config::Oversubscription;
+            (
+                Oversubscription::request(cpu_limit, oversubscription.cpu),
+                Oversubscription::request(memory_limit, oversubscription.memory),
+                Oversubscription::request(disk_limit, oversubscription.disk),
+            )
+        } else {
+            // Snapshot defaults are resolved by Coordinator before applying the policy.
+            (cpu, memory, disk)
+        };
     let readonly = if explicit_local_rootfs {
         let runsc = root.runtime == "runsc";
         let readonly = root.readonly.unwrap_or(!runsc);
@@ -835,12 +1023,24 @@ pub fn create_spec_with_environment(
             .map_err(|_| invalid("invalid environment extra_config"))?
     };
     let environment = adx_core::execution::ExecutionOptions {
+        prefer_image_path: r.prefer_image_path,
+        process_user: r.process_user,
         protected_ingress: Vec::new(),
         private_service_ports: Vec::new(),
         user: r.user,
         group: r.group,
         process: r.process,
         cwd: r.cwd,
+        tunnel_http_timeout_seconds: r.tunnel.http_timeout_seconds,
+        tunnel_max_inflight: if r.tunnel.enabled && snapshot.is_none() {
+            Some(
+                r.tunnel
+                    .max_inflight
+                    .unwrap_or(adx_core::execution::ExecutionOptions::DEFAULT_TUNNEL_MAX_INFLIGHT),
+            )
+        } else {
+            None
+        },
         tunnel_http_port: if r.tunnel.enabled {
             Some(
                 u16::try_from(if r.tunnel.proxy_port > 1 {
@@ -888,10 +1088,20 @@ pub fn create_spec_with_environment(
             "extra_config is not supported by Jiuwenbox Supervisor or Conch",
         ));
     }
-    if environment.user.is_some() && root.runtime != "conch" {
+    if matches!(root.runtime.as_str(), "supervisor" | "conch")
+        && (environment.prefer_image_path == Some(true) || environment.process_user.is_some())
+    {
+        return Err(invalid("preferImagePath and processUser require sandboxd"));
+    }
+    if environment.user.is_some() && root.runtime == "supervisor" {
         return Err(invalid(
-            "tool identity override currently requires the Conch runtime",
+            "Supervisor does not support a tool identity override",
         ));
+    }
+    if !matches!(root.runtime.as_str(), "conch" | "supervisor") {
+        environment
+            .numeric_process_user()
+            .map_err(|error| invalid(&error.to_string()))?;
     }
     let mut policy = policy;
     if r.pause
@@ -994,6 +1204,10 @@ pub fn create_spec_with_environment(
         None
     };
     Ok(pb::EnvironmentSpec {
+        snapshot_oversubscription: oversubscription
+            .filter(|_| snapshot.is_some())
+            .copied()
+            .map(Into::into),
         envd: None,
         run_policy: None,
         compatibility: None,

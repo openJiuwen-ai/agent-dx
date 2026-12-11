@@ -2,11 +2,12 @@
 stalled S3 deleters and Meta log backends, each on its own short-lived cluster.
 
 Every case stops the suite cluster's products and runs ``faults/harness.sh`` on the single host with one phase
-script from ``faults/``: the harness starts one Meta and up to two DFS Nodes on 127.0.0.1 (ports 7400-7521),
+script from ``faults/``: the harness starts one Meta and up to two DFS Nodes in separate network namespaces,
 the phase injects the fault and exits non-zero when its acceptance fails. Evidence (phase output, product logs,
 ERROR-level lines) is recorded in checks.json and fault-<case>.tgz of the case.
 
-Scope: one Linux host, root (FUSE, drop_caches, tmpfs). Some cases need tools named in the environment file:
+Scope: one Linux host, root (network namespaces, FUSE, drop_caches, tmpfs). Some cases need tools named in the
+environment file:
 ``"fault_tools": {"minio": ..., "redis_server": ..., "redis_cli": ..., "etcd": ...}``; a missing tool is
 BLOCKED. Cases run up to 25 minutes: use ``--case-timeout 1800``.
 """

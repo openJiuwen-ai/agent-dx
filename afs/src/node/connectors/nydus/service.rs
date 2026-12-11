@@ -14,7 +14,7 @@ use crate::node::{
     vfs::{
         Backend, PreparedPublication,
         lazy_fill::LazyFileSpec,
-        types::{BackendInode, Entry, FileHandle, FileKind, RequestContext},
+        types::{BackendInode, Entry, FileHandle, FileKind, ReadRequest, RequestContext},
     },
 };
 use afs_error::{Error, ErrorKind, Result};
@@ -300,9 +300,11 @@ impl NydusService {
             let mut body = Vec::new();
             while body.len() < (entry.attributes.size as usize) {
                 let count = (entry.attributes.size as usize - body.len()).min(IO_BATCH);
-                let part = self
-                    .backend
-                    .read_reply(&self.ctx, handle, body.len() as u64, count)?;
+                let part = self.backend.read_reply(
+                    &self.ctx,
+                    handle,
+                    ReadRequest::new(body.len() as u64, count),
+                )?;
                 if part.len() != count {
                     return Err(invalid("incomplete image descriptor"));
                 }
@@ -455,6 +457,10 @@ impl NydusService {
         permit: Arc<OwnedSemaphorePermit>,
         tx: &mpsc::Sender<Result<Bytes>>,
     ) -> Result<()> {
+        let range_end = offset
+            .checked_add(remaining)
+            .ok_or_else(|| invalid("HTTP source metadata range overflow"))?;
+        let expected_range = offset..range_end;
         while remaining > 0 {
             check_deadline(deadline)?;
             if tx.is_closed() {
@@ -462,11 +468,15 @@ impl NydusService {
             }
             let count = remaining.min(IO_BATCH as u64) as usize;
             let lifetime: crate::node::read::admission::ReadLifetime = permit.clone();
+            let read = ReadRequest {
+                offset,
+                size: count,
+                expected_range: Some(expected_range.clone()),
+            };
             let piece = match self.backend.clone().read_reply_async(
                 self.ctx.clone(),
                 handle,
-                offset,
-                count,
+                read.clone(),
                 deadline,
                 lifetime,
             )? {
@@ -474,7 +484,7 @@ impl NydusService {
                 None => {
                     let backend = self.backend.clone();
                     let ctx = self.ctx.clone();
-                    blocking(move || backend.read_reply(&ctx, handle, offset, count)).await?
+                    blocking(move || backend.read_reply(&ctx, handle, read)).await?
                 }
             };
             if piece.len() != count {

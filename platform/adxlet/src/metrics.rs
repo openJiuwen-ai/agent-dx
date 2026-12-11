@@ -225,7 +225,7 @@ impl Metrics {
         };
         // Copy eligible samples before formatting; exporters never hold the
         // registry lock while building a potentially large text response.
-        let (samples, cpu_ns, mut operations, mut skips) = {
+        let (samples, mut cpu_ns, expected, mut operations, mut skips) = {
             let samples = self.lock();
             let current: BTreeMap<_, _> = samples
                 .samples
@@ -242,9 +242,18 @@ impl Metrics {
                 })
                 .map(|(id, sample)| (id.clone(), sample.clone()))
                 .collect();
+            let mut expected = BTreeMap::<&str, u64>::new();
+            for execution in samples
+                .registrations
+                .values()
+                .filter_map(|r| r.execution.as_ref())
+            {
+                *expected.entry(execution.runtime_class).or_default() += 1;
+            }
             (
                 current,
                 samples.cpu_ns.clone(),
+                expected,
                 samples.operations.clone(),
                 samples.skips.clone(),
             )
@@ -280,6 +289,10 @@ impl Metrics {
             }
         } else {
             output.push_str("# TYPE adx_node_environment_cpu_usage_seconds_total counter\n");
+            let cpu_available: std::collections::BTreeSet<_> = cpu_ns.keys().copied().collect();
+            for class in expected.keys() {
+                cpu_ns.entry(class).or_default();
+            }
             for (class, cpu) in &cpu_ns {
                 let mut memory = 0u128;
                 let mut limit = 0u128;
@@ -297,16 +310,31 @@ impl Metrics {
                         limit += u128::from(sample.usage.memory_limit_bytes);
                     }
                 }
-                output.push_str(&format!("adx_node_environment_cpu_usage_seconds_total{{runtime_class=\"{class}\"}} {}\n", *cpu as f64 / 1e9));
+                if cpu_available.contains(class) {
+                    output.push_str(&format!("adx_node_environment_cpu_usage_seconds_total{{runtime_class=\"{class}\"}} {}\n", *cpu as f64 / 1e9));
+                }
                 for (name, value) in [
-                    ("memory_usage_bytes", memory),
-                    ("memory_limit_bytes", limit),
+                    (
+                        "missing_samples",
+                        u128::from(
+                            expected
+                                .get(class)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(fresh + stale),
+                        ),
+                    ),
                     ("samples", u128::from(fresh)),
                     ("stale_samples", u128::from(stale)),
                 ] {
                     output.push_str(&format!(
                         "adx_node_environment_{name}{{runtime_class=\"{class}\"}} {value}\n"
                     ));
+                }
+                let complete = fresh == expected.get(class).copied().unwrap_or(0) && stale == 0;
+                output.push_str(&format!("adx_node_environment_resource_sample_available{{runtime_class=\"{class}\"}} {}\n",u8::from(complete)));
+                if complete {
+                    output.push_str(&format!("adx_node_environment_memory_usage_bytes{{runtime_class=\"{class}\"}} {memory}\nadx_node_environment_memory_limit_bytes{{runtime_class=\"{class}\"}} {limit}\n"));
                 }
             }
         }
@@ -665,11 +693,29 @@ mod tests {
         assert!(
             aggregate.contains("adx_node_environment_stale_samples{runtime_class=\"runsc\"} 1\n")
         );
-        assert!(aggregate
-            .contains("adx_node_environment_memory_usage_bytes{runtime_class=\"runsc\"} 0\n"));
+        assert!(!aggregate.contains("adx_node_environment_memory_usage_bytes{"));
+        assert!(aggregate.contains(
+            "adx_node_environment_resource_sample_available{runtime_class=\"runsc\"} 0\n"
+        ));
         assert!(metrics
             .render(true)
             .contains("adx_environment_stats_age_seconds"));
+    }
+    #[test]
+    fn missing_samples_are_unknown_until_every_current_execution_has_a_sample() {
+        let metrics = Metrics::default();
+        let a = register(&metrics, &running("a", "a-1", "runsc"));
+        let b = register(&metrics, &running("b", "b-1", "runsc"));
+        metrics.record(&a, "a-1", 1, usage(10, 100));
+        let partial = metrics.render(false);
+        assert!(
+            partial.contains("adx_node_environment_missing_samples{runtime_class=\"runsc\"} 1\n")
+        );
+        assert!(!partial.contains("adx_node_environment_memory_usage_bytes{"));
+        metrics.record(&b, "b-1", 1, usage(0, 0));
+        assert!(metrics
+            .render(false)
+            .contains("adx_node_environment_memory_usage_bytes{runtime_class=\"runsc\"} 100\n"));
     }
     #[test]
     fn inactive_and_replaced_executions_reject_late_samples() {
