@@ -130,9 +130,23 @@ async fn compare(n: &Adxlet, records: &[EnvironmentRecord], version: u64) -> Rec
 async fn unchanged_directory_skips_conversion_and_comparison_after_bounded_drain() {
     let (n, _) = node();
     let records: Vec<_> = (0..1000).map(|i| record(i, false)).collect();
-    for _ in 0..10 {
-        compare(&n, &records, 1).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let outcome = compare(&n, &records, 1).await;
+            let state = n.live_reconciliation.lock().await;
+            let drained = matches!(outcome, ReconciliationOutcome::Complete)
+                && state.pending.ids.is_empty()
+                && state.received == state.applied;
+            drop(state);
+            if drained {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial authority work did not drain before steady measurement");
+    assert!(n.authority_tasks.lock().unwrap().is_empty());
     let before = n.reconciliation_stats();
     for _ in 0..20 {
         compare(&n, &records, 1).await;

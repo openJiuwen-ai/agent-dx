@@ -424,3 +424,21 @@ and records zero converted/compared/enqueued entries and inventory calls during
 the unchanged period. Its audit policy is one second and heartbeat configuration
 is 10ms. Both the focused and independent samples are retained; no production
 latency bound is inferred from either sample.
+
+The first complete five-group CI run for `b6d45de1` (`6e8e15d1bb824cf19b85ecf8e9439270`)
+passed Execd, Gateway, AFS and source-gate, but failed the 1,000-record steady-work
+unit test. Its fixed ten-round warmup had compared all records while only 924 of
+the 1,000 initial tasks had started. Later rounds legitimately started the remaining
+76 tasks, violating the fixture's premature steady-state queue-count assertion.
+The fixture now waits, with a five-second test budget, for a Complete outcome,
+empty pending IDs, matching received/applied versions and an empty task queue
+before recording the unchanged-work baseline. The twenty-round zero-additional-work
+assertions remain unchanged. This adjusts test warmup, not production scheduling.
+The failed CI receipts and full logs are retained in `ci-watch/b6d45de1/`.
+
+The corrected warmup test passed 30 separate local executions (one test per run),
+then the complete library target passed 141 tests with the one documented macOS
+OverlayBD baseline exclusion. Formatting and the default Rust gate also passed;
+all four commands exited zero. Logs: `ci-warmup/repeat.log`, `ci-warmup/lib.log`,
+`ci-warmup/fmt.log`, `ci-warmup/rust-check.log`. The prior 719-test package result
+belongs to `b6d45de1`; this follow-up changes only the test warmup and its report.
