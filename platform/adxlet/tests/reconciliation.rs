@@ -504,6 +504,10 @@ async fn periodic_stale_catalog_cannot_reactivate_a_published_deletion() {
     authority.cycle(&node).await.unwrap();
     reset_recovery_effects(&backend);
     backend.actual.lock().unwrap().push(observed("kept"));
+    let node = node
+        .with_reconciliation_policy(Duration::from_millis(20), 128)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
     authority.cycle(&node).await.unwrap();
     authority.cycle(&node).await.unwrap();
     // A published deletion does not authorize a late execution with the same

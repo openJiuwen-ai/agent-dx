@@ -2217,6 +2217,10 @@ async fn periodic_authority_retires_failed_controller_and_reaps_late_runtime() {
     .await
     .unwrap();
     *server.running.lock().unwrap() = true;
+    let node = node
+        .with_reconciliation_policy(Duration::from_millis(20), 128)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
     authority.cycle(&node).await.unwrap();
     assert!(node.accepting_allocations());
     assert_eq!(node.used(), Resources::default());

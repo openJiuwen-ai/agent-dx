@@ -21,6 +21,7 @@ pub mod proxy;
 pub mod readiness;
 mod reconciliation;
 pub use pressure_pause::{EscalationMode, PressurePauseLedger, PressurePauseOptions};
+pub use reconciliation::ReconciliationStats;
 pub mod resources;
 pub mod routes;
 pub mod rpc;
@@ -579,6 +580,8 @@ pub(crate) struct Services {
     pressure_signal: watch::Sender<()>,
     pressure_pause_options: PressurePauseOptions,
     pressure_pause_ledger: Arc<Mutex<PressurePauseLedger>>,
+    local_changes: Arc<Mutex<std::collections::BTreeSet<String>>>,
+    local_change_requested: Arc<tokio::sync::Notify>,
     operation_timeout: Duration,
     checkpoint: Option<Arc<checkpoint::CheckpointServices>>,
     checkpoint_slots: Arc<tokio::sync::Semaphore>,
@@ -611,10 +614,7 @@ impl Services {
 }
 
 type EnvironmentDirectory = BTreeMap<String, (EnvironmentSpec, Assignment, EnvironmentHandle)>;
-type AuthorityTasks = BTreeMap<
-    (String, Option<String>),
-    tokio::sync::oneshot::Receiver<Result<controller::AuthorityResult>>,
->;
+use reconciliation::AuthorityTasks;
 
 #[derive(Clone)]
 pub struct Adxlet {
@@ -635,6 +635,10 @@ pub struct Adxlet {
     retired_environments: Arc<Mutex<BTreeMap<String, RetiredEnvironment>>>,
     services: Arc<Services>,
     environments: Arc<Mutex<EnvironmentDirectory>>,
+    reconciliation_overflow: Arc<std::sync::atomic::AtomicBool>,
+    reconciliation_generation: Arc<std::sync::atomic::AtomicU64>,
+    live_reconciliation: Arc<tokio::sync::Mutex<reconciliation::LiveState>>,
+    reconciliation_counters: Arc<reconciliation::Counters>,
     authority_tasks: Arc<Mutex<AuthorityTasks>>,
     authority_progress: Arc<tokio::sync::Notify>,
     reconciliation_requested: Arc<tokio::sync::Notify>,
@@ -668,6 +672,7 @@ impl Adxlet {
         sink: Arc<dyn StateSink>,
     ) -> Self {
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let local_change_requested = Arc::new(tokio::sync::Notify::new());
         Self {
             node_id,
             local_holds: Arc::default(),
@@ -703,6 +708,8 @@ impl Adxlet {
                 pressure_signal: watch::channel(()).0,
                 pressure_pause_options: PressurePauseOptions::default(),
                 pressure_pause_ledger: Arc::new(Mutex::new(PressurePauseLedger::default())),
+                local_changes: Arc::default(),
+                local_change_requested: local_change_requested.clone(),
                 operation_timeout: Duration::from_secs(30),
                 checkpoint: None,
                 checkpoint_slots: Arc::new(tokio::sync::Semaphore::new(
@@ -714,9 +721,13 @@ impl Adxlet {
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
             }),
             environments: Arc::default(),
+            reconciliation_overflow: Arc::default(),
+            reconciliation_generation: Arc::default(),
+            live_reconciliation: Arc::default(),
+            reconciliation_counters: Arc::default(),
             authority_tasks: Arc::default(),
             authority_progress: Arc::default(),
-            reconciliation_requested: Arc::default(),
+            reconciliation_requested: local_change_requested,
         }
     }
 
@@ -1260,7 +1271,20 @@ impl Adxlet {
             .get(&identity.environment_id)
             .map(|(_, _, handle)| handle.clone());
         if let Some(handle) = handle {
+            self.services
+                .local_changes
+                .lock()
+                .expect("local change queue poisoned")
+                .insert(identity.environment_id.clone());
+            self.reconciliation_requested.notify_one();
             handle.observe_runtime(identity.clone()).await?;
+        } else {
+            // A backend can report an execution that has no local controller.
+            // Resample inventory before fresh authority rather than treating the
+            // notification itself as permission to remove it.
+            self.reconciliation_overflow
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.reconciliation_requested.notify_one();
         }
         Ok(())
     }

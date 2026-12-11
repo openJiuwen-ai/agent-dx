@@ -538,8 +538,14 @@ impl crate::Adxlet {
         }
         let controllers = scoped_count(&self.environments, environment, String::as_str)?;
         let holds = scoped_count(&self.local_holds, environment, String::as_str)?;
-        let authority_tasks =
-            scoped_count(&self.authority_tasks, environment, |key| key.0.as_str())?;
+        let authority_tasks = count(
+            self.authority_tasks
+                .lock()
+                .map_err(|_| Error::Unavailable("authority queue unavailable".into()))?
+                .keys()
+                .filter(|key| environment.is_none_or(|id| key.0 == id))
+                .count(),
+        )?;
         let actual = tokio::time::timeout(
             self.services.operation_timeout,
             self.services.runtime.inventory(),

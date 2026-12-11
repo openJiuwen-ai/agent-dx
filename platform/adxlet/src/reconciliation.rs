@@ -10,10 +10,18 @@ use std::{
     sync::Arc,
 };
 mod catalog;
+mod live;
 mod periodic;
+mod queue;
+mod stats;
 use catalog::{validate_inventory, Catalog};
 use futures_util::{stream, StreamExt};
+pub(crate) use live::{LiveState, Version};
+pub(crate) use periodic::ComparisonBasis;
 pub(crate) use periodic::ReconciliationOutcome;
+pub(crate) use queue::AuthorityTasks;
+pub(crate) use stats::Counters;
+pub use stats::ReconciliationStats;
 
 fn terminal_without_execution(record: &EnvironmentRecord) -> bool {
     matches!(
@@ -237,7 +245,7 @@ impl Adxlet {
         // Phase one contains no result publication or Environment transitions.
         // Select local results only under current authority; revoked journal
         // records remain facts for cleanup, never a grant to run an execution.
-        let mut recovery = catalog.clone();
+        let mut recovery = catalog.as_ref().clone();
         for result in pending.values() {
             retained.extend(result.cleanup_artifacts.iter().cloned());
             if catalog

@@ -155,6 +155,7 @@ impl Envelope {
 
 #[derive(Clone)]
 pub struct EnvironmentHandle {
+    pub(crate) created_at: tokio::time::Instant,
     tx: mpsc::Sender<Envelope>,
     delete_tx: mpsc::Sender<Envelope>,
     submissions: Arc<Submissions>,
@@ -746,6 +747,7 @@ fn spawn_controller(
         }
     });
     EnvironmentHandle {
+        created_at: tokio::time::Instant::now(),
         tx,
         delete_tx,
         submissions,
@@ -1189,8 +1191,21 @@ impl Controller {
         self.services
             .metrics
             .observe(&self.metrics_registration, eligible.then_some(&self.record));
-        self.observed
-            .send_replace((self.record.clone(), self.durability));
+        let changed = self.observed.send_if_modified(|view| {
+            if view.0 == self.record && view.1 == self.durability {
+                return false;
+            }
+            *view = (self.record.clone(), self.durability);
+            true
+        });
+        if changed {
+            self.services
+                .local_changes
+                .lock()
+                .expect("local change queue poisoned")
+                .insert(self.record.spec.id.clone());
+            self.services.local_change_requested.notify_one();
+        }
     }
 
     pub(super) fn hold_artifact(

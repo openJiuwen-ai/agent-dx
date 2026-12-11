@@ -195,16 +195,32 @@ async fn periodic_cycle_removes_orphan_without_any_local_controller() {
 }
 
 #[tokio::test]
-async fn ordinary_cycles_scan_and_reclaim_late_runtime_state() {
+async fn low_frequency_audit_reclaims_late_runtime_state_while_idle_polls_skip_inventory() {
     let runtime = Arc::new(Runtime::default());
     let node = authority::manager(runtime.clone());
-    node.reconcile(vec![]).await.unwrap();
     let mut authority = authority::Fixture::new().await;
     authority.cycle(&node).await.unwrap();
+    authority.cycle(&node).await.unwrap();
+    let node = node
+        .with_reconciliation_policy(Duration::from_millis(100), 128)
+        .unwrap();
+    let before = runtime.scans.load(Ordering::SeqCst);
     runtime.actual.lock().unwrap().push(orphan("late"));
+    for _ in 0..3 {
+        authority.cycle(&node).await.unwrap();
+    }
+    assert_eq!(runtime.scans.load(Ordering::SeqCst), before);
+    assert_eq!(runtime.actual.lock().unwrap().len(), 1);
+    let started = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(105)).await;
     authority.cycle(&node).await.unwrap();
     assert!(runtime.actual.lock().unwrap().is_empty());
-    assert_eq!(runtime.scans.load(Ordering::SeqCst), 3);
+    // A second sample confirms that unknown occupancy is gone before reopening.
+    assert_eq!(runtime.scans.load(Ordering::SeqCst), before + 2);
+    eprintln!(
+        "lost orphan policy_ms=100 detection_ms={}",
+        started.elapsed().as_millis()
+    );
 }
 
 #[tokio::test]

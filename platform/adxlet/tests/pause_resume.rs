@@ -1461,6 +1461,14 @@ async fn reconciliation_preserves_ready_and_deleting_reusable_snapshots() {
         "deleting snapshot remains while references exist"
     );
     snapshot.source_node_id = "foreign".into();
+    node.reconcile_catalog(vec![], vec![snapshot.clone()])
+        .await
+        .unwrap();
+    assert!(
+        path.exists(),
+        "source provenance does not exclude a retained snapshot"
+    );
+    snapshot.source_node_id.clear();
     assert!(node
         .reconcile_catalog(vec![], vec![snapshot])
         .await

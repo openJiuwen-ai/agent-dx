@@ -11,8 +11,12 @@ use std::sync::atomic::Ordering;
 mod tests;
 
 pub(crate) struct ComparisonBasis {
-    controllers: crate::EnvironmentDirectory,
-    inventory: Result<Vec<crate::RuntimeObservation>>,
+    pub(super) controllers: crate::EnvironmentDirectory,
+    pub(super) captured_at: tokio::time::Instant,
+    pub(super) full: bool,
+    pub(super) audit: bool,
+    pub(super) unaccounted_inventory: bool,
+    pub(super) inventory: Result<Vec<crate::RuntimeObservation>>,
 }
 
 enum OrphanTarget {
@@ -106,50 +110,72 @@ impl Adxlet {
         id: String,
         runtime_id: Option<String>,
         work: impl std::future::Future<Output = Result<AuthorityResult>> + Send + 'static,
-    ) {
-        let mut tasks = self
+    ) -> bool {
+        let generation = self.reconciliation_generation.load(Ordering::Acquire);
+        let manager = self.clone();
+        let work = async move {
+            let gate = manager.lifecycle_ready.read().await;
+            if !*gate || generation != manager.reconciliation_generation.load(Ordering::Acquire) {
+                return Ok(AuthorityResult::Stale);
+            }
+            work.await
+        };
+        let queued = self
             .authority_tasks
             .lock()
-            .expect("shared state lock poisoned");
-        tasks.entry((id, runtime_id)).or_insert_with(|| {
-            let progress = self.authority_progress.clone();
-            let (send, receive) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let result = work.await;
-                let _ = send.send(result);
-                progress.notify_one();
-            });
-            receive
-        });
+            .expect("shared state lock poisoned")
+            .enqueue(
+                (id.clone(), runtime_id),
+                Box::pin(work),
+                &self.authority_progress,
+                &self.reconciliation_counters,
+            );
+        if !queued {
+            self.services
+                .local_changes
+                .lock()
+                .expect("local change queue poisoned")
+                .insert(id);
+            self.reconciliation_overflow.store(true, Ordering::Release);
+        }
+        queued
     }
 
     fn completed_comparisons(&self) -> (Option<Error>, bool, bool) {
+        let completed = self
+            .authority_tasks
+            .lock()
+            .expect("shared state lock poisoned")
+            .completed(&self.authority_progress, &self.reconciliation_counters);
         let mut failure = None;
         let mut stale = false;
         let mut orphan_failed = false;
-        self.authority_tasks.lock().expect("shared state lock poisoned").retain(|(id, runtime), task| {
-            let result = match task.try_recv() {
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return true,
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => Err(Error::Unavailable("environment reconciliation task stopped".into())),
-                Ok(result) => result,
-            };
+        for ((id, runtime), result) in completed {
             match result {
                 Ok(AuthorityResult::Stale) => stale = true,
                 Ok(_) => (),
                 Err(error) => {
-                    orphan_failed |= runtime.as_ref().is_some_and(|id| !self.execution_reserved(id));
+                    self.services
+                        .local_changes
+                        .lock()
+                        .expect("local change queue poisoned")
+                        .insert(id.clone());
+                    orphan_failed |= runtime
+                        .as_ref()
+                        .is_some_and(|id| !self.execution_reserved(id));
                     adx_observability::warn!(environment_id=%id, %error, "environment authority reconciliation incomplete");
                     failure = Some(error);
-                },
+                }
             }
-            false
-        });
+        }
         (failure, stale, orphan_failed)
     }
 
     /// Capture before InspectNode. A controller admitted after this point cannot
     /// be discarded merely because it is missing from that earlier catalog.
+    #[cfg(test)]
     pub(crate) async fn comparison_basis(&self, budget: std::time::Duration) -> ComparisonBasis {
+        let captured_at = tokio::time::Instant::now();
         let controllers = self
             .environments
             .lock()
@@ -157,6 +183,9 @@ impl Adxlet {
             .clone();
         // Sample before authority: anything created after this inventory is not
         // eligible for orphan collection from the following catalog snapshot.
+        self.reconciliation_counters
+            .inventories
+            .fetch_add(1, Ordering::Relaxed);
         let inventory = tokio::time::timeout(
             budget.min(self.services.operation_timeout),
             self.services.runtime.inventory(),
@@ -165,11 +194,16 @@ impl Adxlet {
         .map_err(|_| Error::Unavailable("inventory timed out".into()))
         .and_then(|result| result);
         ComparisonBasis {
+            captured_at,
+            full: true,
+            audit: false,
+            unaccounted_inventory: false,
             controllers,
             inventory,
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn compare_retained(
         &self,
         basis: ComparisonBasis,
@@ -178,7 +212,6 @@ impl Adxlet {
         retained: controller::CheckpointReferences,
         wait: std::time::Duration,
     ) -> Result<ReconciliationOutcome> {
-        let _recovery = self.recovery.lock().await;
         let catalog = match Catalog::build(self.node_id.clone(), records, snapshots, move || {
             Some(retained)
         })
@@ -190,6 +223,19 @@ impl Adxlet {
                 return Ok(ReconciliationOutcome::Incomplete(error));
             }
         };
+        self.compare_catalog(basis, Arc::new(catalog), None, BTreeSet::new(), wait)
+            .await
+    }
+
+    pub(super) async fn compare_catalog(
+        &self,
+        basis: ComparisonBasis,
+        catalog: Arc<Catalog>,
+        selected: Option<BTreeSet<String>>,
+        audit: BTreeSet<String>,
+        wait: std::time::Duration,
+    ) -> Result<ReconciliationOutcome> {
+        let _recovery = self.recovery.lock().await;
         // Malformed global facts cannot authorize adoption or orphan cleanup.
         // Preserve the last trusted controllers while restricting new allocation.
         if let Ok(actual) = &basis.inventory {
@@ -212,6 +258,7 @@ impl Adxlet {
         let mut stale = false;
         let (mut failure, previously_stale, mut allocation_fenced) = self.completed_comparisons();
         stale |= previously_stale;
+        allocation_fenced |= basis.unaccounted_inventory;
         for (id, (_, assignment, handle)) in basis.controllers {
             let current = self
                 .environments
@@ -223,7 +270,14 @@ impl Adxlet {
                 work.insert(id, (assignment, handle));
             }
         }
-        for record in catalog.records.values() {
+        let records: Vec<_> = match selected {
+            Some(ids) => ids
+                .into_iter()
+                .filter_map(|id| catalog.records.get(&id))
+                .collect(),
+            None => catalog.records.values().collect(),
+        };
+        for record in records {
             if work.contains_key(&record.spec.id) {
                 continue;
             }
@@ -255,14 +309,17 @@ impl Adxlet {
         // Missing catalog entries cannot resolve an in-flight Claim RPC. Its
         // explicit outcome/retry owns the local reservation, not this snapshot.
         // Clear a prior transport fence only after validating fresh authority.
+        self.reconciliation_counters
+            .compared_records
+            .fetch_add(work.len() as u64, Ordering::Relaxed);
         for (id, (assignment, handle)) in work {
             let record = catalog.records.get(&id).cloned();
             let references = catalog.references.clone();
             let manager = self.clone();
-            let gate = _gate.clone();
+            let audit = audit.contains(&id);
+            let handle_for_audit = handle.clone();
             self.start_comparison(id.clone(), None, async move {
-                let _gate = gate;
-                manager
+                let result = manager
                     .reconcile_controller(
                         assignment,
                         handle,
@@ -272,7 +329,17 @@ impl Adxlet {
                             references,
                         },
                     )
-                    .await
+                    .await?;
+                let view = handle_for_audit.view().0;
+                if audit
+                    && result == AuthorityResult::Current
+                    && (view.state == EnvironmentState::Running || view.resources_held)
+                {
+                    if let Some(result) = handle_for_audit.tick().await? {
+                        manager.release_published_controller(&result);
+                    }
+                }
+                Ok(result)
             });
         }
         match basis.inventory {
@@ -296,19 +363,19 @@ impl Adxlet {
                         .get(&runtime.environment_id)
                         .is_none_or(|record| record.assignment.generation != runtime.generation);
                     let manager = self.clone();
-                    let gate = _gate.clone();
                     if !self.execution_reserved(&runtime.runtime_id) {
                         self.authority_reconciling.store(true, Ordering::Release);
                     }
-                    self.start_comparison(
+                    let unreserved = !self.execution_reserved(&runtime.runtime_id);
+                    let queued = self.start_comparison(
                         runtime.environment_id.clone(),
                         Some(runtime.runtime_id.clone()),
                         async move {
-                            let _gate = gate;
                             manager.cleanup_orphan(runtime, retire_route).await?;
                             Ok(AuthorityResult::Current)
                         },
                     );
+                    allocation_fenced |= !queued && unreserved;
                 }
             }
             Err(error) => {

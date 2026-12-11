@@ -12,6 +12,22 @@ impl Controller {
 
     async fn tick_inner(&mut self) -> Result<()> {
         let demand = self.sync_demand();
+        if self.held && self.record.resources_held {
+            let mut admission = self
+                .services
+                .admission
+                .lock()
+                .expect("shared state lock poisoned");
+            if !admission.ledger.contains(&self.record.runtime.id) {
+                adx_observability::warn!(environment_id=%self.record.spec.id, "restoring missing execution reservation");
+            }
+            admission
+                .ledger
+                .restore(&self.record.runtime.id, self.record.spec.resources)?;
+            admission
+                .devices
+                .restore(&self.record.runtime.id, &self.record.assignment.devices)?;
+        }
         let failed_cleanup =
             self.record.state == EnvironmentState::Failed && !self.record.restart_pending;
         if self.durability == Some(crate::Durability::Journaled) && !failed_cleanup {

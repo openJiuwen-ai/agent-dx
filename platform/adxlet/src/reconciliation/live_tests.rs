@@ -1,0 +1,564 @@
+use super::*;
+use crate::{Durability, Readiness, Routes, RuntimeDriver, StateSink};
+use adx_core::{EnvironmentRecord, EnvironmentSpec, Resources};
+use async_trait::async_trait;
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize},
+    Mutex,
+};
+
+#[derive(Default)]
+struct Hooks {
+    stopped: AtomicBool,
+    actual: Mutex<Vec<crate::RuntimeObservation>>,
+    removed: AtomicUsize,
+}
+#[async_trait]
+impl RuntimeDriver for Hooks {
+    async fn inventory(&self) -> Result<Vec<crate::RuntimeObservation>> {
+        Ok(self.actual.lock().unwrap().clone())
+    }
+    async fn is_running(&self, _: &str) -> Result<bool> {
+        Ok(!self.stopped.load(Ordering::Relaxed))
+    }
+    async fn start(
+        &self,
+        _: &EnvironmentSpec,
+        _: &str,
+        _: u64,
+        _: &[adx_core::scheduling::DeviceAllocation],
+    ) -> Result<std::net::IpAddr> {
+        Err(Error::Conflict)
+    }
+    async fn remove(&self, id: &str) -> Result<()> {
+        self.actual.lock().unwrap().retain(|r| r.runtime_id != id);
+        self.removed.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+#[async_trait]
+impl Readiness for Hooks {
+    async fn wait_ready(&self, _: &EnvironmentRecord) -> Result<()> {
+        Ok(())
+    }
+}
+#[async_trait]
+impl Routes for Hooks {
+    async fn retire_orphan(&self, _: &crate::RuntimeObservation) -> Result<()> {
+        Ok(())
+    }
+    async fn activate(&self, _: &EnvironmentRecord) -> Result<()> {
+        Ok(())
+    }
+    async fn retire(&self, _: &EnvironmentRecord) -> Result<()> {
+        Ok(())
+    }
+}
+#[async_trait]
+impl StateSink for Hooks {
+    async fn commit(&self, _: &EnvironmentRecord) -> Result<Durability> {
+        Ok(Durability::Published)
+    }
+}
+fn node() -> (Adxlet, Arc<Hooks>) {
+    let h = Arc::new(Hooks::default());
+    let n = Adxlet::new("n".into(), h.clone(), h.clone(), h.clone(), h.clone());
+    n.update_capacity(
+        Resources {
+            cpu_millis: 10000,
+            memory_bytes: 10000,
+            disk_bytes: 0,
+        },
+        Duration::from_secs(3600),
+    )
+    .unwrap();
+    (n, h)
+}
+fn record(i: usize, running: bool) -> EnvironmentRecord {
+    let id = format!("env-{i:06}");
+    serde_json::from_value(serde_json::json!({
+        "spec":{"id":id,"tenant_id":"t","image":"image","runtime_class":"runc","priority":0,"resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0}},
+        "assignment":{"environment_id":id,"node_id":"n","shard_id":0,"generation":1,"devices":[]},
+        "runtime":{"id":format!("{id}-1"),"ip": if running {Some("10.0.0.2")} else {None}}, "state":if running {"Running"} else {"Failed"}, "revision":1,"resources_held":running,
+        "restart_attempts":0,"restart_pending":false,"execution_artifacts":[]
+    })).unwrap()
+}
+fn incoming(
+    records: &[EnvironmentRecord],
+    directory: u64,
+    references_version: &str,
+) -> references::Catalog {
+    references::Catalog {
+        version: Version {
+            session: "s".into(),
+            epoch: 1,
+            directory,
+            snapshots: 1,
+            recovery: 1,
+            references: references_version.into(),
+        },
+        records: records
+            .iter()
+            .cloned()
+            .map(TryInto::try_into)
+            .collect::<Result<_>>()
+            .unwrap(),
+        snapshots: vec![],
+        retained: Arc::new(references::Published::default()),
+    }
+}
+fn basis(full: bool, inventory: Vec<crate::RuntimeObservation>) -> ComparisonBasis {
+    ComparisonBasis {
+        controllers: Default::default(),
+        captured_at: Instant::now(),
+        full,
+        audit: full,
+        unaccounted_inventory: false,
+        inventory: Ok(inventory),
+    }
+}
+async fn compare(n: &Adxlet, records: &[EnvironmentRecord], version: u64) -> ReconciliationOutcome {
+    n.compare_live(
+        basis(false, vec![]),
+        incoming(records, version, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap()
+}
+#[tokio::test]
+async fn unchanged_directory_skips_conversion_and_comparison_after_bounded_drain() {
+    let (n, _) = node();
+    let records: Vec<_> = (0..1000).map(|i| record(i, false)).collect();
+    for _ in 0..10 {
+        compare(&n, &records, 1).await;
+    }
+    let before = n.reconciliation_stats();
+    for _ in 0..20 {
+        compare(&n, &records, 1).await;
+    }
+    let after = n.reconciliation_stats();
+    assert_eq!(before.converted_records, 1000);
+    assert_eq!(after.converted_records, before.converted_records);
+    assert_eq!(after.compared_records, before.compared_records);
+    assert_eq!(after.queued, before.queued);
+    assert_eq!(after.inventories, 0);
+    let state = n.live_reconciliation.lock().await;
+    assert_eq!(state.received, state.applied);
+}
+#[tokio::test]
+async fn one_directory_change_only_schedules_that_environment() {
+    let (n, _) = node();
+    let mut records: Vec<_> = (0..10).map(|i| record(i, false)).collect();
+    for _ in 0..3 {
+        compare(&n, &records, 1).await;
+    }
+    let before = n.reconciliation_stats();
+    records[7].revision += 1;
+    compare(&n, &records, 2).await;
+    let after = n.reconciliation_stats();
+    assert_eq!(after.compared_records - before.compared_records, 1);
+    assert_eq!(after.queued - before.queued, 1);
+}
+#[tokio::test]
+async fn shared_reference_change_reuses_records_and_retains_other_nodes_artifact() {
+    let (n, _) = node();
+    let records = vec![record(0, false)];
+    compare(&n, &records, 1).await;
+    let before = n.reconciliation_stats();
+    let mut next = incoming(&records, 1, "refs-2");
+    let artifact = adx_core::CheckpointArtifact {
+        storage: "shared".into(),
+        location: "from-other-node".into(),
+        scope: String::new(),
+        size_bytes: 1,
+    };
+    Arc::get_mut(&mut next.retained).unwrap().artifacts.insert(
+        (artifact.storage.clone(), artifact.location.clone()),
+        artifact.clone(),
+    );
+    n.compare_live(basis(false, vec![]), next, Duration::from_millis(10))
+        .await
+        .unwrap();
+    let state = n.live_reconciliation.lock().await;
+    assert_eq!(
+        state
+            .catalog
+            .as_ref()
+            .unwrap()
+            .references
+            .as_ref()
+            .unwrap()
+            .get(&(artifact.storage, artifact.location))
+            .unwrap()
+            .size_bytes,
+        1
+    );
+    assert_eq!(
+        n.reconciliation_stats().converted_records,
+        before.converted_records
+    );
+}
+#[tokio::test]
+async fn full_audit_discovers_lost_updates_silent_exit_orphans_and_missing_ledger() {
+    let (n, h) = node();
+    let records = vec![record(0, true)];
+    n.reconcile(records.clone()).await.unwrap();
+    compare(&n, &records, 1).await;
+    // Lose the local notification after corrupting the reservation.
+    *n.services.local_changes.lock().unwrap() = Default::default();
+    n.services.admission.lock().unwrap().ledger = adx_core::ResourceLedger::new(Resources {
+        cpu_millis: 10000,
+        memory_bytes: 10000,
+        disk_bytes: 0,
+    });
+    assert_eq!(n.used(), Resources::default());
+    n.compare_live(
+        basis(true, vec![]),
+        incoming(&records, 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(n.used(), records[0].spec.resources);
+    compare(&n, &records, 1).await;
+    h.stopped.store(true, Ordering::Relaxed);
+    let orphan = crate::RuntimeObservation {
+        environment_id: "orphan".into(),
+        runtime_id: "orphan-1".into(),
+        tenant_id: "t".into(),
+        generation: 1,
+        running: true,
+    };
+    h.actual.lock().unwrap().push(orphan.clone());
+    n.services.local_changes.lock().unwrap().clear();
+    let began = Instant::now();
+    n.compare_live(
+        basis(true, vec![orphan]),
+        incoming(&records, 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(h.actual.lock().unwrap().is_empty());
+    let handle = n
+        .environments
+        .lock()
+        .unwrap()
+        .get(&records[0].spec.id)
+        .unwrap()
+        .2
+        .clone();
+    assert_eq!(handle.view().0.state, adx_core::EnvironmentState::Failed);
+    eprintln!(
+        "full audit silent_exit_and_orphan_work_us={}",
+        began.elapsed().as_micros()
+    );
+}
+#[tokio::test]
+async fn full_audit_bounds_orphan_work_and_does_not_restart_member_cursor() {
+    let (n, h) = node();
+    let records: Vec<_> = (0..400).map(|i| record(i, false)).collect();
+    let actual: Vec<_> = (0..400)
+        .map(|i| crate::RuntimeObservation {
+            environment_id: format!("orphan-{i}"),
+            runtime_id: format!("orphan-{i}-1"),
+            tenant_id: "t".into(),
+            generation: 1,
+            running: true,
+        })
+        .collect();
+    *h.actual.lock().unwrap() = actual.clone();
+    n.compare_live(
+        basis(true, actual),
+        incoming(&records, 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(h.removed.load(Ordering::Relaxed) <= 128);
+    assert!(
+        !n.accepting_allocations(),
+        "unprocessed unknown occupancy must remain fenced"
+    );
+    let cursor = n.live_reconciliation.lock().await.audit_cursor.clone();
+    n.compare_live(
+        basis(true, vec![]),
+        incoming(&records, 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(n.live_reconciliation.lock().await.audit_cursor > cursor);
+    for _ in 0..6 {
+        compare(&n, &records, 1).await;
+    }
+    assert!(h.actual.lock().unwrap().is_empty());
+    assert_eq!(n.environments.lock().unwrap().len(), 400);
+    assert!(n.accepting_allocations());
+}
+#[tokio::test]
+async fn identity_changes_force_conversion_and_regression_keeps_previous_authority() {
+    let (n, _) = node();
+    let records = vec![record(0, false)];
+    compare(&n, &records, 4).await;
+    let before = n.reconciliation_stats().converted_records;
+    let mut next = incoming(&records, 0, "refs-1");
+    next.version.session = "new".into();
+    next.version.epoch = 2;
+    n.compare_live(basis(true, vec![]), next, Duration::from_millis(10))
+        .await
+        .unwrap();
+    assert_eq!(n.reconciliation_stats().converted_records, before + 1);
+    let mut bad = incoming(&[], 0, "refs-1");
+    bad.version.session = "new".into();
+    bad.version.epoch = 2;
+    bad.version.snapshots = 0;
+    assert!(n
+        .compare_live(basis(false, vec![]), bad, Duration::ZERO)
+        .await
+        .is_err());
+    assert_eq!(
+        n.live_reconciliation
+            .lock()
+            .await
+            .catalog
+            .as_ref()
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+}
+#[test]
+fn hot_notifications_do_not_starve_the_pending_tail() {
+    let mut pending = Pending::default();
+    for i in 0..1000 {
+        pending.insert(format!("env-{i:06}"));
+    }
+    let mut seen = BTreeSet::new();
+    for _ in 0..10 {
+        for id in pending.take(128) {
+            seen.insert(id);
+        }
+        pending.insert("env-000000".into());
+    }
+    assert_eq!(seen.len(), 1000);
+    assert!(pending.ids.len() <= 1);
+    assert!(pending.order.len() <= 1);
+}
+
+#[tokio::test]
+async fn interrupted_or_invalid_full_application_requires_another_complete_sample() {
+    let (n, _) = node();
+    let records = vec![record(0, false)];
+    compare(&n, &records, 1).await;
+    let mut invalid = record(0, false);
+    invalid.assignment.generation = 0;
+    assert!(n
+        .compare_live(
+            basis(true, vec![]),
+            incoming(&[invalid], 2, "refs-1"),
+            Duration::ZERO
+        )
+        .await
+        .is_err());
+    assert!(n.live_reconciliation.lock().await.retry);
+    let sample = n.live_basis(Duration::from_millis(10)).await;
+    assert!(sample.full);
+    assert_eq!(
+        n.live_reconciliation
+            .lock()
+            .await
+            .received
+            .as_ref()
+            .unwrap()
+            .directory,
+        1
+    );
+    n.compare_live(
+        sample,
+        incoming(&records, 2, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(!n.live_reconciliation.lock().await.retry);
+}
+#[tokio::test]
+async fn full_audit_finds_a_changed_record_even_if_its_version_notification_was_lost() {
+    let (n, _) = node();
+    let mut records = vec![record(0, false)];
+    compare(&n, &records, 1).await;
+    records[0].revision = 2;
+    n.compare_live(
+        basis(true, vec![]),
+        incoming(&records, 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        n.environments
+            .lock()
+            .unwrap()
+            .get(&records[0].spec.id)
+            .unwrap()
+            .2
+            .view()
+            .0
+            .revision,
+        2
+    );
+}
+#[tokio::test]
+async fn epoch_or_recovery_change_requests_a_sample_before_applying_new_authority() {
+    let (n, _) = node();
+    let records = vec![record(0, false)];
+    compare(&n, &records, 1).await;
+    let mut next = incoming(&records, 2, "refs-2");
+    next.version.recovery = 2;
+    assert!(matches!(
+        n.compare_live(basis(false, vec![]), next, Duration::ZERO)
+            .await
+            .unwrap(),
+        ReconciliationOutcome::StaleCatalog
+    ));
+    assert!(n.live_basis(Duration::from_millis(10)).await.full);
+    assert_eq!(
+        n.live_reconciliation
+            .lock()
+            .await
+            .received
+            .as_ref()
+            .unwrap()
+            .directory,
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_exit_notification_is_discovered_at_the_default_audit_deadline() {
+    let (n, h) = node();
+    let records = vec![record(0, true)];
+    n.reconcile(records.clone()).await.unwrap();
+    compare(&n, &records, 1).await;
+    n.live_reconciliation.lock().await.next_audit = Some(Instant::now() + Duration::from_secs(60));
+    h.stopped.store(true, Ordering::Relaxed);
+    n.services.local_changes.lock().unwrap().clear();
+    let began = Instant::now();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert!(!n.live_basis(Duration::from_secs(5)).await.full);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let basis = n.live_basis(Duration::from_secs(5)).await;
+    assert!(basis.full);
+    n.compare_live(
+        basis,
+        incoming(&records, 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        n.environments
+            .lock()
+            .unwrap()
+            .get(&records[0].spec.id)
+            .unwrap()
+            .2
+            .view()
+            .0
+            .state,
+        adx_core::EnvironmentState::Failed
+    );
+    eprintln!(
+        "virtual-clock lost exit default_audit_s=60 detected_ms={}",
+        began.elapsed().as_millis()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_authority_retries_do_not_postpone_the_independent_audit() {
+    let (n, _) = node();
+    let records = vec![record(0, false)];
+    compare(&n, &records, 1).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    n.live_reconciliation.lock().await.next_audit = Some(deadline);
+    for _ in 0..10 {
+        n.live_reconciliation.lock().await.retry = true;
+        let basis = n.live_basis(Duration::from_secs(5)).await;
+        assert!(basis.full && !basis.audit);
+        n.compare_live(
+            basis,
+            incoming(&records, 1, "refs-1"),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            n.live_reconciliation.lock().await.next_audit,
+            Some(deadline)
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+}
+#[tokio::test]
+async fn an_unknown_runtime_event_requests_inventory_without_authorizing_deletion() {
+    let (n, h) = node();
+    n.observe_runtime_event(&adx_core::runtime::RuntimeIdentity {
+        environment_id: "unknown".into(),
+        runtime_id: "unknown-1".into(),
+        ownership_generation: 1,
+    })
+    .await
+    .unwrap();
+    assert!(n.live_basis(Duration::from_secs(1)).await.full);
+    assert_eq!(h.removed.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn a_failed_inspection_cannot_consume_an_inventory_refresh_request() {
+    let (n, _) = node();
+    let records = vec![record(0, false)];
+    compare(&n, &records, 1).await;
+    n.live_reconciliation.lock().await.next_audit = Some(Instant::now() + Duration::from_secs(60));
+    n.reconciliation_overflow.store(true, Ordering::Release);
+    assert!(n.live_basis(Duration::from_secs(1)).await.full);
+    // Simulate InspectNode failing before compare_live receives authority.
+    let sample = n.live_basis(Duration::from_secs(1)).await;
+    assert!(sample.full);
+    n.compare_live(
+        sample,
+        incoming(&records, 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(!n.live_reconciliation.lock().await.retry);
+}
+
+#[tokio::test]
+async fn a_healthy_inventory_larger_than_the_batch_does_not_close_node_admission() {
+    let (n, _) = node();
+    let records: Vec<_> = (0..400).map(|i| record(i, true)).collect();
+    n.reconcile(records.clone()).await.unwrap();
+    let inventory = records
+        .iter()
+        .map(|r| crate::RuntimeObservation {
+            environment_id: r.spec.id.clone(),
+            runtime_id: r.runtime.id.clone(),
+            tenant_id: r.spec.tenant_id.clone(),
+            generation: 1,
+            running: true,
+        })
+        .collect();
+    n.compare_live(
+        basis(true, inventory),
+        incoming(&records, 1, "refs-1"),
+        Duration::from_millis(10),
+    )
+    .await
+    .unwrap();
+    assert!(n.live_reconciliation.lock().await.inventory.len() >= 272);
+    assert!(n.accepting_allocations());
+}
