@@ -326,6 +326,29 @@ async fn idle_barrier_preserves_keepalive_and_admits_concurrent_connects() {
 }
 
 #[tokio::test]
+async fn stream_reset_cleans_half_closed_relay() {
+    let node = gateway();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut link = link(node.clone()).await;
+    let (mut send, _recv) = open_stream(&mut link, listener.local_addr().unwrap()).await;
+    let (mut backend, _) = listener.accept().await.unwrap();
+    send.send_data(Bytes::new(), true).unwrap();
+    let mut byte = [0];
+    assert_eq!(
+        timeout(TEST_TIMEOUT, backend.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert_eq!(node.active_streams(), 1);
+
+    send.send_reset(h2::Reason::CANCEL);
+    wait_active(&node, 0).await;
+    assert_eq!(node.metrics().completed_streams, 1);
+}
+
+#[tokio::test]
 async fn h2_liveness_parent_abort_cleans_half_closed_relay() {
     let node = gateway();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

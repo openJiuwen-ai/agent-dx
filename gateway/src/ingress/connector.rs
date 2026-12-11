@@ -87,7 +87,7 @@ impl DataPlaneL4Connector {
 }
 
 #[derive(Default)]
-struct StreamCancellation {
+pub(super) struct StreamCancellation {
     cancelled: AtomicBool,
     closing: AtomicBool,
     read_waker: AtomicWaker,
@@ -95,7 +95,7 @@ struct StreamCancellation {
 }
 
 impl StreamCancellation {
-    fn cancel(&self) {
+    pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.read_waker.wake();
         self.write_waker.wake();
@@ -137,6 +137,10 @@ impl std::fmt::Debug for H2ConnectStream {
 }
 
 impl H2ConnectStream {
+    pub(super) fn cancellation_handle(&self) -> Arc<StreamCancellation> {
+        self.cancellation.clone()
+    }
+
     pub(crate) fn observation(&self) -> Arc<crate::common::transfer::H2Observation> {
         self.observation.clone()
     }

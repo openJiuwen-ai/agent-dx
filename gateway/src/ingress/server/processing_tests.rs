@@ -74,6 +74,83 @@ async fn send_request(ingress: Arc<Ingress>, request: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+#[tokio::test]
+async fn disconnected_http_client_settles_after_upstream_closes() {
+    for (streaming, disconnect) in [(false, true), (true, true), (false, false)] {
+        let (frontend, mut client) = tokio::io::duplex(4096);
+        let (backend, mut peer) = tokio::io::duplex(4096);
+        let backend = std::sync::Mutex::new(Some(backend));
+        let (_cancel, cancelled) = watch::channel(false);
+        let (finish, completed) = tokio::sync::oneshot::channel();
+        let finish = std::sync::Mutex::new(Some(finish));
+        let service = service_fn(move |request| {
+            let backend = backend.lock().unwrap().take().unwrap();
+            let finish = finish.lock().unwrap().take().unwrap();
+            let observer = ForwardObserver::new(cancelled.clone(), move |end| {
+                let _ = finish.send(end);
+            });
+            async move {
+                Ok::<_, Infallible>(
+                    proxy_http_observed(
+                        request,
+                        backend,
+                        "test",
+                        None,
+                        Arc::new(FrontendWork::default()),
+                        Some(observer),
+                        || true,
+                    )
+                    .await,
+                )
+            }
+        });
+        let server = tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(frontend), service)
+                .await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            async fn read_through(stream: &mut tokio::io::DuplexStream, end: &[u8]) {
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(end) {
+                    bytes.push(stream.read_u8().await.unwrap());
+                }
+            }
+            client
+                .write_all(b"GET /chat HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            read_through(&mut peer, b"\r\n\r\n").await;
+            if streaming {
+                peer.write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                )
+                .await
+                .unwrap();
+                read_through(&mut client, b"hello\r\n").await;
+            }
+            if disconnect {
+                drop(client);
+                assert_eq!(completed.await.unwrap(), ForwardEnd::DownstreamClosed);
+                let mut byte = [0u8; 1];
+                assert_eq!(
+                    futures_util::FutureExt::now_or_never(peer.read(&mut byte))
+                        .unwrap()
+                        .unwrap(),
+                    0
+                );
+            } else {
+                drop(peer);
+                assert_eq!(completed.await.unwrap(), ForwardEnd::Uncertain);
+                drop(client);
+            }
+            server.await.unwrap();
+        })
+        .await
+        .expect("disconnect did not settle");
+    }
+}
+
 #[cfg(feature = "mock-e2e")]
 async fn read_upload(stream: &mut TcpStream, chunked: bool) -> io::Result<Vec<u8>> {
     if !chunked {

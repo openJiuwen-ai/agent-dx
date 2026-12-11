@@ -290,21 +290,22 @@ impl AgentApi {
             }
         };
 
-        let started = self
-            .managed
-            .update_receipt(
-                &prepared.context,
-                &receipt_update(&receipt, ReceiptUpdateKind::Forwarding),
-            )
-            .await;
-        if let Err(error) = started {
-            // An unconfirmed start is never forwarded. The original receipt remains available for reconciliation.
-            return agent_response::session_error_response(error);
-        }
-        let started = std::time::Instant::now();
         let scope = receipt.request.scope.clone();
         let protocol = receipt.request.service.protocol;
-        let observer = self.observe_session(receipt);
+        let start_update = receipt_update(&receipt, ReceiptUpdateKind::Forwarding);
+        let (forwarding, forwarded) = oneshot::channel();
+        // Own settlement before starting the RPC. A dropped frontend can lose
+        // the Forwarding reply even though no upstream request was sent.
+        let observer = self.observe_session(receipt, forwarded);
+        if let Err(error) = self
+            .managed
+            .update_receipt(&prepared.context, &start_update)
+            .await
+        {
+            return agent_response::session_error_response(error);
+        }
+        let _ = forwarding.send(());
+        let started = std::time::Instant::now();
         let response = ingress
             .proxy_pinned_http(request, route, &tenant, observer)
             .await;
@@ -330,34 +331,46 @@ impl AgentApi {
             .update_receipt(&ctx, &receipt_update(receipt, kind))
             .await
         {
-            tracing::warn!(%error, "Shared request receipt update was not confirmed");
+            tracing::warn!(
+                %error, request_id = %receipt.request.request_id, %receipt.admission_id,
+                ?kind, "Shared request receipt update was not confirmed"
+            );
         }
     }
 
-    fn observe_session(self: &Arc<Self>, receipt: Receipt) -> ForwardObserver {
+    fn observe_session(
+        self: &Arc<Self>,
+        receipt: Receipt,
+        forwarded: oneshot::Receiver<()>,
+    ) -> ForwardObserver {
         let (cancel, cancelled) = watch::channel(false);
         let (completed, mut completion) = oneshot::channel();
         let api = self.clone();
         let started = std::time::Instant::now();
         tokio::spawn(async move {
-            let mut renew = tokio::time::interval(Duration::from_secs(5));
-            renew.tick().await;
-            let kind = loop {
-                tokio::select! {
-                    biased;
-                    result = &mut completion => {
-                        break match result {
-                            Ok(ForwardEnd::NotStarted | ForwardEnd::Complete) => ReceiptUpdateKind::Complete,
-                            _ => ReceiptUpdateKind::Suspect,
-                        };
-                    }
-                    _ = renew.tick() => {
-                        let context = RequestContext::new(Duration::from_secs(3));
-                        if api.managed.update_receipt(&context, &receipt_update(&receipt, ReceiptUpdateKind::Renew)).await.is_err() {
-                            break ReceiptUpdateKind::Suspect;
+            let end = if forwarded.await.is_err() {
+                Some(ForwardEnd::NotStarted)
+            } else {
+                let mut renew = tokio::time::interval(Duration::from_secs(5));
+                renew.tick().await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut completion => break result.ok(),
+                        _ = renew.tick() => {
+                            let context = RequestContext::new(Duration::from_secs(3));
+                            if api.managed.update_receipt(&context, &receipt_update(&receipt, ReceiptUpdateKind::Renew)).await.is_err() {
+                                break completion.try_recv().ok();
+                            }
                         }
                     }
                 }
+            };
+            let kind = match end {
+                Some(
+                    ForwardEnd::NotStarted | ForwardEnd::Complete | ForwardEnd::DownstreamClosed,
+                ) => ReceiptUpdateKind::Complete,
+                _ => ReceiptUpdateKind::Suspect,
             };
             tracing::debug!(
                 target: "adx_service_metrics", event = "forwarding_ended", tenant = %receipt.request.scope.tenant,

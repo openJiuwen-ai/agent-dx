@@ -2367,7 +2367,7 @@ impl Ingress {
         request: Request<Incoming>,
         route: RouteHandle,
         tenant: &str,
-        observer: ForwardObserver,
+        mut observer: ForwardObserver,
     ) -> Response<ProxyBody> {
         if let Err(error) = self.authorize(&route, tenant) {
             return error_response(error);
@@ -2380,6 +2380,7 @@ impl Ingress {
             Err(error) => return error_response(IngressOpenError::Connect(error)),
         };
         let cancelled = stream.cancelled.clone();
+        observer.upstream_cancellation = Some(stream.stream.cancellation_handle());
         let resolver = self.resolver.clone();
         let current = move || resolver.route_is_current(&route);
         proxy_http_observed(
@@ -3473,9 +3474,9 @@ where
     }
     let connection_cancelled = cancelled.clone();
     let connection_lease = lease_cancelled.clone();
-    // The connection driver outlives the request span; retain its context so
-    // the close log can be correlated.
-    tokio::spawn(adx_observability::trace::with_current_context(async move {
+    // Keep the driver with the observer for non-upgraded session requests.
+    // Its trace can outlive the request span.
+    let driver = tokio::spawn(adx_observability::trace::with_current_context(async move {
         tokio::select! {
             _ = wait_for_route_cancellation(connection_cancelled) => {}
             _ = wait_for_route_cancellation(connection_lease) => {}
@@ -3491,13 +3492,21 @@ where
     }
     if let Some(observer) = observer.as_mut() {
         observer.sent = true;
+        if !upgrade_requested {
+            observer.http_driver = Some(driver);
+        }
     }
     let mut response = match sender
         .send_request(super::processing::forwarding_request(request))
         .await
     {
         Ok(response) => response,
-        Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
+        Err(error) => {
+            if let Some(observer) = observer.as_mut() {
+                observer.finish(ForwardEnd::Uncertain);
+            }
+            return plain(StatusCode::BAD_GATEWAY, &error.to_string());
+        }
     };
     response.headers_mut().remove("x-adx-error-code");
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {

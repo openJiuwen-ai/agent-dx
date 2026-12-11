@@ -1,16 +1,18 @@
 //! Completion reporting for a single pinned HTTP request or upgraded connection.
-use super::server::ProxyBody;
+use super::{connector::StreamCancellation, server::ProxyBody};
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
 };
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardEnd {
     NotStarted,
     Complete,
+    DownstreamClosed,
     Uncertain,
 }
 
@@ -18,6 +20,8 @@ pub struct ForwardObserver {
     finish: Option<Box<dyn FnOnce(ForwardEnd) + Send>>,
     pub(super) cancelled: watch::Receiver<bool>,
     pub(super) sent: bool,
+    pub(super) http_driver: Option<JoinHandle<()>>,
+    pub(super) upstream_cancellation: Option<Arc<StreamCancellation>>,
 }
 
 impl ForwardObserver {
@@ -29,23 +33,44 @@ impl ForwardObserver {
             finish: Some(Box::new(finish)),
             cancelled,
             sent: false,
+            http_driver: None,
+            upstream_cancellation: None,
         }
     }
 
     pub(super) fn finish(&mut self, end: ForwardEnd) {
-        if let Some(callback) = self.finish.take() {
-            callback(end);
+        let Some(callback) = self.finish.take() else {
+            return;
+        };
+        if end == ForwardEnd::DownstreamClosed {
+            if let Some(stream) = self.upstream_cancellation.take() {
+                stream.cancel();
+            }
+            if let Some(driver) = self.http_driver.take() {
+                // Wait until the HTTP driver has dropped its CONNECT stream
+                // before reporting that the request's transport has ended.
+                driver.abort();
+                tokio::spawn(async move {
+                    let _ = driver.await;
+                    callback(end);
+                });
+                return;
+            }
         }
+        callback(end);
     }
 }
 
 impl Drop for ForwardObserver {
     fn drop(&mut self) {
-        self.finish(if self.sent {
-            ForwardEnd::Uncertain
-        } else {
+        let end = if !self.sent {
             ForwardEnd::NotStarted
-        });
+        } else if self.http_driver.is_some() {
+            ForwardEnd::DownstreamClosed
+        } else {
+            ForwardEnd::Uncertain
+        };
+        self.finish(end);
     }
 }
 

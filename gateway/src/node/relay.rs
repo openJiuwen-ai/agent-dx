@@ -78,24 +78,17 @@ where
     let mut tcp_input_open = true;
     while h2_input_open || tcp_input_open {
         tokio::select! {
+            // Once input has reached EOF, recv.data() is no longer polled.
+            error = wait_for_reset(&mut send), if !h2_input_open => return Err(error),
             frame = recv.data(), if h2_input_open => {
                 match frame {
                     Some(Ok(data)) => {
                         let n = data.len() as u64;
                         recv.flow_control().release_capacity(data.len()).map_err(|e| io::Error::other(e.to_string()))?;
-                        if let Some(progress) = &progress {
-                            let mut remaining=&data[..];
-                            while !remaining.is_empty() {
-                                let n=poll_fn(|cx| {
-                                    let result=std::pin::Pin::new(&mut tcp).poll_write(cx,remaining);
-                                    progress.request_wait.observe(result.is_pending(),||progress.now_ms());
-                                    result
-                                }).await?;
-                                if n==0 { return Err(io::Error::new(io::ErrorKind::WriteZero,"runtime TCP write returned zero")); }
-                                remaining=&remaining[n..];
-                            }
-                            progress.progress(true,data.len());
-                        } else { tcp.write_all(&data).await?; }
+                        tokio::select! {
+                            error = wait_for_reset(&mut send) => return Err(error),
+                            result = write_request(&mut tcp, &data, progress.as_deref()) => result?,
+                        }
                         stats.bytes_up.fetch_add(n, Ordering::Relaxed);
                     }
                     Some(Err(e)) => return Err(io::Error::other(e.to_string())),
@@ -138,9 +131,90 @@ where
     Ok(())
 }
 
+async fn wait_for_reset(send: &mut SendStream<Bytes>) -> io::Error {
+    match poll_fn(|cx| send.poll_reset(cx)).await {
+        Ok(reason) => io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            format!("peer reset CONNECT stream: {reason}"),
+        ),
+        Err(error) => io::Error::other(error),
+    }
+}
+
+async fn write_request<S>(
+    tcp: &mut S,
+    data: &[u8],
+    progress: Option<&crate::common::transfer::TransferProgress>,
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let Some(progress) = progress else {
+        return tcp.write_all(data).await;
+    };
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let written = poll_fn(|cx| {
+            let result = std::pin::Pin::new(&mut *tcp).poll_write(cx, remaining);
+            progress
+                .request_wait
+                .observe(result.is_pending(), || progress.now_ms());
+            result
+        })
+        .await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "runtime TCP write returned zero",
+            ));
+        }
+        remaining = &remaining[written..];
+    }
+    progress.progress(true, data.len());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stream_reset_cleans_relay_blocked_writing_request() {
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let (relay_io, mut workload) = tokio::io::duplex(1);
+        let (incoming, stream) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server_io).await.unwrap();
+            let (request, mut response) = connection.accept().await.unwrap().unwrap();
+            let send = response
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            incoming.send((request.into_body(), send)).unwrap();
+            while connection.accept().await.is_some() {}
+        });
+        let (mut client, connection) = h2::client::handshake(client_io).await.unwrap();
+        let client_driver = tokio::spawn(connection);
+        let (response, mut send) = client.send_request(http::Request::new(()), false).unwrap();
+        let _response = response.await.unwrap();
+        let (recv, relay_send) = stream.await.unwrap();
+        let relay = tokio::spawn(relay_h2_tcp(recv, relay_send, relay_io));
+
+        send.send_data(Bytes::from_static(b"request body"), false)
+            .unwrap();
+        let mut byte = [0];
+        workload.read_exact(&mut byte).await.unwrap();
+        assert_eq!(byte, [b'r']);
+
+        send.send_reset(h2::Reason::CANCEL);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        client_driver.abort();
+        server.abort();
+    }
 
     #[test]
     fn relay_stats_survive_cloned_owner_and_accumulate() {

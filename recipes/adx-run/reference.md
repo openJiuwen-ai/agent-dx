@@ -43,6 +43,8 @@ WebSocket 客户端还需生成标准握手头。共享别名的 Session 调用�
 
 已绑定成员满载，或新 Session 所选版本的合格成员均满载时，Activator 等待原子准入。每次首次满载按别名覆盖、实际模板版本发布值、2000 毫秒的顺序确定窗口，并受请求总期限限制。别名覆盖和模板值均为正整数毫秒。继续满载至窗口结束且确认本次未准入时返回 HTTP 429，错误 `code=RESOURCE_EXHAUSTED`、`reason=admission_wait_timeout`、`retry=after_backoff`、`outcome=not_started`。未就绪返回 503，关闭、过期和重用请求 ID 等冲突返回 409。结果未知时以 `OUTCOME_UNKNOWN` 和原请求 ID 核对收据。
 
+客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。Session 没有其他在途请求时，开始空闲 TTL 计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
+
 ## 模板与绑定管理
 
 Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 `X-ADX-AUTH` 发送裸租户 API Key 或 `Bearer <key>`。缺失、无效或过期的凭据返回 401，重复头或合并的多值返回 400。可信单租户部署可为 Run Ingress 和 Core API Server 配置相同的 `unauthenticated_tenant`，此时管理、HTTP 和 WebSocket 请求都使用该租户，无需发送 `X-ADX-AUTH`。
