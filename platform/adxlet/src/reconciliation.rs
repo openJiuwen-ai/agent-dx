@@ -10,10 +10,18 @@ use std::{
     sync::{atomic::Ordering, Arc},
 };
 mod catalog;
+mod live;
 mod periodic;
+mod queue;
+mod stats;
 use catalog::{validate_inventory, Catalog};
 use futures_util::{stream, StreamExt};
+pub(crate) use live::{LiveState, Version};
+pub(crate) use periodic::ComparisonBasis;
 pub(crate) use periodic::ReconciliationOutcome;
+pub(crate) use queue::AuthorityTasks;
+pub(crate) use stats::Counters;
+pub use stats::ReconciliationStats;
 
 fn terminal_without_execution(record: &EnvironmentRecord) -> bool {
     matches!(
@@ -24,15 +32,6 @@ fn terminal_without_execution(record: &EnvironmentRecord) -> bool {
 }
 
 impl Adxlet {
-    fn execution_reserved(&self, runtime_id: &str) -> bool {
-        self.services
-            .admission
-            .lock()
-            .expect("shared state lock poisoned")
-            .ledger
-            .contains(runtime_id)
-    }
-
     fn restore_controller(
         &self,
         record: &EnvironmentRecord,
@@ -130,8 +129,9 @@ impl Adxlet {
     pub async fn reconcile(&self, records: Vec<EnvironmentRecord>) -> Result<()> {
         self.reconcile_catalog(records, vec![]).await
     }
-    /// The complete source-node snapshot catalog is required even when there are
-    /// no remaining Environments. Deleting snapshots retain ownership until GC commits.
+    /// The complete Coordinator snapshot view is required even when there are no
+    /// remaining Environments. Snapshot source identity records provenance; shared
+    /// retention includes other nodes. Deleting snapshots stay retained until GC commits.
     pub async fn reconcile_catalog(
         &self,
         records: Vec<EnvironmentRecord>,
@@ -266,7 +266,7 @@ impl Adxlet {
         // Phase one contains no result publication or Environment transitions.
         // Select local results only under current authority; revoked journal
         // records remain facts for cleanup, never a grant to run an execution.
-        let mut recovery = catalog.clone();
+        let mut recovery = catalog.as_ref().clone();
         for result in pending.values() {
             retained.extend(result.cleanup_artifacts.iter().cloned());
             if catalog
@@ -366,12 +366,6 @@ impl Adxlet {
                 self.restore_execution(record, &runtime.runtime_id)?;
             }
         }
-        let mut allocation_fenced = actual.iter().any(|r| {
-            !self.execution_reserved(&r.runtime_id)
-                || catalog
-                    .get(&r.environment_id)
-                    .is_some_and(|record| record.assignment.generation < r.generation)
-        });
         let protected = stream::iter(controllers.clone())
             .map(|(id, (_, _, handle))| {
                 let record = handle.view().0;
@@ -486,8 +480,11 @@ impl Adxlet {
         self.consume_timer_handoff()?;
         self.authority_initialized
             .store(true, std::sync::atomic::Ordering::Release);
+        // Complete authority/inventory, owned reservations and Relay seeding
+        // have succeeded. Unknown executions keep their cleanup retries; new
+        // allocations follow configured resource and oversubscription policies.
         self.authority_reconciling
-            .store(allocation_fenced, std::sync::atomic::Ordering::Release);
+            .store(false, std::sync::atomic::Ordering::Release);
         // Phase-one trust is complete independently of result publication.
         // The complete route directory retains unavailable owned identities;
         // each Controller opens its own route and lifecycle after phase two.
@@ -558,18 +555,11 @@ impl Adxlet {
             .buffer_unordered(4)
             .collect::<Vec<_>>()
             .await;
-        allocation_fenced = false;
         for (runtime, result) in orphans {
-            allocation_fenced |= catalog
-                .get(&runtime.environment_id)
-                .is_some_and(|r| r.assignment.generation < runtime.generation);
             if let Err(error) = result {
-                allocation_fenced |= !self.execution_reserved(&runtime.runtime_id);
                 deferred(&mut failure, &runtime.environment_id, error);
             }
         }
-        self.authority_reconciling
-            .store(allocation_fenced, std::sync::atomic::Ordering::Release);
         failure.map_or(Ok(()), Err)
     }
 }

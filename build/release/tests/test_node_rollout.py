@@ -869,8 +869,7 @@ class AdxletRolloutTests(unittest.TestCase):
 
                 def prior_state(args, prior_failure=prior_failure, **kwargs):
                     result = original(args, **kwargs)
-                    if (prior_failure and args[0] == "exec"
-                            and "query" in args and "--task-id" not in args):
+                    if prior_failure and args[-1] == "query":
                         result.update(status="failed", begin_exit_started=False,
                                       task_id="prior-task", attempt="prior-attempt",
                                       candidate_alive=False, rollback_alive=False)
@@ -1558,7 +1557,7 @@ class RolloutTests(unittest.TestCase):
         sent = []
 
         def fake_http(origin, method, path, body=None, *, use_proxy=True):
-            self.assertEqual(use_proxy, False)
+            self.assertFalse(use_proxy)
             sent.append((origin, method, path, body))
             return {"status": "Success"}
 

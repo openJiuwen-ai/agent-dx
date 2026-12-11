@@ -103,6 +103,7 @@ pub struct Jiuwenbox {
     conch: Option<Client>,
     state: State,
     authority_loaded: Arc<AtomicBool>,
+    orphan_cursor: Arc<Mutex<Option<String>>>,
     host: Arc<dyn HostOperations>,
     gates: ExecutionGates,
     bootstrap_root: Arc<tokio::sync::OnceCell<PathBuf>>,
@@ -300,6 +301,7 @@ impl Jiuwenbox {
             conch,
             state: State::default(),
             authority_loaded: Arc::default(),
+            orphan_cursor: Arc::default(),
             host,
             gates: Arc::default(),
             bootstrap_root: Arc::default(),
@@ -955,6 +957,73 @@ impl Jiuwenbox {
             }
         }
     }
+    async fn observe_inventory(&self, recovering: bool) -> Result<Vec<RuntimeObservation>> {
+        let current = self.client.epoch().await?;
+        let seen = self.backend_inventory().await?;
+        let records = self.state.all().await?;
+        let owned: BTreeSet<_> = records
+            .values()
+            .filter(|record| !record.environment_id.is_empty())
+            .map(|record| record.sandbox_id.as_str())
+            .collect();
+        let unknown = seen.keys().any(|id| !owned.contains(id.as_str()));
+        if !recovering && (!self.state.pending_native_cleanup().await.is_empty() || unknown) {
+            return Err(unavailable(
+                "unidentified native execution requires authoritative reconciliation",
+            ));
+        }
+        if recovering {
+            let indexed: BTreeSet<_> = records
+                .values()
+                .map(|record| record.sandbox_id.as_str())
+                .collect();
+            // Complete native reads are required above. Preserve every unknown
+            // physical ID separately instead of fabricating an Environment identity.
+            // The next live inventory keeps requesting bounded native cleanup.
+            for (id, backend) in &seen {
+                if !indexed.contains(id.as_str()) {
+                    self.state
+                        .begin_native_cleanup(id.clone(), backend.clone())
+                        .await;
+                }
+            }
+        }
+        // Inventory describes backend executions. Execd identity/readiness is
+        // observed in each controller's queue, never serially across the node.
+        let running_conch = if records
+            .values()
+            .any(|r| r.phase == Phase::Ready && r.epoch == current && r.backend == "conch")
+        {
+            self.running_conch().await?
+        } else {
+            BTreeSet::new()
+        };
+        if self.client.epoch().await? != current {
+            return Err(unavailable("backend epoch changed during inventory"));
+        }
+        let mut observations = vec![];
+        for r in records
+            .values()
+            .filter(|r| !r.environment_id.is_empty())
+            .filter(|r| r.phase != Phase::Deleted || seen.contains_key(&r.sandbox_id))
+        {
+            let ready = r.phase == Phase::Ready && r.epoch == current;
+            observations.push(RuntimeObservation {
+                environment_id: r.environment_id.clone(),
+                runtime_id: r.runtime_id.clone(),
+                tenant_id: r.tenant_id.clone(),
+                generation: r.generation,
+                running: if !ready {
+                    false
+                } else if r.backend == "conch" {
+                    running_conch.contains(&r.sandbox_id)
+                } else {
+                    !self.host.supervisor_absent(&r.sandbox_id).await?
+                },
+            });
+        }
+        Ok(observations)
+    }
 }
 
 fn managed_id(id: &str) -> bool {
@@ -1024,6 +1093,20 @@ impl RuntimeDriver for Jiuwenbox {
         let lock = tokio::time::timeout_at(deadline, gate.lock_owned())
             .await
             .map_err(|_| Error::DeadlineExceeded("waiting for prior Jiuwenbox operation".into()))?;
+        // Publish Creating under the same physical-ID gate used by native GC.
+        // The state entry protects the entire asynchronous start after this gate is released.
+        let backend_gate = self.gate(&format!("native-backend:{}", sandbox_id(id)));
+        let backend_lock = tokio::time::timeout_at(deadline, backend_gate.lock_owned())
+            .await
+            .map_err(|_| Error::DeadlineExceeded("waiting for native backend cleanup".into()))?;
+        if self
+            .state
+            .pending_native_cleanup()
+            .await
+            .contains_key(&sandbox_id(id))
+        {
+            return Err(unavailable("native backend cleanup pending"));
+        }
         let fingerprint = fingerprint(spec)?;
         if let Some(r) = self.state.get(id).await? {
             if r.fingerprint != fingerprint || r.generation != generation {
@@ -1049,6 +1132,7 @@ impl RuntimeDriver for Jiuwenbox {
                 ip: None,
             })
             .await?;
+        drop(backend_lock);
         let driver = self.clone();
         let owned_spec = spec.clone();
         let owned_id = id.to_owned();
@@ -1110,6 +1194,11 @@ impl RuntimeDriver for Jiuwenbox {
     ) -> Result<Vec<RuntimeObservation>> {
         // The catalog is supplied only after the node has validated authority and
         // drained accepted controller operations. Never infer it from local files.
+        if !self.state.pending_native_cleanup().await.is_empty() {
+            if let Err(error) = self.reconcile_unowned_executions(catalog, usize::MAX).await {
+                adx_observability::warn!(%error, "native recovery cleanup pending");
+            }
+        }
         let seen = self.backend_inventory().await?;
         let epoch = self.client.epoch().await?;
         for r in catalog
@@ -1123,6 +1212,14 @@ impl RuntimeDriver for Jiuwenbox {
                 continue;
             }
             let backend_id = sandbox_id(&r.runtime.id);
+            if self
+                .state
+                .pending_native_cleanup()
+                .await
+                .contains_key(&backend_id)
+            {
+                continue;
+            }
             let registered = self
                 .client
                 .request(
@@ -1179,89 +1276,119 @@ impl RuntimeDriver for Jiuwenbox {
                 .await
                 .map_err(unavailable)??;
         }
-        self.reconcile_unowned_executions().await?;
-        self.inventory().await
+        if let Err(error) = self.reconcile_unowned_executions(catalog, usize::MAX).await {
+            adx_observability::warn!(%error, "native recovery cleanup pending");
+        }
+        self.observe_inventory(true).await
     }
 
-    async fn reconcile_unowned_executions(&self) -> Result<()> {
-        let seen = self.backend_inventory().await?;
-        let records = self.state.all().await?;
-        for (id, backend) in seen {
-            let record = records.values().find(|r| r.sandbox_id == id);
-            if record.is_some_and(|r| !r.environment_id.is_empty()) {
-                continue;
+    async fn reconcile_unowned_executions(
+        &self,
+        catalog: &[EnvironmentRecord],
+        budget: usize,
+    ) -> Result<()> {
+        if budget == 0 {
+            return Ok(());
+        }
+        let mut head = self.backend_inventory().await?;
+        let pending = self.state.pending_native_cleanup().await;
+        // A timed-out delete can finish after the inventory read. Keep its ID
+        // eligible until absence has been confirmed, even if it is no longer listed.
+        for (id, backend) in &pending {
+            head.entry(id.clone()).or_insert_with(|| backend.clone());
+        }
+        let deadline = Instant::now() + self.launch.rpc_timeout;
+        if !self.authority_loaded.load(Ordering::Acquire) {
+            return Err(unavailable(
+                "authoritative catalog required before orphan collection",
+            ));
+        }
+        let mut expected = BTreeSet::new();
+        for (index, record) in catalog.iter().enumerate() {
+            if matches!(record.spec.runtime_class.as_str(), "supervisor" | "conch")
+                && crate::controller::protects_execution(record, &record.runtime.id)
+            {
+                expected.insert(sandbox_id(&record.runtime.id));
             }
-            if !self.authority_loaded.load(Ordering::Acquire) {
-                return Err(unavailable(
-                    "authoritative catalog required before orphan collection",
-                ));
-            }
-            if let Some(record) = record {
-                // A delete-before-create fence has no Environment controller.
-                self.remove(&record.runtime_id).await?;
-            } else {
-                // Unidentified native resources cannot enter a controller queue.
-                // Serialize their recovery and retain it if the caller times out.
-                let lock = self.gate(&format!("native-orphan:{id}")).lock_owned().await;
-                let driver = self.clone();
-                tokio::spawn(async move {
-                    let _lock = lock;
-                    driver.cleanup_backend(&id, &backend).await
-                })
-                .await
-                .map_err(unavailable)??;
+            if index % 128 == 127 {
+                tokio::task::yield_now().await;
             }
         }
-        Ok(())
+        let cursor = self
+            .orphan_cursor
+            .lock()
+            .map_err(|_| unavailable("native orphan cursor unavailable"))?
+            .clone();
+        let tail = if let Some(cursor) = cursor {
+            let mut tail = head.split_off(&cursor);
+            if let Some((id, backend)) = tail.remove_entry(&cursor) {
+                head.insert(id, backend);
+            }
+            tail
+        } else {
+            std::mem::take(&mut head)
+        };
+        let mut attempted = 0;
+        let mut failure = None;
+        for (index, (id, backend)) in tail.into_iter().chain(head).enumerate() {
+            if index % 128 == 127 {
+                tokio::task::yield_now().await;
+            }
+            if expected.contains(&id) && !pending.contains_key(&id) {
+                continue;
+            }
+            let owner = self.state.sandbox_owner(&id).await?;
+            if owner.as_ref().is_some_and(|r| !r.environment_id.is_empty()) {
+                continue;
+            }
+            if attempted == budget || (attempted > 0 && Instant::now() >= deadline) {
+                break;
+            }
+            attempted += 1;
+            *self
+                .orphan_cursor
+                .lock()
+                .map_err(|_| unavailable("native orphan cursor unavailable"))? = Some(id.clone());
+            let gate = self.gate(&format!("native-backend:{id}"));
+            let Ok(lock) = gate.try_lock_owned() else {
+                continue;
+            };
+            // A create may have installed ownership after inventory was captured.
+            // Empty delete-before-create records still need physical cleanup and
+            // pending-ID confirmation through this same backend gate.
+            let owner = self.state.sandbox_owner(&id).await?;
+            if owner.as_ref().is_some_and(|r| !r.environment_id.is_empty()) {
+                continue;
+            }
+            self.state
+                .begin_native_cleanup(id.clone(), backend.clone())
+                .await;
+            let driver = self.clone();
+            let cleanup_id = id.clone();
+            let result = tokio::spawn(async move {
+                let _lock = lock;
+                driver.cleanup_backend(&cleanup_id, &backend).await?;
+                if let Some(record) = owner {
+                    driver
+                        .state
+                        .update(&record.runtime_id, |r| r.phase = Phase::Deleted)
+                        .await?;
+                }
+                driver.state.complete_native_cleanup(&cleanup_id).await;
+                Ok(())
+            })
+            .await
+            .map_err(unavailable)?;
+            if let Err(error) = result {
+                adx_observability::warn!(sandbox_id=%id, %error, "native orphan cleanup pending");
+                failure = Some(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
     }
 
     async fn inventory(&self) -> Result<Vec<RuntimeObservation>> {
-        let current = self.client.epoch().await?;
-        let seen = self.backend_inventory().await?;
-        let records = self.state.all().await?;
-        if seen.keys().any(|id| {
-            !records
-                .values()
-                .any(|r| r.sandbox_id == *id && !r.environment_id.is_empty())
-        }) {
-            return Err(unavailable(
-                "unidentified native execution requires authoritative reconciliation",
-            ));
-        }
-        // Inventory describes backend executions. Execd identity/readiness is
-        // observed in each controller's queue, never serially across the node.
-        let running_conch = if records
-            .values()
-            .any(|r| r.phase == Phase::Ready && r.epoch == current && r.backend == "conch")
-        {
-            self.running_conch().await?
-        } else {
-            BTreeSet::new()
-        };
-        if self.client.epoch().await? != current {
-            return Err(unavailable("backend epoch changed during inventory"));
-        }
-        let mut observations = vec![];
-        for r in records
-            .values()
-            .filter(|r| r.phase != Phase::Deleted || seen.contains_key(&r.sandbox_id))
-        {
-            let ready = r.phase == Phase::Ready && r.epoch == current;
-            observations.push(RuntimeObservation {
-                environment_id: r.environment_id.clone(),
-                runtime_id: r.runtime_id.clone(),
-                tenant_id: r.tenant_id.clone(),
-                generation: r.generation,
-                running: if !ready {
-                    false
-                } else if r.backend == "conch" {
-                    running_conch.contains(&r.sandbox_id)
-                } else {
-                    !self.host.supervisor_absent(&r.sandbox_id).await?
-                },
-            });
-        }
-        Ok(observations)
+        self.observe_inventory(false).await
     }
     async fn remove(&self, id: &str) -> Result<()> {
         let gate = self.gate(id);

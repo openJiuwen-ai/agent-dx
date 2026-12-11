@@ -74,6 +74,10 @@ struct Config {
     #[serde(default)]
     degradation_journal: Option<PathBuf>,
     report_interval_seconds: u64,
+    #[serde(default = "reconciliation_full_interval")]
+    reconciliation_full_interval_seconds: u64,
+    #[serde(default = "reconciliation_batch_size")]
+    reconciliation_batch_size: usize,
     #[serde(default = "sandboxd_health_failure_threshold")]
     sandboxd_health_failure_threshold: u32,
     #[serde(default = "sandboxd_health_failure_seconds")]
@@ -101,6 +105,13 @@ struct Config {
     #[serde(default)]
     platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
 }
+fn reconciliation_full_interval() -> u64 {
+    60
+}
+fn reconciliation_batch_size() -> usize {
+    128
+}
+
 fn default_max_concurrent_checkpoints() -> usize {
     adxlet::DEFAULT_MAX_CONCURRENT_CHECKPOINTS
 }
@@ -460,6 +471,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         session_id.clone(),
     )?
     .with_operation_timeout(timeout)?
+    .with_reconciliation_policy(
+        Duration::from_secs(config.reconciliation_full_interval_seconds),
+        config.reconciliation_batch_size,
+    )?
     .with_max_concurrent_checkpoints(config.max_concurrent_checkpoints)?
     .with_health_check(config.execd_health_failure_threshold)?;
     let checkpoint_storage = match (config.checkpoint_dir, config.checkpoint_storage) {
@@ -703,9 +718,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     _ => (),
                 }
             }
-            // Startup and every reporting period use the same complete authority
-            // cycle for every configured runtime. The cycle publishes readiness
-            // immediately after success, before waiting for the next report tick.
+            // Every poll receives complete authority. Unchanged versions reuse
+            // converted records; local events and budgeted audits select work.
             match adxlet::node_reconciliation::reconcile_node(
                 &mut coordinator,
                 &reporting,

@@ -15,7 +15,7 @@ impl Redis {
 
     pub async fn new() -> Self {
         let binary = std::env::var_os("ADX_TEST_REDIS_SERVER")
-            .expect("set ADX_TEST_REDIS_SERVER to an actual redis-server executable")
+            .unwrap_or_else(|| "redis-server".into())
             .into();
         // Keep Unix socket paths under the macOS/Linux sockaddr_un limit.
         let dir = tempfile::Builder::new()

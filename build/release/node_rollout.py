@@ -419,8 +419,10 @@ def validate_rollout(plan, names):
         if not isinstance(value, str) or not value.strip():
             raise RolloutError(f"invalid frozen {field}")
     check_coordinator_origin(plan["coordinator"])
-    if (not batch_partition_matches(names, plan["batches"]) or not canonical_ordinals(names)
-            or set(plan["journal"]["nodes"]) != set(names) or not valid_confirmation_policy(plan)):
+    invalid_batches = (not batch_partition_matches(names, plan["batches"])
+                       or not canonical_ordinals(names))
+    if (invalid_batches or set(plan["journal"]["nodes"]) != set(names)
+            or not valid_confirmation_policy(plan)):
         raise RolloutError("invalid batch partition or confirmation policy")
     validate_plan_hash(plan)
 
@@ -480,7 +482,9 @@ def action(plan, path, key, name, action_name, *, check=True, **extra):
         check_template(plan)
     route = (f"{PREFIX}/tasks" if action_name == "begin" else
              f"{PREFIX}/tasks/{quote(plan['task_id'], safe='')}/{action_name}")
-    result = http(plan["coordinator"], "POST", route, pending["body"])
+    timeout = (1260 + (plan.get("disconnect_streams_after_seconds") or 0)
+               if action_name == "migrate" else 660)
+    result = http(plan["coordinator"], "POST", route, pending["body"], timeout=timeout)
     pending.update(done=True, result=result)
     save(path, plan)
     return result
@@ -919,7 +923,8 @@ def abort(plan, path):
             # Replay only the original migration, bypassing the forward template guard.
             body = dict(pending["body"], rollback=True)
             while True:
-                http(plan["coordinator"], "POST", f"{route}/migrate", body)
+                http(plan["coordinator"], "POST", f"{route}/migrate", body,
+                     timeout=1260 + (plan.get("disconnect_streams_after_seconds") or 0))
                 observed = http(plan["coordinator"], "GET", route)
                 if observed["operations"][operation]["phase"] in settled:
                     break

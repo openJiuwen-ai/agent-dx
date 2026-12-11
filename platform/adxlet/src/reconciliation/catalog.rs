@@ -1,8 +1,8 @@
 //! Validate the complete catalog before any cleanup, including its global references.
 use super::*;
 
-pub(super) struct Catalog {
-    pub records: BTreeMap<String, EnvironmentRecord>,
+pub(crate) struct Catalog {
+    pub records: Arc<BTreeMap<String, EnvironmentRecord>>,
     pub retained: Arc<controller::CheckpointReferences>,
     pub references: Option<Arc<controller::CheckpointReferences>>,
 }
@@ -30,10 +30,7 @@ impl Catalog {
         let mut retained = retained_artifacts.unwrap_or_default();
         for snapshot in snapshots {
             snapshot.validate()?;
-            if snapshot.source_node_id != node_id
-                || snapshot.state == SnapshotState::Deleted
-                || !snapshot_ids.insert(snapshot.id)
-            {
+            if snapshot.state == SnapshotState::Deleted || !snapshot_ids.insert(snapshot.id) {
                 return Err(Error::Conflict);
             }
             retained.insert(
@@ -84,7 +81,7 @@ impl Catalog {
         let retained = Arc::new(retained);
         let references = complete_references.then(|| retained.clone());
         Ok(Self {
-            records: catalog,
+            records: Arc::new(catalog),
             retained,
             references,
         })

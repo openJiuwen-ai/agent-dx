@@ -181,3 +181,10 @@ Prepare the recovery pool before updating Coordinator:
 API Server examples enable private `metrics_listen` at `127.0.0.1:19093` for creation telemetry. Coordinator/adxlet expose optional per-Environment inventory/resource samples at `/metrics/environments`; use the separate short-retention collector described in [observability capacity](../../../docs/testing/observability-capacity.md).
 
 可信内网的单租户配置使用 [deployment-no-tls.yaml](deployment-no-tls.yaml)，选择 `internal_security: network`、显式 HTTP 入口及 `unauthenticated_tenant: default`，无需证书或 API Key。详见[无 TLS 部署指南](../../../docs/deployment/no-tls.md)。
+
+Node authority polling keeps `report_interval_seconds`; optional adxlet settings
+`reconciliation_full_interval_seconds` (60) and `reconciliation_batch_size` (128)
+control fallback inventory/audit cadence and per-round object work. Runtime exits
+and control observations continue to drive each controller directly. See the
+[node lifecycle contract](../../../docs/testing/node-lifecycle.md) for queue
+bounds and detection latency.

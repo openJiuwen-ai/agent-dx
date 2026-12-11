@@ -21,17 +21,21 @@ current workload, obtain strict empty evidence, replace that Pod with UID/RV
 preconditions, verify its registered session and recovery capabilities, then
 restore admission. Runtime and checkpoint compatibility use the same scheduling
 and restore checks as ordinary Resume/Recover.
-Upgrade Pause waits for Relay streams and Execd business requests to become
-naturally idle while existing Environments continue accepting requests. Relay
-then closes admission only if the observed activity version still matches; Execd
-preparation independently rechecks and fences its runtime activity version.
-Reusable HTTP CONNECTs conservatively remain busy until they close. Pool expiry
-can expose idle gaps, but continuous traffic can still prevent migration.
-Idle waiting, runtime preparation and checkpoint share the Pause budget. A
-long-lived stream or an idle-barrier race stops the migration rather than being
-forcibly cut. Before checkpoint starts, failures retain the source execution and reopen
-local admission; unresolved task fencing still requires same-operation continuation
-or the normal abort protocol. They do not authorize Pod deletion.
+Upgrade Pause first waits for Relay streams and Execd business requests to become
+naturally idle, bounded by the default 300-second Pause budget. When the task
+sets `disconnect_streams_after_seconds` (0-3600), the source closes remaining
+existing streams before checkpoint and adds that grace to the Pause budget.
+The migration RPC timeout is 600 seconds plus grace, keeping 300 seconds of
+margin over the Pause budget. The release script budgets 1260 seconds plus grace
+per migration request; the management connection cap is 4860 seconds. Ordinary
+script HTTP timeouts stay 660 seconds. When idle is observed, Relay closes
+admission only if the activity version still matches; Execd preparation independently rechecks and fences its runtime
+activity version. Reusable HTTP CONNECTs conservatively remain busy until they
+close, so without a grace period a long-lived stream stops the migration instead
+of being forcibly cut. This protocol does not promise transparent stream
+continuity. Before checkpoint starts, failures retain the source execution and
+reopen local admission; unresolved task fencing still requires same-operation
+continuation or the normal abort protocol. They do not authorize Pod deletion.
 
 Requests blocked by a planned migration wait without creating competing wake
 intent or holding the Coordinator state mutex. The original request deadline

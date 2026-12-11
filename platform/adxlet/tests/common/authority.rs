@@ -23,6 +23,7 @@ pub struct Authority {
     pub report_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
     pub report_received: Arc<tokio::sync::Notify>,
     pub records: Arc<Mutex<Vec<pb::EnvironmentRecord>>>,
+    directory_version: Arc<Mutex<(u64, u64)>>,
     pub unavailable: Arc<AtomicBool>,
     pub reject_ready: Arc<AtomicBool>,
     pub stall_report: Arc<AtomicBool>,
@@ -127,13 +128,27 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         }
         let mut pages = self.inspection_pages.lock().unwrap().clone();
         if pages.is_empty() {
+            use std::hash::{Hash, Hasher};
+            // Test authority publishes a new monotonic version only when records change.
+            let bytes = pb::NodeInspectionRecords {
+                records: self.records.lock().unwrap().clone(),
+                snapshots: vec![],
+            }
+            .encode_to_vec();
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            bytes.hash(&mut hash);
+            let fingerprint = hash.finish();
+            let mut state = self.directory_version.lock().unwrap();
+            if state.0 != fingerprint {
+                state.0 = fingerprint;
+                state.1 += 1;
+            }
+            let directory_version = state.1;
+            drop(state);
             pages.push(pb::InspectNodeResponse {
-                catalog_chunk: pb::NodeInspectionRecords {
-                    records: self.records.lock().unwrap().clone(),
-                    snapshots: vec![],
-                }
-                .encode_to_vec(),
+                catalog_chunk: bytes,
                 coordinator_epoch,
+                node_directory_version: directory_version,
                 references_version: format!("{coordinator_epoch}/1/1"),
                 references_reset: query.references_version != format!("{coordinator_epoch}/1/1"),
                 complete: true,

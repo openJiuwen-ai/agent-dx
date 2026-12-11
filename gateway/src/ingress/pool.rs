@@ -26,6 +26,10 @@ const H2_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
 const H2_CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 const H2_MAX_FRAME_SIZE: u32 = 64 * 1024;
 
+// Relay owns the guest dial timeout; bound only the final response wait so a
+// lost response cannot pin admission while Relay's 504 can still arrive.
+const CONNECT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A final response from Relay rejecting the CONNECT stream.
 #[derive(Debug, thiserror::Error)]
 #[error("node proxy rejected CONNECT: {0}")]
@@ -95,12 +99,12 @@ fn relay_unavailable(error: io::Error) -> io::Error {
 
 enum ConnectAttemptError {
     Retry(io::Error, Arc<SendRequest<Bytes>>),
-    Fatal(io::Error),
+    Fatal(io::Error, Option<Arc<SendRequest<Bytes>>>),
 }
 
 impl From<io::Error> for ConnectAttemptError {
     fn from(error: io::Error) -> Self {
-        Self::Fatal(error)
+        Self::Fatal(error, None)
     }
 }
 
@@ -210,15 +214,20 @@ impl H2ConnectionPool {
         let deadline = Instant::now() + self.config.connect_timeout;
         let mut remaining = self.config.max_connections_per_node;
         loop {
-            let (error, sender) = match self
+            let (error, sender, retry) = match self
                 .connect_once(node, target, passive, tunnel_id, deadline)
                 .await
             {
                 Ok(stream) => return Ok(stream),
-                Err(ConnectAttemptError::Fatal(error)) => return Err(error),
-                Err(ConnectAttemptError::Retry(error, sender)) => (error, sender),
+                Err(ConnectAttemptError::Fatal(error, sender)) => (error, sender, false),
+                Err(ConnectAttemptError::Retry(error, sender)) => (error, Some(sender), true),
             };
-            self.invalidate_sender(node, &sender).await;
+            if let Some(sender) = sender {
+                self.invalidate_sender(node, &sender).await;
+            }
+            if !retry {
+                return Err(error);
+            }
             if remaining == 0 {
                 return Err(relay_unavailable(error));
             }
@@ -260,8 +269,8 @@ impl H2ConnectionPool {
         }
         let mut request = request.body(()).map_err(io_error)?;
         adx_observability::trace::inject_headers(request.headers_mut());
-        // Only transport establishment shares the retry deadline. Relay owns
-        // the guest dial timeout and must be allowed to return its final status.
+        // Only transport establishment shares the retry deadline. The CONNECT
+        // response has its own fixed limit so Relay's guest dial can return 504.
         let (entry, pool, response, send) = timeout_at(deadline, async {
             let (entry, pool) = self.sender_for(node).await.map_err(|error| {
                 if transient_transport_error(&error) {
@@ -296,20 +305,30 @@ impl H2ConnectionPool {
         let transport_health = H2TransportHealth {
             sender: Arc::downgrade(&entry),
         };
-        let response = response
-            .await
-            .map_err(|error| h2_attempt_error(error, &entry))?;
+        let response = match timeout(CONNECT_RESPONSE_TIMEOUT, response).await {
+            Ok(response) => response.map_err(|error| h2_attempt_error(error, &entry))?,
+            Err(_) => {
+                return Err(ConnectAttemptError::Fatal(
+                    relay_unavailable(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Relay CONNECT response timed out",
+                    )),
+                    Some(entry),
+                ));
+            }
+        };
         if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-            if response
+            let sender = response
                 .headers()
                 .get("x-adx-relay-draining")
                 .is_some_and(|value| value == "1")
-            {
-                self.invalidate_sender(node, &entry).await;
-            }
-            return Err(ConnectAttemptError::Fatal(relay_unavailable(
-                io::Error::other("Relay rejected CONNECT: 503 Service Unavailable"),
-            )));
+                .then_some(entry);
+            return Err(ConnectAttemptError::Fatal(
+                relay_unavailable(io::Error::other(
+                    "Relay rejected CONNECT: 503 Service Unavailable",
+                )),
+                sender,
+            ));
         }
         if response.status() != StatusCode::OK {
             return Err(io::Error::new(
@@ -480,21 +499,28 @@ impl H2ConnectionPool {
 }
 
 fn ready_sender(state: &mut NodePoolState) -> Option<Arc<SendRequest<Bytes>>> {
-    let sender_count = state.senders.len();
+    // remaining counts unexamined original entries and removal shrinks the
+    // vector too, so remaining <= len; non-empty remaining keeps the modulo safe.
+    let mut remaining = state.senders.len();
     let mut context = Context::from_waker(futures_util::task::noop_waker_ref());
-    for offset in 0..sender_count {
-        let index = (state.next + offset) % sender_count;
+    while remaining > 0 {
+        let index = state.next % state.senders.len();
         match state.senders[index]
             .as_ref()
             .clone()
             .poll_ready(&mut context)
         {
             Poll::Ready(Ok(())) => {
-                state.next = index.wrapping_add(1);
+                state.next = index + 1;
                 return Some(state.senders[index].clone());
             }
-            Poll::Ready(Err(_)) | Poll::Pending => {}
+            Poll::Ready(Err(_)) => {
+                state.senders.remove(index);
+                state.next = index;
+            }
+            Poll::Pending => state.next = index + 1,
         }
+        remaining -= 1;
     }
     None
 }
@@ -556,10 +582,14 @@ fn transient_transport_error(error: &io::Error) -> bool {
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::TimedOut
-    ) || error
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<h2::Error>())
-        .is_some_and(|error| error.is_io() || error.is_go_away())
+    ) || error.get_ref().is_some_and(|source| {
+        source
+            .downcast_ref::<io::Error>()
+            .is_some_and(transient_transport_error)
+            || source
+                .downcast_ref::<h2::Error>()
+                .is_some_and(|error| error.is_io() || error.is_go_away())
+    })
 }
 
 fn h2_attempt_error(error: h2::Error, sender: &Arc<SendRequest<Bytes>>) -> ConnectAttemptError {
@@ -573,7 +603,7 @@ fn h2_attempt_error(error: h2::Error, sender: &Arc<SendRequest<Bytes>>) -> Conne
     if retry {
         ConnectAttemptError::Retry(error, sender.clone())
     } else {
-        ConnectAttemptError::Fatal(error)
+        ConnectAttemptError::Fatal(error, Some(sender.clone()))
     }
 }
 

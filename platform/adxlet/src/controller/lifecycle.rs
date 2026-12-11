@@ -43,7 +43,9 @@ impl Controller {
         demand: u64,
         origin: super::PauseOrigin,
     ) -> Result<()> {
-        let admission = self.checkpoint_admission(request.timeout_seconds).await?;
+        let admission = self
+            .checkpoint_admission(request.timeout_seconds, 0)
+            .await?;
         if !self
             .services
             .routes
@@ -373,7 +375,13 @@ impl Controller {
         request.retention.validate()?;
         let (deadline, permit) = match admission {
             Some(admission) => admission,
-            None => self.checkpoint_admission(request.timeout_seconds).await?,
+            None => {
+                self.checkpoint_admission(
+                    request.timeout_seconds,
+                    request.disconnect_streams_after_seconds.unwrap_or(0),
+                )
+                .await?
+            }
         };
         let mut suspended = false;
         let idle_revision = if planned {
@@ -479,13 +487,15 @@ impl Controller {
     async fn checkpoint_admission(
         &self,
         timeout_seconds: u64,
+        grace_seconds: u64,
     ) -> Result<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)> {
         if !(1..=3600).contains(&timeout_seconds) {
             return Err(Error::Invalid(
                 "positive checkpoint TTL and timeout (at most 3600 seconds) required".into(),
             ));
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(timeout_seconds + grace_seconds);
         let permit = tokio::time::timeout_at(
             deadline,
             self.services.checkpoint_slots.clone().acquire_owned(),

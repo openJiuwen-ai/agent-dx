@@ -12,6 +12,7 @@ pub struct PauseRequest {
     pub operation_id: String,
     pub expected_revision: u64,
     pub retention: adx_core::lifecycle::RetentionPolicy,
+    /// Base Pause budget; an explicit upgrade disconnect grace is added separately.
     pub timeout_seconds: u64,
     /// Single-shot storage override. `None` keeps the Spec's pause policy
     /// storage; only `Shared` may override, because an automatic pause must

@@ -317,7 +317,8 @@ pub async fn serve(listener: TcpListener, coordinator: CoordinatorRpc) -> std::i
             });
             let connection = hyper::server::conn::http1::Builder::new()
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
-            let _ = tokio::time::timeout(Duration::from_secs(900), connection).await;
+            // 3600s maximum migration grace plus 1260s pause/recovery overhead.
+            let _ = tokio::time::timeout(Duration::from_secs(4860), connection).await;
         });
     }
 }

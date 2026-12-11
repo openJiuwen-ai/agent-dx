@@ -94,12 +94,16 @@ socket without retaining a connection driver. This adds one round trip when
 creating a physical connection; reused connections do not repeat the check.
 
 Before CONNECT admission, failed transports (including refused or cancelled H2
-streams) are evicted individually. Reconnection attempts are bounded by the
-per-node pool maximum and share one transport-establishment deadline. Waiting
-for Relay's final CONNECT response uses the caller's deadline, allowing Relay's
-guest dial timeout to return its 504 result. Final Relay statuses are not retried;
-a draining response evicts its sender. TLS handshake errors remain transport
-errors and do not trigger Environment wake. Forwarded requests are never replayed.
+streams and fatal H2 errors) are evicted individually, and dead pooled senders
+encountered during selection are removed. Reconnection attempts are bounded by the
+per-node pool maximum and share one transport-establishment deadline. Waiting for
+Relay's final CONNECT response has an independent 10-second limit, so Relay's
+default 3-second guest dial timeout can still return its 504 result; a response
+timeout evicts that connection and reports RelayUnavailable (HTTP 503), distinct
+from the Relay 504. Final Relay statuses are not retried; a draining response
+evicts its sender. Transient TLS transport failures stay transient transport
+errors, while certificate or protocol invalid-data failures remain non-transient
+and never surface as Environment wake. Forwarded requests are never replayed.
 
 Ordinary Direct HTTP requests use a bounded keep-alive pool keyed by the full
 endpoint identity `(node, instance, workload, environment IP, port)`.

@@ -203,6 +203,16 @@ impl BindingService {
         if request.new_controller_session_id.trim().is_empty() {
             return Err(Status::invalid_argument("new controller session required"));
         }
+        if !s.ready || !self.proxy.ready() {
+            return Err(Status::failed_precondition(
+                "Relay is not ready for binding takeover",
+            ));
+        }
+        if request.proxy_session_id != self.session {
+            return Err(Status::failed_precondition(
+                "live binding authority changed",
+            ));
+        }
         let epoch = request
             .expected_sync_epoch
             .checked_add(1)
@@ -227,16 +237,10 @@ impl BindingService {
         {
             return Err(Status::invalid_argument("duplicate environment binding"));
         }
-        if !s.ready || !self.proxy.ready() {
-            return Err(Status::failed_precondition(
-                "Relay is not ready for binding takeover",
-            ));
-        }
         if s.owner == request.new_controller_session_id && s.takeover.as_ref() == Some(&request) {
             return Ok(self.state_message(&s));
         }
         if s.epoch == 0
-            || request.proxy_session_id != self.session
             || request.expected_sync_epoch != s.epoch
             || request.expected_controller_session_id != s.owner
         {

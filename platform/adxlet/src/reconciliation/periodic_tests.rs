@@ -35,6 +35,10 @@ async fn orphan_scan_does_not_retire_a_generation_waiting_for_its_controller() {
     let record = pending_record();
     for _ in 0..2 {
         let basis = ComparisonBasis {
+            captured_at: tokio::time::Instant::now(),
+            full: true,
+            audit: false,
+            native_cleanup_budget: 0,
             controllers: Default::default(),
             inventory: Ok(vec![crate::RuntimeObservation {
                 environment_id: record.spec.id.clone(),
@@ -504,4 +508,70 @@ async fn newer_orphan_generation_does_not_inherit_a_completed_delete_fence() {
     let retired = node.retired_environment("pending").unwrap();
     assert_eq!(retired.generation, 2);
     assert_eq!(retired.coordinator_delete_fence, None);
+}
+
+#[tokio::test]
+async fn executing_comparison_keeps_the_latest_notification() {
+    let hooks = Arc::new(Hooks::default());
+    let node = Adxlet::new(
+        "n".into(),
+        hooks.clone(),
+        hooks.clone(),
+        hooks.clone(),
+        hooks,
+    );
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    node.start_comparison("pending".into(), None, {
+        let entered = entered.clone();
+        let release = release.clone();
+        async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(AuthorityResult::Current)
+        }
+    });
+    entered.notified().await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    for value in 1..=1000 {
+        let ran = ran.clone();
+        node.start_comparison("pending".into(), None, async move {
+            ran.store(value, Ordering::SeqCst);
+            Ok(AuthorityResult::Current)
+        });
+    }
+    release.notify_one();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+        node.completed_comparisons();
+        if ran.load(Ordering::SeqCst) == 1000 {
+            break;
+        }
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 1000);
+}
+
+#[tokio::test]
+async fn recovery_discards_queued_old_rounds_without_holding_the_node_gate() {
+    let hooks = Arc::new(Hooks::default());
+    let node = Adxlet::new(
+        "n".into(),
+        hooks.clone(),
+        hooks.clone(),
+        hooks.clone(),
+        hooks,
+    );
+    let ran = Arc::new(AtomicUsize::new(0));
+    for i in 0..128 {
+        let ran = ran.clone();
+        node.start_comparison(format!("env-{i}"), None, async move {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(AuthorityResult::Current)
+        });
+    }
+    crate::node_reconciliation::pause_lifecycle_reporting(&node).await;
+    tokio::task::yield_now().await;
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert!(node.authority_tasks.lock().unwrap().is_empty());
+    assert!(node.live_reconciliation.lock().await.received.is_none());
 }

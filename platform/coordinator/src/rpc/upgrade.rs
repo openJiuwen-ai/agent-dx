@@ -315,6 +315,7 @@ impl CoordinatorRpc {
     async fn upgrade_node_client(
         &self,
         node: &StoredNode,
+        timeout_seconds: u64,
     ) -> Result<pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>> {
         let channel = self
             .0
@@ -322,7 +323,7 @@ impl CoordinatorRpc {
             .endpoint(&node.address)
             .map_err(|_| Error::Conflict)?
             .connect_timeout(self.0.timeout)
-            .timeout(Duration::from_secs(600))
+            .timeout(Duration::from_secs(timeout_seconds))
             .connect()
             .await
             .map_err(|_| {
@@ -337,11 +338,12 @@ impl CoordinatorRpc {
         &self,
         node: &StoredNode,
         environment: &str,
+        timeout_seconds: u64,
     ) -> Result<(
         pb::node_service_client::NodeServiceClient<adx_transport::rpc::RpcChannel>,
         pb::NodeUpgradeInspection,
     )> {
-        let mut client = self.upgrade_node_client(node).await?;
+        let mut client = self.upgrade_node_client(node, timeout_seconds).await?;
         let session = &node.session.as_ref().ok_or(Error::Conflict)?.id;
         let view = client
             .inspect_node_upgrade(pb::NodeUpgradeInspectRequest {
@@ -372,7 +374,7 @@ impl CoordinatorRpc {
             .get(&operation.target_node_id)
             .ok_or(Error::Conflict)?;
         tokio::time::timeout(self.0.timeout, async {
-            let mut client = match self.upgrade_node_client(target).await {
+            let mut client = match self.upgrade_node_client(target, 600).await {
                 Ok(client) => client,
                 Err(Error::Unavailable(_)) => return Ok(false),
                 Err(error) => return Err(error),
@@ -414,7 +416,7 @@ impl CoordinatorRpc {
         node: &StoredNode,
         environment: &str,
     ) -> Result<pb::NodeUpgradeInspection> {
-        Ok(self.checked_node(node, environment).await?.1)
+        Ok(self.checked_node(node, environment, 600).await?.1)
     }
 
     async fn upgrade_node(&self, id: &str) -> Result<StoredNode> {
@@ -459,7 +461,7 @@ impl CoordinatorRpc {
     ) -> Result<pb::NodeUpgradeInspection> {
         let saved = self.upgrade_node(id).await?;
         // Compatibility must be confirmed before persisting any control intent.
-        let (mut client, _) = self.checked_node(&saved, "").await?;
+        let (mut client, _) = self.checked_node(&saved, "", 600).await?;
         let current = saved.session.as_ref().ok_or(Error::Conflict)?;
         let session = current.id.clone();
         let entry = task.nodes.get_mut(id).ok_or(Error::Conflict)?;
@@ -983,7 +985,7 @@ impl CoordinatorRpc {
     async fn rebind_node_session(&self, task: &mut UpgradeTask, request: &Action) -> Result<()> {
         let id = &request.node_id;
         let current = self.upgrade_node(id).await?;
-        let (mut client, view) = self.checked_node(&current, "").await?;
+        let (mut client, view) = self.checked_node(&current, "", 600).await?;
         let needs_control = session_rebind_needed(task, request, &current, &view)?;
         let binding = task.nodes.get(id).ok_or(Error::Conflict)?;
         let phase = if binding.v1 && binding.phase == "pending" {
@@ -1468,7 +1470,7 @@ impl CoordinatorRpc {
             {
                 continue;
             }
-            let (mut client, view) = self.checked_node(&node, &op.environment_id).await?;
+            let (mut client, view) = self.checked_node(&node, &op.environment_id, 600).await?;
             if view.unknown
                 || view.task_id != task.task_id
                 || view.epoch != task.epoch
@@ -2330,7 +2332,7 @@ impl CoordinatorRpc {
     ) -> Result<()> {
         let binding = task.nodes.get(&source.node.id).ok_or(Error::Conflict)?;
         let expected = stored.result.as_ref().ok_or(Error::Conflict)?;
-        let (mut client, mut view) = self.checked_node(source, &stored.spec.id).await?;
+        let (mut client, mut view) = self.checked_node(source, &stored.spec.id, 600).await?;
         let reconciled = |view: &pb::NodeUpgradeInspection| -> Result<bool> {
             if view.unknown
                 || view.task_id != task.task_id
@@ -2359,7 +2361,7 @@ impl CoordinatorRpc {
         let deadline = tokio::time::Instant::now() + self.0.timeout.min(Duration::from_secs(3));
         wake_reconciliation(&mut client, &binding.node_session_id, false, deadline).await;
         while tokio::time::Instant::now() < deadline {
-            (_, view) = self.checked_node(source, &stored.spec.id).await?;
+            (_, view) = self.checked_node(source, &stored.spec.id, 600).await?;
             if reconciled(&view)? {
                 return Ok(());
             }
@@ -2612,14 +2614,14 @@ impl CoordinatorRpc {
         if !source.routable || source.id != requested_session.unwrap_or(&binding.node_session_id) {
             return Err(Error::Conflict);
         }
-        let (mut client, mut view) = self.checked_node(&node, &op.environment_id).await?;
+        let (mut client, mut view) = self.checked_node(&node, &op.environment_id, 600).await?;
         let operation_id = format!("task:{}:{id}", task.task_id);
         if source.id != binding.node_session_id
             || (view.phase == "isolated" && task.has_rebound_source(&op.source_node_id))
         {
             self.rebind_deferral_source(task, op, &node, &stored, &view, &operation_id)
                 .await?;
-            (client, view) = self.checked_node(&node, &op.environment_id).await?;
+            (client, view) = self.checked_node(&node, &op.environment_id, 600).await?;
         }
         let rebound = task.has_rebound_source(&op.source_node_id);
         let ready = |view: &pb::NodeUpgradeInspection| {
@@ -2646,7 +2648,7 @@ impl CoordinatorRpc {
                     ));
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                (client, view) = self.checked_node(&node, &op.environment_id).await?;
+                (client, view) = self.checked_node(&node, &op.environment_id, 600).await?;
                 if ready(&view) {
                     break;
                 }
@@ -2894,7 +2896,7 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
-        let (mut client, view) = self.checked_node(&node, "").await?;
+        let (mut client, view) = self.checked_node(&node, "", 600).await?;
         if view.phase == "isolated" {
             self.apply_deferral_source_rebind(task, op, &node, &view)
                 .await?;
@@ -3204,7 +3206,8 @@ impl CoordinatorRpc {
                         .await;
                 }
                 if source.state == EnvironmentState::Running {
-                    let mut client = self.checked_node(&source_node, "").await?.0;
+                    let grace = task.disconnect_streams_after_seconds.unwrap_or(0);
+                    let mut client = self.checked_node(&source_node, "", 600 + grace).await?.0;
                     let request = pb::PauseEnvironmentRequest {
                         disconnect_streams_after_seconds: task.disconnect_streams_after_seconds,
                         assignment: Some(stored.assignment.clone().try_into()?),
@@ -3572,13 +3575,13 @@ impl CoordinatorRpc {
                 async {
                     match source {
                         Some(source) => self
-                            .checked_node(&source, &assignment.environment_id)
+                            .checked_node(&source, &assignment.environment_id, 600)
                             .await
                             .map(Some),
                         None => Ok(None),
                     }
                 },
-                self.checked_node(&target, &assignment.environment_id),
+                self.checked_node(&target, &assignment.environment_id, 600),
             )?;
             let source_ready = source.as_ref().is_none_or(|(_, view)| {
                 !view.unknown
