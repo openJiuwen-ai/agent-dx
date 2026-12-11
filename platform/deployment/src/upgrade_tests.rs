@@ -273,7 +273,7 @@ impl Fixture {
             include_str!("../tests/fixtures/upgrade_uds_proxy.py"),
         )
         .unwrap();
-        let script = "#!/usr/bin/python3\nimport os,signal,time\nsignal.signal(signal.SIGUSR1,lambda *_:exit(0))\nopen(os.environ['TEST_ROOT']+'/old.ready','w').write(str(os.getpid()))\nwhile True:time.sleep(.02)\n";
+        let script = "#!/usr/bin/env python3\nimport os,signal,time\nsignal.signal(signal.SIGUSR1,lambda *_:exit(0))\nopen(os.environ['TEST_ROOT']+'/old.ready','w').write(str(os.getpid()))\nwhile True:time.sleep(.02)\n";
         let rollback_check = "import json\nr=os.environ['TEST_ROOT']\nif os.path.exists(r+'/old.ready'):\n a=json.load(open(r+'/state/upgrade-adxlet/task.json'))\n task,attempt=a['current']\n a=a['attempts'][attempt]\n assert a['rollback_spawned'] and a['view']['rollback_spawn_count']==1\n if a['view']['candidate_pid'] is not None:\n  assert a['view']['candidate_reaped']\n  try:os.kill(a['view']['candidate_pid'],0)\n  except ProcessLookupError:pass\n  else:exit(98)\n open(r+'/rollback.spawns','a').write('spawn\\n')\n open(r+'/rollback.ready','w').write(str(os.getpid()))\n if os.environ.get('ROLLBACK_CRASH')=='1':exit(23)\n";
         let proxy = "r=os.environ['TEST_ROOT']\nexec(open(r+'/proxy.py').read())\nserve_proxy(r+'/state/node-admin.sock',r+'/node-backend.sock')\n";
         let script = script.replacen("\nopen(", &format!("\n{rollback_check}open("), 1);
@@ -292,9 +292,9 @@ impl Fixture {
             "#!/bin/sh\nexec sleep 1000\n",
         );
         let candidate = if fail_candidate {
-            "#!/usr/bin/python3\nimport os\nopen(os.environ['TEST_ROOT']+'/spawns','a').write('spawn\\n')\nexit(17)\n"
+            "#!/usr/bin/env python3\nimport os\nopen(os.environ['TEST_ROOT']+'/spawns','a').write('spawn\\n')\nexit(17)\n"
         } else {
-            "#!/usr/bin/python3\nimport os,signal,time\nsignal.signal(signal.SIGUSR1,lambda *_:exit(0))\nopen(os.environ['TEST_ROOT']+'/spawns','a').write('spawn\\n')\nopen(os.environ['TEST_ROOT']+'/candidate.ready','w').write(str(os.getpid()))\nwhile True:time.sleep(.02)\n"
+            "#!/usr/bin/env python3\nimport os,signal,time\nsignal.signal(signal.SIGUSR1,lambda *_:exit(0))\nopen(os.environ['TEST_ROOT']+'/spawns','a').write('spawn\\n')\nopen(os.environ['TEST_ROOT']+'/candidate.ready','w').write(str(os.getpid()))\nwhile True:time.sleep(.02)\n"
         };
         let ordering_check = "import json\nr=json.load(open(os.environ['TEST_ROOT']+'/state/upgrade-adxlet/task.json'))\ntask,attempt=r['current']\na=r['attempts'][attempt]\nassert a['spawned'] and a['view']['old_reaped']\ntry:os.kill(a['view']['old_pid'],0)\nexcept ProcessLookupError:pass\nelse:exit(99)\n";
         let candidate = candidate.replacen("\nopen(", &format!("\n{ordering_check}open("), 1);

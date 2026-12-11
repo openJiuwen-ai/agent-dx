@@ -609,7 +609,7 @@ async fn afs_stop_timeout_fails_without_stopping_meta_or_restarting_node() {
     install_test_binary(
         root,
         "afs-node",
-        "#!/usr/bin/python3\nimport signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nopen(__file__+'.ready','w').write('ready')\nwhile True:time.sleep(.02)\n",
+        "#!/usr/bin/env python3\nimport signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nopen(__file__+'.ready','w').write('ready')\nwhile True:time.sleep(.02)\n",
     );
     let meta_config = root.join("meta.toml");
     let node_config = root.join("node.toml");
@@ -666,7 +666,7 @@ async fn afs_node_exit_124_on_sigterm_fails_stop_and_keeps_meta_running() {
     install_test_binary(
         root,
         "afs-node",
-        "#!/usr/bin/python3\nimport signal,time\nsignal.signal(signal.SIGTERM,lambda *_:exit(124))\nopen(__file__+'.ready','w').write('ready')\nwhile True:time.sleep(.02)\n",
+        "#!/usr/bin/env python3\nimport signal,time\nsignal.signal(signal.SIGTERM,lambda *_:exit(124))\nopen(__file__+'.ready','w').write('ready')\nwhile True:time.sleep(.02)\n",
     );
     let meta_config = root.join("meta.toml");
     let node_config = root.join("node.toml");
