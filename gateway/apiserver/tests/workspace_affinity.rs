@@ -366,6 +366,7 @@ fn resolver_with(
 ) -> WorkspaceAffinityResolver {
     adx_transport::install_crypto_provider();
     WorkspaceAffinityResolver::new(WorkspaceAffinity {
+        enabled: true,
         root: ROOT.into(),
         endpoints,
         timeout_seconds: 2,

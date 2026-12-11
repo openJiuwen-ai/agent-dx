@@ -213,6 +213,26 @@ fn workspace_affinity_is_optional_and_validated() {
     }
 }
 
+#[tokio::test]
+async fn workspace_affinity_switch_controls_resolver_creation() {
+    adx_transport::install_crypto_provider();
+    let mut value = base();
+    value["internal_security"] = json!("network");
+    value["coordinator_address"] = json!("http://127.0.0.1:1");
+    value["ingress_mode"] = json!("standalone");
+    for (enabled, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
+        value["workspace_affinity"] = affinity();
+        if let Some(enabled) = enabled {
+            value["workspace_affinity"]["enabled"] = json!(enabled);
+        }
+        let config = serde_json::from_value(value.clone()).unwrap();
+        let clients = adx_apiserver::clients::Clients::new(config).unwrap();
+        assert_eq!(clients.workspace.is_some(), expected);
+    }
+    value["workspace_affinity"]["enabled"] = json!("false");
+    assert!(serde_json::from_value::<Config>(value).is_err());
+}
+
 #[test]
 fn workspace_affinity_error_policy_defaults_and_parses() {
     let mut value = base();

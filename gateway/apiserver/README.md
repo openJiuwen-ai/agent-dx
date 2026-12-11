@@ -2,6 +2,12 @@
 
 Rust public management HTTP service, binary `adx-apiserver`, in the root Cargo workspace. It owns API Key validation/cache, HTTP validation and compatibility responses, Environment ownership caching, immutable-target retries, snapshot/key endpoints and Agent route forwarding. Lifecycle state and scheduling stay in Adxlet and Coordinator.
 
+With the `ingress-api` profile, set
+`service_overrides.apiserver.config.workspace_affinity.enabled` to `false` to
+skip Workspace owner lookup for new Environments. Caller-supplied scheduling
+preferences are preserved. Set it to `true` to resume owner lookup. An existing
+`workspace_affinity` block without `enabled` retains its previous behavior.
+
 Requests are converted directly to the generated Environment RPC types. There is no Go adapter, function payload, generic Signal dispatch or legacy protobuf dependency. Public Environment paths and base64 JSON response envelopes remain compatible with the Environment SDK. Existing `functionProxyId` in a resume response is a public compatibility field containing the node ID.
 
 Environment management operations enter through `environment_service::EnvironmentService`; Platform remains the lifecycle authority. HTTP callers share `prepare_create`/`create` for Environment request validation, EnvironmentSpec conversion and configured runtime injection. Agent-specific `CreateEnvironment`/`ExecutionSpec` conversion lives in `recipes/adx-run/activator` (`adx_activator::environment_request`), which calls `adx-apiserver` over public Environment HTTP APIs. The API Server itself has zero dependency on `recipes/adx-run/` crates and does not embed `adx-activator`. Ingress Environment v2 and Inline endpoints have been removed.
