@@ -155,22 +155,21 @@ impl DistributedFs {
     pub(super) fn lazy_read(
         &self,
         snapshot: &DfsFileHandleSnapshot,
-        offset: u64,
-        size: usize,
+        read: &ReadRequest,
         deadline: Instant,
     ) -> Result<Option<prost::bytes::Bytes>> {
         crate::node::call_deadline::within(deadline, || {
-            self.lazy_read_within(snapshot, offset, size, deadline)
+            self.lazy_read_within(snapshot, read, deadline)
         })
     }
 
     fn lazy_read_within(
         &self,
         snapshot: &DfsFileHandleSnapshot,
-        offset: u64,
-        size: usize,
+        read: &ReadRequest,
         deadline: Instant,
     ) -> Result<Option<prost::bytes::Bytes>> {
+        let (offset, size) = (read.offset, read.size);
         let Some(source) = descriptor(&snapshot.opened_inode)? else {
             return Ok(None);
         };
@@ -187,10 +186,14 @@ impl DistributedFs {
             return Ok(Some(prost::bytes::Bytes::new()));
         }
         let count = (source.length - offset).min(size as u64) as usize;
+        let read = ReadRequest {
+            size: count,
+            ..read.clone()
+        };
         let opened = self.readonly_version_for_inode(&snapshot.opened_inode)?;
         if covered(&opened.layout, offset, count as u64) {
             let probe = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
-            match self.read_lazy_committed(snapshot, &authority, &opened, offset, count, probe) {
+            match self.read_lazy_committed(snapshot, &authority, &opened, &read, probe) {
                 Ok(data) => {
                     let batch = opened.read_batch(offset, count, 0)?;
                     if !self
@@ -213,8 +216,7 @@ impl DistributedFs {
             let current = self.readonly_version_for_inode(&view)?;
             if covered(&current.layout, offset, count as u64) {
                 let probe = Instant::now() + deadline.saturating_duration_since(Instant::now()) / 2;
-                match self.read_lazy_committed(snapshot, &authority, &current, offset, count, probe)
-                {
+                match self.read_lazy_committed(snapshot, &authority, &current, &read, probe) {
                     Ok(data) => {
                         let batch = current.read_batch(offset, count, 0)?;
                         if !self
@@ -339,7 +341,7 @@ impl DistributedFs {
         // committed layout through only the old handle pin races DFS GC.
         let protected = self.protected_view(&inode)?;
         let committed = self.readonly_version_for_inode(&protected)?;
-        self.read_lazy_committed(snapshot, &authority, &committed, offset, count, deadline)
+        self.read_lazy_committed(snapshot, &authority, &committed, &read, deadline)
             .map(Some)
     }
 
@@ -348,15 +350,15 @@ impl DistributedFs {
         snapshot: &DfsFileHandleSnapshot,
         authority: &NativeReadView,
         committed: &ReadOnlyVersion,
-        offset: u64,
-        count: usize,
+        read: &ReadRequest,
         deadline: Instant,
     ) -> Result<prost::bytes::Bytes> {
+        let (offset, count) = (read.offset, read.size);
         if !covered(&committed.layout, offset, count as u64) {
             return Err(unavailable("lazy range is not committed"));
         }
         let mut out = vec![0; count];
-        let batch = match &snapshot.read_source_range {
+        let batch = match &read.expected_range {
             Some(range) => committed.read_batch_in_source_range(
                 offset,
                 count,

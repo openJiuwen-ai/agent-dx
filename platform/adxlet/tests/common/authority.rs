@@ -3,6 +3,7 @@ use adx_core::{EnvironmentRecord, Resources};
 use adx_protocol::control as pb;
 use adxlet::{Adxlet, Durability, Readiness, Routes, RuntimeDriver, RuntimeObservation, StateSink};
 use async_trait::async_trait;
+use prost::Message;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -26,10 +27,16 @@ pub struct Authority {
     pub reject_ready: Arc<AtomicBool>,
     pub stall_report: Arc<AtomicBool>,
     pub block_next_report: Arc<AtomicBool>,
+    pub block_next_report_before_recording: Arc<AtomicBool>,
     pub report_entered: Arc<tokio::sync::Notify>,
     pub report_release: Arc<tokio::sync::Notify>,
     pub requires_handshake: Arc<AtomicBool>,
     pub block_inspect: Arc<AtomicBool>,
+    pub block_inspection_continuation: Arc<AtomicBool>,
+    pub inspection_delay_ms: Arc<AtomicU64>,
+    pub inspection_chunks_sent: Arc<AtomicU64>,
+    pub inspection_pages: Arc<Mutex<Vec<pb::InspectNodeResponse>>>,
+    pub inspections: Arc<Mutex<Vec<pb::InspectNodeRequest>>>,
     pub reject_inspect: Arc<AtomicBool>,
     pub epoch: Arc<AtomicU64>,
     pub upgrade_control: Arc<Mutex<Option<pb::NodeUpgradeControl>>>,
@@ -64,6 +71,13 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             self.requires_handshake.store(false, Ordering::SeqCst);
         }
         let rejected = !report.reconciling && self.reject_ready.load(Ordering::SeqCst);
+        if self
+            .block_next_report_before_recording
+            .swap(false, Ordering::SeqCst)
+        {
+            self.report_entered.notify_one();
+            self.report_release.notified().await;
+        }
         self.reports.lock().unwrap().push(report);
         self.report_times
             .lock()
@@ -83,10 +97,14 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
             ..Default::default()
         }))
     }
+    type InspectNodeStream = std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<pb::InspectNodeResponse, Status>> + Send>,
+    >;
     async fn inspect_node(
         &self,
-        _: Request<pb::InspectNodeRequest>,
-    ) -> Result<Response<pb::InspectNodeResponse>, Status> {
+        request: Request<pb::InspectNodeRequest>,
+    ) -> Result<Response<Self::InspectNodeStream>, Status> {
+        use futures_util::StreamExt;
         {
             let reports = self.reports.lock().unwrap();
             let latest = reports.last().unwrap();
@@ -100,16 +118,52 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(Status::unavailable("authority unavailable"));
         }
+        let query = request.into_inner();
+        self.inspections.lock().unwrap().push(query.clone());
         let coordinator_epoch = self.epoch.load(Ordering::SeqCst);
         if self.block_inspect.load(Ordering::SeqCst) {
             self.inspect_entered.notify_one();
             self.inspect_release.notified().await;
         }
-        Ok(Response::new(pb::InspectNodeResponse {
-            records: self.records.lock().unwrap().clone(),
-            coordinator_epoch,
-            ..Default::default()
-        }))
+        let mut pages = self.inspection_pages.lock().unwrap().clone();
+        if pages.is_empty() {
+            pages.push(pb::InspectNodeResponse {
+                catalog_chunk: pb::NodeInspectionRecords {
+                    records: self.records.lock().unwrap().clone(),
+                    snapshots: vec![],
+                }
+                .encode_to_vec(),
+                coordinator_epoch,
+                references_version: format!("{coordinator_epoch}/1/1"),
+                references_reset: query.references_version != format!("{coordinator_epoch}/1/1"),
+                complete: true,
+                ..Default::default()
+            });
+        }
+        let authority = self.clone();
+        let stream =
+            futures_util::stream::iter(pages.into_iter().enumerate()).then(move |(index, page)| {
+                let authority = authority.clone();
+                async move {
+                    if index > 0
+                        && authority
+                            .block_inspection_continuation
+                            .load(Ordering::SeqCst)
+                    {
+                        authority.inspect_entered.notify_one();
+                        authority.inspect_release.notified().await;
+                    }
+                    let delay = authority.inspection_delay_ms.load(Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    authority
+                        .inspection_chunks_sent
+                        .fetch_add(1, Ordering::SeqCst);
+                    Ok(page)
+                }
+            });
+        Ok(Response::new(Box::pin(stream)))
     }
     type WatchNodesStream = tokio_stream::Empty<Result<pb::NodeDirectory, Status>>;
     async fn watch_nodes(
@@ -230,6 +284,7 @@ impl pb::coordinator_service_server::CoordinatorService for Authority {
 }
 
 pub struct Fixture {
+    pub channel: adx_transport::rpc::RpcChannel,
     pub authority: Authority,
     pub client:
         pb::coordinator_service_client::CoordinatorServiceClient<adx_transport::rpc::RpcChannel>,
@@ -261,11 +316,11 @@ impl Fixture {
             .connect()
             .await
             .unwrap();
+        let channel = transport.wrap(channel);
         Self {
+            channel: channel.clone(),
             authority,
-            client: pb::coordinator_service_client::CoordinatorServiceClient::new(
-                transport.wrap(channel),
-            ),
+            client: pb::coordinator_service_client::CoordinatorServiceClient::new(channel),
             registration: pb::RegisterNodeRequest {
                 node_id: "n".into(),
                 session_id: "test-session".into(),
@@ -285,7 +340,7 @@ impl Fixture {
         }
         let (reporting, task) = adxlet::node_reconciliation::NodeReporting::new(
             manager.clone(),
-            self.client.clone(),
+            pb::coordinator_service_client::CoordinatorServiceClient::new(self.channel.clone()),
             self.registration.clone(),
             timeout,
             interval,

@@ -252,7 +252,7 @@ pub(crate) struct ShardScheduler {
 #[derive(Default)]
 pub(crate) struct PublishedShardMetrics {
     nodes: crate::published_metrics::PublishedMap<(bool, Arc<Mutex<NodeResources>>)>,
-    queued: crate::published_metrics::PublishedMap<u64>,
+    queued: crate::published_metrics::PublishedQueue,
 }
 
 impl PublishedShardMetrics {
@@ -268,6 +268,11 @@ impl PublishedShardMetrics {
         }
     }
 
+    pub(crate) fn pending_summary(&self) -> (usize, Option<u64>, Option<u64>, usize) {
+        self.queued.summary()
+    }
+
+    #[cfg(test)]
     pub(crate) fn pending_times(&self) -> Vec<(String, u64)> {
         self.queued
             .snapshot()
@@ -543,13 +548,22 @@ impl ShardScheduler {
         }
         Ok(())
     }
-    pub fn enqueue(&mut self, request: EnvironmentSpec) {
-        self.enqueue_entry(Entry::new(0, request));
+    pub fn enqueue(&mut self, request: EnvironmentSpec, recovery: bool) {
+        let mut entry = Entry::new(0, request);
+        entry.recovery = recovery;
+        self.enqueue_entry(entry);
+    }
+    pub(crate) fn mark_recovery(&mut self, id: &str) {
+        self.queue.mark_recovery(id);
+        self.deferred.mark_recovery(id);
+        self.published.queued.mark_recovery(id);
     }
     pub fn enqueue_entry(&mut self, mut entry: Entry) {
-        self.published
-            .queued
-            .insert(entry.spec.id.clone(), entry.enqueue_time_millis);
+        self.published.queued.insert_kind(
+            entry.spec.id.clone(),
+            entry.enqueue_time_millis,
+            entry.recovery,
+        );
         // Start the next sweep before adding new work to an exhausted one.
         // Deferred tickets must participate in priority/FIFO ordering.
         self.begin_round();
@@ -576,9 +590,11 @@ impl ShardScheduler {
         self.queue.entries().chain(self.deferred.entries())
     }
     pub fn defer(&mut self, entry: Entry) {
-        self.published
-            .queued
-            .insert_if_absent(entry.spec.id.clone(), entry.enqueue_time_millis);
+        self.published.queued.insert_if_absent(
+            entry.spec.id.clone(),
+            entry.enqueue_time_millis,
+            entry.recovery,
+        );
         self.deferred.restore(entry);
     }
     pub fn exclusions(&self, id: &str) -> BTreeSet<String> {
@@ -795,7 +811,12 @@ impl ShardScheduler {
         self.assigned.insert(r.id.clone(), assignment.clone());
         Ok(Attempt::Assigned(assignment, entry.spec))
     }
-    pub fn retry(&mut self, assignment: &Assignment, spec: EnvironmentSpec) -> Result<()> {
+    pub fn retry(
+        &mut self,
+        assignment: &Assignment,
+        spec: EnvironmentSpec,
+        recovery: bool,
+    ) -> Result<()> {
         let mut excluded = self
             .excluded
             .get(&assignment.environment_id)
@@ -805,7 +826,7 @@ impl ShardScheduler {
         self.release(assignment)?;
         self.excluded
             .insert(assignment.environment_id.clone(), excluded);
-        self.enqueue(spec);
+        self.enqueue(spec, recovery);
         Ok(())
     }
     pub fn release(&mut self, assignment: &Assignment) -> Result<()> {

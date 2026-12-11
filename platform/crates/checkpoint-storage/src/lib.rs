@@ -189,11 +189,17 @@ fn scan(path: &Path) -> Result<u64> {
 #[async_trait]
 impl CheckpointAccess for LocalCheckpointStore {
     async fn reconcile_local(&self, retained: &[CheckpointArtifact]) -> Result<()> {
-        let retained: std::collections::BTreeSet<_> = retained
-            .iter()
-            .filter(|artifact| artifact.storage == "local")
-            .map(|artifact| PathBuf::from(&artifact.location))
-            .collect();
+        let mut keep = std::collections::BTreeSet::new();
+        for batch in retained.chunks(256) {
+            keep.extend(
+                batch
+                    .iter()
+                    .filter(|a| a.storage == "local")
+                    .map(|a| PathBuf::from(&a.location)),
+            );
+            tokio::task::yield_now().await;
+        }
+        let retained = keep;
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
             for entry in std::fs::read_dir(root).map_err(io_error)? {

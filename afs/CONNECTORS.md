@@ -82,7 +82,7 @@ Registry proxy 可将 manifest 的 HEAD／GET、blob 的 HEAD／GET Range 交给
 
 ### HTTP Range 来源批量查询
 
-blob GET 打开只读句柄后记录当前 HTTP Range。已提交范围首次需要远端读取时，DFS 可以在现有来源查询中附带同一 Range 内后续 chunk，复用来源缓存的大小、有效期和授权检查。较大的 Range 按来源查询上限分批处理。正文仍按每片最多 256 KiB 流式读取。
+Connector 将 HTTP Range 转成文件字节区间，通过 AFS 内部读请求的可选 expected_range 参数逐次传入同步或异步读取入口；提示只属于本次读取，不保存在文件句柄上。未带提示或后端不使用提示时，沿用既有读取路径。已提交范围首次需要远端读取时，DFS 可以在现有来源查询中附带同一 Range 内后续 chunk，复用来源缓存的大小、有效期和授权检查。较大的 Range 按来源查询上限分批处理。正文仍按每片最多 256 KiB 流式读取。
 
 ## 核心流程和失败边界
 

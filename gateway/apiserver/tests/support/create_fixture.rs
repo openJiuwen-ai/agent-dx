@@ -118,6 +118,10 @@ macro_rules! service_impl {
     };
 }
 service_impl!(pb::coordinator_service_server::CoordinatorService, {
+    type InspectNodeStream = futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
+    async fn inspect_node(&self, _: Request<pb::InspectNodeRequest>) -> Result<Response<Self::InspectNodeStream>, Status> {
+        Err(Status::unimplemented("unused test RPC"))
+    }
     type WatchNodesStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::NodeDirectory, Status>> + Send>>;
     type WatchHostPathPolicyStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<pb::HostPathPolicyFrame, Status>> + Send>>;
     async fn watch_host_path_policy(&self, _: Request<pb::WatchHostPathPolicyRequest>) -> Result<Response<Self::WatchHostPathPolicyStream>, Status> {
@@ -315,7 +319,6 @@ assignment: Some(pb::Assignment { environment_id: spec.id.clone(), node_id: self
     forward_create(LocalEnvironmentCreateRequest) -> EnvironmentResult,
     unregister_node(UnregisterNodeRequest) -> UnregisterNodeResponse,
     register_node(RegisterNodeRequest) -> RegisterNodeResponse,
-    inspect_node(InspectNodeRequest) -> InspectNodeResponse,
     commit_environment(CommitEnvironmentRequest) -> CommitEnvironmentResponse,
     retire_dormant(RetireDormantRequest) -> EnvironmentResult,
     add_denied_host_path(AddDeniedHostPathRequest) -> AddDeniedHostPathResponse,

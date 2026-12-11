@@ -342,18 +342,12 @@ impl Session {
         let mut try_cache = !attaches_artifacts && ordinary_lifecycle_record(&record);
         while attempts != 0 {
             attempts -= 1;
-            // Match artifact -> object publication -> inspection ordering used
-            // by failure recovery. Header comparisons must be read after joining
-            // the metadata queue, rather than racing every restored execution.
+            // Artifact exclusion and this object's publication queue fence its
+            // references. Only Volume catalog changes compare the shared header.
             let mut write = self
                 .store
                 .publication_prepare(self.epoch, vec![field.clone()])
                 .await;
-            let inspection = if attaches_artifacts || volumes::has_volumes(&record.spec) {
-                Some(self.inspection.lock().await)
-            } else {
-                None
-            };
             let catalog = if volumes::has_volumes(&record.spec) {
                 Some(
                     self.volume_slice([&record.spec], [record.assignment.node_id.as_str()])
@@ -390,7 +384,7 @@ impl Session {
                 continue;
             }
             let mut counters = CounterUpdate::new(field.clone(), counter)?;
-            let current_header = self.header(&header)?;
+            self.header(&header)?;
             let previous = old
                 .as_deref()
                 .map(decode::<StoredEnvironment>)
@@ -459,7 +453,7 @@ impl Session {
                     None
                 };
             let mut command = redis::cmd("EVAL");
-            command.arg(r#"
+            command.arg(format!("{}{}", business_summary::APPLY, r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return {-1,''} end
                 local function aliases(value)
                     for i=6,#KEYS do
@@ -487,6 +481,7 @@ impl Session {
                 if (redis.call('HGET',KEYS[3],facts[1]) or '') ~= facts[2] then return {0,''} end
                 local family = cjson.decode(ARGV[10])
                 if #family ~= 0 and (redis.call('HGET',KEYS[5],family[1]) or '') ~= family[2] then return {0,''} end
+                business_apply(KEYS[3],facts)
                 redis.call('HSET',KEYS[3],facts[1],facts[3])
                 if #family ~= 0 then redis.call('HSET',KEYS[5],family[1],family[3]) end
                 redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
@@ -497,7 +492,7 @@ impl Session {
                 if ARGV[11] ~= '' then redis.call('HSET',KEYS[1],'header',ARGV[12]) end
                 for i=cursor,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
                 return {1,ARGV[4]}
-            "#).arg(5 + request_keys.len()).arg(&self.store.key)
+            "#)).arg(5 + request_keys.len()).arg(&self.store.key)
                 .arg(format!("{}:artifacts", self.store.key))
                 .arg(format!("{}:business", self.store.key))
                 .arg(self.volumes_key())
@@ -514,13 +509,6 @@ impl Session {
                     .arg(&catalog.header_value)
                     .arg(encode(&catalog.advanced_header()?)?);
                 catalog.append_writes(&mut command)?;
-            } else if attaches_artifacts {
-                let mut advanced = current_header.clone();
-                advanced.advance()?;
-                command
-                    .arg(header.as_deref().ok_or(Error::Conflict)?)
-                    .arg(encode(&advanced)?)
-                    .arg(0);
             } else {
                 command.arg("").arg("").arg(0);
             }
@@ -537,7 +525,7 @@ impl Session {
                 record.spec.id.clone(),
                 Some(Arc::new(next)),
             )];
-            if catalog.is_some() || attaches_artifacts {
+            if catalog.is_some() {
                 write.begin_write();
             } else {
                 write.begin_object_write();
@@ -552,7 +540,6 @@ impl Session {
                     // Never replay an uncertain EVAL using cached absence. Drop
                     // the object guard so repair can fence/read its exact result.
                     drop(write);
-                    drop(inspection);
                     self.repair_publication().await?;
                     continue;
                 }
@@ -567,7 +554,6 @@ impl Session {
                     .collect(),
                 facts,
             );
-            drop(inspection);
             match code {
                 1 | 2 => {
                     let winner: StoredEnvironment = decode(&raw)?;

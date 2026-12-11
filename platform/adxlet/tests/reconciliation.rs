@@ -698,10 +698,10 @@ async fn periodic_current_spec_conflict_remains_fenced_until_authority_matches()
 async fn periodic_network_update_must_publish_before_dismissing_stale_authority() {
     use std::sync::atomic::Ordering;
     let backend = Arc::new(Backend::default());
-    *backend.actual.lock().unwrap() = vec![observed("kept")];
+    *backend.actual.lock().unwrap() = vec![observed("busy")];
     let node = manager(&backend);
     let mut authority = authority::Fixture::new().await;
-    let initial = record("kept", EnvironmentState::Running);
+    let initial = record("busy", EnvironmentState::Running);
     authority
         .authority
         .records
@@ -712,6 +712,7 @@ async fn periodic_network_update_must_publish_before_dismissing_stale_authority(
     let handle = node.environment(initial.spec, initial.assignment).unwrap();
     let current = handle.sync().await.unwrap().record;
     *authority.authority.records.lock().unwrap() = vec![current.clone().try_into().unwrap()];
+    backend.events.lock().unwrap().clear();
     backend.journal_only.store(true, Ordering::SeqCst);
     let updated = handle
         .update_network_policy(Some(Default::default()), "update".into(), current.revision)
@@ -723,15 +724,37 @@ async fn periodic_network_update_must_publish_before_dismissing_stale_authority(
         handle.delete().await,
         Err(adx_core::Error::Unavailable(_))
     ));
-    assert_eq!(*backend.actual.lock().unwrap(), vec![observed("kept")]);
+    assert_eq!(*backend.actual.lock().unwrap(), vec![observed("busy")]);
     backend.journal_only.store(false, Ordering::SeqCst);
-    assert!(
-        authority.cycle(&node).await.is_err(),
-        "the old catalog still needs a refresh"
-    );
+    *backend.recovery_fault.lock().unwrap() = Some("route");
+    assert!(authority.cycle(&node).await.is_err());
+    assert!(matches!(
+        handle.create().await,
+        Err(adx_core::Error::Unavailable(_))
+    ));
+    assert!(!backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.starts_with("bind:")));
+
+    *backend.recovery_fault.lock().unwrap() = None;
+    *authority.authority.records.lock().unwrap() = vec![updated.record.clone().try_into().unwrap()];
+    authority.cycle(&node).await.unwrap();
+    assert!(backend
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e == "bind:busy-7"));
     let published = handle.sync().await.unwrap();
     assert_eq!(published.durability, Durability::Published);
     assert_eq!(published.record, updated.record);
+    assert_eq!(handle.create().await.unwrap().record, updated.record);
+    reset_recovery_effects(&backend);
+    authority.cycle(&node).await.unwrap();
+    assert_no_recovery_effects(&backend);
     assert_eq!(
         handle.delete().await.unwrap().record.state,
         EnvironmentState::Deleted
@@ -1777,7 +1800,7 @@ async fn pressure_sampling_failure_is_published_to_coordinator() {
 #[tokio::test]
 async fn periodic_catalog_retry_reports_current_admission_without_closing_on_transport_failure() {
     use std::sync::atomic::Ordering;
-    for mode in ["ready", "unavailable", "fenced"] {
+    for mode in ["ready", "unavailable", "fenced", "heartbeat-fenced"] {
         let backend = Arc::new(Backend::default());
         *backend.actual.lock().unwrap() = vec![observed("kept")];
         let node = Arc::new(manager(&backend));
@@ -1787,9 +1810,14 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
                 .try_into()
                 .unwrap(),
         );
-        // Keep background heartbeats out of this explicit retry. An automatic
-        // report could fence the session before the stale catalog is compared.
-        fixture.start_reporting(&node, Duration::from_secs(2), Duration::from_secs(60));
+        // Explicit retry scenarios keep automatic reports out; the heartbeat
+        // fencing scenario needs its independent reporter to run while blocked.
+        let interval = if mode == "heartbeat-fenced" {
+            Duration::from_millis(10)
+        } else {
+            Duration::from_secs(60)
+        };
+        fixture.start_reporting(&node, Duration::from_secs(2), interval);
         fixture.cycle(&node).await.unwrap();
         let mut stale = record("kept", EnvironmentState::Pending);
         stale.runtime.ip = None;
@@ -1799,6 +1827,8 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
             state: adxlet::resources::NodePressureState::default(),
         });
         let control = fixture.authority.clone();
+        let reporting = fixture.reporting.as_ref().unwrap().clone();
+        let generation = reporting.state().generation;
         control.block_inspect.store(true, Ordering::SeqCst);
         let cycle = tokio::spawn({
             let node = node.clone();
@@ -1815,13 +1845,32 @@ async fn periodic_catalog_retry_reports_current_admission_without_closing_on_tra
         if mode == "unavailable" {
             control.reject_ready.store(true, Ordering::SeqCst);
         }
-        if mode == "fenced" {
+        if matches!(mode, "fenced" | "heartbeat-fenced") {
             control.requires_handshake.store(true, Ordering::SeqCst);
+        }
+        if mode == "heartbeat-fenced" {
+            // Hold InspectNode until the independent heartbeat invalidates the session.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while reporting.state().generation == generation {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("heartbeat must invalidate the old session");
         }
         control.inspect_release.notify_one();
         let (fixture, result) = cycle.await.unwrap();
-        assert_eq!(result.unwrap_err().code(), tonic::Code::Aborted);
-        if mode == "fenced" {
+        let code = result.unwrap_err().code();
+        match mode {
+            "heartbeat-fenced" => assert_eq!(code, tonic::Code::FailedPrecondition),
+            // The stale catalog and independent heartbeat can detect the fence in either order.
+            "fenced" => assert!(matches!(
+                code,
+                tonic::Code::Aborted | tonic::Code::FailedPrecondition
+            )),
+            _ => assert_eq!(code, tonic::Code::Aborted),
+        }
+        if matches!(mode, "fenced" | "heartbeat-fenced") {
             assert!(!node.accepting_allocations());
             assert!(fixture.registration.reconciling);
         } else {

@@ -16,7 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -463,9 +463,12 @@ fn stopped_status(children: &[ManagedService]) -> Value {
 pub async fn run(deployment: Deployment) -> Result<()> {
     deployment.validate()?;
     let guard = acquire_lock(&deployment.state_dir)?;
-    let config_directory = deployment
-        .state_dir
-        .join(format!("config-{}", std::process::id()));
+    crate::config_cleanup::reclaim(&deployment.state_dir);
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+    let config_directory = deployment.state_dir.join(format!(
+        "config-{timestamp}-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
     let process_specs = deployment.render(&config_directory)?;
     // Validate the complete executable set before starting anything.
     for process in &process_specs {
@@ -537,6 +540,7 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                         .await
                         {
                             Ok(()) => {
+                                crate::config_cleanup::remove(&config_directory);
                                 let service_status = stopped_status(&children)
                                     .get("services")
                                     .cloned()
@@ -574,7 +578,10 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 )
                 .await
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        crate::config_cleanup::remove(&config_directory);
+                        return Ok(());
+                    }
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
                 }
             }
@@ -586,7 +593,10 @@ pub async fn run(deployment: Deployment) -> Result<()> {
                 )
                 .await
                 {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        crate::config_cleanup::remove(&config_directory);
+                        return Ok(());
+                    }
                     Err(error) => eprintln!("stop incomplete; dependencies remain running: {error}"),
                 }
             }

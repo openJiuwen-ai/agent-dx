@@ -1,4 +1,4 @@
-# Agent Recipe (v2) 开发约定
+# adx-run recipe 开发约定
 
 - 当前范围与进程组合见 `recipes/adx-run/README.md` 与 `recipes/adx-run/deploy/README.md`；控制入口为无状态多副本独立 `adx-activator` 进程，数据面入口为 `recipes/adx-run/gateway/`（`adx-run-ingress`），通过在进程内实现 `data_plane_gateway::ingress::IngressExtension` 复用共享数据面并直连 Worker `adx-relay`。
 - `gateway/` 与 `gateway/apiserver/`（`adx-apiserver`）不得反向依赖 `recipes/adx-run/`；`adx-apiserver` 不再内嵌 Activator，`adx-activator` 通过公开 Environment HTTP API 访问平台。

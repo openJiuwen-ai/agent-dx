@@ -5,8 +5,8 @@ use std::{
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-mod node_index;
-pub(super) use node_index::EnvironmentCatalog;
+pub(super) mod node_index;
+pub(super) use node_index::{EnvironmentCatalog, ObservationSummary};
 
 const SHARDS: usize = 16;
 

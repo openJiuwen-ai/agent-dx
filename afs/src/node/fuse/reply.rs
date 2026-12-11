@@ -78,7 +78,11 @@ pub(super) fn backend_read_data(
     offset: u64,
     size: usize,
 ) -> Result<prost::bytes::Bytes> {
-    backend.read_reply(ctx, handle, offset, size)
+    backend.read_reply(
+        ctx,
+        handle,
+        crate::node::vfs::types::ReadRequest::new(offset, size),
+    )
 }
 
 // Keep the diagnostic alive through the actual reply operation. Ending it at

@@ -188,13 +188,17 @@ async fn ready(rpc: &CoordinatorRpc, boot: &str) {
     rpc.register_node(request(report(boot), "old"))
         .await
         .unwrap();
-    rpc.inspect_node(request(
-        pb::InspectNodeRequest {
-            node_id: "old".into(),
-            session_id: boot.into(),
-        },
-        "old",
-    ))
+    receive_inspection(
+        rpc.inspect_node(request(
+            pb::InspectNodeRequest {
+                node_id: "old".into(),
+                session_id: boot.into(),
+                ..Default::default()
+            },
+            "old",
+        ))
+        .await,
+    )
     .await
     .unwrap();
     let mut r = report(boot);

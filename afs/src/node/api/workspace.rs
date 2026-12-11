@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::PathBuf,
@@ -21,7 +21,7 @@ use axum::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{StatusCode, header::RETRY_AFTER},
+    http::{HeaderMap, StatusCode, header::RETRY_AFTER},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -77,6 +77,7 @@ struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    log_summary: Option<&'static str>,
 }
 
 impl From<Error> for ApiError {
@@ -91,13 +92,40 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             code: "invalid_request",
             message: Error::coded(afs_error::CLIENT_ARGUMENT_INVALID, message).to_string(),
+            log_summary: None,
         }
+    }
+    fn parse_rejection(message: String, summary: &'static str) -> Self {
+        Self {
+            log_summary: Some(summary),
+            ..Self::invalid(message)
+        }
+    }
+    fn invalid_body(error: JsonRejection) -> Self {
+        Self::parse_rejection(error.body_text(), "invalid_request: invalid JSON body")
+    }
+    fn invalid_path(error: PathRejection) -> Self {
+        Self::parse_rejection(
+            error.body_text(),
+            "invalid_request: invalid path parameters",
+        )
+    }
+    fn invalid_query(error: QueryRejection) -> Self {
+        Self::parse_rejection(
+            error.body_text(),
+            "invalid_request: invalid query parameters",
+        )
+    }
+    fn log_reason(&self) -> &str {
+        let message = self.log_summary.unwrap_or(&self.message);
+        &message[..message.floor_char_boundary(512)]
     }
     fn unavailable(code: &'static str, error: impl std::fmt::Display) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code,
             message: Error::coded(afs_error::IO_UNAVAILABLE, error.to_string()).to_string(),
+            log_summary: None,
         }
     }
     fn conflict(message: impl Into<String>) -> Self {
@@ -105,6 +133,7 @@ impl ApiError {
             status: StatusCode::CONFLICT,
             code: "owner_conflict",
             message: Error::coded(afs_error::IO_ALREADY_EXISTS, message).to_string(),
+            log_summary: None,
         }
     }
     fn missing() -> Self {
@@ -113,6 +142,7 @@ impl ApiError {
             code: "not_found",
             message: Error::coded(afs_error::NODE_VFS_NOT_FOUND, "workspace is not registered")
                 .to_string(),
+            log_summary: None,
         }
     }
     fn meta(error: Error) -> Self {
@@ -127,6 +157,7 @@ impl ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "quota_not_supported",
                 message: error.to_string(),
+                log_summary: None,
             };
         }
         if error.code() == afs_error::IO_QUOTA_UPDATE_FAILED {
@@ -134,6 +165,7 @@ impl ApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: "quota_update_failed",
                 message: error.to_string(),
+                log_summary: None,
             };
         }
         // 容量准入（不超卖）：Meta 判定该 Home 卷的已提交限额 + 新限额
@@ -144,6 +176,7 @@ impl ApiError {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 code: "quota_capacity_exceeded",
                 message: error.to_string(),
+                log_summary: None,
             };
         }
         let (status, code) = match error.kind() {
@@ -166,6 +199,7 @@ impl ApiError {
             status,
             code,
             message: error.to_string(),
+            log_summary: None,
         }
     }
     fn home(error: impl std::fmt::Display) -> Self {
@@ -288,10 +322,24 @@ impl WorkspaceApi {
     async fn execute(
         self: Arc<Self>,
         operation: &'static str,
-        call: impl FnOnce(Arc<Self>) -> ApiResult + Send + 'static,
+        owner: Option<String>,
+        headers: &HeaderMap,
+        call: impl FnOnce(Arc<Self>, &str) -> ApiResult + Send + 'static,
     ) -> Response {
         let started = Instant::now();
         let deadline = started + self.timeout();
+        let request_id = headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+            })
+            .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
+        let work_request_id = request_id.clone();
         let this = self.clone();
         let work = bridge::spawn_blocking(move || {
             // A request queued behind blocked work must not start after its caller gave up.
@@ -301,16 +349,40 @@ impl WorkspaceApi {
                 ));
             }
             this.require_session()?;
-            call(this)
+            call(this, &work_request_id)
         });
         let result = match tokio::time::timeout(self.timeout(), work).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => Err(ApiError::home(error)),
             Err(_) => Err(ApiError::home("workspace operation timed out")),
         };
+        let (owner_label, owner) = owner
+            .as_deref()
+            .map_or(("", ""), |owner| (" for owner ", owner));
         let response = match result {
-            Ok((status, value)) => (status, Json(value)).into_response(),
-            Err(error) => error.into_response(),
+            Ok((status, value)) => {
+                let status_code = status.as_u16();
+                if matches!(operation, "health" | "lookup" | "list" | "quota") {
+                    afs_logging::debug!("Workspace {operation}{owner_label}{owner} succeeded (HTTP {status_code})";
+                        "request_id" => request_id.as_str());
+                } else if operation != "delete" {
+                    afs_logging::info!("Workspace {operation}{owner_label}{owner} succeeded (HTTP {status_code})";
+                        "request_id" => request_id.as_str());
+                }
+                (status, Json(value)).into_response()
+            }
+            Err(error) => {
+                let status = error.status.as_u16();
+                let reason = error.log_reason();
+                if error.status == StatusCode::INTERNAL_SERVER_ERROR {
+                    afs_logging::error!("Workspace {operation}{owner_label}{owner} failed (HTTP {status}): {reason}";
+                        "request_id" => request_id.as_str());
+                } else {
+                    afs_logging::warn!("Workspace {operation}{owner_label}{owner} failed (HTTP {status}): {reason}";
+                        "request_id" => request_id.as_str());
+                }
+                error.into_response()
+            }
         };
         let status = response.status().as_u16().to_string();
         self.requests.with_label_values(&[operation, &status]).inc();
@@ -604,7 +676,7 @@ impl WorkspaceApi {
     }
 
     /// `deadline` is the HTTP request deadline; no work starts after it.
-    fn create(&self, request: CreateWorkspace, deadline: Instant) -> ApiResult {
+    fn create(&self, request: CreateWorkspace, deadline: Instant, request_id: &str) -> ApiResult {
         validate_owner(&request.owner)?;
         let mode = request.permissions()?;
         if request.uid == Some(u32::MAX) || request.gid == Some(u32::MAX) {
@@ -638,6 +710,9 @@ impl WorkspaceApi {
                         if error.status == StatusCode::CONFLICT {
                             return Err(error);
                         }
+                        afs_logging::warn!(
+                            "Workspace create for owner {} could not prepare the workspace, checking Meta: {}",
+                            request.owner, error.log_reason(); "request_id" => request_id);
                         let _ = self.meta.abort_root(&reservation);
                         location = self.meta.lookup_root(&id).map_err(ApiError::meta)?;
                         if !location.as_ref().is_some_and(|location| {
@@ -771,7 +846,7 @@ impl WorkspaceApi {
             .unwrap_or_default()
     }
 
-    fn lookup(&self, owner: String, deadline: Instant) -> ApiResult {
+    fn lookup(&self, owner: String, deadline: Instant, request_id: &str) -> ApiResult {
         validate_owner(&owner)?;
         let id = root_id_from_name(OsStr::new(&owner)).map_err(ApiError::invalid_error)?;
         let location = self
@@ -786,17 +861,24 @@ impl WorkspaceApi {
         let attributes = match self.attributes(&location, &info, deadline) {
             Ok(attributes) => Some(attributes),
             Err(error) if error.code == "claim_conflict" => return Err(ApiError::missing()),
-            // 上面已确认会话仍在。此处的失败是单次属性读取（超时、目录暂不可读），
+// 上面已确认会话仍在。此处的失败是单次属性读取（超时、目录暂不可读），
             // 不是 Home 会话丢失：uid/gid/mode 留空。端点没有 host 时 state 为 degraded。
             // 会话丢失不会落到这个分支，它在 `require_current_home` 返回 503。
-            Err(_) => None,
+            Err(error) => {
+                afs_logging::warn!("Workspace lookup for owner {owner} could not read attributes: {}",
+                    error.log_reason(); "request_id" => request_id);
+                None
+            }
         };
         // 配额查询失败降级为 null；门禁语义由创建路径保证，不阻塞查询。
-        let quota = self
-            .quota_state(&location, &info, deadline)
-            .ok()
-            .flatten()
-            .map(quota_json);
+        let quota = match self.quota_state(&location, &info, deadline) {
+            Ok(state) => state.map(quota_json),
+            Err(error) => {
+                afs_logging::warn!("Workspace lookup for owner {owner} could not read quota: {}",
+                    error.log_reason(); "request_id" => request_id);
+                None
+            }
+        };
         Ok((
             StatusCode::OK,
             self.record(&owner, &location, &info, attributes.as_ref(), quota, true),
@@ -914,7 +996,7 @@ impl WorkspaceApi {
         })
     }
 
-    fn list(&self, filter: Option<String>, deadline: Instant) -> ApiResult {
+    fn list(&self, filter: Option<String>, deadline: Instant, request_id: &str) -> ApiResult {
         let filter = filter
             .map(|ip| {
                 ip.parse::<std::net::IpAddr>()
@@ -947,12 +1029,25 @@ impl WorkspaceApi {
         }
         let mut items = Vec::new();
         let mut complete = true;
-        for (home, roots) in groups {
+        let mut failures = BTreeSet::new();
+        for (home, roots) in &groups {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let details = if remaining.is_zero() {
+                failures.insert((home, "home_info", "deadline_exceeded"));
                 None
             } else {
-                self.meta.workspace_node_with_timeout(&home, remaining).ok()
+                match self.meta.workspace_node_with_timeout(home, remaining) {
+                    Ok(info) => {
+                        if !info.found {
+                            failures.insert((home, "home_info", "owner_node_unavailable"));
+                        }
+                        Some(info)
+                    }
+                    Err(_) => {
+                        failures.insert((home, "home_info", "meta_unavailable"));
+                        None
+                    }
+                }
             };
             // 超时/失败不能 unwrap 成 found=false：那会把还活着的 Home 报成会话丢失。
             let (info, details_ok) = match details {
@@ -974,40 +1069,46 @@ impl WorkspaceApi {
             if filter.is_some_and(|filter| ip != Some(filter)) {
                 if ip.is_none() {
                     complete = false;
+                    if info.found {
+                        failures.insert((home, "node_ip", "ip_unavailable"));
+                    }
                 }
                 continue;
             }
             let mut available = info.found;
             for (owner, location) in roots {
-                let attributes = if available && Instant::now() < deadline {
-                    match self.attributes(&location, &info, deadline) {
+                let attributes = if !available {
+                    None
+                } else if Instant::now() >= deadline {
+                    failures.insert((home, "attributes", "deadline_exceeded"));
+                    None
+                } else {
+                    match self.attributes(location, &info, deadline) {
                         Ok(attributes) => Some(attributes),
-                        Err(error) if error.code == "claim_conflict" => None,
-                        Err(_) => {
-                            available = false;
+                        Err(error) => {
+                            failures.insert((home, "attributes", error.code));
+                            available = error.code == "claim_conflict";
                             None
                         }
                     }
-                } else {
-                    None
                 };
-                let quota = if location.quota_limit_bytes.is_some()
-                    && available
-                    && Instant::now() < deadline
-                {
-                    match self.quota_state(&location, &info, deadline) {
+                let quota = if location.quota_limit_bytes.is_none() || !available {
+                    None
+                } else if Instant::now() >= deadline {
+                    failures.insert((home, "quota", "deadline_exceeded"));
+                    None
+                } else {
+                    match self.quota_state(location, &info, deadline) {
                         Ok(state) => state.map(quota_json),
-                        // 读账失败不再静默吞掉：置 complete:false，让调用方
-                        // 知道列表的配额块不完整（M6）。
-                        Err(_) => {
+                        // 保持现有 complete 语义：实际配额读取失败使列表不完整。
+                        Err(error) => {
+                            failures.insert((home, "quota", error.code));
                             complete = false;
                             None
                         }
                     }
-                } else {
-                    None
                 };
-                items.push(self.record(
+items.push(self.record(
                     &owner,
                     &location,
                     &info,
@@ -1016,6 +1117,18 @@ impl WorkspaceApi {
                     details_ok,
                 ));
             }
+        }
+        if !failures.is_empty() {
+            const MAX_FAILURES: usize = 8;
+            afs_logging::warn!(
+                "Workspace list returned degraded results (items={}, complete={complete}, node_ip_filter={filter:?}, failures=[{}], additional_failures={})",
+                items.len(),
+                failures.iter().take(MAX_FAILURES).map(|(home, stage, code)| {
+                    let home = &home[..home.floor_char_boundary(128)];
+                    format!("{stage}:{code} home={home:?}")
+                }).collect::<Vec<_>>().join(", "),
+                failures.len().saturating_sub(MAX_FAILURES); "request_id" => request_id
+            );
         }
         Ok((
             StatusCode::OK,
@@ -1031,15 +1144,17 @@ impl WorkspaceApi {
         force: bool,
         epoch: Option<u64>,
         deadline: Instant,
+        request_id: &str,
     ) -> ApiResult {
         validate_owner(&owner)?;
         let id = root_id_from_name(OsStr::new(&owner)).map_err(ApiError::invalid_error)?;
         let Some(location) = self.meta.lookup_root(&id).map_err(ApiError::meta)? else {
-            return if force {
-                Err(ApiError::missing())
-            } else {
-                Ok((StatusCode::OK, json!({"owner": owner, "deleted": false})))
-            };
+            if force {
+                return Err(ApiError::missing());
+            }
+            afs_logging::info!("Workspace delete for owner {owner} completed (deleted=false)";
+                "request_id" => request_id);
+            return Ok((StatusCode::OK, json!({"owner": owner, "deleted": false})));
         };
         if epoch.is_some_and(|epoch| epoch != location.epoch) {
             return Err(ApiError::operation(Error::coded(
@@ -1115,8 +1230,12 @@ impl WorkspaceApi {
         });
         if force {
             result["access_path"] = json!(self.public_path(&owner));
+            afs_logging::info!("Workspace force delete for owner {owner} completed (data_lost={data_lost})";
+                "request_id" => request_id);
             result["data_lost"] = json!(data_lost);
         } else {
+            afs_logging::info!("Workspace delete for owner {owner} completed (deleted=true, epoch={})",
+                location.epoch; "request_id" => request_id);
             result["deleted"] = json!(true);
         }
         Ok((StatusCode::OK, result))
@@ -1415,10 +1534,15 @@ struct UpdateWorkspaceQuota {
     limit_bytes: u64,
 }
 
-async fn health(State(api): State<Arc<WorkspaceApi>>) -> Response {
+// Keep malformed or oversized client input out of process logs.
+fn log_owner(owner: &str) -> Option<String> {
+    validate_owner(owner).ok().map(|()| owner.to_owned())
+}
+
+async fn health(State(api): State<Arc<WorkspaceApi>>, headers: HeaderMap) -> Response {
     let node_id = api.node.config.id.clone();
     let response = api
-        .execute("health", |api| {
+        .execute("health", None, &headers, |api, _| {
             let info = api.node_info(&api.node.config.id)?;
             let ip = info
                 .node
@@ -1438,57 +1562,64 @@ async fn health(State(api): State<Arc<WorkspaceApi>>) -> Response {
 }
 async fn create(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     body: Result<Json<CreateWorkspace>, JsonRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout();
-    api.execute("create", move |api| {
+    let target = body.as_ref().ok().and_then(|body| log_owner(&body.owner));
+    api.execute("create", target, &headers, move |api, request_id| {
         api.create(
-            body.map_err(|e| ApiError::invalid(e.body_text()))?.0,
+            body.map_err(ApiError::invalid_body)?.0,
             deadline,
+            request_id,
         )
     })
     .await
 }
 async fn lookup(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     owner: Result<Path<String>, PathRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout();
-    api.execute("lookup", move |api| {
+    let target = owner.as_ref().ok().and_then(|path| log_owner(path));
+    api.execute("lookup", target, &headers, move |api, request_id| {
         api.lookup(
-            owner.map_err(|e| ApiError::invalid(e.body_text()))?.0,
+            owner.map_err(ApiError::invalid_path)?.0,
             deadline,
+            request_id,
         )
     })
     .await
 }
 async fn quota(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     owner: Result<Path<String>, PathRejection>,
     query: Result<Query<WorkspaceQuery>, QueryRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout();
-    api.execute("quota", move |api| {
+    let target = owner.as_ref().ok().and_then(|path| log_owner(path));
+    api.execute("quota", target, &headers, move |api, _| {
         // query 仅做解析校验（沿用 WorkspaceQuery 结构）；node_ip 是 list
         // 的过滤参数，对单根查询无意义，不参与 Home 选择。
-        query.map_err(|e| ApiError::invalid(e.body_text()))?;
-        api.quota(
-            owner.map_err(|e| ApiError::invalid(e.body_text()))?.0,
-            deadline,
-        )
+        query.map_err(ApiError::invalid_query)?;
+        api.quota(owner.map_err(ApiError::invalid_path)?.0, deadline)
     })
     .await
 }
 async fn update_quota(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     owner: Result<Path<String>, PathRejection>,
     body: Result<Json<UpdateWorkspaceQuota>, JsonRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout();
-    api.execute("update_quota", move |api| {
+    let target = owner.as_ref().ok().and_then(|path| log_owner(path));
+    api.execute("update_quota", target, &headers, move |api, _| {
         api.update_quota(
-            owner.map_err(|e| ApiError::invalid(e.body_text()))?.0,
-            body.map_err(|e| ApiError::invalid(e.body_text()))?.0,
+            owner.map_err(ApiError::invalid_path)?.0,
+            body.map_err(ApiError::invalid_body)?.0,
             deadline,
         )
     })
@@ -1496,22 +1627,22 @@ async fn update_quota(
 }
 async fn list(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     query: Result<Query<WorkspaceQuery>, QueryRejection>,
 ) -> Response {
     let deadline = Instant::now() + api.timeout() / 2;
-    api.execute("list", move |api| {
+    api.execute("list", None, &headers, move |api, request_id| {
         api.list(
-            query
-                .map_err(|e| ApiError::invalid(e.body_text()))?
-                .node_ip
-                .clone(),
+            query.map_err(ApiError::invalid_query)?.node_ip.clone(),
             deadline,
+            request_id,
         )
     })
     .await
 }
 async fn delete(
     State(api): State<Arc<WorkspaceApi>>,
+    headers: HeaderMap,
     owner: Result<Path<String>, PathRejection>,
     query: Result<Query<WorkspaceQuery>, QueryRejection>,
 ) -> Response {
@@ -1524,8 +1655,9 @@ async fn delete(
         "delete"
     };
     let deadline = Instant::now() + api.timeout();
-    api.execute(operation, move |api| {
-        let query = query.map_err(|e| ApiError::invalid(e.body_text()))?;
+    let target = owner.as_ref().ok().and_then(|path| log_owner(path));
+    api.execute(operation, target, &headers, move |api, request_id| {
+        let query = query.map_err(ApiError::invalid_query)?;
         let force = match query.force.as_deref() {
             None | Some("false" | "0") => false,
             Some("true" | "1") => true,
@@ -1535,10 +1667,11 @@ async fn delete(
             return Err(ApiError::invalid("epoch must be positive"));
         }
         api.delete(
-            owner.map_err(|e| ApiError::invalid(e.body_text()))?.0,
+            owner.map_err(ApiError::invalid_path)?.0,
             force,
             query.epoch,
             deadline,
+            request_id,
         )
     })
     .await
