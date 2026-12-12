@@ -1,5 +1,8 @@
 //! Authenticated Gateway/Activator contracts. No platform runtime state is persisted here.
-use crate::{AgentBinding, Scope, Service};
+use crate::{
+    environment::{EnvironmentObservation, EnvironmentPhase},
+    AgentBinding, Scope, Service,
+};
 use serde::{Deserialize, Serialize};
 
 pub const DEADLINE_HEADER: &str = "x-adx-deadline-ms";
@@ -24,6 +27,44 @@ pub struct ActivationRequest {
     /// From a trusted business gateway, never from the public Binding resolve body.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reuse_subject_binding: bool,
+    /// Keep the request open while the current Environment is creating, until the deadline.
+    #[serde(default)]
+    pub wait_ready: bool,
+}
+/// Explicit pause of the current Environment of one Binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PauseRequest {
+    pub scope: Scope,
+    /// Checkpoint capture budget in seconds. `None` uses the template policy, then 300 seconds.
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// One authoritative Binding snapshot with the Platform-owned state of its current Environment.
+/// Runtime state is read from Platform for every response and never stored by the Agent layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingStatus {
+    pub binding: AgentBinding,
+    /// `None` when Platform currently has no record for the current Environment.
+    pub runtime_phase: Option<EnvironmentPhase>,
+    pub ready: bool,
+    /// Platform's recorded failure reason for the current Environment, if any.
+    pub failure: Option<adx_core::RuntimeFailure>,
+}
+impl BindingStatus {
+    /// Build a snapshot from the authoritative Binding and one Platform observation.
+    pub fn new(binding: AgentBinding, observed: Option<EnvironmentObservation>) -> Self {
+        Self {
+            binding,
+            runtime_phase: observed.as_ref().map(|observation| observation.phase),
+            ready: observed
+                .as_ref()
+                .is_some_and(|observation| observation.ready),
+            failure: observed.and_then(|observation| observation.failure),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +153,7 @@ pub struct AliasUpdate {
     pub config: crate::alias::AliasConfig,
     pub expected_revision: Option<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AliasSnapshot {
     pub config: crate::alias::AliasConfig,
@@ -157,11 +198,97 @@ impl BindingList {
             crate::identifier(value, label)?;
         }
         self.template_ref.validate()?;
-        if !(1..=crate::limits::BINDING_PAGE_SIZE).contains(&self.page_size)
-            || self.page_token.as_ref().is_some_and(|v| v.len() > 16384)
-        {
-            return Err("invalid AgentBinding page size or token".into());
-        }
-        Ok(())
+        validate_page(self.page_size, self.page_token.as_deref())
+    }
+}
+
+/// Shared bounds of the Agent list endpoints: `page_size` defaults to 50 and is at most 100.
+fn validate_page(page_size: usize, page_token: Option<&str>) -> crate::ValidationResult {
+    if !(1..=crate::limits::BINDING_PAGE_SIZE).contains(&page_size)
+        || page_token.is_some_and(|v| v.len() > 16384)
+    {
+        return Err("invalid page size or token".into());
+    }
+    Ok(())
+}
+
+/// A bounded page of template names within one tenant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateList {
+    pub tenant: String,
+    #[serde(default = "default_page_size")]
+    pub page_size: usize,
+    #[serde(default)]
+    pub page_token: Option<String>,
+}
+/// One template and the latest version published for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateSummary {
+    pub name: String,
+    pub latest_version: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplatePage {
+    pub templates: Vec<TemplateSummary>,
+    pub next_page_token: Option<String>,
+}
+
+/// A bounded page of the published version numbers of one template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionList {
+    pub tenant: String,
+    pub template: String,
+    #[serde(default = "default_page_size")]
+    pub page_size: usize,
+    #[serde(default)]
+    pub page_token: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionPage {
+    pub versions: Vec<String>,
+    pub next_page_token: Option<String>,
+}
+
+/// A bounded page of the aliases of one template.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasList {
+    pub tenant: String,
+    pub template: String,
+    #[serde(default = "default_page_size")]
+    pub page_size: usize,
+    #[serde(default)]
+    pub page_token: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AliasPage {
+    pub aliases: Vec<AliasSnapshot>,
+    pub next_page_token: Option<String>,
+}
+
+impl TemplateList {
+    pub fn validate(&self) -> crate::ValidationResult {
+        crate::identifier(&self.tenant, "tenant")?;
+        validate_page(self.page_size, self.page_token.as_deref())
+    }
+}
+impl VersionList {
+    pub fn validate(&self) -> crate::ValidationResult {
+        crate::identifier(&self.tenant, "tenant")?;
+        crate::identifier(&self.template, "template")?;
+        validate_page(self.page_size, self.page_token.as_deref())
+    }
+}
+impl AliasList {
+    pub fn validate(&self) -> crate::ValidationResult {
+        crate::identifier(&self.tenant, "tenant")?;
+        crate::identifier(&self.template, "template")?;
+        validate_page(self.page_size, self.page_token.as_deref())
     }
 }

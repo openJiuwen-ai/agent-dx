@@ -1,6 +1,6 @@
 # adx-run：按需运行 Agent
 
-`adx-run` 是 Agent DX 的可选 Agent 能力。你可以用模板定义 Agent 的镜像、资源和服务端口，为用户分配稳定的绑定，并在首次访问时启动运行环境。业务服务可以通过 HTTP、WebSocket 或 SSH 接入。
+`adx-run` 是 Agent DX 的可选 Agent 能力。你可以用模板定义 Agent 的镜像、资源和服务端口，为用户分配稳定的绑定，并在首次访问时或通过显式激活启动运行环境。业务服务可以通过 HTTP、WebSocket 或 SSH 接入，调用方也可以读写运行环境内的文件、执行命令。
 
 ## 快速开始
 
@@ -27,11 +27,16 @@
 2. `adx-activator` 解析实际模板版本和服务端口，为该身份创建或复用绑定，并通过 Environment API 申请运行环境。
 3. 环境就绪后，入口把请求转发给镜像中的业务服务。再次访问时沿用同一模板目标和绑定 ID。
 
+需要先创建 Agent、再发送业务请求时，调用 `activate` 显式创建绑定并启动运行环境，用 `status` 查询运行情况，用 `pause` 和 `resume` 暂停或恢复。调用方还可以通过 `/agent/files` 和 `/agent/exec` 读写 Environment 内的文件、执行命令。接口见 [显式激活、状态、暂停与恢复](reference.md#显式激活状态暂停与恢复) 和 [文件与命令访问](reference.md#文件与命令访问)。
+
 ## 接入与部署资料
 
 | 要了解的内容 | 文档 |
 | --- | --- |
 | 认证、模板和绑定管理、HTTP、WebSocket 与 SSH 接入 | [接口与配置参考](reference.md) |
+| 显式激活、状态查询、暂停与恢复、能力声明、模板与别名列表 | [显式激活、状态、暂停与恢复](reference.md#显式激活状态暂停与恢复) |
+| 按 Binding 读写文件和执行命令 | [文件与命令访问](reference.md#文件与命令访问) |
+| 在创建 Agent 时传入模型密钥和 Agent 框架的配置 | [通过参数传递 API 密钥](reference.md#通过参数传递-api-密钥)、[Agent 框架的配置约定](reference.md#agent-框架的配置约定) |
 | 镜像入口、Golden Snapshot、挂载、受管卷和自动暂停 | [模板与运行环境配置](reference.md#镜像启动与-environment-配置) |
 | Helm 安装、多租户与 TLS | [部署说明](deploy/README.md#helm-部署)、[多租户部署](deploy/README.md#多租户部署)、[TLS 部署](deploy/README.md#tls-部署) |
 | 使用 `adx` 发布模板、发送 HTTP 请求和打开 SSH 终端 | [命令行用法](cli/README.md) |

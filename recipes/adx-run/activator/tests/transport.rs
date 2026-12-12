@@ -517,6 +517,72 @@ async fn pause_posts_the_checkpoint_budget_with_a_prefixed_idempotency_key() {
 }
 
 #[tokio::test]
+async fn explicit_pauses_of_one_environment_use_distinct_operation_identities() {
+    use axum::{http::HeaderMap, routing::post};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    let router = Router::new().route(
+        "/api/environment/v1/environments/adx-id/pause",
+        post(
+            move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                let capture = capture.clone();
+                async move {
+                    assert_eq!(body, serde_json::json!({"timeoutSeconds":30}));
+                    capture
+                        .lock()
+                        .unwrap()
+                        .push(headers["x-adx-request-id"].to_str().unwrap().to_string());
+                    Json(serde_json::json!({"code":200,"data":STANDARD.encode(
+                        r#"{"environmentId":"adx-id","state":"paused"}"#
+                    )}))
+                }
+            },
+        ),
+    );
+    let (url, task) = serve(router).await;
+    let client = HttpEnvironment::new(
+        &url,
+        credentials(),
+        Duration::from_secs(5),
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    // The platform accepts an operation identity once per state transition, so a pause
+    // that follows a resume must not repeat the identity of the earlier pause.
+    client
+        .pause_with_new_identity("tenant", "adx-id", 30)
+        .await
+        .unwrap();
+    client
+        .pause_with_new_identity("tenant", "adx-id", 30)
+        .await
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(seen[0], seen[1]);
+    for id in seen.iter() {
+        let identifier = id.strip_prefix("pause-").expect("platform pause prefix");
+        assert!(identifier.starts_with("activator-"), "{id}");
+        assert!(identifier.len() <= 128, "{id}");
+        assert!(
+            identifier
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),
+            "{id}"
+        );
+    }
+    // The deterministic pause keeps one identity, for replays of the same operation.
+    assert_eq!(
+        adx_activator::environment_request::pause_operation_id("tenant", "adx-id").unwrap(),
+        adx_activator::environment_request::pause_operation_id("tenant", "adx-id").unwrap()
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn pause_failure_statuses_map_to_structured_environment_errors() {
     use axum::http::StatusCode;
     for (status, kind) in [
@@ -604,6 +670,186 @@ async fn pause_client_waits_for_publication_after_the_capture_budget() {
     let result = client.pause("tenant", "adx-id", 1).await.unwrap();
     assert_eq!(result.phase, EnvironmentPhase::Paused);
     task.abort();
+}
+
+#[tokio::test]
+async fn resume_posts_a_prefixed_idempotency_key_and_requires_committed_running() {
+    use axum::{http::HeaderMap, routing::post};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let capture = seen.clone();
+    let router = Router::new().route(
+        "/api/environment/v1/environments/adx-id/resume",
+        post(move |headers: HeaderMap| {
+            let capture = capture.clone();
+            async move {
+                assert_eq!(headers["authorization"], format!("Bearer {TOKEN}"));
+                capture
+                    .lock()
+                    .unwrap()
+                    .push(headers["x-adx-request-id"].to_str().unwrap().to_string());
+                Json(serde_json::json!({"code":200,"data":STANDARD.encode(
+                    r#"{"environmentId":"adx-id","state":"running"}"#
+                )}))
+            }
+        }),
+    );
+    let (url, task) = serve(router).await;
+    let client = HttpEnvironment::new(
+        &url,
+        credentials(),
+        Duration::from_secs(5),
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    let observed = client.resume("tenant", "adx-id").await.unwrap();
+    assert_eq!(observed.id, "adx-id");
+    assert_eq!(observed.phase, EnvironmentPhase::Running);
+    assert!(observed.ready);
+    client.resume("tenant", "adx-id").await.unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[0].starts_with("resume-activator-"),
+        "Platform requires the resume- prefix on x-adx-request-id: {}",
+        seen[0]
+    );
+    assert_eq!(
+        seen[0], seen[1],
+        "retries replay the same operation identity"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn resume_failure_statuses_map_to_structured_environment_errors() {
+    use axum::http::StatusCode;
+    for (status, kind) in [
+        (StatusCode::BAD_REQUEST, "invalid"),
+        // The Activator confirms the Environment before sending the request, so an
+        // explicit missing target is a definite rejection, not an unknown outcome.
+        (StatusCode::NOT_FOUND, "conflict"),
+        (StatusCode::UNAUTHORIZED, "unavailable"),
+        (StatusCode::FORBIDDEN, "unavailable"),
+        (StatusCode::CONFLICT, "conflict"),
+        (StatusCode::NOT_IMPLEMENTED, "unsupported"),
+        (StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown"),
+    ] {
+        let (url, task) = serve(Router::new().fallback(move || async move { (status, "") })).await;
+        let client = HttpEnvironment::new(
+            &url,
+            credentials(),
+            Duration::from_secs(1),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let error = client.resume("tenant", "adx-id").await.unwrap_err();
+        let ok = match kind {
+            "invalid" => matches!(error, EnvironmentError::Invalid(_)),
+            "unavailable" => matches!(error, EnvironmentError::Unavailable(_)),
+            "conflict" => matches!(error, EnvironmentError::Conflict(_)),
+            "unsupported" => matches!(error, EnvironmentError::Unsupported(_)),
+            _ => matches!(error, EnvironmentError::OutcomeUnknown(_)),
+        };
+        assert!(ok, "{status}: {error:?}");
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn resume_success_that_is_not_the_committed_running_state_is_unknown() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    for payload in [
+        // Running was not committed.
+        r#"{"environmentId":"adx-id","state":"paused"}"#,
+        // Another Environment answered.
+        r#"{"environmentId":"adx-other","state":"running"}"#,
+    ] {
+        let router = Router::new().fallback(move || async move {
+            Json(serde_json::json!({"code":200,"data":STANDARD.encode(payload)}))
+        });
+        let (url, task) = serve(router).await;
+        let client = HttpEnvironment::new(
+            &url,
+            credentials(),
+            Duration::from_secs(1),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                client.resume("tenant", "adx-id").await,
+                Err(EnvironmentError::OutcomeUnknown(_))
+            ),
+            "{payload}"
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn instance_reads_return_the_platform_failure_and_reject_a_malformed_one() {
+    use axum::routing::get;
+    for (failure, expected) in [
+        (
+            // Field names are those of the Platform instance view.
+            serde_json::json!({"reason":"OomKilled","exit_code":137,"message":"out of memory"}),
+            Ok(adx_core::RuntimeFailure {
+                probe_failure: None,
+                reason: adx_core::RuntimeFailureReason::OomKilled,
+                exit_code: Some(137),
+                message: "out of memory".into(),
+                quota: None,
+            }),
+        ),
+        // Present but not a Platform failure record.
+        (
+            serde_json::json!({"reason":"SomethingNew"}),
+            Err(EnvironmentError::Unavailable(
+                "invalid API Server instance failure".into(),
+            )),
+        ),
+    ] {
+        let row = failure.clone();
+        let router = Router::new().route(
+            "/api/instances",
+            get(move || {
+                let row = row.clone();
+                async move {
+                    Json(serde_json::json!([{
+                        "id":"adx-id", "tenant_id":"tenant", "status":"failed", "failure":row
+                    }]))
+                }
+            }),
+        );
+        let (url, task) = serve(router).await;
+        let client = HttpEnvironment::new(
+            &url,
+            credentials(),
+            Duration::from_secs(1),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        let observed = client.get("tenant", "adx-id").await;
+        match expected {
+            Ok(failure) => {
+                let observed = observed.unwrap().unwrap();
+                assert_eq!(observed.phase, EnvironmentPhase::Failed);
+                assert!(!observed.ready);
+                assert_eq!(observed.failure, Some(failure));
+            }
+            Err(error) => assert_eq!(observed, Err(error)),
+        }
+        task.abort();
+    }
 }
 
 #[tokio::test]

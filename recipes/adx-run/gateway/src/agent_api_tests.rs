@@ -54,6 +54,8 @@ fn direct_route<B>(request: &Request<B>) -> Option<ParsedDirectPath> {
 struct Backend(
     Mutex<std::collections::HashMap<(String, String), EnvironmentObservation>>,
     std::sync::atomic::AtomicUsize,
+    /// While set, a created Environment stays `Creating` until a test changes its phase.
+    std::sync::atomic::AtomicBool,
 );
 #[async_trait::async_trait]
 impl Environment for Backend {
@@ -78,13 +80,19 @@ impl Environment for Backend {
         &self,
         r: &CreateEnvironment,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
+        let creating = self.2.load(Ordering::SeqCst);
         let observed = EnvironmentObservation {
             id: r.id.clone(),
             tenant: r.tenant.clone(),
-            phase: EnvironmentPhase::Running,
-            ready: true,
+            phase: if creating {
+                EnvironmentPhase::Creating
+            } else {
+                EnvironmentPhase::Running
+            },
+            ready: !creating,
             runtime_id: Some(format!("{}-runtime", r.id)),
             message: None,
+            failure: None,
         };
         self.0
             .lock()
@@ -135,6 +143,19 @@ impl Environment for Backend {
             .ok_or(EnvironmentError::NotFound)?;
         value.phase = EnvironmentPhase::Paused;
         value.ready = false;
+        Ok(value.clone())
+    }
+    async fn resume(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        let mut entries = self.0.lock().unwrap();
+        let value = entries
+            .get_mut(&(tenant.into(), id.into()))
+            .ok_or(EnvironmentError::NotFound)?;
+        value.phase = EnvironmentPhase::Running;
+        value.ready = true;
         Ok(value.clone())
     }
 }
@@ -317,6 +338,8 @@ async fn independent_activators_share_redis_identity() {
                 client,
             ))),
             request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
+            execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+            execd_access: false,
         });
     }
     let a = &clients[0];
@@ -387,6 +410,8 @@ async fn managed_binding_management_and_protocol_forwarding() {
     let api = Arc::new(AgentApi {
         managed: Arc::new(adx_agent_api::managed::ManagedService::new(control)),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     });
     let ext = AgentExtension::new(api.clone());
     let gateway = Arc::new(
@@ -619,6 +644,8 @@ async fn uuid_platform_routes_keep_their_existing_access_policy() {
             .await,
         ))),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     }));
     // A real Environment ID must not shadow a literal Platform route.
     let id = create_environment(api.as_ref()).await;
@@ -727,6 +754,8 @@ async fn only_managed_data_entrypoint_resolves_and_reuses_authenticated_identity
     let ext = Arc::new(AgentExtension::new(Arc::new(AgentApi {
         managed: Arc::new(adx_agent_api::managed::ManagedService::new(control)),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     })));
     let gateway = gateway.with_extension(ext.clone());
     // Even a UUID present in ADX state is a literal Environment target on shared routes.
@@ -823,6 +852,8 @@ async fn managed_http_entry_authenticates_before_creating_binding() {
             .await,
         ))),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     });
     let ext = Arc::new(AgentExtension::new(api));
     let gateway = Arc::try_unwrap(gateway)
@@ -1067,6 +1098,8 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             .await,
         ))),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     });
     let build_gateway = |auth, extension| {
         Arc::new(
@@ -1287,6 +1320,8 @@ async fn managed_http_and_ws_activation_are_bounded_by_the_entry_deadline() {
             .await,
         ))),
         request_timeout: std::time::Duration::from_secs(1),
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     };
     for protocol in ["http", "ws"] {
         let mut builder = Request::builder()
@@ -1328,6 +1363,8 @@ async fn managed_target_retry_uses_the_original_deadline() {
             .await,
         ))),
         request_timeout: std::time::Duration::from_secs(1),
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     };
     let mut request = Request::builder()
         .uri("/agent/http?target=urn:adx:template:demo:1")
@@ -1492,6 +1529,8 @@ async fn managed_ws_consumes_parameters_only_for_the_first_activation() {
             remote_control_arc(activator).await,
         ))),
         request_timeout: adx_agent_core::limits::AGENT_REQUEST_TIMEOUT,
+        execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+        execd_access: false,
     };
     let mut selected = None;
     for parameters in [
@@ -1806,6 +1845,8 @@ async fn unified_reference_traffic_reuses_the_requested_version_or_alias_scope()
             .with_extension(Arc::new(AgentExtension::new(Arc::new(AgentApi {
                 managed,
                 request_timeout: std::time::Duration::from_secs(3),
+                execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+                execd_access: false,
             })))),
     );
     for (reference, expected) in [
@@ -1860,6 +1901,8 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
         .with_extension(Arc::new(AgentExtension::new(Arc::new(AgentApi {
             managed: Arc::new(ManagedService::new(control)),
             request_timeout: std::time::Duration::from_secs(5),
+            execd_http_port: crate::agent_api::DEFAULT_EXECD_HTTP_PORT,
+            execd_access: false,
         }))));
     let (mut client, serving, connection) =
         connection(Arc::new(gateway), IngressSecurity::Tls).await;
@@ -1936,6 +1979,9 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
     serving.abort();
     connection.abort();
 }
+
+#[path = "agent_lifecycle_tests.rs"]
+mod lifecycle;
 
 #[tokio::test]
 async fn instance_access_preserves_http2_authority_for_shared_e2b_forwarding() {

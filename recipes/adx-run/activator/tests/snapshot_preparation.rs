@@ -227,6 +227,7 @@ impl Environment for Platform {
             ready: true,
             runtime_id: None,
             message: None,
+            failure: None,
         })
     }
     async fn pause(
@@ -242,6 +243,7 @@ impl Environment for Platform {
             ready: false,
             runtime_id: None,
             message: None,
+            failure: None,
         })
     }
     async fn get(
@@ -736,6 +738,7 @@ fn digitalmate_request(scope: Scope) -> ResolveRequest {
             bypass_cache: true,
             parameters: Some(b"workspace=w-actor".to_vec()),
             reuse_subject_binding: true,
+            wait_ready: false,
         },
         service: ServiceSelector {
             protocol: adx_agent_core::Protocol::Ws,

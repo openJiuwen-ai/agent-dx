@@ -70,4 +70,22 @@ impl Repository for MemoryRepository {
             })
             .collect()
     }
+    async fn index_page(
+        &self,
+        index: &Index,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let state = self.state.lock().await;
+        let Some(members) = state.indexes.get(index) else {
+            return Ok(Vec::new());
+        };
+        let start = after.map_or(Unbounded, |v| Excluded(v.to_owned()));
+        Ok(members
+            .range((start, Unbounded))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
 }

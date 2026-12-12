@@ -140,8 +140,11 @@ pub fn router_with_readiness(
     Ok(Router::new()
         .route("/internal/adx/v1/templates/publish", post(publish))
         .route("/internal/adx/v1/templates/get", post(template))
+        .route("/internal/adx/v1/templates/list", post(list_templates))
+        .route("/internal/adx/v1/templates/versions", post(list_versions))
         .route("/internal/adx/v1/aliases/get", post(alias))
         .route("/internal/adx/v1/aliases/put", post(update_alias))
+        .route("/internal/adx/v1/aliases/list", post(list_aliases))
         .route("/internal/adx/v1/prewarm/retire", post(retire_golden))
         .route("/internal/adx/v1/bindings/get", post(binding))
         .route("/internal/adx/v1/bindings/list", post(bindings))
@@ -149,6 +152,9 @@ pub fn router_with_readiness(
         .route("/internal/adx/v1/bindings/activate", post(activate))
         .route("/internal/adx/v1/bindings/resolve", post(resolve))
         .route("/internal/adx/v1/bindings/view", post(binding_view))
+        .route("/internal/adx/v1/bindings/status", post(binding_status))
+        .route("/internal/adx/v1/bindings/pause", post(pause))
+        .route("/internal/adx/v1/bindings/resume", post(resume))
         .layer(DefaultBodyLimit::max(limits::HTTP_JSON_BYTES))
         .route_layer(middleware::from_fn_with_state(s.clone(), authorize))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
@@ -289,16 +295,84 @@ async fn activate(
             "Activator initialization in progress".into(),
         ));
     };
-    match activator
-        .activate_with_parameters(
-            &r.scope,
-            r.expected_generation.as_deref(),
-            deadline,
-            r.bypass_cache,
-            r.parameters.as_deref(),
-        )
-        .await
-    {
+    match activator.activate_binding(&r, deadline).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => failure(e),
+    }
+}
+async fn binding_status(State(s): State<Service>, Json(r): Json<ScopeRequest>) -> Response {
+    let Ok(activator) = s.activator() else {
+        return failure(Error::Unavailable(
+            "Activator initialization in progress".into(),
+        ));
+    };
+    match activator.binding_status(&r.scope).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => failure(e),
+    }
+}
+async fn pause(
+    State(s): State<Service>,
+    axum::Extension(p): axum::Extension<Arc<RequestProgress>>,
+    axum::Extension(deadline): axum::Extension<u64>,
+    Json(r): Json<PauseRequest>,
+) -> Response {
+    p.start_write();
+    let Ok(activator) = s.activator() else {
+        return failure(Error::Unavailable(
+            "Activator initialization in progress".into(),
+        ));
+    };
+    match activator.pause_binding(&r, deadline).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => failure(e),
+    }
+}
+async fn resume(
+    State(s): State<Service>,
+    axum::Extension(p): axum::Extension<Arc<RequestProgress>>,
+    Json(r): Json<ScopeRequest>,
+) -> Response {
+    p.start_write();
+    let Ok(activator) = s.activator() else {
+        return failure(Error::Unavailable(
+            "Activator initialization in progress".into(),
+        ));
+    };
+    match activator.resume_binding(&r.scope).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => failure(e),
+    }
+}
+async fn list_templates(State(s): State<Service>, Json(r): Json<TemplateList>) -> Response {
+    let Ok(activator) = s.activator() else {
+        return failure(Error::Unavailable(
+            "Activator initialization in progress".into(),
+        ));
+    };
+    match activator.list_templates(&r).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => failure(e),
+    }
+}
+async fn list_versions(State(s): State<Service>, Json(r): Json<VersionList>) -> Response {
+    let Ok(activator) = s.activator() else {
+        return failure(Error::Unavailable(
+            "Activator initialization in progress".into(),
+        ));
+    };
+    match activator.list_versions(&r).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => failure(e),
+    }
+}
+async fn list_aliases(State(s): State<Service>, Json(r): Json<AliasList>) -> Response {
+    let Ok(activator) = s.activator() else {
+        return failure(Error::Unavailable(
+            "Activator initialization in progress".into(),
+        ));
+    };
+    match activator.list_aliases(&r).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => failure(e),
     }

@@ -1,5 +1,5 @@
 //! Standalone Activator adapter for the existing API Server management API.
-use crate::environment_request::{self, observation, paused, validate_identity};
+use crate::environment_request::{self, observation, paused, resumed, validate_identity};
 use adx_agent_core::network::PlatformEgress;
 use adx_agent_core::{
     environment::*,
@@ -424,42 +424,39 @@ impl HttpEnvironment {
         }
     }
 
-    async fn pause(
+    /// Build the POST for one Environment lifecycle action, authenticated for the tenant.
+    fn lifecycle_request(
         &self,
         tenant: &str,
         id: &str,
-        timeout_seconds: u64,
-        attempt: Option<u8>,
-    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        action: &str,
+    ) -> Result<reqwest::RequestBuilder, EnvironmentError> {
         validate_identity(tenant)?;
         validate_identity(id)?;
-        if !(1..=3600).contains(&timeout_seconds) {
-            return Err(EnvironmentError::Invalid(
-                "pause timeout_seconds out of API bounds 1..=3600".into(),
-            ));
-        }
-        let mut url = self
-            .base
-            .join(ENVIRONMENT_PATH)
-            .map_err(|_| EnvironmentError::Invalid("invalid API Server URL".into()))?;
+        let invalid = || EnvironmentError::Invalid("invalid API Server URL".into());
+        let mut url = self.base.join(ENVIRONMENT_PATH).map_err(|_| invalid())?;
         url.path_segments_mut()
-            .map_err(|_| EnvironmentError::Invalid("invalid API Server URL".into()))?
+            .map_err(|_| invalid())?
             .push(id)
-            .push("pause");
+            .push(action);
         let (builder, _) =
             self.apply_auth(self.client.request(Method::POST, url), tenant, || {
                 EnvironmentError::Unavailable("Platform tenant credential is not configured".into())
             })?;
-        let request = builder
-            .timeout(environment_request::pause_response_timeout(timeout_seconds))
-            .header(
-                "x-adx-request-id",
-                environment_request::pause_attempt_operation_id(tenant, id, attempt)?,
-            )
-            .json(&environment_request::pause_input(timeout_seconds));
+        Ok(builder)
+    }
+
+    /// Complete a lifecycle write and return its decoded `data` payload. The request was
+    /// sent, so an unreadable or unexpected response is an unknown outcome; the caller
+    /// classifies an explicit missing target through `absent`.
+    async fn lifecycle_response(
+        &self,
+        request: reqwest::RequestBuilder,
+        absent: EnvironmentError,
+    ) -> Result<Value, EnvironmentError> {
         let uncertain = || {
             EnvironmentError::OutcomeUnknown(
-                "Environment pause response unavailable; query the original ID".into(),
+                "Environment lifecycle response unavailable; query the original ID".into(),
             )
         };
         let mut response = request.send().await.map_err(|error| {
@@ -484,16 +481,14 @@ impl HttpEnvironment {
             body.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            // A pause is a write: a missing target is unknown (re-query the original ID),
-            // not confirmed absence, matching the gateway bridge's write semantics. This
-            // mirrors the create path, where only delete maps NOT_FOUND to confirmed absence.
             return Err(match status {
                 StatusCode::BAD_REQUEST => {
                     EnvironmentError::Invalid("API Server rejected request".into())
                 }
                 StatusCode::CONFLICT => {
-                    EnvironmentError::Conflict("Environment pause conflict".into())
+                    EnvironmentError::Conflict("Environment lifecycle conflict".into())
                 }
+                StatusCode::NOT_FOUND => absent,
                 StatusCode::UNAUTHORIZED => {
                     EnvironmentError::Unavailable("API Server credential rejected".into())
                 }
@@ -515,8 +510,61 @@ impl HttpEnvironment {
             .and_then(Value::as_str)
             .ok_or_else(uncertain)?;
         let decoded = STANDARD.decode(encoded).map_err(|_| uncertain())?;
-        let result: Value = serde_json::from_slice(&decoded).map_err(|_| uncertain())?;
+        serde_json::from_slice(&decoded).map_err(|_| uncertain())
+    }
+
+    async fn pause(
+        &self,
+        tenant: &str,
+        id: &str,
+        timeout_seconds: u64,
+        operation_id: String,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        if !(1..=3600).contains(&timeout_seconds) {
+            return Err(EnvironmentError::Invalid(
+                "pause timeout_seconds out of API bounds 1..=3600".into(),
+            ));
+        }
+        let request = self
+            .lifecycle_request(tenant, id, "pause")?
+            .timeout(environment_request::pause_response_timeout(timeout_seconds))
+            .header("x-adx-request-id", operation_id)
+            .json(&environment_request::pause_input(timeout_seconds));
+        // A pause is a write: a missing target is unknown (re-query the original ID),
+        // not confirmed absence, matching the gateway bridge's write semantics. This
+        // mirrors the create path, where only delete maps NOT_FOUND to confirmed absence.
+        let result = self
+            .lifecycle_response(
+                request,
+                EnvironmentError::OutcomeUnknown(
+                    "Environment pause response unavailable; query the original ID".into(),
+                ),
+            )
+            .await?;
         paused(tenant, id, &result)
+    }
+
+    async fn resume(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        let request = self
+            .lifecycle_request(tenant, id, "resume")?
+            .timeout(self.timeout)
+            .header(
+                "x-adx-request-id",
+                environment_request::resume_operation_id(tenant, id)?,
+            );
+        // The caller confirmed the Environment before sending, so an explicit missing
+        // target is a definite rejection rather than an unknown outcome.
+        let result = self
+            .lifecycle_response(
+                request,
+                EnvironmentError::Conflict("Environment is not available for resume".into()),
+            )
+            .await?;
+        resumed(tenant, id, &result)
     }
 }
 #[async_trait]
@@ -753,7 +801,8 @@ impl Environment for HttpEnvironment {
         id: &str,
         timeout_seconds: u64,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
-        HttpEnvironment::pause(self, tenant, id, timeout_seconds, None).await
+        let operation = environment_request::pause_attempt_operation_id(tenant, id, None)?;
+        HttpEnvironment::pause(self, tenant, id, timeout_seconds, operation).await
     }
     async fn pause_attempt(
         &self,
@@ -762,6 +811,23 @@ impl Environment for HttpEnvironment {
         timeout_seconds: u64,
         attempt: u8,
     ) -> Result<EnvironmentObservation, EnvironmentError> {
-        HttpEnvironment::pause(self, tenant, id, timeout_seconds, Some(attempt)).await
+        let operation = environment_request::pause_attempt_operation_id(tenant, id, Some(attempt))?;
+        HttpEnvironment::pause(self, tenant, id, timeout_seconds, operation).await
+    }
+    async fn pause_with_new_identity(
+        &self,
+        tenant: &str,
+        id: &str,
+        timeout_seconds: u64,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        let operation = environment_request::pause_unique_operation_id(tenant, id)?;
+        HttpEnvironment::pause(self, tenant, id, timeout_seconds, operation).await
+    }
+    async fn resume(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<EnvironmentObservation, EnvironmentError> {
+        HttpEnvironment::resume(self, tenant, id).await
     }
 }

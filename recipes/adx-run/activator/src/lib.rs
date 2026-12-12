@@ -13,7 +13,10 @@ use adx_agent_core::environment::{
 };
 pub use adx_agent_core::error::{Error, Result};
 use adx_agent_core::{
-    activator::{ActivationRequest, Target},
+    activator::{
+        ActivationRequest, AliasList, AliasPage, BindingStatus, PauseRequest, Target, TemplateList,
+        TemplatePage, VersionList, VersionPage,
+    },
     AgentBinding, BindingPhase, EnvironmentRef, Scope, SecondaryIntent, TemplateVersion,
 };
 use adx_agent_store::{AgentState, PreparedTemplate, PublishedTemplate, RolloutProgress};
@@ -60,6 +63,14 @@ struct Binding {
 }
 
 const CANDIDATE_PAUSE_TIMEOUT_SECONDS: u64 = 60;
+/// Checkpoint capture budget when neither the request nor the template specifies one.
+const DEFAULT_PAUSE_TIMEOUT_SECONDS: u64 = 300;
+/// Largest capture budget accepted by the Platform pause API.
+const MAX_PAUSE_TIMEOUT_SECONDS: u64 = 3600;
+const ACTIVATION_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Time left unused at the deadline so one last activation round can answer `NotReady`
+/// instead of being cut off as an unknown outcome.
+const ACTIVATION_DEADLINE_RESERVE: Duration = Duration::from_millis(500);
 
 pub struct Activator {
     state: AgentState,
@@ -730,6 +741,261 @@ impl Activator {
         }
         Ok(self.state.list_bindings(query).await?)
     }
+
+    /// Authoritative Binding together with the Platform state of its current Environment.
+    /// Reads only: no Binding or Environment is created and no Environment is woken.
+    pub async fn binding_status(&self, scope: &Scope) -> Result<BindingStatus> {
+        scope.validate().map_err(Error::Invalid)?;
+        let binding = self.binding(scope).await?;
+        let observed = self.current_observation(&binding).await?;
+        Ok(BindingStatus::new(binding, observed))
+    }
+
+    /// Observe the current Environment of a Binding. The identity is checked so that a
+    /// transport mix-up cannot be reported as the state of another Environment.
+    async fn current_observation(
+        &self,
+        binding: &AgentBinding,
+    ) -> Result<Option<EnvironmentObservation>> {
+        let observed = self
+            .environment
+            .get(&binding.scope.tenant, &binding.current.environment_id)
+            .await?;
+        if let Some(observed) = &observed {
+            Self::validate_observation(binding, &binding.current, observed)?;
+        }
+        Ok(observed)
+    }
+
+    /// Resolve the checkpoint capture budget: the request value first, then the template's
+    /// pause policy, then 300 seconds.
+    ///
+    /// Platform answers pause only after the checkpoint is published, so the budget plus
+    /// the publication grace must fit the remaining request time. Otherwise the pause could
+    /// only end as an unknown outcome. The two sources are handled differently:
+    ///
+    /// - A budget passed by the caller is a requirement. One that does not fit is rejected
+    ///   with `Invalid` before Platform is called.
+    /// - A derived budget only bounds the capture, which normally takes far less time. It
+    ///   is narrowed to what this request can wait for. If not even one second of capture
+    ///   plus the grace fits, the pause is rejected.
+    async fn pause_timeout_seconds(
+        &self,
+        binding: &AgentBinding,
+        requested: Option<u64>,
+        deadline: u64,
+    ) -> Result<u64> {
+        let timeout_seconds = match requested {
+            Some(seconds) => seconds,
+            None => self
+                .state
+                .published_template(
+                    &binding.scope.tenant,
+                    &binding.scope.template,
+                    &binding.current.version,
+                )
+                .await?
+                .and_then(|published| published.template.lifecycle.pause)
+                .map_or(DEFAULT_PAUSE_TIMEOUT_SECONDS, |pause| pause.timeout_seconds),
+        };
+        if !(1..=MAX_PAUSE_TIMEOUT_SECONDS).contains(&timeout_seconds) {
+            return Err(Error::Invalid(format!(
+                "pause timeout_seconds must be between 1 and {MAX_PAUSE_TIMEOUT_SECONDS}; got {timeout_seconds}"
+            )));
+        }
+        let grace = environment_request::PAUSE_PUBLICATION_GRACE_SECONDS;
+        let remaining = adx_agent_core::transport::remaining_time(deadline).as_secs();
+        if timeout_seconds.saturating_add(grace) <= remaining {
+            return Ok(timeout_seconds);
+        }
+        match requested {
+            Some(_) => Err(Error::Invalid(format!(
+                "pause timeout_seconds {timeout_seconds} plus the {grace} second publication grace exceeds the request deadline; pass a smaller timeout_seconds or extend the request timeout"
+            ))),
+            None => remaining.checked_sub(grace).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "the request deadline leaves less than {} seconds; pausing needs one second of capture time plus the {grace} second publication grace",
+                    grace + 1
+                ))
+            }),
+        }
+    }
+
+    /// Pause the current Environment of a Binding. The Binding identity is unchanged.
+    /// A Binding that is being deleted or upgraded is rejected before Platform is called.
+    pub async fn pause_binding(
+        &self,
+        request: &PauseRequest,
+        deadline: u64,
+    ) -> Result<BindingStatus> {
+        let scope = &request.scope;
+        scope.validate().map_err(Error::Invalid)?;
+        let binding = self.binding(scope).await?;
+        if binding.phase != BindingPhase::Active {
+            return Err(Error::Conflict("binding is deleting".into()));
+        }
+        if binding.secondary.is_some() {
+            return Err(Error::Conflict("binding is being upgraded".into()));
+        }
+        let tenant = &binding.scope.tenant;
+        let id = &binding.current.environment_id;
+        let Some(current) = self.current_observation(&binding).await? else {
+            return Err(Error::Conflict(
+                "Environment is not available for pause".into(),
+            ));
+        };
+        if current.phase == EnvironmentPhase::Paused {
+            return Ok(BindingStatus::new(binding, Some(current)));
+        }
+        if matches!(
+            current.phase,
+            EnvironmentPhase::Creating | EnvironmentPhase::Failed | EnvironmentPhase::Deleted
+        ) {
+            return Err(Error::Conflict(
+                "Environment cannot be paused in its current state".into(),
+            ));
+        }
+        let timeout_seconds = self
+            .pause_timeout_seconds(&binding, request.timeout_seconds, deadline)
+            .await?;
+        // Each pause needs a new platform operation: repeating the identity of an earlier
+        // pause is rejected once the Environment has resumed.
+        let paused = match self
+            .environment
+            .pause_with_new_identity(tenant, id, timeout_seconds)
+            .await
+        {
+            Ok(paused) => paused,
+            // Another request may have paused the Environment first. One re-read decides:
+            // Paused is the requested outcome; anything else returns the rejection.
+            Err(error @ (EnvironmentError::Conflict(_) | EnvironmentError::Invalid(_))) => {
+                if let Some(current) = self.current_observation(&binding).await? {
+                    if current.phase == EnvironmentPhase::Paused {
+                        return Ok(BindingStatus::new(binding, Some(current)));
+                    }
+                }
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        Self::validate_observation(&binding, &binding.current, &paused)?;
+        if paused.phase != EnvironmentPhase::Paused {
+            return Err(Error::OutcomeUnknown(
+                "Environment pause did not commit Paused".into(),
+            ));
+        }
+        let observed = self.current_observation(&binding).await?;
+        Ok(BindingStatus::new(binding, observed))
+    }
+
+    /// Resume the current Environment of a Binding; returns after Platform commits
+    /// Running. The Binding identity is unchanged, and an upgrade in progress does not
+    /// block the resume because it only wakes the current Environment.
+    pub async fn resume_binding(&self, scope: &Scope) -> Result<BindingStatus> {
+        scope.validate().map_err(Error::Invalid)?;
+        let binding = self.binding(scope).await?;
+        if binding.phase != BindingPhase::Active {
+            return Err(Error::Conflict("binding is deleting".into()));
+        }
+        let Some(current) = self.current_observation(&binding).await? else {
+            return Err(Error::Conflict(
+                "Environment is not available for resume".into(),
+            ));
+        };
+        if current.phase == EnvironmentPhase::Running {
+            return Ok(BindingStatus::new(binding, Some(current)));
+        }
+        if matches!(
+            current.phase,
+            EnvironmentPhase::Creating | EnvironmentPhase::Failed | EnvironmentPhase::Deleted
+        ) {
+            return Err(Error::Conflict(
+                "Environment cannot be resumed in its current state".into(),
+            ));
+        }
+        let resumed = self
+            .environment
+            .resume(&binding.scope.tenant, &binding.current.environment_id)
+            .await?;
+        Self::validate_observation(&binding, &binding.current, &resumed)?;
+        if resumed.phase != EnvironmentPhase::Running {
+            return Err(Error::OutcomeUnknown(
+                "Environment resume did not commit Running".into(),
+            ));
+        }
+        let observed = self.current_observation(&binding).await?;
+        Ok(BindingStatus::new(binding, observed))
+    }
+
+    pub async fn list_templates(&self, query: &TemplateList) -> Result<TemplatePage> {
+        query.validate().map_err(Error::Invalid)?;
+        Ok(self.state.list_templates(query).await?)
+    }
+
+    /// Published version numbers of one template. An unpublished template is NotFound.
+    pub async fn list_versions(&self, query: &VersionList) -> Result<VersionPage> {
+        query.validate().map_err(Error::Invalid)?;
+        self.require_template(&query.tenant, &query.template)
+            .await?;
+        Ok(self.state.list_versions(query).await?)
+    }
+
+    /// Aliases of one template. An unpublished template is NotFound.
+    pub async fn list_aliases(&self, query: &AliasList) -> Result<AliasPage> {
+        query.validate().map_err(Error::Invalid)?;
+        self.require_template(&query.tenant, &query.template)
+            .await?;
+        Ok(self.state.list_aliases(query).await?)
+    }
+
+    /// A template exists once its version sequence record exists.
+    async fn require_template(&self, tenant: &str, template: &str) -> Result<()> {
+        self.state
+            .template_sequence(tenant, template)
+            .await?
+            .ok_or(Error::NotFound)
+            .map(|_| ())
+    }
+
+    /// Activate a Binding for an explicit request. With `wait_ready`, a Creating
+    /// Environment is polled until Platform reports another phase or the request
+    /// deadline approaches; the latter returns `NotReady` with the Binding preserved.
+    pub async fn activate_binding(
+        &self,
+        request: &ActivationRequest,
+        deadline: u64,
+    ) -> Result<Target> {
+        loop {
+            let error = match self.activate_selected(request, deadline, None).await {
+                Ok((target, _)) => return Ok(target),
+                Err(error) => error,
+            };
+            if !request.wait_ready || !matches!(error, Error::NotReady(_)) {
+                return Err(error);
+            }
+            let binding = self.binding(&request.scope).await?;
+            if !self.await_creation(&binding, deadline).await? {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Wait at least one poll interval, then return once the current Environment left
+    /// `Creating`, or false when the deadline is too close to finish another round.
+    async fn await_creation(&self, binding: &AgentBinding, deadline: u64) -> Result<bool> {
+        let remaining = adx_agent_core::transport::remaining_time(deadline);
+        if remaining <= ACTIVATION_DEADLINE_RESERVE {
+            return Ok(false);
+        }
+        tokio::time::sleep(ACTIVATION_POLL_INTERVAL.min(remaining - ACTIVATION_DEADLINE_RESERVE))
+            .await;
+        let creating = self
+            .current_observation(binding)
+            .await?
+            .is_some_and(|observed| observed.phase == EnvironmentPhase::Creating);
+        Ok(!creating)
+    }
+
     fn validate_observation(
         binding: &AgentBinding,
         environment: &EnvironmentRef,
@@ -786,6 +1052,7 @@ impl Activator {
                 bypass_cache,
                 parameters: parameters.map(<[u8]>::to_vec),
                 reuse_subject_binding: false,
+                wait_ready: false,
             },
             deadline_unix_ms,
             None,
