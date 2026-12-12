@@ -127,7 +127,7 @@ impl AgentState {
                 .transpose()?;
             let now = self.store.time_ms().await?;
             if let Some(session) = &saved {
-                if session.phase != SessionPhase::Active {
+                if matches!(session.phase, SessionPhase::Closing | SessionPhase::Closed) {
                     return Err(Error::Conflict("session is no longer open".into()));
                 }
                 if session
@@ -146,9 +146,40 @@ impl AgentState {
             if pool.control.retiring && saved.is_none() {
                 return Err(Error::Unavailable("service pool is retiring".into()));
             }
+            let mut old_attachment = None;
+            let replacing = if let Some(session) = saved
+                .as_ref()
+                .filter(|session| session.phase == SessionPhase::RecoveryRequired)
+            {
+                if pool.control.retiring {
+                    return Err(Error::Conflict("service pool is retiring".into()));
+                }
+                if session.in_flight != 0 {
+                    return Ok(Admission::WaitingForReplacement);
+                }
+                if !session.member_detached {
+                    let key = mapped_member_key(scope, &session.mapping)?;
+                    if let Some(record) = self.store.get(&key).await? {
+                        let member: ServiceMember = record.decode()?;
+                        if member.generation == session.mapping.binding_generation
+                            && member.environment_id == session.mapping.environment_id
+                            && member.runtime_id.as_deref() == Some(&session.mapping.runtime_id)
+                            && member.old_runtime_stopped()
+                        {
+                            old_attachment = Some((key, record, member));
+                        }
+                    }
+                    if old_attachment.is_none() {
+                        return Ok(Admission::WaitingForReplacement);
+                    }
+                }
+                true
+            } else {
+                false
+            };
             let version = match &saved {
-                Some(session) => session.mapping.version.clone(),
-                None => pool
+                Some(session) if !replacing => session.mapping.version.clone(),
+                _ => pool
                     .config
                     .select(&scope.session)
                     .map_err(Error::Invalid)?
@@ -163,15 +194,26 @@ impl AgentState {
                 .select(&template.service)
                 .map_err(Error::Invalid)?;
             let candidate = match &saved {
-                Some(session) => self.pinned_candidate(session).await?,
-                None => self.new_session_candidate(scope, &version).await?,
+                Some(session) if !replacing => self.pinned_candidate(session).await?,
+                _ => {
+                    let exclude = saved
+                        .as_ref()
+                        .map(|session| session.mapping.member_id.as_str());
+                    self.new_session_candidate(scope, &version, exclude).await?
+                }
             };
             let Some((key, member_record, mut member)) = candidate else {
+                if saved.is_some() && !pool.control.retiring {
+                    return Ok(Admission::WaitingForReplacement);
+                }
                 return Err(Error::Unavailable(
                     "selected version has no ready member".into(),
                 ));
             };
             if member.running_requests >= pool.policy.max_concurrency_per_replica {
+                if replacing {
+                    return Ok(Admission::WaitingForReplacement);
+                }
                 return Ok(Admission::Full {
                     wait_ms: pool.policy.admission_wait_ms(&template),
                     version,
@@ -181,7 +223,7 @@ impl AgentState {
             if deadline <= now {
                 return Ok(Admission::DeadlineElapsed);
             }
-            let first = saved.is_none();
+            let attach = replacing || saved.is_none();
             let idle_cutoff = saved
                 .as_ref()
                 .and_then(|session| session.idle_deadline_unix_ms);
@@ -190,7 +232,8 @@ impl AgentState {
                 .runtime_id
                 .clone()
                 .ok_or_else(|| Error::Corrupt("routable member has no runtime".into()))?;
-            let mut session = saved.unwrap_or_else(|| Session {
+            let previous_mapping = saved.as_ref().map(|session| session.mapping.clone());
+            let mut session = saved.filter(|_| !replacing).unwrap_or_else(|| Session {
                 scope: scope.clone(),
                 mapping: SessionMapping {
                     version,
@@ -242,14 +285,28 @@ impl AgentState {
                 put(&receipt_key, &receipt)?,
                 put(&unsettled, &receipt.request)?,
             ];
-            if first {
+            let mut deletes = Vec::new();
+            if let Some((old_key, old_record, mut old_member)) = old_attachment {
+                let previous_mapping = previous_mapping
+                    .ok_or_else(|| Error::Corrupt("replacement has no previous mapping".into()))?;
+                let active = active_key(scope, &previous_mapping)?;
+                let Some(active_record) = self.store.get(&active).await? else {
+                    continue;
+                };
+                decrement(&mut old_member.sessions)?;
+                checks.push(check(&old_key, &old_record));
+                checks.push(check(&active, &active_record));
+                writes.push(put(&old_key, &old_member)?);
+                deletes.push(active);
+            }
+            if attach {
                 let active_key = active_key(scope, &session.mapping)?;
                 increment(&mut member.sessions)?;
                 checks.push(missing(&active_key));
                 writes.push(put(&active_key, &session.scope)?);
             }
             writes.push(put(&key, &member)?);
-            let tx = Transaction::new(checks, writes)?.with_time_bounds(
+            let tx = Transaction::with_deletes(checks, writes, deletes)?.with_time_bounds(
                 None,
                 Some(idle_cutoff.map_or(deadline, |cutoff| cutoff.min(deadline))),
             );
@@ -325,6 +382,7 @@ impl AgentState {
         &self,
         scope: &SessionScope,
         version: &str,
+        exclude_member: Option<&str>,
     ) -> Result<Option<(Key, Record, ServiceMember)>> {
         let index = Index::service_members(&scope.tenant, &scope.template, &scope.alias);
         let mut cursor = None;
@@ -336,6 +394,7 @@ impl AgentState {
                 cursor = Some(position);
                 let member: ServiceMember = record.decode()?;
                 if member.phase == ServiceMemberPhase::Ready
+                    && exclude_member != Some(member.binding.binding_id.as_str())
                     && member.binding.template_ref.name() == version
                     && member.route_ready
                     && member.runtime_id.is_some()
@@ -365,6 +424,13 @@ impl AgentState {
         let cutoff = saved
             .idle_deadline_unix_ms
             .ok_or_else(|| Error::Corrupt("missing idle cutoff".into()))?;
+        if saved.member_detached {
+            let tx =
+                Transaction::with_deletes(vec![check(key, record)], vec![], vec![key.clone()])?
+                    .with_time_bounds(Some(cutoff), None);
+            self.store.commit(&tx).await?;
+            return Ok(());
+        }
         let member_key = mapped_member_key(&saved.scope, &saved.mapping)?;
         let member_record = self.store.get(&member_key).await?;
         let active = active_key(&saved.scope, &saved.mapping)?;

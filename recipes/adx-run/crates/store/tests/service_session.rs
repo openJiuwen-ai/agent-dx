@@ -724,6 +724,15 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     a.complete_service_request(&one, &first.admission_id)
         .await
         .unwrap();
+    let automatic = request("tenant", "prod", "auto-pinned", "one", Some(120));
+    let Admission::Reserved(automatic_first) =
+        a.try_admit_service(&automatic, deadline).await.unwrap()
+    else {
+        panic!("initial automatic affinity");
+    };
+    a.complete_service_request(&automatic, &automatic_first.admission_id)
+        .await
+        .unwrap();
     let old = a
         .service_member_by_environment("tenant", &first.mapping.environment_id)
         .await
@@ -802,6 +811,23 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::RuntimeStopped)
         .await
         .unwrap();
+    let next = request("tenant", "prod", "auto-pinned", "next", Some(120));
+    let Admission::Reserved(rebound) = a.try_admit_service(&next, deadline).await.unwrap() else {
+        panic!("new request must reserve against the replacement");
+    };
+    assert_eq!(rebound.mapping.runtime_id, "runtime2");
+    assert_ne!(rebound.mapping.revision, automatic_first.mapping.revision);
+    assert!(matches!(
+        a.try_admit_service(&automatic, deadline).await.unwrap(),
+        Admission::Duplicate(receipt) if receipt.mapping == automatic_first.mapping
+    ));
+    a.complete_service_request(&next, &rebound.admission_id)
+        .await
+        .unwrap();
+    let saved = a.session(&automatic.scope).await.unwrap().unwrap();
+    assert_eq!(saved.phase, SessionPhase::Active);
+    assert_eq!(saved.mapping, rebound.mapping);
+    assert_eq!(saved.in_flight, 0);
     let rebuild = PoolCommand {
         scope: scope.clone(),
         operation_id: "rebuild".into(),

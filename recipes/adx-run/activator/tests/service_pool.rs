@@ -528,7 +528,8 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
     use std::sync::atomic::AtomicU64;
     let clock = Arc::new(AtomicU64::new(1000));
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
-    let service = Arc::new(Activator::new(state.clone(), Arc::new(Platform::default())));
+    let platform = Arc::new(Platform::default());
+    let service = Arc::new(Activator::new(state.clone(), platform.clone()));
     let draft: TemplateDraft = serde_json::from_value(json!({
         "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
         "resources":{"cpu_millis":1000,"memory_mib":512},
@@ -549,6 +550,17 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
         .observe_service_member(&member, ServiceMemberPhase::Ready, Some("runtime"))
         .await
         .unwrap();
+    platform.records.lock().unwrap().insert(
+        member.environment_id.clone(),
+        EnvironmentObservation {
+            id: member.environment_id,
+            tenant: "tenant".into(),
+            phase: EnvironmentPhase::Running,
+            ready: true,
+            runtime_id: Some("runtime".into()),
+            message: None,
+        },
+    );
     let request = |id: String| AdmissionRequest {
         scope: SessionScope {
             tenant: "tenant".into(),
@@ -907,6 +919,14 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     assert_eq!(pool.draining_by_version.values().sum::<u32>(), 0);
     assert_eq!(*platform.deletions.lock().unwrap(), [old.environment_id]);
 
+    idle_request.request_id = "fresh".into();
+    assert!(matches!(
+        state
+            .try_admit_service(&idle_request, deadline)
+            .await
+            .unwrap(),
+        Admission::WaitingForReplacement
+    ));
     let replacement = &current[0].1;
     let replacement_runtime = format!("runtime-{}", replacement.environment_id);
     platform
@@ -928,11 +948,6 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
         state.try_admit_service(&request, deadline).await.unwrap(),
         Admission::Duplicate(_)
     ));
-    idle_request.request_id = "fresh".into();
-    assert!(state
-        .try_admit_service(&idle_request, deadline)
-        .await
-        .is_err());
     state
         .command_service_pool(&PoolCommand {
             scope: AliasRequest {

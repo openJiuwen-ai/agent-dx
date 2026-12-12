@@ -2,7 +2,9 @@
 use adx_activator::Activator;
 use adx_agent_api::{activator::ActivatorClient, managed::ManagedService, request::RequestContext};
 use adx_agent_core::{
-    environment::{CreateEnvironment, Environment, EnvironmentError, EnvironmentObservation},
+    environment::{
+        CreateEnvironment, Environment, EnvironmentError, EnvironmentObservation, EnvironmentPhase,
+    },
     TemplateVersion,
 };
 use adx_agent_gateway::{agent_api::AgentApi, AgentExtension};
@@ -13,7 +15,10 @@ use data_plane_gateway::ingress::{
     RouteStore,
 };
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 #[derive(Debug)]
 struct Identity;
@@ -32,7 +37,8 @@ impl CredentialVerifier for Identity {
     }
 }
 
-struct UnsupportedBackend;
+#[derive(Default)]
+struct UnsupportedBackend(Mutex<Option<EnvironmentObservation>>);
 #[async_trait::async_trait]
 impl Environment for UnsupportedBackend {
     async fn create(
@@ -46,10 +52,16 @@ impl Environment for UnsupportedBackend {
 
     async fn get(
         &self,
-        _tenant: &str,
-        _id: &str,
+        tenant: &str,
+        id: &str,
     ) -> Result<Option<EnvironmentObservation>, EnvironmentError> {
-        Ok(None)
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|record| record.tenant == tenant && record.id == id)
+            .cloned())
     }
 
     async fn delete(
@@ -111,10 +123,8 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             }))
             .unwrap();
             let state = AgentState::new(Arc::new(MemoryRepository::default()));
-            let activator = Arc::new(Activator::new(
-                state.clone(),
-                Arc::new(UnsupportedBackend),
-            ));
+            let backend = Arc::new(UnsupportedBackend::default());
+            let activator = Arc::new(Activator::new(state.clone(), backend.clone()));
             let token = "agent-ingress-stack-test-token-32-bytes";
             let timeout = Duration::from_secs(5);
             let app = adx_activator::server::router(activator, token, timeout).unwrap();
@@ -238,6 +248,14 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
             let alias = state.update_alias(&alias).await.unwrap();
             let member = state.reserve_service_member(&alias.config, &alias.revision, "1", None).await.unwrap().unwrap();
             state.observe_service_member(&member, ServiceMemberPhase::Ready, Some("runtime")).await.unwrap();
+            *backend.0.lock().unwrap() = Some(EnvironmentObservation {
+                id: member.environment_id.clone(),
+                tenant: "tenant".into(),
+                phase: EnvironmentPhase::Running,
+                ready: true,
+                runtime_id: Some("runtime".into()),
+                message: None,
+            });
             let mut occupied = Vec::new();
             for index in 0..8 {
                 let input = AdmissionRequest {

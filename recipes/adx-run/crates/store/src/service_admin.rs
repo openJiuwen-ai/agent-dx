@@ -355,7 +355,11 @@ impl AgentState {
                             let version =
                                 pool.config.select(&scope.session).map_err(Error::Invalid)?;
                             let (candidate, candidate_record, mut replacement) = self
-                                .new_session_candidate(&scope, version)
+                                .new_session_candidate(
+                                    &scope,
+                                    version,
+                                    Some(&session.mapping.member_id),
+                                )
                                 .await?
                                 .ok_or_else(|| {
                                     Error::Unavailable("no ready replacement session member".into())

@@ -452,7 +452,7 @@ impl Activator {
             .await?)
     }
 
-    async fn confirm_member_deletion(&self, member: &ServiceMember) -> Result<bool> {
+    pub(crate) async fn confirm_member_deletion(&self, member: &ServiceMember) -> Result<bool> {
         let Some(runtime_id) = &member.runtime_id else {
             return Ok(false);
         };

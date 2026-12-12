@@ -118,6 +118,7 @@ pub enum Admission {
         version: String,
         new_session: bool,
     },
+    WaitingForReplacement,
     DeadlineElapsed,
 }
 

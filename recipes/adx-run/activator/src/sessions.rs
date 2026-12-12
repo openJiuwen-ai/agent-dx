@@ -1,10 +1,15 @@
 //! Bounded wait around the shared Store admission transaction.
 use crate::{Activator, Error, Result};
+use adx_agent_core::environment::EnvironmentPhase;
 use adx_agent_core::{
-    session::{Admission, AdmissionRequest, Receipt, ReceiptUpdate, ReceiptUpdateKind},
+    session::{
+        Admission, AdmissionRequest, Receipt, ReceiptUpdate, ReceiptUpdateKind, SessionPhase,
+        SessionScope,
+    },
     transport::RequestProgress,
     Scope,
 };
+use adx_agent_store::RuntimeFailureEvidence;
 use std::time::Duration;
 
 impl Activator {
@@ -14,6 +19,14 @@ impl Activator {
         request_deadline: u64,
         progress: &RequestProgress,
     ) -> Result<Receipt> {
+        request.validate().map_err(Error::Invalid)?;
+        let remaining = request_deadline.saturating_sub(self.state.service_time_ms().await?);
+        tokio::time::timeout(
+            Duration::from_millis(remaining),
+            self.refresh_session_affinity(&request.scope),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("request deadline expired before admission".into()))??;
         let mut wait_deadline = None;
         let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 20);
         loop {
@@ -38,6 +51,12 @@ impl Activator {
                 }
                 Admission::DeadlineElapsed => {
                     return Err(Error::Unavailable("admission deadline elapsed".into()))
+                }
+                Admission::WaitingForReplacement => {
+                    wait_deadline = None;
+                    let remaining =
+                        request_deadline.saturating_sub(self.state.service_time_ms().await?);
+                    tokio::time::sleep(Duration::from_millis((100 + jitter).min(remaining))).await;
                 }
                 Admission::Full {
                     wait_ms,
@@ -71,6 +90,66 @@ impl Activator {
                 }
             }
         }
+    }
+
+    async fn refresh_session_affinity(&self, scope: &SessionScope) -> Result<()> {
+        let Some(session) = self.state.session(scope).await? else {
+            return Ok(());
+        };
+        if session.phase != SessionPhase::Active {
+            return Ok(());
+        }
+        let mapping = &session.mapping;
+        let Some(member) = self
+            .state
+            .service_member_by_environment(&scope.tenant, &mapping.environment_id)
+            .await?
+        else {
+            return Ok(());
+        };
+        if member.alias != scope.alias
+            || member.binding.template != scope.template
+            || member.generation != mapping.binding_generation
+            || member.runtime_id.as_deref() != Some(&mapping.runtime_id)
+        {
+            return Ok(());
+        }
+        let observed = match self
+            .environment
+            .get(&scope.tenant, &member.environment_id)
+            .await
+        {
+            Ok(observed) => observed,
+            Err(error) => {
+                tracing::debug!(%error, "Session runtime status could not be refreshed");
+                return Ok(());
+            }
+        };
+        if observed.as_ref().is_some_and(|environment| {
+            !matches!(
+                environment.phase,
+                EnvironmentPhase::Failed | EnvironmentPhase::Deleted
+            ) && environment
+                .runtime_id
+                .as_deref()
+                .is_none_or(|id| id == mapping.runtime_id)
+        }) {
+            return Ok(());
+        }
+        let evidence = if observed.as_ref().is_some_and(|environment| {
+            environment.phase == EnvironmentPhase::Deleted
+                && environment.runtime_id.as_deref() == Some(&mapping.runtime_id)
+        }) {
+            RuntimeFailureEvidence::EnvironmentDeleted
+        } else if self.confirm_member_deletion(&member).await? {
+            RuntimeFailureEvidence::RuntimeStopped
+        } else {
+            RuntimeFailureEvidence::Unconfirmed
+        };
+        self.state
+            .mark_service_runtime_failed(&member, evidence)
+            .await?;
+        Ok(())
     }
 
     pub async fn update_receipt(&self, update: &ReceiptUpdate, deadline: u64) -> Result<()> {

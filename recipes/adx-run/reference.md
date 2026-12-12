@@ -120,7 +120,7 @@ Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。H
 
 Platform 确认原 Runtime 已拆除后，故障成员自动进入排空，即使池目标副本数没有变化。原 Runtime 的在途收据结算后，控制器解除旧 Session 与成员的容量占用关系。确认 Environment 删除后，释放旧成员的物理名额，并按当前版本目标补建。仅有路由超时或尚未确认拆除时，保留原成员的名额。
 
-解除占用的 Session 显示为 `recovery_required` 和 `member_detached: true`，继续沿用结算后确定的原空闲截止时间，旧映射和已结算收据仍可查询。到期前，使用新请求 ID 访问旧 Session 返回 `409`，可以显式 `/close`，也可以在新成员 Ready 后通过 `/rebuild` 接受上下文丢失并重新绑定。到期后，使用新请求 ID 的同一 `sessionId` 可作为新会话准入。池与成员的会话计数只包含仍占用成员的 Session。
+解除占用的 Session 显示为 `recovery_required` 和 `member_detached: true`，继续沿用结算后确定的原空闲截止时间，旧映射和已结算收据仍可查询。到期前，携带同一 `sessionId` 和新请求 ID 的请求会在自身时限内等待旧 runtime 停止、在途请求结算和替代成员 Ready。条件满足后，准入事务按当前别名更新映射，业务请求使用新 Binding 发出，从新的运行时上下文开始。旧请求 ID 保留原收据。仍可通过 `/close` 显式关闭，或通过 `/rebuild` 提前重建映射。池与成员的会话计数只包含仍占用成员的 Session。
 
 ## SSH 交互终端
 
