@@ -290,12 +290,18 @@ macro_rules! coordinator_stub {
     ($($name:ident($request:ident) -> $response:ident),* $(,)?) => {
         #[tonic::async_trait]
         impl pb::coordinator_service_server::CoordinatorService for AdminService {
-            type InspectNodeStream =
-                futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
             async fn inspect_node(
                 &self,
                 _: Request<pb::InspectNodeRequest>,
-            ) -> Result<Response<Self::InspectNodeStream>, Status> {
+            ) -> Result<Response<pb::InspectNodeLegacyResponse>, Status> {
+                Err(Status::unimplemented("legacy inspection unused in this fixture"))
+            }
+            type InspectNodeCatalogStream =
+                futures_util::stream::Empty<Result<pb::InspectNodeResponse, Status>>;
+            async fn inspect_node_catalog(
+                &self,
+                _: Request<pb::InspectNodeRequest>,
+            ) -> Result<Response<Self::InspectNodeCatalogStream>, Status> {
                 Err(Status::unimplemented("not exercised by this fixture"))
             }
             type WatchHostPathPolicyStream =

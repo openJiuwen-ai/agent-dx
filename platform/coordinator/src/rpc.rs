@@ -2504,105 +2504,40 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
         .map_err(|_| Status::internal("forwarded creation task failed"))?
     }
 
-    type InspectNodeStream = inspection_sync::Stream;
-
     async fn inspect_node(
         &self,
+        mut request: Request<pb::InspectNodeRequest>,
+    ) -> std::result::Result<Response<pb::InspectNodeLegacyResponse>, Status> {
+        use prost::Message;
+
+        // Legacy clients need a complete view in a single successful reply.
+        request.get_mut().references_version.clear();
+        let (request, view) = self.capture_inspection(request).await?;
+        let response = view
+            .legacy_response()
+            .map_err(|e| Status::internal(format!("decode node inspection view: {e}")))?;
+        if response.encoded_len() > 4 * 1024 * 1024 {
+            return Err(Status::resource_exhausted(
+                "legacy node inspection exceeds the decode limit",
+            ));
+        }
+        self.authorize_inspection(&request, &view, view.node_version.clone(), true)
+            .await?;
+        Ok(Response::new(response))
+    }
+
+    type InspectNodeCatalogStream = inspection_sync::Stream;
+
+    async fn inspect_node_catalog(
+        &self,
         request: Request<pb::InspectNodeRequest>,
-    ) -> std::result::Result<Response<Self::InspectNodeStream>, Status> {
+    ) -> std::result::Result<Response<Self::InspectNodeCatalogStream>, Status> {
         let mut trace = request
             .metadata()
             .contains_key("traceparent")
             .then(|| adx_observability::trace::Trace::rpc("coordinator.inspect_node", &request));
         let observation = async {
-            let principal = self.0.peers.authenticate(&request)?;
-            let r = request.into_inner();
-            if principal != Principal::Node(r.node_id.clone()) {
-                return Err(Status::permission_denied("node identity mismatch"));
-            }
-            let state = self.0.recovered_state().await.map_err(status)?;
-            state.healthy().map_err(status)?;
-            let live = state.live.get(&r.node_id).ok_or_else(|| {
-                Status::failed_precondition("register node before reconciliation")
-            })?;
-            if live.session != r.session_id
-                || live.expired
-                || live.last_seen.elapsed() >= self.0.heartbeat_timeout
-            {
-                return Err(Status::failed_precondition(
-                    "live node session required for inspection",
-                ));
-            }
-            let session = state.session.clone();
-            let recovery = state.recovery_generation;
-            let lifecycle = state.lifecycle.clone();
-            let channel = live.create_channel.clone();
-            let transport = session.transport_generation();
-            drop(state);
-            let (snapshots, snapshot_version) = session
-                .node_snapshot_view(&r.node_id)
-                .await
-                .map_err(status)?;
-            let node = lifecycle.environments.node_records(&r.node_id);
-            let shared = session
-                .inspection_reference_views(inspection_sync::parse_version(
-                    &r.references_version,
-                    session.epoch(),
-                ))
-                .await
-                .map_err(status)?;
-            let references_version = inspection_sync::version(
-                session.epoch(),
-                shared.environments.version,
-                shared.inventory.version,
-            );
-            let reset = shared.changes.is_none();
-            let key = (
-                references_version.clone(),
-                if reset {
-                    String::new()
-                } else {
-                    r.references_version.clone()
-                },
-            );
-            let inner = self.0.clone();
-            let view = tokio::task::spawn_blocking(move || -> Result<_> {
-                use prost::Message;
-                let references = inner.inspection_sync.references(key, || {
-                    inspection_sync::encode_references(
-                        &shared.environments,
-                        &shared.inventory,
-                        shared.changes,
-                    )
-                });
-                let records = node
-                    .records
-                    .iter()
-                    .filter(|i| requires_node_reconciliation(i))
-                    .map(|s| s.as_ref().try_into())
-                    .collect::<Result<Vec<_>>>()?;
-                let snapshots = snapshots
-                    .into_iter()
-                    .map(|s| s.as_ref().clone().try_into())
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Arc::new(inspection_sync::View {
-                    epoch: session.epoch(),
-                    recovery,
-                    transport,
-                    channel,
-                    lifecycle,
-                    owners: node.records,
-                    node_version: node.version,
-                    snapshot_version,
-                    references_version,
-                    reset,
-                    references,
-                    catalog: pb::NodeInspectionRecords { records, snapshots }.encode_to_vec(),
-                }))
-            })
-            .await
-            .map_err(|_| Status::internal("node inspection response task failed"))?
-            .map_err(status)?;
+            let (r, view) = self.capture_inspection(request).await?;
             let first = view.response(0).map_err(status)?;
             let version = self
                 .authorize_inspection(&r, &view, view.node_version.clone(), first.complete)
@@ -2664,7 +2599,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             },
         );
         use futures_util::StreamExt;
-        let stream: Self::InspectNodeStream =
+        let stream: Self::InspectNodeCatalogStream =
             Box::pin(futures_util::stream::once(async { Ok(first) }).chain(rest));
         Ok(Response::new(stream))
     }

@@ -30,7 +30,9 @@ service CoordinatorService {
   rpc ForwardCreate(LocalEnvironmentCreateRequest) returns (EnvironmentResult);
   rpc UnregisterNode(UnregisterNodeRequest) returns (UnregisterNodeResponse);
   rpc RegisterNode(RegisterNodeRequest) returns (RegisterNodeResponse);
-  rpc InspectNode(InspectNodeRequest) returns (stream InspectNodeResponse);
+  // The legacy unary endpoint must keep master Nodes safe during control-plane upgrades.
+  rpc InspectNode(InspectNodeRequest) returns (InspectNodeLegacyResponse);
+  rpc InspectNodeCatalog(InspectNodeRequest) returns (stream InspectNodeResponse);
   rpc CreateEnvironment(CreateEnvironmentRequest) returns (EnvironmentResult);
   rpc GetEnvironment(GetEnvironmentRequest) returns (GetEnvironmentResponse);
   rpc ConfirmRuntimeDeletion(ConfirmRuntimeDeletionRequest) returns (ConfirmRuntimeDeletionResponse);
@@ -347,6 +349,13 @@ message CollectCheckpointCleanupResponse {
 }
 
 message CommitEnvironmentResponse { EnvironmentRecord record = 1; }
+
+message InspectNodeLegacyResponse {
+  repeated EnvironmentRecord records = 1;
+  uint64 coordinator_epoch = 2;
+  repeated ReusableSnapshot snapshots = 3;
+  repeated CheckpointArtifact retained_artifacts = 4;
+}
 
 // One stream carries a fixed view bound to the current node session.
 message InspectNodeRequest {

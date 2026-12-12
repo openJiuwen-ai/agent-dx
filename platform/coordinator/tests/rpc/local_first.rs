@@ -16,14 +16,14 @@ async fn live_inspection_accepts_open_admission_but_requires_a_current_session()
     };
     // Rig's registration handshake has completed and allocation is open.
     rig.claimants[0]
-        .inspect_node(inspection.clone())
+        .inspect_node_catalog(inspection.clone())
         .await
         .unwrap();
     let mut stale = inspection.clone();
     stale.session_id = "old-boot".into();
     assert_eq!(
         rig.claimants[0]
-            .inspect_node(stale)
+            .inspect_node_catalog(stale)
             .await
             .unwrap_err()
             .code(),
@@ -31,7 +31,7 @@ async fn live_inspection_accepts_open_admission_but_requires_a_current_session()
     );
     assert_eq!(
         rig.claimants[1]
-            .inspect_node(inspection.clone())
+            .inspect_node_catalog(inspection.clone())
             .await
             .unwrap_err()
             .code(),
@@ -41,7 +41,7 @@ async fn live_inspection_accepts_open_admission_but_requires_a_current_session()
     tokio::time::sleep(Duration::from_millis(10050)).await;
     assert_eq!(
         rig.claimants[0]
-            .inspect_node(inspection)
+            .inspect_node_catalog(inspection)
             .await
             .unwrap_err()
             .code(),
@@ -429,7 +429,7 @@ impl Rig {
         coordinator.register_node(register.clone()).await.unwrap();
         receive_inspection(
             coordinator
-                .inspect_node(pb::InspectNodeRequest {
+                .inspect_node_catalog(pb::InspectNodeRequest {
                     node_id: id.into(),
                     session_id: format!("boot-{id}"),
                     ..Default::default()
@@ -1921,7 +1921,7 @@ async fn central_assignment_waits_for_unconfirmed_local_capacity_without_reassig
         loop {
             let catalog = receive_inspection(
                 rig.claimants[0]
-                    .inspect_node(pb::InspectNodeRequest {
+                    .inspect_node_catalog(pb::InspectNodeRequest {
                         node_id: "a".into(),
                         session_id: "boot-a".into(),
                         ..Default::default()
@@ -2959,7 +2959,7 @@ async fn memory_local_reservation_expires_and_late_result_is_fenced() {
     rig.rpc.expire_nodes().await.unwrap();
     let catalog = receive_inspection(
         rig.claimants[0]
-            .inspect_node(pb::InspectNodeRequest {
+            .inspect_node_catalog(pb::InspectNodeRequest {
                 node_id: "a".into(),
                 session_id: "boot-a".into(),
                 ..Default::default()

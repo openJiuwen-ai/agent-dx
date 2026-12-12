@@ -103,6 +103,19 @@ pub(super) fn encode_references(
     delta.encode_to_vec()
 }
 impl View {
+    pub(super) fn legacy_response(
+        &self,
+    ) -> std::result::Result<pb::InspectNodeLegacyResponse, prost::DecodeError> {
+        let catalog = pb::NodeInspectionRecords::decode(self.catalog.as_slice())?;
+        let references = pb::ArtifactReferenceDelta::decode(self.references.as_slice())?;
+        Ok(pb::InspectNodeLegacyResponse {
+            coordinator_epoch: self.epoch,
+            records: catalog.records,
+            snapshots: catalog.snapshots,
+            retained_artifacts: references.upsert,
+        })
+    }
+
     pub(super) fn response(&self, chunk_index: u32) -> Result<pb::InspectNodeResponse> {
         let offset = usize::try_from(chunk_index)
             .ok()
@@ -134,6 +147,94 @@ impl View {
 }
 
 impl CoordinatorRpc {
+    pub(super) async fn capture_inspection(
+        &self,
+        request: Request<pb::InspectNodeRequest>,
+    ) -> std::result::Result<(pb::InspectNodeRequest, Arc<View>), Status> {
+        let principal = self.0.peers.authenticate(&request)?;
+        let r = request.into_inner();
+        if principal != Principal::Node(r.node_id.clone()) {
+            return Err(Status::permission_denied("node identity mismatch"));
+        }
+        let state = self.0.recovered_state().await.map_err(status)?;
+        state.healthy().map_err(status)?;
+        let live = state
+            .live
+            .get(&r.node_id)
+            .ok_or_else(|| Status::failed_precondition("register node before reconciliation"))?;
+        if live.session != r.session_id
+            || live.expired
+            || live.last_seen.elapsed() >= self.0.heartbeat_timeout
+        {
+            return Err(Status::failed_precondition(
+                "live node session required for inspection",
+            ));
+        }
+        let session = state.session.clone();
+        let recovery = state.recovery_generation;
+        let lifecycle = state.lifecycle.clone();
+        let channel = live.create_channel.clone();
+        let transport = session.transport_generation();
+        drop(state);
+        let (snapshots, snapshot_version) = session
+            .node_snapshot_view(&r.node_id)
+            .await
+            .map_err(status)?;
+        let node = lifecycle.environments.node_records(&r.node_id);
+        let shared = session
+            .inspection_reference_views(parse_version(&r.references_version, session.epoch()))
+            .await
+            .map_err(status)?;
+        let references_version = version(
+            session.epoch(),
+            shared.environments.version,
+            shared.inventory.version,
+        );
+        let reset = shared.changes.is_none();
+        let key = (
+            references_version.clone(),
+            if reset {
+                String::new()
+            } else {
+                r.references_version.clone()
+            },
+        );
+        let inner = self.0.clone();
+        let view = tokio::task::spawn_blocking(move || -> Result<_> {
+            let references = inner.inspection_sync.references(key, || {
+                encode_references(&shared.environments, &shared.inventory, shared.changes)
+            });
+            let records = node
+                .records
+                .iter()
+                .filter(|i| requires_node_reconciliation(i))
+                .map(|s| s.as_ref().try_into())
+                .collect::<Result<Vec<_>>>()?;
+            let snapshots = snapshots
+                .into_iter()
+                .map(|s| s.as_ref().clone().try_into())
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(View {
+                epoch: session.epoch(),
+                recovery,
+                transport,
+                channel,
+                lifecycle,
+                owners: node.records,
+                node_version: node.version,
+                snapshot_version,
+                references_version,
+                reset,
+                references,
+                catalog: pb::NodeInspectionRecords { records, snapshots }.encode_to_vec(),
+            }))
+        })
+        .await
+        .map_err(|_| Status::internal("node inspection response task failed"))?
+        .map_err(status)?;
+        Ok((r, view))
+    }
+
     pub(super) async fn authorize_inspection(
         &self,
         request: &pb::InspectNodeRequest,

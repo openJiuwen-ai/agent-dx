@@ -504,7 +504,7 @@ async fn register(address: &str, worker: &mut Worker) {
     client.register_node(worker.report.clone()).await.unwrap();
     let catalog = receive_inspection(
         client
-            .inspect_node(pb::InspectNodeRequest {
+            .inspect_node_catalog(pb::InspectNodeRequest {
                 node_id: worker.report.node_id.clone(),
                 session_id: worker.report.session_id.clone(),
                 ..Default::default()
@@ -1442,7 +1442,7 @@ async fn definite_local_capacity_rejection_restores_same_state_on_another_node()
         .unwrap();
     let catalog = receive_inspection(
         client
-            .inspect_node(pb::InspectNodeRequest {
+            .inspect_node_catalog(pb::InspectNodeRequest {
                 node_id: "a".into(),
                 session_id: rig.source.report.session_id.clone(),
                 ..Default::default()

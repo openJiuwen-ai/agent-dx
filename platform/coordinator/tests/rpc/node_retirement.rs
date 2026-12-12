@@ -189,7 +189,7 @@ async fn ready(rpc: &CoordinatorRpc, boot: &str) {
         .await
         .unwrap();
     receive_inspection(
-        rpc.inspect_node(request(
+        rpc.inspect_node_catalog(request(
             pb::InspectNodeRequest {
                 node_id: "old".into(),
                 session_id: boot.into(),
