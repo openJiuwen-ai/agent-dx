@@ -1822,3 +1822,34 @@ async fn environments_without_run_policy_have_no_timer() {
     assert!(deps.actual.load(std::sync::atomic::Ordering::SeqCst));
     environment.delete().await.unwrap();
 }
+
+#[tokio::test]
+async fn strict_worker_requires_accounting_before_publishing_a_route() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps).with_required_accounting(true).unwrap();
+    let id = "plain-accounting";
+    let environment = node.environment(spec(id), assignment(id)).unwrap();
+    let result = environment.create().await;
+    assert!(
+        matches!(result, Err(Error::Unavailable(ref message)) if message.contains("runtime resource accounting"))
+    );
+    assert!(!deps
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|event| event == "activate"));
+    assert_eq!(node.used(), Resources::default());
+}
+
+#[tokio::test]
+async fn ordinary_workload_does_not_select_accounting_policy_by_id_and_port() {
+    let deps = Dependencies::new(false);
+    let node = node(&deps);
+    let id = "e2b-browser-ordinary";
+    let mut plain = spec(id);
+    plain.execution.private_service_ports.push(9222);
+    let env = node.environment(plain, assignment(id)).unwrap();
+    env.create().await.unwrap();
+    env.delete().await.unwrap();
+}

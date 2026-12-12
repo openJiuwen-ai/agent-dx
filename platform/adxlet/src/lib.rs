@@ -478,6 +478,7 @@ impl Admission {
 }
 
 pub(crate) struct Services {
+    require_runtime_accounting: bool,
     runtime: Arc<dyn RuntimeDriver>,
     runtime_control: Option<runtime_control::RuntimeControlClient>,
     readiness: Arc<dyn Readiness>,
@@ -507,13 +508,39 @@ impl Services {
             .await
     }
 
+    // A runsc handler may be available even when sandboxd is configured in
+    // its debug mode that disables per-sandbox cgroups. Its per-sandbox Stats
+    // RPC then fails. Gate the external route on the active runtime.
+    async fn verify_runtime_accounting(&self, record: &EnvironmentRecord) -> Result<()> {
+        if self.require_runtime_accounting {
+            let usage = self
+                .runtime
+                .stats(&record.runtime.id)
+                .await
+                .map_err(|error| {
+                    Error::Unavailable(format!("runtime resource accounting unavailable: {error}"))
+                })?;
+            if usage.memory_limit_bytes == 0
+                || usage.memory_limit_bytes > record.spec.resources.memory_bytes
+            {
+                return Err(Error::Unavailable(format!(
+                    "runtime resource accounting reports memory limit {}, requested {}",
+                    usage.memory_limit_bytes, record.spec.resources.memory_bytes
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn activate_route(&self, record: &EnvironmentRecord) -> Result<()> {
         let _execution = self.execution(record, "route").await?;
+        self.verify_runtime_accounting(record).await?;
         self.routes.activate(record).await
     }
 
     async fn reopen_route(&self, record: &EnvironmentRecord) -> Result<()> {
         let _execution = self.execution(record, "route").await?;
+        self.verify_runtime_accounting(record).await?;
         self.routes.reopen(record).await
     }
 }
@@ -572,6 +599,7 @@ impl Adxlet {
             pressure_configured: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             retired_environments: Arc::default(),
             services: Arc::new(Services {
+                require_runtime_accounting: false,
                 runtime,
                 runtime_control: None,
                 readiness,
@@ -629,6 +657,14 @@ impl Adxlet {
         Arc::get_mut(&mut self.services)
             .ok_or(Error::Conflict)?
             .pressure_pause_options = options;
+        Ok(self)
+    }
+
+    /// Opt the worker into verifying the per-execution memory limit before publication.
+    pub fn with_required_accounting(mut self, required: bool) -> Result<Self> {
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .require_runtime_accounting = required;
         Ok(self)
     }
 

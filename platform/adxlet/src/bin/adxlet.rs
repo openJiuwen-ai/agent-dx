@@ -31,6 +31,11 @@ struct Config {
     node_id: String,
     #[serde(default)]
     labels: HashMap<String, String>,
+    /// Deployment-controlled labels published only for available runtime classes.
+    #[serde(default)]
+    runtime_labels: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    require_runtime_accounting: bool,
     #[serde(default)]
     storage_mounts: std::collections::BTreeMap<String, adx_core::volumes::StorageMount>,
     listen: SocketAddr,
@@ -363,6 +368,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
         })
         .transpose()?;
+    let runtime_labels = config.runtime_labels;
+    let strict = config.require_runtime_accounting;
+    validate_runtime_labels(&config.labels, &runtime_labels, strict)?;
     let runtime_config = RuntimeConfig {
         runtime_profile: config.runtime_profile,
         checkpoint_runtime_binaries: config.checkpoint_runtime_binaries,
@@ -419,6 +427,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         state_sink,
     )
     .with_runtime_control(control.clone())?
+    .with_required_accounting(strict)?
     .with_upgrade_control(
         config.proxy_socket.with_file_name("upgrade-control.json"),
         session_id.clone(),
@@ -477,6 +486,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut labels = config.labels;
     labels.retain(|key, _| !key.starts_with("ADX_RECOVERY_") && key != "ADX_CHECKPOINT_SCOPE");
+    refresh_runtime_labels(&mut labels, &runtime_labels, &[]);
     labels.extend(runtime.recovery_labels());
     if let Some(scope) = checkpoint_scopes.first() {
         labels.insert("ADX_CHECKPOINT_SCOPE".into(), scope.clone());
@@ -591,6 +601,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(Ok(classes)) => classes,
                 _ => vec![],
             };
+            refresh_runtime_labels(&mut r.labels, &runtime_labels, &r.runtime_classes);
             manager.update_runtime_classes(r.runtime_classes.clone())?;
             if let Ok((o, valid)) = sample(&source, &runtime, sample_timeout).await {
                 valid_until = tokio::time::Instant::now() + valid;
@@ -730,9 +741,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn validate_runtime_labels(
+    labels: &HashMap<String, String>,
+    runtime_labels: &BTreeMap<String, BTreeMap<String, String>>,
+    strict: bool,
+) -> Result<(), &'static str> {
+    if labels.keys().any(|key| {
+        key.starts_with("adx.runtime.strict.")
+            && !runtime_labels.values().any(|m| m.contains_key(key))
+    }) {
+        return Err("adx.runtime.strict.* must be supplied by a checked runtime mapping");
+    }
+    for labels in runtime_labels.values() {
+        if labels.keys().any(|key| {
+            !key.starts_with("adx.runtime.") || (!strict && key.starts_with("adx.runtime.strict."))
+        }) {
+            return Err(
+                "runtime_labels must use adx.runtime.* and strict labels require accounting",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn refresh_runtime_labels(
+    labels: &mut HashMap<String, String>,
+    mappings: &BTreeMap<String, BTreeMap<String, String>>,
+    classes: &[String],
+) {
+    // Only explicitly mapped keys are dynamic. A static label alone must not
+    // advertise a deployment requiring accounting.
+    labels.retain(|key, _| !mappings.values().any(|m| m.contains_key(key)));
+    for class in classes {
+        if let Some(values) = mappings.get(class) {
+            labels.extend(values.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_label_refresh_preserves_deployment_labels_and_withdraws_unavailable_class() {
+        let mut labels = HashMap::from([
+            ("adx.runtime.profile".to_owned(), "legacy".to_owned()),
+            ("adx.runtime.strict.image".to_owned(), "forged".to_owned()),
+        ]);
+        let mappings = BTreeMap::from([(
+            "ready".to_owned(),
+            BTreeMap::from([("adx.runtime.strict.image".to_owned(), "trusted".to_owned())]),
+        )]);
+        assert!(validate_runtime_labels(&labels, &BTreeMap::new(), true).is_err());
+        assert!(validate_runtime_labels(&labels, &mappings, false).is_err());
+        assert!(validate_runtime_labels(&labels, &mappings, true).is_ok());
+        assert!(validate_runtime_labels(&HashMap::new(), &BTreeMap::new(), false).is_ok());
+        refresh_runtime_labels(&mut labels, &mappings, &[]);
+        assert_eq!(labels["adx.runtime.profile"], "legacy");
+        assert!(!labels.contains_key("adx.runtime.strict.image"));
+        refresh_runtime_labels(&mut labels, &mappings, &["ready".to_owned()]);
+        assert_eq!(labels["adx.runtime.strict.image"], "trusted");
+        refresh_runtime_labels(&mut labels, &mappings, &[]);
+        assert!(!labels.contains_key("adx.runtime.strict.image"));
+    }
 
     #[test]
     fn memory_only_pressure_configuration_omits_disk_path() {
