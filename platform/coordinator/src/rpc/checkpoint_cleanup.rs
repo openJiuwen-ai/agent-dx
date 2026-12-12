@@ -4,28 +4,46 @@ use super::*;
 impl CoordinatorRpc {
     /// Attempt at most sixteen durable tasks; no scheduler lock spans a node RPC.
     pub async fn collect_checkpoint_cleanups(&self) -> Result<usize> {
-        let (session, candidates) = {
-            let mut state = self.0.recovered_state().await?;
-            state.healthy()?;
-            let tasks = state.session.checkpoint_cleanups().await?;
-            let cursor = state.checkpoint_cleanup_cursor.clone().unwrap_or_default();
-            let tasks: Vec<_> = tasks
-                .iter()
-                .filter(|t| t.id() > cursor)
-                .chain(tasks.iter().filter(|t| t.id() <= cursor))
-                .take(16)
-                .cloned()
-                .collect();
-            state.checkpoint_cleanup_cursor = tasks.last().map(|t| t.id());
-            let mut candidates = vec![];
-            for task in tasks {
-                if !state
-                    .session
-                    .checkpoint_cleanup_unreferenced(&task, None)
-                    .await?
-                {
+        let maintenance::StoragePage {
+            session,
+            examined,
+            rows,
+            mut failure,
+        } = self
+            .storage_candidates(crate::storage::MaintenanceWork::CheckpointCleanups)
+            .await?;
+        let tasks = rows.into_iter().map(|(id, raw)| {
+            let task: adx_core::CheckpointCleanup = serde_json::from_str(&raw)
+                .map_err(|e| Error::Unavailable(format!("invalid checkpoint cleanup: {e}")))?;
+            task.validate()?;
+            if task.id() != id {
+                return Err(Error::Invalid("checkpoint cleanup ID mismatch".into()));
+            }
+            Ok(task)
+        });
+        let mut candidates = vec![];
+        for task in tasks {
+            let task = match task {
+                Ok(task) => task,
+                Err(error) => {
+                    failure.get_or_insert(error);
                     continue;
                 }
+            };
+            if !session.inspection_ready().await {
+                return Err(Error::Unavailable(
+                    "cleanup inventory requires recovery".into(),
+                ));
+            }
+            if !session
+                .checkpoint_cleanup_indexed_unreferenced(&task, None)
+                .await?
+            {
+                continue;
+            }
+            {
+                let state = self.0.state.lock().await;
+                state.healthy()?;
                 if task
                     .artifacts
                     .iter()
@@ -56,10 +74,9 @@ impl CoordinatorRpc {
                     candidates.push((task, Some((node.address.clone(), node_session.id.clone()))));
                 }
             }
-            (state.session.clone(), candidates)
-        };
+        }
+        let selected = candidates.len();
         let mut completed = 0;
-        let mut failure = None;
         for (task, local_collector) in candidates {
             let result = async {
                 // Local deletion must exclude new references from the last
@@ -70,12 +87,17 @@ impl CoordinatorRpc {
                 let mut local_locations = BTreeSet::new();
                 for artifact in task.artifacts.iter().filter(|a| a.storage == "local") {
                     if local_locations.insert(&artifact.location) {
-                        local_deletions
-                            .push(session.claim_artifact_deletion(artifact, None).await?);
+                        local_deletions.push(
+                            session
+                                .claim_maintenance_artifact_deletion(artifact, None)
+                                .await?,
+                        );
                     }
                 }
-                if !session.checkpoint_cleanups().await?.contains(&task)
-                    || !session.checkpoint_cleanup_unreferenced(&task, None).await?
+                if !session.checkpoint_cleanup_current(&task).await?
+                    || !session
+                        .checkpoint_cleanup_indexed_unreferenced(&task, None)
+                        .await?
                 {
                     return Err(Error::Conflict);
                 }
@@ -121,8 +143,10 @@ impl CoordinatorRpc {
                     {
                         return Err(Error::Conflict);
                     }
-                    if !session.checkpoint_cleanups().await?.contains(&task)
-                        || !session.checkpoint_cleanup_unreferenced(&task, None).await?
+                    if !session.checkpoint_cleanup_current(&task).await?
+                        || !session
+                            .checkpoint_cleanup_indexed_unreferenced(&task, None)
+                            .await?
                     {
                         return Err(Error::Conflict);
                     }
@@ -140,7 +164,9 @@ impl CoordinatorRpc {
                     .iter()
                     .filter(|artifact| artifact.storage != "local")
                 {
-                    let _deletion = session.claim_artifact_deletion(artifact, None).await?;
+                    let _deletion = session
+                        .claim_maintenance_artifact_deletion(artifact, None)
+                        .await?;
                     reclaimers.remove(artifact).await?;
                     session.forget_artifact(artifact).await?;
                 }
@@ -152,6 +178,13 @@ impl CoordinatorRpc {
                 Err(error) => failure = Some(error),
             }
         }
+        adx_observability::debug!(
+            task = "checkpoint_cleanup",
+            examined,
+            selected,
+            completed,
+            "maintenance round completed"
+        );
         if let Some(error) = failure {
             return Err(error);
         }

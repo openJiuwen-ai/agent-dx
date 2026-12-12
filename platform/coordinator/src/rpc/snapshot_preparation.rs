@@ -492,12 +492,12 @@ impl CoordinatorRpc {
         template_id: String,
         build_id: String,
         tenant_id: String,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Ok(_operation) = self
             .create_lock(format!("snapshot-preparation:{build_id}"))
             .try_lock_owned()
         else {
-            return Ok(());
+            return Ok(false);
         };
         let session = self.preparation_session().await?;
         let template = session
@@ -507,7 +507,7 @@ impl CoordinatorRpc {
         if build.state == PreparationState::Registered
             || (build.state == PreparationState::Ready && !template.deleted)
         {
-            return Ok(());
+            return Ok(false);
         }
         let Some(spec) = build.spec.clone() else {
             if build.state == PreparationState::Failed
@@ -524,7 +524,7 @@ impl CoordinatorRpc {
                         Ok(())
                     })
                     .await?;
-                return Ok(());
+                return Ok(true);
             }
             if matches!(
                 build.state,
@@ -539,9 +539,10 @@ impl CoordinatorRpc {
                         &build_id,
                         "snapshot preparation source spec is required",
                     )
-                    .await;
+                    .await
+                    .map(|()| true);
             }
-            return Ok(());
+            return Ok(false);
         };
         // A tombstone must settle a possibly accepted capture before deleting its
         // input. The Golden object remains independently usable through native APIs.
@@ -564,7 +565,7 @@ impl CoordinatorRpc {
                     })
                     .await?;
             }
-            return Ok(());
+            return Ok(build.cleanup_pending);
         }
         // Registration time is not the start time. Individual lifecycle RPCs are
         // bounded, while uncertain accepted work keeps its durable fixed identity.
@@ -726,7 +727,7 @@ impl CoordinatorRpc {
             self.fail_preparation(&session, &template_id, &build_id, &error.to_string())
                 .await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn fail_preparation(
@@ -754,12 +755,35 @@ impl CoordinatorRpc {
 
     /// Re-adopt known preparation identities, or clean failed seeds. Never invent replacement IDs.
     pub async fn reconcile_snapshot_preparations(&self) -> Result<usize> {
-        let session = self.preparation_session().await?;
-        let templates = session.retained_snapshot_templates().await?;
+        let maintenance::StoragePage {
+            session,
+            examined,
+            rows,
+            failure: mut first_error,
+        } = self
+            .storage_candidates(crate::storage::MaintenanceWork::SnapshotPreparations)
+            .await?;
         let mut work = Vec::new();
-        let mut first_error = None;
         let now = adx_core::observation::now_millis()?;
-        for mut template in templates {
+        for (key, raw) in rows {
+            let mut template = match serde_json::from_str::<SnapshotTemplate>(&raw) {
+                Ok(template) => template,
+                Err(error) => {
+                    first_error.get_or_insert_with(|| {
+                        Error::Unavailable(format!("invalid snapshot template: {error}"))
+                    });
+                    continue;
+                }
+            };
+            if template.id != key {
+                first_error
+                    .get_or_insert_with(|| Error::Invalid("snapshot template key mismatch".into()));
+                continue;
+            }
+            if let Err(error) = template.validate() {
+                first_error.get_or_insert(error);
+                continue;
+            }
             if template.is_agent_managed()
                 && !template.deleted
                 && template.preparation.state == PreparationState::Registered
@@ -816,17 +840,28 @@ impl CoordinatorRpc {
         let results = stream::iter(work.into_iter().map(|(id, build, tenant, deleted)| {
             let session = session.clone();
             Box::pin(async move {
-                Box::pin(self.drive_preparation(id.clone(), build, tenant)).await?;
-                if deleted {
+                let progressed =
+                    Box::pin(self.drive_preparation(id.clone(), build, tenant)).await?;
+                if deleted && progressed {
                     session.remove_finished_snapshot_template(&id).await?;
                 }
-                Ok::<_, Error>(())
+                Ok::<_, Error>(progressed)
             })
         }))
-        .buffer_unordered(4)
+        .buffer_unordered(2)
         .collect::<Vec<_>>()
         .await;
-        let count = results.iter().filter(|result| result.is_ok()).count();
+        let count = results
+            .iter()
+            .filter(|result| matches!(result, Ok(true)))
+            .count();
+        adx_observability::debug!(
+            task = "snapshot_preparation",
+            examined,
+            selected = results.len(),
+            completed = count,
+            "maintenance round completed"
+        );
         for result in results {
             if let Err(error) = result {
                 first_error.get_or_insert(error);
@@ -1455,11 +1490,20 @@ mod tests {
         ));
         assert!(session.get_snapshot_template("tenant", id).await.is_ok());
         tokio::time::sleep(Duration::from_millis(1650)).await;
-        worker.reconcile_snapshot_preparations().await.unwrap();
-        assert!(matches!(
-            session.get_snapshot_template("tenant", id).await,
-            Err(Error::NotFound)
-        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                worker.reconcile_snapshot_preparations().await.unwrap();
+                if matches!(
+                    session.get_snapshot_template("tenant", id).await,
+                    Err(Error::NotFound)
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(matches!(
             session.get_snapshot_template("tenant", &name).await,
             Err(Error::NotFound)
@@ -1595,11 +1639,20 @@ mod tests {
                 .await
                 .unwrap();
         }
-        worker.reconcile_snapshot_preparations().await.unwrap();
-        assert!(matches!(
-            session.get_snapshot_template("tenant", id).await,
-            Err(Error::NotFound)
-        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                worker.reconcile_snapshot_preparations().await.unwrap();
+                if matches!(
+                    session.get_snapshot_template("tenant", id).await,
+                    Err(Error::NotFound)
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(session
             .get_snapshot_template("tenant", &native.id)
             .await

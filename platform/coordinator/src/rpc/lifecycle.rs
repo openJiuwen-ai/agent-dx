@@ -195,7 +195,6 @@ impl<T> Catalog<T> {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.shards.iter().all(|shard| read(shard).is_empty())
     }

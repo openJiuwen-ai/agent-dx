@@ -4,6 +4,11 @@ use crate::storage::{ScopedRetirement, UpgradeNode, UpgradeOperation, UpgradeTas
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+enum MigrationStep {
+    Finished(Value),
+    Deferred(Box<(UpgradeTask, String, UpgradeOperation)>),
+}
+
 #[derive(Deserialize)]
 struct Begin {
     task_id: String,
@@ -2829,7 +2834,7 @@ impl CoordinatorRpc {
             if r.rebind_source {
                 return Err(Error::Conflict);
             }
-            let mut stored = session.get(&r.environment_id).await?;
+            let stored = session.get(&r.environment_id).await?;
             let replaying = task.operations.contains_key(&r.operation_id);
             if !replaying {
                 if (scoped
@@ -2953,7 +2958,7 @@ impl CoordinatorRpc {
                 }
                 task = self.save_task(task).await?;
             }
-            let mut op = task
+            let op = task
                 .operations
                 .get(&r.operation_id)
                 .ok_or(Error::Conflict)?
@@ -2992,6 +2997,33 @@ impl CoordinatorRpc {
             if r.node_session_id != op.source_session_id {
                 return Err(Error::Conflict);
             }
+            match self
+                .continue_migration(task, r, session, stored, op, replaying)
+                .await?
+            {
+                MigrationStep::Finished(value) => Ok(value),
+                MigrationStep::Deferred(pending) => {
+                    let (mut task, id, op) = *pending;
+                    self.finish_migration_deferral(&mut task, &id, &op, None)
+                        .await
+                }
+            }
+        })
+    }
+
+    // Deferral replay commits the restored execution. Keep the separate
+    // pause and transfer workflow off that nested RPC's poll stack.
+    fn continue_migration(
+        &self,
+        mut task: UpgradeTask,
+        r: Action,
+        session: Session,
+        mut stored: StoredEnvironment,
+        mut op: UpgradeOperation,
+        replaying: bool,
+    ) -> RpcFuture<'_, MigrationStep> {
+        Box::pin(async move {
+            let scoped = !task.source_daemonset_uid.is_empty();
             if stored.assignment.node_id == op.source_node_id {
                 if task.phase != "Active" {
                     return Err(Error::Conflict);
@@ -3001,7 +3033,7 @@ impl CoordinatorRpc {
                     self.require_rebound_source_adoption(&task, &source_node, &stored)
                         .await?;
                 }
-                let draining = binding.phase == "draining";
+                let draining = task.nodes[&op.source_node_id].phase == "draining";
                 if draining && replaying {
                     self.require_guarded_drain(&source_node).await?;
                 }
@@ -3011,7 +3043,7 @@ impl CoordinatorRpc {
                 }
                 let defer_on_capacity = draining || r.defer_on_capacity;
                 if !scoped && !op.automatic_target {
-                    if binding.phase == "draining"
+                    if draining
                         && !task.drain_target_eligible(&op.target_node_id, &op.target_session_id)
                     {
                         return Err(Error::Conflict);
@@ -3052,7 +3084,8 @@ impl CoordinatorRpc {
                             Some(source.revision),
                             false,
                         )
-                        .await;
+                        .await
+                        .map(MigrationStep::Finished);
                 }
                 if source.state == EnvironmentState::Running {
                     let paused = self
@@ -3087,7 +3120,8 @@ impl CoordinatorRpc {
                                     None,
                                     false,
                                 )
-                                .await;
+                                .await
+                                .map(MigrationStep::Finished);
                         }
                         Err(error) => return Err(error),
                     };
@@ -3317,9 +3351,11 @@ impl CoordinatorRpc {
                     )
                     .await?;
                     drop(publication);
-                    return self
-                        .finish_migration_deferral(&mut task, &r.operation_id, &op, None)
-                        .await;
+                    return Ok(MigrationStep::Deferred(Box::new((
+                        task,
+                        r.operation_id,
+                        op,
+                    ))));
                 }
             }
             if !op.owns_transfer(&stored) {
@@ -3381,7 +3417,9 @@ impl CoordinatorRpc {
                 .phase = "Completed".into();
             self.save_task(task).await?;
             self.0.changed.notify_waiters();
-            self.migration_result(&stored).await
+            self.migration_result(&stored)
+                .await
+                .map(MigrationStep::Finished)
         })
     }
 

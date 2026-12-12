@@ -343,9 +343,24 @@ async fn shared_checkpoint_collection_bounds_each_cycle_without_hgetall() {
         stats.get::<String>("cmdstat_hgetall").is_none(),
         "shared checkpoint GC must use cached references"
     );
-    assert_eq!(first, 16);
-    assert_eq!(session.shared_artifacts().await.unwrap().len(), 4);
-    assert_eq!(coordinator.collect_shared_artifacts().await.unwrap(), 4);
+    assert!(first <= 16);
+    let mut completed = first;
+    for _ in 0..4 {
+        assert_eq!(
+            session.shared_artifacts().await.unwrap().len(),
+            20 - completed
+        );
+        if completed == 20 {
+            break;
+        }
+        let count = coordinator.collect_shared_artifacts().await.unwrap();
+        assert!(count <= 16);
+        completed += count;
+    }
+    assert_eq!(
+        completed, 20,
+        "bounded discovery must eventually visit every artifact"
+    );
     assert_eq!(coordinator.collect_shared_artifacts().await.unwrap(), 0);
     for key in keys {
         assert!(remote.get(&key).await.is_err());
@@ -481,8 +496,9 @@ async fn concurrent_collectors_delete_once_and_exclude_only_the_reclaiming_artif
         .await
         .unwrap();
     assert_eq!(
-        coordinator.collect_shared_artifacts().await.unwrap_err(),
-        Error::Conflict
+        coordinator.collect_shared_artifacts().await.unwrap(),
+        0,
+        "a second bounded pass must not repeat a deletion already in flight"
     );
     let assignment = Assignment {
         environment_id: "late".into(),
@@ -659,7 +675,19 @@ async fn failed_deletion_keeps_inventory_and_repeated_retries_leave_no_markers()
         assert!(coordinator.collect_shared_artifacts().await.is_err());
         assert!(remote.get(&key).await.is_ok());
         assert_eq!(s.shared_artifacts().await.unwrap(), vec![a]);
-        assert_eq!(coordinator.collect_shared_artifacts().await.unwrap(), 1);
+        let mut completed = 0;
+        for _ in 0..3 {
+            let count = coordinator.collect_shared_artifacts().await.unwrap();
+            assert!(count <= 1);
+            completed += count;
+            if completed == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            completed, 1,
+            "retained failed deletion must be retried after cursor wrap"
+        );
         assert!(remote.get(&key).await.is_err());
         assert!(s.shared_artifacts().await.unwrap().is_empty());
         assert_eq!(coordinator.collect_shared_artifacts().await.unwrap(), 0);

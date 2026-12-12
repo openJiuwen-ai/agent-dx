@@ -546,7 +546,21 @@ async fn migration_with_residual_execution(residual_on_target: bool) {
         tokio::join!(
             rig.source.manager.wait_for_reconciliation(&mut source_tick),
             rig.target.manager.wait_for_reconciliation(&mut target_tick),
-        )
+        );
+        // Both control creates also signal local changes. Their notifications
+        // can precede the handoff, so wait for the committed migration phase
+        // before injecting a residual execution on either worker.
+        loop {
+            let task = rig.session.upgrade_task().await.unwrap().unwrap();
+            if task
+                .operations
+                .get("migrate")
+                .is_some_and(|op| op.phase == "Assigned")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
     })
     .await
     .expect("planned handoff wakes both nodes");

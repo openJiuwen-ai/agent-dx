@@ -3339,7 +3339,19 @@ async fn snapshot_gc_waits_for_node_ack_and_recovers_from_lost_ack() {
         session.get_snapshot(&snapshot.id).await.unwrap().state,
         SnapshotState::Deleting
     );
-    assert_eq!(coordinator.collect_snapshots().await.unwrap(), 1);
+    let mut completed = 0;
+    for _ in 0..3 {
+        let count = coordinator.collect_snapshots().await.unwrap();
+        assert!(count <= 1);
+        completed += count;
+        if completed == 1 {
+            break;
+        }
+    }
+    assert_eq!(
+        completed, 1,
+        "lost-ack metadata must converge after cursor wrap"
+    );
     assert_eq!(
         session.get_snapshot(&snapshot.id).await.unwrap().state,
         SnapshotState::Deleted

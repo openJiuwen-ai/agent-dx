@@ -1,6 +1,6 @@
 //! The active Coordinator's committed artifact inventory, fenced by transport identity.
 use super::*;
-use adx_core::snapshots::Snapshot;
+use adx_core::snapshots::{Reference, Snapshot};
 use std::sync::atomic::AtomicBool;
 
 /// Readiness is independent of a writer waiting for Redis. The committed view
@@ -170,6 +170,22 @@ impl InspectionWrite<'_> {
         self.started = true;
     }
 
+    pub(super) async fn finish_snapshot(self, next: Snapshot) {
+        // The object writer orders updates for this ID and begin_write
+        // excludes inventory replacement. Compare large reference sets
+        // without blocking readers of unrelated Snapshots or node holds.
+        let old = self
+            .cache
+            .value
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|inventory| inventory.snapshots.get(&next.id).cloned());
+        let changes = RestoreChanges::between(old.as_deref(), &next);
+        self.finish(true, |inventory| inventory.replace_snapshot(next, changes))
+            .await;
+    }
+
     pub(super) async fn finish<R>(
         mut self,
         applied: bool,
@@ -223,12 +239,37 @@ impl Drop for InspectionWrite<'_> {
 #[derive(Default)]
 pub(super) struct InspectionInventory {
     pub snapshots: BTreeMap<String, Arc<Snapshot>>,
+    gc_snapshots: BTreeSet<String>,
+    restore_references: BTreeSet<(String, adx_core::snapshots::Reference)>,
     pub(super) snapshot_owners: BTreeMap<references::Identity, BTreeSet<String>>,
     pub(super) by_source: BTreeMap<String, BTreeSet<String>>,
     source_versions: BTreeMap<String, u64>,
     pub(super) holds_by_node: BTreeMap<String, BTreeSet<String>>,
     pub(super) references: references::References,
     pub holds: BTreeMap<String, Arc<artifacts::ExecutionHold>>,
+}
+
+#[derive(Default)]
+pub(super) struct RestoreChanges {
+    removed: Vec<Reference>,
+    added: Vec<Reference>,
+}
+
+impl RestoreChanges {
+    fn between(old: Option<&Snapshot>, next: &Snapshot) -> Self {
+        let empty = BTreeSet::new();
+        let previous = old.map_or(&empty, |s| &s.references);
+        let restores = |a: &BTreeSet<Reference>, b: &BTreeSet<Reference>| {
+            a.difference(b)
+                .filter(|r| matches!(r, Reference::Restore { .. }))
+                .cloned()
+                .collect()
+        };
+        Self {
+            removed: restores(previous, &next.references),
+            added: restores(&next.references, previous),
+        }
+    }
 }
 
 impl InspectionInventory {
@@ -241,7 +282,17 @@ impl InspectionInventory {
             .cloned()
             .collect()
     }
+    // Used while building a private inventory before publication.
     pub(super) fn put_snapshot(&mut self, next: Snapshot) -> Option<Arc<Snapshot>> {
+        let changes = RestoreChanges::between(self.snapshots.get(&next.id).map(Arc::as_ref), &next);
+        self.replace_snapshot(next, changes)
+    }
+
+    pub(super) fn replace_snapshot(
+        &mut self,
+        next: Snapshot,
+        changes: RestoreChanges,
+    ) -> Option<Arc<Snapshot>> {
         let old = self.snapshots.remove(&next.id);
         // Snapshot CAS advances the existing record revision on every change.
         // Publishing its source version needs no template/reference payload walk.
@@ -271,6 +322,17 @@ impl InspectionInventory {
                         .remove(&references::identity(&old.artifact));
                 }
             }
+        }
+        self.gc_snapshots.remove(&next.id);
+        if next.collectable() {
+            self.gc_snapshots.insert(next.id.clone());
+        }
+        for reference in changes.removed {
+            self.restore_references
+                .remove(&(next.id.clone(), reference));
+        }
+        for reference in changes.added {
+            self.restore_references.insert((next.id.clone(), reference));
         }
         let retained = |s: &Snapshot| {
             (s.state != adx_core::snapshots::SnapshotState::Deleted).then(|| s.artifact.clone())
@@ -335,6 +397,10 @@ pub(crate) struct SharedReferences {
 }
 
 impl Session {
+    pub(crate) fn invalidate_retirement_publication(&self) {
+        self.inspection.invalidate();
+    }
+
     /// Run at startup or after an ambiguous write, before serving cached catalogs.
     pub async fn refresh_inspection_inventory(&self) -> Result<()> {
         let generation = self.transport_generation();
@@ -386,8 +452,69 @@ impl Session {
         ))
     }
 
+    #[cfg(test)]
+    pub(crate) fn inspection_revision_for_test(&self) -> u64 {
+        self.inspection.recovery.lock().unwrap().revision
+    }
+
+    // Pause before a Snapshot mutation begins so cancellation cannot rely on
+    // InspectionWrite's unknown-write invalidation to repair the Environment.
+    #[cfg(test)]
+    pub(crate) async fn hold_snapshot_write_for_test(&self, id: &str) -> impl Drop + Send + '_ {
+        self.inspection.begin(format!("snapshot:{id}")).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_artifact_deletion_for_test(
+        &self,
+        artifact: &adx_core::CheckpointArtifact,
+    ) -> Result<Vec<ArtifactDeletionGuard>> {
+        self.store
+            .lock_artifact_deletions(std::slice::from_ref(artifact))
+    }
+
     pub(crate) async fn inspection_ready(&self) -> bool {
         self.inspection.is_ready()
+    }
+
+    pub(crate) async fn snapshot_gc_page(&self, after: Option<&str>) -> Result<Vec<Arc<Snapshot>>> {
+        self.inspection
+            .read(|inventory| {
+                Ok(inventory
+                    .gc_snapshots
+                    .range::<str, _>((
+                        after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take(16)
+                    .filter_map(|id| inventory.snapshots.get(id).cloned())
+                    .collect())
+            })
+            .await
+    }
+
+    pub(crate) async fn snapshot_restore_page(
+        &self,
+        after: Option<&(String, adx_core::snapshots::Reference)>,
+    ) -> Result<Vec<(Arc<Snapshot>, adx_core::snapshots::Reference)>> {
+        self.inspection
+            .read(|inventory| {
+                Ok(inventory
+                    .restore_references
+                    .range((
+                        after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take(16)
+                    .filter_map(|(id, reference)| {
+                        inventory
+                            .snapshots
+                            .get(id)
+                            .map(|s| (s.clone(), reference.clone()))
+                    })
+                    .collect())
+            })
+            .await
     }
 
     /// Publication needs an ownership predicate, not copies of every retained

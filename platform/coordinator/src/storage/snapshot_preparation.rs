@@ -132,7 +132,7 @@ impl Session {
         };
         let mut command = redis::cmd("EVAL");
         command
-            .arg(
+            .arg(maintenance::script(
                 r#"
             if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return -1 end
             local old=redis.call('HGET',KEYS[2],ARGV[2]) or ''
@@ -148,7 +148,7 @@ impl Session {
                 if redis.call('HLEN',KEYS[2]) >= tonumber(ARGV[8]) then return 2 end
             end
             if ARGV[9] ~= '' and (redis.call('HGET',KEYS[4],ARGV[9]) or '') ~= ARGV[10] then return 0 end
-            redis.call('HSET',KEYS[2],ARGV[2],ARGV[4])
+            maintenance_put(KEYS[2],ARGV[2],ARGV[4])
             if ARGV[9] ~= '' then redis.call('HSET',KEYS[4],ARGV[9],ARGV[11]) end
             if ARGV[7] == 'active' then
                 redis.call('HSET',KEYS[3],ARGV[5],ARGV[2])
@@ -157,7 +157,7 @@ impl Session {
             end
             return 1
         "#,
-            )
+            ))
             .arg(4)
             .arg(&self.store.key)
             .arg(self.snapshot_templates_key())
@@ -185,7 +185,10 @@ impl Session {
                 let snapshot = binding.map(|(_, snapshot)| snapshot);
                 write
                     .finish(*applied == 1, |inventory| {
-                        snapshot.and_then(|snapshot| inventory.put_snapshot(snapshot))
+                        // Binding changes only the template ID and revision.
+                        snapshot.and_then(|snapshot| {
+                            inventory.replace_snapshot(snapshot, Default::default())
+                        })
                     })
                     .await;
             }
@@ -562,17 +565,17 @@ impl Session {
             }
             let mut command = redis::cmd("EVAL");
             command
-                .arg(
+                .arg(maintenance::script(
                     r#"
                 if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return -1 end
                 if (redis.call('HGET',KEYS[2],ARGV[2]) or '') ~= ARGV[3] then return 0 end
-                redis.call('HDEL',KEYS[2],ARGV[2])
+                maintenance_remove(KEYS[2],ARGV[2])
                 if redis.call('HGET',KEYS[3],ARGV[4]) == ARGV[2] then
                     redis.call('HDEL',KEYS[3],ARGV[4])
                 end
                 return 1
             "#,
-                )
+                ))
                 .arg(3)
                 .arg(&self.store.key)
                 .arg(self.snapshot_templates_key())

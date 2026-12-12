@@ -254,7 +254,12 @@ impl RedisStore {
     ) -> PublicationWrite {
         let fields: Vec<_> = fields
             .into_iter()
-            .filter(|f| f == HEADER || f.starts_with("node:") || f.starts_with("environment:"))
+            .filter(|f| {
+                f == HEADER
+                    || f.starts_with("node:")
+                    || f.starts_with("environment:")
+                    || f.starts_with("volume-publication:")
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -1003,6 +1008,30 @@ impl Session {
         ))
     }
 
+    pub(super) fn cleanup_reference_count(
+        &self,
+        artifact: &adx_core::CheckpointArtifact,
+        retiring: Option<&str>,
+    ) -> Result<usize> {
+        let catalog = self.ready_publication()?;
+        if self.store.connection.active_epoch.load(Ordering::Acquire) != self.epoch {
+            return Err(Error::Conflict);
+        }
+        let ignored = retiring
+            .and_then(|id| catalog.environments.get(id))
+            .map_or(0, |record| {
+                super::artifacts::record_references_from_stored(record)
+                    .iter()
+                    .filter(|a| super::artifacts::same_artifact(a, artifact))
+                    .count()
+            });
+        catalog
+            .references
+            .count(artifact)
+            .checked_sub(ignored)
+            .ok_or_else(|| Error::Unavailable("cleanup reference index is incomplete".into()))
+    }
+
     pub(crate) fn environment_references(
         &self,
         since: Option<u64>,
@@ -1605,6 +1634,7 @@ mod tests {
             create_receipts: Arc::new(super::create_receipts::ReceiptHints::new(0, true)),
             inspection,
             generations: Arc::new(AtomicU64::new(1_u64 << 32)),
+            upgrade_index: Default::default(),
             legacy_checkpoint_proofs: Default::default(),
         }
     }

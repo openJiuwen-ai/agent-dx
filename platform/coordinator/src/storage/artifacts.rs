@@ -204,6 +204,25 @@ impl Session {
         artifact: &CheckpointArtifact,
         deleting_snapshot: Option<&str>,
     ) -> Result<ArtifactDeletionGuard> {
+        self.claim_artifact_deletion_checked(artifact, deleting_snapshot, false)
+            .await
+    }
+
+    pub(crate) async fn claim_maintenance_artifact_deletion(
+        &self,
+        artifact: &CheckpointArtifact,
+        deleting_snapshot: Option<&str>,
+    ) -> Result<ArtifactDeletionGuard> {
+        self.claim_artifact_deletion_checked(artifact, deleting_snapshot, true)
+            .await
+    }
+
+    async fn claim_artifact_deletion_checked(
+        &self,
+        artifact: &CheckpointArtifact,
+        deleting_snapshot: Option<&str>,
+        require_inventory: bool,
+    ) -> Result<ArtifactDeletionGuard> {
         let guard = ArtifactDeletionGuard {
             _lock: self
                 .store
@@ -218,7 +237,7 @@ impl Session {
         if self.store.query::<Option<u64>>(cmd).await? != Some(self.epoch) {
             return Err(Error::Conflict);
         }
-        let referenced = if self.inspection_ready().await {
+        let referenced = if require_inventory || self.inspection_ready().await {
             self.artifact_reference_status_locked(artifact, deleting_snapshot)
                 .await?
                 .referenced
@@ -258,7 +277,7 @@ impl Session {
         let [header] = self.store.fields([HEADER.into()]).await?;
         self.header(&header)?;
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg("if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end; redis.call('HDEL',KEYS[2],ARGV[2]); return 1")
+        cmd.arg(maintenance::script("if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end; maintenance_remove(KEYS[2],ARGV[2]); return 1"))
             .arg(2).arg(&self.store.key).arg(format!("{}:artifacts",self.store.key))
             .arg(self.epoch.to_string()).arg(artifact_key(artifact));
         if self.store.query::<u64>(cmd).await? != 1 {

@@ -324,9 +324,6 @@ struct State {
     recovery_generation_exhausted: bool,
     recovery_backoff: claims::RecoveryBackoff,
     placement: Placement,
-    collection_cursor: Option<String>,
-    volume_reference_cursor: u64,
-    checkpoint_cleanup_cursor: Option<String>,
     live: BTreeMap<String, LiveNode>,
     recovering: BTreeMap<String, RecoveryWatch>,
     retired_sessions: BTreeSet<(String, String)>,
@@ -661,6 +658,7 @@ struct Inner {
     central_admissions: mpsc::Sender<central_batch::Pending>,
     commit_preflights: mpsc::Sender<commit_preflight::Pending>,
     commit_applies: mpsc::Sender<commit_apply::Pending>,
+    restored_deletion_slots: Arc<tokio::sync::Semaphore>,
     worker_releases: worker_release::Releases,
     /// Host path admission policy. It keeps its own lock and revision instead of
     /// living in `state`: the set is published independently of scheduler
@@ -923,13 +921,21 @@ impl CoordinatorRpc {
         // The pending queues are intentionally memory-only. Release their old
         // source pins after a new Coordinator epoch has fenced all previous writers.
         for snapshot in session.retained_snapshots().await? {
-            for reference in snapshot.references {
-                if let adx_core::snapshots::Reference::Restore { environment_id } = &reference {
-                    if !saved.environments.contains_key(environment_id) {
-                        session.release_snapshot(&snapshot.id, reference).await?;
+            // No new creates are admitted yet. Compare all absent owners in
+            // one Snapshot CAS instead of rewriting the record for each pin.
+            let orphans: Vec<_> = snapshot
+                .references
+                .iter()
+                .filter_map(|reference| match reference {
+                    adx_core::snapshots::Reference::Restore { environment_id }
+                        if !saved.environments.contains_key(environment_id) =>
+                    {
+                        Some((environment_id.as_str(), None))
                     }
-                }
-            }
+                    _ => None,
+                })
+                .collect();
+            session.release_restore_group(&snapshot, &orphans).await?;
         }
         // Handover preserves valid routes: stored node sessions keep their
         // identity, sequence, and routability, so `Snapshot::routes()` stays
@@ -1067,9 +1073,6 @@ impl CoordinatorRpc {
                 recovery_generation_exhausted: false,
                 recovery_backoff: Default::default(),
                 placement,
-                collection_cursor: None,
-                volume_reference_cursor: 0,
-                checkpoint_cleanup_cursor: None,
                 live: BTreeMap::new(),
                 recovering,
                 retired_sessions: departed_sessions,
@@ -1084,6 +1087,9 @@ impl CoordinatorRpc {
             central_admissions,
             commit_preflights,
             commit_applies,
+            restored_deletion_slots: Arc::new(tokio::sync::Semaphore::new(
+                commit_apply::RESTORED_DELETION_CAPACITY,
+            )),
             host_path_policy,
             changed: Notify::new(),
             node_directory: watch::channel(None).0,
@@ -2062,6 +2068,13 @@ impl CoordinatorRpc {
         spec: &EnvironmentSpec,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<Option<adx_core::scheduling::SchedulingFailure>, Status> {
+        // A same-ID Claim must not reuse the pin between queue cancellation
+        // and release. Plain queue entries have no storage work to serialize.
+        let _publication = if spec.snapshot_id.is_some() || crate::storage::has_volumes(spec) {
+            Some(self.create_guard(format!("publication:{}", spec.id)).await)
+        } else {
+            None
+        };
         let mut state = self.0.recovered_state().await.map_err(status)?;
         state.healthy().map_err(status)?;
         if state.claims_in_flight.contains_key(&spec.id) {
@@ -2082,10 +2095,14 @@ impl CoordinatorRpc {
         state.specs.remove(&spec.id);
         state.scheduling_deadlines.remove(&spec.id);
         state.forget_volume_waiter(&spec.id);
-        state.session.unpin_volumes(spec).await.map_err(status)?;
+        let session = state.session.clone();
+        drop(state);
+        self.0.changed.notify_waiters();
+        if crate::storage::has_volumes(spec) {
+            session.unpin_volumes(spec).await.map_err(status)?;
+        }
         if let Some(snapshot_id) = &spec.snapshot_id {
-            state
-                .session
+            session
                 .release_snapshot(
                     snapshot_id,
                     adx_core::snapshots::Reference::Restore {
@@ -2095,7 +2112,6 @@ impl CoordinatorRpc {
                 .await
                 .map_err(status)?;
         }
-        self.0.changed.notify_waiters();
         Ok(Some(failure))
     }
     fn commit(
@@ -2103,7 +2119,7 @@ impl CoordinatorRpc {
         record: EnvironmentRecord,
         session_id: String,
     ) -> RpcFuture<'_, EnvironmentRecord> {
-        Box::pin(self.commit_releasing(record, session_id, vec![], &[]))
+        Box::pin(self.commit_releasing(record, session_id, vec![], &[], None))
     }
 
     async fn commit_releasing(
@@ -2112,10 +2128,29 @@ impl CoordinatorRpc {
         session_id: String,
         stopped_runtime_ids: Vec<String>,
         cleanup_artifacts: &[adx_core::CheckpointArtifact],
+        retirement: Option<&mut maintenance::RetirementPublication>,
     ) -> Result<EnvironmentRecord> {
         let publication = self
             .create_guard(format!("publication:{}", record.spec.id))
             .await;
+        // Reserve bounded completion capacity before issuing a durable delete.
+        // This independent admission cannot consume the general apply queue
+        // while Snapshot reference I/O waits. The owned task retains it and the
+        // publication guard if its caller stops waiting after confirmed deletion.
+        let restored_deletion = if record.state == EnvironmentState::Deleted
+            && record.spec.snapshot_id.is_some()
+        {
+            Some(
+                self.0
+                    .restored_deletion_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Unavailable("restored deletion admission closed".into()))?,
+            )
+        } else {
+            None
+        };
         let commit_preflight::Prepared {
             session,
             creation,
@@ -2168,17 +2203,48 @@ impl CoordinatorRpc {
             self.0.changed.notify_waiters();
             return Ok(record);
         } else {
-            let committed = session
+            // A rejected preflight cannot have retired anything.
+            if let Some(guard) = retirement {
+                *guard = maintenance::RetirementPublication::new(session.clone());
+            }
+            let (committed, replayed_deletion) = session
                 .commit_releasing_with_cleanup_state(
                     record,
                     &session_id,
                     &stopped_runtime_ids,
                     cleanup_artifacts,
+                    None,
                 )
                 .await?;
+            // An exact receipt can outlive the assignment. Under the publication
+            // guard, only finish a missed local apply for that same assignment.
+            // A queued replacement may already own the ID's Restore reference.
+            if replayed_deletion
+                && self
+                    .0
+                    .lifecycle
+                    .environments
+                    .get(&committed.result.spec.id)
+                    .is_none_or(|owner| owner.assignment != committed.result.assignment)
+            {
+                return Ok(committed.result);
+            }
             authoritative = committed.stored;
             committed.result
         };
+        if let Some(permit) = restored_deletion {
+            return self
+                .0
+                .apply_restored_deletion(
+                    permit,
+                    publication,
+                    accepted,
+                    authoritative,
+                    initial,
+                    first_create,
+                )
+                .await;
+        }
         if initial && authoritative.is_none() && accepted.state != EnvironmentState::Deleted {
             authoritative = Some(session.get(&accepted.spec.id).await?);
         }
@@ -3152,6 +3218,7 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
                                     r.node_session_id,
                                     r.stopped_runtime_ids,
                                     &cleanup_artifacts,
+                                    None,
                                 )
                                 .await
                                 .map_err(status)?;
@@ -3511,7 +3578,13 @@ mod cancellation_tests {
             .await
             .unwrap();
         // The durable claim succeeded, but the RPC has not consumed its result.
-        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 0);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), rpc.collect_failed(Duration::ZERO))
+                .await
+                .expect("collector must skip a claim awaiting its result")
+                .unwrap(),
+            0
+        );
         assert!(session.get(&spec.id).await.unwrap().invalidated);
         pending.response.send(Ok(outcome)).unwrap();
         assert_eq!(
@@ -3533,7 +3606,17 @@ mod cancellation_tests {
                 .contains_key(&spec.id));
             assert!(state.claims_in_flight.is_empty());
         }
-        assert_eq!(rpc.collect_failed(Duration::ZERO).await.unwrap(), 1);
+        let mut completed = 0;
+        for _ in 0..3 {
+            completed += rpc.collect_failed(Duration::ZERO).await.unwrap();
+            if completed == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            completed, 1,
+            "the released claim must be collected after cursor wrap"
+        );
         assert!(matches!(session.get(&spec.id).await, Err(Error::NotFound)));
         let state = rpc.0.state.lock().await;
         assert!(!state.lifecycle.environments.contains_key(&spec.id));
