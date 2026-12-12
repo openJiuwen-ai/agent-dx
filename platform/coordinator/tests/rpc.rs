@@ -1041,10 +1041,7 @@ async fn lifecycle_rpc_scenario() {
             .advertise("test", &format!("https://{ma}"), Duration::from_secs(60))
             .await
             .unwrap();
-        let agent_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let agent_address = agent_listener.local_addr().unwrap();
-        drop(agent_listener);
-        let config = serde_json::json!({"agent_address":format!("http://{agent_address}"),"listen":address.to_string(),"discovery":{"redis_url":redis.url,"namespace":"test","poll_seconds":1},"ca":tls.join("ca.pem"),"certificate":tls.join("apiserver.pem"),"private_key":tls.join("apiserver.key"),"server_name":"localhost","rpc_timeout_seconds":3,"cache_entries":128,"auth_cache_ttl_seconds":1,"ingress_mode":"standalone"});
+        let config = serde_json::json!({"listen":address.to_string(),"discovery":{"redis_url":redis.url,"namespace":"test","poll_seconds":1},"ca":tls.join("ca.pem"),"certificate":tls.join("apiserver.pem"),"private_key":tls.join("apiserver.key"),"server_name":"localhost","rpc_timeout_seconds":3,"cache_entries":128,"auth_cache_ttl_seconds":1,"ingress_mode":"standalone"});
         let path = directory.path().join("api.json");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         let evidence = PathBuf::from(std::env::var("ADX_TEST_EVIDENCE").unwrap());
@@ -1060,7 +1057,6 @@ async fn lifecycle_rpc_scenario() {
         let result = tokio::process::Command::new("python3")
             .arg(script)
             .env("ADX_TEST_API_ENDPOINT", format!("https://{address}"))
-            .env("ADX_TEST_AGENT_PORT", agent_address.port().to_string())
             .output()
             .await
             .unwrap();

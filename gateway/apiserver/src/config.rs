@@ -126,8 +126,6 @@ pub struct Config {
     #[serde(default = "shutdown_timeout_seconds")]
     pub shutdown_timeout_seconds: u64,
     #[serde(default)]
-    pub agent_address: String,
-    #[serde(default)]
     pub ingress_mode: IngressMode,
     #[serde(default)]
     pub ingress_control: Option<data_plane_gateway::ingress::coordinator_routes::ControlConfig>,
@@ -203,16 +201,6 @@ impl Config {
             return Err(
                 "embedded Ingress and API Server must use the same unauthenticated_tenant".into(),
             );
-        }
-        if !self.agent_address.is_empty() {
-            let url = url::Url::parse(&self.agent_address)?;
-            if !matches!(url.scheme(), "http" | "https")
-                || url.host().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-            {
-                return Err("invalid Agent endpoint".into());
-            }
         }
         if let Some(affinity) = &self.workspace_affinity {
             // A bare root would turn every absolute local mount into an owner.

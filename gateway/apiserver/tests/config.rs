@@ -13,8 +13,7 @@ fn base() -> Value {
         "server_name":"adx.internal",
         "rpc_timeout_seconds":30,
         "cache_entries":1024,
-        "auth_cache_ttl_seconds":10,
-        "agent_address":""
+        "auth_cache_ttl_seconds":10
     })
 }
 
@@ -244,5 +243,16 @@ fn workspace_affinity_error_policy_defaults_and_parses() {
     assert!(
         serde_json::from_value::<Config>(invalid).is_err(),
         "unknown on_error values must be rejected"
+    );
+}
+
+#[test]
+fn legacy_agent_address_field_is_rejected() {
+    let mut value = base();
+    value["ingress_mode"] = json!("standalone");
+    value["agent_address"] = json!("");
+    assert!(
+        serde_json::from_value::<Config>(value).is_err(),
+        "legacy agent_address field must be rejected"
     );
 }

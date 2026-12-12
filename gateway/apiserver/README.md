@@ -62,7 +62,7 @@ Creates with `snapshotId` go directly to Coordinator even in `local_first` mode.
 
 For E2B `POST /v2/sandboxes`, `Unavailable` from the shared create call or its subsequent control/detail reads maps to HTTP 500. The instance may already exist, so this response must not invite the E2B SDK's automatic retry of HTTP 503 with a new sandbox identity. Authentication and template-preflight failures retain their existing mappings, including 503; create timeouts remain 504, and other E2B routes retain their existing mappings. This adapter rule does not change the native ADX error contract, add request deduplication, or roll back a possibly successful create.
 
-The API Server's legacy `/api/agent` compatibility routes forward to `agent_address` when configured and preserve streaming responses. Agent v2 routes (`/api/agent/v2/*`, `/agent/*`, and Agent SSH) are served by the optional [`adx-run-ingress`](../../recipes/adx-run/deploy/README.md) binary under `recipes/adx-run/`.
+Agent v2 routes (`/api/agent/v2/*`, `/agent/*`, and Agent SSH) are served by the optional [`adx-run-ingress`](../../recipes/adx-run/deploy/README.md) binary under `recipes/adx-run/`.
 
 See [HTTP contract](docs/environment-lifecycle-api.md), [failure behavior](docs/environment-runtime-failure.md), [deployment](../../docs/testing/process-deployment.md), and [Rust migration status](../../docs/testing/rust-apiserver.md).
 
