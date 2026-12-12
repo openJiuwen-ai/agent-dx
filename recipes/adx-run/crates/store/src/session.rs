@@ -2,7 +2,7 @@
 use crate::{
     service_pool::member_key,
     state::{check, put},
-    AgentState, Check, Error, Index, Key, PoolIntent, Record, Result, RuntimeFailureEvidence,
+    AgentState, Check, Error, Index, Key, PoolIntent, Put, Record, Result, RuntimeFailureEvidence,
     ServiceMember, ServiceMemberPhase, Transaction,
 };
 use adx_agent_core::{
@@ -74,6 +74,24 @@ fn missing(key: &Key) -> Check {
 }
 
 impl AgentState {
+    pub(crate) async fn detach_session(
+        &self,
+        scope: &SessionScope,
+        mapping: &SessionMapping,
+        member: &mut ServiceMember,
+        checks: &mut Vec<Check>,
+        deletes: &mut Vec<Key>,
+    ) -> Result<bool> {
+        let key = active_key(scope, mapping)?;
+        let Some(record) = self.store.get(&key).await? else {
+            return Ok(false);
+        };
+        decrement(&mut member.sessions)?;
+        checks.push(check(&key, &record));
+        deletes.push(key);
+        Ok(true)
+    }
+
     pub async fn session(&self, scope: &SessionScope) -> Result<Option<Session>> {
         scope.validate().map_err(Error::Invalid)?;
         self.store
@@ -111,7 +129,15 @@ impl AgentState {
         )?;
         let session_key = session_key(scope)?;
         let receipt_key = receipt_key(request)?;
-        for _ in 0..limits::CAS_ATTEMPTS {
+        let mut wait_cutoff = None;
+        for retry in 0..limits::CAS_ATTEMPTS {
+            // Yield the gate on each conflict so a busy replica cannot starve the next request.
+            let _gate = if retry > 0 {
+                Some(self.admission_gate(&pool_key).await)
+            } else {
+                None
+            };
+            let deadline = wait_cutoff.unwrap_or(deadline);
             let (receipt_check, attempt) = match self.store.get(&receipt_key).await? {
                 Some(row) => {
                     let prior = checked_receipt(request, &row)?;
@@ -150,20 +176,13 @@ impl AgentState {
                 .map(Record::decode::<Session>)
                 .transpose()?;
             let now = self.store.time_ms().await?;
-            if queue.items.iter().any(|w| {
-                w.matches(request)
-                    && w.owner != request.owner
-                    && w.until > now
-                    && w.live_until > now
-            }) {
-                return Err(Error::Conflict("request already waiting".into()));
-            }
-            if queue
-                .items
-                .iter()
-                .any(|w| w.matches(request) && w.until <= now)
-            {
-                return Ok(Admission::DeadlineElapsed);
+            if let Some(w) = queue.items.iter().find(|w| w.matches(request)) {
+                if w.until <= now {
+                    return Ok(Admission::DeadlineElapsed { until: w.until });
+                }
+                if w.owner != request.owner && w.live_until > now {
+                    return Err(Error::Conflict("request already waiting".into()));
+                }
             }
             queue.prune(now);
             if let Some(session) = &saved {
@@ -210,10 +229,7 @@ impl AgentState {
                     let key = mapped_member_key(scope, &session.mapping)?;
                     if let Some(record) = self.store.get(&key).await? {
                         let member: ServiceMember = record.decode()?;
-                        if member.generation == session.mapping.binding_generation
-                            && member.environment_id == session.mapping.environment_id
-                            && member.runtime_id.as_deref() == Some(&session.mapping.runtime_id)
-                            && member.old_runtime_stopped()
+                        if member.matches_mapping(&session.mapping) && member.old_runtime_stopped()
                         {
                             old_attachment = Some((key, record, member));
                         }
@@ -267,92 +283,90 @@ impl AgentState {
                     .filter(|_| !replacing)
                     .map(|s| s.mapping.member_id.clone())
             });
+            let turn = queue.turn(request, &version, pinned.as_deref());
             let candidate = match &saved {
                 Some(session) if !replacing => self.pinned_candidate(session).await?,
                 _ if directed.is_some() => directed,
+                _ if !turn => None,
                 _ => {
                     let exclude = saved.as_ref().map(|s| s.mapping.member_id.as_str());
-                    self.new_session_candidate(scope, &version, exclude).await?
+                    self.new_session_candidate(
+                        scope,
+                        &version,
+                        exclude,
+                        &queue,
+                        pool.policy.target_concurrency,
+                        now,
+                    )
+                    .await?
                 }
             };
             if deadline <= now {
-                return Ok(Admission::DeadlineElapsed);
+                return Ok(Admission::DeadlineElapsed { until: deadline });
             }
             if candidate.is_none() && pinned.is_some() {
                 return Ok(Admission::WaitingForReplacement);
             }
-            let available = candidate.filter(|(_, _, m)| {
-                m.running_requests < pool.policy.target_concurrency
-                    && queue.turn(request, &version, &m.binding.binding_id, pinned.is_some())
-            });
+            let available = candidate
+                .filter(|(_, _, m)| m.running_requests < pool.policy.target_concurrency && turn);
             let Some((key, member_record, mut member)) = available else {
                 let wait_ms = pool.policy.admission_wait_ms(&template);
-                let until = now.saturating_add(u64::from(wait_ms)).min(deadline);
-                let new_session = pinned.is_none();
-                let mut changed = false;
-                let before = queue.sequence;
-                let stop = if let Some(w) = queue.items.iter_mut().find(|w| w.matches(request)) {
-                    if w.live_until <= now.saturating_add(250) {
-                        w.live_until = now.saturating_add(500);
-                        changed = true;
-                    }
-                    w.until
-                } else {
-                    if queue.items.len() >= 1000
-                        || queue
-                            .items
-                            .iter()
-                            .filter(|w| w.session == scope.session)
-                            .count()
-                            >= 32
-                    {
-                        return Ok(Admission::QueueFull);
-                    }
-                    if new_session && !queue.items.iter().any(|w| w.session == scope.session) {
-                        queue.changed(now);
-                    }
-                    queue.items.push(crate::waiting::Waiter {
-                        session: scope.session.clone(),
-                        id: request.request_id.clone(),
-                        owner: request.owner.clone(),
-                        version: version.clone(),
-                        pinned,
-                        until,
-                        live_until: now.saturating_add(500),
-                        since: now,
-                    });
-                    changed = true;
-                    until
-                };
-                if changed {
-                    let checks = vec![
-                        check(&pool_key, &pool_record),
-                        receipt_check.clone(),
-                        queue_check.clone(),
-                        Check {
-                            key: session_key.clone(),
-                            expected: session_record.as_ref().map(|r| r.revision.clone()),
-                        },
-                    ];
-                    let mut writes = vec![put(&queue_check.key, &queue)?];
-                    if let Some(mut session) =
-                        saved.filter(|s| !replacing && s.idle_deadline_unix_ms.is_some())
-                    {
-                        session.idle_deadline_unix_ms = None;
-                        writes.push(put(&session_key, &session)?);
-                    }
-                    let tx = Transaction::new(checks, writes)?.with_time_bounds(None, Some(stop));
-                    if !self.store.commit(&tx).await? {
-                        continue;
-                    }
-                    if before != queue.sequence {
-                        self.pool_wake.notify_one();
-                    }
+                let until = *wait_cutoff
+                    .get_or_insert(now.saturating_add(u64::from(wait_ms)).min(deadline));
+                if let Some(w) = queue.items.iter().find(|w| w.matches(request)) {
+                    return Ok(Admission::Full { until: w.until });
                 }
-                return Ok(Admission::Full {
-                    wait_ms: u32::try_from(stop.saturating_sub(now)).unwrap_or(wait_ms),
-                    new_session,
+                let before = queue.sequence;
+                let group_size = queue
+                    .items
+                    .iter()
+                    .filter(|w| w.session == scope.session)
+                    .count();
+                if queue.items.len() >= 1000 || group_size >= 32 {
+                    return Ok(Admission::QueueFull);
+                }
+                if pinned.is_none() && group_size == 0 {
+                    queue.changed(now);
+                }
+                queue.items.push(crate::waiting::Waiter {
+                    session: scope.session.clone(),
+                    id: request.request_id.clone(),
+                    owner: request.owner.clone(),
+                    version,
+                    pinned,
+                    until,
+                    live_until: now.saturating_add(500),
+                    since: now,
                 });
+                let checks = vec![
+                    check(&pool_key, &pool_record),
+                    receipt_check,
+                    queue_check.clone(),
+                    Check {
+                        key: session_key.clone(),
+                        expected: session_record.as_ref().map(|r| r.revision.clone()),
+                    },
+                ];
+                self.renew_waiters(scope, &mut queue, now).await;
+                let mut writes = vec![put(&queue_check.key, &queue)?];
+                if let Some(mut session) =
+                    saved.filter(|s| !replacing && s.idle_deadline_unix_ms.is_some())
+                {
+                    session.idle_deadline_unix_ms = None;
+                    writes.push(put(&session_key, &session)?);
+                }
+                let tx = Transaction::new(checks, writes)?.with_time_bounds(None, Some(until));
+                if !self.store.commit(&tx).await? {
+                    continue;
+                }
+                if before != queue.sequence {
+                    let _ = self.pool_wake.send([
+                        scope.tenant.clone(),
+                        scope.template.clone(),
+                        scope.alias.clone(),
+                    ]);
+                }
+                return Ok(Admission::Full { until });
             };
             member.idle_since_ms = None;
             let attach = replacing || saved.is_none();
@@ -360,28 +374,20 @@ impl AgentState {
                 .as_ref()
                 .and_then(|session| session.idle_deadline_unix_ms);
             let ttl = request.effective_ttl_seconds();
-            let runtime_id = member
-                .runtime_id
-                .clone()
-                .ok_or_else(|| Error::Corrupt("routable member has no runtime".into()))?;
-            let previous_mapping = saved.as_ref().map(|session| session.mapping.clone());
-            let mut session = saved.filter(|_| !replacing).unwrap_or_else(|| Session {
-                scope: scope.clone(),
-                mapping: SessionMapping {
-                    version,
-                    member_id: member.binding.binding_id.clone(),
-                    binding_generation: member.generation.clone(),
-                    environment_id: member.environment_id.clone(),
-                    runtime_id,
-                    revision: uuid::Uuid::new_v4().to_string(),
+            let previous_mapping = saved.as_ref().map(|s| s.mapping.clone());
+            let mut session = match saved.filter(|_| !replacing) {
+                Some(session) => session,
+                None => Session {
+                    scope: scope.clone(),
+                    mapping: member.session_mapping(uuid::Uuid::new_v4().to_string())?,
+                    phase: SessionPhase::Active,
+                    effective_ttl_seconds: ttl,
+                    in_flight: 0,
+                    idle_deadline_unix_ms: None,
+                    last_activity_unix_ms: now,
+                    member_detached: false,
                 },
-                phase: SessionPhase::Active,
-                effective_ttl_seconds: ttl,
-                in_flight: 0,
-                idle_deadline_unix_ms: None,
-                last_activity_unix_ms: now,
-                member_detached: false,
-            });
+            };
             session.phase = if ttl == 0 {
                 SessionPhase::Closing
             } else {
@@ -428,21 +434,23 @@ impl AgentState {
             if let Some((old_key, old_record, mut old_member)) = old_attachment {
                 let previous_mapping = previous_mapping
                     .ok_or_else(|| Error::Corrupt("replacement has no previous mapping".into()))?;
-                let active = active_key(scope, &previous_mapping)?;
-                let Some(active_record) = self.store.get(&active).await? else {
+                if !self
+                    .detach_session(
+                        scope,
+                        &previous_mapping,
+                        &mut old_member,
+                        &mut checks,
+                        &mut deletes,
+                    )
+                    .await?
+                {
                     continue;
-                };
-                decrement(&mut old_member.sessions)?;
+                }
                 checks.push(check(&old_key, &old_record));
-                checks.push(check(&active, &active_record));
                 writes.push(put(&old_key, &old_member)?);
-                deletes.push(active);
             }
             if attach {
-                let active_key = active_key(scope, &session.mapping)?;
-                increment(&mut member.sessions)?;
-                checks.push(missing(&active_key));
-                writes.push(put(&active_key, &session.scope)?);
+                member.attach_session(&session, &mut checks, &mut writes)?;
             }
             writes.push(put(&key, &member)?);
             let tx = Transaction::with_deletes(checks, writes, deletes)?.with_time_bounds(
@@ -453,7 +461,17 @@ impl AgentState {
                 progress.start_write();
             }
             match self.store.commit(&tx).await {
-                Ok(true) => return Ok(Admission::Reserved(receipt)),
+                Ok(true) => {
+                    if !queue.items.is_empty() {
+                        self.wake_waiters(&[
+                            scope.tenant.clone(),
+                            scope.template.clone(),
+                            scope.alias.clone(),
+                        ])
+                        .await;
+                    }
+                    return Ok(Admission::Reserved(receipt));
+                }
                 Ok(false) => {
                     if let Some(progress) = progress {
                         progress.confirm_no_write();
@@ -532,14 +550,7 @@ impl AgentState {
             return Ok(None);
         };
         let member: ServiceMember = record.decode()?;
-        if !matches!(
-            member.phase,
-            ServiceMemberPhase::Ready | ServiceMemberPhase::Draining
-        ) || !member.route_ready
-            || member.runtime_id.as_deref() != Some(&session.mapping.runtime_id)
-            || member.generation != session.mapping.binding_generation
-            || member.environment_id != session.mapping.environment_id
-        {
+        if !member.can_route(&session.mapping) {
             return Ok(None);
         }
         Ok(Some((key, record, member)))
@@ -550,8 +561,12 @@ impl AgentState {
         scope: &SessionScope,
         version: &str,
         exclude_member: Option<&str>,
+        queue: &crate::waiting::Queue,
+        limit: u32,
+        now: u64,
     ) -> Result<Option<(Key, Record, ServiceMember)>> {
-        let now = self.store.time_ms().await?;
+        let pinned = queue.pinned_counts();
+        let mut best = 0;
         let index = Index::service_members(&scope.tenant, &scope.template, &scope.alias);
         let mut cursor = None;
         let mut candidate: Option<(Key, Record, ServiceMember)> = None;
@@ -561,23 +576,21 @@ impl AgentState {
             for (position, record) in page {
                 cursor = Some(position);
                 let member: ServiceMember = record.decode()?;
-                if member.phase == ServiceMemberPhase::Ready
-                    && member.overloaded_until_ms.is_none_or(|t| t <= now)
-                    && exclude_member != Some(member.binding.binding_id.as_str())
-                    && member.binding.template_ref.name() == version
-                    && member.route_ready
-                    && member.runtime_id.is_some()
-                    && candidate
-                        .as_ref()
-                        .is_none_or(|(_, _, current)| order(&member) < order(current))
+                if member.binding.template_ref.name() != version
+                    || exclude_member == Some(member.binding.binding_id.as_str())
                 {
-                    let key = member_key(
-                        &scope.tenant,
-                        &scope.template,
-                        &scope.alias,
-                        &member.binding.binding_id,
-                    )?;
-                    candidate = Some((key, record, member));
+                    continue;
+                }
+                let free = member.free_slots(limit, &pinned, now);
+                if free > 0
+                    && (free > best
+                        || (free == best
+                            && candidate.as_ref().is_some_and(|(_, _, m)| {
+                                member.binding.binding_id < m.binding.binding_id
+                            })))
+                {
+                    best = free;
+                    candidate = Some((member.key()?, record, member));
                 }
             }
             if !more {
@@ -638,12 +651,7 @@ impl AgentState {
         saved: &ServiceMember,
         evidence: RuntimeFailureEvidence,
     ) -> Result<()> {
-        let key = member_key(
-            &saved.binding.tenant,
-            &saved.binding.template,
-            &saved.alias,
-            &saved.binding.binding_id,
-        )?;
+        let key = saved.key()?;
         let Some(record) = self.store.get(&key).await? else {
             return Ok(());
         };
@@ -780,10 +788,7 @@ impl AgentState {
             };
             let mut session: Session = record.decode()?;
             if session.member_detached
-                || session.mapping.member_id != saved.binding.binding_id
-                || session.mapping.binding_generation != saved.generation
-                || session.mapping.environment_id != saved.environment_id
-                || Some(session.mapping.runtime_id.as_str()) != saved.runtime_id.as_deref()
+                || !saved.matches_mapping(&session.mapping)
                 || session.in_flight != 0
                 || !matches!(
                     session.phase,
@@ -804,25 +809,29 @@ impl AgentState {
             {
                 return Ok(());
             }
-            let active = active_key(scope, &session.mapping)?;
-            let Some(index) = self.store.get(&active).await? else {
-                // A concurrent close, rebuild or expiration may have removed the index.
+            let mut checks = vec![check(&key, &record), check(&member_key, &member_record)];
+            let mut deletes = Vec::new();
+            if !self
+                .detach_session(
+                    scope,
+                    &session.mapping,
+                    &mut member,
+                    &mut checks,
+                    &mut deletes,
+                )
+                .await?
+            {
                 continue;
-            };
+            }
             let deadline = session
                 .idle_deadline_unix_ms
                 .ok_or_else(|| Error::Corrupt("settled session has no idle deadline".into()))?;
             session.phase = SessionPhase::RecoveryRequired;
             session.member_detached = true;
-            decrement(&mut member.sessions)?;
             let tx = Transaction::with_deletes(
-                vec![
-                    check(&key, &record),
-                    check(&member_key, &member_record),
-                    check(&active, &index),
-                ],
+                checks,
                 vec![put(&key, &session)?, put(&member_key, &member)?],
-                vec![active],
+                deletes,
             )?
             .expire_at(&key, deadline)?;
             if self.store.commit(&tx).await? {
@@ -940,14 +949,7 @@ impl AgentState {
                         .await?
                         .ok_or_else(|| Error::Conflict("receipt member missing".into()))?;
                     let member: ServiceMember = member_record.decode()?;
-                    if !matches!(
-                        member.phase,
-                        ServiceMemberPhase::Ready | ServiceMemberPhase::Draining
-                    ) || !member.route_ready
-                        || member.generation != receipt.mapping.binding_generation
-                        || member.runtime_id.as_deref() != Some(&receipt.mapping.runtime_id)
-                        || member.environment_id != receipt.mapping.environment_id
-                    {
+                    if !member.can_route(&receipt.mapping) {
                         return Err(Error::Conflict(
                             "admitted runtime is no longer routable".into(),
                         ));
@@ -1083,14 +1085,19 @@ impl AgentState {
             checks.push(qcheck);
             if session.in_flight == 0 {
                 if session.phase == SessionPhase::Closing {
-                    let active = active_key(&session.scope, &session.mapping)?;
-                    let Some(active_record) = self.store.get(&active).await? else {
+                    if !self
+                        .detach_session(
+                            &session.scope,
+                            &session.mapping,
+                            &mut member,
+                            &mut checks,
+                            &mut deletes,
+                        )
+                        .await?
+                    {
                         continue;
-                    };
-                    checks.push(check(&active, &active_record));
-                    deletes.push(active);
+                    }
                     session.phase = SessionPhase::Closed;
-                    decrement(&mut member.sessions)?;
                 } else if !queue
                     .items
                     .iter()
@@ -1118,7 +1125,13 @@ impl AgentState {
                 tx = tx.retain(&session_key, HISTORY_RETENTION_MS)?;
             }
             match self.store.commit(&tx).await {
-                Ok(true) => return Ok(()),
+                Ok(true) => {
+                    if !queue.items.is_empty() {
+                        let s = &request.scope;
+                        self.notify_pool(&s.tenant, &s.template, &s.alias).await;
+                    }
+                    return Ok(());
+                }
                 Ok(false) => {}
                 Err(error @ Error::OutcomeUnknown(_)) => {
                     return match self.store.get(&receipt_key).await {
@@ -1149,10 +1162,47 @@ pub(crate) fn mapped_member_key(scope: &SessionScope, mapping: &SessionMapping) 
     )
 }
 
-fn order(member: &ServiceMember) -> (u32, &str) {
-    (member.running_requests, &member.binding.binding_id)
-}
+impl ServiceMember {
+    fn matches_mapping(&self, m: &SessionMapping) -> bool {
+        self.binding.binding_id == m.member_id
+            && self.generation == m.binding_generation
+            && self.environment_id == m.environment_id
+            && self.runtime_id.as_ref() == Some(&m.runtime_id)
+    }
+    pub(crate) fn can_route(&self, m: &SessionMapping) -> bool {
+        matches!(
+            self.phase,
+            ServiceMemberPhase::Ready | ServiceMemberPhase::Draining
+        ) && self.route_ready
+            && self.matches_mapping(m)
+    }
 
+    pub(crate) fn session_mapping(&self, revision: String) -> Result<SessionMapping> {
+        Ok(SessionMapping {
+            version: self.binding.template_ref.name().into(),
+            member_id: self.binding.binding_id.clone(),
+            binding_generation: self.generation.clone(),
+            environment_id: self.environment_id.clone(),
+            runtime_id: self
+                .runtime_id
+                .clone()
+                .ok_or_else(|| Error::Corrupt("routable member has no runtime".into()))?,
+            revision,
+        })
+    }
+    pub(crate) fn attach_session(
+        &mut self,
+        session: &Session,
+        checks: &mut Vec<Check>,
+        writes: &mut Vec<Put>,
+    ) -> Result<()> {
+        let key = active_key(&session.scope, &session.mapping)?;
+        increment(&mut self.sessions)?;
+        checks.push(missing(&key));
+        writes.push(put(&key, &session.scope)?);
+        Ok(())
+    }
+}
 fn increment(value: &mut u32) -> Result<()> {
     *value = value
         .checked_add(1)

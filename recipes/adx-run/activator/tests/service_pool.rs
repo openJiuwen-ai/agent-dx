@@ -1,10 +1,11 @@
 use adx_activator::{service_pool::RouteReadiness, Activator};
 use adx_agent_core::{
-    activator::AliasUpdate,
+    activator::{AliasUpdate, ServiceSelector},
     environment::{
         CreateEnvironment, Environment, EnvironmentError, EnvironmentObservation, EnvironmentPhase,
     },
-    TemplateDraft,
+    session::{AdmissionRequest, SessionScope},
+    Protocol, TemplateDraft,
 };
 use adx_agent_store::{AgentState, MemoryRepository, ServiceMemberPhase};
 use serde_json::json;
@@ -147,22 +148,15 @@ async fn an_older_activator_can_finish_retirement_without_leaking_the_runtime_pr
 
 async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     use adx_agent_core::{
-        activator::{AliasRequest, ServiceSelector},
+        activator::AliasRequest,
         service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
-        session::{Admission, AdmissionRequest, ReceiptUpdate, ReceiptUpdateKind, SessionScope},
-        Protocol,
+        session::{Admission, ReceiptUpdate, ReceiptUpdateKind},
     };
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let routes = Routes::default();
-    let draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
+    let draft = shared_draft(0);
     state.publish("tenant", &draft).await.unwrap();
     let update = alias("prod", 1);
     service.update_alias(&update).await.unwrap();
@@ -187,25 +181,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
         .unwrap()
         .insert(id.clone(), runtime_id.clone().unwrap());
     service.reconcile_service_pools(&routes).await.unwrap();
-    let request = AdmissionRequest {
-        scope: SessionScope {
-            tenant: "tenant".into(),
-            template: "chat".into(),
-            alias: "prod".into(),
-            session: "one".into(),
-        },
-        request_id: "request".into(),
-        owner: "fixture".into(),
-        service: ServiceSelector {
-            protocol: Protocol::Http,
-            port: None,
-        },
-        ttl_seconds: Some(0),
-        member_id: None,
-        retry_of: None,
-        transient: false,
-        metadata_digest: None,
-    };
+    let request = call("request", "one", Some(0));
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
     let Admission::Reserved(receipt) = state.try_admit_service(&request, deadline).await.unwrap()
     else {
@@ -390,6 +366,40 @@ impl RouteReadiness for Routes {
     }
 }
 
+fn call(id: &str, session: &str, ttl: Option<u32>) -> AdmissionRequest {
+    AdmissionRequest {
+        scope: SessionScope {
+            tenant: "tenant".into(),
+            template: "chat".into(),
+            alias: "prod".into(),
+            session: session.into(),
+        },
+        request_id: id.into(),
+        owner: "fixture".into(),
+        service: ServiceSelector {
+            protocol: Protocol::Http,
+            port: None,
+        },
+        ttl_seconds: ttl,
+        member_id: None,
+        retry_of: None,
+        transient: false,
+        metadata_digest: None,
+    }
+}
+
+fn shared_draft(wait_ms: u32) -> TemplateDraft {
+    let mut draft: TemplateDraft = serde_json::from_value(json!({
+        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "shared_service":true,"service":[{"protocol":"http","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    draft.admission_wait_timeout_ms = std::num::NonZeroU32::new(wait_ms);
+    draft
+}
+
 fn alias(name: &str, replicas: u32) -> AliasUpdate {
     serde_json::from_value(json!({
         "config": {
@@ -412,13 +422,7 @@ async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
     let a = Activator::new(state.clone(), platform.clone());
     let b = Activator::new(state.clone(), platform.clone());
     let routes = Routes::default();
-    let draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
+    let draft = shared_draft(0);
     state.publish("tenant", &draft).await.unwrap();
     a.reconcile_service_pools(&routes).await.unwrap();
     assert!(platform.attempts.lock().unwrap().is_empty());
@@ -518,23 +522,13 @@ async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
 
 #[tokio::test(start_paused = true)]
 async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
-    use adx_agent_core::{
-        activator::ServiceSelector,
-        session::{Admission, AdmissionRequest, SessionScope},
-        transport::RequestProgress,
-        Protocol,
-    };
+    use adx_agent_core::{session::Admission, transport::RequestProgress};
     use std::sync::atomic::AtomicU64;
     let clock = Arc::new(AtomicU64::new(1000));
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
     let platform = Arc::new(Platform::default());
     let service = Arc::new(Activator::new(state.clone(), platform.clone()));
-    let draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "admission_wait_timeout_ms":4000, "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    })).unwrap();
+    let draft = shared_draft(4000);
     state.publish("tenant", &draft).await.unwrap();
     let mut update = alias("prod", 1);
     let policy = update.service_pool.as_mut().unwrap();
@@ -560,25 +554,7 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
             message: None,
         },
     );
-    let request = |id: String| AdmissionRequest {
-        scope: SessionScope {
-            tenant: "tenant".into(),
-            template: "chat".into(),
-            alias: "prod".into(),
-            session: "s1".into(),
-        },
-        request_id: id,
-        owner: "ingress-test".into(),
-        service: ServiceSelector {
-            protocol: Protocol::Http,
-            port: None,
-        },
-        ttl_seconds: Some(120),
-        member_id: None,
-        retry_of: None,
-        transient: false,
-        metadata_digest: None,
-    };
+    let request = |id: String| call(&id, "s1", Some(120));
     let mut admitted = Vec::new();
     for index in 0..8 {
         let request = request(format!("admitted-{index}"));
@@ -628,6 +604,19 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
     tokio::time::advance(std::time::Duration::from_millis(100)).await;
     tokio::task::yield_now().await;
     assert_eq!(second.await.unwrap().unwrap().mapping, receipt.mapping);
+    // The store can observe expiration between the caller's clock read and queue lookup.
+    let expired = request("elapsed-in-store".into());
+    assert!(matches!(
+        state.try_admit_service(&expired, 10_000).await.unwrap(),
+        Admission::Full { until: 2000 }
+    ));
+    clock.store(2000, Ordering::SeqCst);
+    assert!(matches!(
+        service
+            .admit_service(&expired, 10_000, &RequestProgress::default())
+            .await,
+        Err(adx_activator::Error::AdmissionWaitTimeout)
+    ));
 }
 
 #[tokio::test]
@@ -645,13 +634,7 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let routes = Routes::default();
-    let draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
+    let draft = shared_draft(0);
     state.publish("tenant", &draft).await.unwrap();
     state.publish("tenant", &draft).await.unwrap();
     let mut update = alias("prod", 1);
@@ -783,10 +766,9 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
 #[tokio::test]
 async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     use adx_agent_core::{
-        activator::{AliasRequest, ServiceSelector},
+        activator::AliasRequest,
         service_pool::{PoolAction, PoolCommand},
-        session::{Admission, AdmissionRequest, SessionPhase, SessionScope},
-        Protocol,
+        session::{Admission, SessionPhase},
     };
     use std::sync::atomic::AtomicU64;
     let clock = Arc::new(AtomicU64::new(adx_agent_core::unix_time_millis()));
@@ -794,13 +776,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let routes = Routes::default();
-    let draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
+    let draft = shared_draft(0);
     state.publish("tenant", &draft).await.unwrap();
     let mut update = alias("prod", 1);
     update.service_pool.as_mut().unwrap().max_replicas = 1;
@@ -829,25 +805,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
         members().await.unwrap()[0].1.phase,
         ServiceMemberPhase::Ready
     );
-    let request = AdmissionRequest {
-        scope: SessionScope {
-            tenant: "tenant".into(),
-            template: "chat".into(),
-            alias: "prod".into(),
-            session: "still-within-ttl".into(),
-        },
-        request_id: "original".into(),
-        owner: "fixture".into(),
-        service: ServiceSelector {
-            protocol: Protocol::Http,
-            port: None,
-        },
-        ttl_seconds: Some(600),
-        member_id: None,
-        retry_of: None,
-        transient: false,
-        metadata_digest: None,
-    };
+    let request = call("original", "still-within-ttl", Some(600));
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
     let Admission::Reserved(receipt) = state.try_admit_service(&request, deadline).await.unwrap()
     else {
@@ -930,10 +888,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
             .try_admit_service(&idle_request, deadline)
             .await
             .unwrap(),
-        Admission::Full {
-            new_session: true,
-            ..
-        }
+        Admission::Full { .. }
     ));
     assert!(state.cancel_wait(&idle_request).await.unwrap());
     let replacement = &current[0].1;
@@ -999,22 +954,12 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
 
 #[tokio::test]
 async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_deletion() {
-    use adx_agent_core::{
-        activator::ServiceSelector,
-        session::{Admission, AdmissionRequest, SessionScope},
-        Protocol,
-    };
+    use adx_agent_core::session::Admission;
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let routes = Routes::default();
-    let draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
+    let draft = shared_draft(0);
     state.publish("tenant", &draft).await.unwrap();
     state.publish("tenant", &draft).await.unwrap();
     let mut update = alias("prod", 1);
@@ -1041,25 +986,7 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
         .unwrap()
         .insert(old.environment_id.clone(), old_runtime.clone());
     service.reconcile_service_pools(&routes).await.unwrap();
-    let call = |id: &str, session: &str, ttl| AdmissionRequest {
-        scope: SessionScope {
-            tenant: "tenant".into(),
-            template: "chat".into(),
-            alias: "prod".into(),
-            session: session.into(),
-        },
-        request_id: id.into(),
-        owner: "fixture".into(),
-        service: ServiceSelector {
-            protocol: Protocol::Http,
-            port: None,
-        },
-        ttl_seconds: ttl,
-        member_id: None,
-        retry_of: None,
-        transient: false,
-        metadata_digest: None,
-    };
+
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
     let one = call("first", "old", Some(120));
     let Admission::Reserved(first) = state.try_admit_service(&one, deadline).await.unwrap() else {
@@ -1084,10 +1011,7 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
             .try_admit_service(&call("first", "new", None), deadline)
             .await
             .unwrap(),
-        Admission::Full {
-            new_session: true,
-            ..
-        }
+        Admission::Full { .. }
     ));
     let switched = state
         .service_pool("tenant", "chat", "prod")

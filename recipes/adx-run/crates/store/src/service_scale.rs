@@ -123,11 +123,9 @@ impl AgentState {
                 (version, now.saturating_add(p95).saturating_add(100))
             })
             .collect();
-        let mut bound = BTreeMap::<String, u32>::new();
         let mut earliest = None::<u64>;
         for w in &mut queue.items {
-            if let Some(id) = &w.pinned {
-                *bound.entry(id.clone()).or_default() += 1;
+            if w.pinned.is_some() {
                 continue;
             }
             let version = c.select(&w.session).map_err(Error::Corrupt)?;
@@ -148,6 +146,7 @@ impl AgentState {
                 }));
             }
         }
+        let bound = queue.pinned_counts();
         let concurrency = pool.policy.target_concurrency;
         let mut active = BTreeMap::<String, u32>::new();
         for m in &members {
@@ -159,14 +158,9 @@ impl AgentState {
             *active.entry(version).or_default() += 1;
             if m.phase == Phase::Ready && m.route_ready {
                 cap.ready += 1;
-                if m.overloaded_until_ms.is_none_or(|t| t <= now) {
-                    let pinned = bound.get(&m.binding.binding_id).copied().unwrap_or(0);
-                    cap.free = cap.free.saturating_add(
-                        concurrency
-                            .saturating_sub(m.running_requests)
-                            .saturating_sub(pinned),
-                    );
-                }
+                cap.free = cap
+                    .free
+                    .saturating_add(m.free_slots(concurrency, &bound, now));
             } else if m.phase == Phase::Starting
                 || (m.phase == Phase::Unknown && m.ready_ms.is_none() && !m.old_runtime_stopped())
             {
@@ -188,7 +182,7 @@ impl AgentState {
             u64::from(pool.policy.max_replicas).saturating_sub(pool.physical_members()),
         )
         .map_err(|_| Error::Corrupt("pool budget overflow".into()))?;
-        let old_tasks = pool.control.pending_creates.clone();
+        let mut cancelled_tasks = false;
         let mut targets = active;
         let mut traffic = Vec::new();
         let mut added = 0;
@@ -211,6 +205,7 @@ impl AgentState {
             if let Some(ids) = pool.control.pending_creates.get_mut(v) {
                 let keep = ids.len().min(extra as usize);
                 budget = budget.saturating_add(task_count(ids.len() - keep)?);
+                cancelled_tasks |= keep < ids.len();
                 ids.truncate(keep);
                 *targets.entry(v.clone()).or_default() += task_count(keep)?;
                 extra -= task_count(keep)?;
@@ -256,7 +251,7 @@ impl AgentState {
                 && m.route_ready
                 && m.sessions == 0
                 && m.running_requests == 0
-                && !bound.contains_key(&m.binding.binding_id)
+                && !bound.contains_key(m.binding.binding_id.as_str())
                 && cap.queued == 0
                 && m.overloaded_until_ms.is_none_or(|t| t <= now);
             let before = m.idle_since_ms;
@@ -265,7 +260,7 @@ impl AgentState {
                 now.saturating_sub(start) >= u64::from(settings.scale_in_window_seconds) * 1000
             });
             let cancel = m.phase == Phase::Starting
-                && !m.creation_started
+                && m.creation_attempt.is_none()
                 && cap.pending > 0
                 && cap.additional(base, concurrency) == 0
                 && Capacity {
@@ -300,9 +295,8 @@ impl AgentState {
         if queue.due.take().is_some() || queue_dirty {
             writes.push(put(&qcheck.key, &queue)?);
         }
-        let changed = targets != pool.target_by_version
-            || pool.control.pending_creates != old_tasks
-            || removed > 0;
+        let changed =
+            targets != pool.target_by_version || cancelled_tasks || added > 0 || removed > 0;
         let refresh = pool.control.demand_sequence != queue.sequence
             || pool.control.settings_revision != revision;
         pool.control.demand_sequence = queue.sequence;

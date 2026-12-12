@@ -1,7 +1,5 @@
 //! Completion reporting for a single pinned HTTP request or upgraded connection.
-use super::{
-    connector::StreamCancellation, environment_requests::EnvironmentRequest, server::ProxyBody,
-};
+use super::{connector::StreamCancellation, server::ProxyBody};
 use hyper::body::{Body, Frame, SizeHint};
 use std::{
     pin::Pin,
@@ -20,7 +18,7 @@ pub enum ForwardEnd {
 
 pub struct ForwardObserver {
     finish: Option<Box<dyn FnOnce(ForwardEnd) + Send>>,
-    pub(super) cancelled: Option<watch::Receiver<bool>>,
+    pub(super) cancelled: watch::Receiver<bool>,
     pub(super) sent: bool,
     pub(super) http_driver: Option<JoinHandle<()>>,
     pub(super) upstream_cancellation: Option<Arc<StreamCancellation>>,
@@ -33,7 +31,7 @@ impl ForwardObserver {
     ) -> Self {
         Self {
             finish: Some(Box::new(finish)),
-            cancelled: Some(cancelled),
+            cancelled,
             sent: false,
             http_driver: None,
             upstream_cancellation: None,
@@ -82,19 +80,6 @@ pub(super) struct ObservedBody {
 }
 
 impl ObservedBody {
-    pub(super) fn with_activity(body: ProxyBody, activity: Arc<EnvironmentRequest>) -> Self {
-        Self::new(
-            body,
-            ForwardObserver {
-                finish: Some(Box::new(move |_| drop(activity))),
-                cancelled: None,
-                sent: true,
-                http_driver: None,
-                upstream_cancellation: None,
-            },
-        )
-    }
-
     pub(super) fn new(body: ProxyBody, mut observer: ForwardObserver) -> Self {
         if body.is_end_stream() {
             observer.finish(ForwardEnd::Complete);

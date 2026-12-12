@@ -1,6 +1,6 @@
 //! Scoped administration for the durable alias pool and its sessions.
 use crate::{
-    session::{active_key, mapped_member_key, session_key, HISTORY_RETENTION_MS},
+    session::{mapped_member_key, session_key, HISTORY_RETENTION_MS},
     state::{check, put},
     AgentState, Check, Error, Key, PoolIntent, Record, Result, Revision, ServiceMember,
     ServiceMemberPhase, Transaction,
@@ -8,7 +8,7 @@ use crate::{
 use adx_agent_core::{
     activator::AliasRequest,
     service_pool::{PoolAction, PoolCommand, PoolOperation, PoolQuery, PoolQueryKind},
-    session::{Receipt, Session, SessionMapping, SessionPhase, SessionScope},
+    session::{Receipt, Session, SessionPhase, SessionScope},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -53,34 +53,18 @@ impl AgentState {
         };
         let value = match &request.query {
             PoolQueryKind::Status => {
-                let mut states = BTreeMap::<String, BTreeMap<String, u32>>::new();
-                let mut cursor = None;
+                let mut states = BTreeMap::<String, BTreeMap<ServiceMemberPhase, u32>>::new();
                 let mut sessions = 0_u64;
                 let mut in_flight = 0_u64;
-                loop {
-                    let page = self
-                        .service_members(&pool.config, cursor.as_deref(), 50)
-                        .await?;
-                    let more = page.len() == 50;
-                    for (key, member) in page {
-                        cursor = Some(key);
-                        let version = member.binding.template_ref.name();
-                        let phase = serde_json::to_value(member.phase)
-                            .map_err(|error| Error::Corrupt(error.to_string()))?;
-                        let phase = phase
-                            .as_str()
-                            .ok_or_else(|| Error::Corrupt("invalid member phase".into()))?;
-                        *states
-                            .entry(version.into())
-                            .or_default()
-                            .entry(phase.into())
-                            .or_default() += 1;
-                        sessions += u64::from(member.sessions);
-                        in_flight += u64::from(member.running_requests);
-                    }
-                    if !more {
-                        break;
-                    }
+                for member in self.observed_members(&pool).await? {
+                    let version = member.binding.template_ref.name();
+                    *states
+                        .entry(version.into())
+                        .or_default()
+                        .entry(member.phase)
+                        .or_default() += 1;
+                    sessions += u64::from(member.sessions);
+                    in_flight += u64::from(member.running_requests);
                 }
                 let (unbound, pinned) = self.waiting_counts(&pool).await?;
                 let missing: BTreeMap<_, _> = pool
@@ -89,7 +73,7 @@ impl AgentState {
                     .map(|(version, target)| {
                         let ready = states
                             .get(version)
-                            .and_then(|counts| counts.get("ready"))
+                            .and_then(|counts| counts.get(&ServiceMemberPhase::Ready))
                             .copied()
                             .unwrap_or(0);
                         (version, target.saturating_sub(ready))
@@ -198,25 +182,20 @@ impl AgentState {
         if pool.physical_members() != expected {
             return Ok(false);
         }
-        let mut cursor = None;
-        let mut ready = BTreeMap::<String, u32>::new();
-        loop {
-            let page = self
-                .service_members(&pool.config, cursor.as_deref(), 50)
-                .await?;
-            let more = page.len() == 50;
-            for (key, member) in page {
-                cursor = Some(key);
-                if member.phase == ServiceMemberPhase::Ready && member.route_ready {
-                    *ready
-                        .entry(member.binding.template_ref.name().into())
-                        .or_default() += 1;
-                }
+        let mut remaining = pool.target_by_version.clone();
+        for m in self.observed_members(pool).await? {
+            if m.phase != ServiceMemberPhase::Ready || !m.route_ready {
+                return Ok(false);
             }
-            if !more {
-                return Ok(ready == pool.target_by_version);
-            }
+            let Some(n) = remaining
+                .get_mut(m.binding.template_ref.name())
+                .filter(|n| **n > 0)
+            else {
+                return Ok(false);
+            };
+            *n -= 1;
         }
+        Ok(remaining.values().all(|n| *n == 0))
     }
 
     pub async fn command_service_pool(&self, input: &PoolCommand) -> Result<PoolOperation> {
@@ -250,47 +229,19 @@ impl AgentState {
             let mut deletes = Vec::new();
             let mut terminal_session = None;
             match &input.action {
-                PoolAction::Scale { target } => {
-                    if pool.scale_revision != input.expected_revision || pool.control.retiring {
-                        return Err(Error::Conflict(
-                            "service pool revision changed or is retiring".into(),
-                        ));
-                    }
-                    let floor = pool
-                        .policy
-                        .floor(&pool.config.versions)
-                        .map_err(Error::Corrupt)?;
-                    pool.control.manual_target = *target;
-                    pool.control.capacity.clear();
-                    pool.control.pending_creates.clear();
-                    pool.scale_revision = operation.revision.clone();
-                    pool.target_by_version = pool
-                        .policy
-                        .weighted_targets(&pool.config.versions, target.unwrap_or(floor))
-                        .map_err(Error::Invalid)?;
-                    if target.is_none() {
-                        for (v, total) in &mut pool.target_by_version {
-                            let active = pool
-                                .allocated_by_version
-                                .get(v)
-                                .copied()
-                                .unwrap_or_default()
-                                .saturating_sub(
-                                    pool.draining_by_version.get(v).copied().unwrap_or_default(),
-                                );
-                            *total = (*total).max(active);
-                        }
-                    }
-                    writes.push(put(&pool_key, &pool)?);
-                }
-                PoolAction::Retire => {
+                PoolAction::Scale { .. } | PoolAction::Retire => {
                     if pool.scale_revision != input.expected_revision {
                         return Err(Error::Conflict("service pool revision changed".into()));
                     }
-                    pool.target_by_version.clear();
-                    pool.control.retiring = true;
-                    pool.control.capacity.clear();
-                    pool.control.pending_creates.clear();
+                    if let PoolAction::Scale { target } = &input.action {
+                        if pool.control.retiring {
+                            return Err(Error::Conflict("service pool is retiring".into()));
+                        }
+                        pool.control.manual_target = *target;
+                    } else {
+                        pool.control.retiring = true;
+                    }
+                    pool.reset_targets()?;
                     pool.scale_revision = operation.revision.clone();
                     writes.push(put(&pool_key, &pool)?);
                 }
@@ -344,11 +295,10 @@ impl AgentState {
                         PoolAction::Recover { .. }
                             if session.phase == SessionPhase::RecoveryRequired =>
                         {
-                            if !attached.as_ref().is_some_and(|member| {
-                                member.route_ready
-                                    && member.runtime_id.as_deref()
-                                        == Some(&session.mapping.runtime_id)
-                            }) {
+                            if !attached
+                                .as_ref()
+                                .is_some_and(|m| m.can_route(&session.mapping))
+                            {
                                 return Err(Error::Conflict(
                                     "original runtime has not recovered".into(),
                                 ));
@@ -373,41 +323,21 @@ impl AgentState {
                                     &scope,
                                     version,
                                     Some(&session.mapping.member_id),
+                                    &Default::default(),
+                                    u32::MAX,
+                                    self.store.time_ms().await?,
                                 )
                                 .await?
                                 .ok_or_else(|| {
                                     Error::Unavailable("no ready replacement session member".into())
                                 })?;
-                            if old_member == candidate {
-                                return Err(Error::Conflict(
-                                    "replacement must be a different member".into(),
-                                ));
-                            }
-                            let runtime = replacement.runtime_id.clone().ok_or_else(|| {
-                                Error::Corrupt("replacement runtime missing".into())
-                            })?;
                             checks.push(check(&candidate, &candidate_record));
-                            session.mapping = SessionMapping {
-                                version: version.into(),
-                                member_id: replacement.binding.binding_id.clone(),
-                                binding_generation: replacement.generation.clone(),
-                                environment_id: replacement.environment_id.clone(),
-                                runtime_id: runtime,
-                                revision: operation.revision.clone(),
-                            };
+                            session.mapping =
+                                replacement.session_mapping(operation.revision.clone())?;
                             session.phase = SessionPhase::Active;
                             session.member_detached = false;
-                            replacement.sessions = replacement
-                                .sessions
-                                .checked_add(1)
-                                .ok_or_else(|| Error::Corrupt("session counter overflow".into()))?;
+                            replacement.attach_session(&session, &mut checks, &mut writes)?;
                             release_attachment = true;
-                            let active = active_key(&scope, &session.mapping)?;
-                            checks.push(Check {
-                                key: active.clone(),
-                                expected: None,
-                            });
-                            writes.push(put(&active, &scope)?);
                             writes.push(put(&candidate, &replacement)?);
                         }
                         _ => {
@@ -417,13 +347,18 @@ impl AgentState {
                         }
                     }
                     if let Some(member) = attached.as_mut().filter(|_| release_attachment) {
-                        let active = active_key(&scope, &previous_mapping)?;
-                        let active_record = self.store.get(&active).await?.ok_or_else(|| {
-                            Error::Conflict("session activity index changed".into())
-                        })?;
-                        checks.push(check(&active, &active_record));
-                        deletes.push(active);
-                        remove_session(member)?;
+                        if !self
+                            .detach_session(
+                                &scope,
+                                &previous_mapping,
+                                member,
+                                &mut checks,
+                                &mut deletes,
+                            )
+                            .await?
+                        {
+                            continue;
+                        }
                         writes.push(put(&old_member, &*member)?);
                     }
                     let now = self.store.time_ms().await?;
@@ -471,14 +406,6 @@ impl AgentState {
         }
         Err(Error::Conflict("service pool operation contention".into()))
     }
-}
-
-fn remove_session(member: &mut ServiceMember) -> Result<()> {
-    member.sessions = member
-        .sessions
-        .checked_sub(1)
-        .ok_or_else(|| Error::Corrupt("confirmed session has no member count".into()))?;
-    Ok(())
 }
 
 fn read_command(record: Record, input: &Value) -> Result<PoolOperation> {

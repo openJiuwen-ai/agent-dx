@@ -1418,56 +1418,9 @@ async fn unified_access_forwards_payloads_and_returns_binding_headers() {
             .to_bytes()
     });
     assert_eq!(seen.recv().await.unwrap().0, "/hold");
-    let health_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let health_address = health_listener.local_addr().unwrap();
-    let (stop_health, health_shutdown) = tokio::sync::watch::channel(false);
-    let health_task = tokio::spawn(instance_gateway.serve_health(health_listener, health_shutdown));
-    let health_stream = tokio::net::TcpStream::connect(health_address)
-        .await
-        .unwrap();
-    let (mut metrics_sender, metrics_connection) =
-        hyper::client::conn::http1::handshake(TokioIo::new(health_stream))
-            .await
-            .unwrap();
-    let metrics_task = tokio::spawn(metrics_connection);
-    let metric = "data_plane_ingress_environment_in_flight{environment_id=\"api\",runtime_id=\"runtime-api\"}";
-    let scrape = || {
-        Request::get("/metrics")
-            .body(Full::new(Bytes::new()))
-            .unwrap()
-    };
-    let scrape_text = |response: Response<Incoming>| async move {
-        String::from_utf8(response.collect().await.unwrap().to_bytes().to_vec()).unwrap()
-    };
-    let metrics = scrape_text(metrics_sender.send_request(scrape()).await.unwrap()).await;
-    assert!(
-        metrics.lines().any(|line| line == format!("{metric} 2")),
-        "{metrics}"
-    );
-
     release_http.notify_one();
     assert_eq!(hold.await.unwrap(), "business-result");
-    let metrics = scrape_text(metrics_sender.send_request(scrape()).await.unwrap()).await;
-    assert!(
-        metrics.lines().any(|line| line == format!("{metric} 1")),
-        "{metrics}"
-    );
-
     drop(upgraded);
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        loop {
-            let metrics = scrape_text(metrics_sender.send_request(scrape()).await.unwrap()).await;
-            if !metrics.contains(metric) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    stop_health.send(true).unwrap();
-    health_task.await.unwrap().unwrap();
-    metrics_task.abort();
     backend_task.abort();
     node_task.abort();
 }

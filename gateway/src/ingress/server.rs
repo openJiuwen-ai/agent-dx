@@ -4,7 +4,6 @@ use super::e2b_route::{
     is_management_path as is_e2b_management_path, parse_target as parse_e2b_target,
     E2bAuthorizationError, E2bTarget,
 };
-use super::environment_requests::{EnvironmentRequest, EnvironmentRequests};
 use super::extension::PreserveApplicationData;
 use super::forward_observer::{ForwardEnd, ForwardObserver, ObservedBody};
 use super::http_pool::{
@@ -433,7 +432,6 @@ pub struct Ingress {
     command_watch_config: CommandWatchConfig,
     command_watch_metrics: Arc<CommandWatchMetrics>,
     request_metrics: Arc<IngressRequestMetrics>,
-    environment_requests: Arc<EnvironmentRequests>,
     transfer_monitor: crate::common::transfer::TransferMonitor,
 }
 
@@ -479,7 +477,6 @@ impl Ingress {
             command_watch_config: CommandWatchConfig::default(),
             command_watch_metrics: Arc::new(CommandWatchMetrics::default()),
             request_metrics: Arc::new(IngressRequestMetrics::default()),
-            environment_requests: Arc::new(EnvironmentRequests::default()),
             transfer_monitor: crate::common::transfer::TransferMonitor::default(),
         }
     }
@@ -971,8 +968,6 @@ impl Ingress {
             stream,
             cancelled,
             _guard: guard,
-            environment: route.target.instance_id,
-            runtime: route.target.workload_id,
         })
     }
 
@@ -1820,7 +1815,6 @@ impl Ingress {
                 let pool = self.http_pool.metrics();
                 // Embedded Ingress exports the API Server's owning PID only once.
                 let process_metrics = adx_observability::process::metrics();
-                let environment_requests = self.environment_requests.prometheus();
                 format!(
                     "data_plane_ingress_ready {}\n\
                      data_plane_ingress_route_cache_entries {}\n\
@@ -1844,7 +1838,7 @@ impl Ingress {
                      command_watch_reconnects {}\n\
                      command_watch_auth_failures {}\n\
                      command_watch_downstream_streams {}\n\
-                     {environment_requests}{process_metrics}",
+                     {process_metrics}",
                     usize::from(self.ready()),
                     self.resolver.cache_len(),
                     self.resolver.watch_revision(),
@@ -2396,14 +2390,10 @@ impl Ingress {
 
     pub async fn proxy_upgraded_http(
         &self,
-        mut request: Request<Incoming>,
+        request: Request<Incoming>,
         stream: IngressStream,
         backend_label: &'static str,
     ) -> Response<ProxyBody> {
-        request.extensions_mut().insert(
-            self.environment_requests
-                .begin(&stream.environment, &stream.runtime),
-        );
         let cancelled = stream.cancelled.clone();
         proxy_http(
             request,
@@ -2596,7 +2586,6 @@ impl Ingress {
                 target_ip: route.target.target_ip,
                 target_port: route.target.target_port,
             };
-            let mut activity = None;
             match self
                 .http_pool
                 .send_observed_recoverable(
@@ -2616,10 +2605,6 @@ impl Ingress {
                                 IngressOpenError::RouteChanged,
                             ));
                         }
-                        activity = Some(
-                            self.environment_requests
-                                .begin(&route.target.instance_id, &route.target.workload_id),
-                        );
                         Ok(())
                     },
                 )
@@ -2630,15 +2615,8 @@ impl Ingress {
                     response.headers_mut().remove("x-adx-error-code");
                     strip_hop_by_hop_headers(response.headers_mut());
                     return Ok(response.map(|body| {
-                        let body = body
-                            .map_err(|error| -> BoxError { Box::new(error) })
-                            .boxed_unsync();
-                        match activity {
-                            Some(activity) => {
-                                ObservedBody::with_activity(body, activity).boxed_unsync()
-                            }
-                            None => body,
-                        }
+                        body.map_err(|error| -> BoxError { Box::new(error) })
+                            .boxed_unsync()
                     }));
                 }
                 Err((error, Some(unconsumed))) => {
@@ -3469,15 +3447,12 @@ where
 {
     let upgrade_requested = request.headers().contains_key(header::UPGRADE);
     let downstream_upgrade = upgrade_requested.then(|| hyper::upgrade::on(&mut request));
-    let mut activity = request.extensions_mut().remove::<Arc<EnvironmentRequest>>();
     let (mut sender, connection) =
         match hyper::client::conn::http1::handshake(TokioIo::new(stream)).await {
             Ok(parts) => parts,
             Err(error) => return plain(StatusCode::BAD_GATEWAY, &error.to_string()),
         };
-    let lease_cancelled = observer
-        .as_ref()
-        .and_then(|observer| observer.cancelled.clone());
+    let lease_cancelled = observer.as_ref().map(|observer| observer.cancelled.clone());
     if !current()
         || cancelled.as_ref().is_some_and(|flag| *flag.borrow())
         || lease_cancelled.as_ref().is_some_and(|flag| *flag.borrow())
@@ -3529,9 +3504,7 @@ where
         if let Some(downstream_upgrade) = downstream_upgrade {
             let upstream_upgrade = hyper::upgrade::on(&mut response);
             let mut relay_observer = observer.take();
-            let tunnel_activity = activity.take();
             tokio::spawn(async move {
-                let _activity = tunnel_activity;
                 let _frontend = FrontendGuard::adopted(frontend_work);
                 let relay = async move {
                     let downstream = downstream_upgrade
@@ -3569,10 +3542,7 @@ where
             .boxed_unsync();
         match observer {
             Some(observer) => ObservedBody::new(body, observer).boxed_unsync(),
-            None => match activity {
-                Some(activity) => ObservedBody::with_activity(body, activity).boxed_unsync(),
-                None => body,
-            },
+            None => body,
         }
     })
 }
@@ -3781,8 +3751,6 @@ pub struct IngressStream {
     stream: H2ConnectStream,
     cancelled: watch::Receiver<bool>,
     _guard: SessionGuard,
-    environment: String,
-    runtime: String,
 }
 
 impl IngressStream {

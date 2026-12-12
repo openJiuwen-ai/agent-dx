@@ -37,28 +37,15 @@ impl Activator {
         };
         let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 20);
         loop {
-            let now = self.state.service_time_ms().await?;
-            if now >= request_deadline {
-                return Err(Error::Unavailable(
-                    "request deadline expired before admission".into(),
-                ));
-            }
             let deadline = wait_deadline.unwrap_or(request_deadline);
-            if now >= deadline {
-                if self.state.cancel_wait(request).await? {
-                    cancellation.request = None;
-                    return Err(Error::AdmissionWaitTimeout);
-                }
-                if self.state.has_service_receipt(request).await? {
-                    return Err(Error::OutcomeUnknown("admission raced timeout".into()));
-                }
-                return Err(Error::AdmissionWaitTimeout);
-            }
-            match self
-                .state
-                .try_admit_service_with_progress(request, deadline, Some(progress))
-                .await?
-            {
+            let result = if self.state.service_time_ms().await? >= deadline {
+                Admission::DeadlineElapsed { until: deadline }
+            } else {
+                self.state
+                    .try_admit_service_with_progress(request, deadline, Some(progress))
+                    .await?
+            };
+            match result {
                 Admission::Reserved(receipt) => {
                     cancellation.request = None;
                     return Ok(receipt);
@@ -75,22 +62,29 @@ impl Activator {
                         receipt.phase
                     )));
                 }
-                Admission::DeadlineElapsed => {
-                    return Err(Error::Unavailable("admission deadline elapsed".into()))
+                Admission::DeadlineElapsed { until } => {
+                    if until >= request_deadline {
+                        return Err(Error::Unavailable("admission deadline elapsed".into()));
+                    }
+                    let removed = self.state.cancel_wait(request).await?;
+                    cancellation.request = None;
+                    if !removed && self.state.has_service_receipt(request).await? {
+                        return Err(Error::OutcomeUnknown("admission raced timeout".into()));
+                    }
+                    return Err(Error::AdmissionWaitTimeout);
                 }
                 Admission::WaitingForReplacement => {
-                    let remaining =
-                        request_deadline.saturating_sub(self.state.service_time_ms().await?);
+                    let remaining = deadline.saturating_sub(self.state.service_time_ms().await?);
                     tokio::time::sleep(Duration::from_millis((100 + jitter).min(remaining))).await;
                 }
-                Admission::Full { wait_ms, .. } => {
+                Admission::Full { until } => {
                     cancellation.request.get_or_insert_with(|| request.clone());
-                    let stop = *wait_deadline.get_or_insert_with(|| {
-                        now.saturating_add(u64::from(wait_ms)).min(request_deadline)
-                    });
-                    tokio::time::sleep(Duration::from_millis(
-                        (20 + jitter).min(stop.saturating_sub(now)),
-                    ))
+                    let stop = *wait_deadline.get_or_insert(until);
+                    let remaining = stop.saturating_sub(self.state.service_time_ms().await?);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(remaining),
+                        self.state.wait_for_slot(request),
+                    )
                     .await;
                 }
             }

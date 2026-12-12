@@ -241,7 +241,7 @@ impl Activator {
         previous: &RuntimeHistory,
     ) -> Result<()> {
         let period = u64::from(settings.sample_period_seconds) * 1000;
-        let members = self.observed_members(pool).await?;
+        let members = self.state.observed_members(pool).await?;
         for member in &members {
             if member.drain_started_unix_ms.is_some_and(|since| {
                 now.saturating_sub(since) >= u64::from(settings.drain_alert_seconds) * 1000

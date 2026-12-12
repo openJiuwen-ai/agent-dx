@@ -42,6 +42,18 @@ impl Repository for LoseCommitReply {
     }
 }
 
+fn shared_draft(wait_ms: u32) -> TemplateDraft {
+    let mut draft: TemplateDraft = serde_json::from_value(json!({
+        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
+        "resources":{"cpu_millis":1000,"memory_mib":512},
+        "shared_service":true,"service":[{"protocol":"http","port":8080}],
+        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
+    }))
+    .unwrap();
+    draft.admission_wait_timeout_ms = std::num::NonZeroU32::new(wait_ms);
+    draft
+}
+
 fn request(alias: &str, operation_id: &str) -> serde_json::Value {
     json!({
         "config": {
@@ -65,14 +77,7 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     });
     let a = AgentState::new(dropped.clone());
     let b = AgentState::new(second);
-    let draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "admission_wait_timeout_ms":5000,
-        "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
+    let draft = shared_draft(5000);
     let version = a.publish("tenant", &draft).await.unwrap();
     assert!(a
         .service_pool("tenant", "chat", "prod")
@@ -188,13 +193,7 @@ async fn independent_alias_member_intents_hold_physical_slots() {
     let store = Arc::new(MemoryRepository::default());
     let a = AgentState::new(store.clone());
     let b = AgentState::new(store);
-    let mut draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
+    let mut draft = shared_draft(0);
     a.publish("tenant", &draft).await.unwrap();
     draft.image = "chat:2".into();
     a.publish("tenant", &draft).await.unwrap();
@@ -281,13 +280,7 @@ async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity
         service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
     };
     let a = AgentState::new(Arc::new(MemoryRepository::default()));
-    let draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true, "service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
+    let draft = shared_draft(0);
     a.publish("tenant", &draft).await.unwrap();
     a.update_alias(&serde_json::from_value(request("prod", "op1")).unwrap())
         .await

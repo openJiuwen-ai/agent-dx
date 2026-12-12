@@ -28,6 +28,43 @@ pub struct PoolIntent {
 }
 
 impl PoolIntent {
+    pub fn active_members(&self, version: &str) -> u32 {
+        self.allocated_by_version
+            .get(version)
+            .copied()
+            .unwrap_or_default()
+            .saturating_sub(
+                self.draining_by_version
+                    .get(version)
+                    .copied()
+                    .unwrap_or_default(),
+            )
+    }
+
+    pub(crate) fn reset_targets(&mut self) -> Result<()> {
+        self.control.capacity.clear();
+        self.control.pending_creates.clear();
+        self.target_by_version.clear();
+        if !self.control.retiring {
+            let total = self
+                .control
+                .manual_target
+                .unwrap_or(self.policy.reserved_replicas);
+            let mut targets = self
+                .policy
+                .weighted_targets(&self.config.versions, total)
+                .map_err(Error::Invalid)?;
+            // Returning to automatic control must not evict active elastic members.
+            if self.control.manual_target.is_none() {
+                for (v, n) in &mut targets {
+                    *n = (*n).max(self.active_members(v));
+                }
+            }
+            self.target_by_version = targets;
+        }
+        Ok(())
+    }
+
     pub fn physical_members(&self) -> u64 {
         self.allocated_by_version
             .values()
@@ -312,42 +349,16 @@ impl AgentState {
         let mut checks = vec![Check { key, expected }];
         let mut writes = vec![value];
         if let Some(policy) = effective {
-            let floor = policy.floor(&config.versions).map_err(Error::Invalid)?;
             let mut control = saved_pool
                 .as_ref()
                 .map(|p| p.control.clone())
                 .unwrap_or_default();
-            control.capacity.clear();
             control
                 .startup_ms
                 .retain(|v, _| config.versions.iter().any(|entry| entry.version == *v));
-            control.pending_creates.clear();
-            let target = control.manual_target.unwrap_or(floor);
-            let mut targets = if control.retiring {
-                Default::default()
-            } else {
-                policy
-                    .weighted_targets(&config.versions, target)
-                    .map_err(Error::Invalid)?
-            };
-            // A policy refresh is not an instruction to evict active elastic members.
-            if let Some(old) = saved_pool
-                .as_ref()
-                .filter(|_| control.manual_target.is_none() && !control.retiring)
-            {
-                for (v, n) in &mut targets {
-                    let count = old
-                        .allocated_by_version
-                        .get(v)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_sub(old.draining_by_version.get(v).copied().unwrap_or(0));
-                    *n = (*n).max(count);
-                }
-            }
-            let intent = PoolIntent {
+            let mut intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
-                target_by_version: targets,
+                target_by_version: Default::default(),
                 control,
                 config: config.clone(),
                 draining_by_version: saved_pool
@@ -361,6 +372,7 @@ impl AgentState {
 
                 policy,
             };
+            intent.reset_targets()?;
             writes.push(put(&pool_key, &intent)?);
             checks.push(Check {
                 key: pool_key,
@@ -381,7 +393,13 @@ impl AgentState {
             )?);
         }
         match self.store.commit(&Transaction::new(checks, writes)?).await {
-            Ok(true) => Ok(snapshot),
+            Ok(true) => {
+                if snapshot.service_pool.is_some() {
+                    self.notify_pool(&config.tenant, &config.template, &config.alias)
+                        .await;
+                }
+                Ok(snapshot)
+            }
             Ok(false) => self
                 .read_alias_operation(operation_key.as_ref(), &digest)
                 .await?

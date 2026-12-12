@@ -128,10 +128,10 @@ pub struct Receipt {
 pub enum Admission {
     Reserved(Receipt),
     Duplicate(Receipt),
-    Full { wait_ms: u32, new_session: bool },
+    Full { until: u64 },
     WaitingForReplacement,
     QueueFull,
-    DeadlineElapsed,
+    DeadlineElapsed { until: u64 },
 }
 
 /// Gateway updates only the receipt it owns, with the exact admitted operation identity.

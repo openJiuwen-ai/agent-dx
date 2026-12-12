@@ -12,6 +12,7 @@ use tokio::sync::{Mutex, OnceCell};
 
 const TEMPLATE_CACHE_ENTRIES: usize = 1024;
 const EXECUTION_IMAGE_FIELD: &str = "execution_image";
+type AdmissionGates = BoundedCache<Key, Arc<Mutex<()>>>;
 type TemplateCell = Arc<OnceCell<PublishedTemplate>>;
 
 /// A validated template draft ready for version allocation.
@@ -60,9 +61,11 @@ struct PageCursor {
 
 #[derive(Clone)]
 pub struct AgentState {
-    pub(crate) pool_wake: Arc<tokio::sync::Notify>,
+    pub(crate) pool_wake: tokio::sync::broadcast::Sender<[String; 3]>,
+    pub(crate) waiters: Arc<Mutex<crate::waiting::LocalWaiters>>,
     pub(crate) store: Arc<dyn Repository>,
     templates: Arc<Mutex<BoundedCache<Key, TemplateCell>>>,
+    gates: Arc<Mutex<AdmissionGates>>,
 }
 pub(crate) fn binding_key(scope: &Scope) -> Result<Key> {
     scope.validate().map_err(Error::Invalid)?;
@@ -93,9 +96,23 @@ impl AgentState {
     pub fn new(store: Arc<dyn Repository>) -> Self {
         Self {
             store,
-            pool_wake: Default::default(),
+            pool_wake: tokio::sync::broadcast::channel(1024).0,
+            waiters: Default::default(),
+            gates: Arc::new(Mutex::new(BoundedCache::new(1024))),
             templates: Arc::new(Mutex::new(BoundedCache::new(TEMPLATE_CACHE_ENTRIES))),
         }
+    }
+    // Serialize only contended retries on this replica. Redis CAS remains authoritative.
+    pub(crate) async fn admission_gate(&self, key: &Key) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.gates.lock().await;
+            gates.get(key).cloned().unwrap_or_else(|| {
+                let gate = Arc::new(Mutex::new(()));
+                gates.insert(key.clone(), gate.clone());
+                gate
+            })
+        };
+        gate.lock_owned().await
     }
     /// Atomically publish a snapshot and advance its tenant/template sequence.
     /// An ambiguous commit is returned without replay; existing storage requires an

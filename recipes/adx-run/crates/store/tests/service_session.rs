@@ -1,11 +1,11 @@
 #![cfg(feature = "test-memory")]
 use adx_agent_core::{
     activator::{AliasUpdate, ServiceSelector},
-    session::{Admission, AdmissionRequest, SessionPhase, SessionScope},
+    session::{Admission, AdmissionRequest, Receipt, SessionPhase, SessionScope},
     Protocol, TemplateDraft,
 };
 use adx_agent_store::{
-    AgentState, MemoryRepository, RedisRepository, Repository, RuntimeFailureEvidence,
+    AgentState, MemoryRepository, PoolIntent, RedisRepository, Repository, RuntimeFailureEvidence,
     ServiceMemberPhase,
 };
 use serde_json::json;
@@ -14,6 +14,29 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
+
+async fn read_pool(state: &AgentState, alias: &str) -> PoolIntent {
+    state
+        .service_pool("tenant", "chat", alias)
+        .await
+        .unwrap()
+        .unwrap()
+}
+async fn apply_pool(
+    state: &AgentState,
+    pool: PoolIntent,
+    op: &str,
+) -> adx_agent_core::activator::AliasSnapshot {
+    state
+        .update_alias(&AliasUpdate {
+            config: pool.config,
+            service_pool: Some(pool.policy),
+            expected_revision: Some(pool.alias_revision),
+            operation_id: Some(op.into()),
+        })
+        .await
+        .unwrap()
+}
 
 async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
     if state.template(tenant, "chat", "1").await.unwrap().is_none() {
@@ -78,6 +101,13 @@ fn request(
     }
 }
 
+async fn reserve(state: &AgentState, req: &AdmissionRequest, deadline: u64) -> Receipt {
+    match state.try_admit_service(req, deadline).await.unwrap() {
+        Admission::Reserved(receipt) => receipt,
+        other => panic!("expected reservation for {}, got {other:?}", req.request_id),
+    }
+}
+
 async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
     let a = AgentState::new(a);
     let b = AgentState::new(b);
@@ -108,10 +138,7 @@ async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
     let beta = request("tenant", "beta", "S1", "request-1", None);
     let other = request("other", "prod", "S1", "request-1", None);
     for isolated in [beta, other] {
-        let Admission::Reserved(receipt) = b.try_admit_service(&isolated, deadline).await.unwrap()
-        else {
-            panic!("isolated request must reserve")
-        };
+        let receipt = reserve(&b, &isolated, deadline).await;
         assert_ne!(receipt.mapping.environment_id, first.mapping.environment_id);
     }
     a.complete_service_request(&one, &first.admission_id)
@@ -155,12 +182,8 @@ async fn ttl_uses_latest_admission_and_store_time() {
     let one = request("tenant", "prod", "S1", "one", Some(120));
     let two = request("tenant", "prod", "S1", "two", Some(30));
     let deadline = 3_000_000;
-    let Admission::Reserved(first) = a.try_admit_service(&one, deadline).await.unwrap() else {
-        panic!("first reservation")
-    };
-    let Admission::Reserved(second) = a.try_admit_service(&two, deadline).await.unwrap() else {
-        panic!("second reservation")
-    };
+    let first = reserve(&a, &one, deadline).await;
+    let second = reserve(&a, &two, deadline).await;
     time.store(2000, Ordering::SeqCst);
     a.complete_service_request(&two, &second.admission_id)
         .await
@@ -187,9 +210,7 @@ async fn ttl_uses_latest_admission_and_store_time() {
     );
     let three = request("tenant", "prod", "S1", "three", None);
     time.store(32_000, Ordering::SeqCst);
-    let Admission::Reserved(third) = a.try_admit_service(&three, deadline).await.unwrap() else {
-        panic!("default TTL request")
-    };
+    let third = reserve(&a, &three, deadline).await;
     assert_eq!(
         a.session(&one.scope)
             .await
@@ -199,9 +220,7 @@ async fn ttl_uses_latest_admission_and_store_time() {
         30
     );
     let four = request("tenant", "prod", "S1", "four", Some(0));
-    let Admission::Reserved(fourth) = a.try_admit_service(&four, deadline).await.unwrap() else {
-        panic!("zero TTL request")
-    };
+    let fourth = reserve(&a, &four, deadline).await;
     let five = request("tenant", "prod", "S1", "five", Some(120));
     assert!(a.try_admit_service(&five, deadline).await.is_err());
     a.complete_service_request(&four, &fourth.admission_id)
@@ -227,10 +246,7 @@ async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
     ready_pool(&state, "tenant", "prod").await;
     let original = request("tenant", "prod", "S1", "first", Some(1));
     let deadline = 10_000;
-    let Admission::Reserved(first) = state.try_admit_service(&original, deadline).await.unwrap()
-    else {
-        panic!("first reservation");
-    };
+    let first = reserve(&state, &original, deadline).await;
     state
         .complete_service_request(&original, &first.admission_id)
         .await
@@ -318,10 +334,7 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
     ready_pool(&state, "tenant", "prod").await;
     let original = request("tenant", "prod", "S1", "first", Some(1));
     let deadline = 10_000;
-    let Admission::Reserved(receipt) = state.try_admit_service(&original, deadline).await.unwrap()
-    else {
-        panic!("first reservation");
-    };
+    let receipt = reserve(&state, &original, deadline).await;
     time.store(3000, Ordering::SeqCst);
     let member = state
         .service_member_by_environment("tenant", &receipt.mapping.environment_id)
@@ -394,21 +407,18 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
     let mut receipts = Vec::new();
     for index in 0..8 {
         let request = request("tenant", "prod", "S1", &format!("slot-{index}"), Some(120));
-        let Admission::Reserved(receipt) = a.try_admit_service(&request, 100_000).await.unwrap()
-        else {
-            panic!("capacity")
-        };
+        let receipt = reserve(&a, &request, 100_000).await;
         receipts.push((request, receipt));
     }
     let ninth = request("tenant", "prod", "S1", "ninth", Some(0));
     let other = request("tenant", "prod", "S2", "other", Some(0));
     assert!(matches!(
         a.try_admit_service(&ninth, 100_000).await.unwrap(),
-        Admission::Full { wait_ms: 2000, .. }
+        Admission::Full { until: 12000 }
     ));
     assert!(matches!(
         a.try_admit_service(&other, 100_000).await.unwrap(),
-        Admission::Full { wait_ms: 2000, .. }
+        Admission::Full { until: 12000 }
     ));
     assert!(a.session(&other.scope).await.unwrap().is_none());
     assert_eq!(
@@ -430,10 +440,7 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
         .unwrap();
     assert!(matches!(
         a.try_admit_service(&other, 100_000).await.unwrap(),
-        Admission::Full {
-            new_session: true,
-            ..
-        }
+        Admission::Full { .. }
     ));
     a.complete_service_request(one, &receipt.admission_id)
         .await
@@ -452,12 +459,8 @@ async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
     ready_pool(&a, "tenant", "prod").await;
     let one = request("tenant", "prod", "reserve", "one", Some(0));
     let two = request("tenant", "prod", "forward", "two", Some(0));
-    let Admission::Reserved(first) = a.try_admit_service(&one, 200_000).await.unwrap() else {
-        panic!("expected reservation")
-    };
-    let Admission::Reserved(second) = a.try_admit_service(&two, 200_000).await.unwrap() else {
-        panic!("expected reservation")
-    };
+    let first = reserve(&a, &one, 200_000).await;
+    let second = reserve(&a, &two, 200_000).await;
     let update = ReceiptUpdate {
         request: two.clone(),
         admission_id: second.admission_id.clone(),
@@ -500,8 +503,9 @@ async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
 
 #[tokio::test]
 async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
-    use adx_agent_core::activator::AliasUpdate;
-    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(Arc::new(
+        AtomicU64::new(10000),
+    ))));
     let draft = |timeout| {
         serde_json::from_value::<TemplateDraft>(json!({
             "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
@@ -517,10 +521,7 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
     state.publish("tenant", &draft(3000)).await.unwrap();
     let bound = request("tenant", "prod", "old", "old-0", None);
     let deadline = adx_agent_core::unix_time_millis() + 30_000;
-    let Admission::Reserved(previous) = state.try_admit_service(&bound, deadline).await.unwrap()
-    else {
-        panic!("initial version")
-    };
+    let previous = reserve(&state, &bound, deadline).await;
     for index in 1..8 {
         let addition = request("tenant", "prod", "old", &format!("old-{index}"), None);
         assert!(matches!(
@@ -528,11 +529,7 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
             Admission::Reserved(_)
         ));
     }
-    let pool = state
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = read_pool(&state, "prod").await;
     let mut update = AliasUpdate {
         config: pool.config,
         expected_revision: Some(pool.alias_revision),
@@ -561,24 +558,17 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
         .unwrap();
     for index in 0..8 {
         let addition = request("tenant", "prod", "new", &format!("new-{index}"), None);
-        let Admission::Reserved(new) = state.try_admit_service(&addition, deadline).await.unwrap()
-        else {
-            panic!("new version")
-        };
+        let new = reserve(&state, &addition, deadline).await;
         assert_eq!(new.mapping.version, "2");
         assert_ne!(new.mapping.environment_id, previous.mapping.environment_id);
     }
     for (session, expected) in [("old", 5000), ("new", 3000)] {
         let later = request("tenant", "prod", session, "overflow", Some(0));
-        let Admission::Full {
-            wait_ms,
-            new_session: false,
-            ..
-        } = state.try_admit_service(&later, deadline).await.unwrap()
+        let Admission::Full { until } = state.try_admit_service(&later, deadline).await.unwrap()
         else {
             panic!("full selected version")
         };
-        assert_eq!(wait_ms, expected);
+        assert_eq!(until, 10000 + expected);
         assert_eq!(
             state
                 .session(&later.scope)
@@ -638,10 +628,7 @@ async fn unknown_admission_uses_exact_receipt_and_does_not_reapply_a_retry() {
     let request = request("tenant", "prod", "once", "original", Some(0));
     first.armed.store(true, Ordering::SeqCst);
     let deadline = adx_agent_core::unix_time_millis() + 5000;
-    let Admission::Reserved(original) = a.try_admit_service(&request, deadline).await.unwrap()
-    else {
-        panic!("lost original response must be resolved")
-    };
+    let original = reserve(&a, &request, deadline).await;
     let Admission::Duplicate(readback) = b.try_admit_service(&request, deadline).await.unwrap()
     else {
         panic!("the same ID must not reserve again")
@@ -668,16 +655,8 @@ async fn waiting_sessions_are_live_deduplicated_scoped_and_never_count_pinned_tr
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(time.clone())));
     ready_pool(&state, "tenant", "prod").await;
     for n in 0..8 {
-        assert!(matches!(
-            state
-                .try_admit_service(
-                    &request("tenant", "prod", "hot", &n.to_string(), None),
-                    100_000
-                )
-                .await
-                .unwrap(),
-            Admission::Reserved(_)
-        ));
+        let r = request("tenant", "prod", "hot", &n.to_string(), None);
+        reserve(&state, &r, 100_000).await;
     }
     for (session, id) in [("hot", "wait"), ("a", "one"), ("a", "two"), ("b", "three")] {
         let req = request("tenant", "prod", session, id, None);
@@ -686,11 +665,7 @@ async fn waiting_sessions_are_live_deduplicated_scoped_and_never_count_pinned_tr
             Admission::Full { .. }
         ));
     }
-    let pool = state
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = read_pool(&state, "prod").await;
     assert_eq!(state.waiting_counts(&pool).await.unwrap(), (2, 1));
     time.store(13_000, Ordering::SeqCst);
     assert_eq!(state.waiting_counts(&pool).await.unwrap(), (0, 0));
@@ -705,18 +680,12 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     ready_pool(&a, "tenant", "prod").await;
     let one = request("tenant", "prod", "pinned", "one", Some(120));
     let deadline = adx_agent_core::unix_time_millis() + 30_000;
-    let Admission::Reserved(first) = a.try_admit_service(&one, deadline).await.unwrap() else {
-        panic!("initial affinity")
-    };
+    let first = reserve(&a, &one, deadline).await;
     a.complete_service_request(&one, &first.admission_id)
         .await
         .unwrap();
     let automatic = request("tenant", "prod", "auto-pinned", "one", Some(120));
-    let Admission::Reserved(automatic_first) =
-        a.try_admit_service(&automatic, deadline).await.unwrap()
-    else {
-        panic!("initial automatic affinity");
-    };
+    let automatic_first = reserve(&a, &automatic, deadline).await;
     a.complete_service_request(&automatic, &automatic_first.admission_id)
         .await
         .unwrap();
@@ -760,11 +729,7 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         first.mapping
     );
 
-    let pool = a
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = read_pool(&a, "prod").await;
     let mut policy = pool.policy;
     policy.max_replicas = 2;
     let update = AliasUpdate {
@@ -774,11 +739,7 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         operation_id: Some("allow-second".into()),
     };
     let alias = a.update_alias(&update).await.unwrap();
-    let pool = a
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = read_pool(&a, "prod").await;
     a.command_service_pool(&PoolCommand {
         scope: scope.clone(),
         operation_id: "manual-two".into(),
@@ -799,9 +760,7 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         .await
         .unwrap();
     let next = request("tenant", "prod", "auto-pinned", "next", Some(120));
-    let Admission::Reserved(rebound) = a.try_admit_service(&next, deadline).await.unwrap() else {
-        panic!("new request must reserve against the replacement");
-    };
+    let rebound = reserve(&a, &next, deadline).await;
     assert_eq!(rebound.mapping.runtime_id, "runtime2");
     assert_ne!(rebound.mapping.revision, automatic_first.mapping.revision);
     assert!(matches!(
@@ -858,11 +817,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     let a = AgentState::new(repo.clone());
     let b = AgentState::new(repo);
     ready_pool(&a, "tenant", "prod").await;
-    let mut config = a
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut config = read_pool(&a, "prod").await;
     config.config.alias = "cold".into();
     config.policy.reserved_replicas = 0;
     config.policy.target_concurrency = 4;
@@ -876,12 +831,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
         })
         .await
         .unwrap();
-    let get = || async {
-        a.service_pool("tenant", "chat", "cold")
-            .await
-            .unwrap()
-            .unwrap()
-    };
+    let get = || read_pool(&a, "cold");
     for n in 0..9 {
         let r = request("tenant", "cold", &n.to_string(), "r", None);
         assert!(matches!(
@@ -915,9 +865,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
         .unwrap()
         .is_none());
     let r = request("tenant", "cold", "0", "r", None);
-    let Admission::Reserved(receipt) = a.try_admit_service(&r, 100_000).await.unwrap() else {
-        panic!("first waiting group")
-    };
+    let receipt = reserve(&a, &r, 100_000).await;
     a.complete_service_request(&r, &receipt.admission_id)
         .await
         .unwrap();
@@ -943,9 +891,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
     ready_pool(&a, "tenant", "prod").await;
     let mut r = request("tenant", "prod", "retry", "operation", None);
     let deadline = adx_agent_core::unix_time_millis() + 120000;
-    let Admission::Reserved(first) = a.try_admit_service(&r, deadline).await.unwrap() else {
-        panic!("first")
-    };
+    let first = reserve(&a, &r, deadline).await;
     let m = a
         .service_member_by_environment("tenant", &first.mapping.environment_id)
         .await
@@ -967,10 +913,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
     a.sweep_service_activity(&m).await.unwrap();
     assert!(matches!(
         a.try_admit_service(&r, deadline).await.unwrap(),
-        Admission::Full {
-            new_session: true,
-            ..
-        }
+        Admission::Full { .. }
     ));
     let mut external = r.clone();
     external.retry_of = None;
@@ -978,11 +921,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
         a.try_admit_service(&external, deadline).await.unwrap(),
         Admission::Duplicate(_)
     ));
-    let mut config = a
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut config = read_pool(&a, "prod").await;
     config.policy.max_replicas = 2;
     config.policy.reserved_replicas = 2;
     let alias = a
@@ -1002,9 +941,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
     a.observe_service_member(&next, ServiceMemberPhase::Ready, Some("new-runtime"))
         .await
         .unwrap();
-    let Admission::Reserved(new) = a.try_admit_service(&r, deadline).await.unwrap() else {
-        panic!("retry")
-    };
+    let new = reserve(&a, &r, deadline).await;
     assert_eq!(new.attempt, 2);
     assert_eq!(new.mapping.runtime_id, "new-runtime");
     assert!(a
@@ -1019,27 +956,11 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
     let clock = Arc::new(AtomicU64::new(10_000));
     let a = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
     ready_pool(&a, "tenant", "prod").await;
-    let mut initial = a
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut initial = read_pool(&a, "prod").await;
     initial.policy.target_concurrency = 4;
     initial.policy.max_replicas = 6;
-    a.update_alias(&AliasUpdate {
-        config: initial.config,
-        service_pool: Some(initial.policy),
-        expected_revision: Some(initial.alias_revision),
-        operation_id: Some("raise-limit".into()),
-    })
-    .await
-    .unwrap();
-    let get = || async {
-        a.service_pool("tenant", "chat", "prod")
-            .await
-            .unwrap()
-            .unwrap()
-    };
+    apply_pool(&a, initial, "raise-limit").await;
+    let get = || read_pool(&a, "prod");
     let input = |k: usize| request("tenant", "prod", &format!("S{k}"), "first", None);
     for n in 0..4 {
         let r = request("tenant", "prod", "hot", &n.to_string(), None);
@@ -1053,10 +974,7 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
         for n in ids {
             assert!(matches!(
                 a.try_admit_service(&input(n), 100_000).await.unwrap(),
-                Admission::Full {
-                    new_session: true,
-                    ..
-                }
+                Admission::Full { .. }
             ));
         }
         if time == 10000 {
@@ -1086,25 +1004,11 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
 async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page() {
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     ready_pool(&state, "tenant", "prod").await;
-    let get = || async {
-        state
-            .service_pool("tenant", "chat", "prod")
-            .await
-            .unwrap()
-            .unwrap()
-    };
+    let get = || read_pool(&state, "prod");
     let mut pool = get().await;
     pool.policy.reserved_replicas = 130;
     pool.policy.max_replicas = 131;
-    let alias = state
-        .update_alias(&AliasUpdate {
-            config: pool.config,
-            service_pool: Some(pool.policy),
-            expected_revision: Some(pool.alias_revision),
-            operation_id: Some("large".into()),
-        })
-        .await
-        .unwrap();
+    let alias = apply_pool(&state, pool, "large").await;
     for _ in 1..130 {
         state
             .reserve_service_member(&alias.config, &alias.revision, "1", None)
@@ -1123,26 +1027,12 @@ async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts
     let clock = Arc::new(AtomicU64::new(10_000));
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
     ready_pool(&state, "tenant", "prod").await;
-    let get = || async {
-        state
-            .service_pool("tenant", "chat", "prod")
-            .await
-            .unwrap()
-            .unwrap()
-    };
+    let get = || read_pool(&state, "prod");
     let mut pool = get().await;
     pool.policy.reserved_replicas = 5;
     pool.policy.max_replicas = 6;
     pool.policy.target_concurrency = 1;
-    let alias = state
-        .update_alias(&AliasUpdate {
-            config: pool.config,
-            service_pool: Some(pool.policy),
-            expected_revision: Some(pool.alias_revision),
-            operation_id: Some("slow".into()),
-        })
-        .await
-        .unwrap();
+    let alias = apply_pool(&state, pool, "slow").await;
     for i in 1..5 {
         let m = state
             .reserve_service_member(&alias.config, &alias.revision, "1", None)
@@ -1165,4 +1055,152 @@ async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts
     let pool = get().await;
     assert_eq!(pool.control.capacity["1"].queued, 1);
     assert_eq!(pool.physical_members(), 5);
+}
+
+#[tokio::test]
+async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
+    use adx_agent_core::{
+        activator::AliasRequest,
+        service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
+    };
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock)));
+    ready_pool(&state, "tenant", "prod").await;
+    let get = || read_pool(&state, "prod");
+    let mut pool = get().await;
+    let draft = state
+        .template("tenant", "chat", "1")
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .publish("tenant", &TemplateDraft::from(&draft))
+        .await
+        .unwrap();
+    pool.config.versions[0].weight = 80;
+    pool.config
+        .versions
+        .push(adx_agent_core::alias::VersionWeight {
+            version: "2".into(),
+            weight: 20,
+        });
+    pool.policy.max_replicas = 3;
+    pool.policy.target_concurrency = 1;
+    let alias = apply_pool(&state, pool, "split").await;
+    let scope = AliasRequest {
+        tenant: "tenant".into(),
+        template: "chat".into(),
+        alias: "prod".into(),
+    };
+    for target in [1, 2] {
+        let operation_id = format!("scale-{target}");
+        state
+            .command_service_pool(&PoolCommand {
+                scope: scope.clone(),
+                operation_id: operation_id.clone(),
+                expected_revision: get().await.scale_revision,
+                action: PoolAction::Scale {
+                    target: Some(target),
+                },
+            })
+            .await
+            .unwrap();
+        if target == 1 {
+            let op = state
+                .query_service_pool(&PoolQuery {
+                    scope: scope.clone(),
+                    query: PoolQueryKind::Operation { operation_id },
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(op["operation"]["status"], "complete");
+        }
+    }
+    let m = state
+        .reserve_service_member(&alias.config, &alias.revision, "1", None)
+        .await
+        .unwrap()
+        .unwrap();
+    state
+        .observe_service_member(&m, ServiceMemberPhase::Ready, Some("second"))
+        .await
+        .unwrap();
+    let members = state
+        .service_members(&alias.config, None, 10)
+        .await
+        .unwrap();
+    let first_id = &members
+        .iter()
+        .map(|(_, m)| m.binding.binding_id.clone())
+        .min()
+        .unwrap();
+    let mut pinned = request("tenant", "prod", "pinned", "a", None);
+    pinned.member_id = Some(first_id.clone());
+    let r = reserve(&state, &pinned, 30000).await;
+    let mut next = pinned.clone();
+    next.request_id = "b".into();
+    assert!(matches!(
+        state.try_admit_service(&next, 30000).await.unwrap(),
+        Admission::Full { .. }
+    ));
+    state
+        .complete_service_request(&pinned, &r.admission_id)
+        .await
+        .unwrap();
+    let sid = (0..50)
+        .map(|i| format!("new-{i}"))
+        .find(|s| alias.config.select(s).unwrap() == "1")
+        .unwrap();
+    let new = request("tenant", "prod", &sid, "c", None);
+    let r = reserve(&state, &new, 30000).await;
+    assert_ne!(&r.mapping.member_id, first_id);
+}
+
+#[tokio::test]
+async fn waiting_is_scoped_and_only_the_next_request_retries() {
+    let clock = Arc::new(AtomicU64::new(10000));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+    ready_pool(&state, "tenant", "prod").await;
+    let mut changes = state.pool_changes();
+    let mut holders = Vec::new();
+    for n in 0..8 {
+        let r = request("tenant", "prod", "active", &n.to_string(), None);
+        let receipt = reserve(&state, &r, 30000).await;
+        holders.push(receipt);
+    }
+    let first = request("tenant", "prod", "new", "first", None);
+    let second = request("tenant", "prod", "new", "second", None);
+    for r in [&first, &second] {
+        assert!(matches!(
+            state.try_admit_service(r, 30000).await.unwrap(),
+            Admission::Full { until: 12000 }
+        ));
+    }
+    assert_eq!(changes.try_recv().unwrap(), ["tenant", "chat", "prod"]);
+    assert!(changes.try_recv().is_err());
+    let a = state.wait_for_slot(&first);
+    let b = state.wait_for_slot(&second);
+    tokio::pin!(a, b);
+    tokio::select! {_=&mut a=>panic!(),_=&mut b=>panic!(),_=tokio::task::yield_now()=>{}}
+    let r = &holders[0];
+    state
+        .complete_service_request(&r.request, &r.admission_id)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(500), a)
+        .await
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(5), &mut b)
+        .await
+        .is_err());
+    clock.store(10100, Ordering::SeqCst);
+    assert!(matches!(
+        state.try_admit_service(&first, 30000).await.unwrap(),
+        Admission::Reserved(_)
+    ));
+    assert!(matches!(
+        state.try_admit_service(&second, 30000).await.unwrap(),
+        Admission::Full { until: 12000 }
+    ));
 }

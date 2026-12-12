@@ -18,8 +18,6 @@ pub struct ServiceMember {
     pub runtime_id: Option<String>,
     #[serde(default)]
     pub route_ready: bool,
-    #[serde(default)]
-    pub creation_started: bool,
     /// Last attempt authorized to contact Platform, even if its reply was lost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_attempt: Option<u64>,
@@ -42,7 +40,7 @@ pub struct ServiceMember {
     pub ready_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceMemberPhase {
     Starting,
@@ -61,6 +59,27 @@ pub enum RuntimeFailureEvidence {
 }
 
 impl ServiceMember {
+    pub(crate) fn free_slots(
+        &self,
+        limit: u32,
+        pinned: &std::collections::BTreeMap<&str, u32>,
+        now: u64,
+    ) -> u32 {
+        if self.phase != ServiceMemberPhase::Ready
+            || !self.route_ready
+            || self.runtime_id.is_none()
+            || self.overloaded_until_ms.is_some_and(|t| t > now)
+        {
+            return 0;
+        }
+        limit.saturating_sub(self.running_requests).saturating_sub(
+            pinned
+                .get(self.binding.binding_id.as_str())
+                .copied()
+                .unwrap_or_default(),
+        )
+    }
+
     pub fn old_runtime_stopped(&self) -> bool {
         self.runtime_teardown_confirmed || self.old_runtime_terminated
     }
@@ -232,6 +251,24 @@ impl AgentState {
             .collect()
     }
 
+    pub async fn observed_members(&self, pool: &PoolIntent) -> Result<Vec<ServiceMember>> {
+        let mut cursor = None;
+        let mut members = Vec::new();
+        loop {
+            let page = self
+                .service_members(&pool.config, cursor.as_deref(), 64)
+                .await?;
+            let more = page.len() == 64;
+            for (key, member) in page {
+                cursor = Some(key);
+                members.push(member);
+            }
+            if !more {
+                return Ok(members);
+            }
+        }
+    }
+
     pub async fn service_members(
         &self,
         alias: &AliasConfig,
@@ -313,12 +350,7 @@ impl AgentState {
         runtime_id: Option<&str>,
         route_ready: bool,
     ) -> Result<()> {
-        let key = member_key(
-            &saved.binding.tenant,
-            &saved.binding.template,
-            &saved.alias,
-            &saved.binding.binding_id,
-        )?;
+        let key = saved.key()?;
         for _ in 0..limits::CAS_ATTEMPTS {
             let Some(record) = self.store.get(&key).await? else {
                 return Ok(());
@@ -373,6 +405,12 @@ impl AgentState {
                 .commit(&Transaction::new(checks, writes)?)
                 .await?
             {
+                self.notify_pool(
+                    &member.binding.tenant,
+                    &member.binding.template,
+                    &member.alias,
+                )
+                .await;
                 return Ok(());
             }
         }
@@ -422,7 +460,6 @@ impl AgentState {
             if member.creation_attempt == Some(attempt.number) {
                 return Ok(true);
             }
-            member.creation_started = true;
             member.creation_attempt = Some(attempt.number);
             if self
                 .store
@@ -443,20 +480,20 @@ impl AgentState {
         &self,
         saved: &ServiceMember,
         drain: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<ServiceMember>> {
         let key = saved.key()?;
         let pool_key = saved.pool_key()?;
         let version = saved.binding.template_ref.name();
         for _ in 0..limits::CAS_ATTEMPTS {
             let Some(record) = self.store.get(&key).await? else {
-                return Ok(());
+                return Ok(None);
             };
             let mut member: ServiceMember = record.decode()?;
             if member.generation != saved.generation
                 || member.phase == ServiceMemberPhase::Deleting
                 || (member.phase == ServiceMemberPhase::Draining) == drain
             {
-                return Ok(());
+                return Ok(Some(member));
             }
             let pool_record = self
                 .store
@@ -472,14 +509,14 @@ impl AgentState {
                 .ok_or_else(|| Error::Corrupt("service drain count exceeds allocation".into()))?;
             if drain {
                 if serving <= target && !member.failed_runtime_stopped() {
-                    return Ok(());
+                    return Ok(Some(member));
                 }
                 member.phase = ServiceMemberPhase::Draining;
                 member.drain_started_unix_ms = Some(self.store.time_ms().await?);
                 *count += 1;
             } else {
                 if serving >= target || !member.route_ready {
-                    return Ok(());
+                    return Ok(Some(member));
                 }
                 member.phase = ServiceMemberPhase::Ready;
                 member.drain_started_unix_ms = None;
@@ -492,7 +529,7 @@ impl AgentState {
                 vec![put(&key, &member)?, put(&pool_key, &pool)?],
             )?;
             if self.store.commit(&tx).await? {
-                return Ok(());
+                return Ok(Some(member));
             }
         }
         Err(Error::Conflict("service drain contention".into()))
@@ -651,7 +688,6 @@ impl AgentState {
             environment_id: environment_id.clone(),
             runtime_id: None,
             route_ready: false,
-            creation_started: false,
             creation_attempt: None,
             old_runtime_terminated: false,
             runtime_teardown_confirmed: false,
@@ -736,7 +772,8 @@ impl AgentState {
                         .iter()
                         .any(|w| w.version == version && w.pinned.is_none())
                 {
-                    self.pool_wake.notify_one();
+                    self.notify_pool(&alias.tenant, &alias.template, &alias.alias)
+                        .await;
                     return Ok(None);
                 }
                 checks.push(qcheck);
@@ -748,8 +785,7 @@ impl AgentState {
                 }
             }
             if pool.physical_members() >= u64::from(pool.policy.max_replicas)
-                || allocated
-                    .saturating_sub(pool.draining_by_version.get(version).copied().unwrap_or(0))
+                || pool.active_members(version)
                     >= pool.target_by_version.get(version).copied().unwrap_or(0)
             {
                 return Ok(None);
