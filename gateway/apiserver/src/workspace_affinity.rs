@@ -247,6 +247,11 @@ fn compare(
 struct Record {
     #[serde(default)]
     node_id: Option<String>,
+    /// Current Home address. Null or absent when Meta has no live session for
+    /// that node. `node_id` alone is the last registered owner, not proof the
+    /// node can still serve the workspace.
+    #[serde(default)]
+    node_ip: Option<String>,
     #[serde(default)]
     state: Option<String>,
 }
@@ -295,8 +300,9 @@ impl WorkspaceAffinityResolver {
     /// Whether this failure may be downgraded to ordinary scheduling.
     ///
     /// `fail_open` never lets ownership resolution block creation: unregistered
-    /// owners, unready records, malformed responses and request conflicts are
-    /// logged and the Environment is scheduled without affinity.
+    /// owners, unready records, homes with no reachable address, malformed
+    /// responses and request conflicts are logged and the Environment is
+    /// scheduled without affinity.
     pub fn may_fall_back(&self, _error: &Status) -> bool {
         self.config.on_error == WorkspaceAffinityErrorPolicy::FailOpen
     }
@@ -370,15 +376,34 @@ impl WorkspaceAffinityResolver {
                 false,
             )
         })?;
-        if record.state.as_deref() != Some("ready") {
-            return Err((Status::failed_precondition("Workspace is not ready"), false));
-        }
-        record
-            .node_id
-            .filter(|node| !node.trim().is_empty())
-            .ok_or((
-                Status::internal("Workspace directory returned no node"),
-                false,
-            ))
+        placement_node(record)
     }
+}
+
+/// A directory record is a placement target only when the Home is ready and
+/// still has an address. HTTP 503 from lookup never reaches here: non-success
+/// responses are rejected before the body is parsed, so a dead Home's `node_id`
+/// is not copied into the scheduling preference.
+fn placement_node(record: Record) -> Result<String, (Status, bool)> {
+    if record.state.as_deref() != Some("ready") {
+        return Err((Status::failed_precondition("Workspace is not ready"), false));
+    }
+    let reachable = record
+        .node_ip
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|ip| !ip.is_empty());
+    if !reachable {
+        return Err((
+            Status::failed_precondition("Workspace home is not reachable"),
+            false,
+        ));
+    }
+    record
+        .node_id
+        .filter(|node| !node.trim().is_empty())
+        .ok_or((
+            Status::internal("Workspace directory returned no node"),
+            false,
+        ))
 }
