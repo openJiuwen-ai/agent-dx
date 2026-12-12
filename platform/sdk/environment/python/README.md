@@ -1033,8 +1033,48 @@ published. This does not renew the execution or output-capture budget.
 output size limits can still make `truncated=True` when `output_complete=True`.
 `stdout_end_reason` and `stderr_end_reason` identify `eof`, `deadline`,
 `read_error`, or `reading`. These three optional fields are `None` when the
-server does not provide capture metadata. Existing `run()` and `wait()` calls
-require no additional retries or exception handling for incomplete capture.
+server does not provide capture metadata. Capture-deadline results remain explicit partial results. Read/storage failures
+raise an output capture error.
+
+`commands.run()` automatically resolves large-output file references on both its
+synchronous and start/get execution paths. `handle.wait()` and `wait_async()` do
+the same. Downloads use `files.stream_file()`, validate the referenced byte count,
+and decode UTF-8 incrementally; the returned `stdout`/`stderr` remain complete
+strings. Those strings consume memory in the SDK caller. A failed download raises
+`COMMAND_OUTPUT_DOWNLOAD_FAILED`; capture/storage errors raise
+`COMMAND_OUTPUT_CAPTURE_FAILED`. Neither error reruns the command. Cancelling `wait_async()` closes the active
+download stream and stops consuming further output. An in-progress network operation
+can still take until its transport timeout to return.
+
+For bounded memory in the caller, request references and stream them explicitly:
+
+```python
+result = environment.commands.run("yes | head -c 314572800", download_output=False)
+if result.stdout_file:
+    with environment.files.stream_file(result.stdout_file.path) as chunks:
+        for chunk in chunks:
+            consume(chunk)
+else:
+    consume(result.stdout.encode())
+```
+
+`download_output=False` also applies to `wait()` / `wait_async()`; for background
+submission set it on the subsequent wait. The result exposes `stdout_file` and
+`stderr_file` as `CommandOutputFile(path, size, expires_at_ms)`. Each stream has a
+4MiB default inline limit on the server; larger results keep at most 64KiB of
+preview alongside the file reference. Complete raw output files are retained
+for 30 minutes after the process and both output streams finish, and use the
+existing authenticated file download endpoint. Early EOF does not start expiry
+while the command is still running. Runtime/storage loss can invalidate a reference earlier. A successful
+automatic download clears inline truncation flags; capture-deadline flags remain.
+The download has its own file-transfer budget (300 seconds by default), separate
+from execution/wait timeout. This requires an Execd version supporting output
+files; older servers' explicit truncation metadata remains unchanged.
+
+Upgrade SDK consumers before enabling this Execd behavior. Older SDKs and direct
+HTTP consumers that ignore file references receive only the inline preview for
+large output. Direct consumers must check truncation metadata and download the
+referenced files; strict response validators must accept the added output fields.
 
 The SDK process does not persist command handles. Generate a command ID and
 persist the `(environment_id, command_id)` pair in the caller's own database before

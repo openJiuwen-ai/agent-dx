@@ -3,6 +3,31 @@ use std::io::Write;
 use std::os::fd::OwnedFd;
 
 #[test]
+fn early_eof_defers_file_expiry_until_the_whole_command_finishes() {
+    let collector = Collector::new(0).unwrap();
+    let exit = super::super::make_exit_state();
+    let completion = Completion {
+        exit: Arc::downgrade(&exit),
+        _activity: Arc::new(crate::runtime::activity::enter_command()),
+    };
+    let (reader, mut writer) = collector
+        .capture_pipe(4, Arc::clone(&exit.output_deadline), Some(completion))
+        .unwrap();
+    writer.write_all(b"abcdefgh").unwrap();
+    drop(writer);
+    let file = reader.snapshot(true, true).unwrap().file.unwrap();
+    assert!(
+        file.value().is_nil(),
+        "a running command must not publish an expiring file"
+    );
+    complete_component(&exit); // The process exits; stderr is still pending.
+    assert!(file.value().is_nil());
+    complete_component(&exit); // Both streams and the process are now complete.
+    assert!(file.value().is_map());
+    assert_eq!(std::fs::read(&file.path).unwrap(), b"abcdefgh");
+}
+
+#[test]
 fn eof_and_size_truncation_are_independent() {
     let collector = Collector::new(0).unwrap();
     let (reader, mut writer) = collector
@@ -15,6 +40,9 @@ fn eof_and_size_truncation_are_independent() {
     assert_eq!(result.total_bytes, 8);
     assert_eq!(result.end.as_str(), "eof");
     assert!(result.truncated);
+    let reference = result.file.unwrap();
+    assert_eq!(reference.size, 8);
+    assert_eq!(std::fs::read(reference.path).unwrap(), b"abcdefgh");
 }
 
 #[test]
@@ -77,6 +105,7 @@ fn read_error_is_not_reported_as_eof() {
     let result = reader.snapshot(false, true).unwrap();
     assert_eq!(result.end.as_str(), "read_error");
     assert!(result.truncated);
+    assert!(result.error.as_deref().unwrap().contains("read failed"));
 }
 
 #[test]
@@ -134,4 +163,20 @@ fn registration_makes_the_collector_wakeup_readable() {
         receiver.try_recv().unwrap(),
         Registration::Pipe(_)
     ));
+}
+
+#[test]
+fn spill_write_failure_is_recorded_without_stopping_pipe_drain() {
+    let temporary = tempfile::NamedTempFile::new().unwrap();
+    let read_only = std::fs::File::open(temporary.path()).unwrap();
+    let mut buffer = new_buffer(4);
+    buffer.spill = Some(tempfile::NamedTempFile::from_parts(
+        read_only,
+        temporary.into_temp_path(),
+    ));
+    buffer.append(b"abcdefgh");
+    buffer.append(b"ijkl");
+    assert_eq!(buffer.total_bytes, 12);
+    assert!(buffer.error.as_deref().unwrap().contains("write failed"));
+    assert!(buffer.spill.is_none());
 }

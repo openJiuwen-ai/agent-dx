@@ -239,19 +239,6 @@ fn exec_args(kw: &std::collections::BTreeMap<String, rmpv::Value>) -> Result<Exe
     })
 }
 
-fn read_command_output(file: &mut std::fs::File) -> String {
-    use std::io::{Read, Seek, SeekFrom};
-
-    if file.seek(SeekFrom::Start(0)).is_err() {
-        return String::new();
-    }
-    let mut output = Vec::new();
-    if file.read_to_end(&mut output).is_err() {
-        return String::new();
-    }
-    String::from_utf8_lossy(&output).into_owned()
-}
-
 fn reap_timed_out_child(
     mut child: std::process::Child,
     trace_id: &str,
@@ -439,9 +426,42 @@ fn run_command(
         std::thread::sleep(sleep_for);
     };
 
-    let stdout = read_command_output(&mut stdout);
-    let captured_stderr = read_command_output(&mut stderr);
-    match status {
+    let stdout = super::command_output::capture(
+        &mut stdout,
+        super::cmd::output_limit("EXECD_COMMAND_STDOUT_LIMIT_BYTES"),
+    );
+    let stderr = super::command_output::capture(
+        &mut stderr,
+        super::cmd::output_limit("EXECD_COMMAND_STDERR_LIMIT_BYTES"),
+    );
+    let capture_error = stdout
+        .as_ref()
+        .err()
+        .map(|error| format!("stdout: {error}"))
+        .or_else(|| {
+            stderr
+                .as_ref()
+                .err()
+                .map(|error| format!("stderr: {error}"))
+        });
+    let stdout_capture = stdout.ok();
+    let stderr_capture = stderr.ok();
+    let stdout = stdout_capture
+        .as_ref()
+        .map(|output| output.text.clone())
+        .unwrap_or_default();
+    let captured_stderr = stderr_capture
+        .as_ref()
+        .map(|output| output.text.clone())
+        .unwrap_or_default();
+    // Timeout/wait failures use stderr for the existing diagnostic. Do not attach
+    // a raw stderr reference that an SDK would substitute for that diagnostic.
+    let stderr_capture = if timed_out || !matches!(&status, Ok(Some(_))) {
+        None
+    } else {
+        stderr_capture
+    };
+    let mut result = match status {
         Ok(Some(status)) => {
             let exit_code = status.code().unwrap_or(-1) as i64;
             execd_info!(
@@ -486,7 +506,36 @@ fn run_command(
             );
             command_result(stdout, e.to_string(), -1)
         }
+    };
+    if let rmpv::Value::Map(fields) = &mut result {
+        for (stream, output) in [("stdout", stdout_capture), ("stderr", stderr_capture)] {
+            if let Some(output) = output {
+                fields.push((format!("{stream}_total_bytes").into(), output.size.into()));
+                fields.push((
+                    format!("{stream}_truncated").into(),
+                    output.file.is_some().into(),
+                ));
+                fields.push((
+                    format!("{stream}_file").into(),
+                    output
+                        .file
+                        .map(|file| file.value())
+                        .unwrap_or(rmpv::Value::Nil),
+                ));
+            }
+        }
+        if let Some(error) = capture_error {
+            execd_error!(
+                "[execd-command] phase=output_capture_failed traceid={} error={}",
+                sanitize_log_field(trace_id),
+                sanitize_log_field(&error)
+            );
+            fields.push(("error_code".into(), "COMMAND_OUTPUT_CAPTURE_FAILED".into()));
+            fields.push(("error".into(), error.clone().into()));
+            fields.push(("error_message".into(), error.into()));
+        }
     }
+    result
 }
 
 pub(crate) fn normalize_environment_action(action: &str) -> Option<&'static str> {

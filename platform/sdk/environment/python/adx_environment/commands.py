@@ -5,9 +5,13 @@ and is never required to recover a handle after the SDK process restarts.
 """
 
 import asyncio
+import codecs
+import io
+from dataclasses import asdict, replace
 import logging
 import random
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -17,9 +21,10 @@ from typing import Callable, Dict, List, Optional, TypeVar, Union
 import httpx
 
 from ._command_metrics import increment, observe_wait
+from ._file_stream import FileStream
 from ._http_pool import EnvironmentClientClosedError
 from ._transport import EnvironmentClient, EnvironmentError, EnvironmentHTTPError
-from .types import CommandInfo, CommandResult, CommandStatus
+from .types import CommandInfo, CommandOutputFile, CommandResult, CommandStatus
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +187,13 @@ def _incomplete_terminal_result(snapshot: dict) -> bool:
 def _raise_observation_error(
     snapshot: dict, environment_id: str, command_id: str = "", request_id: Optional[str] = None
 ) -> None:
+    if snapshot.get("error_code") == "COMMAND_OUTPUT_CAPTURE_FAILED":
+        raise EnvironmentError(
+            str(snapshot.get("error") or snapshot.get("error_message") or "command output capture failed"),
+            code="COMMAND_OUTPUT_CAPTURE_FAILED", retry="never", outcome="terminal",
+            environment_id=environment_id, operation_id=command_id,
+            request_id=getattr(snapshot, "request_id", None) or request_id,
+        )
     if snapshot.get("error_code") == "COMMAND_STATE_UNAVAILABLE":
         raise EnvironmentError(
             str(snapshot.get("error") or snapshot.get("error_message") or "command state is unavailable"),
@@ -238,7 +250,104 @@ def _result(snapshot: dict) -> CommandResult:
         output_complete=snapshot.get("output_complete"),
         stdout_end_reason=snapshot.get("stdout_end_reason"),
         stderr_end_reason=snapshot.get("stderr_end_reason"),
+        stdout_file=CommandOutputFile(**snapshot["stdout_file"]) if snapshot.get("stdout_file") else None,
+        stderr_file=CommandOutputFile(**snapshot["stderr_file"]) if snapshot.get("stderr_file") else None,
     )
+
+
+class _OutputDownload:
+    """Connect async cancellation to the current synchronous file stream."""
+
+    def __init__(self) -> None:
+        self.cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._stream: Optional[FileStream] = None
+
+    def attach(self, stream: FileStream) -> None:
+        with self._lock:
+            cancelled = self.cancelled.is_set()
+            if not cancelled:
+                self._stream = stream
+        if cancelled:
+            stream.close()
+            raise asyncio.CancelledError()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancelled.set()
+            stream = self._stream
+        # Closing a response may perform I/O; never hold the registration lock.
+        if stream is not None:
+            stream.close()
+
+    def check(self) -> None:
+        if self.cancelled.is_set():
+            raise asyncio.CancelledError()
+
+
+def _complete_result(
+    snapshot: dict, client: EnvironmentClient, environment_id: str, download_output: bool,
+    download: Optional[_OutputDownload] = None,
+) -> CommandResult:
+    _raise_observation_error(snapshot, environment_id, str(snapshot.get("command_id", "")))
+    result = _result(snapshot)
+    if not download_output:
+        return result
+    from .filesystem import Filesystem
+
+    download = download or _OutputDownload()
+    changes = {}
+    for name in ("stdout", "stderr"):
+        download.check()
+        reference = getattr(result, f"{name}_file")
+        if reference is None:
+            continue
+        try:
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            count = 0
+            with io.StringIO() as text:
+                with Filesystem(client, environment_id).stream_file(reference.path) as chunks:
+                    download.attach(chunks)
+                    for chunk in chunks:
+                        download.check()
+                        count += len(chunk)
+                        if count > reference.size:
+                            raise ValueError(f"{name} exceeded expected {reference.size} bytes")
+                        text.write(decoder.decode(chunk))
+                download.check()
+                if count != reference.size:
+                    raise ValueError(f"{name} download ended at {count} bytes, expected {reference.size}")
+                text.write(decoder.decode(b"", final=True))
+                changes[name] = text.getvalue()
+        except Exception as error:
+            download.check()
+            raise EnvironmentError(
+                f"failed to download command {name} from {reference.path}: {error}",
+                code="COMMAND_OUTPUT_DOWNLOAD_FAILED", retry="never", outcome="terminal",
+                environment_id=environment_id, operation_id=str(snapshot.get("command_id", "")),
+            ) from error
+        # A successful download clears inline truncation, not an incomplete capture.
+        if getattr(result, f"{name}_end_reason") in (None, "eof"):
+            changes[f"{name}_truncated"] = False
+    if changes:
+        changes["truncated"] = changes.get("stdout_truncated", result.stdout_truncated) or changes.get(
+            "stderr_truncated", result.stderr_truncated,
+        )
+        result = replace(result, **changes)
+    return result
+
+
+async def _complete_result_async(
+    snapshot: dict, client: EnvironmentClient, environment_id: str, download_output: bool,
+) -> CommandResult:
+    download = _OutputDownload()
+    try:
+        return await asyncio.to_thread(_complete_result, snapshot, client, environment_id, download_output, download)
+    except asyncio.CancelledError as error:
+        try:
+            download.cancel()
+        finally:
+            raise error
 
 
 def _wait_timeout_result(snapshot: dict) -> CommandResult:
@@ -453,7 +562,7 @@ class CommandHandle:
                 if time.monotonic() >= retry_deadline:
                     raise
 
-    def wait(self, timeout: Optional[float] = None) -> CommandResult:
+    def wait(self, timeout: Optional[float] = None, *, download_output: bool = True) -> CommandResult:
         """Wait with periodic activity reads without killing the command.
 
         Deadline expiry during a retryable periodic read returns the last
@@ -515,11 +624,11 @@ class CommandHandle:
                             if not _wait_read_reached_deadline(error, deadline):
                                 raise
                             return _wait_timeout_result(snapshot)
-            return _result(snapshot)
+            return _complete_result(snapshot, self._client, self._sid, download_output)
         finally:
             observe_wait(time.monotonic() - started)
 
-    async def wait_async(self, timeout: Optional[float] = None) -> CommandResult:
+    async def wait_async(self, timeout: Optional[float] = None, *, download_output: bool = True) -> CommandResult:
         """Wait without blocking the caller's event loop.
 
         Watch notifications wake the wait early. Periodic registry reads keep
@@ -533,7 +642,12 @@ class CommandHandle:
         read_deadline = started + _POLL_INTERVAL if deadline == started else deadline
         connection = getattr(self._client, "_connection", None)
         if connection is None:
-            return await self._wait_in_worker(partial(self.wait, timeout), read_deadline)
+            result = await self._wait_in_worker(partial(self.wait, timeout, download_output=False), read_deadline)
+            if not download_output or result.error_code == "WAIT_TIMEOUT":
+                return result
+            # This fallback is used by clients without a watch connection.
+            snapshot = {**asdict(result), "status": result.status.value, "command_id": self.command_id}
+            return await _complete_result_async(snapshot, self._client, self._sid, download_output)
 
         increment("command_wait_total")
         try:
@@ -567,7 +681,7 @@ class CommandHandle:
                         if not _wait_read_reached_deadline(error, deadline):
                             raise
                         return _wait_timeout_result(snapshot)
-            return _result(snapshot)
+            return await _complete_result_async(snapshot, self._client, self._sid, download_output)
         finally:
             observe_wait(time.monotonic() - started)
 
@@ -624,6 +738,7 @@ class Commands:
         stdin: bool = False,
         *,
         command_id: Optional[str] = None,
+        download_output: bool = True,
     ) -> Union[CommandResult, CommandHandle]:
         """Run a command, with a default 60-second foreground deadline.
 
@@ -721,7 +836,7 @@ class Commands:
 
         timeout = 60 if timeout is None else timeout
         if timeout > _POLL_THRESHOLD:
-            return self._run_with_poll(cmd, envs, effective_cwd, timeout)
+            return self._run_with_poll(cmd, envs, effective_cwd, timeout, download_output)
         response = _invoke_command(
             self._client,
             self._sid,
@@ -730,10 +845,11 @@ class Commands:
             timeout=timeout,
         )
         _raise_observation_error(response, self._sid)
-        return _result(response)
+        return _complete_result(response, self._client, self._sid, download_output)
 
     def _run_with_poll(
-        self, cmd: str, envs: Optional[Dict[str, str]], cwd: Optional[str], timeout: int
+        self, cmd: str, envs: Optional[Dict[str, str]], cwd: Optional[str], timeout: int,
+        download_output: bool = True,
     ) -> CommandResult:
         handle = self.run(
             cmd,
@@ -756,9 +872,9 @@ class Commands:
                     # EXECD may reach its execution deadline before the local
                     # wait expires. Allow one normal observation interval for
                     # result publication without renewing the execution budget.
-                    return handle.wait(_POLL_INTERVAL)
+                    return handle.wait(_POLL_INTERVAL, download_output=download_output)
                 if not killed:
-                    return handle.wait(_POLL_INTERVAL)
+                    return handle.wait(_POLL_INTERVAL, download_output=download_output)
                 return CommandResult(
                     "",
                     f"Command timed out after {timeout} seconds",
@@ -767,7 +883,7 @@ class Commands:
                 )
             wait = min(_POLL_INTERVAL * (0.7 + random.random() * 0.6), remaining)
             try:
-                result = handle.wait(wait)
+                result = handle.wait(wait, download_output=download_output)
                 if result.error_code == "WAIT_TIMEOUT" and result.status == CommandStatus.RUNNING:
                     continue
                 return result
