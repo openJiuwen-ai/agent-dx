@@ -95,7 +95,9 @@ creating a physical connection; reused connections do not repeat the check.
 
 Before CONNECT admission, failed transports (including refused or cancelled H2
 streams and fatal H2 errors) are evicted individually, and dead pooled senders
-encountered during selection are removed. Reconnection attempts are bounded by the
+encountered during selection are removed. A ready sender remains usable even below
+the configured pool size; replenishment is attempted when no sender is ready.
+Reconnection attempts are bounded by the
 per-node pool maximum and share one transport-establishment deadline. Waiting for
 Relay's final CONNECT response has an independent 10-second limit, so Relay's
 default 3-second guest dial timeout can still return its 504 result; a response

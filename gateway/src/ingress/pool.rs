@@ -365,10 +365,8 @@ impl H2ConnectionPool {
 
         {
             let mut state = pool.state.lock().await;
-            if state.senders.len() >= self.config.connections_per_node {
-                if let Some(sender) = ready_sender(&mut state) {
-                    return Ok((sender, pool.clone()));
-                }
+            if let Some(sender) = ready_sender(&mut state) {
+                return Ok((sender, pool.clone()));
             }
         }
 
