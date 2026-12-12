@@ -62,6 +62,17 @@ def collect(component, node, directory, identity):
     (directory / 'artifact-identity.json').write_text(json.dumps(identity, indent=2) + '\n')
 
 
+def validate_upgrade_results(runner, selection, entries, cleanup_errors):
+    expected = sorted(f'{mode}.version.{suffix}' for mode, suffix in selection)
+    actual = sorted(entry['id'] for entry in entries)
+    if actual != expected:
+        raise ValueError(f'AFS upgrade cases differ: expected {expected}, got {actual}')
+    if cleanup_errors or any(entry['status'] != 'passed' for entry in entries):
+        raise ValueError('AFS upgrade/rollback assertions failed; see afs/result.json and per-case logs')
+    for entry in entries:
+        runner.check_required_phases(entry['id'], entry['phases'])
+
+
 def scenarios(component, checks):
     from manifest import LABEL
 
@@ -129,14 +140,12 @@ def scenarios(component, checks):
                     raise ValueError(f'specify {PROTOCOL_ADMISSION_ENV} and {PROTOCOL_VERSIONS_ENV} together')
                 selection = (runner.selected_cases(requested) if admission is None
                              else runner.admission_cases(admission))
-                expected = len(selection)
                 entries, cleanup_errors = runner.exercise(
                     component.config, old_inputs, new_inputs, output, selection,
                     admission=admission, admission_versions=versions,
                 )
             else:
                 selection = runner.selected_cases(os.getenv(UPGRADE_CASE_ENV), same_commit=same_commit)
-                expected = len(selection)
                 entries, cleanup_errors = runner.exercise(
                     component.config, old_inputs, new_inputs, output, selection=selection,
                 )
@@ -153,10 +162,11 @@ def scenarios(component, checks):
              'phases': entry['phases']}
             for entry in entries
         ]
-        if len(entries) != expected or cleanup_errors or any(item['status'] != 'passed' for item in entries):
-            if mixed:
+        if mixed:
+            if len(entries) != len(selection) or cleanup_errors or any(item['status'] != 'passed' for item in entries):
                 raise ValueError('AFS mixed-protocol assertions failed; see afs/result.json and per-case logs')
-            raise ValueError('AFS upgrade/rollback assertions failed; see afs/result.json and per-case logs')
+        else:
+            validate_upgrade_results(runner, selection, entries, cleanup_errors)
 
 
 def _timeout(_signum, _frame):
