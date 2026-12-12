@@ -1,4 +1,9 @@
-use adx_apiserver::config::{Config, IngressMode, WorkspaceAffinityErrorPolicy};
+use adx_apiserver::{
+    clients::Clients,
+    config::{Config, IngressMode, WorkspaceAffinityErrorPolicy},
+    environment_service::EnvironmentService,
+};
+use adx_protocol::control as pb;
 use serde_json::{json, Value};
 
 fn base() -> Value {
@@ -213,24 +218,84 @@ fn workspace_affinity_is_optional_and_validated() {
     }
 }
 
-#[tokio::test]
-async fn workspace_affinity_switch_controls_resolver_creation() {
+fn workspace_settings() -> Value {
     adx_transport::install_crypto_provider();
     let mut value = base();
     value["internal_security"] = json!("network");
     value["coordinator_address"] = json!("http://127.0.0.1:1");
     value["ingress_mode"] = json!("standalone");
+    value
+}
+
+#[test]
+fn disabled_workspace_affinity_still_validates_the_configured_block() {
+    let mut value = base();
+    value["ingress_mode"] = json!("standalone");
+    value["workspace_affinity"] = json!({"enabled": false});
+    assert!(serde_json::from_value::<Config>(value.clone()).is_err());
+    value["workspace_affinity"]["root"] = json!("relative/users");
+    let config: Config = serde_json::from_value(value).unwrap();
+    assert!(config.validate().is_err());
+}
+
+#[tokio::test]
+async fn workspace_affinity_switch_controls_resolver_creation() {
+    let mut value = workspace_settings();
     for (enabled, expected) in [(None, true), (Some(false), false), (Some(true), true)] {
         value["workspace_affinity"] = affinity();
         if let Some(enabled) = enabled {
             value["workspace_affinity"]["enabled"] = json!(enabled);
         }
         let config = serde_json::from_value(value.clone()).unwrap();
-        let clients = adx_apiserver::clients::Clients::new(config).unwrap();
+        let clients = Clients::new(config).unwrap();
         assert_eq!(clients.workspace.is_some(), expected);
     }
     value["workspace_affinity"]["enabled"] = json!("false");
     assert!(serde_json::from_value::<Config>(value).is_err());
+}
+
+#[tokio::test]
+async fn disabled_workspace_affinity_skips_lookup_and_preserves_caller_preferences() {
+    let directory = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    directory.set_nonblocking(true).unwrap();
+    let mut value = workspace_settings();
+    value["allowed_host_paths"] = json!(["/home/agentos/users"]);
+    value["workspace_affinity"] = json!({
+        "enabled": false,
+        "root": "/home/agentos/users",
+        "endpoints": [format!("http://{}", directory.local_addr().unwrap())],
+        "on_error": "fail_closed",
+        "timeout_seconds": 1
+    });
+    let config = serde_json::from_value(value).unwrap();
+    let service = EnvironmentService::new(Clients::new(config).unwrap());
+    let caller = pb::CallerContext {
+        tenant_id: "tenant".into(),
+        administrator: false,
+    };
+    let input = json!({
+        "image": "app:v1",
+        "mounts": [{"type": "bind", "host_path": "/home/agentos/users/alice", "target": "/work"}],
+        "scheduleAffinities": [{
+            "kind": 0, "affinity": 0, "weight": 10,
+            "labelOps": [{"type": 0, "labelKey": "NODE_ID", "labelValues": ["node-a"]}]
+        }]
+    });
+    let expected = service
+        .prepare_create_with_request(input.clone(), &caller, "request")
+        .unwrap()
+        .scheduling
+        .unwrap();
+    assert_eq!(expected.placement_groups[0].terms[0].weight, 10);
+    let spec = service
+        .prepare_create_with_workspace_affinity(input, &caller, "request")
+        .await
+        .unwrap();
+    assert_eq!(spec.scheduling, Some(expected));
+    assert_eq!(
+        directory.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

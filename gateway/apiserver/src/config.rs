@@ -51,7 +51,6 @@ pub enum WorkspaceAffinityErrorPolicy {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceAffinity {
-    /// Whether to look up Workspace owners when creating an Environment.
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Directory prefix that contains one child directory per Workspace owner.

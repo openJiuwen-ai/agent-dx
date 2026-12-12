@@ -5,8 +5,10 @@ Rust public management HTTP service, binary `adx-apiserver`, in the root Cargo w
 With the `ingress-api` profile, set
 `service_overrides.apiserver.config.workspace_affinity.enabled` to `false` to
 skip Workspace owner lookup for new Environments. Caller-supplied scheduling
-preferences are preserved. Set it to `true` to resume owner lookup. An existing
-`workspace_affinity` block without `enabled` retains its previous behavior.
+preferences are preserved. The profile supplies `root` and the other defaults.
+In a full configuration, omit `workspace_affinity` to disable lookup. If the
+block is present, `enabled` defaults to `true` and the API Server validates the
+block, including the required `root`, even when `enabled` is `false`.
 
 Requests are converted directly to the generated Environment RPC types. There is no Go adapter, function payload, generic Signal dispatch or legacy protobuf dependency. Public Environment paths and base64 JSON response envelopes remain compatible with the Environment SDK. Existing `functionProxyId` in a resume response is a public compatibility field containing the node ID.
 
