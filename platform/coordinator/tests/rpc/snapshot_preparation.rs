@@ -152,22 +152,26 @@ async fn terminal_seed_create_failure_scenario() {
             .await
             .unwrap();
 
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            coordinator.reconcile_snapshot_preparations(),
-        )
+        let failed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                coordinator.reconcile_snapshot_preparations().await.unwrap();
+                let failed = templates
+                    .get_snapshot_preparation(pb::GetSnapshotPreparationRequest {
+                        caller: caller(),
+                        template_id: family.id.clone(),
+                        preparation_id: build.id.clone(),
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                if failed.phase == pb::SnapshotPreparationPhase::Failed as i32 {
+                    break failed;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-        let failed = templates
-            .get_snapshot_preparation(pb::GetSnapshotPreparationRequest {
-                caller: caller(),
-                template_id: family.id.clone(),
-                preparation_id: build.id.clone(),
-            })
-            .await
-            .unwrap()
-            .into_inner();
         assert_eq!(failed.phase, pb::SnapshotPreparationPhase::Failed as i32);
         assert!(failed.error.contains(reason), "{}", failed.error);
         assert!(matches!(
@@ -186,11 +190,21 @@ async fn terminal_seed_create_failure_scenario() {
         assert_eq!(retained.preparation_id, previous.id);
         assert_eq!(retained.snapshot_id, retained_snapshot);
         assert_eq!(retained.phase, pb::SnapshotPreparationPhase::Ready as i32);
-        coordinator.reconcile_snapshot_preparations().await.unwrap();
-        let cleaned = session
-            .get_snapshot_template("tenant", &family.id)
-            .await
-            .unwrap();
+        let cleaned = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                coordinator.reconcile_snapshot_preparations().await.unwrap();
+                let cleaned = session
+                    .get_snapshot_template("tenant", &family.id)
+                    .await
+                    .unwrap();
+                if !cleaned.preparation.cleanup_pending {
+                    break cleaned;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(cleaned.preparation.state, PreparationState::Failed);
         assert!(!cleaned.preparation.cleanup_pending);
         assert!(cleaned.preparation.spec.is_none());

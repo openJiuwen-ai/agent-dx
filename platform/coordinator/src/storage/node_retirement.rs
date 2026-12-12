@@ -255,6 +255,7 @@ impl Session {
                   if (redis.call('HGET',KEYS[1],field) or '') ~= expected then return 0 end
                 end
                 redis.call('HSET',KEYS[1],'header',ARGV[2],'node-upgrade',ARGV[3],ARGV[4],ARGV[5])
+                redis.call('HINCRBY',KEYS[1],'node-upgrade-version',1)
                 for i=6,#ARGV,2 do redis.call('HSET',KEYS[1],ARGV[i],ARGV[i+1]) end
                 return 1
             "#,

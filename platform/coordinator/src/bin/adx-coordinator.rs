@@ -564,6 +564,7 @@ async fn run_primary(
     let mut recovery_stop = stop_rx.clone();
     let mut recovery = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
@@ -577,15 +578,13 @@ async fn run_primary(
             if let Err(error) = recovery_rpc.recover_environments().await {
                 adx_observability::warn!("environment recovery incomplete: {error}");
             }
-            if let Err(error) = recovery_rpc.resume_pending().await {
-                adx_observability::warn!("pending resume reconciliation unavailable: {error}");
-            }
         }
     });
     let preparation_rpc = rpc.clone();
     let mut preparation_stop = stop_rx.clone();
     let mut preparation = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
@@ -602,37 +601,153 @@ async fn run_primary(
         }
     });
     let collection_retention = Duration::from_secs(config.failed_retention_seconds);
-    let collection_rpc = rpc.clone();
-    let mut collection_stop = stop_rx;
-    let mut collection = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let resume_rpc = rpc.clone();
+    let mut resume_stop = stop_rx.clone();
+    let mut resume = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 biased;
-                changed = collection_stop.changed() => {
-                    if changed.is_err() || *collection_stop.borrow() {
-                        return;
-                    }
+                changed = resume_stop.changed() => {
+                    if changed.is_err() || *resume_stop.borrow() { return; }
                 }
                 _ = tick.tick() => {}
             }
-            if let Err(error) = collection_rpc.collect_shared_artifacts().await {
-                adx_observability::warn!("shared artifact collection incomplete: {error}");
+            if let Err(error) = resume_rpc.resume_pending().await {
+                adx_observability::warn!(%error, task = "resume", "maintenance deferred");
             }
-            if let Err(error) = collection_rpc.collect_snapshots().await {
-                adx_observability::warn!("snapshot collection incomplete: {error}");
+        }
+    });
+    let collection_rpc = rpc.clone();
+    let mut collection_stop = stop_rx.clone();
+    let mut collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_scan = None;
+        loop {
+            let periodic = tokio::select! {
+                biased;
+                changed = collection_stop.changed() => {
+                    if changed.is_err() || *collection_stop.borrow() { return; }
+                    continue;
+                }
+                _ = tick.tick() => {
+                    let now=tokio::time::Instant::now();
+                    if last_scan.is_some_and(|last| now.duration_since(last)<Duration::from_secs(30))
+                        && !collection_rpc.artifact_scan_pending() {continue;}
+                    last_scan=Some(now);
+                    true
+                }
+                _ = collection_rpc.wait_for_artifact_releases() => false,
+            };
+            let delay = match collection_rpc.collect_artifact_batch(periodic).await {
+                Ok(_) => Duration::from_millis(20),
+                Err(error) => {
+                    adx_observability::warn!(%error, task = "collection", "maintenance deferred");
+                    Duration::from_millis(250)
+                }
+            };
+            // Pace sustained drains even when the backend responds immediately.
+            tokio::time::sleep(delay).await;
+        }
+    });
+    let snapshot_collection_rpc = rpc.clone();
+    let mut snapshot_collection_stop = stop_rx.clone();
+    let mut snapshot_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = snapshot_collection_stop.changed() => {
+                    if changed.is_err() || *snapshot_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
             }
-            if let Err(error) = collection_rpc.expire_dormant().await {
-                adx_observability::warn!("dormant expiration incomplete: {error}");
+            if let Err(error) = snapshot_collection_rpc.collect_snapshots().await {
+                adx_observability::warn!(%error, task = "snapshot_collection", "maintenance deferred");
             }
-            if let Err(error) = collection_rpc.collect_checkpoint_cleanups().await {
-                adx_observability::warn!("checkpoint cleanup incomplete: {error}");
+        }
+    });
+    let dormant_collection_rpc = rpc.clone();
+    let mut dormant_collection_stop = stop_rx.clone();
+    let mut dormant_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = dormant_collection_stop.changed() => {
+                    if changed.is_err() || *dormant_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
             }
-            if let Err(error) = collection_rpc.collect_retired_volume_references().await {
-                adx_observability::warn!("retired Volume reference collection incomplete: {error}");
+            if let Err(error) = dormant_collection_rpc.expire_dormant().await {
+                adx_observability::warn!(%error, task = "dormant_collection", "maintenance deferred");
             }
-            if let Err(error) = collection_rpc.collect_failed(collection_retention).await {
-                adx_observability::warn!("failed environment collection incomplete: {error}");
+        }
+    });
+    let checkpoint_collection_rpc = rpc.clone();
+    let mut checkpoint_collection_stop = stop_rx.clone();
+    let mut checkpoint_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = checkpoint_collection_stop.changed() => {
+                    if changed.is_err() || *checkpoint_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
+            }
+            if let Err(error) = checkpoint_collection_rpc
+                .collect_checkpoint_cleanups()
+                .await
+            {
+                adx_observability::warn!(%error, task = "checkpoint_collection", "maintenance deferred");
+            }
+        }
+    });
+    let volume_collection_rpc = rpc.clone();
+    let mut volume_collection_stop = stop_rx.clone();
+    let mut volume_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = volume_collection_stop.changed() => {
+                    if changed.is_err() || *volume_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
+            }
+            if let Err(error) = volume_collection_rpc
+                .collect_retired_volume_references()
+                .await
+            {
+                adx_observability::warn!(%error, task = "volume_collection", "maintenance deferred");
+            }
+        }
+    });
+    let failed_collection_rpc = rpc.clone();
+    let mut failed_collection_stop = stop_rx.clone();
+    let mut failed_collection = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = failed_collection_stop.changed() => {
+                    if changed.is_err() || *failed_collection_stop.borrow() { return; }
+                }
+                _ = tick.tick() => {}
+            }
+            if let Err(error) = failed_collection_rpc
+                .collect_failed(collection_retention)
+                .await
+            {
+                adx_observability::warn!(%error, task = "failed_collection", "maintenance deferred");
             }
         }
     });
@@ -711,6 +826,12 @@ async fn run_primary(
                     ("recovery", &mut recovery),
                     ("preparation", &mut preparation),
                     ("collection", &mut collection),
+                    ("resume", &mut resume),
+                    ("snapshot_collection", &mut snapshot_collection),
+                    ("dormant_collection", &mut dormant_collection),
+                    ("checkpoint_collection", &mut checkpoint_collection),
+                    ("volume_collection", &mut volume_collection),
+                    ("failed_collection", &mut failed_collection),
                 ],
                 &mut route_task,
                 &mut renewer,
@@ -731,8 +852,32 @@ async fn run_primary(
             Err(error) => error.into(),
         }),
         _result = &mut route_task => Some(std::io::Error::other("route task ended").into()),
+        result = &mut resume => Some(match result {
+            Ok(()) => std::io::Error::other("resume task ended").into(),
+            Err(error) => error.into(),
+        }),
         result = &mut collection => Some(match result {
             Ok(()) => std::io::Error::other("collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut snapshot_collection => Some(match result {
+            Ok(()) => std::io::Error::other("snapshot_collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut dormant_collection => Some(match result {
+            Ok(()) => std::io::Error::other("dormant_collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut checkpoint_collection => Some(match result {
+            Ok(()) => std::io::Error::other("checkpoint_collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut volume_collection => Some(match result {
+            Ok(()) => std::io::Error::other("volume_collection task ended").into(),
+            Err(error) => error.into(),
+        }),
+        result = &mut failed_collection => Some(match result {
+            Ok(()) => std::io::Error::other("failed_collection task ended").into(),
             Err(error) => error.into(),
         }),
         result = &mut recovery => Some(match result {
@@ -757,7 +902,13 @@ async fn run_primary(
     maintenance.abort();
     recovery.abort();
     preparation.abort();
+    resume.abort();
     collection.abort();
+    snapshot_collection.abort();
+    dormant_collection.abort();
+    checkpoint_collection.abort();
+    volume_collection.abort();
+    failed_collection.abort();
     route_task.abort();
     server.abort();
     match outcome {
@@ -778,12 +929,12 @@ async fn run_primary(
 /// drain aborts immediately — a primary must not keep finishing work
 /// with a lost lease.
 #[allow(clippy::too_many_arguments)]
-async fn drain_primary(
+async fn drain_primary<const N: usize>(
     rpc: &CoordinatorRpc,
     routes: &adx_coordinator::routes::RoutePublisher,
     readiness: &readiness::Readiness,
     stop: &watch::Sender<bool>,
-    background: [(&'static str, &mut tokio::task::JoinHandle<()>); 4],
+    background: [(&'static str, &mut tokio::task::JoinHandle<()>); N],
     route_task: &mut tokio::task::JoinHandle<()>,
     renewer: &mut tokio::task::JoinHandle<Result<(), Error>>,
     server: &mut tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,

@@ -130,25 +130,21 @@ impl CoordinatorRpc {
         if session.epoch() != coordinator_epoch {
             return Err(Error::Conflict);
         }
-        let upgrade = session.upgrade_task().await?;
-        let upgrade_owned = |id: &str| {
-            upgrade.as_ref().is_some_and(|task| {
-                task.active()
-                    && task
-                        .operations
-                        .values()
-                        .any(|op| op.environment_id == id && !op.settled())
-            })
-        };
+        let owners = session
+            .recovery_upgrade_owners(self.0.lifecycle.environments.has_recovery_candidates())
+            .await?;
+        let can_recover = |id: &str| owners.as_ref().is_some_and(|ids| !ids.contains(id));
         let now = now()?;
         let candidates = self
             .maintenance_candidates(
                 maintenance::Cursor::RecoveryAdmission,
                 coordinator_epoch,
                 recovery_generation,
-                |record| !upgrade_owned(&record.spec.id) && record.recovery_point(now).is_some(),
+                |record| can_recover(&record.spec.id) && record.recovery_point(now).is_some(),
             )
             .await?;
+        let selected = candidates.len();
+        let mut admitted = 0;
         let mut blocked = None;
         for stored in candidates {
             let point = stored.recovery_point(now).ok_or(Error::Conflict)?;
@@ -161,9 +157,12 @@ impl CoordinatorRpc {
                 }
                 Err(error) => return Err(error),
             };
-            let publication = self
-                .create_guard(format!("publication:{}", stored.spec.id))
-                .await;
+            let Ok(publication) = self
+                .create_lock(format!("publication:{}", stored.spec.id))
+                .try_lock_owned()
+            else {
+                continue;
+            };
             {
                 let state = self.0.state.lock().await;
                 state.healthy()?;
@@ -179,10 +178,16 @@ impl CoordinatorRpc {
                 }
             }
             let volumes = if crate::storage::has_volumes(&stored.spec) {
-                Some(
-                    self.prepare_volumes_locked(&stored.spec, &publication)
-                        .await?,
-                )
+                match self
+                    .prepare_volumes_locked(&stored.spec, &publication)
+                    .await
+                {
+                    Ok(evidence) => Some(evidence),
+                    Err(error) => {
+                        blocked.get_or_insert(error);
+                        continue;
+                    }
+                }
             } else {
                 None
             };
@@ -199,10 +204,20 @@ impl CoordinatorRpc {
                 continue;
             }
             if let Some(evidence) = volumes {
-                evidence.validate(&state)?;
+                if let Err(error) = evidence.validate(&state) {
+                    blocked.get_or_insert(error);
+                    continue;
+                }
             }
             state.scheduler.submit_recovery(spec)?;
+            admitted += 1;
         }
+        adx_observability::debug!(
+            task = "recovery_admission",
+            selected,
+            completed = admitted,
+            "maintenance round completed"
+        );
         let rounds = { self.0.state.lock().await.scheduler.shards.len() };
         for _ in 0..rounds {
             self.drive_scheduling().await?;
@@ -213,7 +228,7 @@ impl CoordinatorRpc {
                 coordinator_epoch,
                 recovery_generation,
                 |record| {
-                    !upgrade_owned(&record.spec.id)
+                    can_recover(&record.spec.id)
                         && !record.invalidated
                         && record
                             .recovery
@@ -271,6 +286,12 @@ impl CoordinatorRpc {
         .collect::<Vec<_>>()
         .await;
         let completed = results.iter().filter(|result| result.is_ok()).count();
+        adx_observability::debug!(
+            task = "recovery_execution",
+            selected = results.len(),
+            completed,
+            "maintenance round completed"
+        );
         if let Some(error) = results.into_iter().find_map(Result::err).or(blocked) {
             return Err(error);
         }

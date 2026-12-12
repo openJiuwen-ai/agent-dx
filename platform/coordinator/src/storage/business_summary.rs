@@ -255,6 +255,27 @@ impl BusinessCounters {
 }
 
 impl Session {
+    /// Check the existing write revision before starting a periodic copy.
+    /// Remember the pre-copy revision so a concurrent write cannot be skipped.
+    pub(crate) async fn audit_business_changes(&self, last: &mut Option<u64>) -> Result<bool> {
+        let mut cmd = redis::cmd("HGET");
+        cmd.arg(format!("{}:business:summary", self.store.key))
+            .arg("revision");
+        let revision = self
+            .store
+            .query::<Option<String>>(cmd)
+            .await?
+            .and_then(|v| v.parse().ok());
+        if revision.is_some() && revision == *last {
+            return Ok(false);
+        }
+        self.reconcile_business_counters().await?;
+        // INSTALL initializes a missing revision to zero. A racing first
+        // increment remains visible to the following check.
+        *last = Some(revision.unwrap_or_default());
+        Ok(true)
+    }
+
     /// Copy and sum each business hash once, with concurrent changes included.
     /// Another live auditor returns Unavailable; an obsolete epoch returns Conflict.
     pub async fn reconcile_business_counters(&self) -> Result<BusinessCounters> {

@@ -254,7 +254,12 @@ impl RedisStore {
     ) -> PublicationWrite {
         let fields: Vec<_> = fields
             .into_iter()
-            .filter(|f| f == HEADER || f.starts_with("node:") || f.starts_with("environment:"))
+            .filter(|f| {
+                f == HEADER
+                    || f.starts_with("node:")
+                    || f.starts_with("environment:")
+                    || f.starts_with("volume-publication:")
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -417,9 +422,10 @@ impl RedisStore {
         epoch: u64,
         saved: StoredSnapshot,
         header: Option<String>,
+        releases: super::maintenance::Releases,
     ) {
         let mut node_owners = NodeOwners::default();
-        let mut references = super::inspection::references::References::default();
+        let mut references = super::inspection::references::References::tracking(releases);
         let environments = saved
             .environments
             .into_iter()
@@ -491,7 +497,8 @@ impl PublicationReset {
 impl Session {
     #[cfg(test)]
     pub(crate) fn seed_inventory_fixture(&self, saved: StoredSnapshot) {
-        self.store.seed_publication(self.epoch, saved, None);
+        self.store
+            .seed_publication(self.epoch, saved, None, self.releases.clone());
     }
 
     pub(super) fn cached_lifecycle_facts(
@@ -801,7 +808,7 @@ impl Session {
         saved: &StoredSnapshot,
         transport: u64,
     ) -> Result<bool> {
-        {
+        let previous = {
             let catalog = self
                 .store
                 .connection
@@ -819,7 +826,8 @@ impl Session {
             if catalog.transport_generation == transport {
                 return Ok(true);
             }
-        }
+            catalog.references.view()
+        };
         // Build and destroy complete views outside the synchronous catalog lock.
         // The second check prevents an intervening writer or recovery from
         // being overwritten by this read's older revision.
@@ -829,7 +837,8 @@ impl Session {
             .map(|(id, node)| (id.clone(), Arc::new(node.clone())))
             .collect();
         let mut node_owners = NodeOwners::default();
-        let mut references = super::inspection::references::References::default();
+        let mut references =
+            super::inspection::references::References::tracking(self.releases.clone());
         let environments = saved
             .environments
             .iter()
@@ -842,6 +851,7 @@ impl Session {
                 (id.clone(), Arc::new(environment.clone()))
             })
             .collect();
+        references.enqueue_missing(&previous);
         let mut catalog = self
             .store
             .connection
@@ -1001,6 +1011,30 @@ impl Session {
             catalog.references.view().version,
             catalog.references.count(artifact),
         ))
+    }
+
+    pub(super) fn cleanup_reference_count(
+        &self,
+        artifact: &adx_core::CheckpointArtifact,
+        retiring: Option<&str>,
+    ) -> Result<usize> {
+        let catalog = self.ready_publication()?;
+        if self.store.connection.active_epoch.load(Ordering::Acquire) != self.epoch {
+            return Err(Error::Conflict);
+        }
+        let ignored = retiring
+            .and_then(|id| catalog.environments.get(id))
+            .map_or(0, |record| {
+                super::artifacts::record_references_from_stored(record)
+                    .iter()
+                    .filter(|a| super::artifacts::same_artifact(a, artifact))
+                    .count()
+            });
+        catalog
+            .references
+            .count(artifact)
+            .checked_sub(ignored)
+            .ok_or_else(|| Error::Unavailable("cleanup reference index is incomplete".into()))
     }
 
     pub(crate) fn environment_references(
@@ -1595,6 +1629,7 @@ mod tests {
                 environments: BTreeMap::new(),
             },
             None,
+            Default::default(),
         );
         let inspection = Arc::new(super::inspection::InspectionCache::new(
             store.connection.transport_generation.clone(),
@@ -1605,6 +1640,8 @@ mod tests {
             create_receipts: Arc::new(super::create_receipts::ReceiptHints::new(0, true)),
             inspection,
             generations: Arc::new(AtomicU64::new(1_u64 << 32)),
+            upgrade_index: Default::default(),
+            releases: Default::default(),
             legacy_checkpoint_proofs: Default::default(),
         }
     }
@@ -1733,6 +1770,7 @@ mod tests {
                 environments: BTreeMap::new(),
             },
             None,
+            Default::default(),
         );
         let before = session
             .store

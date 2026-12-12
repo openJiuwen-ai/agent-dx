@@ -33,6 +33,17 @@ impl Session {
         expected: &StoredEnvironment,
         termination: Option<adx_core::RuntimeFailure>,
     ) -> Result<EnvironmentRecord> {
+        Ok(self
+            .retire_dormant_with_state(expected, termination)
+            .await?
+            .result)
+    }
+
+    pub(crate) async fn retire_dormant_with_state(
+        &self,
+        expected: &StoredEnvironment,
+        termination: Option<adx_core::RuntimeFailure>,
+    ) -> Result<CommittedEnvironment> {
         let stored = self.get(&expected.spec.id).await?;
         if stored != *expected || !Self::retirable(&stored) {
             return Err(Error::Conflict);
@@ -56,7 +67,7 @@ impl Session {
                 retired.failure = None;
             }
         }
-        self.commit(retired).await
+        self.commit_expected_retirement(retired, expected).await
     }
     /// Record ordinary wake demand. Upgrade-aware RPC callers use admission
     /// directly so a read-only migration fence can wait within their deadline.
@@ -88,21 +99,17 @@ impl Session {
     ) -> Result<ResumeAdmission> {
         let field = format!("environment:{id}");
         for _ in 0..ATTEMPTS {
-            let [header_value, value, upgrade_value] = self
+            let [header_value, value, version] = self
                 .store
-                .fields([HEADER.into(), field.clone(), UPGRADE.into()])
+                .fields([HEADER.into(), field.clone(), UPGRADE_VERSION.into()])
                 .await?;
             let header = self.header(&header_value)?;
-            let upgrade = upgrade_value
-                .as_deref()
-                .map(decode::<UpgradeTask>)
-                .transpose()?;
+            let Some(upgrade) = self.indexed_upgrade(&version).await? else {
+                continue;
+            };
             let mut stored: StoredEnvironment = decode(value.as_deref().ok_or(Error::NotFound)?)?;
             stored.validate()?;
-            if upgrade
-                .as_ref()
-                .is_some_and(|task| task.blocks_resume(&stored))
-            {
+            if upgrade.blocks_resume(&stored) {
                 // A settled deferral has already published the original
                 // owner Running. Give stale Ingress bindings that route without
                 // admitting a Resume or changing the run timeout.
@@ -117,9 +124,7 @@ impl Session {
                             && (expected_runtime_id.is_empty()
                                 || record.runtime.id != expected_runtime_id)
                     })
-                    && upgrade
-                        .as_ref()
-                        .is_some_and(|task| task.allows_deferred_route(&stored))
+                    && upgrade.allows_deferred_route(&stored)
                 {
                     return Ok(ResumeAdmission::Running(stored));
                 }
@@ -180,7 +185,7 @@ impl Session {
                 &header,
                 Some((&field, value.as_deref(), encode(&stored)?)),
                 None,
-                &[(UPGRADE.into(), upgrade_value.clone())],
+                &[(UPGRADE_VERSION.into(), version)],
             ))
             .await?
             {
