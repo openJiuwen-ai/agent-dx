@@ -43,9 +43,8 @@ impl Controller {
         demand: u64,
         origin: super::PauseOrigin,
     ) -> Result<()> {
-        let admission = self
-            .checkpoint_admission(request.timeout_seconds, 0)
-            .await?;
+        let deadline = Self::checkpoint_deadline(request.timeout_seconds, 0)?;
+        let admission = (deadline, self.checkpoint_admission(deadline).await?);
         if !self
             .services
             .routes
@@ -374,14 +373,14 @@ impl Controller {
         let execution = self.services.execution(&self.record, "pause").await?;
         request.retention.validate()?;
         let (deadline, permit) = match admission {
-            Some(admission) => admission,
-            None => {
-                self.checkpoint_admission(
+            Some((deadline, permit)) => (deadline, Some(permit)),
+            None => (
+                Self::checkpoint_deadline(
                     request.timeout_seconds,
                     request.disconnect_streams_after_seconds.unwrap_or(0),
-                )
-                .await?
-            }
+                )?,
+                None,
+            ),
         };
         let mut suspended = false;
         let idle_revision = if planned {
@@ -447,23 +446,23 @@ impl Controller {
         } else {
             None
         };
-        let authorized = if planned {
-            self.services.upgrade.management_grant(
-                &self.record.spec.id,
-                self.record.assignment.generation,
-                "pause",
-                &request.operation_id,
-            )
-        } else {
-            Ok(())
-        };
-        let result = match authorized {
-            Ok(()) => {
-                Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await
+        let result = async {
+            // Passive grace waits must not occupy another Environment's capture slot.
+            let _permit = match permit {
+                Some(permit) => permit,
+                None => self.checkpoint_admission(deadline).await?,
+            };
+            if planned {
+                self.services.upgrade.management_grant(
+                    &self.record.spec.id,
+                    self.record.assignment.generation,
+                    "pause",
+                    &request.operation_id,
+                )?;
             }
-            Err(error) => Err(error),
-        };
-        drop(permit);
+            Box::pin(self.pause_checkpoint(request, &execution, deadline, idle_revision)).await
+        }
+        .await;
         let result = match result {
             Ok(Some(result)) => Ok(result),
             Ok(None) => Box::pin(self.publish_paused_checkpoint()).await,
@@ -484,26 +483,29 @@ impl Controller {
         self.trace_observation_error("upgrade.pause.reopen", &result);
     }
 
-    async fn checkpoint_admission(
-        &self,
+    fn checkpoint_deadline(
         timeout_seconds: u64,
         grace_seconds: u64,
-    ) -> Result<(tokio::time::Instant, tokio::sync::OwnedSemaphorePermit)> {
+    ) -> Result<tokio::time::Instant> {
         if !(1..=3600).contains(&timeout_seconds) {
             return Err(Error::Invalid(
                 "positive checkpoint TTL and timeout (at most 3600 seconds) required".into(),
             ));
         }
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(timeout_seconds + grace_seconds);
-        let permit = tokio::time::timeout_at(
+        Ok(tokio::time::Instant::now() + Duration::from_secs(timeout_seconds + grace_seconds))
+    }
+
+    async fn checkpoint_admission(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        tokio::time::timeout_at(
             deadline,
             self.services.checkpoint_slots.clone().acquire_owned(),
         )
         .await
         .map_err(|_| Error::Unavailable("pause timed out waiting for a checkpoint slot".into()))?
-        .map_err(|_| Error::Unavailable("checkpoint admission is closed".into()))?;
-        Ok((deadline, permit))
+        .map_err(|_| Error::Unavailable("checkpoint admission is closed".into()))
     }
 
     async fn wait_upgrade_idle(

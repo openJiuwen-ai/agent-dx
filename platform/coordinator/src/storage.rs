@@ -1285,7 +1285,9 @@ impl RedisStore {
                 let active = self.raw().await?;
                 session.header(&active.get(HEADER).cloned())?;
                 session.rebuild_node_members(&active).await?;
-                self.seed_publication(h.epoch, snapshot(&active)?, active.get(HEADER).cloned());
+                let saved = snapshot(&active)?;
+                session.rebuild_maintenance_owners(&saved.nodes).await?;
+                self.seed_publication(h.epoch, saved, active.get(HEADER).cloned());
                 session.compact_retired_counters(&active).await?;
                 if !raw.is_empty() && session.seed_create_receipts().await.is_err() {
                     // Request inspection remains authoritative when this optional

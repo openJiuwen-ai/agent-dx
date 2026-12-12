@@ -1293,7 +1293,7 @@ impl CoordinatorRpc {
     pub async fn expire_nodes(&self) -> Result<usize> {
         let mut invalidated = 0;
         let unconfirmed: Vec<_> = {
-            let mut state = self.0.recovered_state().await?;
+            let state = self.0.recovered_state().await?;
             state.healthy()?;
             let now = adx_core::observation::now_millis()?;
             let abandoned: Vec<_> = state
@@ -1306,12 +1306,12 @@ impl CoordinatorRpc {
                         .map(|_| id.clone())
                 })
                 .collect();
+            drop(state);
             for id in abandoned {
-                state
-                    .expire_process_maintenance(&id, now, self.0.heartbeat_timeout)
-                    .await?;
-                self.0.changed.notify_waiters();
+                self.expire_process_maintenance(&id, now).await?;
             }
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
             let expired: Vec<_> = state
                 .nodes
                 .keys()
@@ -2862,21 +2862,13 @@ impl pb::coordinator_service_server::CoordinatorService for CoordinatorRpc {
             let predecessor = service.replacement_predecessor(&r).await;
             // Expire an elapsed process maintenance before registration reuses
             // its owner or session.
-            {
-                let mut state = service.0.recovered_state().await.map_err(status)?;
-                if state.in_process_maintenance(&r.node_id)
-                    && state
-                        .expire_process_maintenance(
-                            &r.node_id,
-                            adx_core::observation::now_millis().map_err(status)?,
-                            service.0.heartbeat_timeout,
-                        )
-                        .await
-                        .map_err(status)?
-                {
-                    service.0.changed.notify_waiters();
-                }
-            }
+            service
+                .expire_process_maintenance(
+                    &r.node_id,
+                    adx_core::observation::now_millis().map_err(status)?,
+                )
+                .await
+                .map_err(status)?;
             let expired = {
                 let state = service.0.state.lock().await;
                 state.pending_failures.contains_key(&r.node_id)

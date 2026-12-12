@@ -152,14 +152,18 @@ impl Session {
                 redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
                 redis.call('HDEL',KEYS[1],ARGV[5])
                 if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],ARGV[8],ARGV[9]) end
-                if ARGV[10] ~= '' then redis.call('HSETNX',KEYS[3],ARGV[10],ARGV[11]) end
+                if ARGV[10] ~= '' then
+                    redis.call('HSETNX',KEYS[3],ARGV[10],ARGV[11])
+                    redis.call('HDEL',KEYS[4],ARGV[10])
+                end
                 return 1
             "#
                 ))
-                .arg(3)
+                .arg(4)
                 .arg(&self.store.key)
                 .arg(format!("{}:business", self.store.key))
                 .arg(self.maintenance_receipts_key())
+                .arg(self.maintenance_owners_key())
                 .arg(header.epoch.to_string())
                 .arg(&field)
                 .arg(&old)

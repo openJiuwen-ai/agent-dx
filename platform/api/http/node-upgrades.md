@@ -25,6 +25,9 @@ Upgrade Pause first waits for Relay streams and Execd business requests to becom
 naturally idle, bounded by the default 300-second Pause budget. When the task
 sets `disconnect_streams_after_seconds` (0-3600), the source closes remaining
 existing streams before checkpoint and adds that grace to the Pause budget.
+The passive wait does not hold a checkpoint concurrency slot. Slot admission
+after the wait uses the same deadline; task authorization and runtime activity
+are rechecked before capture. A failed admission restores the running route.
 The migration RPC timeout is 600 seconds plus grace, keeping 300 seconds of
 margin over the Pause budget. The release script budgets 1260 seconds plus grace
 per migration request; the management connection cap is 4860 seconds. Ordinary
@@ -486,6 +489,13 @@ Maintenance expires 30 minutes after preparation. Release, abort and expiry
 restore allocation only when a fresh heartbeat confirms a reconciled session
 accepting allocations; they preserve an administrator's scheduling pause.
 An unavailable process subsequently follows normal node-loss recovery.
+
+Maintenance reads target control records and an atomic owner-to-node index;
+it does not scan Environment records. Redis waits run outside the Coordinator
+State lock. Publication retains epoch, recovery, transport and node checks so
+an intervening registration or scheduling change is not overwritten. Active
+owner entries are removed with completion or node loss and rebuilt from the
+existing startup snapshot when a new Coordinator epoch begins.
 
 Explicit node unregistration or an authenticated replacement with a different
 Pod UID ends maintenance and invalidates the old execution ownership. A

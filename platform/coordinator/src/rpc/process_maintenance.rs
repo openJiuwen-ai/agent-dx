@@ -706,7 +706,47 @@ struct Finish {
     expected_session_id: Option<String>,
 }
 
+struct MaintenanceWrite {
+    session: Session,
+    recovery: u64,
+    transport: u64,
+    node: Option<StoredNode>,
+    heartbeat: Option<(crate::storage::NodeSession, bool)>,
+}
+
+impl MaintenanceWrite {
+    fn publish<T>(self, state: &mut State, result: Result<(T, Option<StoredNode>)>) -> Result<T> {
+        let (value, node) = result?;
+        if let Some(node) = node {
+            // Redis commits off State; never overwrite a registration or control change.
+            if state.needs_recovery
+                || state.recovery_generation != self.recovery
+                || state.session.epoch() != self.session.epoch()
+                || self.session.transport_generation() != self.transport
+                || state.nodes.get(&node.node.id) != self.node.as_ref()
+            {
+                state.set_recovery(true);
+                return Err(Error::Conflict);
+            }
+            state.apply_maintenance_node(node)?;
+        }
+        Ok(value)
+    }
+}
+
 impl State {
+    fn maintenance_write(&self, id: &str, timeout: Duration) -> MaintenanceWrite {
+        MaintenanceWrite {
+            session: self.session.clone(),
+            recovery: self.recovery_generation,
+            transport: self.session.transport_generation(),
+            node: self.nodes.get(id).cloned(),
+            heartbeat: self
+                .maintenance_heartbeat(id, timeout)
+                .map(|(session, accepting)| (session.clone(), accepting)),
+        }
+    }
+
     fn maintenance_heartbeat(&self, id: &str, timeout: Duration) -> Option<(&NodeSession, bool)> {
         let node = self.nodes.get(id)?;
         let live = self.live.get(id)?;
@@ -731,33 +771,33 @@ impl State {
         Ok(())
     }
 
-    pub(super) async fn expire_process_maintenance(
-        &mut self,
-        id: &str,
-        now: u64,
-        timeout: Duration,
-    ) -> Result<bool> {
-        let Some(maintenance) = self
+    fn active_maintenance_status(&self, owner: &str) -> Result<Value> {
+        let (node, maintenance) = self
             .nodes
-            .get(id)
-            .and_then(|node| node.process_maintenance.as_ref())
-            .filter(|maintenance| maintenance.expired_at(now))
-        else {
-            return Ok(false);
-        };
-        let (_, node) = self
-            .session
-            .finish_process_maintenance(
-                &maintenance.owner,
-                id,
-                MaintenanceEnd::Expire,
-                self.maintenance_heartbeat(id, timeout),
-            )
-            .await?;
-        if let Some(node) = node {
-            self.apply_maintenance_node(node)?;
-        }
-        Ok(true)
+            .values()
+            .filter_map(|node| {
+                node.process_maintenance
+                    .as_ref()
+                    .map(|maintenance| (node, maintenance))
+            })
+            .find(|(_, maintenance)| maintenance.owner == owner)
+            .ok_or(Error::NotFound)?;
+        let current = node.session.as_ref();
+        let reconciling = self
+            .live
+            .get(&maintenance.node_id)
+            .is_none_or(|live| !live.matches_registration(node) || live.report.reconciling);
+        Ok(json!({
+            "owner": owner, "node_id": maintenance.node_id, "pod_uid": maintenance.pod_uid,
+            "state": "active", "old_session_id": maintenance.old_session_id,
+            "current_session_id": current.map(|session| &session.id),
+            "current_session_routable": node.serves_existing_routes(),
+            "current_reconciling": reconciling,
+            "admin_scheduling_paused": node.scheduling_paused,
+            "accepting_allocations": node.node.available,
+            "released": false, "aborted": false, "abort_reason": null,
+            "released_session_id": null, "released_at_unix_ms": null,
+        }))
     }
 }
 
@@ -799,6 +839,38 @@ fn terminal_status(
 }
 
 impl CoordinatorRpc {
+    pub(super) async fn expire_process_maintenance(&self, id: &str, now: u64) -> Result<bool> {
+        let state = self.0.recovered_state().await?;
+        state.healthy()?;
+        let Some(owner) = state
+            .nodes
+            .get(id)
+            .and_then(|node| node.process_maintenance.as_ref())
+            .filter(|maintenance| maintenance.expired_at(now))
+            .map(|maintenance| maintenance.owner.clone())
+        else {
+            return Ok(false);
+        };
+        let write = state.maintenance_write(id, self.0.heartbeat_timeout);
+        drop(state);
+        let result = write
+            .session
+            .finish_process_maintenance(
+                &owner,
+                id,
+                MaintenanceEnd::Expire,
+                write
+                    .heartbeat
+                    .as_ref()
+                    .map(|(session, accepting)| (session, *accepting)),
+            )
+            .await;
+        let mut state = self.0.state.lock().await;
+        write.publish(&mut state, result)?;
+        self.0.changed.notify_waiters();
+        Ok(true)
+    }
+
     pub(crate) async fn process_maintenance_http(
         &self,
         method: &hyper::Method,
@@ -819,16 +891,14 @@ impl CoordinatorRpc {
             (&hyper::Method::POST, "prepare") => {
                 let request: Prepare = serde_json::from_value(body)
                     .map_err(|_| Error::Invalid("invalid maintenance prepare request".into()))?;
-                if state
-                    .expire_process_maintenance(
-                        &request.node_id,
-                        adx_core::observation::now_millis()?,
-                        self.0.heartbeat_timeout,
-                    )
-                    .await?
-                {
-                    self.0.changed.notify_waiters();
-                }
+                drop(state);
+                self.expire_process_maintenance(
+                    &request.node_id,
+                    adx_core::observation::now_millis()?,
+                )
+                .await?;
+                state = self.0.recovered_state().await?;
+                state.healthy()?;
                 if state.heartbeat_expired(&request.node_id, self.0.heartbeat_timeout) {
                     drop(state);
                     self.invalidate_node_off_state(&request.node_id, false, true, None, None)
@@ -844,16 +914,27 @@ impl CoordinatorRpc {
                 {
                     return Err(Error::Conflict);
                 }
-                let node = state
+                let write = state.maintenance_write(&request.node_id, self.0.heartbeat_timeout);
+                drop(state);
+                let result = write
                     .session
                     .prepare_process_maintenance(
                         request.owner.clone(),
                         request.node_id,
                         request.pod_uid,
-                        request.expected_session_id.as_deref(),
+                        request.expected_session_id.as_deref().or_else(|| {
+                            let node = write.node.as_ref()?;
+                            node.process_maintenance
+                                .as_ref()
+                                .map(|maintenance| maintenance.old_session_id.as_str())
+                                .or_else(|| {
+                                    node.session.as_ref().map(|session| session.id.as_str())
+                                })
+                        }),
                     )
-                    .await?;
-                state.apply_maintenance_node(node)?;
+                    .await;
+                state = self.0.state.lock().await;
+                write.publish(&mut state, result.map(|node| ((), Some(node))))?;
                 self.0.changed.notify_waiters();
                 request.owner
             }
@@ -868,23 +949,34 @@ impl CoordinatorRpc {
                 } else {
                     MaintenanceEnd::Abort(expected)
                 };
-                let (receipt, node) = state
+                let write = state.maintenance_write(&request.node_id, self.0.heartbeat_timeout);
+                drop(state);
+                let result = write
                     .session
                     .finish_process_maintenance(
                         &request.owner,
                         &request.node_id,
                         end,
-                        state.maintenance_heartbeat(&request.node_id, self.0.heartbeat_timeout),
+                        write
+                            .heartbeat
+                            .as_ref()
+                            .map(|(session, accepting)| (session, *accepting)),
                     )
-                    .await?;
-                if let Some(node) = node {
-                    state.apply_maintenance_node(node)?;
-                    self.0.changed.notify_waiters();
-                }
+                    .await;
+                state = self.0.state.lock().await;
+                let receipt = write.publish(&mut state, result)?;
+                self.0.changed.notify_waiters();
                 return Ok(terminal_status(receipt, None));
             }
             (&hyper::Method::GET, owner) if !owner.is_empty() && !owner.contains('/') => {
-                if let Some(receipt) = state.session.process_maintenance_receipt(owner).await? {
+                // Preserve the active observation if completion races the receipt read.
+                let active = state.active_maintenance_status(owner);
+                let session = state.session.clone();
+                drop(state);
+                let receipt = session.process_maintenance_receipt(owner).await?;
+                state = self.0.recovered_state().await?;
+                state.healthy()?;
+                if let Some(receipt) = receipt {
                     let current = state
                         .nodes
                         .get(&receipt.node_id)
@@ -903,35 +995,10 @@ impl CoordinatorRpc {
                         });
                     return Ok(terminal_status(receipt, current));
                 }
-                owner.to_owned()
+                return active;
             }
             _ => return Err(Error::NotFound),
         };
-        let (node, maintenance) = state
-            .nodes
-            .values()
-            .filter_map(|node| {
-                node.process_maintenance
-                    .as_ref()
-                    .map(|maintenance| (node, maintenance))
-            })
-            .find(|(_, maintenance)| maintenance.owner == owner)
-            .ok_or(Error::NotFound)?;
-        let current = node.session.as_ref();
-        let reconciling = state
-            .live
-            .get(&maintenance.node_id)
-            .is_none_or(|live| !live.matches_registration(node) || live.report.reconciling);
-        Ok(json!({
-            "owner": owner, "node_id": maintenance.node_id, "pod_uid": maintenance.pod_uid,
-            "state": "active", "old_session_id": maintenance.old_session_id,
-            "current_session_id": current.map(|session| &session.id),
-            "current_session_routable": node.serves_existing_routes(),
-            "current_reconciling": reconciling,
-            "admin_scheduling_paused": node.scheduling_paused,
-            "accepting_allocations": node.node.available,
-            "released": false, "aborted": false, "abort_reason": null,
-            "released_session_id": null, "released_at_unix_ms": null,
-        }))
+        state.active_maintenance_status(&owner)
     }
 }

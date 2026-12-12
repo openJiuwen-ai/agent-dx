@@ -229,6 +229,56 @@ impl Session {
         format!("{}:process_maintenance_receipts", self.store.key)
     }
 
+    pub(super) fn maintenance_owners_key(&self) -> String {
+        format!("{}:process_maintenance_owners", self.store.key)
+    }
+
+    pub(super) async fn rebuild_maintenance_owners(
+        &self,
+        nodes: &BTreeMap<String, StoredNode>,
+    ) -> Result<()> {
+        let mut command = redis::cmd("EVAL");
+        command
+            .arg(
+                r#"
+                if redis.call('HGET',KEYS[1],'epoch') ~= ARGV[1] then return 0 end
+                redis.call('DEL',KEYS[2])
+                for i=2,#ARGV,2 do redis.call('HSET',KEYS[2],ARGV[i],ARGV[i+1]) end
+                return 1
+            "#,
+            )
+            .arg(2)
+            .arg(&self.store.key)
+            .arg(self.maintenance_owners_key())
+            .arg(self.epoch.to_string());
+        for node in nodes.values() {
+            if let Some(maintenance) = &node.process_maintenance {
+                command.arg(&maintenance.owner).arg(&node.node.id);
+            }
+        }
+        if self.store.query::<u8>(command).await? != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn maintenance_node(&self, stored: StoredNode) -> StoredNode {
+        self.observed_node(&stored.node.id)
+            .filter(|live| {
+                live.process_maintenance == stored.process_maintenance
+                    && live.scheduling_paused == stored.scheduling_paused
+                    && live.retirement == stored.retirement
+                    && live
+                        .session
+                        .as_ref()
+                        .zip(stored.session.as_ref())
+                        .is_some_and(|(live, stored)| {
+                            live.id == stored.id && live.sequence >= stored.sequence
+                        })
+            })
+            .unwrap_or(stored)
+    }
+
     async fn maintenance_control(
         &self,
         owner: &str,
@@ -287,24 +337,13 @@ impl Session {
         }
         let field = format!("node:{node_id}");
         for _ in 0..ATTEMPTS {
-            let values = self.store.raw().await?;
-            let header_value = values.get(HEADER).cloned();
-            let node_value = values.get(&field).cloned();
-            let upgrade_value = values.get(UPGRADE).cloned();
+            let [header_value, node_value, upgrade_value] = self
+                .store
+                .fields([HEADER.into(), field.clone(), UPGRADE.into()])
+                .await?;
             let header = self.header(&header_value)?;
-            for (key, value) in &values {
-                if key.starts_with("node:") && key != &field {
-                    let other: StoredNode = decode(value)?;
-                    if other
-                        .process_maintenance
-                        .is_some_and(|pm| pm.owner == owner)
-                    {
-                        return Err(Error::Conflict);
-                    }
-                }
-            }
-            node_value.as_deref().ok_or(Error::NotFound)?;
-            let mut node = self.get_node(&node_id).await?;
+            let mut node =
+                self.maintenance_node(decode(node_value.as_deref().ok_or(Error::NotFound)?)?);
             if let Some(existing) = &node.process_maintenance {
                 if existing.owner == owner
                     && existing.pod_uid == pod_uid
@@ -350,20 +389,25 @@ impl Session {
                 if redis.call('HGET',KEYS[1],ARGV[3]) ~= ARGV[4] then return 0 end
                 if (redis.call('HGET',KEYS[1],'node-upgrade') or '') ~= ARGV[6] then return 0 end
                 if redis.call('HEXISTS',KEYS[2],ARGV[7]) ~= 0 then return 2 end
+                local owner_node=redis.call('HGET',KEYS[3],ARGV[7])
+                if owner_node and owner_node ~= ARGV[8] then return 2 end
                 redis.call('HSET',KEYS[1],'header',ARGV[2],ARGV[3],ARGV[5])
+                redis.call('HSET',KEYS[3],ARGV[7],ARGV[8])
                 return 1
             "#,
                 )
-                .arg(2)
+                .arg(3)
                 .arg(&self.store.key)
                 .arg(self.maintenance_receipts_key())
+                .arg(self.maintenance_owners_key())
                 .arg(header_value.as_deref().ok_or(Error::Conflict)?)
                 .arg(encode(&next_header)?)
                 .arg(&field)
                 .arg(node_value.as_deref().ok_or(Error::Conflict)?)
                 .arg(encode(&node)?)
                 .arg(upgrade_value.as_deref().unwrap_or(""))
-                .arg(&owner);
+                .arg(&owner)
+                .arg(&node_id);
             let write = self
                 .store
                 .publication_write(self.epoch, vec![field.clone()])
@@ -419,21 +463,7 @@ impl Session {
             }
             let node_value = node_value.ok_or(Error::NotFound)?;
             let stored: StoredNode = decode(&node_value)?;
-            let mut node = self
-                .observed_node(node_id)
-                .filter(|live| {
-                    live.process_maintenance == stored.process_maintenance
-                        && live.scheduling_paused == stored.scheduling_paused
-                        && live.retirement == stored.retirement
-                        && live
-                            .session
-                            .as_ref()
-                            .zip(stored.session.as_ref())
-                            .is_some_and(|(live, stored)| {
-                                live.id == stored.id && live.sequence >= stored.sequence
-                            })
-                })
-                .unwrap_or(stored);
+            let mut node = self.maintenance_node(stored);
             let maintenance = node.process_maintenance.take().ok_or(Error::Conflict)?;
             let session = node.session.as_ref().ok_or(Error::Conflict)?;
             let now = adx_core::observation::now_millis()?;
@@ -471,12 +501,14 @@ impl Session {
                 if redis.call('HEXISTS',KEYS[2],ARGV[6]) ~= 0 then return 0 end
                 redis.call('HSET',KEYS[1],'header',ARGV[2],ARGV[3],ARGV[5])
                 redis.call('HSET',KEYS[2],ARGV[6],ARGV[7])
+                redis.call('HDEL',KEYS[3],ARGV[6])
                 return 1
             "#,
                 )
-                .arg(2)
+                .arg(3)
                 .arg(&self.store.key)
                 .arg(self.maintenance_receipts_key())
+                .arg(self.maintenance_owners_key())
                 .arg(header_value)
                 .arg(encode(&header)?)
                 .arg(&field)
