@@ -41,7 +41,9 @@ async fn fixture() -> (cancellation_test_redis::Redis, CoordinatorRpc) {
             "runtime_class":"runsc","priority":0,
             "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}},
         "assignment":{"environment_id":"candidate","node_id":"node","shard_id":0,
-            "generation":1,"devices":[]},"creation_generation":1,"result":null
+            "generation":1,"devices":[]},"creation_generation":1,"result":null,
+        "resume":{"operation_id":"wake","local_rejected":false},
+        "recovery":{"source":{"environment_id":"candidate","node_id":"node","shard_id":0,"generation":1,"devices":[]},"pending":true}
     }))
     .unwrap();
     rpc.0
@@ -73,8 +75,12 @@ async fn maintenance_scan_progresses_with_state_held() {
         .await
         .expect("catalog scans must not wait for State")
         .unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].spec.id, "candidate");
+        if matches!(cursor, Cursor::RecoveryAdmission) {
+            assert!(candidates.is_empty());
+        } else {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].spec.id, "candidate");
+        }
     }
 }
 
@@ -100,10 +106,10 @@ async fn maintenance_scan_rejects_recovery_aba_during_filtering() {
 
 #[tokio::test]
 #[ignore = "requires isolated Redis; run coordinator library suite"]
-async fn maintenance_no_match_scans_complete_directory_with_state_held() {
+async fn maintenance_no_match_stops_at_scan_budget_with_state_held() {
     let (_redis, rpc) = fixture().await;
     let template = rpc.0.lifecycle.environments.get("candidate").unwrap();
-    for index in 0..40 {
+    for index in 0..100_000 {
         let mut stored = (*template).clone();
         let id = format!("other-{index}");
         stored.spec.id = id.clone();
@@ -113,7 +119,7 @@ async fn maintenance_no_match_scans_complete_directory_with_state_held() {
     let state = rpc.0.state.lock().await;
     let mut visited = 0;
     let candidates = tokio::time::timeout(
-        Duration::from_millis(200),
+        Duration::from_secs(10),
         rpc.maintenance_candidates(
             Cursor::Resume,
             state.session.epoch(),
@@ -128,7 +134,10 @@ async fn maintenance_no_match_scans_complete_directory_with_state_held() {
     .expect("even a sparse full round must not wait for State")
     .unwrap();
     assert!(candidates.is_empty());
-    assert_eq!(visited, 41, "no page tail may be discarded");
+    assert!(
+        visited <= 128,
+        "examined {visited} records in one maintenance round"
+    );
 }
 
 #[tokio::test]
@@ -181,4 +190,336 @@ async fn scanned_candidates_remain_subject_to_commit_identity_fences() {
             "scanning cannot bypass the existing commit authority fence"
         );
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; author scale acceptance"]
+async fn maintenance_scale_zero_sparse_dense_and_skewed_converge() {
+    let (_redis, rpc) = fixture().await;
+    let template = rpc.0.lifecycle.environments.get("candidate").unwrap();
+    rpc.0.lifecycle.environments.remove("candidate");
+    let (epoch, generation) = {
+        let state = rpc.0.state.lock().await;
+        (state.session.epoch(), state.recovery_generation)
+    };
+    for (name, pending, eligible_stride, skewed) in [
+        ("zero", 0usize, 1usize, false),
+        ("sparse", 10, 1, false),
+        ("dense", 100_000, 1, false),
+        ("skewed", 100_000, 10_000, true),
+    ] {
+        let mut records = BTreeMap::new();
+        for index in 0..100_000 {
+            let mut stored = (*template).clone();
+            let id = format!("work-{index:06}");
+            stored.spec.id = id.clone();
+            stored.assignment.environment_id = id.clone();
+            stored.assignment.node_id = format!("node-{}", if skewed { 0 } else { index % 1000 });
+            stored.recovery = None;
+            if index >= pending {
+                stored.resume = None;
+            }
+            records.insert(id, stored);
+        }
+        rpc.0.lifecycle.environments.replace(records);
+        rpc.0.maintenance_cursors.reset(Cursor::Resume);
+        let start = std::time::Instant::now();
+        let mut examined_total = 0;
+        let mut completed = BTreeSet::new();
+        let mut max_examined = 0;
+        let mut max_selected = 0;
+        let mut rounds = 0;
+        let expected = pending.div_ceil(eligible_stride);
+        // Even noneligible indexed entries end a pass and retain their cursor.
+        for _ in 0..7000 {
+            let mut examined = 0;
+            let selected = rpc
+                .maintenance_candidates(Cursor::Resume, epoch, generation, |record| {
+                    examined += 1;
+                    let n: usize = record
+                        .spec
+                        .id
+                        .strip_prefix("work-")
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    n.is_multiple_of(eligible_stride)
+                })
+                .await
+                .unwrap();
+            assert!(examined <= EXAMINED_PER_ROUND);
+            assert!(selected.len() <= SELECTED_PER_ROUND);
+            max_examined = max_examined.max(examined);
+            max_selected = max_selected.max(selected.len());
+            examined_total += examined;
+            rounds += 1;
+            for record in selected {
+                assert!(
+                    completed.insert(record.spec.id.clone()),
+                    "duplicate completion"
+                );
+                rpc.0
+                    .lifecycle
+                    .environments
+                    .update(&record.spec.id, |current| {
+                        Arc::make_mut(current.unwrap()).resume = None;
+                    });
+            }
+            if completed.len() == expected {
+                break;
+            }
+        }
+        assert_eq!(completed.len(), expected, "pending work must converge");
+        println!("maintenance_scale workload={name} records=100000 nodes={} rounds={rounds} examined_total={examined_total} max_examined={max_examined} max_selected={max_selected} completed={} remaining_eligible=0 elapsed_us={}", if skewed {1} else {1000}, completed.len(), start.elapsed().as_micros());
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; author scale acceptance"]
+async fn maintenance_pending_index_updates_and_rebuilds_with_publication() {
+    let (_redis, rpc) = fixture().await;
+    let original = rpc.0.lifecycle.environments.get("candidate").unwrap();
+    let (epoch, generation) = {
+        let state = rpc.0.state.lock().await;
+        (state.session.epoch(), state.recovery_generation)
+    };
+    let selected = rpc
+        .maintenance_candidates(Cursor::Resume, epoch, generation, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    rpc.0.lifecycle.environments.update("candidate", |current| {
+        Arc::make_mut(current.unwrap()).resume = None;
+    });
+    rpc.0.maintenance_cursors.reset(Cursor::Resume);
+    assert!(rpc
+        .maintenance_candidates(Cursor::Resume, epoch, generation, |_| true)
+        .await
+        .unwrap()
+        .is_empty());
+    rpc.0
+        .lifecycle
+        .environments
+        .replace(BTreeMap::from([("candidate".into(), (*original).clone())]));
+    rpc.0.maintenance_cursors.reset(Cursor::Resume);
+    let selected = rpc
+        .maintenance_candidates(Cursor::Resume, epoch, generation, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(selected.len(), 1);
+    // Equal payload mutation can replace an Arc. Pending and primary catalogs
+    // must still expose the same handle to existing result-application fences.
+    rpc.0.lifecycle.environments.update("candidate", |current| {
+        let _ = Arc::make_mut(current.unwrap());
+    });
+    rpc.0.maintenance_cursors.reset(Cursor::Resume);
+    let selected = rpc
+        .maintenance_candidates(Cursor::Resume, epoch, generation, |_| true)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &selected[0],
+        &rpc.0.lifecycle.environments.get("candidate").unwrap()
+    ));
+    rpc.0.lifecycle.environments.remove("candidate");
+    rpc.0.maintenance_cursors.reset(Cursor::Resume);
+    assert!(rpc
+        .maintenance_candidates(Cursor::Resume, epoch, generation, |_| true)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; author maintenance acceptance"]
+async fn maintenance_retirement_lost_reply_recovers_members_ledger_and_business_counters() {
+    use super::super::node_failure_tests::{redis_proxy::Proxy, report};
+    let rig = cancellation_test_redis::Redis::new().await;
+    let proxy = Proxy::new(&rig.url).await;
+    let store = crate::storage::RedisStore::connect(&proxy.url, "test", Duration::from_secs(10))
+        .await
+        .unwrap();
+    let session = store.begin(1).await.unwrap();
+    session
+        .register_session(
+            Node::try_from(report("node")).unwrap(),
+            "127.0.0.1:9000".into(),
+            "127.0.0.1:9001".into(),
+            Some(NodeSession {
+                id: "boot".into(),
+                sequence: 1,
+                routable: true,
+            }),
+        )
+        .await
+        .unwrap();
+    let spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+        "id":"retiring","tenant_id":"tenant","image":"image","runtime_class":"runc","priority":0,
+        "resources":{"cpu_millis":100,"memory_bytes":128,"disk_bytes":0}
+    }))
+    .unwrap();
+    let assignment = adx_core::Assignment {
+        environment_id: spec.id.clone(),
+        node_id: "node".into(),
+        shard_id: 0,
+        generation: session.next_generation().unwrap(),
+        devices: vec![],
+    };
+    let stored = session.reserve(spec, assignment).await.unwrap();
+    let mut record = stored.effective_record();
+    record.state = EnvironmentState::Running;
+    record.revision = 2;
+    record.runtime.ip = Some("10.0.0.2".parse().unwrap());
+    session.commit(record).await.unwrap();
+    session.invalidate_node("node", "boot").await.unwrap();
+    let counters = session.reconcile_business_counters().await.unwrap();
+    let candidate = Arc::new(session.get("retiring").await.unwrap());
+    let rpc = CoordinatorRpc::new(
+        session.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    proxy.hold_matching_response(b"local cleanup_cursor=12");
+    let pending = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.collect_failed(Duration::ZERO).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), proxy.gate.reached.notified())
+        .await
+        .unwrap();
+    let observer = rig.store().await;
+    // Redis executed the delete; only the response is held.
+    assert!(observer
+        .read_snapshot()
+        .await
+        .unwrap()
+        .environments
+        .is_empty());
+    let start = std::time::Instant::now();
+    let state = tokio::time::timeout(Duration::from_millis(200), rpc.0.state.lock())
+        .await
+        .expect("retirement Redis wait retained State");
+    let wait = start.elapsed().as_micros();
+    assert!(state.lifecycle.environments.contains_key("retiring"));
+    drop(state);
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    proxy.release();
+    let state = rpc.0.recovered_state().await.unwrap();
+    assert!(!state.lifecycle.environments.contains_key("retiring"));
+    assert!(!state.specs.contains_key("retiring"));
+    assert!(state.scheduler.snapshot().environments().is_empty());
+    drop(state);
+    assert!(session
+        .node_member_page("node", None, 256)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(session.checkpoint_cleanups().await.unwrap().is_empty());
+    assert_eq!(
+        session.reconcile_business_counters().await.unwrap(),
+        counters
+    );
+    let replacement = observer.begin(1).await.unwrap();
+    let restarted = CoordinatorRpc::new(
+        replacement.clone(),
+        Placement::Pack,
+        Peers::network(),
+        RpcClient::network(Principal::Coordinator),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restarted.collect_failed(Duration::ZERO).await.unwrap(), 0);
+    assert_eq!(
+        replacement.reconcile_business_counters().await.unwrap(),
+        counters
+    );
+    assert!(session
+        .retire_invalidated_failed(&candidate, u64::MAX)
+        .await
+        .is_err());
+    println!("maintenance_lost_reply state_wait_us={wait} durable_deleted=1 members=0 ledger=0 retained=0 counters_unchanged=true restarted_epoch={}",replacement.epoch());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Redis; author maintenance acceptance"]
+async fn maintenance_resume_joins_slow_metadata_before_advancing_its_round() {
+    let (redis, rpc) = fixture().await;
+    let session = rpc.0.session.clone();
+    let template = rpc.0.lifecycle.environments.get("candidate").unwrap();
+    let stored = session
+        .reserve(template.spec.clone(), template.assignment.clone())
+        .await
+        .unwrap();
+    let mut record = stored.effective_record();
+    record.state = EnvironmentState::Running;
+    record.revision = 1;
+    record.runtime.ip = Some("10.0.0.2".parse().unwrap());
+    session.commit(record.clone()).await.unwrap();
+    record.state = EnvironmentState::Paused;
+    record.revision = 2;
+    record.runtime.ip = None;
+    record.resources_held = false;
+    record.checkpoint = Some(adx_core::RestorePoint {
+        origin: None,
+        recovery_profile: Default::default(),
+        id: "pause".into(),
+        artifact: adx_core::CheckpointArtifact {
+            storage: "local".into(),
+            scope: String::new(),
+            location: "/checkpoints/resume-budget".into(),
+            size_bytes: 1,
+        },
+        expires_at_unix_seconds: None,
+        source_runtime_id: record.runtime.id.clone(),
+    });
+    session.commit(record).await.unwrap();
+    let current = session
+        .request_resume("candidate", recovery::now().unwrap())
+        .await
+        .unwrap();
+    rpc.0.state.lock().await.remember_environment(current);
+    let mut control = redis::Client::open(redis.url.as_str())
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let _: String = redis::cmd("CLIENT")
+        .arg("PAUSE")
+        .arg(1500)
+        .arg("ALL")
+        .query_async(&mut control)
+        .await
+        .unwrap();
+    let pending = tokio::spawn({
+        let rpc = rpc.clone();
+        async move { rpc.resume_pending().await }
+    });
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(
+        !pending.is_finished(),
+        "a maintenance round abandoned a still-running metadata mutation after the caller timeout"
+    );
+    let start = std::time::Instant::now();
+    drop(
+        tokio::time::timeout(Duration::from_millis(200), rpc.0.state.lock())
+            .await
+            .expect("slow resume metadata retained State"),
+    );
+    let wait = start.elapsed().as_micros();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(session.get("candidate").await.unwrap().resume.is_some());
+    println!("maintenance_resume_join state_wait_us={wait} round_joined_metadata=true pending_intent_retained=true");
 }

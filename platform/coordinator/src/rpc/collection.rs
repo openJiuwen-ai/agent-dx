@@ -4,47 +4,52 @@ use super::*;
 impl CoordinatorRpc {
     /// Sweep one page of legacy released references with a matching deletion receipt.
     pub async fn collect_retired_volume_references(&self) -> Result<()> {
-        let (session, cursor) = {
-            let state = self.0.state.lock().await;
-            state.healthy()?;
-            (state.session.clone(), state.volume_reference_cursor)
-        };
-        let next = session.collect_retired_volume_references(cursor).await?;
-        self.0.state.lock().await.volume_reference_cursor = next;
-        Ok(())
+        let maintenance::StoragePage {
+            session,
+            examined,
+            rows,
+            failure,
+        } = self
+            .storage_candidates(crate::storage::MaintenanceWork::VolumeReferences)
+            .await?;
+        session
+            .collect_retired_volume_reference_page(examined, rows)
+            .await?;
+        failure.map_or(Ok(()), Err)
     }
 
     /// Collect at most sixteen terminal failures, preserving pending restarts and recovery.
     /// Cleanup or persistence failures retain the record for a later collection pass.
     pub async fn collect_failed(&self, retention: Duration) -> Result<usize> {
         let now = recovery::now()?;
-        let work = {
-            let mut state = self.0.recovered_state().await?;
-            state.healthy()?;
-            let cursor = state.collection_cursor.clone().unwrap_or_default();
-            let ids: Vec<_> = state
-                .failed_environments
-                .range((
-                    std::ops::Bound::Excluded(cursor.clone()),
-                    std::ops::Bound::Unbounded,
-                ))
-                .chain(state.failed_environments.range(..=cursor))
-                .take(16)
-                .cloned()
-                .collect();
-            state.collection_cursor = ids.last().cloned();
-            ids
+        let (epoch, generation) = {
+            let state = self.0.recovered_state().await?;
+            (state.session.epoch(), state.recovery_generation)
         };
+        let work = self
+            .maintenance_candidates(maintenance::Cursor::Failed, epoch, generation, |record| {
+                record.failed_since_unix_seconds.is_none()
+                    || record.failed_collectable(now, retention.as_secs())
+            })
+            .await?;
+        let selected = work.len();
         let mut completed = 0;
         let mut error = None;
-        for id in work {
+        for stored in work {
             // Keep the node RPC and publication futures off the collector's stack.
-            match Box::pin(self.collect_one_failed(&id, now, retention.as_secs())).await {
+            match Box::pin(self.collect_one_failed(&stored.spec.id, now, retention.as_secs())).await
+            {
                 Ok(true) => completed += 1,
                 Ok(false) | Err(Error::Conflict | Error::NotFound) => {}
                 Err(failure) => error = Some(failure),
             }
         }
+        adx_observability::debug!(
+            task = "failed",
+            selected,
+            completed,
+            "maintenance round completed"
+        );
         if let Some(error) = error {
             return Err(error);
         }
@@ -52,15 +57,46 @@ impl CoordinatorRpc {
     }
 
     async fn collect_one_failed(&self, id: &str, now: u64, retention: u64) -> Result<bool> {
-        let (stored, node, session_id, coordinator_epoch) = {
-            let mut state = self.0.state.lock().await;
+        let Ok(publication) = self
+            .create_lock(format!("publication:{id}"))
+            .try_lock_owned()
+        else {
+            return Ok(false);
+        };
+        let (session, expected, generation, transport) = {
+            let state = self.0.state.lock().await;
             state.healthy()?;
             if state.claims_in_flight.contains_key(id) {
                 return Ok(false);
             }
-            let coordinator_epoch = state.session.epoch();
-            let stored = state.session.observe_failed(id, now).await?;
-            state.remember_environment(stored.clone());
+            let Some(stored) = state.lifecycle.environments.get(id) else {
+                return Ok(false);
+            };
+            (
+                state.session.clone(),
+                stored,
+                state.recovery_generation,
+                state.session.transport_generation(),
+            )
+        };
+        let stored = session.observe_failed(id, now).await?;
+        let observed = stored.clone();
+        let (stored, node, session_id, coordinator_epoch) = {
+            let mut state = self.0.state.lock().await;
+            state.healthy()?;
+            if state.session.epoch() != session.epoch()
+                || state.recovery_generation != generation
+                || session.transport_generation() != transport
+                || state
+                    .lifecycle
+                    .environments
+                    .get(id)
+                    .is_none_or(|current| !Arc::ptr_eq(&current, &expected))
+            {
+                return Ok(false);
+            }
+            state.remember_environment(observed);
+            let coordinator_epoch = session.epoch();
             if !stored.failed_collectable(now, retention) {
                 return Ok(false);
             }
@@ -82,37 +118,16 @@ impl CoordinatorRpc {
                     // Keep their durable reference until an owner can clean them.
                     return Ok(false);
                 }
-                // Any failure after the durable retirement must rebuild the in-memory
-                // ledger before serving another placement or collection request.
-                state.set_recovery(true);
-                // This is persisted ownership, not a pending scheduling request.
-                // If retirement loses its response, do not requeue the old spec as
-                // an absent, never-persisted request during authoritative recovery.
-                state.specs.remove(id);
-                let deleted = state
-                    .session
-                    .retire_invalidated_failed(&stored, now)
-                    .await?;
-                if let Some(snapshot_id) = &deleted.spec.snapshot_id {
-                    state
-                        .session
-                        .release_snapshot(
-                            snapshot_id,
-                            adx_core::snapshots::Reference::Restore {
-                                environment_id: id.into(),
-                            },
-                        )
-                        .await?;
-                }
-                state.scheduler.forget_deleted(id)?;
-                let retired = state.forget_committed_delete(id);
-                state.set_recovery(false);
-                // Match ordinary committed deletion: release every lifecycle
-                // owner only after leaving the scheduler's global State lock.
+                let current = state
+                    .lifecycle
+                    .environments
+                    .get(id)
+                    .ok_or(Error::Conflict)?;
                 drop(state);
-                drop(retired);
-                self.0.changed.notify_waiters();
-                return Ok(true);
+                // Retirement reacquires this same per-ID publication guard and
+                // revalidates current; release the observation guard first.
+                drop(publication);
+                return self.retire_maintenance(current, Some(now)).await;
             }
             let session_id = live.ok_or(Error::Conflict)?.session.clone();
             let node = state
@@ -122,6 +137,7 @@ impl CoordinatorRpc {
                 .clone();
             (stored, node, session_id, coordinator_epoch)
         };
+        drop(publication);
         let record = stored.result.ok_or(Error::Conflict)?;
         let channel = self
             .0
@@ -160,7 +176,8 @@ impl CoordinatorRpc {
         {
             return Err(Error::Conflict);
         }
-        self.commit(deleted, session_id).await?;
+        self.commit_maintenance_retirement(deleted, session_id)
+            .await?;
         Ok(true)
     }
 }

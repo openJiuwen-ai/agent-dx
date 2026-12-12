@@ -3213,3 +3213,49 @@ async fn background_recovery_keeps_the_durable_resume_duration_after_restart() {
     );
     assert_eq!(rig.target.backend.restored.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+#[ignore = "requires dedicated real Redis"]
+async fn expired_dormant_pending_resume_after_node_failure() {
+    let mut rig = Rig::with_ttl(Duration::from_secs(2), 2).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let pending = rig.session.request_resume("sleep", now).await.unwrap();
+    assert!(pending.resume.is_some());
+    rig.session
+        .invalidate_node("a", &rig.source.report.session_id)
+        .await
+        .unwrap();
+    rig.restart_coordinator(false).await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let old = rig.session.get("sleep").await.unwrap();
+    assert!(old.invalidated && old.resume.is_some());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(old
+        .result
+        .as_ref()
+        .unwrap()
+        .checkpoint
+        .as_ref()
+        .unwrap()
+        .expired(now));
+    let retry = rig.session.request_resume("sleep", now).await.unwrap_err();
+    let mut resumed = 0;
+    let mut expired = 0;
+    for _ in 0..6 {
+        resumed += rig.rpc.resume_pending().await.unwrap();
+        expired += rig.rpc.expire_dormant().await.unwrap();
+        if expired > 0 {
+            break;
+        }
+    }
+    let remains = rig.session.get("sleep").await.is_ok();
+    println!("maintenance_expired_resume invalidated=true pending=true foreground={retry:?} resumed={resumed} retired={expired} retained={remains}");
+    assert_eq!(expired, 1);
+    assert!(!remains);
+}

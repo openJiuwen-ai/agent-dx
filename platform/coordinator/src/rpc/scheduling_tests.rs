@@ -469,36 +469,55 @@ async fn maintenance_resume_scan_covers_persistent_candidates_and_sparse_pages()
         .0
         .maintenance_cursors
         .reset(maintenance::Cursor::Resume);
-    let mut inspected = 0;
-    let sparse = rig
-        .rpc
-        .maintenance_candidates(maintenance::Cursor::Resume, epoch, generation, |record| {
-            inspected += 1;
-            record.spec.id == last
-        })
-        .await
-        .unwrap();
-    assert_eq!(sparse.len(), 1);
-    assert_eq!(sparse[0].spec.id, last);
-    assert_eq!(
-        inspected, 1000,
-        "one call must traverse sparse pages until completion"
+    let mut found = false;
+    for _ in 0..16 {
+        let mut inspected = 0;
+        let sparse = rig
+            .rpc
+            .maintenance_candidates(maintenance::Cursor::Resume, epoch, generation, |record| {
+                inspected += 1;
+                record.spec.id == last
+            })
+            .await
+            .unwrap();
+        assert!(inspected <= maintenance::EXAMINED_PER_ROUND);
+        if let Some(record) = sparse.first() {
+            assert_eq!(record.spec.id, last);
+            found = true;
+            break;
+        }
+    }
+    assert!(
+        found,
+        "sparse candidate must be reached across bounded rounds"
     );
     rig.rpc
         .0
         .maintenance_cursors
         .reset(maintenance::Cursor::Resume);
-    let mut inspected = 0;
-    let empty = rig
-        .rpc
-        .maintenance_candidates(maintenance::Cursor::Resume, epoch, generation, |_| {
-            inspected += 1;
-            false
-        })
-        .await
-        .unwrap();
-    assert!(empty.is_empty());
-    assert_eq!(inspected, 1000);
+    let mut seen_empty = BTreeSet::new();
+    for _ in 0..16 {
+        let mut inspected = 0;
+        let empty = rig
+            .rpc
+            .maintenance_candidates(maintenance::Cursor::Resume, epoch, generation, |record| {
+                inspected += 1;
+                assert!(seen_empty.insert(record.spec.id.clone()));
+                false
+            })
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+        assert!(inspected <= maintenance::EXAMINED_PER_ROUND);
+        if seen_empty.len() == 1000 {
+            break;
+        }
+    }
+    assert_eq!(
+        seen_empty.len(),
+        1000,
+        "empty rounds must retain scan progress"
+    );
 }
 
 #[tokio::test]

@@ -9,6 +9,14 @@ use adx_core::{
 };
 use std::collections::BTreeSet;
 
+// Independent Volume writers can all read the same catalog header. Spread
+// retries after dropping volume guards, keeping the existing attempt bound.
+pub(super) async fn retry_catalog(attempt: usize) {
+    let window_ms = 4u64 << attempt.min(4);
+    let jitter = uuid::Uuid::new_v4().as_u64_pair().0 % window_ms;
+    tokio::time::sleep(std::time::Duration::from_millis(1 + jitter)).await;
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredVolume {
     pub volume: Volume,
@@ -431,6 +439,24 @@ fn request_digest(spec: &EnvironmentSpec) -> Result<String> {
 }
 
 impl Session {
+    // Queue competing creators and Snapshot holds before reading their shared
+    // volume slice. publication_prepare sorts and deduplicates multi-volume
+    // requests. This guard never starts a catalog write. Redis still fences
+    // writers outside this process and other changes to the header.
+    pub(super) async fn volume_publication(
+        &self,
+        spec: &EnvironmentSpec,
+    ) -> Result<catalog::PublicationWrite> {
+        let mut fields = Vec::new();
+        for mount in &spec.execution.mounts {
+            if let MountSource::Volume(reference) = &mount.source {
+                let key = volume_key(&spec.tenant_id, &reference.id)?;
+                fields.push(format!("volume-publication:{key}"));
+            }
+        }
+        Ok(self.store.publication_prepare(self.epoch, fields).await)
+    }
+
     async fn validate_initialization_owner(
         &self,
         request: &EnvironmentRecord,
@@ -888,7 +914,7 @@ impl Session {
         }
         let _access = self.store.lock_artifacts(&references)?;
         let mut command = redis::cmd("EVAL");
-        command.arg(format!("{}{}{}", membership::LUA, business_summary::APPLY, r#"
+        command.arg(format!("{}{}{}{}", maintenance::LUA, membership::LUA, business_summary::APPLY, r#"
             if redis.call('HGET',KEYS[1],'header') ~= ARGV[1] then return 0 end
             local expected=cjson.decode(ARGV[3])
             for field,value in pairs(expected) do if (redis.call('HGET',KEYS[1],field) or '') ~= value then return 0 end end
@@ -908,8 +934,8 @@ impl Session {
             for _,key in ipairs(cjson.decode(ARGV[cursor])) do redis.call('HINCRBY',KEYS[1],key,1) end
             cursor=cursor+1
             for field,value in pairs(cjson.decode(ARGV[cursor])) do redis.call('HSET',KEYS[1],field,value) end
-            for i=cursor+1,#ARGV-2,2 do redis.call('HSET',KEYS[3],ARGV[i],ARGV[i+1]) end
-            if ARGV[#ARGV-1] ~= '' then redis.call('HSET',KEYS[5],ARGV[#ARGV-1],ARGV[#ARGV]) end
+            for i=cursor+1,#ARGV-2,2 do maintenance_put(KEYS[3],ARGV[i],ARGV[i+1]) end
+            if ARGV[#ARGV-1] ~= '' then maintenance_put(KEYS[5],ARGV[#ARGV-1],ARGV[#ARGV]) end
             return 1
         "#)).arg(5).arg(&self.store.key).arg(self.volumes_key())
             .arg(format!("{}:artifacts",self.store.key)).arg(format!("{}:business",self.store.key)).arg(format!("{}:checkpoint-cleanups",self.store.key))
@@ -1084,7 +1110,9 @@ impl Session {
         let mut header = catalog.header.clone();
         header.advance()?;
         let mut command = redis::cmd("EVAL");
-        command.arg(r#"
+        command
+            .arg(maintenance::script(
+                r#"
             if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
             local reference = 4 + 2 * tonumber(ARGV[3])
             if ARGV[reference + 2] == '1' and redis.call('EXISTS', KEYS[4]) == 1 then return 2 end
@@ -1094,12 +1122,22 @@ impl Session {
                 else redis.call('HSET', KEYS[2], ARGV[cursor], ARGV[cursor + 1]) end
                 cursor = cursor + 2
             end
-            if ARGV[cursor] ~= '' then redis.call('HSET', KEYS[3], ARGV[cursor], ARGV[cursor + 1]) end
+            if ARGV[cursor] ~= '' then maintenance_put(KEYS[3], ARGV[cursor], ARGV[cursor + 1]) end
             redis.call('HSET', KEYS[1], 'header', ARGV[2])
             return 1
-        "#).arg(4).arg(&self.store.key).arg(self.volumes_key()).arg(self.volume_references_key())
-            .arg(self.store.deleted_receipt_key(reference.as_ref().map_or("", |(id, _)| id)))
-            .arg(&catalog.header_value).arg(encode(&header)?).arg(writes.len());
+        "#,
+            ))
+            .arg(4)
+            .arg(&self.store.key)
+            .arg(self.volumes_key())
+            .arg(self.volume_references_key())
+            .arg(
+                self.store
+                    .deleted_receipt_key(reference.as_ref().map_or("", |(id, _)| id)),
+            )
+            .arg(&catalog.header_value)
+            .arg(encode(&header)?)
+            .arg(writes.len());
         let changed = writes
             .iter()
             .map(|(key, _)| format!("volume:{key}"))
@@ -1478,18 +1516,28 @@ impl Session {
         ))
     }
 
-    pub(crate) async fn collect_retired_volume_references(&self, cursor: u64) -> Result<u64> {
+    pub(crate) async fn collect_retired_volume_reference_page(
+        &self,
+        examined: usize,
+        entries: Vec<(String, String)>,
+    ) -> Result<()> {
         let references = self.volume_references_key();
-        let mut scan = redis::cmd("HSCAN");
-        scan.arg(&references).arg(cursor).arg("COUNT").arg(64);
-        let (next, entries): (u64, Vec<(String, String)>) = self.store.query(scan).await?;
+        let mut selected = 0;
+        let mut completed = 0;
+        let mut failure = None;
         for (id, value) in entries {
-            if decode::<FixedReferences>(&value)?.active {
-                continue;
+            match decode::<FixedReferences>(&value) {
+                Ok(fixed) if fixed.active => continue,
+                Ok(_) => {}
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
             }
+            selected += 1;
             let mut remove = redis::cmd("EVAL");
             remove
-                .arg(
+                .arg(maintenance::script(
                     r#"
                 if redis.call('HGET', KEYS[1], 'epoch') ~= ARGV[1] then return 0 end
                 if redis.call('HEXISTS', KEYS[1], ARGV[2]) ~= 0
@@ -1497,11 +1545,11 @@ impl Session {
                     or redis.call('HGET', KEYS[2], ARGV[3]) ~= ARGV[4] then return 0 end
                 local header = redis.call('HGET', KEYS[1], 'header')
                 if header ~= ARGV[5] then return 0 end
-                redis.call('HDEL', KEYS[2], ARGV[3])
+                maintenance_remove(KEYS[2], ARGV[3])
                 redis.call('HSET', KEYS[1], 'header', ARGV[6])
                 return 1
             "#,
-                )
+                ))
                 .arg(3)
                 .arg(&self.store.key)
                 .arg(&references)
@@ -1520,10 +1568,19 @@ impl Session {
                 .store
                 .publication_write(self.epoch, vec![HEADER.into()])
                 .await;
-            let _: u8 = self.store.query(remove).await?;
+            if self.store.query::<u8>(remove).await? == 1 {
+                completed += 1;
+            }
             write.finish(false, vec![]);
         }
-        Ok(next)
+        adx_observability::debug!(
+            task = "volume_references",
+            examined,
+            selected,
+            completed,
+            "maintenance round completed"
+        );
+        failure.map_or(Ok(()), Err)
     }
 
     /// Remove a definition only. Directory data is never changed by this operation.
@@ -1552,4 +1609,60 @@ impl Session {
             "concurrent volume deletion; retry request".into(),
         ))
     }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated real Redis"]
+async fn maintenance_volume_publication_only_queues_overlapping_volumes() {
+    use adx_core::execution::Mount;
+    use std::time::Duration;
+    let redis = crate::rpc::cancellation_test_redis::Redis::new().await;
+    let session = redis.store().await.begin(1).await.unwrap();
+    let mounts = |tenant: &str, ids: &[&str]| {
+        let mut spec: EnvironmentSpec = serde_json::from_value(serde_json::json!({
+            "id":"env","tenant_id":tenant,"image":"image","runtime_class":"runc","priority":0,
+            "resources":{"cpu_millis":1,"memory_bytes":1,"disk_bytes":0}
+        }))
+        .unwrap();
+        spec.execution.mounts = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| Mount {
+                kind: "bind".into(),
+                target: format!("/data/{i}"),
+                options: vec!["rw".into()],
+                source: MountSource::Volume(VolumeRef {
+                    id: (*id).into(),
+                    uid: None,
+                }),
+                create_if_missing: false,
+                create_options: None,
+            })
+            .collect();
+        spec
+    };
+    let held = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.volume_publication(&mounts("tenant", &["a", "b", "a"])),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for spec in [mounts("tenant", &["c"]), mounts("other", &["a"])] {
+        tokio::time::timeout(Duration::from_secs(1), session.volume_publication(&spec))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let overlap = mounts("tenant", &["b", "a"]);
+    let queued = session.volume_publication(&overlap);
+    tokio::pin!(queued);
+    assert!(tokio::time::timeout(Duration::from_millis(20), &mut queued)
+        .await
+        .is_err());
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(1), queued)
+        .await
+        .unwrap()
+        .unwrap();
 }

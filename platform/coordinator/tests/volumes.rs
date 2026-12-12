@@ -2049,6 +2049,16 @@ async fn concurrent_snapshot_catalog_updates_preserve_every_volume_hold() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires dedicated real Redis; build/ci/run.py storage"]
 async fn concurrent_initial_volume_publications_preserve_references_and_receipts() {
+    initial_publications(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires dedicated real Redis"]
+async fn concurrent_initial_publications_on_independent_volumes() {
+    initial_publications(true).await;
+}
+
+async fn initial_publications(independent: bool) {
     use adx_core::{EnvironmentRecord, EnvironmentState, Runtime};
     use std::{sync::Arc, time::Duration};
     const COUNT: usize = 64;
@@ -2060,14 +2070,25 @@ async fn concurrent_initial_volume_publications_preserve_references_and_receipts
         .await
         .unwrap();
     let mut candidate = claimant(&session, "node-a").await;
-    let definition = session
-        .ensure_volume(volume("workspace", "workspaces/tenant/burst"), &domains())
-        .await
-        .unwrap();
+    let mut definitions = Vec::new();
+    for index in 0..if independent { COUNT } else { 1 } {
+        let id = format!("workspace-{index}");
+        let definition = session
+            .ensure_volume(
+                volume(&id, &format!("workspaces/tenant/burst-{index}")),
+                &domains(),
+            )
+            .await
+            .unwrap();
+        definitions.push((id, definition.uid));
+    }
     let barrier = Arc::new(tokio::sync::Barrier::new(COUNT));
     let mut tasks = vec![];
     for index in 0..COUNT {
-        let mut spec = environment(&format!("volume-burst-{index}"), "workspace");
+        let mut spec = environment(
+            &format!("volume-burst-{index}"),
+            &definitions[index % definitions.len()].0,
+        );
         spec.resources.cpu_millis = 1;
         spec.resources.memory_bytes = 1;
         candidate.request_id = format!("volume-request-{index}");
@@ -2141,11 +2162,63 @@ async fn concurrent_initial_volume_publications_preserve_references_and_receipts
         failures.is_empty(),
         "initial Volume publication failures: {failures:?}"
     );
-    let held = session.get_volume("tenant", "workspace").await.unwrap();
-    assert_eq!(held.volume.uid, definition.uid);
-    assert_eq!(held.references.len(), COUNT);
-    assert!(held.occupancy.is_none());
-    for index in 0..COUNT {
-        assert!(held.references.contains(&format!("volume-burst-{index}")));
+    for (i, (id, uid)) in definitions.iter().enumerate() {
+        let held = session.get_volume("tenant", id).await.unwrap();
+        assert_eq!(&held.volume.uid, uid);
+        assert_eq!(held.references.len(), COUNT / definitions.len());
+        assert!(held.occupancy.is_none());
+        for index in (i..COUNT).step_by(definitions.len()) {
+            assert!(held.references.contains(&format!("volume-burst-{index}")));
+        }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires dedicated real Redis"]
+async fn concurrent_snapshots_on_independent_volumes() {
+    use std::sync::Arc;
+    const COUNT: usize = 64;
+    let rig = common::Redis::new().await;
+    let session = Arc::new(store(&rig).await.begin(1).await.unwrap());
+    let gate = Arc::new(tokio::sync::Barrier::new(COUNT));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..COUNT {
+        let vid = format!("workspace-{i}");
+        session
+            .ensure_volume(
+                volume(&vid, &format!("workspaces/tenant/snap-{i}")),
+                &domains(),
+            )
+            .await
+            .unwrap();
+        let spec = environment(&format!("binding-{i}"), &vid);
+        session.pin_volumes(&spec).await.unwrap();
+        let gate = gate.clone();
+        let session = session.clone();
+        tasks.spawn(async move {
+            gate.wait().await;
+            let snapshot = session
+                .publish_snapshot(reusable_snapshot(&format!("concurrent-{i}"), spec))
+                .await?;
+            let volume = session.get_volume("tenant", &vid).await?;
+            assert_eq!(volume.snapshot_ids, [snapshot.id.clone()].into());
+            let deleting = session.delete_snapshot(&snapshot.id, "tenant").await?;
+            session
+                .finish_snapshot_deletion(&snapshot.id, deleting.revision)
+                .await?;
+            assert!(session
+                .get_volume("tenant", &vid)
+                .await?
+                .snapshot_ids
+                .is_empty());
+            Ok::<_, adx_core::Error>(())
+        });
+    }
+    let mut errors = vec![];
+    while let Some(result) = tasks.join_next().await {
+        if let Err(e) = result.unwrap() {
+            errors.push(e)
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
 }

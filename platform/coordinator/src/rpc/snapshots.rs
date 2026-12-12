@@ -4,110 +4,151 @@ use super::*;
 use adx_core::snapshots::{Snapshot, SnapshotState};
 
 impl CoordinatorRpc {
+    async fn repair_restores(
+        &self,
+        session: &Session,
+        page: &[(Arc<Snapshot>, adx_core::snapshots::Reference)],
+    ) -> Result<()> {
+        let snapshot = &page[0].0;
+        let mut candidates = Vec::new();
+        let mut guards = Vec::new();
+        for (_, reference) in page {
+            let adx_core::snapshots::Reference::Restore { environment_id: id } = reference else {
+                continue;
+            };
+            if let Some(environment) = self
+                .0
+                .lifecycle
+                .environments
+                .get(id)
+                .filter(|e| e.spec.snapshot_id.as_deref() == Some(&snapshot.id))
+            {
+                if environment.consumed_restore(snapshot) {
+                    candidates.push((id.as_str(), Some(environment)));
+                }
+                continue;
+            }
+            // A central create may already own its input before scheduling.
+            // Never wait behind a busy ID while holding other owners' guards.
+            let Ok(create) = self
+                .create_lock(format!("environment:{id}"))
+                .try_lock_owned()
+            else {
+                continue;
+            };
+            let Ok(publication) = self
+                .create_lock(format!("publication:{id}"))
+                .try_lock_owned()
+            else {
+                continue;
+            };
+            let state = self.0.state.lock().await;
+            state.healthy()?;
+            if state.claims_in_flight.contains_key(id)
+                || state
+                    .specs
+                    .get(id)
+                    .is_some_and(|spec| spec.snapshot_id.as_deref() == Some(&snapshot.id))
+                || state
+                    .lifecycle
+                    .environments
+                    .get(id)
+                    .is_some_and(|e| e.spec.snapshot_id.as_deref() == Some(&snapshot.id))
+            {
+                continue;
+            }
+            drop(state);
+            guards.push((create, publication));
+            candidates.push((id.as_str(), None));
+        }
+        session.release_restore_group(snapshot, &candidates).await
+    }
+
     /// Independent maintenance loop: never hold the scheduler lock while waiting
     /// for storage deletion on a node. Deleting records cannot acquire new refs.
     pub async fn collect_snapshots(&self) -> Result<usize> {
-        let (session, environments, nodes) = {
+        let session = {
+            let state = self.0.recovered_state().await?;
+            state.healthy()?;
+            state.session.clone()
+        };
+        // Independent cursors bound both consumed restore-reference repair and
+        // physical GC. A large referenced Snapshot cannot hide later entries.
+        let after = self
+            .0
+            .maintenance_cursors
+            .snapshot_references
+            .lock()
+            .map_err(|_| Error::Unavailable("snapshot cursor poisoned".into()))?
+            .clone();
+        let references = session.snapshot_restore_page(after.as_ref()).await?;
+        let next_reference = references.last().map(|(s, r)| (s.id.clone(), r.clone()));
+        let mut error = None;
+        // The index is ordered by (Snapshot ID, reference).
+        for page in references.chunk_by(|a, b| a.0.id == b.0.id) {
+            if let Err(failure) = self.repair_restores(&session, page).await {
+                error.get_or_insert(failure);
+            }
+        }
+        // Every page entry has now had its turn. Retain failures for cursor
+        // rotation without abandoning the healthy tail or physical GC below.
+        *self
+            .0
+            .maintenance_cursors
+            .snapshot_references
+            .lock()
+            .map_err(|_| Error::Unavailable("snapshot cursor poisoned".into()))? = next_reference;
+        let after = self
+            .0
+            .maintenance_cursors
+            .snapshots
+            .lock()
+            .map_err(|_| Error::Unavailable("snapshot cursor poisoned".into()))?
+            .clone();
+        let snapshots = session.snapshot_gc_page(after.as_deref()).await?;
+        let next_snapshot = snapshots.last().map(|s| s.id.clone());
+        let examined = snapshots.len();
+        let mut candidates = Vec::new();
+        for snapshot in snapshots {
+            match session
+                .artifact_reference_status(&snapshot.artifact, Some(&snapshot.id))
+                .await
+            {
+                Ok(status) if status.referenced => continue,
+                Err(Error::Conflict) => continue,
+                Err(failure) => {
+                    error.get_or_insert(failure);
+                    continue;
+                }
+                _ => {}
+            }
+            if snapshot.artifact.storage != "local" {
+                candidates.push(((*snapshot).clone(), String::new(), String::new(), false));
+                continue;
+            }
+            let snapshot = (*snapshot).clone();
             let state = self.0.state.lock().await;
             state.healthy()?;
-            let nodes: BTreeMap<_, _> = state
-                .nodes
-                .iter()
-                .filter_map(|(id, node)| {
-                    let live = state.live.get(id)?;
-                    let ready = node
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.routable && s.id == live.session)
-                        && live.inspected
-                        && !live.report.reconciling
-                        && live.last_seen.elapsed() < self.0.heartbeat_timeout;
-                    ready.then(|| (id.clone(), (node.address.clone(), live.session.clone())))
-                })
-                .collect();
-            (
-                state.session.clone(),
-                state.lifecycle.environments.snapshot(),
-                nodes,
-            )
-        };
-        let candidates = {
-            let snapshots = session.retained_snapshots().await?;
-            for snapshot in &snapshots {
-                for reference in &snapshot.references {
-                    if let adx_core::snapshots::Reference::Restore { environment_id } = reference {
-                        if let Some(environment) = environments.get(environment_id) {
-                            if environment.spec.snapshot_id.as_deref() == Some(snapshot.id.as_str())
-                                && environment.result.as_ref().is_some_and(|record| {
-                                    !record.execution_artifacts.contains(&snapshot.artifact)
-                                        && record
-                                            .snapshot_source
-                                            .as_ref()
-                                            .is_none_or(|p| p.artifact != snapshot.artifact)
-                                        && (record
-                                            .checkpoint
-                                            .as_ref()
-                                            .is_some_and(|cp| cp.artifact != snapshot.artifact)
-                                            || record.state == EnvironmentState::Deleted)
-                                })
-                            {
-                                session
-                                    .release_consumed_snapshot(&snapshot.id, environment)
-                                    .await?;
-                            }
-                        }
-                    }
-                }
+            let Some(node) = state.nodes.get(&snapshot.source_node_id) else {
+                continue;
+            };
+            let Some(live) = state.live.get(&snapshot.source_node_id) else {
+                continue;
+            };
+            if node
+                .session
+                .as_ref()
+                .is_some_and(|s| s.routable && s.id == live.session)
+                && live.inspected
+                && !live.expired
+                && !live.report.reconciling
+                && live.last_seen.elapsed() < self.0.heartbeat_timeout
+            {
+                candidates.push((snapshot, node.address.clone(), live.session.clone(), false));
             }
-            let snapshots = session.retained_snapshots().await?;
-            let holds = session.execution_holds().await?;
-            let mut candidates = Vec::new();
-            for snapshot in &snapshots {
-                if !snapshot.collectable() {
-                    continue;
-                }
-                // Refuse corrupted/aliased ownership instead of deleting another
-                // snapshot or Environment recovery point's bytes.
-                let same = |a: &adx_core::CheckpointArtifact| {
-                    a.storage == snapshot.artifact.storage
-                        && (a.scope.is_empty()
-                            || snapshot.artifact.scope.is_empty()
-                            || a.scope == snapshot.artifact.scope)
-                        && a.location == snapshot.artifact.location
-                };
-                if snapshots
-                    .iter()
-                    .any(|s| s.id != snapshot.id && same(&s.artifact))
-                    || environments.values().any(|i| {
-                        i.result.as_ref().is_some_and(|r| {
-                            r.checkpoint
-                                .iter()
-                                .chain(r.snapshot_source.iter())
-                                .any(|p| same(&p.artifact))
-                                || r.execution_artifacts.iter().any(same)
-                        })
-                    })
-                    || holds.iter().any(|h| h.artifacts.iter().any(same))
-                {
-                    continue;
-                }
-                if snapshot.artifact.storage != "local" {
-                    candidates.push((snapshot.clone(), String::new(), String::new(), false));
-                    continue;
-                }
-                if let Some((address, session_id)) = nodes.get(&snapshot.source_node_id) {
-                    candidates.push((snapshot.clone(), address.clone(), session_id.clone(), false));
-                    continue;
-                }
-                // Local artifacts are owned by their source node.  A shared
-                // backend is reclaimed directly above; never reinterpret a
-                // node cache release as physical deletion by delegating it to
-                // another node after the source has stopped.
-            }
-            candidates
-        };
+        }
+        let selected = candidates.len();
         let mut completed = 0;
-        let mut error = None;
         for (snapshot, address, node_session_id, delegated) in candidates {
             let result = async {
                 // Recheck persistent authority before issuing each destructive RPC.
@@ -117,7 +158,7 @@ impl CoordinatorRpc {
                 // Local node RPCs are destructive too. Keep exclusion through
                 // their ACK and final catalog update, just like shared GC.
                 let _deletion = session
-                    .claim_artifact_deletion(&snapshot.artifact, Some(&snapshot.id))
+                    .claim_maintenance_artifact_deletion(&snapshot.artifact, Some(&snapshot.id))
                     .await?;
                 if snapshot.artifact.storage != "local" {
                     let reclaimers = self
@@ -169,9 +210,24 @@ impl CoordinatorRpc {
             .await;
             match result {
                 Ok(()) => completed += 1,
-                Err(e) => error = Some(e),
+                Err(failure) => {
+                    error.get_or_insert(failure);
+                }
             }
         }
+        *self
+            .0
+            .maintenance_cursors
+            .snapshots
+            .lock()
+            .map_err(|_| Error::Unavailable("snapshot cursor poisoned".into()))? = next_snapshot;
+        adx_observability::debug!(
+            task = "snapshot_gc",
+            examined,
+            selected,
+            completed,
+            "maintenance round completed"
+        );
         if let Some(error) = error {
             return Err(error);
         }

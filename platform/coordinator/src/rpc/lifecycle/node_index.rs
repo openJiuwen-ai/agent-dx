@@ -27,6 +27,7 @@ struct Directory {
     #[cfg(test)]
     owner_scans: std::sync::atomic::AtomicUsize,
     observations: observation_index::Observations,
+    pending: [Catalog<StoredEnvironment>; 5],
 }
 
 /// A publication change token, not an Environment business version. Ownership
@@ -82,6 +83,12 @@ impl Directory {
             // the node change token stable for duplicate commits.
             if let (Some(old), Some(new)) = (old, new) {
                 if !Arc::ptr_eq(old, new) {
+                    for kind in maintenance::Cursor::ALL {
+                        if kind.pending(new) {
+                            let catalog = &self.pending[kind.index()];
+                            write(catalog.shard(id)).insert(id.to_owned(), Arc::clone(new));
+                        }
+                    }
                     let node = &new.assignment.node_id;
                     if let Some(members) = write(&self.nodes[self.node_shard(node)])
                         .members
@@ -92,6 +99,15 @@ impl Directory {
                 }
             }
             return;
+        }
+        for kind in maintenance::Cursor::ALL {
+            let catalog = &self.pending[kind.index()];
+            let mut shard = write(catalog.shard(id));
+            if let Some(new) = new.filter(|record| kind.pending(record)) {
+                shard.insert(id.to_owned(), Arc::clone(new));
+            } else {
+                shard.remove(id);
+            }
         }
         self.observations.publish(
             (self.records.hash.hash_one(id) % SHARDS as u64) as usize,
@@ -122,9 +138,9 @@ impl Directory {
                     members.records.remove(id);
                 }
             }
-            if members.records.is_empty() {
-                nodes.members.remove(node);
-            }
+            // Keep the last revision even when the final member leaves. The
+            // live node rejects a lower version in the same recovery generation.
+            // Rebuilding the directory drops empty entries with the old generation.
         };
         match (old_shard, new_shard) {
             (Some(a), Some(b)) if a != b => {
@@ -246,12 +262,32 @@ impl EnvironmentCatalog {
         self.snapshot().into_values()
     }
 
+    #[cfg(test)]
     pub(in super::super) fn scan(
         &self,
         cursor: &mut ScanCursor,
         limit: usize,
     ) -> ScanPage<StoredEnvironment> {
         read(&self.directory).records.scan(cursor, limit)
+    }
+
+    pub(in super::super) fn has_recovery_candidates(&self) -> bool {
+        let directory = read(&self.directory);
+        [
+            maintenance::Cursor::RecoveryAdmission,
+            maintenance::Cursor::RecoveryExecution,
+        ]
+        .iter()
+        .any(|kind| !directory.pending[kind.index()].is_empty())
+    }
+
+    pub(in super::super) fn maintenance_scan(
+        &self,
+        kind: maintenance::Cursor,
+        cursor: &mut ScanCursor,
+        limit: usize,
+    ) -> ScanPage<StoredEnvironment> {
+        read(&self.directory).pending[kind.index()].scan(cursor, limit)
     }
 
     /// Build before taking the publication lock; readers see one complete
@@ -451,6 +487,21 @@ mod tests {
                 .revalidated_node_version("a", &captured.version, &captured.records)
                 .is_none());
         }
+    }
+
+    #[test]
+    fn removing_the_last_member_advances_the_live_inspection_version() {
+        let catalog = EnvironmentCatalog::default();
+        catalog.insert("one".into(), environment("one", "a"));
+        let previous = catalog.node_records("a").version;
+        catalog.remove("one");
+        let empty = catalog.node_records("a");
+        assert!(empty.records.is_empty());
+        assert!(empty.version.revision() > previous.revision());
+        assert!(!catalog.node_has_records("a"));
+        assert!(catalog.node_is_current("a", &empty.version));
+        catalog.insert("two".into(), environment("two", "a"));
+        assert!(!catalog.node_is_current("a", &empty.version));
     }
 
     #[test]

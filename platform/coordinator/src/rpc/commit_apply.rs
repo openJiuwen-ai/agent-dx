@@ -1,8 +1,11 @@
 //! Batch the general state-application fallback after durable publication.
 use super::*;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit};
 
 pub(super) const QUEUE_CAPACITY: usize = 512;
+// Preserve the existing bound on owned Snapshot deletion completions without
+// reserving general apply slots while their reference I/O is still unfinished.
+pub(super) const RESTORED_DELETION_CAPACITY: usize = 512;
 const MAX_BATCH: usize = 16;
 
 /// At most one replacement, update and deletion per item in MAX_BATCH.
@@ -26,6 +29,8 @@ pub(super) struct Pending {
 }
 
 impl Inner {
+    // Ordinary results already own their publication guard. Snapshot-backed
+    // deletion releases its references outside State in the owned task below.
     pub(super) async fn apply_commit(
         &self,
         publication: OwnedMutexGuard<()>,
@@ -49,6 +54,40 @@ impl Inner {
         result
             .await
             .map_err(|_| Error::Unavailable("commit application interrupted".into()))?
+    }
+
+    pub(super) async fn apply_restored_deletion(
+        self: &Arc<Self>,
+        admission: OwnedSemaphorePermit,
+        publication: OwnedMutexGuard<()>,
+        accepted: EnvironmentRecord,
+        authoritative: Option<StoredEnvironment>,
+        initial: bool,
+        first_create: bool,
+    ) -> Result<EnvironmentRecord> {
+        let owner = Arc::clone(self);
+        tokio::spawn(Box::pin(async move {
+            let _admission = admission;
+            let mut completion = maintenance::RetirementPublication::new(owner.session.clone());
+            let snapshot_id = accepted.spec.snapshot_id.as_ref().ok_or(Error::Conflict)?;
+            Box::pin(owner.session.release_snapshot(
+                snapshot_id,
+                adx_core::snapshots::Reference::Restore {
+                    environment_id: accepted.spec.id.clone(),
+                },
+            ))
+            .await?;
+            // Only ready results enter the general queue. Admission and the
+            // publication guard remain owned through local application even if
+            // the caller stops waiting for this completion.
+            let accepted = owner
+                .apply_commit(publication, accepted, authoritative, initial, first_create)
+                .await?;
+            completion.complete();
+            Ok(accepted)
+        }))
+        .await
+        .map_err(|_| Error::Unavailable("deletion completion task interrupted".into()))?
     }
 }
 
@@ -208,17 +247,6 @@ async fn apply(
         }
     }
     if accepted.state == EnvironmentState::Deleted {
-        if let Some(snapshot_id) = &accepted.spec.snapshot_id {
-            state
-                .session
-                .release_snapshot(
-                    snapshot_id,
-                    adx_core::snapshots::Reference::Restore {
-                        environment_id: accepted.spec.id.clone(),
-                    },
-                )
-                .await?;
-        }
         if !state.needs_recovery {
             if let Err(error) = state.scheduler.forget_deleted(&accepted.spec.id) {
                 state.set_recovery(true);

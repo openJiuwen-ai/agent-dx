@@ -45,6 +45,23 @@ impl Session {
         self.cleanup_records(self.checkpoint_cleanup_key()).await
     }
 
+    pub(crate) async fn checkpoint_cleanup_current(
+        &self,
+        task: &CheckpointCleanup,
+    ) -> Result<bool> {
+        let [header] = self.store.fields([HEADER.into()]).await?;
+        self.header(&header)?;
+        let mut command = redis::cmd("HGET");
+        command.arg(self.checkpoint_cleanup_key()).arg(task.id());
+        let raw: Option<String> = self.store.query(command).await?;
+        Ok(raw
+            .as_deref()
+            .map(decode::<CheckpointCleanup>)
+            .transpose()?
+            .as_ref()
+            == Some(task))
+    }
+
     pub(super) async fn prepare_checkpoint_cleanup(
         &self,
         old: &StoredEnvironment,
@@ -75,7 +92,20 @@ impl Session {
         // Shared artifacts already registered by normal lifecycle publication are
         // reclaimed by the existing registry/GC, including refs and execution holds.
         if artifacts.iter().any(|artifact| artifact.storage != "local") {
-            let registered = self.shared_artifacts().await?;
+            let shared: Vec<_> = artifacts.iter().filter(|a| a.storage != "local").collect();
+            let mut command = redis::cmd("HMGET");
+            command.arg(format!("{}:artifacts", self.store.key));
+            // aliases requires identical storage/location; scope can only
+            // narrow that match, so every alias has this same registry key.
+            for artifact in &shared {
+                command.arg(artifacts::artifact_key(artifact));
+            }
+            let raw: Vec<Option<String>> = self.store.query(command).await?;
+            let registered = raw
+                .into_iter()
+                .flatten()
+                .map(|raw| decode::<CheckpointArtifact>(&raw))
+                .collect::<Result<Vec<_>>>()?;
             artifacts.retain(|artifact| {
                 artifact.storage == "local"
                     || !registered
@@ -111,6 +141,13 @@ impl Session {
         task: &CheckpointCleanup,
         retiring: Option<&str>,
     ) -> Result<bool> {
+        if self.inspection_ready().await {
+            return self
+                .checkpoint_cleanup_indexed_unreferenced(task, retiring)
+                .await;
+        }
+        // Storage-only callers that never initialized inspection retain durable
+        // reads. Maintenance requires a complete inventory before entering here.
         let (snapshot, _) = self.publication_snapshot()?;
         for environment in snapshot.environments.values() {
             if retiring == Some(environment.spec.id.as_str()) {
@@ -142,6 +179,25 @@ impl Session {
             .any(|s| task.artifacts.iter().any(|a| a.aliases(&s.artifact))))
     }
 
+    pub(crate) async fn checkpoint_cleanup_indexed_unreferenced(
+        &self,
+        task: &CheckpointCleanup,
+        retiring: Option<&str>,
+    ) -> Result<bool> {
+        self.inspection
+            .read(|inventory| {
+                for artifact in &task.artifacts {
+                    if self.cleanup_reference_count(artifact, retiring)? > 0
+                        || inventory.references.count(artifact) > 0
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })
+            .await
+    }
+
     /// Compare the full immutable task, not just the reusable Environment name.
     pub async fn finish_checkpoint_cleanup(&self, task: &CheckpointCleanup) -> Result<()> {
         task.validate()?;
@@ -151,16 +207,16 @@ impl Session {
             header.advance()?;
             let mut command = redis::cmd("EVAL");
             command
-                .arg(
+                .arg(maintenance::script(
                     r#"
                 if redis.call('HGET', KEYS[1], 'header') ~= ARGV[1] then return 0 end
                 local old = redis.call('HGET', KEYS[2], ARGV[3])
                 if not old then return 1 end
                 if old ~= ARGV[4] then return 2 end
-                redis.call('HDEL', KEYS[2], ARGV[3])
+                maintenance_remove(KEYS[2], ARGV[3])
                 redis.call('HSET', KEYS[1], 'header', ARGV[2]); return 1
             "#,
-                )
+                ))
                 .arg(2)
                 .arg(&self.store.key)
                 .arg(self.checkpoint_cleanup_key())
