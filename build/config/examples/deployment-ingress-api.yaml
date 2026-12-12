@@ -25,7 +25,6 @@ services:
       agent_address: ''
       loopback_http: true
       workspace_affinity:
-        enabled: true
         root: /home/agentos/users
         endpoints:
           - http://127.0.0.1:18889

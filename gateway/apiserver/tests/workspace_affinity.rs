@@ -1,8 +1,11 @@
 use adx_apiserver::{
+    clients::Clients,
     config::{WorkspaceAffinity, WorkspaceAffinityErrorPolicy},
+    environment_service::EnvironmentService,
     workspace_affinity::{derive_owner, prefer_node, WorkspaceAffinityResolver},
 };
 use adx_protocol::control as pb;
+use serde_json::{json, Value};
 use std::io::{Read, Write};
 use tonic::Code;
 
@@ -401,6 +404,157 @@ fn unreachable() -> String {
     let address = listener.local_addr().unwrap();
     drop(listener);
     format!("http://{address}")
+}
+
+fn create_service(affinity: Option<Value>) -> std::sync::Arc<EnvironmentService> {
+    adx_transport::install_crypto_provider();
+    let mut settings = json!({
+        "listen": "127.0.0.1:0",
+        "coordinator_address": "http://127.0.0.1:1",
+        "internal_security": "network",
+        "ingress_mode": "standalone",
+        "rpc_timeout_seconds": 1,
+        "cache_entries": 16,
+        "auth_cache_ttl_seconds": 1,
+        "allowed_host_paths": [ROOT]
+    });
+    if let Some(affinity) = affinity {
+        settings["workspace_affinity"] = affinity;
+    }
+    let config = serde_json::from_value(settings).unwrap();
+    EnvironmentService::new(Clients::new(config).unwrap())
+}
+
+fn caller() -> pb::CallerContext {
+    pb::CallerContext {
+        tenant_id: "tenant".into(),
+        administrator: false,
+    }
+}
+
+fn create_request(source: &str) -> Value {
+    json!({
+        "image": "app:v1",
+        "mounts": [{"type": "bind", "host_path": source, "target": "/work"}],
+        "scheduleAffinities": [
+            {"kind": 0, "affinity": 0, "weight": 10,
+             "labelOps": [{"type": 0, "labelKey": "NODE_ID", "labelValues": ["node-a"]}]},
+            {"kind": 0, "affinity": 2,
+             "labelOps": [{"type": 0, "labelKey": "NODE_ID", "labelValues": ["node-a", "node-b"]}]},
+            {"kind": 0, "affinity": 3,
+             "labelOps": [{"type": 0, "labelKey": "NODE_ID", "labelValues": ["node-c"]}]}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn disabled_or_absent_affinity_skips_lookup_and_preserves_caller_policy() {
+    let directory = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    directory.set_nonblocking(true).unwrap();
+    let disabled = json!({
+        "enabled": false, "root": ROOT, "on_error": "fail_closed", "timeout_seconds": 1,
+        "endpoints": [format!("http://{}", directory.local_addr().unwrap())]
+    });
+    let input = create_request("/home/agentos/users/alice");
+    let expected = create_service(None)
+        .prepare_create_with_request(input.clone(), &caller(), "request")
+        .unwrap()
+        .scheduling
+        .unwrap();
+    assert_eq!(expected.placement_groups.len(), 3);
+    assert_eq!(expected.placement_groups[0].terms[0].weight, 10);
+    for affinity in [None, Some(disabled)] {
+        let spec = create_service(affinity)
+            .prepare_create_with_workspace_affinity(input.clone(), &caller(), "request")
+            .await
+            .unwrap();
+        assert_eq!(spec.scheduling.as_ref(), Some(&expected));
+    }
+    assert_eq!(
+        directory.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn disabled_affinity_still_enforces_both_host_path_policies() {
+    let service = create_service(Some(json!({"enabled": false, "root": ROOT})));
+    service
+        .host_path_policy()
+        .apply(pb::HostPathPolicyFrame {
+            epoch: 1,
+            revision: 1,
+            entries: vec![pb::DeniedHostPath {
+                path: "/home/agentos/users/alice".into(),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+    for path in ["/outside", "/home/agentos/users/alice/project"] {
+        let error = service
+            .prepare_create_with_workspace_affinity(create_request(path), &caller(), "request")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::PermissionDenied, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn enabled_and_default_affinity_append_only_the_owner_preference() {
+    for enabled in [None, Some(true)] {
+        let endpoint = serve(response(
+            "200 OK",
+            r#"{"node_id":"node-b","state":"ready"}"#,
+        ));
+        let mut affinity = json!({"root": ROOT, "endpoints": [endpoint]});
+        if let Some(enabled) = enabled {
+            affinity["enabled"] = json!(enabled);
+        }
+        let service = create_service(Some(affinity));
+        let input = create_request("/home/agentos/users/alice");
+        let expected = service
+            .prepare_create_with_request(input.clone(), &caller(), "request")
+            .unwrap()
+            .scheduling
+            .unwrap();
+        let spec = service
+            .prepare_create_with_workspace_affinity(input, &caller(), "request")
+            .await
+            .unwrap();
+        let mut actual = spec.scheduling.unwrap();
+        let owner = actual.preferred_node.pop().unwrap();
+        assert_eq!(owner.weight, 1);
+        let selector = owner.selector.unwrap();
+        assert_eq!(selector.expressions.len(), 1);
+        let rule = &selector.expressions[0];
+        assert_eq!(rule.key, "NODE_ID");
+        assert_eq!(rule.op, pb::SelectorOp::In as i32);
+        assert_eq!(rule.values, ["node-b"]);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
+async fn enabled_affinity_honors_lookup_error_policy_during_create() {
+    for policy in ["fail_open", "fail_closed"] {
+        let endpoint = serve(response("503 Service Unavailable", "{}"));
+        let service = create_service(Some(json!({
+            "enabled": true, "root": ROOT, "endpoints": [endpoint], "on_error": policy
+        })));
+        let input = create_request("/home/agentos/users/alice");
+        let result = service
+            .prepare_create_with_workspace_affinity(input.clone(), &caller(), "request")
+            .await;
+        if policy == "fail_closed" {
+            assert_eq!(result.unwrap_err().code(), Code::Unavailable);
+        } else {
+            let expected = service.prepare_create(input, &caller()).unwrap();
+            assert_eq!(result.unwrap().scheduling, expected.scheduling);
+            assert!(service
+                .metrics()
+                .contains("adx_environment_create_workspace_affinity_fallbacks_total 1\n"));
+        }
+    }
 }
 
 fn node_group(op: pb::SelectorOp, values: &[&str]) -> pb::PlacementGroup {

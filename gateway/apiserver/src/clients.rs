@@ -105,6 +105,10 @@ impl Clients {
             }
             resolver
         });
+        adx_observability::info!(
+            enabled = workspace.is_some(),
+            "Workspace owner affinity configured"
+        );
         let clients = Arc::new(Self {
             config,
             workspace,

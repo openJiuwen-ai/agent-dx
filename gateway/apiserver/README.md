@@ -4,11 +4,21 @@ Rust public management HTTP service, binary `adx-apiserver`, in the root Cargo w
 
 With the `ingress-api` profile, set
 `service_overrides.apiserver.config.workspace_affinity.enabled` to `false` to
-skip Workspace owner lookup for new Environments. Caller-supplied scheduling
-preferences are preserved. The profile supplies `root` and the other defaults.
-In a full configuration, omit `workspace_affinity` to disable lookup. If the
-block is present, `enabled` defaults to `true` and the API Server validates the
-block, including the required `root`, even when `enabled` is `false`.
+skip Workspace owner lookup. Caller-supplied scheduling constraints and mount
+permissions still apply. Restart each `adx-apiserver` replica after changing the
+configuration. Only subsequent creates are affected; existing Environments are
+not rescheduled. Replicas may apply different policies during a rolling restart.
+
+Omitting `workspace_affinity` from a full configuration disables lookup. When
+present, the block defaults to enabled and must pass validation even if disabled:
+`root` must be an absolute directory other than `/`, `timeout_seconds` must be
+positive, and endpoints must be HTTP(S) URLs without credentials. The profile
+supplies these defaults without writing `enabled`.
+
+Older API Servers reject `enabled` even when it is `true`. Upgrade all replicas
+before setting it. Before rolling back, remove the key from the deployment or
+profile override and regenerate the service configuration. Keeping the block
+restores owner lookup on the older version.
 
 Requests are converted directly to the generated Environment RPC types. There is no Go adapter, function payload, generic Signal dispatch or legacy protobuf dependency. Public Environment paths and base64 JSON response envelopes remain compatible with the Environment SDK. Existing `functionProxyId` in a resume response is a public compatibility field containing the node ID.
 
