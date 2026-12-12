@@ -77,7 +77,7 @@ async fn idle_transport() -> (
     let task = tokio::spawn(async move {
         let _ = connection.await;
     });
-    (sender, DriverWatch::new(task), peer)
+    (sender, DriverWatch::new(task, None), peer)
 }
 
 #[tokio::test]

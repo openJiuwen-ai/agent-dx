@@ -122,9 +122,7 @@ impl Directory {
                     members.records.remove(id);
                 }
             }
-            if members.records.is_empty() {
-                nodes.members.remove(node);
-            }
+            // Keep empty-node versions so live reconciliation cannot regress to zero.
         };
         match (old_shard, new_shard) {
             (Some(a), Some(b)) if a != b => {

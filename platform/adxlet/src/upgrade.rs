@@ -24,6 +24,7 @@ struct StoredControl {
 
 pub struct UpgradeGate {
     session: String,
+    observed_pod_uid: String,
     path: Option<PathBuf>,
     state: Mutex<StoredControl>,
     activity: Arc<Activity>,
@@ -54,8 +55,13 @@ impl Drop for ExecutionLease {
 
 impl UpgradeGate {
     pub(crate) fn unmanaged() -> Self {
+        Self::unmanaged_with_pod_uid(std::env::var("ADX_POD_UID").ok().as_deref())
+    }
+
+    fn unmanaged_with_pod_uid(pod_uid: Option<&str>) -> Self {
         Self {
             session: String::new(),
+            observed_pod_uid: pod_uid.unwrap_or_default().trim().into(),
             path: None,
             state: Mutex::new(StoredControl::default()),
             activity: Arc::default(),
@@ -65,6 +71,10 @@ impl UpgradeGate {
 
     /// Load durable authority. A process replacement always revokes active grants.
     pub fn open(path: PathBuf, session: String) -> Result<Self> {
+        Self::open_with_pod_uid(path, session, std::env::var("ADX_POD_UID").ok().as_deref())
+    }
+
+    fn open_with_pod_uid(path: PathBuf, session: String, pod_uid: Option<&str>) -> Result<Self> {
         if session.trim().is_empty() {
             return Err(Error::Invalid("upgrade node session required".into()));
         }
@@ -86,6 +96,7 @@ impl UpgradeGate {
         }
         let gate = Self {
             session,
+            observed_pod_uid: pod_uid.unwrap_or_default().trim().into(),
             path: Some(path),
             state: Mutex::new(state),
             activity: Arc::default(),
@@ -347,7 +358,7 @@ impl UpgradeGate {
         Ok(())
     }
 
-    async fn wait(&self) -> Result<()> {
+    pub(crate) async fn wait(&self) -> Result<()> {
         loop {
             let notified = self.activity.idle.notified();
             tokio::pin!(notified);
@@ -367,6 +378,17 @@ impl UpgradeGate {
 
     pub(crate) fn session(&self) -> &str {
         &self.session
+    }
+    pub(crate) fn admin_observation(&self) -> Result<(String, String, bool)> {
+        let state = self.lock()?;
+        Ok((
+            self.observed_pod_uid.clone(),
+            state
+                .control
+                .as_ref()
+                .map_or_else(|| "unmanaged".into(), |control| control.phase.clone()),
+            state.bootstrap_isolated,
+        ))
     }
 }
 
@@ -430,6 +452,13 @@ impl crate::Adxlet {
         &self,
         control: adx_protocol::control::NodeUpgradeControl,
     ) -> Result<()> {
+        if self.is_stopping() {
+            return Ok(());
+        }
+        let _action = self.preserve_actions.read().await;
+        if self.is_stopping() {
+            return Ok(());
+        }
         if control.phase != "isolated" || !control.grants.is_empty() {
             return Err(Error::Invalid(
                 "registration may only close upgrade admission".into(),
@@ -453,7 +482,13 @@ impl crate::Adxlet {
         &self,
         control: NodeControl,
     ) -> Result<adx_protocol::control::NodeUpgradeInspection> {
-        self.services.upgrade.apply(control).await?;
+        {
+            let _action = self.preserve_actions.read().await;
+            if self.is_stopping() {
+                return Err(Error::Unavailable("node is exiting".into()));
+            }
+            self.services.upgrade.apply(control).await?;
+        }
         self.inspect_upgrade().await
     }
 
@@ -508,6 +543,10 @@ impl crate::Adxlet {
         &self,
         environment: Option<&str>,
     ) -> Result<adx_protocol::control::NodeUpgradeInspection> {
+        let _action = self.preserve_actions.read().await;
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
         let _transition = self.services.upgrade.transitions.lock().await;
         let control = self.services.upgrade.control()?;
         let admission_closed = control
@@ -590,6 +629,7 @@ impl crate::Adxlet {
             .runtime_rootfs_identity()
             .unwrap_or_default();
         Ok(adx_protocol::control::NodeUpgradeInspection {
+            observed_pod_uid: self.services.upgrade.observed_pod_uid.clone(),
             protocol_version: 3,
             guarded_resume: true,
             runtime_rootfs_sha256: rootfs.sha256,
@@ -635,3 +675,86 @@ fn scoped_count<K: Ord, V>(
 #[cfg(test)]
 #[path = "upgrade_heartbeat_tests.rs"]
 mod heartbeat_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_constructors_read_current_process_pod_uid() {
+        const CHILD: &str = "ADX_UPGRADE_POD_UID_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let expected = std::env::var("ADX_POD_UID").unwrap_or_default();
+            let directory = tempfile::tempdir().unwrap();
+            assert_eq!(UpgradeGate::unmanaged().observed_pod_uid, expected.trim());
+            let gate =
+                UpgradeGate::open(directory.path().join("control.json"), "session".into()).unwrap();
+            assert_eq!(gate.observed_pod_uid, expected.trim());
+            return;
+        }
+        for value in [Some(" pod-process\n"), Some(" \t"), None] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "upgrade::tests::upgrade_constructors_read_current_process_pod_uid",
+                ])
+                .env(CHILD, "1");
+            match value {
+                Some(value) => {
+                    command.env("ADX_POD_UID", value);
+                }
+                None => {
+                    command.env_remove("ADX_POD_UID");
+                }
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn reopened_observed_pod_uid_comes_from_current_process_not_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("upgrade.json");
+        let first = UpgradeGate::open_with_pod_uid(path.clone(), "first".into(), Some(" pod-old "))
+            .unwrap();
+        assert_eq!(first.observed_pod_uid, "pod-old");
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(persisted.get("observed_pod_uid").is_none());
+        assert!(!String::from_utf8(fs::read(&path).unwrap())
+            .unwrap()
+            .contains("pod-old"));
+
+        let replacement =
+            UpgradeGate::open_with_pod_uid(path.clone(), "second".into(), Some("\tpod-new\n"))
+                .unwrap();
+        assert_eq!(replacement.observed_pod_uid, "pod-new");
+        assert_eq!(first.observed_pod_uid, "pod-old");
+        let missing = UpgradeGate::open_with_pod_uid(path, "third".into(), None).unwrap();
+        assert!(missing.observed_pod_uid.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inspection_reports_observed_pod_uid_without_task_authority() {
+        let hooks = Arc::new(crate::admin::tests::Hooks::default());
+        let mut node = crate::admin::tests::manager(hooks.clone(), hooks);
+        for input in [Some(" pod-current "), None] {
+            Arc::get_mut(&mut node.services).unwrap().upgrade =
+                Arc::new(UpgradeGate::unmanaged_with_pod_uid(input));
+            let inspection = node.inspect_upgrade().await.unwrap();
+            assert_eq!(
+                inspection.observed_pod_uid,
+                input.unwrap_or_default().trim()
+            );
+            assert!(inspection.task_id.is_empty());
+            assert!(inspection.unknown);
+        }
+    }
+}

@@ -136,6 +136,24 @@ impl Session {
     }
     /// The node has reconciled and stopped every execution outside its current assignments.
     pub async fn release_execution_holds(&self, node: &str, session: &str) -> Result<()> {
+        self.remove_execution_holds(node, session, false).await
+    }
+
+    /// Registration has passed the current primary's inspection gate.
+    pub(crate) async fn release_inspected_execution_holds(
+        &self,
+        node: &str,
+        session: &str,
+    ) -> Result<()> {
+        self.remove_execution_holds(node, session, true).await
+    }
+
+    async fn remove_execution_holds(
+        &self,
+        node: &str,
+        session: &str,
+        inspected: bool,
+    ) -> Result<()> {
         if self
             .inspection
             .read(|inventory| {
@@ -158,7 +176,7 @@ impl Session {
         if stored
             .session
             .as_ref()
-            .is_none_or(|s| s.id != session || !s.routable)
+            .is_none_or(|s| s.id != session || (!s.routable && !inspected))
         {
             return Err(Error::Conflict);
         }

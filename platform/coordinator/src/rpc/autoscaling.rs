@@ -24,6 +24,7 @@ fn node_admission(
     let matching_live = live.filter(|(live, _)| live.matches_registration(node));
     let accepting_allocations = node.node.available
         && !node.scheduling_paused
+        && node.process_maintenance.is_none()
         && routable
         && matching_live.is_some_and(|(live, _)| live.reports_accepting());
     let mut blockers = Vec::new();
@@ -35,6 +36,9 @@ fn node_admission(
             }
         } else if node.scheduling_paused {
             blockers.push(Blocker::AdministrativePause);
+        }
+        if node.process_maintenance.is_some() {
+            blockers.push(Blocker::Upgrading);
         }
         if !routable {
             blockers.push(Blocker::SessionUnroutable);
@@ -477,6 +481,7 @@ mod tests {
 
     fn node() -> StoredNode {
         StoredNode {
+            process_maintenance: None,
             retirement: None,
             last_incident_id: None,
             node: Node {

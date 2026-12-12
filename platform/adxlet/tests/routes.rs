@@ -262,6 +262,13 @@ impl RelayService for Handler {
     {
         self.0.replace_bindings(r).await
     }
+    async fn takeover_bindings(
+        &self,
+        r: Request<data_plane_gateway::node::route_control::proto::TakeoverBindingsRequest>,
+    ) -> Result<Response<data_plane_gateway::node::route_control::proto::BindingState>, Status>
+    {
+        self.0.takeover_bindings(r).await
+    }
 
     async fn update_binding(
         &self,
@@ -377,6 +384,13 @@ impl RelayService for ConcurrentUpdates {
         self.service.replace_bindings(request).await
     }
 
+    async fn takeover_bindings(
+        &self,
+        request: Request<pb::TakeoverBindingsRequest>,
+    ) -> Result<Response<pb::BindingState>, Status> {
+        self.service.takeover_bindings(request).await
+    }
+
     async fn update_binding(
         &self,
         request: Request<UpdateBindingRequest>,
@@ -463,6 +477,13 @@ impl RelayService for Delayed {
     {
         self.service.replace_bindings(r).await
     }
+    async fn takeover_bindings(
+        &self,
+        r: Request<data_plane_gateway::node::route_control::proto::TakeoverBindingsRequest>,
+    ) -> Result<Response<data_plane_gateway::node::route_control::proto::BindingState>, Status>
+    {
+        self.service.takeover_bindings(r).await
+    }
 
     async fn update_binding(
         &self,
@@ -535,18 +556,23 @@ async fn startup_snapshot_gates_traffic_and_proxy_restart_replays_local_catalog(
     assert!(!proxy.ready());
     let (mut server, _previous) = start(Handler(handler.clone())).await;
     assert!(proxy.ready());
+    let before = handler.inspect().await;
     let adapter = UdsRoutes::new(
         server.directory.path().join("route.sock"),
         Duration::from_secs(2),
     )
     .unwrap();
+    // Online takeover of an already-ready Relay keeps traffic open instead of clearing bindings.
     adapter.begin_reconcile().await.unwrap();
-    assert!(!proxy.ready());
+    assert!(proxy.ready());
     adapter.activate(&record()).await.unwrap();
-    assert!(!proxy.ready());
+    assert!(proxy.ready());
     adapter.finish_reconcile().await.unwrap();
+    adapter.complete_reconcile().await.unwrap();
     assert!(proxy.ready());
     let old = handler.inspect().await;
+    assert_eq!(old.sync_epoch, before.sync_epoch + 1);
+    assert_ne!(old.controller_session_id, before.controller_session_id);
     let mut delayed = active(42, 100);
     delayed.proxy_session_id = old.proxy_session_id;
     delayed.sync_epoch = old.sync_epoch;
@@ -634,6 +660,27 @@ async fn idle_admission_barrier_requires_current_idle_activity_and_can_reopen() 
     assert!(routes.quiesce(&record(), &session, revision).await.unwrap());
     routes.reopen(&record()).await.unwrap();
     assert!(routes.quiesce(&record(), &session, revision).await.unwrap());
+}
+
+#[tokio::test]
+async fn suspended_binding_preserves_activity_until_cancelled_streams_finish() {
+    let tracker = Arc::new(data_plane_gateway::node::ActivityTracker::new(
+        "suspend-test",
+    ));
+    let relay = Arc::new(
+        Relay::new(GatewayPolicy::new(vec![]))
+            .with_route_enforcement()
+            .with_activity_tracker(tracker.clone()),
+    );
+    let (_server, routes) = start(Handler(Arc::new(BindingService::new(relay)))).await;
+    routes.activate(&record()).await.unwrap();
+    tracker.activate("i");
+    routes.suspend(&record()).await.unwrap();
+    assert_eq!(routes.activity(&record()).await.unwrap().2, 1);
+    tracker.deactivate("i");
+    assert_eq!(routes.activity(&record()).await.unwrap().2, 0);
+    routes.activate(&record()).await.unwrap();
+    assert_eq!(routes.activity(&record()).await.unwrap().2, 0);
 }
 
 #[tokio::test]

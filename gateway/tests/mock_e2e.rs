@@ -312,12 +312,15 @@ async fn assert_node_drain(
 
     let (_new_cancel, new_cancelled) = watch::channel(false);
     let result = timeout(
-        Duration::from_secs(2),
+        Duration::from_secs(1),
         connector.connect_stream(&node.to_string(), &make_target("drain-new"), new_cancelled),
     )
     .await
     .expect("new stream admission did not terminate while Node was draining");
-    assert!(result.is_err());
+    let error = result.expect_err("draining Relay admitted a new stream");
+    assert!(error.get_ref().is_some_and(|source| {
+        source.is::<data_plane_gateway::ingress::pool::RelayUnavailable>()
+    }));
 }
 
 async fn assert_node_route_retirement(

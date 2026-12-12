@@ -265,7 +265,7 @@ async fn run(fault: Fault) {
     let failing = tokio::spawn({
         let old = old.clone();
         async move {
-            old.invalidate_node_off_state("lost", false, false, Some("boot"))
+            old.invalidate_node_off_state("lost", false, false, Some("boot"), None)
                 .await
         }
     });
@@ -362,8 +362,8 @@ async fn run(fault: Fault) {
     // Re-reading every completed page must preserve all record versions and
     // every cumulative counter, and leave both ledgers exactly unchanged.
     let (first, second) = tokio::join!(
-        current.invalidate_node_off_state("lost", false, false, Some("boot")),
-        current.invalidate_node_off_state("lost", false, false, Some("boot"))
+        current.invalidate_node_off_state("lost", false, false, Some("boot"), None),
+        current.invalidate_node_off_state("lost", false, false, Some("boot"), None)
     );
     assert!(first.unwrap());
     assert!(second.unwrap());

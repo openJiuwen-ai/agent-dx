@@ -87,6 +87,7 @@ impl Session {
                 .as_ref()
                 .is_none_or(|s| s.id != session_id || s.routable)
                 || node.node.available
+                || node.process_maintenance.is_some()
                 || (!retirement.unregistered
                     && now.saturating_sub(retirement.since_unix_seconds) < retention)
             {
@@ -354,6 +355,7 @@ impl Session {
             upgrade_pause.is_some() || (retired.scheduling_paused && !host_replaced);
         node.available &= !scheduling_paused;
         let record = StoredNode {
+            process_maintenance: None,
             retirement: None,
             last_incident_id: None,
             node,

@@ -460,6 +460,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(UdsRoutes::new(config.proxy_socket.clone(), timeout)?),
         state_sink,
     )
+    .with_admin(
+        session_id.clone(),
+        config.proxy_mode,
+        config.admin_socket.as_deref(),
+    )?
     .with_runtime_control(control.clone())?
     .with_upgrade_control(
         config.proxy_socket.with_file_name("upgrade-control.json"),
@@ -802,6 +807,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown = async {
         tokio::select! {
             _ = preserve.recv() => adxlet::proxy::ShutdownMode::Preserve,
+            _ = manager.wait_for_preserve_exit() => adxlet::proxy::ShutdownMode::Preserve,
             _ = shutdown() => adxlet::proxy::ShutdownMode::Drain,
         }
     };

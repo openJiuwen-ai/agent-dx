@@ -148,6 +148,168 @@ struct ProbeDemand {
     wakes: std::sync::atomic::AtomicUsize,
     relay: String,
 }
+
+fn running_route(relay: String) -> RouteInfo {
+    RouteInfo {
+        private_service_ports: vec![],
+        e2b: None,
+        instance_id: "environment".into(),
+        tenant_id: "tenant".into(),
+        environment_id: "old-runtime".into(),
+        environment_ip: "127.0.0.1".into(),
+        relay_address: relay,
+        environment_status: EnvironmentStatus {
+            code: 3,
+            ..Default::default()
+        },
+        tunnel_security_mode: DataPlaneSecurityMode::Tls,
+        port_forward_security_mode: DataPlaneSecurityMode::Tls,
+        port_forward_routes: vec![],
+    }
+}
+
+#[tokio::test]
+async fn unavailable_relay_returns_503_without_wake_for_every_access_kind() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    drop(listener);
+    let store = Arc::new(RouteStore::new());
+    store.set_ready(true);
+    store.put(running_route(address.clone()));
+    let demand = Arc::new(ProbeDemand {
+        paused: false,
+        wakes: Default::default(),
+        relay: address,
+    });
+    let resolver = Arc::new(
+        IngressRouteResolver::new(store)
+            .stream_only()
+            .with_demand_resolver(demand.clone()),
+    );
+    let ingress = Ingress::new(
+        resolver.clone(),
+        DataPlaneL4Connector::new(H2PoolConfig::default()),
+        IngressAuthenticator::disabled(),
+        50090,
+        8765,
+        "127.0.0.1:1",
+        vec![],
+    );
+    for kind in [
+        AccessKind::Direct,
+        AccessKind::Tunnel,
+        AccessKind::PortForwarding,
+        AccessKind::Ssh,
+    ] {
+        let route = resolver
+            .resolve("environment", 8080, kind, "request")
+            .await
+            .unwrap();
+        let error = ingress
+            .open_resolved_stream(route, "tenant")
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, IngressOpenError::Connect(error) if crate::ingress::pool::is_relay_unavailable(error))
+        );
+        assert_eq!(
+            error_response(error).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(demand.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(ingress.active_sessions(), 0);
+    }
+}
+
+struct ResumingDemand {
+    probe: ProbeDemand,
+    store: Arc<RouteStore>,
+}
+
+#[async_trait::async_trait]
+impl crate::ingress::resolver::DemandResolver for ResumingDemand {
+    async fn describe(
+        &self,
+        id: &str,
+        port: u16,
+        kind: AccessKind,
+        request: String,
+    ) -> Result<RouteHandle, ResolveError> {
+        self.probe.describe(id, port, kind, request).await
+    }
+    async fn ensure_running(&self, _: &RouteHandle) -> Result<String, ResolveError> {
+        self.probe.wakes.fetch_add(1, Ordering::SeqCst);
+        self.store.put(running_route(self.probe.relay.clone()));
+        Ok("old-runtime".into())
+    }
+}
+
+#[tokio::test]
+async fn genuinely_paused_environment_still_wakes_and_opens_stream() {
+    let relay = Arc::new(
+        Relay::new(GatewayPolicy::for_local_mock(vec!["127.0.0.0/8"
+            .parse()
+            .unwrap()]))
+        .with_route_enforcement(),
+    );
+    relay
+        .activate_route(
+            "environment".into(),
+            "old-runtime".into(),
+            "127.0.0.1".parse().unwrap(),
+        )
+        .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let relay_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let _ = relay.serve_h2(stream).await;
+    });
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = backend.local_addr().unwrap().port();
+    let store = Arc::new(RouteStore::new());
+    store.set_ready(true);
+    let demand = Arc::new(ResumingDemand {
+        probe: ProbeDemand {
+            paused: true,
+            wakes: Default::default(),
+            relay: address,
+        },
+        store: store.clone(),
+    });
+    let resolver = Arc::new(
+        IngressRouteResolver::new(store)
+            .stream_only()
+            .with_demand_resolver(demand.clone()),
+    );
+    let ingress = Ingress::new(
+        resolver.clone(),
+        DataPlaneL4Connector::new(H2PoolConfig {
+            connections_per_node: 1,
+            max_connections_per_node: 1,
+            ..Default::default()
+        }),
+        IngressAuthenticator::disabled(),
+        50090,
+        8765,
+        "127.0.0.1:1",
+        vec![],
+    );
+    let route = resolver
+        .resolve("environment", port, AccessKind::Direct, "request")
+        .await
+        .unwrap();
+    assert!(route.needs_resume);
+    let mut stream = ingress.open_resolved_stream(route, "tenant").await.unwrap();
+    let (mut peer, _) = backend.accept().await.unwrap();
+    stream.write_all(b"awake").await.unwrap();
+    let mut bytes = [0; 5];
+    peer.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"awake");
+    assert_eq!(demand.probe.wakes.load(Ordering::SeqCst), 1);
+    relay_task.abort();
+}
 #[async_trait::async_trait]
 impl crate::ingress::resolver::DemandResolver for ProbeDemand {
     async fn describe(

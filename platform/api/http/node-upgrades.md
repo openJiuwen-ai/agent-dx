@@ -21,17 +21,24 @@ current workload, obtain strict empty evidence, replace that Pod with UID/RV
 preconditions, verify its registered session and recovery capabilities, then
 restore admission. Runtime and checkpoint compatibility use the same scheduling
 and restore checks as ordinary Resume/Recover.
-Upgrade Pause waits for Relay streams and Execd business requests to become
-naturally idle while existing Environments continue accepting requests. Relay
-then closes admission only if the observed activity version still matches; Execd
-preparation independently rechecks and fences its runtime activity version.
-Reusable HTTP CONNECTs conservatively remain busy until they close. Pool expiry
-can expose idle gaps, but continuous traffic can still prevent migration.
-Idle waiting, runtime preparation and checkpoint share the Pause budget. A
-long-lived stream or an idle-barrier race stops the migration rather than being
-forcibly cut. Before checkpoint starts, failures retain the source execution and reopen
-local admission; unresolved task fencing still requires same-operation continuation
-or the normal abort protocol. They do not authorize Pod deletion.
+Upgrade Pause first waits for Relay streams and Execd business requests to become
+naturally idle, bounded by the default 300-second Pause budget. When the task
+sets `disconnect_streams_after_seconds` (0-3600), the source closes remaining
+existing streams before checkpoint and adds that grace to the Pause budget.
+The passive wait does not hold a checkpoint concurrency slot. Slot admission
+after the wait uses the same deadline; task authorization and runtime activity
+are rechecked before capture. A failed admission restores the running route.
+The migration RPC timeout is 600 seconds plus grace, keeping 300 seconds of
+margin over the Pause budget. The release script budgets 1260 seconds plus grace
+per migration request; the management connection cap is 4860 seconds. Ordinary
+script HTTP timeouts stay 660 seconds. When idle is observed, Relay closes
+admission only if the activity version still matches; Execd preparation independently rechecks and fences its runtime
+activity version. Reusable HTTP CONNECTs conservatively remain busy until they
+close, so without a grace period a long-lived stream stops the migration instead
+of being forcibly cut. This protocol does not promise transparent stream
+continuity. Before checkpoint starts, failures retain the source execution and
+reopen local admission; unresolved task fencing still requires same-operation
+continuation or the normal abort protocol. They do not authorize Pod deletion.
 
 Requests blocked by a planned migration wait without creating competing wake
 intent or holding the Coordinator state mutex. The original request deadline
@@ -40,6 +47,11 @@ only for business requests that have not been forwarded. Already forwarded
 requests are never automatically replayed. Preparing a source conflicts before
 pausing scheduling if an earlier durable resume remains accepted; let that resume
 settle, then retry the same upgrade task.
+Only an explicit external `EnsureRunning` request may create ordinary wake demand.
+Background resume scans and internal retries advance existing intents only. If
+an intent has disappeared, they exit idle without recreating it or counting it
+as a completed Running execution; the per-Environment lock wait shares the
+background attempt's bounded timeout.
 
 These guarantees require the source adxlet/Relay and Ingress to include the idle
 barriers and connection-lifetime changes, as well as the Coordinator wait behavior.
@@ -70,6 +82,13 @@ separate failure cases; this protocol does not promise transparent stream migrat
 Begin takes `task_id`, positive executor `epoch`, `namespace`, `daemonset_uid`,
 `target_image` fixed by SHA-256 digest, and `nodes` containing `node_id`,
 `pod_uid`, `node_session_id`. A task ID cannot be reused for another release.
+`daemonset_uid` is an opaque workload controller UID; it can also carry a
+StatefulSet UID without changing the field name or task storage schema.
+Node inspection always reports `observed_pod_uid` independently of the task's
+nullable `pod_uid` binding. It is the current adxlet process's trimmed
+`ADX_POD_UID` (Downward API `metadata.uid`), or an empty string when absent.
+It is kept only in memory, never reused from durable upgrade control, and does
+not replace the executor's Kubernetes owner, UID or image validation.
 Task queries do not reconcile operations. After an ambiguous result, retry the
 same operation ID to reconcile durable ownership and local progress.
 An Environment with an unsettled migration rejects another operation ID.
@@ -329,6 +348,16 @@ Completion requires source retirement or fenced durable stop evidence and target
 adoption. Periodic comparison remains available if a wake is unavailable.
 Shared checkpoint garbage collection retains its existing reference protection
 and is separate from execution cleanup.
+
+The Pod executor distinguishes container startup from admission readiness. A
+running replacement can remain Kubernetes-unready while registration correctly
+isolates it for the active task. The executor waits for the known original
+session to leave the catalog, then requires the fresh observed Pod UID, session,
+protocol, task/epoch, target image digest and controller revision before binding.
+It obtains the replacement's strict-empty permit and calls `verify-node` to
+restore admission before waiting for Kubernetes Ready. It does not advance the
+batch until Ready and the same verified binding are observed. New-session
+identity or protocol mismatches still stop execution even while unready.
 A `Published Failed` restore or a lost reply does not complete migration. Query
 the persisted receipt, then retry the migrate action with the same operation ID;
 sources are not deleted while any accepted operation remains unresolved.
@@ -441,3 +470,41 @@ Pod replacement remain separate deployment qualification.
 This rootfs preflight does not change sandboxd Start/Delete, uncertain-start
 cleanup or Quiescing admission. A lost Start result and an empty runtime List do
 not prove cleanup completed; existing failure protection remains in effect.
+
+## Process maintenance
+
+The same operator-only listener serves `/v1/node-process-maintenance` for
+adxlet process replacement. These operations do not upgrade Relay.
+
+| Method and suffix | Body | Result |
+| --- | --- | --- |
+| POST `/prepare` | `owner`, `node_id`, `pod_uid`, optional `expected_session_id` | Pause new allocation while retaining existing execution ownership and routes. |
+| GET `/{owner}` | None | Read the active maintenance or durable terminal receipt. |
+| POST `/release` | `owner`, `node_id`, `expected_session_id` | Complete maintenance after the replacement session is reconciled. |
+| POST `/abort` | `owner`, `node_id`, optional `expected_session_id` | End maintenance without requiring a replacement session. |
+
+Preparation requires a fresh, reconciled registered process. An existing
+owner can replay its preparation across same-Pod session replacement.
+Maintenance expires 30 minutes after preparation. Release, abort and expiry
+restore allocation only when a fresh heartbeat confirms a reconciled session
+accepting allocations; they preserve an administrator's scheduling pause.
+An unavailable process subsequently follows normal node-loss recovery.
+
+Maintenance reads target control records and an atomic owner-to-node index;
+it does not scan Environment records. Redis waits run outside the Coordinator
+State lock. Publication retains epoch, recovery, transport and node checks so
+an intervening registration or scheduling change is not overwritten. Active
+owner entries are removed with completion or node loss and rebuilt from the
+existing startup snapshot when a new Coordinator epoch begins.
+
+Explicit node unregistration or an authenticated replacement with a different
+Pod UID ends maintenance and invalidates the old execution ownership. A
+same-Pod process takeover retains routes while reconciliation completes;
+retained routes do not authorize new allocation before reconciliation.
+
+Terminal receipts survive node removal. Replaying completion returns the
+receipt without changing a newer maintenance operation or node session.
+Receipts include `state` (`released` or `aborted`), `abort_reason`, the original
+and terminal session IDs, and terminal scheduling facts. GET can report current
+scheduling facts when the terminal session is still registered. Abort reasons
+are `operator`, `expired`, `pod_replaced` and `node_unregistered`.

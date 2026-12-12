@@ -299,7 +299,7 @@ async fn pending_old_failure_cannot_invalidate_a_recovered_replacement_session()
         state.live.get_mut("node").unwrap().last_seen -= Duration::from_secs(61);
     }
     assert!(!rpc
-        .invalidate_node_off_state("node", false, true, None)
+        .invalidate_node_off_state("node", false, true, None, None)
         .await
         .unwrap());
     let state = rpc.0.state.lock().await;
@@ -323,7 +323,7 @@ async fn pending_old_failure_cannot_invalidate_a_recovered_replacement_session()
         .pending_failures
         .insert("node".into(), "boot".into());
     assert!(rpc
-        .invalidate_node_off_state("node", true, false, Some("replacement"))
+        .invalidate_node_off_state("node", true, false, Some("replacement"), None)
         .await
         .unwrap());
     assert!(
@@ -448,7 +448,7 @@ async fn node_failure_task_panics_are_not_reported_as_retryable_storage_failures
     .join()
     .is_err());
     let result = tokio::spawn(async move {
-        rpc.invalidate_node_off_state("node", false, true, None)
+        rpc.invalidate_node_off_state("node", false, true, None, None)
             .await
     })
     .await;

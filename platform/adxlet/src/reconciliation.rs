@@ -7,7 +7,7 @@ use adx_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
 };
 mod catalog;
 mod live;
@@ -188,8 +188,37 @@ impl Adxlet {
         journal: Option<&crate::journal::JournalSink>,
     ) -> Result<()> {
         let _recovery = self.recovery.lock().await;
+        self.recovery_complete.store(false, Ordering::Release);
+        let result = self
+            .reconcile_authority_inner(records, snapshots, retained_artifacts, journal)
+            .await;
+        self.record_recovery_result(&result)?;
+        result
+    }
+
+    pub(crate) fn record_recovery_result(&self, result: &Result<()>) -> Result<()> {
+        *self
+            .last_recovery_error
+            .lock()
+            .map_err(|_| Error::Unavailable("recovery observation unavailable".into()))? = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        self.recovery_complete
+            .store(result.is_ok(), Ordering::Release);
+        Ok(())
+    }
+
+    async fn reconcile_authority_inner(
+        &self,
+        records: Vec<EnvironmentRecord>,
+        snapshots: Vec<Snapshot>,
+        retained_artifacts: impl FnOnce() -> Option<controller::CheckpointReferences> + Send + 'static,
+        journal: Option<&crate::journal::JournalSink>,
+    ) -> Result<()> {
         let mut ready = self.lifecycle_ready.write().await;
-        if self.is_draining() {
+        if self.is_draining() || self.is_stopping() {
             return Err(Error::Unavailable("node is draining".into()));
         }
         *ready = false;
@@ -284,6 +313,21 @@ impl Adxlet {
             .lock()
             .expect("shared state lock poisoned")
             .clone();
+        let handoff = self
+            .services
+            .timer_handoff
+            .lock()
+            .map_err(|_| Error::Unavailable("timer handoff unavailable".into()))?
+            .clone();
+        if let Some(handoff) = handoff {
+            for entry in handoff.entries {
+                if let Some((_, _, handle)) = controllers.get(&entry.environment_id) {
+                    handle
+                        .restore_timer(entry, handoff.saved_at_unix_ms)
+                        .await?;
+                }
+            }
+        }
         let facts: Vec<_> = catalog
             .values()
             .cloned()
@@ -403,7 +447,37 @@ impl Adxlet {
                 .unwrap_or(current);
             self.services.routes.seed_recovery(record).await?;
         }
+        if self.services.routes.takeover_buffering().await {
+            // Relay assigns its maximum revision to omitted predecessor bindings.
+            // Keep the retirement versions local so subsequent cleanup can confirm
+            // the fence, including for revoked controllers recovered from a journal.
+            for runtime in actual
+                .iter()
+                .filter(|runtime| !catalog.contains_key(&runtime.environment_id))
+            {
+                self.services.routes.retire_orphan(runtime).await?;
+            }
+            for (id, (_, _, handle)) in &controllers {
+                if !catalog.contains_key(id) {
+                    let record = handle.view().0;
+                    self.services
+                        .routes
+                        .retire_orphan(&crate::RuntimeObservation {
+                            environment_id: record.spec.id,
+                            tenant_id: record.spec.tenant_id,
+                            runtime_id: record.runtime.id,
+                            generation: record.assignment.generation,
+                            running: false,
+                        })
+                        .await?;
+                }
+            }
+        }
         self.services.routes.finish_reconcile().await?;
+        // Buffered route mutations cannot fence Relay traffic. Commit the
+        // directory before a controller can remove or resume an execution.
+        self.services.routes.complete_reconcile().await?;
+        self.consume_timer_handoff()?;
         self.authority_initialized
             .store(true, std::sync::atomic::Ordering::Release);
         // Complete authority/inventory, owned reservations and Relay seeding
@@ -414,7 +488,7 @@ impl Adxlet {
         // Phase-one trust is complete independently of result publication.
         // The complete route directory retains unavailable owned identities;
         // each Controller opens its own route and lifecycle after phase two.
-        *self.lifecycle_ready.write().await = true;
+        *self.lifecycle_ready.write().await = !self.is_stopping();
 
         // Phase two uses the same serial authority operation as live comparison.
         // An individual publication/readiness failure cannot cancel its peers.
@@ -511,6 +585,9 @@ impl Adxlet {
         record: EnvironmentRecord,
         run_timeout_seconds: Option<u64>,
     ) -> Result<crate::OperationResult> {
+        if self.is_stopping() {
+            return Err(Error::Unavailable("node is exiting".into()));
+        }
         if self
             .authority_reconciling
             .load(std::sync::atomic::Ordering::Acquire)
@@ -520,7 +597,7 @@ impl Adxlet {
             ));
         }
         let gate = self.lifecycle_ready.read().await;
-        if !*gate || self.is_draining() {
+        if !*gate || self.is_draining() || self.is_stopping() {
             return Err(Error::Unavailable("node is reconciling or draining".into()));
         }
         record.spec.validate()?;

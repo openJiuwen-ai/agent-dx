@@ -1,6 +1,13 @@
 //! Close admission before reading bounded durable member pages.
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(crate) enum NodeLoss<'a> {
+    Heartbeat,
+    Unregistered,
+    PodReplacement { maintenance_owner: &'a str },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeFailure {
     pub node: StoredNode,
@@ -19,6 +26,25 @@ impl Session {
         session_id: &str,
         unregistered: bool,
     ) -> Result<StoredNode> {
+        let loss = if unregistered {
+            NodeLoss::Unregistered
+        } else {
+            NodeLoss::Heartbeat
+        };
+        self.close_node_session_for(id, session_id, loss).await
+    }
+
+    /// Close admission under the loss that caused it. A live process
+    /// maintenance absorbs heartbeat loss; otherwise the loss selects the
+    /// durable maintenance abort reason and persists its receipt in the same
+    /// epoch-fenced commit as the retired node.
+    pub(crate) async fn close_node_session_for(
+        &self,
+        id: &str,
+        session_id: &str,
+        loss: NodeLoss<'_>,
+    ) -> Result<StoredNode> {
+        let unregistered = matches!(loss, NodeLoss::Unregistered);
         let field = format!("node:{id}");
         let observed_sequence = self
             .get_node(id)
@@ -45,6 +71,32 @@ impl Session {
             {
                 return Ok(node);
             }
+            let now = adx_core::observation::now_millis()?;
+            let abort_reason = match loss {
+                NodeLoss::Unregistered => MaintenanceAbortReason::NodeUnregistered,
+                NodeLoss::PodReplacement { maintenance_owner } => {
+                    if node
+                        .process_maintenance
+                        .as_ref()
+                        .is_none_or(|maintenance| maintenance.owner != maintenance_owner)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    MaintenanceAbortReason::PodReplaced
+                }
+                NodeLoss::Heartbeat => {
+                    // A live process maintenance owns this node: heartbeat loss
+                    // is not evidence until its budget elapses.
+                    if node
+                        .process_maintenance
+                        .as_ref()
+                        .is_some_and(|maintenance| !maintenance.expired_at(now))
+                    {
+                        return Ok(node);
+                    }
+                    MaintenanceAbortReason::Expired
+                }
+            };
             let mut counters = CounterUpdate::load(&self.store, field.clone()).await?;
             if node.last_incident_id.is_none() {
                 node.last_incident_id = Some(format!(
@@ -72,6 +124,15 @@ impl Session {
             session.routable = false;
             session.sequence = session.sequence.max(observed_sequence);
             node.checkpoint_gc_fenced = true;
+            // Capture the receipt after retirement so it records the post-loss
+            // routability and allocation state.
+            let receipt = node
+                .process_maintenance
+                .take()
+                .map(|maintenance| {
+                    ProcessMaintenanceReceipt::new(maintenance, &node, now, Some(abort_reason))
+                })
+                .transpose()?;
             counters.prepare_retirement(&self.store).await?;
             let mut command = redis::cmd("EVAL");
             command
@@ -91,12 +152,18 @@ impl Session {
                 redis.call('HSET',KEYS[1],ARGV[2],ARGV[4])
                 redis.call('HDEL',KEYS[1],ARGV[5])
                 if ARGV[8] ~= '' then redis.call('HSET',KEYS[1],ARGV[8],ARGV[9]) end
+                if ARGV[10] ~= '' then
+                    redis.call('HSETNX',KEYS[3],ARGV[10],ARGV[11])
+                    redis.call('HDEL',KEYS[4],ARGV[10])
+                end
                 return 1
             "#
                 ))
-                .arg(2)
+                .arg(4)
                 .arg(&self.store.key)
                 .arg(format!("{}:business", self.store.key))
+                .arg(self.maintenance_receipts_key())
+                .arg(self.maintenance_owners_key())
                 .arg(header.epoch.to_string())
                 .arg(&field)
                 .arg(&old)
@@ -104,12 +171,19 @@ impl Session {
                 .arg(format!("node-session:{id}"))
                 .arg(token.as_deref().unwrap_or(""))
                 .arg(counters.argument()?)
-                .arg(if unregistered {
-                    node_retirement::departure_field(id, session_id)
-                } else {
+                // A heartbeat loss keeps the session resumable; a planned
+                // departure or Pod replacement retires it durably.
+                .arg(if matches!(loss, NodeLoss::Heartbeat) {
                     String::new()
+                } else {
+                    node_retirement::departure_field(id, session_id)
                 })
                 .arg(encode(&(id, session_id))?);
+            if let Some(receipt) = receipt {
+                command.arg(&receipt.owner).arg(encode(&receipt)?);
+            } else {
+                command.arg("").arg("");
+            }
             let write = self
                 .store
                 .publication_write(self.epoch, vec![field.clone()])
@@ -139,8 +213,24 @@ impl Session {
         session_id: &str,
         unregistered: bool,
     ) -> Result<NodeFailure> {
-        self.close_node_session(id, session_id, unregistered)
+        let closed = self
+            .close_node_session(id, session_id, unregistered)
             .await?;
+        if closed.retirement.is_none() {
+            // A live process maintenance absorbed the heartbeat loss: report
+            // the unchanged node without touching its members.
+            return Ok(NodeFailure {
+                node: closed,
+                environments: BTreeMap::new(),
+                revision: self
+                    .store
+                    .connection
+                    .publication_sequence
+                    .load(Ordering::Acquire),
+                generation: 0,
+                after: None,
+            });
+        }
         let mut result = self.invalidate_node_page(id, session_id, None).await?;
         while let Some(after) = result.after.take() {
             let page = self

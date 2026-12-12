@@ -288,6 +288,7 @@ service_overrides:
         certificate: /etc/adx/tls/custom-node.pem
     env:
       ADX_DATA_PLANE_RELAY_BIND: 192.0.2.10:19002
+      EXECD_HTTP_TOKEN: 'token-$${literal}-$$$$'
 "#,
     )
     .unwrap();
@@ -324,7 +325,10 @@ service_overrides:
     std::fs::write(&effective_path, deployment.effective_yaml().unwrap()).unwrap();
     let reloaded = Deployment::load(&effective_path).unwrap();
     assert_eq!(reloaded.services.len(), deployment.services.len());
-    assert_eq!(reloaded.namespace, deployment.namespace);
+    assert_eq!(
+        (reloaded.namespace, &reloaded.services[0].env),
+        (deployment.namespace, &deployment.services[0].env)
+    );
 }
 
 #[test]
@@ -1652,4 +1656,16 @@ fn service_env_redis_tls_material_rejects_plaintext_url() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("not rediss"), "{error}");
+}
+
+#[test]
+fn profile_resolution_preserves_optional_artifacts_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("deployment.yaml");
+    std::fs::write(&path, "schema_version: 1\nprofile: node\nartifacts_file: /etc/adx/artifacts.yaml\nservice_overrides:\n  adxlet:\n    config:\n      node_id: test-node\n").unwrap();
+    let deployment = adx_deployment::config::Deployment::load(&path).unwrap();
+    assert_eq!(
+        deployment.artifacts_file.as_deref(),
+        Some(std::path::Path::new("/etc/adx/artifacts.yaml"))
+    );
 }

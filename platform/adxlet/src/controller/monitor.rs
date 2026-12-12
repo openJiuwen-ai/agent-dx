@@ -152,6 +152,7 @@ impl Controller {
                                             .unwrap_or_default();
                                         self.auto_pause(
                                             crate::checkpoint::PauseRequest {
+                                                disconnect_streams_after_seconds: None,
                                                 // An aborted preparation does not advance the
                                                 // Environment revision. A later idle attempt
                                                 // must not replay that terminal operation.

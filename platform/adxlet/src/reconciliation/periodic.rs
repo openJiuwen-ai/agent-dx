@@ -241,20 +241,24 @@ impl Adxlet {
             }
         }
 
-        if self.is_draining() {
+        if self.is_draining() || self.is_stopping() {
             return Err(Error::Unavailable("node is draining".into()));
         }
         // Reopen after a previous session/transport fence only with fresh authority.
         // A normal live comparison never requests an exclusive node lock.
         if !*self.lifecycle_ready.read().await {
-            *self.lifecycle_ready.write().await = true;
+            let mut ready = self.lifecycle_ready.write().await;
+            if self.is_stopping() {
+                return Err(Error::Unavailable("node is exiting".into()));
+            }
+            *ready = true;
         }
         let _gate = Arc::new(self.lifecycle_ready.clone().read_owned().await);
         let mut work = BTreeMap::new();
         let mut stale = false;
         let (mut failure, previously_stale) = self.completed_comparisons();
         stale |= previously_stale;
-        let allocation_fenced =
+        let mut allocation_fenced =
             basis.inventory.is_err() && self.authority_reconciling.load(Ordering::Acquire);
         for (id, (_, assignment, handle)) in basis.controllers {
             let current = self
@@ -364,6 +368,14 @@ impl Adxlet {
         match basis.inventory {
             Ok(actual) => {
                 for runtime in actual {
+                    if catalog
+                        .records
+                        .get(&runtime.environment_id)
+                        .is_some_and(|record| record.assignment.generation < runtime.generation)
+                    {
+                        allocation_fenced = true;
+                        continue;
+                    }
                     // Controllers own same-generation lifecycle decisions. An
                     // older observation must not delete a resumed execution or
                     // a create admitted while InspectNode was in flight.
@@ -371,8 +383,7 @@ impl Adxlet {
                         .records
                         .get(&runtime.environment_id)
                         .is_some_and(|record| {
-                            record.assignment.generation < runtime.generation
-                                || controller::protects_execution(record, &runtime.runtime_id)
+                            controller::protects_execution(record, &runtime.runtime_id)
                         })
                     {
                         continue;
