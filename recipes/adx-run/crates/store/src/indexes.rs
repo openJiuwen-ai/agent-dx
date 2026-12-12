@@ -1,4 +1,4 @@
-//! Derived Binding indexes. Their lifetime is that of the record, including Deleting.
+//! Derived Binding and list indexes. Their lifetime is that of the record, including Deleting.
 use crate::{state::binding_key, Error, Index, Key, Result, Transaction};
 use adx_agent_core::{
     alias::{bucket, version_shard, SHARDS},
@@ -77,6 +77,24 @@ impl Mutation {
             add,
         ));
         Ok(edits)
+    }
+    /// Ordered index of a template, version or Alias record written with its complete
+    /// identity scope. Other records keep no list index.
+    pub fn listing(key: &Key, add: bool) -> Result<Vec<Self>> {
+        let Some((kind, encoded)) = key.as_str().split_once(':') else {
+            return Ok(Vec::new());
+        };
+        if !matches!(kind, "template-sequence" | "template" | "alias") {
+            return Ok(Vec::new());
+        }
+        let parts = adx_agent_core::decode_key(encoded).map_err(Error::Invalid)?;
+        let index = match (kind, parts.as_slice()) {
+            ("template-sequence", [tenant, _]) => Index::templates(tenant)?,
+            ("template", [tenant, template, _]) => Index::template_versions(tenant, template)?,
+            ("alias", [tenant, template, _]) => Index::aliases(tenant, template)?,
+            _ => return Ok(Vec::new()),
+        };
+        Ok(vec![Self::ordered(index, key, add)])
     }
 }
 

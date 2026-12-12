@@ -28,6 +28,7 @@ impl Environment for Backend {
             ready: true,
             runtime_id: None,
             message: None,
+            failure: None,
         })
     }
     async fn get(
@@ -49,6 +50,7 @@ impl Environment for Backend {
             ready: false,
             runtime_id: None,
             message: None,
+            failure: None,
         })
     }
 }
@@ -282,6 +284,7 @@ async fn initialization_crosses_authenticated_activation_api() {
             bypass_cache: false,
             parameters: Some(parameters.clone()),
             reuse_subject_binding: false,
+            wait_ready: false,
         })
         .send()
         .await

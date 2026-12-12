@@ -96,6 +96,22 @@ impl AgentExtension {
                 None,
             ));
         };
+        if access.route.is_runtime() {
+            // The selectors were consumed while parsing the request. Execd authenticates
+            // with the token the Ingress injects, so the caller's credentials and
+            // initialization parameters must not reach the Environment.
+            for name in [
+                "authorization",
+                parameters::HEADER,
+                adx_agent_core::target::BINDING_ID_HEADER,
+            ] {
+                request.headers_mut().remove(name);
+            }
+            return api
+                .prepare_runtime_access(request, &tenant, access)
+                .await
+                .map_err(|error| agent_response::error_response(error, None));
+        }
         api.prepare_data(request, &tenant, access)
             .await
             .map_err(|error| agent_response::error_response(error, None))?;
