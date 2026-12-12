@@ -153,8 +153,15 @@ pub fn router_with_readiness(
         .route("/internal/adx/v1/bindings/list", post(bindings))
         .route("/internal/adx/v1/bindings/delete", post(delete))
         .route("/internal/adx/v1/bindings/activate", post(activate))
+        .route(
+            "/internal/adx/v1/bindings/activate-status",
+            post(activate_status),
+        )
         .route("/internal/adx/v1/bindings/resolve", post(resolve))
         .route("/internal/adx/v1/bindings/view", post(binding_view))
+        .route("/internal/adx/v1/bindings/status", post(binding_status))
+        .route("/internal/adx/v1/bindings/pause", post(pause))
+        .route("/internal/adx/v1/bindings/resume", post(resume))
         .layer(DefaultBodyLimit::max(limits::HTTP_JSON_BYTES))
         .route_layer(middleware::from_fn_with_state(s.clone(), authorize))
         .route("/health/live", get(|| async { StatusCode::NO_CONTENT }))
@@ -279,6 +286,7 @@ async fn delete(
             .await,
     )
 }
+/// Target of a Binding for the data path, which wakes the Environment itself.
 async fn activate(
     Extension(activator): Extension<Arc<Activator>>,
     Extension(p): Extension<Arc<RequestProgress>>,
@@ -297,6 +305,42 @@ async fn activate(
             )
             .await,
     )
+}
+/// Explicit activation for the Gateway's `activate` endpoint: the Binding together with
+/// the Platform state of its Environment. `wait_ready` keeps the request open until that
+/// Environment is ready.
+async fn activate_status(
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
+    Extension(deadline): Extension<u64>,
+    Json(r): Json<ActivationRequest>,
+) -> Response {
+    p.start_write();
+    reply(activator.activate_binding(&r, deadline).await)
+}
+async fn binding_status(
+    Extension(activator): Extension<Arc<Activator>>,
+    Json(r): Json<ScopeRequest>,
+) -> Response {
+    reply(activator.binding_status(&r.scope).await)
+}
+async fn pause(
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
+    Extension(deadline): Extension<u64>,
+    Json(r): Json<PauseRequest>,
+) -> Response {
+    p.start_write();
+    reply(activator.pause_binding(&r, deadline).await)
+}
+async fn resume(
+    Extension(activator): Extension<Arc<Activator>>,
+    Extension(p): Extension<Arc<RequestProgress>>,
+    Extension(deadline): Extension<u64>,
+    Json(r): Json<ScopeRequest>,
+) -> Response {
+    p.start_write();
+    reply(activator.resume_binding(&r.scope, deadline).await)
 }
 
 async fn resolve(

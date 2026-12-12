@@ -77,6 +77,40 @@ WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求
 
 客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。有效 TTL 为正且 Session 没有其他在途或排队请求时，开始空闲计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
+## 文件与命令访问
+
+`/agent/files/*` 和 `/agent/exec/*` 按 Binding 访问 Environment 内 Execd 的文件接口和命令接口，调用方不需要知道 Environment ID。寻址方式与 [统一 HTTP/WS 访问](#统一-httpws-访问) 相同，使用查询参数 `target=urn:adx:template:<name>:<reference>`，但 `X-ADX-Binding-Id` 请求头必须提供。Binding 不存在时返回 404，不会像 `/agent/http` 那样隐式创建；Binding 正在删除时返回 409。
+
+| 入口 | 方法 | 转发到的 Execd 路径 | 用途 |
+| --- | --- | --- | --- |
+| `/agent/files/invoke` | POST | `/invoke` | 文件操作，动作为 Execd 的 `file.read`、`file.write`、`file.list` 等 |
+| `/agent/files/upload` | POST | `/upload` | 上传文件或 tar 包，请求体流式转发 |
+| `/agent/files/upload/status` | GET | `/upload/status` | 查询分片上传的进度 |
+| `/agent/files/upload/commit` | POST | `/upload/commit` | 提交分片上传 |
+| `/agent/files/download` | GET | `/download` | 下载文件，支持 `Range` 请求头 |
+| `/agent/exec/invoke` | POST | `/invoke` | 命令操作，动作为 Execd 的 `process.start`、`process.get`、`process.wait`、`process.kill` 等 |
+| `/agent/exec/commands/watch` | GET，WebSocket 升级 | `/commands/watch` | 订阅命令状态变化 |
+
+这些入口遵循以下规则：
+
+- 只转发上表列出的路径和方法的组合，其余返回 404。Execd 的 `/pty`、`/control/v1/*`、`/healthz` 和 `/metrics` 不能通过这两个前缀访问。入口不检查 `invoke` 请求体中的动作。两个前缀下的 `invoke` 转发到同一个 Execd 接口，入口不按动作区分它们，因此不构成文件操作与命令操作之间的权限隔离；`agent-files` 和 `agent-exec` 两项能力也总是同时提供。
+- 查询参数中出现 `port` 时返回 400。Execd 的端口由部署决定，见 [进程配置](#进程配置)。
+- 除 `target` 外的查询参数按原始编码转发。Execd 使用百分号解码读取 `path` 等参数，入口不会重新编码。
+- 请求体和响应体原样转发，支持流式上传、下载和断点范围。Execd 的错误响应使用 Execd 自己的格式，与管理端点的错误格式不同。请求和响应的格式见 [Execd 接口契约](../../platform/api/http/runtime-data.md)。
+- `/agent/exec/commands/watch` 必须是 WebSocket 升级请求，其他路径不接受升级。客户端发送 `{"op":"subscribe","commandIds":["<id>"]}`，服务端推送 `{"op":"state","commandId":"...","status":"...","stateVersion":1}`。状态事件只包含命令状态，不包含输出内容；Execd 不提供命令运行过程中的增量输出。命令结束后，通过 `/agent/exec/invoke` 的 `process.get` 取得 stdout、stderr 和退出码。这条连接是到 Execd 的透明转发：每个客户端连接对应一条 Execd 下游连接，入口不解析这些帧，也不使用 `/api/environment/v1/commands/watch` 在多个订阅之间复用下游连接的机制。
+- 入口移除调用方的 `Authorization`、`X-ADX-AUTH`、`x-auth` 和 `X-ADX-Parameters`，再由共享数据面注入 Execd 令牌。调用方提供的这些请求头不会到达 Environment。
+- 请求不自动重试，因为重复的上传或启动命令可能执行两次。
+- 部署没有配置 Execd 访问时，这些请求返回 501。
+
+```sh
+curl --get 'https://gateway.example/agent/files/download' \
+  -H "X-ADX-AUTH: Bearer $ADX_TOKEN" \
+  -H 'X-ADX-Binding-Id: demo' \
+  --data-urlencode 'target=urn:adx:template:assistant:1' \
+  --data-urlencode 'path=/workspace/report.pdf' \
+  -o report.pdf
+```
+
 ## 模板与绑定管理
 
 Agent v2 管理端点默认使用 TLS。启用租户 API Key 鉴权时，使用 `X-ADX-AUTH` 发送裸租户 API Key 或 `Bearer <key>`。缺失、无效或过期的凭据返回 401，重复头或合并的多值返回 400。可信单租户部署可为 Run Ingress 和 Core API Server 配置相同的 `unauthenticated_tenant`，此时管理、HTTP 和 WebSocket 请求都使用该租户，无需发送 `X-ADX-AUTH`。
@@ -115,7 +149,7 @@ Run Ingress 启动时读取 `ADX_RUN_SESSION_QUEUE_LIMIT`（默认 32）和 `ADX
 
 SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文件入口从 Activator 的只读 Binding/模板联合结果读取实际版本配置与 EnvID，不重新根据 Alias 选择模板，也不因查询元数据创建 Env。业务会话鉴权、下载令牌与文件范围检查仍由 Ingress 负责。
 
-受管接口使用 `/api/agent/v2/templates/{name}/versions/{version}/bindings/{binding_id}`，GET/DELETE 对应查询和删除；AgentBinding 由访问流量触发创建。`POST .../{id}/resolve` 接受 `{protocol, port?, bypasscache?}`；`bypasscache` 为布尔值，默认 false。true 强制当前 Activator 读取 Redis AgentBinding 并查询 Environment，跳过 AgentBinding 成功绑定，不绕过不可变模板缓存、租户/service 校验或 generation 隔离。平台刷新失败、不就绪或请求被取消后，本次绑定不作为成功缓存保留；较早的在途响应不能覆盖更新的刷新结果。启用别名收敛时，各 Activator 订阅 Binding 更新并失效已有缓存；传播是异步的，目标失效仍通过 Gateway 发送前 bypass 重试修正。未启用监听时保留请求触发刷新语义。HTTP/SSH 重试固定原 generation；WS 仅在尚未发送后端握手或业务字节时允许一次删除/换代刷新，复用原始 deadline 和初始化参数。
+受管接口使用 `/api/agent/v2/templates/{name}/versions/{version}/bindings/{binding_id}`，GET/DELETE 对应查询和删除；AgentBinding 由访问流量触发创建，也可以通过 `activate` 显式创建。`POST .../{id}/resolve` 接受 `{protocol, port?, bypasscache?}`，返回 `{environment_id, port, protocol, activation, resolved_version, generation}`。`activation` 是这次解析的来源，取值为 `cold`（新建 Environment）、`binding_reuse`（复用已有的 Binding）或 `unknown`。`binding_reuse` 只表示复用了 Binding，不表示 Environment 正在运行。`resolve` 只确定访问目标，不唤醒 Environment：Environment 处于暂停或恢复过程中时返回 `unknown`，它会在后续业务请求到达时被唤醒；`resolved_version` 是实际选中的模板版本，使用别名时可能与请求中的引用不同；`generation` 是 Binding 的生命周期标识。`bypasscache` 为布尔值，默认 false。true 强制当前 Activator 读取 Redis AgentBinding 并查询 Environment，跳过 AgentBinding 成功绑定，不绕过不可变模板缓存、租户/service 校验或 generation 隔离。平台刷新失败、不就绪或请求被取消后，本次绑定不作为成功缓存保留；较早的在途响应不能覆盖更新的刷新结果。启用别名收敛时，各 Activator 订阅 Binding 更新并失效已有缓存；传播是异步的，目标失效仍通过 Gateway 发送前 bypass 重试修正。未启用监听时保留请求触发刷新语义。HTTP/SSH 重试固定原 generation；WS 仅在尚未发送后端握手或业务字节时允许一次删除/换代刷新，复用原始 deadline 和初始化参数。
 
 版本和别名下的 Binding DELETE 均可携带 `?expected_generation=<generation>`。传入该条件时，Activator 在每次标记删除的条件写入前校验 generation。代次已变化时返回 409，保留新的 Binding。空值、重复或其他参数返回 400。省略时按当前绑定执行删除。
 
@@ -151,6 +185,55 @@ SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文�
 目录查询不创建 Environment，不触发激活或恢复。读取失败明确返回错误，不返回部分结果。并发写入期间不承诺跨页快照；运行状态仍通过 Platform 查询。
 
 Rust CLI 的当前管理能力与配置见 [CLI 使用说明](cli/README.md)。HTTP CLI 支持方法、Header、文件/stdin 请求体、逐块响应和 stdout AgentBinding 通知；SSH CLI 使用系统 OpenSSH。
+
+### 显式激活、状态、暂停与恢复
+
+四个接口与 `resolve` 使用相同的路径前缀，只更换最后的动作名。把 `versions/{version}` 换成 `aliases/{alias}` 时，按别名引用模板。
+
+| 接口 | 请求体 | 成功时返回 |
+| --- | --- | --- |
+| `POST .../{binding_id}/activate` | `{parameters?, wait_ready?}`，可以为空 | `BindingStatus` |
+| `GET .../{binding_id}/status` | 无 | `BindingStatus` |
+| `POST .../{binding_id}/pause` | `{timeout_seconds?}`，可以为空 | `BindingStatus`，`runtime_phase` 为 `paused` |
+| `POST .../{binding_id}/resume` | 无 | `BindingStatus`，`runtime_phase` 为 `running` |
+
+`BindingStatus` 是 `{binding, runtime_phase, ready, failure}`。`binding` 是 Binding 的权威记录。`runtime_phase` 是 Binding 当前 Environment 的运行阶段，取值为 `creating`、`running`、`pausing`、`paused`、`resuming` 或 `failed`。为 `null` 表示 Platform 当前没有这个 Environment 的记录。Environment 在平台侧被删除后，Platform 的查询接口按记录不存在应答，因此也表现为 `null`。`ready` 表示可以访问。`failure` 是 Platform 记录的失败原因，包含 `reason`（例如 `OomKilled`、`ProbeFailed`）、`exit_code` 和 `message`，没有时为 `null`。
+
+`pause` 和 `resume` 返回的是 Platform 确认本次操作已提交时的状态。操作完成后，如果有业务请求又唤醒或暂停了 Environment，以 `status` 查询到的状态为准。
+
+- **激活**：Binding 不存在时，用 `parameters` 创建 Binding 和 Environment。`parameters` 是名称到值的 JSON 对象，名称和值的限制与下文的 `X-ADX-Parameters` 相同，只在创建时生效。Binding 已存在时直接返回，忽略新的参数。`wait_ready` 默认为 `false`，Environment 仍在创建中时立即返回 200，其中 `ready` 为 `false`。`wait_ready` 为 `true` 时等到 Environment 可用才返回；到请求截止时间仍不可用，或等待期间 Platform 没有响应，返回 503 `not_ready`，此时 Binding 已经保存，可以用 `status` 查询进展或再次调用 `activate`。等待依据的是 Platform 对这个 Binding 当前 Environment 的观察，Binding 已被服务端缓存时也是如此。等待期间 Binding 被删除、重新创建，或者切换到了别的 Environment 时，返回 409 `conflict`，这次请求不会改为使用新的 Binding。Platform 报告 Environment 已经失败时也返回 409 `conflict`。Platform 没有这个 Environment 的记录时，包括 Environment 已在平台侧被删除的情况，`activate` 用原来的 Environment ID 重新创建。显式激活不会唤醒已暂停的 Environment：这时即使 `wait_ready` 为 `true` 也立即返回，`runtime_phase` 为 `paused`，需要先调用 `resume`。
+- **状态**：只读取 Binding 和 Platform，不创建 Binding 或 Environment，也不唤醒 Environment。
+- **暂停**：Platform 保存检查点并释放运行资源，Binding 的 `generation` 和 Environment ID 不变。`timeout_seconds` 是检查点捕获的超时时间，可以省略。省略时使用模板的 `lifecycle.pause.timeout_seconds`，模板没有配置时为 300 秒。这个时间只是上限，实际保存检查点通常只需要几秒钟。
+
+  检查点时间加上 15 秒的发布等待必须放得进请求的剩余时间，否则这次请求等不到 Platform 的确定结果。两种来源的处理方式不同：
+
+  - 调用方传入的 `timeout_seconds` 放不下时返回 400 `invalid`。入口默认的请求时限是 60 秒，这时能传入的最大值约为 44 秒。
+  - 省略 `timeout_seconds` 时取到的值放不下，服务端自动把它缩小到请求剩余时间减 15 秒，因此 `pause` 传空请求体即可成功。检查点在缩小后的时间内没有保存完时，Platform 中止保存并返回错误，Environment 保持运行，需要调大请求时限后重试。
+  - 请求剩余时间不足 16 秒时返回 400 `invalid`。
+
+  Environment 已经暂停时直接返回，不再请求 Platform。Binding 正在灰度升级时返回 409。
+- **恢复**：等到 Platform 提交运行状态后返回，可能耗时较长。Environment 已经在运行时直接返回。请求超时返回 503 `outcome_unknown`，用 `status` 查询实际的运行阶段。
+
+Binding 不存在时，四个接口都返回 404 `not_found`。Binding 正在删除，或者 Environment 处于无法暂停或恢复的阶段时返回 409 `conflict`。暂停或恢复的请求已发出但没有得到确定结果时返回 503 `outcome_unknown`，此时 Binding 的身份没有变化，用 `status` 查询后再决定是否重试。显式暂停不会阻止唤醒：暂停之后继续通过 `/agent/http` 等入口访问，Environment 仍会被唤醒，见 [自动暂停与按需恢复](#自动暂停与按需恢复)。
+
+```sh
+curl --fail-with-body -X POST "$ADX_SERVER_ADDRESS/api/agent/v2/templates/assistant/versions/1/bindings/demo/activate" \
+  -H "X-ADX-AUTH: Bearer $ADX_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary '{"parameters":{"workspace":"w-user"},"wait_ready":true}'
+```
+
+### 能力声明
+
+`GET /api/agent/v2/capabilities` 返回 `{capabilities: [...]}`，列出当前部署支持的功能。它不接受查询参数，由入口直接应答。
+
+| 能力 | 对应接口 |
+| --- | --- |
+| `binding-activate`、`binding-status`、`binding-pause-resume` | 上文的激活、状态、暂停与恢复 |
+| `agent-files`、`agent-exec` | [文件与命令访问](#文件与命令访问) |
+| `template-list`、`template-version-list`、`alias-list` | [只读目录查询](#只读目录查询)中的模板、版本和别名查询 |
+
+`agent-files` 和 `agent-exec` 只在部署配置了 Execd 访问时返回。Gateway 和 Activator 需要一起升级，并先升级 Activator。Gateway 先升级时，它会声明 Activator 尚未支持的功能，调用这些功能时 Gateway 返回 503 `unavailable`：请求没有被执行，可以在 Activator 升级后重试。
 
 ### 共享池管理
 
@@ -212,7 +295,7 @@ Template 的 service 声明 HTTP/WS/SSH 协议及端口，例如 `[{"protocol":"
 | `crates/store` | Template/AliasConfig/AgentBinding 元数据、Redis 原子条件写；内存实现仅供测试 |
 | `activator` | 产品管理、稳定逻辑身份激活及别名目标态收敛；通过公开 Environment HTTP API 访问平台 |
 | `api` | Activator HTTP 客户端、AgentBinding 身份选择、解析结果校验 |
-| `gateway` | `adx-agent-gateway` 库与 `adx-run-ingress` 二进制：组合 `data-plane-gateway` 与 Agent v2 路由、统一 `/agent/*` 及 SSH |
+| `gateway` | `adx-agent-gateway` 库与 `adx-run-ingress` 二进制：组合 `data-plane-gateway` 与 Agent v2 路由、统一 `/agent/*` 及 SSH；`/agent/files` 和 `/agent/exec` 把 Binding 换算成 Environment ID 后交给共享数据面转发 |
 | `cli` | Rust 用户命令行 `adx`；Template 发布/查询、AgentBinding 分页查询/删除、HTTP 流式调用、SSH 交互终端 |
 
 AgentBinding 对应一个长期存在的逻辑实例；current 保存当前实际版本与 Environment ID，别名升级时可更换 Env 而保留 Binding generation。指定 AgentBinding 的首次访问会幂等创建元数据，再激活 Environment；多副本复用同一身份。无效模板或未声明的 service 不创建 AgentBinding。Environment 状态、健康、暂停/恢复与运行载体 0–1 由 Platform 保证。产品删除确认后，新访问可以重建同名 AgentBinding，generation 隔离旧生命周期。
@@ -290,7 +373,9 @@ Agent 模板无需逐镜像注册预装 profile。Environment Running 仍不等�
 
 Platform 检测空闲、保存 checkpoint 并释放执行资源。持续 HTTP/WS/SSH 业务流仍视为活跃；长时间连接会阻止空闲暂停，断开后才开始计时。不能把网关连接存活检查的 `idle_timeout_seconds` 当成模板空闲回收策略。后台进程本身不一定阻止休眠，具体语义见 [节点生命周期](../../docs/testing/node-lifecycle.md)。
 
-Paused/Pausing/Resuming 保留原 AgentBinding generation 和 Sandbox ID；Activator 冷缓存及 bypass 查询可返回该身份，不创建第二个 Sandbox，也不调用 resume。鉴权后的业务 HTTP/WS/SSH 或文件访问经共享 Gateway 请求 Platform EnsureRunning，等待已提交 Running 路由后转发。并发首请求的恢复去重由 Platform 负责；管理查询、未授权访问和被动健康探测不唤醒。`Target` 表示可路由身份，不保证业务进程已 Ready；Failed/Deleted 和未就绪的创建仍返回原有错误。恢复超时沿用原身份重试，不能据此重建实例。
+Paused/Pausing/Resuming 保留原 AgentBinding generation 和 Sandbox ID；`resolve` 在冷缓存和 bypass 查询时都可以返回该身份，不创建第二个 Sandbox，也不调用 resume。鉴权后的业务 HTTP/WS/SSH 或文件访问经共享 Gateway 请求 Platform EnsureRunning，等待已提交 Running 路由后转发。并发首请求的恢复去重由 Platform 负责；管理查询、未授权访问和被动健康探测不唤醒。`Target` 表示可路由身份，不保证业务进程已 Ready；Failed/Deleted 和未就绪的创建仍返回原有错误。恢复超时沿用原身份重试，不能据此重建实例。
+
+调用方也可以主动暂停和恢复：`pause` 请求 Platform 保存检查点，`resume` 请求 Platform 恢复运行并等到提交 Running 后返回，两者都不改变 Binding 的 generation 和 Environment ID，见 [显式激活、状态、暂停与恢复](#显式激活状态暂停与恢复)。显式暂停不会阻止唤醒，暂停后继续访问业务入口仍会恢复 Environment。恢复由请求触发，Activator 不在后台轮询或恢复 Environment。
 
 灰度别名升级是触发 checkpoint 的另一种场景：候选 E2 就绪后，若旧 current E1 已休眠，Activator 立即把 E2 pause 成 checkpoint 再切换，砍掉"E2 空转到模板 pause 超时才休眠"的窗口；若 E1 仍活跃则 E2 保持 Running 切换，省一次唤醒恢复。pause 预算取自 reconcile 步骤的剩余 deadline（clamp 到 API 契约 1..=3600），客户端等待预算与步骤预算对齐。详见 [休眠沙箱升级时立即 checkpoint](activator/README.md#休眠沙箱升级时立即-checkpoint)。
 
@@ -314,6 +399,8 @@ Paused/Pausing/Resuming 保留原 AgentBinding generation 和 Sandbox ID；Activ
 
 首次访问通用 `/agent/ws` 或 `/agent/http` 时，可通过 `X-ADX-Parameters: workspace=w-user&model_api_base=https%3A%2F%2Fmodel.example%2Fv1` 提供 URL 表单参数。共享解析/激活流程仅在 Binding 不存在时解析和校验，原子保存参数后激活。已有 Binding 完全忽略新参数，包括缺失、不同值和格式错误；并发创建以成功落库的 Binding 为准。删除 Binding 后再次访问重新初始化。没有独立 prepare 阶段或接口。
 
+创建 Binding 时也可以调用 `activate`，在请求体的 `parameters` 中传入 JSON 对象，例如 `{"parameters":{"workspace":"w-user"}}`。它适用于程序化创建 Agent 的调用方，规则与请求头方式相同：参数只在 Binding 不存在时生效，之后调用 `activate` 传入的参数被忽略。
+
 Template 的 `mounts[].host_path`、`mounts[].volume_id`、Volume 定义和 `env` 值支持 `${name}` 渲染。挂载参数按相对子目录校验，环境变量参数允许普通字符串；不执行 Shell 展开或递归展开。参数仅能替换模板声明的占位符。参数当前明文保存并出现在 Binding 元数据中；模型 Key 的后续加解密由业务 Gateway/AgentServer 管理，ADX 不提供模型专用私有启动配置。参数 Header 由 Ingress 消费，不转发到业务服务。
 
 ```yaml
@@ -335,6 +422,37 @@ mounts:
 Activator 在准备和激活时渲染 mounts 并通过 Environment HTTP 接口发送具体挂载，创建请求不传 parameters 或业务 user_id；Volume 管理的 owner_id 使用对应 Env 引用的实际 Environment ID，不代表业务用户。
 
 使用 SQLite/WAL 的工作区必须保证旧 Sandbox 完全停止访问后才启用后继，不能同时运行新旧版本。详见[Volume 方案](../../docs/development/platform-volume-design.md)。
+
+### 通过参数传递 API 密钥
+
+LLM 的 API 密钥作为普通参数传递，用法与模型名称等参数相同，不需要专门的凭证接口。在模板的环境变量中声明占位符，创建 Binding 时传入参数：
+
+```json
+{"name":"codex","image":"registry.example/codex:v1","isolation_runtime":"runc","resources":{"cpu_millis":1000,"memory_mib":1024},"env":{"OPENAI_API_KEY":"${llm_api_key}","OPENAI_MODEL":"${model}"}}
+```
+
+```json
+{"parameters":{"llm_api_key":"sk-...","model":"gpt-5"}}
+```
+
+Activator 把密钥作为环境变量 `OPENAI_API_KEY` 写入 Environment，框架从环境变量中读取。这种做法有以下限制：
+
+- 密钥明文保存在 Redis 的 Binding 记录和 Platform 的 Environment 记录中，没有加密。
+- 查询 Binding 的接口会返回它的参数，其中包括密钥。列出 Binding 的接口会返回同一租户下所有 Agent 的密钥。
+- 同一租户下的调用方使用同一个租户身份，都能读到这些密钥。需要隔离密钥时，为不同的使用者分配不同的租户。
+- 参数只在 Binding 第一次创建时生效，更换密钥需要创建新的 Binding。密钥泄露后，在模型服务一侧作废这个密钥。
+- 不要把密钥直接写在模板的 `env` 中。查询模板的接口会返回 `env`，而且使用这个模板的所有 Agent 共用同一个密钥。
+
+密钥的加密保存和凭证注入不在当前范围内。
+
+### Agent 框架的配置约定
+
+同一份调用代码可以使用不同的 Agent 框架，例如从 Claude Code 切换到 Codex，每种框架对应一个模板。框架的配置在创建 Agent 时指定，做法由以下约定组成，服务端不提供专门的配置接口：
+
+- 模板的 `env` 中预留配置占位符，例如 `"HARNESS_CONFIG": "${harness_config}"。调用方在 `activate` 的 `parameters` 中传入 `harness_config`。
+- 镜像中提供启动脚本，读取 `HARNESS_CONFIG` 环境变量，把配置转换成框架自己的设置后启动框架。命令行型的框架不由启动脚本启动，由调用方通过 `/agent/exec` 启动。
+
+环境变量的名称不能以 `ADX_` 开头，也不能使用 `EXECD_HTTP_TOKEN` 等 Platform 保留的名称，否则发布模板或创建 Environment 时被拒绝。占位符使 `harness_config` 成为必填参数，创建 Binding 时没有传入会返回 400。配置受参数限制：单个值最多 8192 字节，只在 Binding 第一次创建时生效，并且明文保存。运行过程中不能修改启动配置，需要修改时创建新的 Binding。
 
 ## 别名目标态与灰度升级
 
@@ -383,6 +501,7 @@ cargo build --manifest-path recipes/adx-run/Cargo.toml --locked -p adx-activator
 ```json
 {
   "timeout_seconds": 60,
+  "execd_http_port": 50090,
   "activator": {
     "urls": ["https://activator.internal"],
     "token_env": "ADX_ACTIVATOR_SERVICE_TOKEN",
@@ -391,6 +510,12 @@ cargo build --manifest-path recipes/adx-run/Cargo.toml --locked -p adx-activator
   }
 }
 ```
+
+`execd_http_port` 是 [文件与命令访问](#文件与命令访问) 使用的 Execd 端口，默认 50090，必须与 Environment 内 Execd 的监听端口一致。这两个入口还依赖环境变量 `ADX_ENVIRONMENT_FILES_CONFIG`：它指向一个 JSON 文件，内容为 `{"port", "token_env"}`，共享数据面根据它为发往 `port` 的请求注入 Execd 令牌，配置方式见 [Gateway 文档](../../gateway/README.md#common-environment-file-access)。`adx-run-ingress` 启动时核对这几项配置：
+
+- `ADX_ENVIRONMENT_FILES_CONFIG` 没有设置时，能力声明不包含 `agent-files` 和 `agent-exec`，文件与命令请求返回 501。
+- 设置后，文件中的 `port`、`execd_http_port` 和共享数据面的直连端口必须相同。直连端口由环境变量 `ADX_DATA_PLANE_INGRESS_DIRECT_PORT` 设置，默认 50090。不相同时 `adx-run-ingress` 启动失败，并报告这三个端口。Helm 部署把 `port` 和 `execd_http_port` 固定为 50090，直连端口使用默认值。
+- Execd 端口取非默认值时，这几处还必须与 Environment 内 Execd 的监听端口一致。
 
 详见[网络隔离配置](activator/README.md#模板沙箱网络隔离)和[部署说明](deploy/README.md)。
 

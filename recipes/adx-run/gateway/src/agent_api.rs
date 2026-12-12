@@ -2,11 +2,14 @@
 use adx_agent_api::request::RequestContext;
 use adx_agent_api::{activator::ActivatorClient, managed::ManagedService, Error};
 use adx_agent_core::limits;
-use adx_agent_core::{Protocol, Scope};
+use adx_agent_core::{activator, Protocol, Scope};
 use bytes::Bytes;
+use data_plane_gateway::ingress::{
+    replace_request_path, AccessKind, ParsedDirectPath, PrepareOutcome,
+};
 use http::{Request, Response};
 use http_body_util::BodyExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
 #[derive(Deserialize)]
@@ -25,6 +28,9 @@ fn default_timeout_seconds() -> u64 {
     limits::AGENT_REQUEST_TIMEOUT.as_secs()
 }
 
+/// Default HTTP port of Execd inside an Environment.
+pub const DEFAULT_EXECD_HTTP_PORT: u16 = 50090;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionStoreConfig {
@@ -40,6 +46,9 @@ pub struct AgentConfig {
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
     pub activator: Option<ActivatorClientConfig>,
+    /// Execd HTTP port used by `/agent/files` and `/agent/exec`.
+    #[serde(default = "default_execd_http_port")]
+    pub execd_http_port: u16,
 }
 impl AgentConfig {
     pub fn activator_token(&self) -> Result<String, Error> {
@@ -52,9 +61,17 @@ impl AgentConfig {
     }
 }
 
+fn default_execd_http_port() -> u16 {
+    DEFAULT_EXECD_HTTP_PORT
+}
+
 pub struct AgentApi {
     pub managed: Arc<ManagedService>,
     pub request_timeout: Duration,
+    /// Execd HTTP port reached by `/agent/files` and `/agent/exec`.
+    pub execd_http_port: u16,
+    /// Whether the shared Ingress injects the Execd token, which the runtime proxies need.
+    pub execd_access: bool,
 }
 impl AgentApi {
     /// Configure the independent Activator client. Invalid credentials, TLS or deadlines
@@ -71,6 +88,13 @@ impl AgentApi {
             );
         }
         let token = config.activator_token()?;
+        let execd_access = execd_access(
+            config.execd_http_port,
+            std::env::var("ADX_ENVIRONMENT_FILES_CONFIG")
+                .ok()
+                .as_deref(),
+            ingress_direct_port()?,
+        )?;
         let settings = config
             .activator
             .ok_or_else(|| Error::Invalid("independent Activator configuration required".into()))?;
@@ -118,8 +142,16 @@ impl AgentApi {
         Ok(Self {
             managed: Arc::new(managed),
             request_timeout,
+            execd_http_port: config.execd_http_port,
+            execd_access,
         })
     }
+
+    /// Features offered by this deployment, for `GET /api/agent/v2/capabilities`.
+    pub fn capabilities(&self) -> Vec<&'static str> {
+        adx_agent_core::capabilities::agent_v2_capabilities(self.execd_access)
+    }
+
     pub fn matches(path: &str) -> bool {
         path == "/api/agent/v2" || path.starts_with("/api/agent/v2/")
     }
@@ -145,6 +177,49 @@ impl AgentApi {
     }
 }
 
+/// The port that the shared Ingress of this process uses for direct access. It is read from
+/// the environment variable the Ingress reads, so both agree without further configuration.
+fn ingress_direct_port() -> Result<u16, Error> {
+    match std::env::var("ADX_DATA_PLANE_INGRESS_DIRECT_PORT") {
+        Ok(value) => value.parse().map_err(|_| {
+            Error::Invalid("ADX_DATA_PLANE_INGRESS_DIRECT_PORT must be a port".into())
+        }),
+        Err(_) => Ok(DEFAULT_EXECD_HTTP_PORT),
+    }
+}
+
+/// Whether the shared Ingress of this process injects the Execd token.
+///
+/// The Ingress does so only when `ADX_ENVIRONMENT_FILES_CONFIG` names a port, and only for
+/// requests to its direct port. The runtime proxies send to `execd_http_port`. All three must
+/// name the same port: otherwise requests would be forwarded that the Ingress does not
+/// authenticate, or the Ingress would refuse to start.
+fn execd_access(
+    execd_http_port: u16,
+    files_config: Option<&str>,
+    direct_port: u16,
+) -> Result<bool, Error> {
+    if execd_http_port == 0 {
+        return Err(Error::Invalid(
+            "execd_http_port must be a nonzero port".into(),
+        ));
+    }
+    let Some(path) = files_config else {
+        return Ok(false);
+    };
+    let invalid = || Error::Invalid("invalid Environment file configuration".into());
+    let settings: data_plane_gateway::ingress::environment_files::FileAccessConfig =
+        serde_json::from_slice(&std::fs::read(path).map_err(|_| invalid())?)
+            .map_err(|_| invalid())?;
+    if settings.port != execd_http_port || settings.port != direct_port {
+        return Err(Error::Invalid(format!(
+            "the Execd port must be the same in three settings: ADX_ENVIRONMENT_FILES_CONFIG names {}, execd_http_port is {execd_http_port} and the Ingress direct port (ADX_DATA_PLANE_INGRESS_DIRECT_PORT) is {direct_port}",
+            settings.port
+        )));
+    }
+    Ok(true)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResolveInput {
@@ -152,6 +227,21 @@ struct ResolveInput {
     port: Option<u16>,
     #[serde(default, rename = "bypasscache")]
     bypass_cache: bool,
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActivateInput {
+    /// Initialization parameters, used only when the Binding does not exist yet.
+    #[serde(default)]
+    parameters: Option<adx_agent_core::mounts::Parameters>,
+    #[serde(default)]
+    wait_ready: bool,
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseInput {
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -387,6 +477,10 @@ impl AgentApi {
             managed.retire_golden(ctx, &request).await?;
             return Ok(serde_json::json!({}));
         }
+        // The capability set is fixed by this Gateway's configuration; the Activator is not consulted.
+        if path == ["capabilities"] && parts.method == http::Method::GET {
+            return Ok(serde_json::json!({ "capabilities": self.capabilities() }));
+        }
         if path == ["templates"] && parts.method == http::Method::POST {
             let input: adx_agent_core::TemplateDraft = decode_body(body).await?;
 
@@ -405,30 +499,14 @@ impl AgentApi {
         };
         template_ref.validate().map_err(Error::Invalid)?;
         if rest == ["bindings"] && parts.method == http::Method::GET {
-            let mut query = adx_agent_core::activator::BindingList {
+            let (page_size, page_token) = pagination(parts.uri.query())?;
+            let query = activator::BindingList {
                 tenant: tenant.into(),
                 template: name,
                 template_ref: template_ref.clone(),
-                page_size: adx_agent_core::activator::default_page_size(),
-                page_token: None,
+                page_size,
+                page_token,
             };
-            let mut seen = std::collections::BTreeSet::new();
-            for (key, value) in
-                url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes())
-            {
-                if !seen.insert(key.to_string()) {
-                    return Err(Error::Invalid("duplicate pagination parameter".into()));
-                }
-                match key.as_ref() {
-                    "page_size" => {
-                        query.page_size = value
-                            .parse()
-                            .map_err(|_| Error::Invalid("invalid page_size".into()))?
-                    }
-                    "page_token" => query.page_token = Some(value.into_owned()),
-                    _ => return Err(Error::Invalid("unknown pagination parameter".into())),
-                }
-            }
             let page = managed.list_bindings(ctx, &query).await?;
             let mut response = serde_json::to_value(&page)
                 .map_err(|_| Error::Unavailable("AgentBinding page serialization failed".into()))?;
@@ -530,14 +608,61 @@ impl AgentApi {
             }
             (http::Method::POST, ["resolve"]) => {
                 let input: ResolveInput = decode_body(body).await?;
-
-                let (target, port) = managed
-                    .resolve_with_cache(ctx, &scope, input.protocol, input.port, input.bypass_cache)
+                let (target, port, activation) = managed
+                    .resolve_with_parameters(
+                        ctx,
+                        &scope,
+                        input.protocol,
+                        input.port,
+                        None,
+                        input.bypass_cache,
+                    )
                     .await?;
-                Ok(
-                    serde_json::json!({"environment_id":target.binding.current.environment_id,"port":port,"protocol":input.protocol}),
+                // `resolve` never wakes the Environment, so it cannot report a resume.
+                // The Activator's start mode only predicts one for the data path.
+                let activation = match activation {
+                    adx_agent_core::activator::ActivationKind::Resumed => {
+                        adx_agent_core::activator::ActivationKind::Unknown
+                    }
+                    other => other,
+                };
+                Ok(serde_json::json!({
+                    "environment_id":target.binding.current.environment_id,
+                    "port":port,
+                    "protocol":input.protocol,
+                    "activation":activation,
+                    "resolved_version":target.binding.current.version,
+                    "generation":target.binding.generation,
+                }))
+            }
+            (http::Method::POST, ["activate"]) => {
+                let input: ActivateInput = decode_body_or_default(body).await?;
+                // The Activator waits for the selected Environment when `wait_ready` is
+                // set and returns its Platform state, also for a cached Binding.
+                serialize(
+                    managed
+                        .activate(ctx, &scope, input.parameters.as_ref(), input.wait_ready)
+                        .await?,
                 )
             }
+            (http::Method::GET, ["status"]) => {
+                serialize(managed.binding_status(ctx, &scope).await?)
+            }
+            (http::Method::POST, ["pause"]) => {
+                let input: PauseInput = decode_body_or_default(body).await?;
+                serialize(
+                    managed
+                        .pause(
+                            ctx,
+                            &activator::PauseRequest {
+                                scope,
+                                timeout_seconds: input.timeout_seconds,
+                            },
+                        )
+                        .await?,
+                )
+            }
+            (http::Method::POST, ["resume"]) => serialize(managed.resume(ctx, &scope).await?),
             _ => Err(Error::NotFound),
         }
     }
@@ -601,6 +726,9 @@ impl AgentApi {
             ManagedService::binding_scope(tenant, &access.target, access.binding_id.as_deref())?;
         let notice = crate::agent_access::BindingNotice::new(&scope)?;
         request.extensions_mut().insert(notice);
+        let protocol = access
+            .protocol
+            .ok_or_else(|| Error::Invalid("template service access requires a protocol".into()))?;
         let context = Arc::new(RequestContext::new(self.request_timeout));
         let selection = self
             .service_access()
@@ -608,7 +736,7 @@ impl AgentApi {
                 context,
                 scope,
                 crate::agent_service::ServiceSelector {
-                    protocol: access.protocol,
+                    protocol,
                     port: access.port,
                 },
                 if present {
@@ -625,12 +753,100 @@ impl AgentApi {
         });
         Ok(())
     }
+
+    /// Prepare a `/agent/files` or `/agent/exec` request. The Binding is read through the
+    /// Activator, then the request is handed to the shared Ingress, which resolves the
+    /// route, wakes a paused Environment and injects the Execd token. The request and
+    /// response bodies are not inspected. Nothing is retried: repeating an upload or a
+    /// command start could apply its effect twice.
+    pub(crate) async fn prepare_runtime_access<B>(
+        &self,
+        request: &mut Request<B>,
+        tenant: &str,
+        access: crate::agent_access::AccessRequest,
+    ) -> Result<PrepareOutcome, Error> {
+        if !self.execd_access {
+            return Err(Error::Unsupported(
+                "Execd access is not configured for this deployment".into(),
+            ));
+        }
+        let scope =
+            ManagedService::binding_scope(tenant, &access.target, access.binding_id.as_deref())?;
+        let context = Arc::new(RequestContext::new(self.request_timeout));
+        let binding = context.run(self.managed.binding(&context, &scope)).await?;
+        if binding.scope != scope {
+            return Err(Error::Unavailable(
+                "Activator returned another AgentBinding".into(),
+            ));
+        }
+        if binding.phase != adx_agent_core::BindingPhase::Active {
+            return Err(Error::Conflict("binding is deleting".into()));
+        }
+        if binding.current.environment_id.is_empty() {
+            return Err(Error::Unavailable(
+                "Activator returned a Binding without an Environment".into(),
+            ));
+        }
+        replace_request_path(request, &access.backend_uri.to_string())
+            .map_err(|_| Error::Invalid("invalid backend URI".into()))?;
+        Ok(PrepareOutcome::ForwardDirect {
+            direct_override: Some(ParsedDirectPath {
+                instance_id: binding.current.environment_id,
+                target_port: self.execd_http_port,
+                stripped_path: access.backend_uri.path().into(),
+                access_kind: AccessKind::Direct,
+            }),
+            retryable: false,
+            response_headers: Default::default(),
+        })
+    }
+}
+
+/// Parse the `page_size` and `page_token` parameters shared by the list endpoints.
+fn pagination(query: Option<&str>) -> Result<(usize, Option<String>), Error> {
+    let mut page_size = activator::default_page_size();
+    let mut page_token = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, value) in url::form_urlencoded::parse(query.unwrap_or("").as_bytes()) {
+        if !seen.insert(key.to_string()) {
+            return Err(Error::Invalid("duplicate pagination parameter".into()));
+        }
+        match key.as_ref() {
+            "page_size" => {
+                page_size = value
+                    .parse()
+                    .map_err(|_| Error::Invalid("invalid page_size".into()))?
+            }
+            "page_token" => page_token = Some(value.into_owned()),
+            _ => return Err(Error::Invalid("unknown pagination parameter".into())),
+        }
+    }
+    Ok((page_size, page_token))
+}
+
+fn serialize<T: Serialize>(value: T) -> Result<serde_json::Value, Error> {
+    serde_json::to_value(value)
+        .map_err(|_| Error::Unavailable("Agent API response serialization failed".into()))
+}
+
+/// Decode a JSON object body. An absent body is an empty object.
+async fn decode_body_or_default<T: serde::de::DeserializeOwned + Default>(
+    body: hyper::body::Incoming,
+) -> Result<T, Error> {
+    let bytes = read_body(body).await?;
+    if bytes.is_empty() {
+        return Ok(T::default());
+    }
+    decode_bytes(bytes)
 }
 
 pub(crate) async fn decode_body<T: serde::de::DeserializeOwned>(
     body: hyper::body::Incoming,
 ) -> Result<T, Error> {
-    let bytes = read_body(body).await?;
+    decode_bytes(read_body(body).await?)
+}
+
+fn decode_bytes<T: serde::de::DeserializeOwned>(bytes: Bytes) -> Result<T, Error> {
     serde_json::from_slice(&bytes)
         .map_err(|_| Error::Invalid("invalid managed request JSON".into()))
 }
@@ -669,5 +885,143 @@ mod alias_input_tests {
         );
         value["rules"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<AliasInput>(value).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execd_access_requires_one_execd_port_in_all_three_settings() {
+        // Without ADX_ENVIRONMENT_FILES_CONFIG the Ingress injects no token.
+        assert!(!execd_access(DEFAULT_EXECD_HTTP_PORT, None, DEFAULT_EXECD_HTTP_PORT).unwrap());
+        assert!(matches!(
+            execd_access(0, None, DEFAULT_EXECD_HTTP_PORT),
+            Err(Error::Invalid(_))
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        let config = |name: &str, body: &str| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path.display().to_string()
+        };
+        let matching = config(
+            "matching.json",
+            r#"{"port":50090,"token_env":"ADX_EXECD_TOKEN"}"#,
+        );
+        assert!(execd_access(
+            DEFAULT_EXECD_HTTP_PORT,
+            Some(&matching),
+            DEFAULT_EXECD_HTTP_PORT
+        )
+        .unwrap());
+        let other = config(
+            "other.json",
+            r#"{"port":49983,"token_env":"ADX_EXECD_TOKEN"}"#,
+        );
+        // A port other than the default is set for the Ingress as well.
+        assert!(execd_access(49983, Some(&other), 49983).unwrap());
+        // Both settings name another port while the Ingress keeps its default. The Ingress
+        // would refuse to start, so the three ports are reported before it comes to that.
+        let error = execd_access(49983, Some(&other), DEFAULT_EXECD_HTTP_PORT).unwrap_err();
+        assert!(matches!(
+            &error,
+            Error::Invalid(message) if message.contains("49983") && message.contains("50090")
+        ));
+        // A mismatch would forward requests that the Ingress does not authenticate.
+        let error = execd_access(
+            DEFAULT_EXECD_HTTP_PORT,
+            Some(&other),
+            DEFAULT_EXECD_HTTP_PORT,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &error,
+            Error::Invalid(message) if message.contains("49983") && message.contains("50090")
+        ));
+        for invalid in [
+            config("malformed.json", "{\"port\":\"50090\"}"),
+            config("extra.json", r#"{"port":50090,"token_env":"T","extra":1}"#),
+            "/nonexistent/adx-run-environment-files.json".to_owned(),
+        ] {
+            assert!(matches!(
+                execd_access(
+                    DEFAULT_EXECD_HTTP_PORT,
+                    Some(&invalid),
+                    DEFAULT_EXECD_HTTP_PORT
+                ),
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert_eq!(
+            serde_json::from_value::<AgentConfig>(serde_json::json!({
+                "activator":{"urls":["http://127.0.0.1:1"], "token_env":"PATH"}
+            }))
+            .unwrap()
+            .execd_http_port,
+            DEFAULT_EXECD_HTTP_PORT
+        );
+    }
+
+    #[test]
+    fn pagination_accepts_only_its_two_parameters_once_each() {
+        assert_eq!(pagination(None).unwrap(), (50, None));
+        assert_eq!(pagination(Some("")).unwrap(), (50, None));
+        assert_eq!(
+            pagination(Some("page_size=7&page_token=t%20ok")).unwrap(),
+            (7, Some("t ok".to_owned()))
+        );
+        for query in [
+            "page_size=x",
+            "page_size=1&page_size=2",
+            "page_token=a&page_token=b",
+            "other=1",
+        ] {
+            assert!(
+                matches!(pagination(Some(query)), Err(Error::Invalid(_))),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_request_fields_default_and_unknown_fields_are_rejected() {
+        let bytes = |body: &str| Bytes::copy_from_slice(body.as_bytes());
+        // An absent body is the default; it is handled before decoding.
+        assert_eq!(
+            (
+                ActivateInput::default().parameters,
+                PauseInput::default().timeout_seconds
+            ),
+            (None, None)
+        );
+        let activate: ActivateInput = decode_bytes(bytes("{}")).unwrap();
+        assert_eq!((activate.parameters, activate.wait_ready), (None, false));
+        let pause: PauseInput = decode_bytes(bytes("{}")).unwrap();
+        assert_eq!(pause.timeout_seconds, None);
+        let activate: ActivateInput = decode_bytes(bytes(
+            r#"{"wait_ready":true,"parameters":{"model":"large"}}"#,
+        ))
+        .unwrap();
+        assert!(activate.wait_ready);
+        assert_eq!(activate.parameters.unwrap()["model"], "large");
+        let pause: PauseInput = decode_bytes(bytes(r#"{"timeout_seconds":5}"#)).unwrap();
+        assert_eq!(pause.timeout_seconds, Some(5));
+        for invalid in [
+            r#"{"wait_ready":"true"}"#,
+            r#"{"parameters":["model"]}"#,
+            r#"{"parameters":{"a":1}}"#,
+            r#"{"unexpected":1}"#,
+        ] {
+            assert!(decode_bytes::<ActivateInput>(bytes(invalid)).is_err());
+        }
+        for invalid in [
+            r#"{"timeout_seconds":-1}"#,
+            r#"{"timeout_seconds":1.5}"#,
+            r#"{"timeout_seconds":"5"}"#,
+        ] {
+            assert!(decode_bytes::<PauseInput>(bytes(invalid)).is_err());
+        }
     }
 }

@@ -208,8 +208,17 @@ impl ActivatorClient {
                 bytes.extend_from_slice(&chunk);
             }
             if !status.is_success() {
-                return Err(serde_json::from_slice(&bytes)
-                    .unwrap_or_else(|_| uncertain(writes, "invalid Activator error response")));
+                return Err(serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                    // An Activator without this route answers with an empty 404 before any
+                    // handler runs. The request was not executed, which is a definite result
+                    // for a write as well.
+                    if status.as_u16() == 404 && bytes.is_empty() {
+                        return Error::Unavailable(
+                            "Activator does not support this operation".into(),
+                        );
+                    }
+                    uncertain(writes, "invalid Activator error response")
+                }));
             }
             return serde_json::from_slice(&bytes)
                 .map_err(|_| uncertain(writes, "invalid Activator response"));
@@ -426,8 +435,81 @@ impl ActivatorClient {
                 bypass_cache,
                 parameters: parameters.map(<[u8]>::to_vec),
                 reuse_subject_binding: false,
+                wait_ready: false,
             },
             true,
+            Some(scope),
+        )
+        .await
+    }
+}
+
+impl ActivatorClient {
+    /// Explicit activation with the Platform state of the Environment that was selected.
+    /// An existing Binding is returned unchanged and ignores the raw input. With
+    /// `wait_ready`, the Activator keeps the request open until that Environment is ready.
+    pub async fn activate_binding(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+        parameters: Option<&[u8]>,
+        wait_ready: bool,
+    ) -> Result<BindingStatus> {
+        self.request(
+            ctx,
+            "bindings/activate-status",
+            &ActivationRequest {
+                scope: scope.clone(),
+                expected_generation: None,
+                bypass_cache: false,
+                parameters: parameters.map(<[u8]>::to_vec),
+                reuse_subject_binding: false,
+                wait_ready,
+            },
+            true,
+            Some(scope),
+        )
+        .await
+    }
+    /// Binding together with the Platform state of its current Environment; no side effects.
+    pub async fn binding_status(
+        &self,
+        ctx: &RequestContext,
+        scope: &Scope,
+    ) -> Result<BindingStatus> {
+        self.status_request(ctx, "bindings/status", scope, false)
+            .await
+    }
+    /// Pause the current Environment of the Binding; the Binding identity is unchanged.
+    pub async fn pause(
+        &self,
+        ctx: &RequestContext,
+        request: &PauseRequest,
+    ) -> Result<BindingStatus> {
+        self.request(ctx, "bindings/pause", request, true, Some(&request.scope))
+            .await
+    }
+    /// Resume the current Environment of the Binding.
+    pub async fn resume(&self, ctx: &RequestContext, scope: &Scope) -> Result<BindingStatus> {
+        self.status_request(ctx, "bindings/resume", scope, true)
+            .await
+    }
+    /// One endpoint that addresses a Binding by scope and returns its status.
+    /// `writes` marks lifecycle requests, whose interruption is an unknown outcome.
+    async fn status_request(
+        &self,
+        ctx: &RequestContext,
+        path: &str,
+        scope: &Scope,
+        writes: bool,
+    ) -> Result<BindingStatus> {
+        self.request(
+            ctx,
+            path,
+            &ScopeRequest {
+                scope: scope.clone(),
+            },
+            writes,
             Some(scope),
         )
         .await

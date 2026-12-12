@@ -66,6 +66,7 @@ impl Environment for Platform {
             creation_generation: None,
             runtime_id: None,
             message: None,
+            failure: None,
         };
         self.executions
             .lock()

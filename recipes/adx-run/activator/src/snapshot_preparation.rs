@@ -359,6 +359,7 @@ mod tests {
                 creation_generation: None,
                 runtime_id: None,
                 message: None,
+                failure: None,
             })
         }
 

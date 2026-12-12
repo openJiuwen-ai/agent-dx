@@ -31,6 +31,7 @@ fn observed(id: &str, phase: EnvironmentPhase) -> EnvironmentObservation {
         creation_generation: None,
         runtime_id: None,
         message: None,
+        failure: None,
     }
 }
 #[async_trait::async_trait]

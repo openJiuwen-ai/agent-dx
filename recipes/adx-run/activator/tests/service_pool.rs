@@ -54,6 +54,7 @@ impl Environment for Platform {
                 creation_generation: Some(7),
                 runtime_id: Some(format!("runtime-{}", request.id)),
                 message: None,
+                failure: None,
             })
             .clone();
         if self.omit_runtime_on_create.swap(false, Ordering::SeqCst) {
@@ -97,6 +98,7 @@ impl Environment for Platform {
             creation_generation: Some(7),
             runtime_id: None,
             message: None,
+            failure: None,
         })
     }
 }

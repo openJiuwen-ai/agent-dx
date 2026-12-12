@@ -229,3 +229,33 @@ fn shared_service_publication_freezes_optional_wait_budget() {
         );
     }
 }
+
+#[test]
+fn an_activation_that_does_not_wait_keeps_the_wire_form_of_an_older_request() {
+    let scope = Scope {
+        tenant: "tenant".into(),
+        template: "app".into(),
+        template_ref: TemplateRef::Version("1".into()),
+        binding_id: "agent".into(),
+    };
+    let request = activator::ActivationRequest {
+        scope: scope.clone(),
+        expected_generation: None,
+        bypass_cache: false,
+        parameters: None,
+        reuse_subject_binding: false,
+        wait_ready: false,
+    };
+    // An Activator that predates `wait_ready` rejects unknown fields, so the default
+    // request must not carry it.
+    let wire = serde_json::to_value(&request).unwrap();
+    assert_eq!(wire["scope"], serde_json::to_value(&scope).unwrap());
+    assert_eq!(wire["bypasscache"], false);
+    assert!(wire.get("wait_ready").is_none(), "{wire}");
+    // Waiting is asked for explicitly, and its absence still means "do not wait".
+    let mut waiting = request;
+    waiting.wait_ready = true;
+    assert_eq!(serde_json::to_value(&waiting).unwrap()["wait_ready"], true);
+    let decoded: activator::ActivationRequest = serde_json::from_value(wire).unwrap();
+    assert!(!decoded.wait_ready);
+}
