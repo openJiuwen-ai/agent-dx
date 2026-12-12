@@ -82,7 +82,7 @@ pub(super) fn resolve(role: Role, cli: &Cli, file: &FileConfig) -> MetaSettings 
         meta_checkpoint_interval_ms: cli
             .meta_checkpoint_interval_ms
             .or(file.meta_checkpoint_interval_ms)
-            .unwrap_or(60_000),
+            .unwrap_or(crate::meta::store::journal::DEFAULT_CHECKPOINT_INTERVAL_MS),
         meta_wal_segment_bytes: cli
             .meta_wal_segment_bytes
             .or(file.meta_wal_segment_bytes)

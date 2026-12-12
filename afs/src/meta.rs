@@ -575,7 +575,7 @@ mod tests {
             }
         })
         .await
-        .expect("factory must use configured sub-second checkpoint schedule, not the default 60s");
+        .expect("factory must use the configured sub-second checkpoint schedule");
         // Each framed operation is below the configured record limit. The small
         // segment target must rotate under a bounded series of real commits.
         for id in 0..32 {

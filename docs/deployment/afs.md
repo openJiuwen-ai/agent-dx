@@ -147,7 +147,7 @@ LocalLog锁绑定创建进程，不能把fork继承的对象当成新写者；�
 
 内部checkpoint上限为单份编码1GiB、捕获逻辑计账2GiB、相关文件合计4GiB／8份；
 临时文件预留实际磁盘块，隔离证据至多2份。这些不是RSS保证，内部控制项尚未暴露为部署配置。
-后台初始软阈值为128MiB日志估计量、100万条记录或60s，轮询1s；段字节估计包含
+后台初始软阈值为128MiB日志估计量、100万条记录或24小时，轮询1s；段字节估计包含
 横跨快照位置的整个段，不是精确增量。观察期限30s，超过期限仍由原任务持有单飞及资源，
 不启动第二份。阈值／等待暂为内部策略，未提供管理RPC／CLI。
 
@@ -356,7 +356,7 @@ Meta 和 Node 共用一套键：合并顺序是默认值 < TOML < 显式 CLI，C
 | `meta_wal_segment_bytes` | 调优 | Meta | `67108864` | 软分段大小，不超过 WAL 上限 |
 | `meta_checkpoint_wal_bytes` | 调优 | Meta | `134217728` | 后台检查点的 WAL 字节阈值 |
 | `meta_checkpoint_wal_records` | 调优 | Meta | `1000000` | 后台检查点的记录数阈值 |
-| `meta_checkpoint_interval_ms` | 调优 | Meta | `60000` | 后台检查点间隔 |
+| `meta_checkpoint_interval_ms` | 调优 | Meta | `86400000` | 后台检查点间隔（默认 24 小时） |
 | `meta_request_retention_ms` | 调优 | Meta | `86400000` | 幂等结果保留时长 |
 | `meta_request_outcomes_max` | 调优 | Meta | `1000000` | 幂等结果保留条数上限 |
 | `meta_request_bytes_max` | 调优 | Meta | `268435456` | 幂等结果保留字节上限 |
@@ -1058,7 +1058,7 @@ resource_exhausted，停止后不允许等待结果生成新的响应。RPC许�
 | `meta_wal_segment_bytes` | 67108864 | 软分段目标，至少4352字节且不大于`meta_wal_max_bytes`；原子批次不拆段 |
 | `meta_checkpoint_wal_bytes` | 134217728 | 后台checkpoint字节阈值，非额外硬配额 |
 | `meta_checkpoint_wal_records` | 1000000 | 后台checkpoint记录阈值 |
-| `meta_checkpoint_interval_ms` | 60000 | 时间阈值；不承诺严格完成时刻，必须可表示为有限定时器 |
+| `meta_checkpoint_interval_ms` | 86400000 | 有新增 WAL 时的时间阈值（24 小时）。达到 WAL 字节或记录数阈值可提前触发。间隔须可表示为有限定时器，不承诺严格完成时刻。 |
 | `meta_request_retention_ms` | 86400000 | 幂等结果最长保留时间；条数／字节压力可提前清理 |
 | `meta_request_outcomes_max` | 1000000 | 幂等结果条数上限 |
 | `meta_request_bytes_max` | 268435456 | 幂等结果持有容量的逻辑字节上限 |

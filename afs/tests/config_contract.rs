@@ -1737,7 +1737,7 @@ fn p3_settings_finite_policy_defaults_match_the_approved_plan() {
     for (key, value) in [
         ("meta_checkpoint_wal_bytes", 128 * 1024 * 1024_u64),
         ("meta_checkpoint_wal_records", 1_000_000),
-        ("meta_checkpoint_interval_ms", 60_000),
+        ("meta_checkpoint_interval_ms", 86_400_000),
         ("meta_wal_segment_bytes", 64 * 1024 * 1024),
         ("meta_request_retention_ms", 86_400_000),
         ("meta_request_outcomes_max", 1_000_000),

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read, sync::Mutex};
 
 pub const FRAME_OVERHEAD: usize = 40;
+pub(crate) const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 86_400_000;
 /// Upper bound on records in one atomic `append_and_sync` group. Every backend
 /// accepts at most this many; Store gathers at most this many ready requests.
 pub const BATCH_RECORDS_MAX: usize = 64;
@@ -143,7 +144,7 @@ impl Default for MaintenancePolicy {
         Self {
             wal_bytes: 128 * 1024 * 1024,
             wal_records: 1_000_000,
-            interval: std::time::Duration::from_secs(60),
+            interval: std::time::Duration::from_millis(DEFAULT_CHECKPOINT_INTERVAL_MS),
             poll: std::time::Duration::from_secs(1),
             checkpoint_timeout: std::time::Duration::from_secs(30),
             capacity_wait: std::time::Duration::from_secs(5),
