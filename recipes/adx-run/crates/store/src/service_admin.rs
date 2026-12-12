@@ -82,8 +82,7 @@ impl AgentState {
                         break;
                     }
                 }
-                let now = self.store.time_ms().await?;
-                let pressure = self.service_pressure(&pool, now).await?;
+                let (unbound, pinned) = self.waiting_counts(&pool).await?;
                 let missing: BTreeMap<_, _> = pool
                     .target_by_version
                     .iter()
@@ -97,7 +96,7 @@ impl AgentState {
                     })
                     .collect();
                 json!({ "pool": pool, "physical_members": pool.physical_members(), "states": states,
-                    "ready_shortfall": missing, "sessions": sessions, "in_flight": in_flight, "new_session_pressure": pressure })
+                    "ready_shortfall": missing, "sessions": sessions, "in_flight": in_flight, "waiting_sessions":unbound,"pinned_waiters":pinned })
             }
             PoolQueryKind::Members {
                 page_size,
@@ -182,7 +181,7 @@ impl AgentState {
                     return Ok(None);
                 };
                 let receipt: Receipt = record.decode()?;
-                json!({ "admission_id": receipt.admission_id, "request_id": request_id, "phase": receipt.phase,
+                json!({ "admission_id": receipt.admission_id, "request_id": request_id, "phase": receipt.phase,"attempt":receipt.attempt,"unsent":receipt.unsent,
                     "mapping_revision": receipt.mapping.revision, "updated_unix_ms": receipt.updated_unix_ms })
             }
         };
@@ -262,12 +261,26 @@ impl AgentState {
                         .floor(&pool.config.versions)
                         .map_err(Error::Corrupt)?;
                     pool.control.manual_target = *target;
-                    pool.control.reset_windows();
+                    pool.control.capacity.clear();
+                    pool.control.pending_creates.clear();
                     pool.scale_revision = operation.revision.clone();
                     pool.target_by_version = pool
                         .policy
                         .weighted_targets(&pool.config.versions, target.unwrap_or(floor))
                         .map_err(Error::Invalid)?;
+                    if target.is_none() {
+                        for (v, total) in &mut pool.target_by_version {
+                            let active = pool
+                                .allocated_by_version
+                                .get(v)
+                                .copied()
+                                .unwrap_or_default()
+                                .saturating_sub(
+                                    pool.draining_by_version.get(v).copied().unwrap_or_default(),
+                                );
+                            *total = (*total).max(active);
+                        }
+                    }
                     writes.push(put(&pool_key, &pool)?);
                 }
                 PoolAction::Retire => {
@@ -276,7 +289,8 @@ impl AgentState {
                     }
                     pool.target_by_version.clear();
                     pool.control.retiring = true;
-                    pool.control.reset_windows();
+                    pool.control.capacity.clear();
+                    pool.control.pending_creates.clear();
                     pool.scale_revision = operation.revision.clone();
                     writes.push(put(&pool_key, &pool)?);
                 }

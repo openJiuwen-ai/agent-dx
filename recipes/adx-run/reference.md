@@ -41,13 +41,21 @@ X-ADX-Session-TTL-Seconds: 0
 Upgrade: websocket
 ```
 
-WebSocket 客户端还需生成标准握手头。共享池 Session 调用禁止启动参数和显式 Binding Header。
+WebSocket 客户端还需生成标准握手头。每个 HTTP 请求、SSE 请求或 WebSocket 连接各占一个名额。共享调用不接受启动参数。
 
-没有 `sessionId` 时按原 AgentBinding 路径访问，入口忽略并移除 TTL Header。没有 `X-ADX-Binding-ID` 时创建独立绑定，使用别名权重选择模板版本。显式 Binding ID 在请求的模板引用下解析。引用固定版本并指定该版本的池成员 Binding ID 时，按该 Binding 的 Environment 转发。访问未开池的别名时，业务查询参数 `sessionId` 原样透传。共享固定版本的 Session 调用返回 400。池成员的 Binding 管理、实例 URN 和 SSH 继续检查成员归属。
+| 目标与请求字段 | 调度方式 |
+| --- | --- |
+| 共享别名和 `sessionId` | 首次按版本选健康成员，绑定有效期间只用原成员。满载在原处等待 |
+| 共享别名和 `X-ADX-Binding-ID` 指定池成员 | 使用成员列表中的 `binding.binding_id`。没有 `sessionId` 时只占本次转发的名额，转发结束后不保留会话。满载只等指定成员，不触发扩容 |
+| 同时携带会话与池成员 ID | 首次绑定指定成员。与已有亲和冲突返回 409 |
+| 固定版本和池成员 ID，或错误的池别名 | 拒绝，不会自动创建独立绑定 |
+| 无会话且未指定池成员，或未启用共享池的别名 | 沿用普通 AgentBinding。未启用共享池时业务查询参数 `sessionId` 透传 |
 
-旧路径上的普通业务 HTTP 请求和 WebSocket 连接按 Environment 和 Runtime 上报 `data_plane_ingress_environment_in_flight`。共享池自动伸缩将匹配池成员的该计数加到 Session 准入的在途数。旧路径使用原有访问和并发规则。池管理接口的 `in_flight` 字段和排空条件以 Session 收据为准。
+新共享成员使用 `pool-` 加标准带连字符的 UUID。使用共享别名访问时，请从成员查询结果复制完整 ID。固定版本访问、直接实例 URN 和 SSH 不提供绕过共享准入的路径。
 
-已绑定成员满载，或新 Session 所选版本的合格成员均满载时，Activator 等待原子准入。每次首次满载按别名覆盖、实际模板版本发布值、2000 毫秒的顺序确定窗口，并受请求总期限限制。别名覆盖和模板值均为正整数毫秒。继续满载至窗口结束且确认本次未准入时返回 HTTP 429，错误 `code=RESOURCE_EXHAUSTED`、`reason=admission_wait_timeout`、`retry=after_backoff`、`outcome=not_started`。未就绪返回 503，已关闭会话和重用请求 ID 等冲突返回 409。结果未知时以 `OUTCOME_UNKNOWN` 和原请求 ID 核对收据。
+等待预算依次使用别名覆盖值、模板值、默认 2000 ms，并受总期限约束。没有就绪成员时，新会话可以排队等待冷启动。每个会话最多等待 32 个请求，每池最多 1000 个。队列已满返回 429 和 `admission_queue_full`。容量超时且确认未准入时返回 429、`RESOURCE_EXHAUSTED`、`admission_wait_timeout` 和 `outcome=not_started`。请求总期限或路由查证超时返回 503。关闭中的会话和重复请求 ID 返回 409。
+
+网关向 Harness 透传 `X-Request-Id`，未给出时生成 UUID。发送前先复核原运行代次的路由。只有原尝试确定未发送、原运行代次确认停止且同一会话无其他在途请求，才允许用原请求 ID 重新准入。定向请求不改投。发送后、收到响应头前上游断开时，返回 503 和 `OUTCOME_UNKNOWN`，保留收据，不自动重放。已开始的流按原协议处理断开。用原请求 ID 查询收据及业务端结果，ADX 不保存业务正文。
 
 客户端提前结束共享 HTTP 请求时，Run Ingress 关闭该请求的上游转发后结算原收据。结算只扣除本次请求的计数。Session 没有其他在途请求时，开始空闲 TTL 计时。该结算表示转发已结束，Harness 内业务任务的取消由业务自身处理。遇到结果未知的上游传输错误时，保留收据供核对。
 
@@ -68,21 +76,38 @@ Alias 的公开管理入口为 `GET/PUT /api/agent/v2/templates/{name}/aliases/{
   "operation_id": "prod-initial",
   "service_pool": {
     "reserved_replicas": 2,
-    "min_replicas": 1,
     "max_replicas": 8,
     "target_cpu_percent": 65,
     "target_memory_percent": 70,
     "target_concurrency": 6,
-    "max_concurrency_per_replica": 8,
-    "admission_wait_timeout_ms": 1500,
-    "sample_period_seconds": 30,
-    "scale_out_window_seconds": 60,
-    "scale_in_window_seconds": 300,
-    "scale_out_cooldown_seconds": 30,
-    "scale_in_cooldown_seconds": 300,
-    "drain_alert_seconds": 900
+    "admission_wait_timeout_ms": 15000
   }
 }
+```
+
+`reserved_replicas` 是全池保底，可为零。各版本按权重分配预留，余量按小数余数从大到小补齐，平局按数字版本升序。`max_replicas` 为跨版本物理上限，包含已登记创建和未确认删除。`target_concurrency` 是单实例硬上限，在线调低不会中断存量请求。CPU 和内存阈值均为 1 至 100，用于限制新会话和提示持续过载。
+
+### 自动扩缩容及运维配置
+
+同一会话的多个未绑定请求合并为一个需求。排除已绑定等待、指定成员等待、取消和过期请求。每个版本保留最近 32 次从成员登记到路由就绪的耗时。至少有 5 个样本时，只剩不足 P95 加 100 ms 预算的会话仍可使用现有和在途容量，单独排队不会触发新建。优先使用已有空位，扣除在途创建的容量，将剩余缺口除以单实例上限后向上取整。与该版本的预留缺口取较大值，优先保底，再按等待顺序轮转分配剩余物理额度。首个需求变化启动 100 ms 汇集窗口，后续变化不推迟截止点。每秒独立对账。`waiting_sessions` 统计待绑定会话，`pinned_waiters` 统计定向和已绑定等待请求，`pool.control.capacity` 是最近一次计算快照。
+
+自动回收要求实例没有绑定、在途请求、待确认收据或可接收的等待组。会话空闲 TTL 到期解绑后再计算实例连续空闲窗口。正常缩容同时保留版本和全池健康下限。排空后由 Platform 确认删除才释放物理额度。
+
+`GET /api/agent/v2/ops/service-pool/settings` 返回 `revision`、`effective` 和 `defaults`。`PATCH` 同路径，使用模板发布的鉴权方式。**设置作用于同一 Run 存储命名空间的所有共享池。具备发布权限的租户可以修改全局设置。** 固定租户部署必须将该管理路径限制在可信网络。
+
+| 字段 | 默认值（秒） | 作用 |
+| --- | ---: | --- |
+| `sample_period_seconds` | 10 | 资源采样周期，正数 |
+| `scale_out_window_seconds` | 20 | 持续过载观察，至少两个采样周期 |
+| `scale_in_window_seconds` | 60 | 成员连续空闲时间，至少为过载观察窗口，两窗口均须为采样周期的整数倍 |
+| `scale_out_cooldown_seconds` | 0 | 流量扩容冷却 |
+| `scale_in_cooldown_seconds` | 0 | 自动缩容冷却 |
+| `drain_alert_seconds` | 60 | 排空告警阈值，正数 |
+
+先 GET 读取当前修订，替换示例中的 `expected_revision`，再提交非空变更。修订冲突返回 409，字段或合并后的参数无效返回 400，旧值保持不变。恢复默认值时将 GET 响应的 `defaults` 作为 `changes`。
+
+```json
+{"expected_revision":"defaults","changes":{"scale_in_window_seconds":120}}
 ```
 
 SSH 使用同一 Activator resolve 结果校验服务、连接目标 Env；文件入口从 Activator 的只读 Binding/模板联合结果读取实际版本配置与 EnvID，不重新根据 Alias 选择模板，也不因查询元数据创建 Env。业务会话鉴权、下载令牌与文件范围检查仍由 Ingress 负责。

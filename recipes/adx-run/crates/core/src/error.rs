@@ -8,6 +8,7 @@ pub enum Error {
     NotFound,
     NotReady(String),
     AdmissionWaitTimeout,
+    AdmissionQueueFull,
     Conflict(String),
     Unavailable(String),
     OutcomeUnknown(String),

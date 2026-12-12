@@ -50,13 +50,10 @@ fn request(alias: &str, operation_id: &str) -> serde_json::Value {
         },
         "operation_id": operation_id,
         "service_pool": {
-            "reserved_replicas":2, "min_replicas":1, "max_replicas":8,
+            "reserved_replicas":2, "max_replicas":8,
             "target_cpu_percent":65, "target_memory_percent":70,
-            "target_concurrency":6, "max_concurrency_per_replica":8,
-            "admission_wait_timeout_ms":1000, "sample_period_seconds":30,
-            "scale_out_window_seconds":60, "scale_in_window_seconds":300,
-            "scale_out_cooldown_seconds":30, "scale_in_cooldown_seconds":300,
-            "drain_alert_seconds":900
+            "target_concurrency":8,
+            "admission_wait_timeout_ms":1000
         }
     })
 }
@@ -281,7 +278,7 @@ async fn independent_alias_member_intents_hold_physical_slots() {
 async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity() {
     use adx_agent_core::{
         activator::AliasRequest,
-        service_pool::{LoadObservation, PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
+        service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
     };
     let a = AgentState::new(Arc::new(MemoryRepository::default()));
     let draft: TemplateDraft = serde_json::from_value(json!({
@@ -300,20 +297,7 @@ async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity
         .await
         .unwrap()
         .unwrap();
-    let demand = |at| LoadObservation {
-        observed_at_ms: at,
-        complete: false,
-        demand: [("1".into(), 3)].into(),
-    };
-    for at in [1_000, 31_000, 61_000] {
-        a.observe_service_load(&initial, demand(at)).await.unwrap();
-    }
-    let scaled = a
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(scaled.target_by_version, [("1".into(), 3)].into());
+    let scaled = initial;
     let scope = AliasRequest {
         tenant: "tenant".into(),
         template: "chat".into(),
@@ -330,9 +314,7 @@ async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity
         a.command_service_pool(&cmd).await.unwrap().revision,
         op.revision
     );
-    a.observe_service_load(&scaled, demand(121_000))
-        .await
-        .unwrap();
+    a.plan_service_capacity(&scaled).await.unwrap();
     let manual = a
         .service_pool("tenant", "chat", "prod")
         .await

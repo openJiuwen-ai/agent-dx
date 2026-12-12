@@ -32,13 +32,12 @@ async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
         },
         "operation_id": "enable",
         "service_pool": {
-            "reserved_replicas":1, "min_replicas":1, "max_replicas":1,
+            "reserved_replicas":1, "max_replicas":1,
             "target_cpu_percent":65, "target_memory_percent":70,
-            "target_concurrency":6, "max_concurrency_per_replica":8,
-            "sample_period_seconds":30, "scale_out_window_seconds":60, "scale_in_window_seconds":300,
-            "scale_out_cooldown_seconds":30, "scale_in_cooldown_seconds":300, "drain_alert_seconds":900
+            "target_concurrency":8
         }
-    })).unwrap();
+    }))
+    .unwrap();
     let alias = state.update_alias(&update).await.unwrap();
     let member = state
         .reserve_service_member(&alias.config, &alias.revision, "1", None)
@@ -72,6 +71,9 @@ fn request(
             port: None,
         },
         ttl_seconds: ttl,
+        member_id: None,
+        retry_of: None,
+        transient: false,
         metadata_digest: None,
     }
 }
@@ -426,7 +428,13 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
     a.observe_service_member(&member, ServiceMemberPhase::Draining, Some("runtime"))
         .await
         .unwrap();
-    assert!(a.try_admit_service(&other, 100_000).await.is_err());
+    assert!(matches!(
+        a.try_admit_service(&other, 100_000).await.unwrap(),
+        Admission::Full {
+            new_session: true,
+            ..
+        }
+    ));
     a.complete_service_request(one, &receipt.admission_id)
         .await
         .unwrap();
@@ -655,59 +663,38 @@ async fn unknown_admission_uses_exact_receipt_and_does_not_reapply_a_retry() {
 }
 
 #[tokio::test]
-async fn admission_pressure_counts_only_distinct_unbound_sessions_in_one_sampling_window() {
+async fn waiting_sessions_are_live_deduplicated_scoped_and_never_count_pinned_traffic() {
     let time = Arc::new(AtomicU64::new(10_000));
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(time.clone())));
     ready_pool(&state, "tenant", "prod").await;
-    ready_pool(&state, "tenant", "beta").await;
-    let admitted = request("tenant", "prod", "already-bound", "one", None);
-    assert!(matches!(
-        state.try_admit_service(&admitted, 100_000).await.unwrap(),
-        Admission::Reserved(_)
-    ));
-    state
-        .record_new_session_rejection(&admitted, "1")
-        .await
-        .unwrap();
-    for (session, request_id) in [
-        ("waiting-one", "a"),
-        ("waiting-one", "b"),
-        ("waiting-two", "c"),
-        ("waiting-three", "d"),
-    ] {
-        let rejected = request("tenant", "prod", session, request_id, None);
-        state
-            .record_new_session_rejection(&rejected, "1")
-            .await
-            .unwrap();
+    for n in 0..8 {
+        assert!(matches!(
+            state
+                .try_admit_service(
+                    &request("tenant", "prod", "hot", &n.to_string(), None),
+                    100_000
+                )
+                .await
+                .unwrap(),
+            Admission::Reserved(_)
+        ));
     }
-    let prod = state
+    for (session, id) in [("hot", "wait"), ("a", "one"), ("a", "two"), ("b", "three")] {
+        let req = request("tenant", "prod", session, id, None);
+        assert!(matches!(
+            state.try_admit_service(&req, 100_000).await.unwrap(),
+            Admission::Full { .. }
+        ));
+    }
+    let pool = state
         .service_pool("tenant", "chat", "prod")
         .await
         .unwrap()
         .unwrap();
-    let beta = state
-        .service_pool("tenant", "chat", "beta")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        state.service_pressure(&prod, 10_000).await.unwrap(),
-        [("1".into(), 3)].into()
-    );
-    assert!(state
-        .service_pressure(&beta, 10_000)
-        .await
-        .unwrap()
-        .is_empty());
-    time.store(40_001, Ordering::SeqCst);
-    assert!(state
-        .service_pressure(&prod, 40_001)
-        .await
-        .unwrap()
-        .is_empty());
+    assert_eq!(state.waiting_counts(&pool).await.unwrap(), (2, 1));
+    time.store(13_000, Ordering::SeqCst);
+    assert_eq!(state.waiting_counts(&pool).await.unwrap(), (0, 0));
 }
-
 #[tokio::test]
 async fn authorized_recovery_checks_original_execution_before_rebuilding_affinity() {
     use adx_agent_core::{
@@ -862,4 +849,320 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         .unwrap();
     assert_eq!(receipt["phase"], "completed");
     assert_eq!(receipt["mapping_revision"], first.mapping.revision);
+}
+
+#[tokio::test]
+async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let repo = Arc::new(MemoryRepository::with_clock(clock.clone()));
+    let a = AgentState::new(repo.clone());
+    let b = AgentState::new(repo);
+    ready_pool(&a, "tenant", "prod").await;
+    let mut config = a
+        .service_pool("tenant", "chat", "prod")
+        .await
+        .unwrap()
+        .unwrap();
+    config.config.alias = "cold".into();
+    config.policy.reserved_replicas = 0;
+    config.policy.target_concurrency = 4;
+    config.policy.max_replicas = 6;
+    let alias = a
+        .update_alias(&AliasUpdate {
+            config: config.config.clone(),
+            service_pool: Some(config.policy),
+            expected_revision: None,
+            operation_id: Some("cold".into()),
+        })
+        .await
+        .unwrap();
+    let get = || async {
+        a.service_pool("tenant", "chat", "cold")
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    for n in 0..9 {
+        let r = request("tenant", "cold", &n.to_string(), "r", None);
+        assert!(matches!(
+            a.try_admit_service(&r, 100_000).await.unwrap(),
+            Admission::Full { .. }
+        ));
+    }
+    let initial = get().await;
+    clock.store(10_099, Ordering::SeqCst);
+    assert!(!a.plan_service_capacity(&initial).await.unwrap());
+    clock.store(10_100, Ordering::SeqCst);
+    let (one, two) = tokio::join!(
+        a.plan_service_capacity(&initial),
+        b.plan_service_capacity(&initial)
+    );
+    assert_ne!(one.unwrap(), two.unwrap());
+    assert_eq!(get().await.target_by_version["1"], 3);
+    for i in 0..3 {
+        let m = a
+            .reserve_service_member(&alias.config, &alias.revision, "1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        a.observe_service_member(&m, ServiceMemberPhase::Ready, Some(&format!("runtime{i}")))
+            .await
+            .unwrap();
+    }
+    assert!(a
+        .reserve_service_member(&alias.config, &alias.revision, "1", None)
+        .await
+        .unwrap()
+        .is_none());
+    let r = request("tenant", "cold", "0", "r", None);
+    let Admission::Reserved(receipt) = a.try_admit_service(&r, 100_000).await.unwrap() else {
+        panic!("first waiting group")
+    };
+    a.complete_service_request(&r, &receipt.admission_id)
+        .await
+        .unwrap();
+    clock.store(40_100, Ordering::SeqCst);
+    for (_, m) in a.service_members(&alias.config, None, 10).await.unwrap() {
+        a.sweep_service_activity(&m).await.unwrap();
+    }
+    a.plan_service_capacity(&get().await).await.unwrap();
+    clock.store(100_099, Ordering::SeqCst);
+    a.plan_service_capacity(&get().await).await.unwrap();
+    assert_eq!(get().await.target_by_version["1"], 3);
+    clock.store(100_100, Ordering::SeqCst);
+    assert!(a.plan_service_capacity(&get().await).await.unwrap());
+    let drained = get().await;
+    assert_eq!(drained.target_by_version["1"], 0);
+    assert_eq!(drained.physical_members(), 3);
+    assert_eq!(drained.draining_by_version["1"], 3);
+}
+
+#[tokio::test]
+async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_stop() {
+    let a = AgentState::new(Arc::new(MemoryRepository::default()));
+    ready_pool(&a, "tenant", "prod").await;
+    let mut r = request("tenant", "prod", "retry", "operation", None);
+    let deadline = adx_agent_core::unix_time_millis() + 120000;
+    let Admission::Reserved(first) = a.try_admit_service(&r, deadline).await.unwrap() else {
+        panic!("first")
+    };
+    let m = a
+        .service_member_by_environment("tenant", &first.mapping.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    r.retry_of = Some(first.admission_id.clone());
+    assert!(matches!(
+        a.try_admit_service(&r, deadline).await.unwrap(),
+        Admission::Duplicate(_)
+    ));
+    a.mark_service_runtime_failed(&m, RuntimeFailureEvidence::RuntimeStopped)
+        .await
+        .unwrap();
+    let m = a
+        .service_member_by_binding(&m.binding)
+        .await
+        .unwrap()
+        .unwrap();
+    a.sweep_service_activity(&m).await.unwrap();
+    assert!(matches!(
+        a.try_admit_service(&r, deadline).await.unwrap(),
+        Admission::Full {
+            new_session: true,
+            ..
+        }
+    ));
+    let mut external = r.clone();
+    external.retry_of = None;
+    assert!(matches!(
+        a.try_admit_service(&external, deadline).await.unwrap(),
+        Admission::Duplicate(_)
+    ));
+    let mut config = a
+        .service_pool("tenant", "chat", "prod")
+        .await
+        .unwrap()
+        .unwrap();
+    config.policy.max_replicas = 2;
+    config.policy.reserved_replicas = 2;
+    let alias = a
+        .update_alias(&AliasUpdate {
+            config: config.config.clone(),
+            service_pool: Some(config.policy),
+            expected_revision: Some(config.alias_revision),
+            operation_id: Some("replace".into()),
+        })
+        .await
+        .unwrap();
+    let next = a
+        .reserve_service_member(&alias.config, &alias.revision, "1", None)
+        .await
+        .unwrap()
+        .unwrap();
+    a.observe_service_member(&next, ServiceMemberPhase::Ready, Some("new-runtime"))
+        .await
+        .unwrap();
+    let Admission::Reserved(new) = a.try_admit_service(&r, deadline).await.unwrap() else {
+        panic!("retry")
+    };
+    assert_eq!(new.attempt, 2);
+    assert_eq!(new.mapping.runtime_id, "new-runtime");
+    assert!(a
+        .complete_service_request(&external, &first.admission_id)
+        .await
+        .is_err());
+    assert_eq!(a.session(&r.scope).await.unwrap().unwrap().in_flight, 1);
+}
+
+#[tokio::test]
+async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reservations() {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let a = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+    ready_pool(&a, "tenant", "prod").await;
+    let mut initial = a
+        .service_pool("tenant", "chat", "prod")
+        .await
+        .unwrap()
+        .unwrap();
+    initial.policy.target_concurrency = 4;
+    initial.policy.max_replicas = 6;
+    a.update_alias(&AliasUpdate {
+        config: initial.config,
+        service_pool: Some(initial.policy),
+        expected_revision: Some(initial.alias_revision),
+        operation_id: Some("raise-limit".into()),
+    })
+    .await
+    .unwrap();
+    let get = || async {
+        a.service_pool("tenant", "chat", "prod")
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let input = |k: usize| request("tenant", "prod", &format!("S{k}"), "first", None);
+    for n in 0..4 {
+        let r = request("tenant", "prod", "hot", &n.to_string(), None);
+        assert!(matches!(
+            a.try_admit_service(&r, 100_000).await.unwrap(),
+            Admission::Reserved(_)
+        ));
+    }
+    for (time, ids) in [(10000, 0..1), (10200, 1..5), (10250, 5..9)] {
+        clock.store(time, Ordering::SeqCst);
+        for n in ids {
+            assert!(matches!(
+                a.try_admit_service(&input(n), 100_000).await.unwrap(),
+                Admission::Full {
+                    new_session: true,
+                    ..
+                }
+            ));
+        }
+        if time == 10000 {
+            clock.store(10100, Ordering::SeqCst);
+            assert!(a.plan_service_capacity(&get().await).await.unwrap());
+            assert_eq!(get().await.physical_members(), 2);
+        }
+    }
+    clock.store(10299, Ordering::SeqCst);
+    assert!(!a.plan_service_capacity(&get().await).await.unwrap());
+    clock.store(10300, Ordering::SeqCst);
+    assert!(a.plan_service_capacity(&get().await).await.unwrap());
+    assert_eq!(get().await.physical_members(), 4);
+    assert!(!a.plan_service_capacity(&get().await).await.unwrap());
+    for n in 4..9 {
+        assert!(a.cancel_wait(&input(n)).await.unwrap());
+    }
+    clock.store(10400, Ordering::SeqCst);
+    assert!(a.plan_service_capacity(&get().await).await.unwrap());
+    let state = get().await;
+    assert_eq!(state.physical_members(), 2);
+    assert_eq!(state.control.pending_creates["1"].len(), 1);
+    assert_eq!(state.target_by_version["1"], 2);
+}
+
+#[tokio::test]
+async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page() {
+    let state = AgentState::new(Arc::new(MemoryRepository::default()));
+    ready_pool(&state, "tenant", "prod").await;
+    let get = || async {
+        state
+            .service_pool("tenant", "chat", "prod")
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut pool = get().await;
+    pool.policy.reserved_replicas = 130;
+    pool.policy.max_replicas = 131;
+    let alias = state
+        .update_alias(&AliasUpdate {
+            config: pool.config,
+            service_pool: Some(pool.policy),
+            expected_revision: Some(pool.alias_revision),
+            operation_id: Some("large".into()),
+        })
+        .await
+        .unwrap();
+    for _ in 1..130 {
+        state
+            .reserve_service_member(&alias.config, &alias.revision, "1", None)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    state.plan_service_capacity(&get().await).await.unwrap();
+    let p = get().await;
+    assert_eq!(p.physical_members(), 130);
+    assert_eq!(p.control.capacity["1"].pending, 129);
+}
+
+#[tokio::test]
+async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts() {
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+    ready_pool(&state, "tenant", "prod").await;
+    let get = || async {
+        state
+            .service_pool("tenant", "chat", "prod")
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut pool = get().await;
+    pool.policy.reserved_replicas = 5;
+    pool.policy.max_replicas = 6;
+    pool.policy.target_concurrency = 1;
+    let alias = state
+        .update_alias(&AliasUpdate {
+            config: pool.config,
+            service_pool: Some(pool.policy),
+            expected_revision: Some(pool.alias_revision),
+            operation_id: Some("slow".into()),
+        })
+        .await
+        .unwrap();
+    for i in 1..5 {
+        let m = state
+            .reserve_service_member(&alias.config, &alias.revision, "1", None)
+            .await
+            .unwrap()
+            .unwrap();
+        clock.fetch_add(3000, Ordering::SeqCst);
+        state
+            .observe_service_member(&m, ServiceMemberPhase::Ready, Some(&format!("runtime{i}")))
+            .await
+            .unwrap();
+    }
+    for i in 0..6 {
+        let r = request("tenant", "prod", &format!("s{i}"), "req", None);
+        let result = state.try_admit_service(&r, 100_000).await.unwrap();
+        assert_eq!(matches!(result, Admission::Reserved(_)), i < 5);
+    }
+    clock.fetch_add(100, Ordering::SeqCst);
+    state.plan_service_capacity(&get().await).await.unwrap();
+    let pool = get().await;
+    assert_eq!(pool.control.capacity["1"].queued, 1);
+    assert_eq!(pool.physical_members(), 5);
 }

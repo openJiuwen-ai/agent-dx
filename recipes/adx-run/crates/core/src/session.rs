@@ -32,12 +32,25 @@ pub struct AdmissionRequest {
     pub service: ServiceSelector,
     pub ttl_seconds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
+    /// Only the original Ingress can ask to replace its conclusively unsent attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    #[serde(default)]
+    pub transient: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_digest: Option<String>,
 }
 
 impl AdmissionRequest {
     pub fn validate(&self) -> ValidationResult {
         self.scope.validate()?;
+        if self.transient && (self.member_id.is_none() || self.ttl_seconds != Some(0)) {
+            return Err("transient requests require a member and zero TTL".into());
+        }
+        if let Some(id) = &self.member_id {
+            crate::identifier(id, "member ID")?;
+        }
         crate::identifier(&self.request_id, "request ID")?;
         crate::identifier(&self.owner, "entrance incarnation")?;
         if !matches!(self.service.protocol, Protocol::Http | Protocol::Ws) {
@@ -100,6 +113,8 @@ pub enum ReceiptPhase {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
+    pub attempt: u32,
+    pub unsent: bool,
     pub admission_id: String,
     pub request: AdmissionRequest,
     pub mapping: SessionMapping,
@@ -113,12 +128,9 @@ pub struct Receipt {
 pub enum Admission {
     Reserved(Receipt),
     Duplicate(Receipt),
-    Full {
-        wait_ms: u32,
-        version: String,
-        new_session: bool,
-    },
+    Full { wait_ms: u32, new_session: bool },
     WaitingForReplacement,
+    QueueFull,
     DeadlineElapsed,
 }
 

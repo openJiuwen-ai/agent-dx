@@ -1,6 +1,6 @@
 //! Bulk Prometheus sampling for alias-managed Environment generations.
 use crate::{Activator, Error, Result};
-use adx_agent_core::service_pool::LoadObservation;
+use adx_agent_core::service_pool::PoolSettings;
 use adx_agent_core::transport::{service_origin, validate_service_token};
 use adx_agent_store::{PoolIntent, ServiceMemberPhase};
 use serde::Deserialize;
@@ -14,8 +14,6 @@ const EXPRESSION: &str = r#"label_replace({__name__=~"adx_environment_(cpu_usage
 const CPU: &str = "adx_environment_cpu_usage_seconds_total";
 const MEMORY: &str = "adx_environment_memory_usage_bytes";
 const AGE: &str = "adx_environment_stats_age_seconds";
-// Filter stale replica samples before summing counts for the same execution.
-const DIRECT_IN_FLIGHT: &str = r#"label_replace(sum by (environment_id, runtime_id) (data_plane_ingress_environment_in_flight and (time() - timestamp(data_plane_ingress_environment_in_flight) <= 60)), "adx_metric", "direct_in_flight", "environment_id", ".+")"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,7 +59,7 @@ struct Tags {
 
 type RuntimeKey = (String, String);
 type RuntimeSamples = BTreeMap<RuntimeKey, Sample>;
-type DirectConcurrency = BTreeMap<RuntimeKey, u64>;
+
 type RuntimeHistory = BTreeMap<RuntimeKey, (Option<Sample>, Sample)>;
 
 #[derive(Clone)]
@@ -146,16 +144,6 @@ impl PrometheusSource {
         Ok(values)
     }
 
-    async fn direct_concurrency(&self, now: u64) -> Result<DirectConcurrency> {
-        let time = format!("{}.{:03}", now / 1000, now % 1000);
-        Ok(self
-            .query(DIRECT_IN_FLIGHT, &time)
-            .await?
-            .into_iter()
-            .map(|(key, count)| ((key.environment_id, key.runtime_id), count as u64))
-            .collect())
-    }
-
     pub(super) async fn samples(&self, now: u64) -> Result<RuntimeSamples> {
         let time = format!("{}.{:03}", now / 1000, now % 1000);
         let timestamps = [CPU, MEMORY, AGE].map(|name| {
@@ -208,24 +196,12 @@ impl Activator {
         &self,
         source: Option<&PrometheusSource>,
         previous: &mut RuntimeHistory,
+        settings: &PoolSettings,
     ) -> Result<()> {
         let now = self.state.service_time_ms().await?;
-        let (samples, direct) = match source {
-            Some(source) => {
-                let (samples, direct) =
-                    tokio::join!(source.samples(now), source.direct_concurrency(now));
-                let samples = samples.unwrap_or_else(|error| {
-                    tracing::warn!(%error, "Service resource metrics unavailable");
-                    RuntimeSamples::new()
-                });
-                let direct = direct
-                    .map_err(|error| {
-                        tracing::warn!(%error, "Service direct request metrics unavailable");
-                    })
-                    .ok();
-                (samples, direct)
-            }
-            None => (RuntimeSamples::new(), None),
+        let samples = match source {
+            Some(source) => source.samples(now).await?,
+            None => RuntimeSamples::new(),
         };
         let mut cursor = None;
         loop {
@@ -234,7 +210,7 @@ impl Activator {
             for (key, pool) in page {
                 cursor = Some(key);
                 if let Err(error) = self
-                    .sample_service_alias(&pool, now, &samples, direct.as_ref(), previous)
+                    .sample_service_alias(&pool, now, &samples, settings, previous)
                     .await
                 {
                     tracing::warn!(%error, "Service alias sampling incomplete");
@@ -261,31 +237,14 @@ impl Activator {
         pool: &PoolIntent,
         now: u64,
         samples: &RuntimeSamples,
-        direct: Option<&DirectConcurrency>,
+        settings: &PoolSettings,
         previous: &RuntimeHistory,
     ) -> Result<()> {
-        let period = u64::from(pool.policy.sample_period_seconds) * 1000;
-        if pool
-            .control
-            .last_observed
-            .as_ref()
-            .is_some_and(|last| now.saturating_sub(last.observed_at_ms) < period)
-        {
-            return Ok(());
-        }
-        let floor = pool
-            .policy
-            .floor(&pool.config.versions)
-            .map_err(Error::Invalid)?;
-        let baseline = pool
-            .policy
-            .weighted_targets(&pool.config.versions, floor)
-            .map_err(Error::Invalid)?;
-        let pressure = self.state.service_pressure(pool, now).await?;
+        let period = u64::from(settings.sample_period_seconds) * 1000;
         let members = self.observed_members(pool).await?;
         for member in &members {
             if member.drain_started_unix_ms.is_some_and(|since| {
-                now.saturating_sub(since) >= u64::from(pool.policy.drain_alert_seconds) * 1000
+                now.saturating_sub(since) >= u64::from(settings.drain_alert_seconds) * 1000
             }) {
                 tracing::warn!(
                     tenant = %pool.config.tenant, template = %pool.config.template, alias = %pool.config.alias,
@@ -295,81 +254,49 @@ impl Activator {
                 );
             }
         }
-        let mut observation = LoadObservation {
-            observed_at_ms: now,
-            demand: baseline.clone(),
-            complete: direct.is_some(),
-        };
-        for (version, required) in baseline {
-            let template = self
-                .template(&pool.config.tenant, &pool.config.template, &version)
-                .await?;
-            let mut normalized_cpu = 0.0;
-            let mut normalized_memory = 0.0;
-            let mut concurrency = u64::from(pressure.get(&version).copied().unwrap_or(0));
-            let mut ready = 0;
-            for member in members
-                .iter()
-                .filter(|member| member.binding.template_ref.name() == version)
-            {
-                if member.phase != ServiceMemberPhase::Ready || !member.route_ready {
-                    if member.phase != ServiceMemberPhase::Draining
-                        && member.phase != ServiceMemberPhase::Deleting
-                    {
-                        observation.complete = false;
-                    }
-                    continue;
-                }
-                ready += 1;
-                concurrency = concurrency.saturating_add(u64::from(member.running_requests));
-                let identity = (
-                    member.environment_id.clone(),
-                    member.runtime_id.clone().unwrap_or_default(),
-                );
-                if let Some(direct) = direct.and_then(|counts| counts.get(&identity)) {
-                    concurrency = concurrency.saturating_add(*direct);
-                }
-                let latest = samples.get(&identity).filter(|sample| {
-                    fresh(sample, now, period)
-                        && pool
-                            .control
-                            .last_observed
-                            .as_ref()
-                            .is_none_or(|last| sample.source_ms > last.observed_at_ms)
-                });
-                if let Some(latest) = latest {
-                    normalized_memory +=
-                        latest.memory_bytes / (template.resources.memory_mib as f64 * 1_048_576.0);
-                    if let Some(cpu_cores) = previous.get(&identity).and_then(|(before, last)| {
-                        let prior = if last.source_ms == latest.source_ms {
-                            before.as_ref()?
-                        } else {
-                            last
-                        };
-                        cpu_rate(prior, latest, now, period)
-                    }) {
-                        normalized_cpu +=
-                            cpu_cores / (template.resources.cpu_millis as f64 / 1000.0);
-                    } else {
-                        observation.complete = false;
-                    }
-                } else {
-                    observation.complete = false;
-                }
+        for m in members {
+            if m.phase != ServiceMemberPhase::Ready {
+                continue;
             }
-            observation.complete &= ready >= required;
-            let cpu =
-                (normalized_cpu * 100.0 / f64::from(pool.policy.target_cpu_percent)).ceil() as u32;
-            let mem = (normalized_memory * 100.0 / f64::from(pool.policy.target_memory_percent))
-                .ceil() as u32;
-            let conc =
-                u32::try_from(concurrency.div_ceil(u64::from(pool.policy.target_concurrency)))
-                    .unwrap_or(u32::MAX);
-            observation
-                .demand
-                .insert(version, required.max(cpu).max(mem).max(conc));
+            let id = (
+                m.environment_id.clone(),
+                m.runtime_id.clone().unwrap_or_default(),
+            );
+            let Some(sample) = samples.get(&id).filter(|s| fresh(s, now, period)) else {
+                continue;
+            };
+            let template = self
+                .template(
+                    &pool.config.tenant,
+                    &pool.config.template,
+                    m.binding.template_ref.name(),
+                )
+                .await?;
+            let cpu = previous.get(&id).and_then(|(older, last)| {
+                cpu_rate(
+                    if last.source_ms == sample.source_ms {
+                        older.as_ref()?
+                    } else {
+                        last
+                    },
+                    sample,
+                    now,
+                    period,
+                )
+            });
+            let high = sample.memory_bytes * 100.0
+                >= template.resources.memory_mib as f64
+                    * 1048576.0
+                    * f64::from(pool.policy.target_memory_percent)
+                || cpu.is_some_and(|cores| {
+                    cores * 100000.0
+                        >= template.resources.cpu_millis as f64
+                            * f64::from(pool.policy.target_cpu_percent)
+                });
+            if (high || cpu.is_some()) && self.state.observe_overload(&m, settings, high).await? {
+                tracing::warn!(alias=%pool.config.alias,version=%m.binding.template_ref.name(),"Sustained shared member overload");
+            }
         }
-        self.state.observe_service_load(pool, observation).await?;
         Ok(())
     }
 }

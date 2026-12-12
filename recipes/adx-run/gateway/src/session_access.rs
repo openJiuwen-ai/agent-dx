@@ -147,7 +147,15 @@ impl AgentApi {
         let Target::Template { name, template_ref } = &access.target else {
             return Ok(false);
         };
-        if !has_session(&access.backend_uri) {
+        let directed = access.binding_id.as_ref().filter(|id| {
+            id.strip_prefix("pool-")
+                .is_some_and(|value| value.len() == 36 && uuid::Uuid::parse_str(value).is_ok())
+        });
+        let has_id = has_session(&access.backend_uri);
+        if directed.is_some() && matches!(template_ref, TemplateRef::Version(_)) {
+            return Err(Error::Invalid("shared member requires its alias".into()));
+        }
+        if !has_id && directed.is_none() {
             return Ok(false);
         }
         let context = Arc::new(RequestContext::new(self.request_timeout));
@@ -179,9 +187,14 @@ impl AgentApi {
             Err(error) => return Err(error),
         };
         if !shared {
+            if directed.is_some() {
+                return Err(Error::Invalid(
+                    "shared member requires its owning pool".into(),
+                ));
+            }
             return Ok(false);
         }
-        if access.binding_id.is_some() {
+        if access.binding_id.is_some() && directed.is_none() {
             return Err(Error::Invalid(
                 "shared session access does not accept a Binding ID".into(),
             ));
@@ -199,7 +212,14 @@ impl AgentApi {
                 "shared session access does not accept CONNECT".into(),
             ));
         }
-        let (session, uri) = session_uri(&access.backend_uri)?;
+        let (session, uri) = if has_id {
+            session_uri(&access.backend_uri)?
+        } else {
+            (uuid::Uuid::new_v4().to_string(), access.backend_uri.clone())
+        };
+        request
+            .headers_mut()
+            .remove(adx_agent_core::target::BINDING_ID_HEADER);
         let request_id = match request.headers().get("x-request-id") {
             Some(value) => value
                 .to_str()
@@ -207,6 +227,9 @@ impl AgentApi {
                 .to_owned(),
             None => uuid::Uuid::new_v4().to_string(),
         };
+        let header = http::HeaderValue::from_str(&request_id)
+            .map_err(|_| Error::Invalid("invalid request ID".into()))?;
+        request.headers_mut().insert("x-request-id", header);
         let admission = AdmissionRequest {
             scope: adx_agent_core::session::SessionScope {
                 tenant: tenant.into(),
@@ -220,7 +243,14 @@ impl AgentApi {
                 protocol: access.protocol,
                 port: access.port,
             },
-            ttl_seconds: ttl(request.headers())?,
+            ttl_seconds: if has_id {
+                ttl(request.headers())?
+            } else {
+                Some(0)
+            },
+            member_id: directed.cloned(),
+            retry_of: None,
+            transient: !has_id,
             metadata_digest: Some(AdmissionRequest::metadata_digest(
                 request.method().as_str(),
                 &uri.to_string(),
@@ -261,36 +291,84 @@ impl AgentApi {
         request: Request<Incoming>,
         prepared: PreparedSession,
     ) -> Response<ProxyBody> {
-        let receipt = prepared.receipt;
+        let mut receipt = prepared.receipt;
         let tenant = receipt.request.scope.tenant.clone();
-        let route = match ingress
-            .resolve_route(
-                &receipt.mapping.environment_id,
-                receipt.port,
-                AccessKind::PortForwarding,
-                receipt.request.request_id.clone(),
-            )
-            .await
-        {
-            Ok(route)
-                if route.tenant_id == tenant
-                    && route.target.workload_id == receipt.mapping.runtime_id
-                    && !route.needs_resume =>
-            {
-                route
+        let mut delay = Duration::from_millis(20);
+        let mut refreshed = false;
+        let connection = loop {
+            let connect = async {
+                let route = ingress
+                    .resolve_route(
+                        &receipt.mapping.environment_id,
+                        receipt.port,
+                        AccessKind::PortForwarding,
+                        receipt.request.request_id.clone(),
+                    )
+                    .await?;
+                if route.target.workload_id != receipt.mapping.runtime_id || route.needs_resume {
+                    return Err(data_plane_gateway::ingress::IngressOpenError::RouteChanged);
+                }
+                ingress.connect_pinned_http(route, &tenant).await
+            };
+            use data_plane_gateway::ingress::IngressOpenError;
+            match tokio::time::timeout_at(prepared.context.deadline(), connect).await {
+                Ok(Ok(connection)) => break connection,
+                Ok(Err(
+                    error @ (IngressOpenError::Forbidden
+                    | IngressOpenError::Auth(_)
+                    | IngressOpenError::Draining),
+                )) => {
+                    self.finish_session(receipt, ReceiptUpdateKind::Complete);
+                    return error_response(error);
+                }
+                Err(_) => {
+                    self.finish_session(receipt, ReceiptUpdateKind::Complete);
+                    return agent_response::session_error_response(Error::Unavailable(
+                        "route deadline elapsed".into(),
+                    ));
+                }
+                Ok(Err(_)) => {}
             }
-            Ok(_) => {
+            if tokio::time::Instant::now() + delay >= prepared.context.deadline() {
                 self.finish_session(receipt, ReceiptUpdateKind::Complete);
                 return agent_response::session_error_response(Error::Unavailable(
-                    "admitted runtime route changed".into(),
+                    "no route to admitted runtime".into(),
                 ));
             }
-            Err(error) => {
-                self.finish_session(receipt, ReceiptUpdateKind::Complete);
-                return error_response(error);
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(500));
+            if !refreshed {
+                refreshed = true;
+                continue;
+            }
+            // Only a fenced, never-forwarded receipt on a stopped runtime can
+            // advance to the next attempt. Keep request and deadline intact.
+            if receipt.request.member_id.is_none() {
+                let mut retry = receipt.request.clone();
+                retry.retry_of = Some(receipt.admission_id.clone());
+                match self.managed.admit_service(&prepared.context, &retry).await {
+                    Ok(next)
+                        if next.request.owner == retry.owner
+                            && next.request.scope == retry.scope
+                            && next.request.request_id == retry.request_id
+                            && next.attempt > receipt.attempt =>
+                    {
+                        receipt = next;
+                        refreshed = false;
+                    }
+                    Ok(_) => {
+                        return agent_response::session_error_response(Error::OutcomeUnknown(
+                            "attempt identity mismatch".into(),
+                        ))
+                    }
+                    Err(Error::NotReady(_)) => {}
+                    Err(error) => {
+                        self.finish_session(receipt, ReceiptUpdateKind::Complete);
+                        return agent_response::session_error_response(error);
+                    }
+                }
             }
         };
-
         let scope = receipt.request.scope.clone();
         let protocol = receipt.request.service.protocol;
         let start_update = receipt_update(&receipt, ReceiptUpdateKind::Forwarding);
@@ -308,8 +386,13 @@ impl AgentApi {
         let _ = forwarding.send(());
         let started = std::time::Instant::now();
         let response = ingress
-            .proxy_pinned_http(request, route, &tenant, observer)
+            .proxy_pinned_http(request, connection, observer)
             .await;
+        if response.extensions().get::<ForwardEnd>() == Some(&ForwardEnd::Uncertain) {
+            return agent_response::session_error_response(Error::OutcomeUnknown(
+                "upstream disconnected before returning a response".into(),
+            ));
+        }
         tracing::debug!(
             target: "adx_service_metrics", event = "response_headers", tenant,
             template = %scope.template, alias = %scope.alias, ?protocol,

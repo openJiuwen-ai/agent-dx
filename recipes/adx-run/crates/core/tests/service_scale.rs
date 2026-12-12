@@ -1,102 +1,43 @@
-use adx_agent_core::service_pool::{
-    allocate_service_demands, LoadObservation, ResizeWindow, ScaleDirection,
-};
-use std::collections::BTreeMap;
-
+use adx_agent_core::service_pool::{Capacity, PoolSettings};
 #[test]
-fn demand_allocation_preserves_version_floors_and_weights_excess_demand() {
-    let floor = BTreeMap::from([("7".into(), 2), ("8".into(), 1)]);
-    let demand = BTreeMap::from([("7".into(), 5), ("8".into(), 3)]);
-    assert_eq!(
-        allocate_service_demands(&floor, &demand, 6),
-        [("7".into(), 4), ("8".into(), 2)].into()
-    );
-}
-
-#[test]
-fn autoscale_windows_require_consecutive_fresh_evidence() {
-    let mut out = ResizeWindow::default();
-    let mut input = ResizeWindow::default();
-    let targets = BTreeMap::from([("7".into(), 2)]);
-    let sample = |observed_at_ms, demand, complete| LoadObservation {
-        observed_at_ms,
-        demand: BTreeMap::from([("7".into(), demand)]),
-        complete,
-    };
-    assert!(out
-        .include(
-            &sample(1000, 4, false),
-            &targets,
-            ScaleDirection::Out,
-            1000,
-            2000
-        )
-        .is_none());
-    assert!(out
-        .include(
-            &sample(2000, 3, false),
-            &targets,
-            ScaleDirection::Out,
-            1000,
-            2000
-        )
-        .is_none());
-    assert_eq!(
-        out.include(
-            &sample(3000, 5, false),
-            &targets,
-            ScaleDirection::Out,
-            1000,
-            2000
-        ),
-        Some(BTreeMap::from([("7".into(), 3)]))
-    );
-    for time in [1000, 2000, 3000, 4000] {
-        assert!(input
-            .include(
-                &sample(time, 1, false),
-                &targets,
-                ScaleDirection::In,
-                1000,
-                2000
-            )
-            .is_none());
+fn capacity_examples_and_inflight_idempotence() {
+    for (ready, queued, free, pending, budget, expected) in [
+        (0, 3, 0, 0, 6, 1),
+        (1, 0, 0, 0, 5, 0),
+        (1, 1, 0, 0, 5, 1),
+        (1, 1, 0, 0, 5, 1),
+        (1, 9, 0, 1, 4, 2),
+        (1, 5, 2, 0, 5, 1),
+        (6, 5, 0, 0, 0, 0),
+    ] {
+        let mut snapshot = Capacity {
+            ready,
+            queued,
+            free,
+            pending,
+        };
+        let add = snapshot.additional(1, 4).min(budget);
+        assert_eq!(add, expected);
+        snapshot.pending += add;
+        assert_eq!(snapshot.additional(1, 4).min(budget - add), 0);
     }
-    assert!(input
-        .include(
-            &sample(5000, 1, true),
-            &targets,
-            ScaleDirection::In,
-            1000,
-            2000
-        )
-        .is_none());
-    assert!(input
-        .include(
-            &sample(8000, 1, true),
-            &targets,
-            ScaleDirection::In,
-            1000,
-            2000
-        )
-        .is_none());
-    assert!(input
-        .include(
-            &sample(9000, 1, true),
-            &targets,
-            ScaleDirection::In,
-            1000,
-            2000
-        )
-        .is_none());
+}
+#[test]
+fn settings_are_validated_after_merging() {
+    let defaults = PoolSettings::default();
+    assert_eq!(defaults.scale_in_window_seconds, 60);
+    assert!(defaults
+        .patch(&serde_json::json!({"scale_in_window_seconds":15}))
+        .unwrap_err()
+        .contains("15"));
+    assert!(defaults
+        .patch(&serde_json::json!({"reserved_replicas":1}))
+        .is_err());
     assert_eq!(
-        input.include(
-            &sample(10000, 1, true),
-            &targets,
-            ScaleDirection::In,
-            1000,
-            2000
-        ),
-        Some(BTreeMap::from([("7".into(), 1)]))
+        defaults
+            .patch(&serde_json::json!({"scale_in_window_seconds":120}))
+            .unwrap()
+            .sample_period_seconds,
+        10
     );
 }

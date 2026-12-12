@@ -2074,11 +2074,9 @@ async fn shared_alias_uses_session_only_when_requested() {
                   "versions":[{"version":"1","weight":1}]},
         "operation_id":"enable",
         "service_pool":{
-            "reserved_replicas":1,"min_replicas":1,"max_replicas":1,
+            "reserved_replicas":1,"max_replicas":1,
             "target_cpu_percent":80,"target_memory_percent":80,
-            "target_concurrency":1,"max_concurrency_per_replica":2,
-            "sample_period_seconds":10,"scale_out_window_seconds":20,"scale_in_window_seconds":40,
-            "scale_out_cooldown_seconds":0,"scale_in_cooldown_seconds":0,"drain_alert_seconds":30
+            "target_concurrency":3
         }
     }))
     .unwrap();
@@ -2173,33 +2171,31 @@ async fn shared_alias_uses_session_only_when_requested() {
 
     for (reference, id) in [
         ("stable", None),
+        ("stable", Some("pool-business")),
         ("1", Some(member.binding.binding_id.as_str())),
+        ("stable", Some(member.binding.binding_id.as_str())),
     ] {
         let mut builder = Request::get(format!(
             "/agent/http/echo?target=urn:adx:template:chat:{reference}"
         ))
-        .header("x-adx-auth", "Bearer tenant")
-        .header("x-adx-session-ttl-seconds", "invalid")
-        .header("x-adx-session-ttl-seconds", "duplicate");
+        .header("x-adx-auth", "Bearer tenant");
         if let Some(id) = id {
             builder = builder.header("x-adx-binding-id", id);
         }
         let mut request = builder.body(()).unwrap();
-        prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls)
-            .await
-            .unwrap();
-        assert!(!request.headers().contains_key("x-adx-session-ttl-seconds"));
-        assert!(request
-            .extensions()
-            .get::<crate::agent_access::BindingNotice>()
-            .is_some());
-        assert!(request
-            .extensions()
-            .get::<crate::session_access::PreparedSession>()
-            .is_none());
+        let result =
+            prepare_agent_data(&extension, &gateway, &mut request, IngressSecurity::Tls).await;
+        if reference == "1" {
+            assert!(result.is_err());
+            continue;
+        }
+        result.unwrap();
         assert_eq!(
-            direct_route(&request).unwrap().instance_id == member.environment_id,
-            id.is_some()
+            request
+                .extensions()
+                .get::<crate::session_access::PreparedSession>()
+                .is_some(),
+            id == Some(member.binding.binding_id.as_str())
         );
     }
 }

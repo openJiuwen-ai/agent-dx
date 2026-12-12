@@ -7,20 +7,12 @@ use std::{collections::BTreeMap, num::NonZeroU32};
 #[serde(deny_unknown_fields)]
 pub struct ServicePoolPolicy {
     pub reserved_replicas: u32,
-    pub min_replicas: u32,
     pub max_replicas: u32,
     pub target_cpu_percent: u8,
     pub target_memory_percent: u8,
     pub target_concurrency: u32,
-    pub max_concurrency_per_replica: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_wait_timeout_ms: Option<NonZeroU32>,
-    pub sample_period_seconds: u32,
-    pub scale_out_window_seconds: u32,
-    pub scale_in_window_seconds: u32,
-    pub scale_out_cooldown_seconds: u32,
-    pub scale_in_cooldown_seconds: u32,
-    pub drain_alert_seconds: u32,
 }
 
 impl ServicePoolPolicy {
@@ -30,7 +22,10 @@ impl ServicePoolPolicy {
         if positive == 0 {
             return Err("a shared alias requires an active version".into());
         }
-        let floor = self.reserved_replicas.max(self.min_replicas).max(positive);
+        if self.max_replicas == 0 {
+            return Err("service_pool.max_replicas must be positive".into());
+        }
+        let floor = self.reserved_replicas;
         if floor > self.max_replicas {
             return Err("service pool floor exceeds max_replicas".into());
         }
@@ -45,26 +40,21 @@ impl ServicePoolPolicy {
         {
             return Err("service pool utilization targets must be between 1 and 100".into());
         }
-        if self.target_concurrency == 0
-            || self.target_concurrency > self.max_concurrency_per_replica
-        {
-            return Err("target_concurrency must be positive and at most the member limit".into());
+        if self.target_concurrency == 0 {
+            return Err("service_pool.target_concurrency must be positive".into());
         }
-        let period = self.sample_period_seconds;
-        if period == 0
-            || self.scale_out_window_seconds / period < 2
-            || !self.scale_out_window_seconds.is_multiple_of(period)
-            || !self.scale_in_window_seconds.is_multiple_of(period)
-            || self.scale_in_window_seconds < self.scale_out_window_seconds
-            || self.drain_alert_seconds == 0
+        if self.reserved_replicas == self.max_replicas
+            && self
+                .weighted_targets(versions, self.reserved_replicas)?
+                .values()
+                .any(|n| *n == 0)
         {
-            return Err("invalid service pool sampling, observation or drain window".into());
+            return Err("service_pool.max_replicas leaves no room for a positive version without a reservation".into());
         }
         Ok(())
     }
 
-    /// Allocate one replica to each positive version, then allocate the
-    /// remainder proportionally. Equal remainders use numeric version order.
+    /// Largest remainder allocation with numeric version order as the tie breaker.
     pub fn weighted_targets(
         &self,
         versions: &[VersionWeight],
@@ -75,8 +65,7 @@ impl ServicePoolPolicy {
             return Err("service pool target is outside its capacity bounds".into());
         }
         let positive: Vec<_> = versions.iter().filter(|entry| entry.weight > 0).collect();
-        let count = u32::try_from(positive.len()).map_err(|_| "too many active versions")?;
-        let extra = total - count;
+
         let weight = positive
             .iter()
             .try_fold(0_u64, |sum, entry| sum.checked_add(entry.weight))
@@ -84,11 +73,11 @@ impl ServicePoolPolicy {
         let mut allocated = 0;
         let mut targets = Vec::with_capacity(positive.len());
         for entry in positive {
-            let numerator = u128::from(extra) * u128::from(entry.weight);
+            let numerator = u128::from(total) * u128::from(entry.weight);
             let share =
                 u32::try_from(numerator / weight).map_err(|_| "replica allocation overflow")?;
             allocated += share;
-            targets.push((entry.version.clone(), 1 + share, numerator % weight));
+            targets.push((entry.version.clone(), share, numerator % weight));
         }
         targets.sort_by(|(left, _, a), (right, _, b)| {
             b.cmp(a)
@@ -96,7 +85,7 @@ impl ServicePoolPolicy {
                 .then_with(|| left.cmp(right))
         });
         let unallocated =
-            usize::try_from(extra - allocated).map_err(|_| "replica allocation overflow")?;
+            usize::try_from(total - allocated).map_err(|_| "replica allocation overflow")?;
         for target in targets.iter_mut().take(unallocated) {
             target.1 += 1;
         }
@@ -113,168 +102,113 @@ impl ServicePoolPolicy {
     }
 }
 
-/// One sample from the trusted metrics source and current Store counters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoadObservation {
-    pub observed_at_ms: u64,
-    pub demand: BTreeMap<String, u32>,
-    pub complete: bool,
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Capacity {
+    pub ready: u32,
+    pub queued: u32,
+    pub free: u32,
+    pub pending: u32,
+}
+impl Capacity {
+    pub fn additional(self, floor: u32, concurrency: u32) -> u32 {
+        let baseline = floor
+            .saturating_sub(self.ready)
+            .saturating_sub(self.pending);
+        let gap = self
+            .queued
+            .saturating_sub(self.free)
+            .saturating_sub(self.pending.saturating_mul(concurrency));
+        baseline.max(gap.div_ceil(concurrency.max(1)))
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum ScaleDirection {
-    Out,
-    In,
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PoolSettings {
+    pub sample_period_seconds: u32,
+    pub scale_out_window_seconds: u32,
+    pub scale_in_window_seconds: u32,
+    pub scale_out_cooldown_seconds: u32,
+    pub scale_in_cooldown_seconds: u32,
+    pub drain_alert_seconds: u32,
 }
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ResizeWindow {
-    first_ms: Option<u64>,
-    last_ms: Option<u64>,
-    evidence: BTreeMap<String, u32>,
-}
-
-impl ResizeWindow {
-    /// Keep conservative demand across consecutive samples in one direction.
-    pub fn include(
-        &mut self,
-        sample: &LoadObservation,
-        targets: &BTreeMap<String, u32>,
-        direction: ScaleDirection,
-        period_ms: u64,
-        window_ms: u64,
-    ) -> Option<BTreeMap<String, u32>> {
-        let now = sample.observed_at_ms;
-        if self.last_ms.is_some_and(|previous| previous >= now) {
-            return None;
+impl Default for PoolSettings {
+    fn default() -> Self {
+        Self {
+            sample_period_seconds: 10,
+            scale_out_window_seconds: 20,
+            scale_in_window_seconds: 60,
+            scale_out_cooldown_seconds: 0,
+            scale_in_cooldown_seconds: 0,
+            drain_alert_seconds: 60,
         }
-        if self
-            .last_ms
-            .is_some_and(|previous| now - previous > period_ms.saturating_mul(2))
+    }
+}
+impl PoolSettings {
+    pub fn patch(&self, changes: &serde_json::Value) -> Result<Self, String> {
+        let fields = changes
+            .as_object()
+            .filter(|o| !o.is_empty())
+            .ok_or("changes must be a nonempty object")?;
+        let mut next = self.clone();
+        for (k, v) in fields {
+            let n = v
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| format!("changes.{k}={v} must be an unsigned 32-bit integer"))?;
+            match k.as_str() {
+                "sample_period_seconds" => next.sample_period_seconds = n,
+                "scale_out_window_seconds" => next.scale_out_window_seconds = n,
+                "scale_in_window_seconds" => next.scale_in_window_seconds = n,
+                "scale_out_cooldown_seconds" => next.scale_out_cooldown_seconds = n,
+                "scale_in_cooldown_seconds" => next.scale_in_cooldown_seconds = n,
+                "drain_alert_seconds" => next.drain_alert_seconds = n,
+                _ => return Err(format!("unknown changes.{k}, remove this field")),
+            }
+        }
+        let p = next.sample_period_seconds;
+        let out = next.scale_out_window_seconds;
+        let inward = next.scale_in_window_seconds;
+        if p == 0
+            || out / p < 2
+            || !out.is_multiple_of(p)
+            || inward < out
+            || !inward.is_multiple_of(p)
         {
-            *self = Self::default();
+            return Err(format!("sample_period_seconds={p} must be positive, scale_out_window_seconds={out} must be at least two periods, scale_in_window_seconds={inward} must be at least the outer window, both must be multiples of the period"));
         }
-        let candidate = match direction {
-            ScaleDirection::Out
-                if sample.demand.iter().any(|(version, demand)| {
-                    *demand > targets.get(version).copied().unwrap_or(0)
-                }) =>
-            {
-                targets
-                    .iter()
-                    .map(|(version, target)| {
-                        (
-                            version.clone(),
-                            (*target).max(sample.demand.get(version).copied().unwrap_or(0)),
-                        )
-                    })
-                    .collect::<BTreeMap<_, _>>()
-            }
-            ScaleDirection::In
-                if sample.complete
-                    && targets.iter().all(|(version, target)| {
-                        sample
-                            .demand
-                            .get(version)
-                            .is_some_and(|demand| demand <= target)
-                    })
-                    && targets.iter().any(|(version, target)| {
-                        sample
-                            .demand
-                            .get(version)
-                            .is_some_and(|demand| demand < target)
-                    }) =>
-            {
-                sample.demand.clone()
-            }
-            _ => {
-                *self = Self::default();
-                return None;
-            }
-        };
-        let first = *self.first_ms.get_or_insert(now);
-        self.last_ms = Some(now);
-        for (version, contribution) in candidate {
-            let entry = self.evidence.entry(version).or_insert(contribution);
-            *entry = match direction {
-                ScaleDirection::Out => (*entry).min(contribution),
-                ScaleDirection::In => (*entry).max(contribution),
-            };
+        if next.drain_alert_seconds == 0 {
+            return Err("drain_alert_seconds=0 must be positive".into());
         }
-        (now - first >= window_ms && &self.evidence != targets).then(|| self.evidence.clone())
+        Ok(next)
     }
 }
 
-/// Assign each version its floor, then distribute scarce remaining slots by demand above its floor.
-pub fn allocate_service_demands(
-    floor: &BTreeMap<String, u32>,
-    demand: &BTreeMap<String, u32>,
-    maximum: u32,
-) -> BTreeMap<String, u32> {
-    let mut targets = floor.clone();
-    let floor_total: u64 = floor.values().copied().map(u64::from).sum();
-    let extras: Vec<_> = floor
-        .iter()
-        .map(|(version, base)| {
-            let additional = demand
-                .get(version)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(*base);
-            (version, additional)
-        })
-        .collect();
-    let total: u64 = extras.iter().map(|(_, value)| u64::from(*value)).sum();
-    if total == 0 {
-        return targets;
-    }
-    let budget = u64::from(maximum).saturating_sub(floor_total).min(total);
-    let mut shares: Vec<_> = extras
-        .into_iter()
-        .map(|(version, demand)| {
-            let product = u128::from(budget) * u128::from(demand);
-            (
-                version,
-                product / u128::from(total),
-                product % u128::from(total),
-            )
-        })
-        .collect();
-    shares.sort_by(|(left, _, a), (right, _, b)| {
-        b.cmp(a)
-            .then_with(|| left.len().cmp(&right.len()))
-            .then_with(|| left.cmp(right))
-    });
-    let used: u128 = shares.iter().map(|(_, share, _)| share).sum();
-    let remaining = u128::from(budget) - used;
-    for (index, (version, share, _)) in shares.into_iter().enumerate() {
-        if let Some(target) = targets.get_mut(version) {
-            let add = share + u128::from((index as u128) < remaining);
-            *target = target.saturating_add(u32::try_from(add).unwrap_or(u32::MAX));
-        }
-    }
-    targets
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsPatch {
+    pub expected_revision: String,
+    pub changes: serde_json::Value,
 }
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsRequest {
+    pub actor: String,
+    pub patch: Option<SettingsPatch>,
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ScaleControl {
     pub manual_target: Option<u32>,
     pub retiring: bool,
-    pub last_observed: Option<LoadObservation>,
-    pub out: ResizeWindow,
-    pub inward: ResizeWindow,
     pub last_scale_out_ms: Option<u64>,
     pub last_scale_in_ms: Option<u64>,
+    pub capacity: BTreeMap<String, Capacity>,
+    /// Durable, not-yet-dispatched elastic reservations count against the same physical budget.
+    pub pending_creates: BTreeMap<String, Vec<String>>,
+    /// Creation to first routable observation, oldest first per version.
+    pub startup_ms: BTreeMap<String, Vec<u64>>,
+    pub demand_sequence: u64,
+    pub settings_revision: Option<String>,
 }
-
-impl ScaleControl {
-    pub fn reset_windows(&mut self) {
-        self.out = ResizeWindow::default();
-        self.inward = ResizeWindow::default();
-        self.last_observed = None;
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PoolQueryKind {

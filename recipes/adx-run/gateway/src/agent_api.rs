@@ -236,7 +236,8 @@ impl AgentApi {
             let adx_agent_core::TemplateRef::Alias(alias) = &template_ref else {
                 return Err(Error::NotFound);
             };
-            let input: AliasInput = decode_body(body).await?;
+            let bytes = read_body(body).await?;
+            let input:AliasInput=serde_json::from_slice(&bytes).map_err(|e| Error::Invalid(format!("invalid alias or service_pool field, check the six business fields and remove unknown fields: {e}")))?;
             let request = adx_agent_core::activator::AliasUpdate {
                 config: adx_agent_core::alias::AliasConfig {
                     tenant: tenant.into(),

@@ -35,6 +35,11 @@ pub struct ServiceMember {
     pub phase: ServiceMemberPhase,
     pub running_requests: u32,
     pub sessions: u32,
+    pub idle_since_ms: Option<u64>,
+    pub overloaded_until_ms: Option<u64>,
+    pub overload_since_ms: Option<u64>,
+    pub created_ms: u64,
+    pub ready_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,16 +335,42 @@ impl AgentState {
             {
                 return Ok(());
             }
+            let mut checks = vec![check(&key, &record)];
+            let mut writes = Vec::new();
+            if phase != ServiceMemberPhase::Ready || !route_ready {
+                member.idle_since_ms = None;
+            } else if member.ready_ms.is_none() {
+                let now = self.store.time_ms().await?;
+                member.ready_ms = Some(now);
+                let binding = &member.binding;
+                let pool_key = Key::new(
+                    "service-pool",
+                    &[&binding.tenant, &binding.template, &member.alias],
+                )?;
+                let row = self
+                    .store
+                    .get(&pool_key)
+                    .await?
+                    .ok_or_else(|| Error::Conflict("pool removed".into()))?;
+                let mut pool: PoolIntent = row.decode()?;
+                let history = pool
+                    .control
+                    .startup_ms
+                    .entry(binding.template_ref.name().into())
+                    .or_default();
+                history.push(now.saturating_sub(member.created_ms));
+                history.drain(..history.len().saturating_sub(32));
+                checks.push(check(&pool_key, &row));
+                writes.push(put(&pool_key, &pool)?);
+            }
             member.phase = phase;
             member.route_ready = route_ready;
             member.runtime_id = runtime_id.map(str::to_owned);
             member.runtime_deletion_retained |= route_ready;
+            writes.push(put(&key, &member)?);
             if self
                 .store
-                .commit(&Transaction::new(
-                    vec![check(&key, &record)],
-                    vec![put(&key, &member)?],
-                )?)
+                .commit(&Transaction::new(checks, writes)?)
                 .await?
             {
                 return Ok(());
@@ -585,7 +616,21 @@ impl AgentState {
             .await?
             .filter(|template| template.shared_service)
             .ok_or_else(|| Error::Invalid("version cannot serve shared requests".into()))?;
-        let id = uuid::Uuid::new_v4().to_string();
+        let snapshot = self
+            .store
+            .get(&pool_key)
+            .await?
+            .ok_or_else(|| Error::Conflict("pool removed".into()))?
+            .decode::<crate::PoolIntent>()?;
+        let task = snapshot
+            .control
+            .pending_creates
+            .get(version)
+            .and_then(|ids| ids.last())
+            .cloned();
+        let id = task
+            .clone()
+            .unwrap_or_else(|| format!("pool-{}", uuid::Uuid::new_v4()));
         let scope = Scope {
             tenant: alias.tenant.clone(),
             template: alias.template.clone(),
@@ -615,6 +660,11 @@ impl AgentState {
             phase: ServiceMemberPhase::Starting,
             running_requests: 0,
             sessions: 0,
+            idle_since_ms: None,
+            overloaded_until_ms: None,
+            overload_since_ms: None,
+            created_ms: self.store.time_ms().await?,
+            ready_ms: None,
         };
         let binding = AgentBinding {
             scope: scope.clone(),
@@ -658,6 +708,45 @@ impl AgentState {
                 ));
             }
             let allocated = pool.allocated_by_version.get(version).copied().unwrap_or(0);
+            let mut checks = vec![check(&pool_key, &record)];
+            let next = pool
+                .control
+                .pending_creates
+                .get(version)
+                .and_then(|ids| ids.last());
+            if next != task.as_ref() {
+                return Ok(None);
+            }
+            if task.is_some() {
+                let (settings, _) = self.settings_snapshot().await?;
+                if settings.expected.as_ref().map(|v| v.as_str())
+                    != pool.control.settings_revision.as_deref()
+                {
+                    return Ok(None);
+                }
+                checks.push(settings);
+                let (qcheck, mut queue) = self
+                    .queue_snapshot(&alias.tenant, &alias.template, &alias.alias)
+                    .await?;
+                let now = self.store.time_ms().await?;
+                if queue.prune(now)
+                    || queue.sequence != pool.control.demand_sequence
+                    || !queue
+                        .items
+                        .iter()
+                        .any(|w| w.version == version && w.pinned.is_none())
+                {
+                    self.pool_wake.notify_one();
+                    return Ok(None);
+                }
+                checks.push(qcheck);
+                if let Some(ids) = pool.control.pending_creates.get_mut(version) {
+                    ids.pop();
+                    if ids.is_empty() {
+                        pool.control.pending_creates.remove(version);
+                    }
+                }
+            }
             if pool.physical_members() >= u64::from(pool.policy.max_replicas)
                 || allocated
                     .saturating_sub(pool.draining_by_version.get(version).copied().unwrap_or(0))
@@ -667,7 +756,6 @@ impl AgentState {
             }
             pool.allocated_by_version
                 .insert(version.into(), allocated + 1);
-            let mut checks = vec![check(&pool_key, &record)];
             checks.extend(records.iter().map(|put| Check {
                 key: put.key.clone(),
                 expected: None,
@@ -691,7 +779,7 @@ impl AgentState {
 }
 
 impl ServiceMember {
-    fn key(&self) -> Result<Key> {
+    pub(crate) fn key(&self) -> Result<Key> {
         member_key(
             &self.binding.tenant,
             &self.binding.template,

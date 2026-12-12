@@ -41,7 +41,7 @@ pub use route_watch::RouteWatcher;
 pub use server::{
     error_response, parse_static_routes, replace_request_path, response_text, tls_required,
     CommandWatchConfig, FrontendGuard, FrontendWork, Ingress, IngressOpenError, IngressSecurity,
-    IngressStream, ProxyBody, StaticRoute,
+    IngressStream, PinnedHttp, ProxyBody, StaticRoute,
 };
 #[cfg(feature = "activity-client")]
 pub use service::{IngressReadiness, IngressService};

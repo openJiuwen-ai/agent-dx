@@ -2352,24 +2352,32 @@ impl Ingress {
             .unwrap_or_else(|(response, _)| response)
     }
 
-    /// Forward one HTTP request or WebSocket on the authorized, fixed running generation.
+    /// Authenticate and connect without consuming a request. A caller can resolve
+    /// the same execution again after a route change, before sending any bytes.
+    pub async fn connect_pinned_http(
+        &self,
+        route: RouteHandle,
+        tenant: &str,
+    ) -> Result<PinnedHttp, IngressOpenError> {
+        self.authorize(&route, tenant)?;
+        if route.needs_resume || !self.route_is_current(&route) {
+            return Err(IngressOpenError::RouteChanged);
+        }
+        let stream = self.open_pinned_stream(route.clone()).await?;
+        if !self.route_is_current(&route) {
+            return Err(IngressOpenError::RouteChanged);
+        }
+        Ok(PinnedHttp { route, stream })
+    }
+
+    /// Forward once on an already authorized connection.
     pub async fn proxy_pinned_http(
         &self,
         request: Request<Incoming>,
-        route: RouteHandle,
-        tenant: &str,
+        connection: PinnedHttp,
         mut observer: ForwardObserver,
     ) -> Response<ProxyBody> {
-        if let Err(error) = self.authorize(&route, tenant) {
-            return error_response(error);
-        }
-        if route.needs_resume || !self.route_is_current(&route) {
-            return error_response(IngressOpenError::RouteChanged);
-        }
-        let stream = match self.open_pinned_stream(route.clone()).await {
-            Ok(stream) => stream,
-            Err(error) => return error_response(IngressOpenError::Connect(error)),
-        };
+        let PinnedHttp { route, stream } = connection;
         let cancelled = stream.cancelled.clone();
         observer.upstream_cancellation = Some(stream.stream.cancellation_handle());
         let resolver = self.resolver.clone();
@@ -3506,10 +3514,14 @@ where
     {
         Ok(response) => response,
         Err(error) => {
+            let mut response = plain(StatusCode::BAD_GATEWAY, &error.to_string());
             if let Some(observer) = observer.as_mut() {
                 observer.finish(ForwardEnd::Uncertain);
+                // Only a local transport failure carries this marker. Never
+                // reinterpret a status returned by the upstream application.
+                response.extensions_mut().insert(ForwardEnd::Uncertain);
             }
-            return plain(StatusCode::BAD_GATEWAY, &error.to_string());
+            return response;
         }
     };
     response.headers_mut().remove("x-adx-error-code");
@@ -3658,6 +3670,12 @@ pub enum IngressOpenError {
     RouteChanged,
     #[error("Relay connection failed: {0}")]
     Connect(#[from] io::Error),
+}
+
+/// An authorized connection bound to a single route generation.
+pub struct PinnedHttp {
+    route: RouteHandle,
+    stream: IngressStream,
 }
 
 #[derive(Clone)]

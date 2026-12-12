@@ -201,6 +201,9 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
             port: None,
         },
         ttl_seconds: Some(0),
+        member_id: None,
+        retry_of: None,
+        transient: false,
         metadata_digest: None,
     };
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
@@ -395,12 +398,8 @@ fn alias(name: &str, replicas: u32) -> AliasUpdate {
         },
         "operation_id": "initial",
         "service_pool": {
-            "reserved_replicas": replicas, "min_replicas": 1, "max_replicas": 3,
-            "target_cpu_percent": 65, "target_memory_percent": 70, "target_concurrency": 6,
-            "max_concurrency_per_replica": 8, "sample_period_seconds": 30,
-            "scale_out_window_seconds": 60, "scale_in_window_seconds": 300,
-            "scale_out_cooldown_seconds": 30, "scale_in_cooldown_seconds": 300,
-            "drain_alert_seconds": 900
+            "reserved_replicas": replicas, "max_replicas": 3,
+            "target_cpu_percent": 65, "target_memory_percent": 70, "target_concurrency":8
         }
     }))
     .unwrap()
@@ -575,6 +574,9 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
             port: None,
         },
         ttl_seconds: Some(120),
+        member_id: None,
+        retry_of: None,
+        transient: false,
         metadata_digest: None,
     };
     let mut admitted = Vec::new();
@@ -841,6 +843,9 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
             port: None,
         },
         ttl_seconds: Some(600),
+        member_id: None,
+        retry_of: None,
+        transient: false,
         metadata_digest: None,
     };
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
@@ -925,8 +930,12 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
             .try_admit_service(&idle_request, deadline)
             .await
             .unwrap(),
-        Admission::WaitingForReplacement
+        Admission::Full {
+            new_session: true,
+            ..
+        }
     ));
+    assert!(state.cancel_wait(&idle_request).await.unwrap());
     let replacement = &current[0].1;
     let replacement_runtime = format!("runtime-{}", replacement.environment_id);
     platform
@@ -1046,6 +1055,9 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
             port: None,
         },
         ttl_seconds: ttl,
+        member_id: None,
+        retry_of: None,
+        transient: false,
         metadata_digest: None,
     };
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
@@ -1067,10 +1079,23 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
             .phase,
         ServiceMemberPhase::Draining
     );
-    assert!(state
-        .try_admit_service(&call("first", "new", None), deadline)
+    assert!(matches!(
+        state
+            .try_admit_service(&call("first", "new", None), deadline)
+            .await
+            .unwrap(),
+        Admission::Full {
+            new_session: true,
+            ..
+        }
+    ));
+    let switched = state
+        .service_pool("tenant", "chat", "prod")
         .await
-        .is_err());
+        .unwrap()
+        .unwrap();
+    assert_eq!(switched.config.select("new").unwrap(), "2");
+    assert_eq!(state.waiting_counts(&switched).await.unwrap(), (1, 0));
     let last = call("end", "old", Some(0));
     let Admission::Reserved(end) = state.try_admit_service(&last, deadline).await.unwrap() else {
         panic!("closing request")

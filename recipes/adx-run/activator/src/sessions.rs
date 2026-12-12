@@ -27,7 +27,14 @@ impl Activator {
         )
         .await
         .map_err(|_| Error::Unavailable("request deadline expired before admission".into()))??;
+        if request.retry_of.is_some() {
+            self.state.prepare_unsent_retry(request).await?;
+        }
         let mut wait_deadline = None;
+        let mut cancellation = CancelWait {
+            state: self.state.clone(),
+            request: None,
+        };
         let jitter = u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 20);
         loop {
             let now = self.state.service_time_ms().await?;
@@ -37,13 +44,32 @@ impl Activator {
                 ));
             }
             let deadline = wait_deadline.unwrap_or(request_deadline);
+            if now >= deadline {
+                if self.state.cancel_wait(request).await? {
+                    cancellation.request = None;
+                    return Err(Error::AdmissionWaitTimeout);
+                }
+                if self.state.has_service_receipt(request).await? {
+                    return Err(Error::OutcomeUnknown("admission raced timeout".into()));
+                }
+                return Err(Error::AdmissionWaitTimeout);
+            }
             match self
                 .state
                 .try_admit_service_with_progress(request, deadline, Some(progress))
                 .await?
             {
-                Admission::Reserved(receipt) => return Ok(receipt),
+                Admission::Reserved(receipt) => {
+                    cancellation.request = None;
+                    return Ok(receipt);
+                }
+                Admission::QueueFull => return Err(Error::AdmissionQueueFull),
                 Admission::Duplicate(receipt) => {
+                    if request.retry_of.as_deref() == Some(receipt.admission_id.as_str())
+                        && receipt.phase == adx_agent_core::session::ReceiptPhase::Reserved
+                    {
+                        return Err(Error::NotReady("waiting for old runtime evidence".into()));
+                    }
                     return Err(Error::Conflict(format!(
                         "request already has an admission receipt in phase {:?}",
                         receipt.phase
@@ -53,40 +79,19 @@ impl Activator {
                     return Err(Error::Unavailable("admission deadline elapsed".into()))
                 }
                 Admission::WaitingForReplacement => {
-                    wait_deadline = None;
                     let remaining =
                         request_deadline.saturating_sub(self.state.service_time_ms().await?);
                     tokio::time::sleep(Duration::from_millis((100 + jitter).min(remaining))).await;
                 }
-                Admission::Full {
-                    wait_ms,
-                    version,
-                    new_session,
-                } => {
-                    let now = self.state.service_time_ms().await?;
-                    if now >= request_deadline {
-                        return Err(Error::Unavailable(
-                            "request deadline expired before admission".into(),
-                        ));
-                    }
+                Admission::Full { wait_ms, .. } => {
+                    cancellation.request.get_or_insert_with(|| request.clone());
                     let stop = *wait_deadline.get_or_insert_with(|| {
                         now.saturating_add(u64::from(wait_ms)).min(request_deadline)
                     });
-                    if now >= stop {
-                        if new_session {
-                            let state = self.state.clone();
-                            let request = request.clone();
-                            tokio::spawn(async move {
-                                if let Err(error) =
-                                    state.record_new_session_rejection(&request, &version).await
-                                {
-                                    tracing::warn!(%error, "Service backpressure sample not confirmed");
-                                }
-                            });
-                        }
-                        return Err(Error::AdmissionWaitTimeout);
-                    }
-                    tokio::time::sleep(Duration::from_millis((20 + jitter).min(stop - now))).await;
+                    tokio::time::sleep(Duration::from_millis(
+                        (20 + jitter).min(stop.saturating_sub(now)),
+                    ))
+                    .await;
                 }
             }
         }
@@ -182,5 +187,22 @@ impl Activator {
             return Err(Error::NotFound);
         }
         Ok(())
+    }
+}
+
+struct CancelWait {
+    state: adx_agent_store::AgentState,
+    request: Option<AdmissionRequest>,
+}
+impl Drop for CancelWait {
+    fn drop(&mut self) {
+        if let Some(request) = self.request.take() {
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                if let Err(e) = state.cancel_wait(&request).await {
+                    tracing::warn!(%e,"wait cancellation not confirmed");
+                }
+            });
+        }
     }
 }

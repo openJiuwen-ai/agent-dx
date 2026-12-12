@@ -17,6 +17,8 @@ mod service_admin;
 mod service_pool;
 mod service_scale;
 mod session;
+mod settings;
+mod waiting;
 pub use service_pool::{
     RuntimeDeletionRetention, RuntimeFailureEvidence, ServiceMember, ServiceMemberPhase,
 };
@@ -65,12 +67,6 @@ impl Index {
             adx_agent_core::encode_key(&[tenant, template, reference.kind(), reference.name()])
         )))
     }
-    pub(crate) fn service_pressure(tenant: &str, template: &str, alias: &str) -> Self {
-        Self(format!(
-            "service-pressure:{}",
-            adx_agent_core::encode_key(&[tenant, template, alias])
-        ))
-    }
     pub(crate) fn service_pools() -> Self {
         Self("all-service-pools".into())
     }
@@ -109,7 +105,9 @@ impl Key {
                 | "service-member-binding"
                 | "service-member-environment"
                 | "service-runtime-retention"
-                | "service-pressure"
+                | "service-waiters"
+                | "pool-settings"
+                | "pool-settings-audit"
                 | "service-session"
                 | "service-active-session"
                 | "service-receipt"
@@ -134,9 +132,6 @@ impl Key {
                     adx_agent_core::encode_key(&[tenant, template, alias, member])
                 )));
             }
-        }
-        if let ("service-pressure", [tenant, template, alias, ..]) = (kind, parts) {
-            indexes.push(Index::service_pressure(tenant, template, alias));
         }
         if kind == "service-pool" {
             indexes.push(Index::service_pools());
@@ -273,12 +268,18 @@ impl Transaction {
         Self::with_deletes(checks, puts, Vec::new())
     }
     pub fn with_deletes(checks: Vec<Check>, puts: Vec<Put>, deletes: Vec<Key>) -> Result<Self> {
-        if checks.is_empty()
-            || (puts.is_empty() && deletes.is_empty())
-            || checks.len() > adx_agent_core::limits::TRANSACTION_CHECKS
-        {
+        if checks.len() > adx_agent_core::limits::TRANSACTION_CHECKS {
+            return Err(Error::Invalid("transaction check limit exceeded".into()));
+        }
+        Self::checked_writes(checks, puts, deletes)
+    }
+
+    // The planner also fences each member of one server-enumerated pool. The
+    // public transaction limit still applies to caller-provided batches.
+    fn checked_writes(checks: Vec<Check>, puts: Vec<Put>, deletes: Vec<Key>) -> Result<Self> {
+        if checks.is_empty() || (puts.is_empty() && deletes.is_empty()) {
             return Err(Error::Invalid(
-                "transaction requires 1..128 checks and at least one write".into(),
+                "transaction requires at least one check and one write".into(),
             ));
         }
         let mut seen = BTreeSet::new();

@@ -38,8 +38,9 @@ fn route(path: &str) -> Option<Vec<&str>> {
     matches!(parts.as_slice(), [_, "aliases", _, "service-pool", ..]).then_some(parts)
 }
 
+const SETTINGS: &str = "/api/agent/v2/ops/service-pool/settings";
 pub(crate) fn matches(path: &str) -> bool {
-    route(path).is_some()
+    path == SETTINGS || route(path).is_some()
 }
 
 impl AgentApi {
@@ -49,6 +50,30 @@ impl AgentApi {
         tenant: &str,
     ) -> Response<ProxyBody> {
         let context = RequestContext::new(self.request_timeout);
+        if request.uri().path() == SETTINGS {
+            let result = context
+                .run(async {
+                    let patch = match *request.method() {
+                        Method::GET => None,
+                        Method::PATCH => Some(decode_body(request.into_body()).await?),
+                        _ => return Err(Error::Invalid("settings requires GET or PATCH".into())),
+                    };
+                    self.managed
+                        .pool_settings(
+                            &context,
+                            &adx_agent_core::service_pool::SettingsRequest {
+                                actor: tenant.to_owned(),
+                                patch,
+                            },
+                        )
+                        .await
+                })
+                .await;
+            return match result {
+                Ok(v) => json_response(StatusCode::OK, &v, None),
+                Err(e) => crate::agent_response::error_response(e, None),
+            };
+        }
         match context
             .run(self.handle_service_pool(request, tenant, &context))
             .await

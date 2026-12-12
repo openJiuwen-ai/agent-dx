@@ -20,6 +20,15 @@ use std::{
 /// Product operations exposed by the Activator service client.
 #[async_trait]
 pub trait Control: Send + Sync {
+    async fn pool_settings(
+        &self,
+        _ctx: &RequestContext,
+        _request: &adx_agent_core::service_pool::SettingsRequest,
+    ) -> Result<serde_json::Value> {
+        Err(Error::Unsupported(
+            "service pool settings unavailable".into(),
+        ))
+    }
     async fn query_service_pool(
         &self,
         _ctx: &RequestContext,
@@ -353,6 +362,20 @@ impl ActivatorClient {
 
 #[async_trait]
 impl Control for ActivatorClient {
+    async fn pool_settings(
+        &self,
+        ctx: &RequestContext,
+        request: &adx_agent_core::service_pool::SettingsRequest,
+    ) -> Result<serde_json::Value> {
+        self.request(
+            ctx,
+            "pools/settings",
+            request,
+            request.patch.is_some(),
+            None,
+        )
+        .await
+    }
     async fn query_service_pool(
         &self,
         ctx: &RequestContext,

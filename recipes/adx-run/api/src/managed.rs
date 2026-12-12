@@ -26,6 +26,13 @@ impl ManagedService {
             templates: Mutex::new(BoundedCache::new(1024)),
         }
     }
+    pub async fn pool_settings(
+        &self,
+        ctx: &RequestContext,
+        request: &service_pool::SettingsRequest,
+    ) -> Result<serde_json::Value> {
+        self.control.pool_settings(ctx, request).await
+    }
     pub async fn query_service_pool(
         &self,
         ctx: &RequestContext,

@@ -60,6 +60,7 @@ struct PageCursor {
 
 #[derive(Clone)]
 pub struct AgentState {
+    pub(crate) pool_wake: Arc<tokio::sync::Notify>,
     pub(crate) store: Arc<dyn Repository>,
     templates: Arc<Mutex<BoundedCache<Key, TemplateCell>>>,
 }
@@ -92,6 +93,7 @@ impl AgentState {
     pub fn new(store: Arc<dyn Repository>) -> Self {
         Self {
             store,
+            pool_wake: Default::default(),
             templates: Arc::new(Mutex::new(BoundedCache::new(TEMPLATE_CACHE_ENTRIES))),
         }
     }

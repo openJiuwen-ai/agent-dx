@@ -239,11 +239,9 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 "config": {"tenant":"tenant", "template":"chat", "alias":"prod", "seed":"seed",
                     "versions":[{"version":"1", "weight":1}]},
                 "operation_id":"enable",
-                "service_pool": {"reserved_replicas":1, "min_replicas":1, "max_replicas":1,
+                "service_pool": {"reserved_replicas":1, "max_replicas":1,
                     "target_cpu_percent":65, "target_memory_percent":70,
-                    "target_concurrency":6, "max_concurrency_per_replica":8,
-                    "sample_period_seconds":30, "scale_out_window_seconds":60, "scale_in_window_seconds":300,
-                    "scale_out_cooldown_seconds":30, "scale_in_cooldown_seconds":300, "drain_alert_seconds":900}
+                    "target_concurrency":8}
             })).unwrap();
             let alias = state.update_alias(&alias).await.unwrap();
             let member = state.reserve_service_member(&alias.config, &alias.revision, "1", None).await.unwrap().unwrap();
@@ -261,12 +259,25 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 let input = AdmissionRequest {
                     scope: SessionScope { tenant:"tenant".into(), template:"chat".into(), alias:"prod".into(), session:"S1".into() },
                     request_id: format!("existing-{index}"), owner:"fixture".into(),
-                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), metadata_digest: None,
+                    service: ServiceSelector { protocol:Protocol::Http, port:None }, ttl_seconds:Some(120), member_id: None,retry_of:None,transient:false,metadata_digest: None,
                 };
                 let adx_agent_core::session::Admission::Reserved(receipt) =
                     state.try_admit_service(&input, adx_agent_core::unix_time_millis()+1000).await.unwrap()
                 else { panic!("expected fixture reservation") };
                 occupied.push((input, receipt));
+            }
+            for (token, expected) in [
+                (None, hyper::StatusCode::UNAUTHORIZED),
+                (Some("Bearer test-user"), hyper::StatusCode::OK),
+                (Some("Bearer other-user"), hyper::StatusCode::OK),
+            ] {
+                let mut request = hyper::Request::get("/api/agent/v2/ops/service-pool/settings").header("Host", "localhost");
+                if let Some(value) = token {
+                    request = request.header("X-ADX-AUTH", value);
+                }
+                let response = sender.send_request(request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
+                assert_eq!(response.status(), expected);
+                let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
             }
             let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
             for (tenant_key, expected) in [

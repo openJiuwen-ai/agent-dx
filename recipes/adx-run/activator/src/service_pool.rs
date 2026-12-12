@@ -20,26 +20,96 @@ impl Activator {
         metrics: Option<metrics::PrometheusSource>,
     ) {
         let service = Arc::downgrade(self);
+        let state = self.state.clone();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let reconcile = wake.clone();
         tokio::spawn(async move {
-            let mut previous = Default::default();
-            let mut ticker = tokio::time::interval(Duration::from_secs(3));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                ticker.tick().await;
+                tokio::select! {_=ticker.tick()=>{},_=reconcile.notified()=>{}}
                 let Some(service) = service.upgrade() else {
                     break;
                 };
                 if let Err(error) = service.reconcile_service_pools(routes.as_ref()).await {
-                    tracing::warn!(%error, "Service pool scan incomplete");
-                }
-                if let Err(error) = service
-                    .sample_service_capacity(metrics.as_ref(), &mut previous)
-                    .await
-                {
-                    tracing::warn!(%error, "Service pool capacity sample incomplete");
+                    tracing::warn!(%error,"Service pool scan incomplete");
                 }
             }
         });
+        let service = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut fallback = tokio::time::interval(Duration::from_secs(1));
+            fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let event = tokio::select! {_=state.pool_changed()=>true,_=fallback.tick()=>false};
+                if event {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let Some(service) = service.upgrade() else {
+                    break;
+                };
+                if let Err(error) = service.plan_capacity(event, &wake).await {
+                    tracing::warn!(%error,"Service capacity planning failed");
+                }
+            }
+        });
+        let service = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut previous = std::collections::BTreeMap::new();
+            let mut last_period = None;
+            loop {
+                let Some(service) = service.upgrade() else {
+                    break;
+                };
+                let period = match service.state.effective_pool_settings().await {
+                    Ok(settings) => {
+                        if last_period.replace(settings.sample_period_seconds)
+                            != Some(settings.sample_period_seconds)
+                        {
+                            previous.clear();
+                        }
+                        if let Err(error) = service
+                            .sample_service_capacity(metrics.as_ref(), &mut previous, &settings)
+                            .await
+                        {
+                            tracing::warn!(%error,"Service resource sampling failed");
+                        }
+                        settings.sample_period_seconds
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error,"Settings unavailable");
+                        1
+                    }
+                };
+                tokio::time::sleep(Duration::from_secs(u64::from(period))).await;
+            }
+        });
+    }
+    async fn plan_capacity(&self, event: bool, wake: &tokio::sync::Notify) -> Result<()> {
+        let mut cursor = None;
+        loop {
+            let page = self
+                .state
+                .service_pools(cursor.as_deref(), BATCH_SIZE)
+                .await?;
+            let more = page.len() == BATCH_SIZE;
+            for (key, pool) in page {
+                cursor = Some(key);
+                match self.state.plan_service_capacity(&pool).await {
+                    Ok(true) => {
+                        tracing::info!(tenant=%pool.config.tenant,alias=%pool.config.alias,event,"Service capacity updated");
+                        wake.notify_one();
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(tenant=%pool.config.tenant,alias=%pool.config.alias,%error,"Service pool plan failed")
+                    }
+                }
+            }
+            if !more {
+                return Ok(());
+            }
+        }
     }
 
     pub async fn reconcile_service_pools(&self, routes: &dyn RouteReadiness) -> Result<()> {

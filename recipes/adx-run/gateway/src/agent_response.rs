@@ -59,7 +59,7 @@ pub(crate) fn error_response(error: Error, trace: Option<&str>) -> Response<Prox
         Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Conflict(_) => StatusCode::CONFLICT,
-        Error::AdmissionWaitTimeout => StatusCode::TOO_MANY_REQUESTS,
+        Error::AdmissionWaitTimeout | Error::AdmissionQueueFull => StatusCode::TOO_MANY_REQUESTS,
         Error::NotReady(_)
         | Error::Unavailable(_)
         | Error::OutcomeUnknown(_)
@@ -79,6 +79,13 @@ pub(crate) fn session_error_response(error: Error) -> Response<ProxyBody> {
             "INVALID_ARGUMENT",
             "invalid_session_access",
             "never",
+            "not_started",
+        ),
+        Error::AdmissionQueueFull => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "RESOURCE_EXHAUSTED",
+            "admission_queue_full",
+            "after_backoff",
             "not_started",
         ),
         Error::AdmissionWaitTimeout => (

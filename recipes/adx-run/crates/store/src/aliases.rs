@@ -33,7 +33,13 @@ impl PoolIntent {
             .values()
             .copied()
             .map(u64::from)
-            .sum()
+            .sum::<u64>()
+            + self
+                .control
+                .pending_creates
+                .values()
+                .map(|ids| ids.len() as u64)
+                .sum::<u64>()
     }
 }
 
@@ -307,17 +313,41 @@ impl AgentState {
         let mut writes = vec![value];
         if let Some(policy) = effective {
             let floor = policy.floor(&config.versions).map_err(Error::Invalid)?;
-            let control = Self::reuse_scale_state(saved_pool.as_ref());
+            let mut control = saved_pool
+                .as_ref()
+                .map(|p| p.control.clone())
+                .unwrap_or_default();
+            control.capacity.clear();
+            control
+                .startup_ms
+                .retain(|v, _| config.versions.iter().any(|entry| entry.version == *v));
+            control.pending_creates.clear();
             let target = control.manual_target.unwrap_or(floor);
+            let mut targets = if control.retiring {
+                Default::default()
+            } else {
+                policy
+                    .weighted_targets(&config.versions, target)
+                    .map_err(Error::Invalid)?
+            };
+            // A policy refresh is not an instruction to evict active elastic members.
+            if let Some(old) = saved_pool
+                .as_ref()
+                .filter(|_| control.manual_target.is_none() && !control.retiring)
+            {
+                for (v, n) in &mut targets {
+                    let count = old
+                        .allocated_by_version
+                        .get(v)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(old.draining_by_version.get(v).copied().unwrap_or(0));
+                    *n = (*n).max(count);
+                }
+            }
             let intent = PoolIntent {
                 scale_revision: Revision::new().as_str().into(),
-                target_by_version: if control.retiring {
-                    Default::default()
-                } else {
-                    policy
-                        .weighted_targets(&config.versions, target)
-                        .map_err(Error::Invalid)?
-                },
+                target_by_version: targets,
                 control,
                 config: config.clone(),
                 draining_by_version: saved_pool

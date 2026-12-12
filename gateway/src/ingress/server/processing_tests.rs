@@ -90,18 +90,23 @@ async fn disconnected_http_client_settles_after_upstream_closes() {
                 let _ = finish.send(end);
             });
             async move {
-                Ok::<_, Infallible>(
-                    proxy_http_observed(
-                        request,
-                        backend,
-                        "test",
-                        None,
-                        Arc::new(FrontendWork::default()),
-                        Some(observer),
-                        || true,
-                    )
-                    .await,
+                let response = proxy_http_observed(
+                    request,
+                    backend,
+                    "test",
+                    None,
+                    Arc::new(FrontendWork::default()),
+                    Some(observer),
+                    || true,
                 )
+                .await;
+                if !disconnect {
+                    assert_eq!(
+                        response.extensions().get::<ForwardEnd>(),
+                        Some(&ForwardEnd::Uncertain)
+                    );
+                }
+                Ok::<_, Infallible>(response)
             }
         });
         let server = tokio::spawn(async move {

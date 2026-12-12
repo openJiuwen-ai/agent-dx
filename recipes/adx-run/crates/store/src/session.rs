@@ -112,20 +112,60 @@ impl AgentState {
         let session_key = session_key(scope)?;
         let receipt_key = receipt_key(request)?;
         for _ in 0..limits::CAS_ATTEMPTS {
-            if let Some(receipt) = self.read_service_receipt(request, &receipt_key).await? {
-                return Ok(Admission::Duplicate(receipt));
-            }
+            let (receipt_check, attempt) = match self.store.get(&receipt_key).await? {
+                Some(row) => {
+                    let prior = checked_receipt(request, &row)?;
+                    if request.retry_of.as_deref() != Some(&prior.admission_id)
+                        || prior.request.owner != request.owner
+                        || !prior.unsent
+                        || prior.phase != ReceiptPhase::Completed
+                        || request.member_id.is_some()
+                    {
+                        return Ok(Admission::Duplicate(prior));
+                    }
+                    (
+                        check(&receipt_key, &row),
+                        prior
+                            .attempt
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Conflict("attempt overflow".into()))?,
+                    )
+                }
+                None if request.retry_of.is_some() => {
+                    return Err(Error::Conflict("prior attempt missing".into()))
+                }
+                None => (missing(&receipt_key), 1),
+            };
             let pool_record =
                 self.store.get(&pool_key).await?.ok_or_else(|| {
                     Error::Invalid("target alias has no shared service pool".into())
                 })?;
             let pool: PoolIntent = pool_record.decode()?;
+            let (queue_check, mut queue) = self
+                .queue_snapshot(&scope.tenant, &scope.template, &scope.alias)
+                .await?;
             let session_record = self.store.get(&session_key).await?;
             let saved = session_record
                 .as_ref()
                 .map(Record::decode::<Session>)
                 .transpose()?;
             let now = self.store.time_ms().await?;
+            if queue.items.iter().any(|w| {
+                w.matches(request)
+                    && w.owner != request.owner
+                    && w.until > now
+                    && w.live_until > now
+            }) {
+                return Err(Error::Conflict("request already waiting".into()));
+            }
+            if queue
+                .items
+                .iter()
+                .any(|w| w.matches(request) && w.until <= now)
+            {
+                return Ok(Admission::DeadlineElapsed);
+            }
+            queue.prune(now);
             if let Some(session) = &saved {
                 if matches!(session.phase, SessionPhase::Closing | SessionPhase::Closed) {
                     return Err(Error::Conflict("session is no longer open".into()));
@@ -141,6 +181,15 @@ impl AgentState {
                         .await?;
                     // Re-read the pool and Session before admitting against the current alias.
                     continue;
+                }
+                if request
+                    .member_id
+                    .as_ref()
+                    .is_some_and(|id| id != &session.mapping.member_id)
+                {
+                    return Err(Error::Conflict(
+                        "requested member differs from Session affinity".into(),
+                    ));
                 }
             }
             if pool.control.retiring && saved.is_none() {
@@ -177,13 +226,32 @@ impl AgentState {
             } else {
                 false
             };
-            let version = match &saved {
-                Some(session) if !replacing => session.mapping.version.clone(),
-                _ => pool
-                    .config
+            let directed = if let Some(id) = &request.member_id {
+                let k = member_key(&scope.tenant, &scope.template, &scope.alias, id)?;
+                let row =
+                    self.store.get(&k).await?.ok_or_else(|| {
+                        Error::Invalid("member does not belong to this pool".into())
+                    })?;
+                let member: ServiceMember = row.decode()?;
+                if member.phase != ServiceMemberPhase::Ready
+                    || !member.route_ready
+                    || member.runtime_id.is_none()
+                {
+                    return Err(Error::Unavailable("requested member unavailable".into()));
+                }
+                Some((k, row, member))
+            } else {
+                None
+            };
+            let version = if let Some((_, _, member)) = &directed {
+                member.binding.template_ref.name().to_owned()
+            } else if let Some(session) = saved.as_ref().filter(|_| !replacing) {
+                session.mapping.version.clone()
+            } else {
+                pool.config
                     .select(&scope.session)
                     .map_err(Error::Invalid)?
-                    .to_owned(),
+                    .to_owned()
             };
             let template = self
                 .template(&scope.tenant, &scope.template, &version)
@@ -193,36 +261,100 @@ impl AgentState {
                 .service
                 .select(&template.service)
                 .map_err(Error::Invalid)?;
+            let pinned = request.member_id.clone().or_else(|| {
+                saved
+                    .as_ref()
+                    .filter(|_| !replacing)
+                    .map(|s| s.mapping.member_id.clone())
+            });
             let candidate = match &saved {
                 Some(session) if !replacing => self.pinned_candidate(session).await?,
+                _ if directed.is_some() => directed,
                 _ => {
-                    let exclude = saved
-                        .as_ref()
-                        .map(|session| session.mapping.member_id.as_str());
+                    let exclude = saved.as_ref().map(|s| s.mapping.member_id.as_str());
                     self.new_session_candidate(scope, &version, exclude).await?
                 }
             };
-            let Some((key, member_record, mut member)) = candidate else {
-                if saved.is_some() && !pool.control.retiring {
-                    return Ok(Admission::WaitingForReplacement);
-                }
-                return Err(Error::Unavailable(
-                    "selected version has no ready member".into(),
-                ));
-            };
-            if member.running_requests >= pool.policy.max_concurrency_per_replica {
-                if replacing {
-                    return Ok(Admission::WaitingForReplacement);
-                }
-                return Ok(Admission::Full {
-                    wait_ms: pool.policy.admission_wait_ms(&template),
-                    version,
-                    new_session: saved.is_none(),
-                });
-            }
             if deadline <= now {
                 return Ok(Admission::DeadlineElapsed);
             }
+            if candidate.is_none() && pinned.is_some() {
+                return Ok(Admission::WaitingForReplacement);
+            }
+            let available = candidate.filter(|(_, _, m)| {
+                m.running_requests < pool.policy.target_concurrency
+                    && queue.turn(request, &version, &m.binding.binding_id, pinned.is_some())
+            });
+            let Some((key, member_record, mut member)) = available else {
+                let wait_ms = pool.policy.admission_wait_ms(&template);
+                let until = now.saturating_add(u64::from(wait_ms)).min(deadline);
+                let new_session = pinned.is_none();
+                let mut changed = false;
+                let before = queue.sequence;
+                let stop = if let Some(w) = queue.items.iter_mut().find(|w| w.matches(request)) {
+                    if w.live_until <= now.saturating_add(250) {
+                        w.live_until = now.saturating_add(500);
+                        changed = true;
+                    }
+                    w.until
+                } else {
+                    if queue.items.len() >= 1000
+                        || queue
+                            .items
+                            .iter()
+                            .filter(|w| w.session == scope.session)
+                            .count()
+                            >= 32
+                    {
+                        return Ok(Admission::QueueFull);
+                    }
+                    if new_session && !queue.items.iter().any(|w| w.session == scope.session) {
+                        queue.changed(now);
+                    }
+                    queue.items.push(crate::waiting::Waiter {
+                        session: scope.session.clone(),
+                        id: request.request_id.clone(),
+                        owner: request.owner.clone(),
+                        version: version.clone(),
+                        pinned,
+                        until,
+                        live_until: now.saturating_add(500),
+                        since: now,
+                    });
+                    changed = true;
+                    until
+                };
+                if changed {
+                    let checks = vec![
+                        check(&pool_key, &pool_record),
+                        receipt_check.clone(),
+                        queue_check.clone(),
+                        Check {
+                            key: session_key.clone(),
+                            expected: session_record.as_ref().map(|r| r.revision.clone()),
+                        },
+                    ];
+                    let mut writes = vec![put(&queue_check.key, &queue)?];
+                    if let Some(mut session) =
+                        saved.filter(|s| !replacing && s.idle_deadline_unix_ms.is_some())
+                    {
+                        session.idle_deadline_unix_ms = None;
+                        writes.push(put(&session_key, &session)?);
+                    }
+                    let tx = Transaction::new(checks, writes)?.with_time_bounds(None, Some(stop));
+                    if !self.store.commit(&tx).await? {
+                        continue;
+                    }
+                    if before != queue.sequence {
+                        self.pool_wake.notify_one();
+                    }
+                }
+                return Ok(Admission::Full {
+                    wait_ms: u32::try_from(stop.saturating_sub(now)).unwrap_or(wait_ms),
+                    new_session,
+                });
+            };
+            member.idle_since_ms = None;
             let attach = replacing || saved.is_none();
             let idle_cutoff = saved
                 .as_ref()
@@ -261,6 +393,8 @@ impl AgentState {
             increment(&mut session.in_flight)?;
             increment(&mut member.running_requests)?;
             let receipt = Receipt {
+                attempt,
+                unsent: false,
                 admission_id: uuid::Uuid::new_v4().to_string(),
                 request: request.clone(),
                 mapping: session.mapping.clone(),
@@ -277,7 +411,7 @@ impl AgentState {
                     key: session_key.clone(),
                     expected: session_record.map(|record| record.revision),
                 },
-                missing(&receipt_key),
+                receipt_check,
                 missing(&unsettled),
             ];
             let mut writes = vec![
@@ -285,6 +419,11 @@ impl AgentState {
                 put(&receipt_key, &receipt)?,
                 put(&unsettled, &receipt.request)?,
             ];
+            if !queue.items.is_empty() {
+                queue.admitted(request, &member.binding.binding_id);
+                writes.push(put(&queue_check.key, &queue)?);
+            }
+            checks.push(queue_check);
             let mut deletes = Vec::new();
             if let Some((old_key, old_record, mut old_member)) = old_attachment {
                 let previous_mapping = previous_mapping
@@ -335,6 +474,43 @@ impl AgentState {
         Err(Error::Conflict("service admission contention".into()))
     }
 
+    /// The caller still owns the unconsumed HTTP request. Never infer that
+    /// Forwarding or Suspect receipts are safe to repeat from teardown alone.
+    pub async fn prepare_unsent_retry(&self, request: &AdmissionRequest) -> Result<()> {
+        let Some(previous) = self
+            .read_service_receipt(request, &receipt_key(request)?)
+            .await?
+        else {
+            return Err(Error::Conflict("attempt missing".into()));
+        };
+        if previous.request.owner != request.owner
+            || request.retry_of.as_deref() != Some(&previous.admission_id)
+            || request.member_id.is_some()
+        {
+            return Err(Error::Conflict("attempt owner changed".into()));
+        }
+        if previous.phase == ReceiptPhase::Reserved {
+            let member = self
+                .service_member_by_environment(
+                    &request.scope.tenant,
+                    &previous.mapping.environment_id,
+                )
+                .await?;
+            if member.as_ref().is_some_and(|m| {
+                m.old_runtime_stopped()
+                    && m.generation == previous.mapping.binding_generation
+                    && m.runtime_id.as_deref() == Some(&previous.mapping.runtime_id)
+            }) {
+                self.complete_service_request(request, &previous.admission_id)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn has_service_receipt(&self, r: &AdmissionRequest) -> Result<bool> {
+        Ok(self.store.get(&receipt_key(r)?).await?.is_some())
+    }
     async fn read_service_receipt(
         &self,
         request: &AdmissionRequest,
@@ -343,16 +519,7 @@ impl AgentState {
         let Some(record) = self.store.get(key).await? else {
             return Ok(None);
         };
-        let receipt: Receipt = record.decode()?;
-        if receipt.request.service.protocol != request.service.protocol
-            || receipt.request.service.port != request.service.port
-            || receipt.request.effective_ttl_seconds() != request.effective_ttl_seconds()
-            || receipt.request.metadata_digest != request.metadata_digest
-        {
-            return Err(Error::Conflict(
-                "request ID was used with different admission parameters".into(),
-            ));
-        }
+        let receipt = checked_receipt(request, &record)?;
         Ok(Some(receipt))
     }
 
@@ -384,6 +551,7 @@ impl AgentState {
         version: &str,
         exclude_member: Option<&str>,
     ) -> Result<Option<(Key, Record, ServiceMember)>> {
+        let now = self.store.time_ms().await?;
         let index = Index::service_members(&scope.tenant, &scope.template, &scope.alias);
         let mut cursor = None;
         let mut candidate: Option<(Key, Record, ServiceMember)> = None;
@@ -394,6 +562,7 @@ impl AgentState {
                 cursor = Some(position);
                 let member: ServiceMember = record.decode()?;
                 if member.phase == ServiceMemberPhase::Ready
+                    && member.overloaded_until_ms.is_none_or(|t| t <= now)
                     && exclude_member != Some(member.binding.binding_id.as_str())
                     && member.binding.template_ref.name() == version
                     && member.route_ready
@@ -492,6 +661,7 @@ impl AgentState {
                 member.phase = ServiceMemberPhase::Unknown;
             }
             member.route_ready = false;
+            member.idle_since_ms = None;
             // Older Activators use this field to skip deleting the Environment.
             member.old_runtime_terminated |= evidence == RuntimeFailureEvidence::EnvironmentDeleted;
             member.runtime_teardown_confirmed |= evidence == RuntimeFailureEvidence::RuntimeStopped;
@@ -669,6 +839,27 @@ impl AgentState {
         };
         let session: Session = record.decode()?;
         let now = self.store.time_ms().await?;
+        if session.phase == SessionPhase::Active
+            && session.in_flight == 0
+            && session.idle_deadline_unix_ms.is_none()
+        {
+            let (qcheck, mut queue) = self
+                .queue_snapshot(&scope.tenant, &scope.template, &scope.alias)
+                .await?;
+            queue.prune(now);
+            if !queue.items.iter().any(|w| w.session == scope.session) {
+                let mut idle = session;
+                idle.idle_deadline_unix_ms =
+                    Some(now.saturating_add(u64::from(idle.effective_ttl_seconds) * 1000));
+                self.store
+                    .commit(&Transaction::new(
+                        vec![qcheck, check(&key, &record)],
+                        vec![put(&key, &idle)?],
+                    )?)
+                    .await?;
+            }
+            return Ok(());
+        }
         if matches!(
             session.phase,
             SessionPhase::Active | SessionPhase::RecoveryRequired
@@ -871,6 +1062,8 @@ impl AgentState {
             decrement(&mut session.in_flight)?;
             session.last_activity_unix_ms = now;
             receipt.updated_unix_ms = now;
+            receipt.unsent =
+                receipt.phase == ReceiptPhase::Reserved && member.old_runtime_stopped();
             receipt.phase = ReceiptPhase::Completed;
             let mut checks = vec![
                 check(&receipt_key, &receipt_record),
@@ -879,6 +1072,15 @@ impl AgentState {
                 check(&unsettled, &unsettled_record),
             ];
             let mut deletes = vec![unsettled];
+            let (qcheck, mut queue) = self
+                .queue_snapshot(
+                    &request.scope.tenant,
+                    &request.scope.template,
+                    &request.scope.alias,
+                )
+                .await?;
+            queue.prune(now);
+            checks.push(qcheck);
             if session.in_flight == 0 {
                 if session.phase == SessionPhase::Closing {
                     let active = active_key(&session.scope, &session.mapping)?;
@@ -889,25 +1091,30 @@ impl AgentState {
                     deletes.push(active);
                     session.phase = SessionPhase::Closed;
                     decrement(&mut member.sessions)?;
-                } else {
+                } else if !queue
+                    .items
+                    .iter()
+                    .any(|w| w.session == request.scope.session)
+                {
                     session.idle_deadline_unix_ms = Some(
                         now.checked_add(u64::from(session.effective_ttl_seconds) * 1000)
                             .ok_or_else(|| Error::Corrupt("session deadline overflow".into()))?,
                     );
                 }
             }
-            let writes = vec![
-                put(&receipt_key, &receipt)?,
-                put(&session_key, &session)?,
-                put(&member_key, &member)?,
-            ];
+            let mut writes = vec![put(&receipt_key, &receipt)?, put(&member_key, &member)?];
+            if receipt.request.transient {
+                deletes.push(session_key.clone());
+            } else {
+                writes.push(put(&session_key, &session)?);
+            }
             let mut tx = Transaction::with_deletes(checks, writes, deletes)?
                 .with_time_bounds(
                     expired_reservation.then_some(receipt.lease_until_unix_ms),
                     None,
                 )
                 .retain(&receipt_key, HISTORY_RETENTION_MS)?;
-            if session.phase == SessionPhase::Closed {
+            if session.phase == SessionPhase::Closed && !receipt.request.transient {
                 tx = tx.retain(&session_key, HISTORY_RETENTION_MS)?;
             }
             match self.store.commit(&tx).await {
@@ -942,12 +1149,8 @@ pub(crate) fn mapped_member_key(scope: &SessionScope, mapping: &SessionMapping) 
     )
 }
 
-fn order(member: &ServiceMember) -> (u32, u32, &str) {
-    (
-        member.running_requests,
-        member.sessions,
-        &member.binding.binding_id,
-    )
+fn order(member: &ServiceMember) -> (u32, &str) {
+    (member.running_requests, &member.binding.binding_id)
 }
 
 fn increment(value: &mut u32) -> Result<()> {
@@ -962,4 +1165,19 @@ fn decrement(value: &mut u32) -> Result<()> {
         .checked_sub(1)
         .ok_or_else(|| Error::Corrupt("service pool counter underflow".into()))?;
     Ok(())
+}
+
+fn checked_receipt(request: &AdmissionRequest, record: &Record) -> Result<Receipt> {
+    let receipt: Receipt = record.decode()?;
+    if receipt.request.member_id != request.member_id
+        || receipt.request.service.protocol != request.service.protocol
+        || receipt.request.service.port != request.service.port
+        || receipt.request.effective_ttl_seconds() != request.effective_ttl_seconds()
+        || receipt.request.metadata_digest != request.metadata_digest
+    {
+        return Err(Error::Conflict(
+            "request ID was used with different admission parameters".into(),
+        ));
+    }
+    Ok(receipt)
 }

@@ -51,7 +51,7 @@ pub(crate) fn failure(error: Error) -> Response {
         Error::Invalid(_) => StatusCode::BAD_REQUEST,
         Error::NotFound => StatusCode::NOT_FOUND,
         Error::Conflict(_) => StatusCode::CONFLICT,
-        Error::AdmissionWaitTimeout => StatusCode::TOO_MANY_REQUESTS,
+        Error::AdmissionWaitTimeout | Error::AdmissionQueueFull => StatusCode::TOO_MANY_REQUESTS,
         Error::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     };
@@ -145,6 +145,7 @@ pub fn router_with_readiness(
         .route("/internal/adx/v1/aliases/put", post(update_alias))
         .route("/internal/adx/v1/prewarm/retire", post(retire_golden))
         .route("/internal/adx/v1/pools/query", post(query_service_pool))
+        .route("/internal/adx/v1/pools/settings", post(pool_settings))
         .route("/internal/adx/v1/pools/command", post(command_service_pool))
         .route("/internal/adx/v1/sessions/admit", post(admit_service))
         .route("/internal/adx/v1/sessions/receipt", post(update_receipt))
@@ -226,6 +227,24 @@ async fn update_alias(
         Err(error) => failure(error),
     }
 }
+async fn pool_settings(
+    State(service): State<Service>,
+    axum::Extension(progress): axum::Extension<Arc<RequestProgress>>,
+    Json(input): Json<adx_agent_core::service_pool::SettingsRequest>,
+) -> Response {
+    let activator = match service.activator() {
+        Ok(a) => a,
+        Err(e) => return failure(e),
+    };
+    if input.patch.is_some() {
+        progress.start_write();
+    }
+    match activator.state.pool_settings(&input).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => failure(e.into()),
+    }
+}
+
 async fn query_service_pool(
     State(service): State<Service>,
     Json(query): Json<adx_agent_core::service_pool::PoolQuery>,
