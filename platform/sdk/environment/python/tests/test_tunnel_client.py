@@ -18,6 +18,7 @@ from adx_environment import tunnel_client
 from adx_environment.tunnel_client import TunnelClient
 from adx_environment.tunnel_protocol import BinaryEnvelope, BinaryKind, hello_frame
 from websockets.asyncio.server import serve
+from websockets.protocol import State
 
 
 class RecordingUpstream:
@@ -849,6 +850,114 @@ class TunnelClientRelayCleanupTests(unittest.IsolatedAsyncioTestCase):
         await self._check_relay_cleanup(cancel_proxy=True)
 
 
+class TunnelPolicyReconnectTests(unittest.IsolatedAsyncioTestCase, TunnelClient):
+    async def reconnect_delays(self, events):
+        """Drive the real reconnect loop and record backoff before each dial."""
+        TunnelClient.__init__(self, "127.0.0.1:1")
+        self._loop = asyncio.get_running_loop()
+        yield_once = asyncio.sleep
+        attempts = iter(events)
+        delays = []
+
+        async def backoff(seconds):
+            delays.append(seconds)
+
+        def connect(*_args, **_kwargs):
+            event = next(attempts, "stop")
+            delays.append("dial")
+            if event == "failed":
+                raise OSError("dial failed")
+            ws = mock.MagicMock()
+            ws.event = event
+            ws.state = State.OPEN
+            ws.send = mock.AsyncMock()
+            ws.transport.is_closing.return_value = False
+            context = mock.MagicMock()
+            context.__aenter__.return_value = ws
+            return context
+
+        async def proxy(ws, _context):
+            if ws.event == "stop":
+                self._stopping.set()
+                return
+            if ws.event == "peer":
+                return
+            if ws.event == "lost":
+                raise ConnectionResetError("connection lost")
+            self.reconnect()
+            if ws.event == "duplicate":
+                self.reconnect()
+            if ws.event == "timeout":
+                self._connected.clear()
+            if ws.event == "closing":
+                ws.transport.is_closing.return_value = True
+            if ws.event == "close_frame":
+                ws.state = State.CLOSING
+            if ws.event == "shutdown":
+                self._stopping.set()
+            await yield_once(0)
+            if ws.event in ("timeout", "timeout_after_abort"):
+                raise asyncio.TimeoutError("heartbeat")
+            if ws.event == "cancel":
+                raise asyncio.CancelledError()
+            if ws.event == "duplicate":
+                ws.transport.abort.assert_called_once_with()
+
+        with (
+            mock.patch.object(tunnel_client.ws_client, "connect", connect),
+            mock.patch.object(self, "_proxy_loop", proxy),
+            mock.patch.object(tunnel_client.asyncio, "sleep", backoff),
+        ):
+            try:
+                await self._connect_loop("ws://localhost/tunnel")
+            finally:
+                await self._close_shared_http_client()
+        return delays
+
+    async def test_policy_reconnect_skips_only_the_first_backoff(self):
+        self.assertEqual(
+            await self.reconnect_delays(["policy", "failed", "failed", "peer"]),
+            ["dial", "dial", 1, "dial", 2, "dial", 3, "dial"],
+        )
+
+    async def test_consecutive_policy_updates_do_not_affect_the_next_disconnect(self):
+        self.assertEqual(
+            await self.reconnect_delays(["policy", "policy", "lost"]),
+            ["dial", "dial", "dial", 1, "dial"],
+        )
+        self.assertEqual(await self.reconnect_delays(["duplicate", "peer"]), ["dial", "dial", 1, "dial"])
+
+    async def test_policy_notification_during_close_does_not_bypass_backoff(self):
+        for event in ("timeout", "closing", "close_frame", "timeout_after_abort"):
+            with self.subTest(event=event):
+                self.assertEqual(await self.reconnect_delays([event]), ["dial", 1, "dial"])
+        self.assertEqual(await self.reconnect_delays(["shutdown"]), ["dial"])
+
+    async def test_cancel_during_policy_reconnect_drops_the_retired_socket(self):
+        with self.assertRaises(asyncio.CancelledError):
+            await self.reconnect_delays(["cancel"])
+        self.assertIsNone(self._policy_reconnect_ws)
+
+    async def test_delayed_reconnect_only_retires_the_captured_connection(self):
+        TunnelClient.__init__(self, "127.0.0.1:1")
+        loop = mock.Mock()
+        loop.is_running.return_value = True
+        old, replacement = mock.Mock(), mock.Mock()
+        self._loop, self._ws = loop, old
+        old.state = State.OPEN
+        old.transport.is_closing.return_value = False
+        self._connected.set()
+        self.reconnect()
+        self._ws = replacement
+        callback = loop.call_soon_threadsafe.call_args.args[0]
+        callback()
+        old.transport.abort.assert_called_once_with()
+        replacement.transport.abort.assert_not_called()
+        self.assertIsNone(self._policy_reconnect_ws)
+        loop.call_soon_threadsafe.side_effect = RuntimeError("event loop is closed")
+        self.reconnect()  # Concurrent shutdown must not fail an applied policy.
+
+
 class TunnelClientReconnectTests(unittest.IsolatedAsyncioTestCase):
     async def test_reconnect_is_safe_without_an_active_running_tunnel(self):
         for state in ("not-started", "disconnected", "loop-stopped", "stopping"):
@@ -895,21 +1004,6 @@ class TunnelClientReconnectTests(unittest.IsolatedAsyncioTestCase):
                 for ws in peers:
                     ws.transport.resume_reading()
                 await asyncio.to_thread(client.stop)
-
-    async def test_delayed_reconnect_only_retires_the_captured_connection(self):
-        client = TunnelClient("127.0.0.1:1")
-        loop = mock.Mock()
-        loop.is_running.return_value = True
-        old, replacement = mock.Mock(), mock.Mock()
-        client._loop, client._ws = loop, old
-        client.reconnect()
-        client._ws = replacement
-        callback = loop.call_soon_threadsafe.call_args.args[0]
-        callback()
-        old.transport.abort.assert_called_once_with()
-        replacement.transport.abort.assert_not_called()
-        loop.call_soon_threadsafe.side_effect = RuntimeError("event loop is closed")
-        client.reconnect()  # Concurrent shutdown must not fail an applied policy.
 
 
 class TunnelClientHeartbeatTests(unittest.IsolatedAsyncioTestCase):

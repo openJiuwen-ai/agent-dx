@@ -32,6 +32,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 import httpx
 import websockets.asyncio.client as ws_client
 import websockets.exceptions as ws_exc
+from websockets.protocol import State
 
 from .tunnel_protocol import (
     DEFAULT_FAST_PATH_BODY_BYTES,
@@ -274,6 +275,7 @@ class TunnelClient:
         self._connected = threading.Event()
         self._stopping = threading.Event()
         self._ws: Any = None
+        self._policy_reconnect_ws: Any = None
         self._session_id = str(uuid.uuid4())
         self._resume_state: Optional[dict[str, Any]] = None
         self._http_client: Optional[httpx.AsyncClient] = None
@@ -307,8 +309,18 @@ class TunnelClient:
             return
         if not loop.is_running() or self._stopping.is_set():
             return
+
+        def retire() -> None:
+            if self._stopping.is_set() or self._policy_reconnect_ws is ws:
+                return
+            # The peer or heartbeat may already have started closing this socket.
+            active = self._ws is ws and self._connected.is_set()
+            if active and ws.state is State.OPEN and not ws.transport.is_closing():
+                self._policy_reconnect_ws = ws
+            ws.transport.abort()
+
         try:
-            loop.call_soon_threadsafe(ws.transport.abort)
+            loop.call_soon_threadsafe(retire)
         except RuntimeError:
             logger.debug("tunnel reconnect skipped during shutdown", exc_info=True)
 
@@ -420,6 +432,7 @@ class TunnelClient:
         )
         while not self._stopping.is_set():
             connected_at = None
+            retired = False
             try:
                 _extra_headers = {}
                 if self._environment_id:
@@ -473,6 +486,8 @@ class TunnelClient:
                     try:
                         await self._proxy_loop(ws, http_ssl_context)
                     finally:
+                        retired = self._policy_reconnect_ws is ws
+                        self._policy_reconnect_ws = None
                         self._resume_state["ws_ready"].clear()
                         for response_state in list(self._resume_state["response_credits"].values()):
                             _reset_response_flow(response_state)
@@ -488,14 +503,17 @@ class TunnelClient:
             # pylint: disable-next=overlapping-except
             except (ws_exc.ConnectionClosed, OSError, asyncio.TimeoutError) as e:
                 self._connected.clear()
-                if connected_at is not None and time.monotonic() - connected_at >= self._ping_interval:
-                    failures = 0
-                failures += 1
-                if failures == 1 or failures % 10 == 0:
-                    self._log_reconnect(logging.WARNING, "TunnelClient disconnected (attempt %d): %s", failures, e)
                 if self._stopping.is_set():
                     await self._close_shared_http_client()
                     return
+                if connected_at is not None and time.monotonic() - connected_at >= self._ping_interval:
+                    failures = 0
+                # Skip one delay without charging the policy change as a failed dial.
+                if retired and not isinstance(e, asyncio.TimeoutError):
+                    continue
+                failures += 1
+                if failures == 1 or failures % 10 == 0:
+                    self._log_reconnect(logging.WARNING, "TunnelClient disconnected (attempt %d): %s", failures, e)
                 await asyncio.sleep(min(_RECONNECT_DELAY * min(failures, 30), 30))
             except ws_exc.InvalidStatus as e:
                 self._connected.clear()
