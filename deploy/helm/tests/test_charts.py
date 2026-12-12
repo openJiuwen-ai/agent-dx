@@ -569,3 +569,95 @@ class CoreHelmChartTests(unittest.TestCase):
                 f"auth.unauthenticated_tenant={bad}",
             ])
             self.assertNotEqual(res.returncode, 0, bad)
+
+    def _node_deployment(self, docs):
+        core = _by_kind_name(docs)
+        pod = core[("StatefulSet", "adx-node")]["spec"]["template"]["spec"]
+        bootstrap = next(
+            volume["configMap"]["name"] for volume in pod["volumes"] if volume["name"] == "node-bootstrap"
+        )
+        deployment = json.loads(core[("ConfigMap", bootstrap)]["data"]["deployment.yaml"])
+        return core, pod, deployment
+
+    def test_node_egress_reaches_adxlet_with_defaults_and_ca_secret(self):
+        egress = (
+            '{"audit_sinks":[{"kind":"file","path":"/work/egress/audit.jsonl"}],'
+            '"providers":[{"name":"demo","backend":"mock","secrets":'
+            '{"demo-secret":{"value":"demo-token","version":"v1"}}}],'
+            '"tls":{"secret":"adx-egress-ca","ca_cert":"/egress-ca/ca.pem",'
+            '"ca_key":"/egress-ca/ca.key",'
+            '"java_truststore":"/egress-ca/egress-truststore.p12",'
+            '"ca_distribution_dir":"/work/egress/sandbox-ca"}}'
+        )
+        core, pod, deployment = self._node_deployment(_render_core(extra_json=[f"node.egress={egress}"]))
+        mounts = pod["containers"][0]["volumeMounts"]
+        self.assertIn({"mountPath": "/egress-ca", "name": "egress-ca", "readOnly": True}, mounts)
+        volume = next(v for v in pod["volumes"] if v["name"] == "egress-ca")
+        self.assertEqual(volume["secret"]["secretName"], "adx-egress-ca")
+        egress_config = deployment["services"][0]["config"]["egress"]
+        self.assertEqual(egress_config["endpoint"], "${ADX_NODE_HOST}:19004")
+        self.assertEqual(egress_config["audit_sinks"][0]["path"], "/work/egress/audit.jsonl")
+        self.assertIn("${ADX_NODE_HOST}:17002", egress_config["internal_endpoints"])
+        tls = egress_config["tls"]
+        self.assertEqual(tls["ca_cert"], "/egress-ca/ca.pem")
+        self.assertEqual(tls["ca_distribution_dir"], "/work/egress/sandbox-ca")
+        self.assertNotIn("secret", tls)
+        self.assertNotIn("mount_path", tls)
+
+    def test_node_egress_without_tls_has_no_ca_secret(self):
+        core, pod, deployment = self._node_deployment(_render_core(extra_json=[
+            'node.egress={"audit_sinks":[{"kind":"file","path":"/work/egress/audit.jsonl"}]}'
+        ]))
+        self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))
+        self.assertNotIn("tls", deployment["services"][0]["config"]["egress"])
+
+    def test_default_render_has_no_egress_and_no_ca_secret(self):
+        core, pod, deployment = self._node_deployment(_render_core())
+        self.assertNotIn("egress", deployment["services"][0]["config"])
+        self.assertFalse(any(v["name"] == "egress-ca" for v in pod["volumes"]))
+
+    def test_node_egress_requires_audit_sinks(self):
+        res = _helm([
+            "template",
+            "adx",
+            str(CORE_CHART),
+            "--set",
+            "images.control=example.invalid/adx-control:v1",
+            "--set",
+            "images.node=example.invalid/adx-node:v1",
+            "--set",
+            f"runtime_payload_path={PAYLOAD_PATH}",
+            "--set",
+            "sfs.server=nfs.example.internal",
+            "--set-json",
+            "node.egress={}",
+        ])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("audit_sinks", res.stderr)
+
+    def test_coordinator_access_control_passthrough(self):
+        access = (
+            '{"egress_default_managed":true,"credential_providers":[{"name":"demo",'
+            '"backend":"mock","secrets":{"demo-secret":{"value":"demo-token","version":"v1"}}}]}'
+        )
+        coordinators = []
+        for doc in _render_core(extra_json=[f"access_control={access}"]):
+            if doc["kind"] != "ConfigMap" or "deployment.yaml" not in doc.get("data", {}):
+                continue
+            deployment = json.loads(doc["data"]["deployment.yaml"])
+            for service in deployment["services"]:
+                if service["role"] == "coordinator":
+                    coordinators.append(service["config"])
+        self.assertEqual(len(coordinators), 1)
+        control = coordinators[0]["access_control"]
+        self.assertTrue(control["egress_default_managed"])
+        self.assertEqual(control["credential_providers"][0]["name"], "demo")
+
+    def test_default_render_has_no_access_control(self):
+        for doc in _render_core():
+            if doc["kind"] != "ConfigMap" or "deployment.yaml" not in doc.get("data", {}):
+                continue
+            deployment = json.loads(doc["data"]["deployment.yaml"])
+            for service in deployment["services"]:
+                if service["role"] == "coordinator":
+                    self.assertNotIn("access_control", service["config"])

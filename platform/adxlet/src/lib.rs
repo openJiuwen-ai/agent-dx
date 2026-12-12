@@ -8,6 +8,8 @@ pub mod admin;
 pub mod checkpoint;
 pub mod control_stream;
 mod controller;
+pub mod egress_proxy;
+pub mod egress_tls;
 mod local;
 pub use local::LocalReservation;
 pub mod jiuwenbox;
@@ -594,6 +596,9 @@ pub(crate) struct Services {
     metrics: metrics::Metrics,
     health_failure_threshold: Option<u32>,
     upgrade: Arc<upgrade::UpgradeGate>,
+    /// The node's egress fence (M8) once egress is configured (M9);
+    /// access-managed environments cannot start without it.
+    egress: Option<Arc<egress_fence::EgressFence>>,
 }
 
 impl Services {
@@ -615,6 +620,60 @@ impl Services {
     async fn reopen_route(&self, record: &EnvironmentRecord) -> Result<()> {
         let _execution = self.execution(record, "route").await?;
         self.routes.reopen(record).await
+    }
+
+    /// Fence, configure and open egress access for one runtime before it
+    /// can become ready. Unmanaged environments are untouched; an
+    /// access-managed environment without a configured fence fails closed.
+    async fn ensure_egress_ready(&self, record: &EnvironmentRecord) -> Result<()> {
+        // Boxed: the start chain's own state already sits near the debug
+        // test-thread stack budget; the fence future must not add to it.
+        match (&self.egress, record.spec.access.as_ref()) {
+            (Some(fence), _) => Box::pin(fence.ensure_ready(record)).await,
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err(Error::Invalid(
+                "access-managed environment requires the egress fence; configure egress".into(),
+            )),
+        }
+    }
+
+    /// Release one environment's fence during terminal teardown (pause,
+    /// destroy, reassignment), between route retirement and runtime
+    /// removal. The whole entry goes; a resume re-creates it from the
+    /// directive's configuration.
+    async fn drop_egress(&self, environment_id: &str) {
+        if let Some(fence) = &self.egress {
+            fence.drop_environment(environment_id).await;
+        }
+    }
+
+    /// Clear only the runtime binding while a local crash-restart is
+    /// pending: the entry's truth stays, so the restart re-installs
+    /// without a Coordinator directive.
+    async fn drop_egress_binding(&self, environment_id: &str) {
+        if let Some(fence) = &self.egress {
+            fence.drop_binding_for_restart(environment_id).await;
+        }
+    }
+
+    /// Best-effort fence release for one orphaned runtime.
+    async fn drop_egress_runtime(&self, runtime_id: &str) {
+        if let Some(fence) = &self.egress {
+            fence.drop_runtime(runtime_id).await;
+        }
+    }
+
+    /// Register a recovered execution for re-fencing once its resolved
+    /// configuration arrives from the watch stream. A managed recovery on
+    /// a fence-less node surfaces as an error instead of running silent.
+    async fn note_egress_adoption(&self, record: &EnvironmentRecord) -> Result<()> {
+        match (&self.egress, record.spec.access.as_ref()) {
+            (Some(fence), _) => fence.note_adopted(record).await,
+            (None, None) => Ok(()),
+            (None, Some(_)) => Err(Error::Invalid(
+                "access-managed environment requires the egress fence; configure egress".into(),
+            )),
+        }
     }
 }
 
@@ -724,6 +783,7 @@ impl Adxlet {
                 metrics: metrics::Metrics::default(),
                 health_failure_threshold: None,
                 upgrade: Arc::new(upgrade::UpgradeGate::unmanaged()),
+                egress: None,
             }),
             environments: Arc::default(),
             reconciliation_overflow: Arc::default(),
@@ -771,6 +831,35 @@ impl Adxlet {
             .ok_or(Error::Conflict)?
             .runtime_control = Some(control);
         Ok(self)
+    }
+
+    /// Attach the node's egress fence. Configure before obtaining any
+    /// Environment handles; access-managed environments cannot start or
+    /// resume without it once attached here (M9 assembly).
+    pub fn with_egress(mut self, fence: Arc<egress_fence::EgressFence>) -> Result<Self> {
+        Arc::get_mut(&mut self.services)
+            .ok_or(Error::Conflict)?
+            .egress = Some(fence);
+        Ok(self)
+    }
+
+    /// Stage the resolved access configuration carried by a start-class
+    /// directive (create, claim, local create, resume), before the
+    /// environment's start chain consumes it. Passing `None` for a managed
+    /// environment fails closed: the node refuses to start what it cannot
+    /// enforce.
+    pub async fn stage_access(
+        &self,
+        environment_id: &str,
+        access: Option<adx_core::access_control::AccessConfigEnvironment>,
+    ) -> Result<()> {
+        match (&self.services.egress, access) {
+            (Some(fence), access) => fence.stage_assignment(environment_id, access).await,
+            (None, Some(_)) => Err(Error::Invalid(
+                "access-managed environment requires the egress fence; configure egress".into(),
+            )),
+            (None, None) => Ok(()),
+        }
     }
 
     pub fn with_snapshot_catalog(

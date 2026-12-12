@@ -104,6 +104,8 @@ struct Config {
     network_peer_aliases: BTreeMap<String, ipnet::Ipv4Net>,
     #[serde(default)]
     platform_ingress_sources: Option<Vec<ipnet::Ipv4Net>>,
+    #[serde(default)]
+    egress: Option<EgressNodeConfig>,
 }
 fn reconciliation_full_interval() -> u64 {
     60
@@ -121,6 +123,50 @@ fn default_max_concurrent_checkpoints() -> usize {
 struct Discovery {
     redis_url: String,
     namespace: String,
+}
+/// Node-local Egress assembly (Egress requirement, module M9): the fence
+/// endpoint fenced runtimes are admitted towards, the audit sinks for
+/// egress decisions, the credential providers this node can resolve
+/// references through, the local lease-check cadence, the TLS
+/// termination material for diverted HTTPS connections (m11; absent means
+/// such connections fail closed), and the deployment-registered remote
+/// traffic monitors merged with the compile-time built-ins into the
+/// monitor registry (m13).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EgressNodeConfig {
+    /// Listener address of this node's Egress enforcement endpoint.
+    endpoint: String,
+    /// Deployment-registered audit sinks for egress decisions and
+    /// outcomes (M5): one entry per sink, multiple entries dual-write.
+    /// "file" is the built-in kind; an empty list fails the node.
+    audit_sinks: Vec<adxlet::egress_audit::AuditSinkConfig>,
+    /// Deployment-registered credential providers (M3).
+    #[serde(default)]
+    providers: Vec<adx_credential_provider::ProviderConfig>,
+    #[serde(default = "egress_lease_tick_seconds")]
+    lease_tick_seconds: u64,
+    /// Egress CA and upstream-root material for TLS termination and
+    /// re-encryption (M6-补 stage 2; design document m11), plus the node
+    /// directory that receives the public CA certificate for sandboxes.
+    #[serde(default)]
+    tls: Option<adxlet::egress_tls::EgressTlsConfig>,
+    /// Deployment-registered remote traffic monitors (module M13): one
+    /// entry per node-local plugin endpoint; compile-time built-ins
+    /// register without config. A name clash between the sources fails
+    /// the node at startup.
+    #[serde(default)]
+    monitors: Vec<adxlet::egress_monitor::MonitorConfig>,
+    /// Node-internal endpoints exempt from egress adjudication: diverted
+    /// connections to them are relayed verbatim. The runtime control listener
+    /// is added automatically when its `listen` address is concrete; nodes
+    /// that advertise it through a wildcard bind or a hostname must list the
+    /// dialable address here.
+    #[serde(default)]
+    internal_endpoints: Vec<String>,
+}
+fn egress_lease_tick_seconds() -> u64 {
+    10
 }
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -404,6 +450,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
         })
         .transpose()?;
+    // Design m11 core 丙: the public Egress CA material is published before
+    // the node admits any sandbox, so the first access-managed sandbox
+    // already finds it. An unusable distribution directory fails the node
+    // at startup.
+    let egress_ca_distribution = match config
+        .egress
+        .as_ref()
+        .and_then(|egress| egress.tls.as_ref())
+    {
+        Some(tls) => Some(adxlet::egress_tls::CaDistribution::publish(tls)?),
+        None => None,
+    };
     let runtime_config = RuntimeConfig {
         runtime_profile: config.runtime_profile,
         checkpoint_runtime_binaries: config.checkpoint_runtime_binaries,
@@ -415,6 +473,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         network_baseline: config.network_baseline,
         network_peer_aliases: config.network_peer_aliases,
         platform_ingress_sources: config.platform_ingress_sources,
+        // Listener address of this node's Egress proxy. When set, each sandbox
+        // start carries it as `StartRequest.egress.egress_proxy_address` so
+        // sandboxd installs a REDIRECT rule that stays open for the sandbox's
+        // lifetime; `None` on nodes without egress leaves the sandbox's network
+        // direct.
+        egress_listener_address: config.egress.as_ref().map(|egress| egress.endpoint.clone()),
+        // Public Egress CA material for the access-managed sandbox starts
+        // that carry the diversion above.
+        egress_ca_distribution,
     };
     let jiuwenbox = match config.jiuwenbox {
         Some(backend) => Some(Jiuwenbox::connect(backend, runtime_config.clone()).await?),
@@ -453,6 +520,96 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         timeout,
         timeout,
     )?;
+    // Egress assembly (M9): the execution face (M6) over this node's
+    // credential providers, audit journal and adapter registry; the fence
+    // (M8) sequences driver fences against it and reports confirmations
+    // through the Coordinator RPC sink. Adapter registration is node-local
+    // code; unregistered names fail closed as UNSUPPORTED.
+    let (egress_fence, egress_proxy) = match &config.egress {
+        Some(egress) => {
+            if egress.lease_tick_seconds == 0 {
+                return Err("egress lease_tick_seconds must be positive".into());
+            }
+            let providers =
+                adx_credential_provider::ProviderRegistry::from_config(&egress.providers)?;
+            let audit = adxlet::egress_audit::assemble_sink(&egress.audit_sinks)?;
+            let face = Arc::new(adxlet::egress_manager::EgressManager::new(
+                providers,
+                audit,
+                adxlet::egress_adapter::AdapterRegistry::new(),
+            ));
+            let endpoint = adxlet::egress_fence::EgressEndpoint::new(egress.endpoint.clone());
+            // M2-补: the shared egress source registry. The EgressFence (M8)
+            // registers the sandbox IP → runtime → environment mapping at
+            // install; the EgressProxy (M9 data-plane front door) resolves
+            // diverted connections against the same registry before the
+            // execution face adjudicates them.
+            let registry = Arc::new(adxlet::egress_source::SourceRegistry::new());
+            let fence = Arc::new(adxlet::egress_fence::EgressFence::new(
+                face.clone(),
+                registry.clone(),
+                sink.clone(),
+            ));
+            // M6-补 / M2-补: the data-plane front door. The EgressProxy listens
+            // on the fence endpoint, recovers each diverted connection's
+            // original destination (SocketOriginalDst on Linux), attributes it
+            // to its environment through the shared SourceRegistry, and
+            // forwards authorized requests upstream through the execution face.
+            // Bind at startup so a listener conflict fails the node rather than
+            // silently running without a data plane.
+            let listener = tokio::net::TcpListener::bind(&egress.endpoint).await?;
+            // M11: TLS termination material. Loading it eagerly means an
+            // unreadable CA or unusable roots fail the node at startup
+            // instead of degrading the data plane mid-flight; without it,
+            // diverted TLS connections fail closed at the handshake.
+            let tls = match &egress.tls {
+                Some(tls) => Some(Arc::new(adxlet::egress_tls::EgressTls::from_config(tls)?)),
+                None => None,
+            };
+            // M13 (assembly slice): the monitor registry merging the two
+            // registration sources — compile-time built-ins plus the
+            // node's configured remote monitors. A name clash between
+            // them is a configuration error that fails the node here,
+            // before any traffic flows.
+            let monitors = Arc::new(adxlet::egress_monitor::MonitorRegistry::from_config(
+                &egress.monitors,
+            )?);
+            let resolver: Arc<dyn adxlet::egress_source::SourceResolver> = registry.clone();
+            let original_dst: Arc<dyn adxlet::egress_proxy::OriginalDst> =
+                Arc::new(adxlet::egress_proxy::SocketOriginalDst);
+            // Node-internal endpoints are exempt from egress adjudication:
+            // the runtime control channel originates inside the sandbox, so
+            // an access-managed sandbox could never register it (and report
+            // ready) if that connection were subject to policy. A wildcard
+            // or hostname-advertised listener cannot be derived from the
+            // bind address, so those deployments list it explicitly.
+            let mut internal: Vec<SocketAddr> = Vec::new();
+            if let Some(control) = &config.runtime_control {
+                if !control.listen.ip().is_unspecified() && !internal.contains(&control.listen) {
+                    internal.push(control.listen);
+                }
+            }
+            for entry in &egress.internal_endpoints {
+                let address: SocketAddr = entry.parse().map_err(|_| {
+                    format!("egress internal_endpoints entry is not a socket address: {entry}")
+                })?;
+                if !internal.contains(&address) {
+                    internal.push(address);
+                }
+            }
+            let proxy = adxlet::egress_proxy::EgressProxy::new(
+                face,
+                resolver,
+                original_dst,
+                endpoint,
+                tls,
+                monitors,
+            )
+            .with_internal_endpoints(internal);
+            (Some(fence), Some((proxy, listener)))
+        }
+        None => (None, None),
+    };
     let mut manager = Adxlet::new(
         config.node_id.clone(),
         runtime.clone(),
@@ -472,6 +629,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .with_max_concurrent_checkpoints(config.max_concurrent_checkpoints)?
     .with_health_check(config.execd_health_failure_threshold)?;
+    if let Some(fence) = egress_fence.clone() {
+        manager = manager.with_egress(fence)?;
+    }
     let checkpoint_storage = match (config.checkpoint_dir, config.checkpoint_storage) {
         (Some(root), None) => Some(adxlet::checkpoint::StorageConfig::Local { root }),
         (None, storage) => storage,
@@ -775,6 +935,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     adx_observability::info!("adxlet RPC listener ready");
+    // Access watch (M9): stream the Coordinator's resolved access
+    // configuration into the fence, and drive local lease expiry. Both run
+    // for the process lifetime; interruption only reconnects, and an
+    // expired lease closes every install locally without a round trip.
+    let watch_fence = egress_fence.clone();
+    let watch_sink = sink.clone();
+    let access_watch = async move {
+        if let Some(fence) = watch_fence {
+            adxlet::egress_watch::AccessWatch::new(fence, watch_sink, period)
+                .run()
+                .await;
+        }
+    };
+    let lease_ticks = async move {
+        if let (Some(fence), Some(egress)) = (egress_fence, &config.egress) {
+            adxlet::egress_watch::run_lease_ticks(
+                fence,
+                Duration::from_secs(egress.lease_tick_seconds),
+            )
+            .await;
+        }
+    };
+    // EgressProxy (M6-补): the data-plane front door. The listener was bound at
+    // startup; this task serves diverted connections for the process lifetime.
+    let egress_proxy_task = async move {
+        if let Some((proxy, listener)) = egress_proxy {
+            let _ = proxy.serve(listener).await;
+        }
+    };
     let control_server = async {
         if let (Some(listener), Some((_, hub))) = (stream_listener, &stream_setup) {
             hub.clone().serve(listener).await?;
@@ -795,6 +984,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = claim_retries => {}
             _ = monitoring => {}
             _ = log_gc => {}
+            _ = access_watch => {}
+            _ = lease_ticks => {}
+            _ = egress_proxy_task => {}
             result = admin => result.map_err(|error| -> Box<dyn std::error::Error> { error })?,
         }
         Ok::<(), Box<dyn std::error::Error>>(())
@@ -983,6 +1175,37 @@ mod tests {
             Some(ResourceSource::Auto { .. })
         ));
         assert!(config.checkpoint_dir.is_none());
+    }
+
+    #[test]
+    fn egress_example_assembles_the_access_fence() {
+        let config: Config = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../build/config/examples/node.json"
+        )))
+        .unwrap();
+        let egress = config
+            .egress
+            .expect("node.json documents the egress assembly");
+        assert!(!egress.endpoint.trim().is_empty());
+        assert!(egress.lease_tick_seconds > 0);
+        assert!(!egress.audit_sinks.is_empty());
+        adx_credential_provider::ProviderRegistry::from_config(&egress.providers)
+            .expect("example providers assemble");
+        adxlet::egress_monitor::MonitorRegistry::from_config(&egress.monitors)
+            .expect("example monitors assemble");
+        let tls = egress
+            .tls
+            .as_ref()
+            .expect("node.json documents the Egress CA provisioning");
+        assert!(tls.ca_distribution_dir.is_absolute());
+        assert_ne!(
+            tls.ca_distribution_dir,
+            tls.ca_cert
+                .parent()
+                .expect("example CA certificate has a parent directory"),
+            "the distribution directory holds published material only, never the CA key"
+        );
     }
 
     #[test]

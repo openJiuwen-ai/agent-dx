@@ -45,6 +45,14 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 futures-util = "0.3"
 sha2 = "0.10"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Use the same Ring provider as the control-plane TLS stack.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+# Egress CA and per-domain leaf issuance. x509-parser backs
+# CertificateParams::from_ca_cert_pem for reloading the deployment CA.
+rcgen = { version = "0.13", features = ["x509-parser"] }
 
 [build-dependencies]
 protoc-bin-vendored = "3"

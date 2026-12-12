@@ -11,7 +11,7 @@
 {{- $_ := set $config "advertised_address" "http://${POD_IP}:17000" -}}
 {{- end -}}
 {{- if ne $unauth "" }}{{ $_ := set $config "unauthenticated_tenant" $unauth }}{{ end -}}
-{{- range $key := list "storage_domains" "checkpoint_reclaimers" }}{{ if hasKey $v $key }}{{ $_ := set $config $key (index $v $key) }}{{ end }}{{ end -}}
+{{- range $key := list "storage_domains" "checkpoint_reclaimers" "access_control" }}{{ if hasKey $v $key }}{{ $_ := set $config $key (index $v $key) }}{{ end }}{{ end -}}
 {{- $service := dict "id" "coordinator" "role" "coordinator" "config" $config "env" (dict) -}}
 {{ $service | toJson }}
 {{- end -}}

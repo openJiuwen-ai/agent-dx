@@ -52,6 +52,40 @@ time-based eviction. Disk pressure can still evict unreferenced entries.
 
 For Nodes that restore shared runsc checkpoints, set `node.checkpoint_runtime_binaries.runsc` to the absolute path of the runsc binary in the Node image. sandboxd runs that binary, and adxlet measures it alongside the configured EROFS payload to publish recovery compatibility information. If the path is omitted, sandboxd uses `/opt/adx/backend/runsc` and adxlet keeps its existing recovery defaults. Set `node.max_concurrent_checkpoints` to limit concurrent lifecycle checkpoints per Node. Preserve these settings and the compatible payload when upgrading Nodes with existing checkpoints.
 
+## Egress access control
+
+Outbound access control (the Egress feature) is configured through two optional values blocks. Omit both to deploy without egress enforcement.
+
+`node.egress` adds the `egress` block to the adxlet service config. `audit_sinks` is required (adxlet fails to start without a sink); `endpoint` defaults to `${ADX_NODE_HOST}:19004`; the chart appends the runtime-control dialable address to `internal_endpoints` when `node.runtime_control_port` is set (the listener binds a wildcard). When `tls` is present, the chart mounts the referenced Secret at `mount_path` (default `/egress-ca`) read-only into the Node Pod, keeps `secret`/`mount_path` out of the adxlet config, and defaults `ca_distribution_dir` to `/work/egress/sandbox-ca`. The Secret must provide the keys the paths point at (`ca_cert`, `ca_key`, optionally `java_truststore` and `upstream_roots`).
+
+`access_control` adds the coordinator access-control config: `credential_providers` (publish-time precheck table), `adapters`, `monitors`, and `egress_default_managed` (cluster-level switch: when true, every create without an explicit access request defaults to egress-managed and the runtime denies all egress until policies are granted).
+
+```yaml
+node:
+  egress:
+    audit_sinks:
+    - kind: file
+      path: /work/egress/audit.jsonl
+    providers:
+    - name: demo
+      backend: mock
+      secrets:
+        demo-secret: {value: demo-token, version: v1}
+    tls:
+      secret: adx-egress-ca
+      ca_cert: /egress-ca/ca.pem
+      ca_key: /egress-ca/ca.key
+      java_truststore: /egress-ca/egress-truststore.p12
+      ca_distribution_dir: /work/egress/sandbox-ca
+access_control:
+  egress_default_managed: true
+  credential_providers:
+  - name: demo
+    backend: mock
+    secrets:
+      demo-secret: {value: demo-token, version: v1}
+```
+
 ## Sandbox ACL and Node Pod egress
 
 `sandbox_network.enabled` controls the sandboxd ACL. The optional `sandbox_network.pod_egress_policy_enabled` controls whether the Core Chart renders `adx-node-control-egress` and `adx-node-public-egress`. If omitted, it follows `sandbox_network.enabled`.

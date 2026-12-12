@@ -57,6 +57,31 @@
   },
   "metrics_listen": "127.0.0.1:19091",
   "runtime_ready_timeout_seconds": 120,
+  "egress": {
+    "endpoint": "10.0.0.10:19004",
+    "audit_sinks": [
+      {
+        "kind": "file",
+        "path": "/opt/adx/data/egress/audit.jsonl"
+      }
+    ],
+    "lease_tick_seconds": 10,
+    "monitors": [],
+    "tls": {
+      "ca_cert": "/opt/adx/config/egress/ca.pem",
+      "ca_key": "/opt/adx/config/egress/ca.key",
+      "ca_distribution_dir": "/opt/adx/data/egress/sandbox-ca",
+      "java_truststore": "/opt/adx/config/egress/egress-truststore.p12"
+    },
+    "providers": [
+      {
+        "name": "private-broker",
+        "backend": "broker",
+        "endpoint": "https://broker.internal:8443",
+        "auth_token": "<deployment-provisioned bearer token>"
+      }
+    ]
+  },
   "runtime_profile": {
     "rootfs": {
       "runtime_class": "runsc",

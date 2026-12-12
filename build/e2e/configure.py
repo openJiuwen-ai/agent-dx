@@ -110,6 +110,13 @@ admin = PRIVATE / 'admin-key'
 if not admin.exists():
     admin.write_text(secrets.token_hex(32))
     admin.chmod(0o600)
+# Administrator of the business tenant: access artifacts are tenant-scoped,
+# so publishing policies for e2e-owned environments needs an administrator
+# whose tenant matches the environment owner.
+admin_e2e = PRIVATE / 'admin-e2e-key'
+if not admin_e2e.exists():
+    admin_e2e.write_text(secrets.token_hex(32))
+    admin_e2e.chmod(0o600)
 
 
 def tls(n, peers):
@@ -234,6 +241,10 @@ journal_flag = os.getenv('ADX_E2E_SQLITE_FALLBACK', '0')
 if journal_flag not in ('0', '1'):
     raise ValueError('invalid E2E SQLite fallback mode')
 use_journal = journal_flag == '1'
+egress_flag = os.getenv('ADX_E2E_EGRESS', '0')
+if egress_flag not in ('0', '1'):
+    raise ValueError('invalid E2E egress mode')
+egress_enabled = egress_flag == '1'
 if node == 'node1':
     if redis_host == 'coordinator':
         (P / 'redis').mkdir(exist_ok=True)
@@ -268,12 +279,29 @@ if node == 'node1':
         },
         'bootstrap_credentials': [
             {'key_file': str(admin), 'tenant_id': 'admin', 'administrator': True, 'expires_at_unix_seconds': 0},
+            {'key_file': str(admin_e2e), 'tenant_id': 'e2e', 'administrator': True, 'expires_at_unix_seconds': 0},
             {'key_file': str(key), 'tenant_id': 'e2e', 'administrator': False, 'expires_at_unix_seconds': 0},
             {'key_file': str(other), 'tenant_id': 'e2e-other', 'administrator': False, 'expires_at_unix_seconds': 0},
         ],
     }
     if use_journal:
         coordinator_config['heartbeat_timeout_seconds'] = 90
+    if egress_enabled:
+        # The Coordinator runs the publish-time registration precheck, so the
+        # same mock provider registry declared on the node must exist here
+        # (metadata-level describe only; values never leave the mock backend).
+        coordinator_config['access_control'] = {
+            'egress_default_managed': True,
+            'credential_providers': [
+                {
+                    'name': 'local-mock',
+                    'backend': 'mock',
+                    'secrets': {
+                        'demo-secret': {'value': 'demo-token-2026', 'version': 'v1'}
+                    },
+                }
+            ],
+        }
     add('coordinator', 'coordinator', coordinator_config)
 ingress_peer = os.getenv('ADX_E2E_INGRESS_IP')
 ingress_cidrs = (
@@ -320,6 +348,33 @@ node_config = {
         'OTEL_BSP_SCHEDULE_DELAY': '200',
     },
 }
+if egress_enabled:
+    # Sandbox egress diversion E2E: the node-side proxy with the mock
+    # credential provider plus a persistent audit journal. The endpoint port
+    # must match the sandboxd REDIRECT target; 0.0.0.0 binds it inside the
+    # node container's network namespace.
+    #
+    # internal_endpoints lists node-internal listeners that diverted
+    # connections reach verbatim, outside tenant egress adjudication: the
+    # runtime control listener is exempted automatically from its own
+    # `listen` address, so here goes the OTEL collector the sandboxed execd
+    # exports traces to — both are node infrastructure with their own
+    # authentication, not tenant egress targets.
+    node_config['egress'] = {
+        'endpoint': '0.0.0.0:19004',
+        'audit_sinks': [{'kind': 'file', 'path': str(EVIDENCE / 'egress-audit.jsonl')}],
+        'lease_tick_seconds': 10,
+        'providers': [
+            {
+                'name': 'local-mock',
+                'backend': 'mock',
+                'secrets': {
+                    'demo-secret': {'value': 'demo-token-2026', 'version': 'v1'}
+                },
+            }
+        ],
+        'internal_endpoints': [f'{socket.gethostbyname(host)}:14317'],
+    }
 registry_max_records = os.getenv('ADX_E2E_COMMAND_REGISTRY_MAX_RECORDS', '')
 if registry_max_records:
     if not registry_max_records.isdecimal() or int(registry_max_records) < 1:
@@ -383,6 +438,19 @@ if node == 'node1':
         'ADX_DATA_PLANE_INGRESS_NODE_TLS_CLIENT_KEY': str(T / 'ingress.key'),
         'ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ADDRESS': '127.0.0.1:8888',
         'ADX_DATA_PLANE_INGRESS_PORT_HOST_DOMAIN': 'example.test',
+        # The gateway's default control-plane route table does not include the
+        # access-control family yet, so the public listener would 404
+        # /api/access/v1/*; publish it alongside the stock prefixes for the e2e.
+        'ADX_DATA_PLANE_INGRESS_CONTROL_PLANE_ROUTES': (
+            'exact:/,exact:/healthz,prefix:/terminal,prefix:/api/instances,'
+            'prefix:/api/admin,prefix:/api/jobs,prefix:/api/environment,'
+            'prefix:/api/access,prefix:/functions,prefix:/api-docs,'
+            'prefix:/admin/v1/functions,prefix:/serverless/v1/functions,'
+            'prefix:/serverless/v1/stream,prefix:/serverless/v1/componentshealth,'
+            'prefix:/serverless/v1/posix,prefix:/frontend/v1/instance,'
+            'prefix:/datasystem/v1,prefix:/serverless/v2,prefix:/app/v1,'
+            'prefix:/client/v1/lease,prefix:/invocations,prefix:/global-scheduler'
+        ),
     }
     add(
         'ingress',
