@@ -2,10 +2,27 @@
 //! Artifact and privileged bootstrap settings remain in the trusted RuntimeProfile.
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{fmt, net::Ipv4Addr};
+use std::{collections::BTreeMap, fmt, net::Ipv4Addr, time::Duration};
 
 /// envd's fixed HTTP service port.
 pub const ENVD_PORT: u16 = 49_983;
+/// Trusted runtime profile key for the optional shared envd startup deadline.
+pub const STARTUP_TIMEOUT_KEY: &str = "ADX_ENVD_STARTUP_TIMEOUT_SECONDS";
+
+pub fn startup_timeout(environment: &BTreeMap<String, String>) -> Result<Option<Duration>> {
+    environment
+        .get(STARTUP_TIMEOUT_KEY)
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|seconds| (1..=300).contains(seconds))
+                .map(Duration::from_secs)
+                .ok_or_else(|| Error::Invalid(format!("{STARTUP_TIMEOUT_KEY} must be 1..=300")))
+        })
+        .transpose()
+}
+
 /// Reserved priorities for the service's direct-network protection.
 pub const ENVD_GUARD_DENY_PRIORITY: u32 = u32::MAX - 2;
 pub const ENVD_GUARD_ALLOW_PRIORITY: u32 = u32::MAX - 1;
@@ -189,6 +206,21 @@ impl EnvdServiceConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trusted_startup_timeout_is_optional_and_bounded() {
+        let mut env = BTreeMap::new();
+        assert_eq!(startup_timeout(&env).unwrap(), None);
+        for invalid in ["", "0", "301", "-1", "unlimited"] {
+            env.insert(STARTUP_TIMEOUT_KEY.into(), invalid.into());
+            assert!(startup_timeout(&env).is_err());
+        }
+        env.insert(STARTUP_TIMEOUT_KEY.into(), "300".into());
+        assert_eq!(
+            startup_timeout(&env).unwrap(),
+            Some(Duration::from_secs(300))
+        );
+    }
 
     fn config() -> EnvdServiceConfig {
         EnvdServiceConfig {

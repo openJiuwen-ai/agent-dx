@@ -27,6 +27,9 @@ sudo adxctl config init
 
 可在 adxlet 节点配置中设置 `require_runtime_accounting: true`。该选项默认关闭。开启后，每次开放或恢复路由前都要求当前实例的 Stats 可用，内存上限非零且不超过申请值。CPU 和 PID 限制仍需从实际运行环境验证。`runtime_labels` 按可用运行时发布标签，例如 `{"runsc":{"adx.runtime.strict.editor":"v1"}}`。仅允许 `adx.runtime.` 前缀，其中 `adx.runtime.strict.` 要求开启记账检查。静态 labels 中未受映射管理的 adx.runtime.strict.* 键会导致启动失败，请移至 runtime_labels。其他未受管理的静态标签保持原值。运行时不可用或观测失败时撤回对应标签。
 
+慢启动部署可在受信引导环境配置 `ADX_ENVD_STARTUP_TIMEOUT_SECONDS`（1–300 秒）。envd 的首次监听、初始化和版本鉴权共用该预算。节点会为这一阶段单独留出时间，应用就绪探针和 API 创建总期限仍需按部署配置。
+
+
 将 Relay 的 `ADX_DATA_PLANE_ALLOWED_TARGET_CIDRS` 改为 sandboxd 实际实例网络；示例 `10.88.0.0/16` 是部署输入，不是后端网络探测结果。
 
 ### 使用随包的 sandboxd

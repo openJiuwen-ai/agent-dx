@@ -17,7 +17,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     process::{Child, Command},
-    time::{sleep, timeout, Instant},
+    time::{sleep, timeout, timeout_at, Instant},
 };
 
 const ENVD_PORT: u16 = 49983;
@@ -51,6 +51,7 @@ pub(crate) struct EnvdConfig {
     gateway_auth: bool,
     user_env: BTreeMap<String, String>,
     freeze_on_checkpoint: bool,
+    startup_timeout: Option<Duration>,
 }
 
 impl fmt::Debug for EnvdConfig {
@@ -65,6 +66,7 @@ impl fmt::Debug for EnvdConfig {
             .field("default_workdir", &self.default_workdir)
             .field("token", &self.token.as_ref().map(|_| "[redacted]"))
             .field("gateway_auth", &self.gateway_auth)
+            .field("startup_timeout", &self.startup_timeout)
             .field("user_env_count", &self.user_env.len())
             .finish()
     }
@@ -122,6 +124,7 @@ impl EnvdConfig {
                 Error::Invalid("ADX_ENVD_FREEZE_ON_CHECKPOINT must be true or false".into())
             })?,
         };
+        let startup_timeout = adx_core::envd::startup_timeout(environment)?;
         let gateway_auth = match environment.get("ADX_ENVD_GATEWAY_AUTH") {
             None => false,
             Some(value) => value.parse::<bool>().map_err(|_| {
@@ -148,6 +151,7 @@ impl EnvdConfig {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             freeze_on_checkpoint,
+            startup_timeout,
         }))
     }
 
@@ -294,11 +298,13 @@ impl EnvdManager {
                 .spawn()
                 .map_err(|error| Error::Unavailable(format!("start envd: {error}")))?,
         );
-        if let Err(error) = self.wait_health().await {
+        // One deadline covers listener startup, the single /init and verification.
+        let deadline = self.startup_deadline();
+        if let Err(error) = self.wait_health(deadline).await {
             self.stop().await;
             return Err(error);
         }
-        if let Err(error) = self.initialize(lifecycle_id).await {
+        if let Err(error) = self.initialize(lifecycle_id, deadline).await {
             self.stop().await;
             return Err(error);
         }
@@ -372,15 +378,16 @@ impl EnvdManager {
             return Err(Error::Conflict);
         }
         self.config = restored.clone();
-        self.initialize(lifecycle_id).await?;
+        self.initialize(lifecycle_id, self.startup_deadline())
+            .await?;
         self.freeze_attempted = false;
         Ok(())
     }
 
     pub(crate) async fn check_running(&mut self) -> Result<()> {
         self.check_child()?;
-        self.health().await?;
-        self.authenticated_probe().await
+        self.health(None).await?;
+        self.authenticated_probe(None).await
     }
 
     pub(crate) async fn stop(&mut self) {
@@ -391,7 +398,13 @@ impl EnvdManager {
         self.freeze_attempted = false;
     }
 
-    async fn initialize(&mut self, lifecycle_id: &str) -> Result<()> {
+    fn startup_deadline(&self) -> Option<Instant> {
+        self.config
+            .startup_timeout
+            .map(|budget| Instant::now() + budget)
+    }
+
+    async fn initialize(&mut self, lifecycle_id: &str, deadline: Option<Instant>) -> Result<()> {
         let mut payload = serde_json::json!({
             "defaultUser": self.config.default_user,
             "defaultWorkdir": self.config.default_workdir,
@@ -401,8 +414,8 @@ impl EnvdManager {
         if let Some(token) = &self.config.token {
             payload["accessToken"] = serde_json::Value::String(token.clone());
         }
-        let response = timeout(
-            PROBE_TIMEOUT,
+        let response = timeout_at(
+            deadline.unwrap_or_else(|| Instant::now() + PROBE_TIMEOUT),
             self.request("POST", "/init", Some(payload.to_string()), None),
         )
         .await
@@ -413,7 +426,7 @@ impl EnvdManager {
                 response.status
             )));
         }
-        self.wait_health().await?;
+        self.wait_health(deadline).await?;
         // Pinned envd reports its running version on /init, not /health.
         // Execd owns protocol verification before it publishes Ready to the node.
         let version = response
@@ -428,12 +441,12 @@ impl EnvdManager {
             ));
         }
         self.version = Some(version.clone());
-        self.authenticated_probe().await
+        self.authenticated_probe(deadline).await
     }
 
-    async fn authenticated_probe(&self) -> Result<()> {
-        let probe = timeout(
-            PROBE_TIMEOUT,
+    async fn authenticated_probe(&self, deadline: Option<Instant>) -> Result<()> {
+        let probe = timeout_at(
+            deadline.unwrap_or_else(|| Instant::now() + PROBE_TIMEOUT),
             self.request(
                 "POST",
                 "/process.Process/List",
@@ -452,10 +465,10 @@ impl EnvdManager {
         Ok(())
     }
 
-    async fn wait_health(&mut self) -> Result<()> {
-        let deadline = Instant::now() + HEALTH_DEADLINE;
+    async fn wait_health(&mut self, startup_deadline: Option<Instant>) -> Result<()> {
+        let deadline = startup_deadline.unwrap_or_else(|| Instant::now() + HEALTH_DEADLINE);
         loop {
-            match self.health().await {
+            match self.health(startup_deadline).await {
                 Ok(version) => {
                     self.version = version;
                     return Ok(());
@@ -484,10 +497,13 @@ impl EnvdManager {
         Ok(())
     }
 
-    async fn health(&self) -> Result<Option<String>> {
-        let response = timeout(PROBE_TIMEOUT, self.request("GET", "/health", None, None))
-            .await
-            .map_err(|_| Error::Unavailable("envd health deadline exceeded".into()))??;
+    async fn health(&self, deadline: Option<Instant>) -> Result<Option<String>> {
+        let response = timeout_at(
+            deadline.unwrap_or_else(|| Instant::now() + PROBE_TIMEOUT),
+            self.request("GET", "/health", None, None),
+        )
+        .await
+        .map_err(|_| Error::Unavailable("envd health deadline exceeded".into()))??;
         if response.status != 204 {
             return Err(Error::Unavailable(format!(
                 "envd health returned HTTP {}",
@@ -695,6 +711,7 @@ mod tests {
                 gateway_auth: false,
                 user_env: BTreeMap::new(),
                 freeze_on_checkpoint,
+                startup_timeout: None,
             },
             port,
         )
@@ -713,6 +730,7 @@ mod tests {
                 gateway_auth: true,
                 user_env: BTreeMap::new(),
                 freeze_on_checkpoint,
+                startup_timeout: None,
             },
             port,
         )
@@ -754,6 +772,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_init_uses_one_request_within_the_trusted_startup_budget() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for (path, response) in [
+                ("POST /init ", "204 No Content\r\nX-Envd-Version: 0.9.0"),
+                ("GET /health ", "204 No Content"),
+                ("POST /process.Process/List ", "200 OK"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                let size = socket.read(&mut buf).await.unwrap();
+                assert!(buf[..size].starts_with(path.as_bytes()));
+                if path == "POST /init " {
+                    sleep(PROBE_TIMEOUT + Duration::from_millis(150)).await;
+                }
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 {response}\r\nConnection: close\r\n\r\n").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut manager = gateway_manager(port, false);
+        assert!(manager.startup_deadline().is_none());
+        manager.config.startup_timeout = Some(Duration::from_secs(10));
+        manager
+            .initialize("slow-lease", manager.startup_deadline())
+            .await
+            .unwrap();
+        assert_eq!(manager.version().as_deref(), Some("0.9.0"));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn checkpoint_freeze_sends_token_and_confirms_structured_result() {
         let (port, server) = freeze_fixture(vec![
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 99\r\nConnection: close\r\n\r\n{\"requested\":2,\"frozen\":2,\"notFrozen\":0,\"failed\":0,\"vanished\":0,\"unobservable\":0,\"truncated\":false}",
@@ -784,7 +840,7 @@ mod tests {
         .await;
         let mut manager = gateway_manager(port, true);
 
-        manager.initialize("gateway-runtime").await.unwrap();
+        manager.initialize("gateway-runtime", None).await.unwrap();
         manager.prepare_checkpoint().await.unwrap();
         manager.rollback_checkpoint_prepare().await.unwrap();
 
@@ -804,7 +860,7 @@ mod tests {
         ])
         .await;
         let mut manager = test_manager(port, true);
-        assert!(manager.initialize("runtime").await.is_err());
+        assert!(manager.initialize("runtime", None).await.is_err());
         assert_eq!(manager.version(), None);
         assert_eq!(server.await.unwrap().len(), 2);
     }
@@ -956,6 +1012,7 @@ mod tests {
             gateway_auth,
             user_env: BTreeMap::from([("E2B_TEST_VALUE".into(), "ready".into())]),
             freeze_on_checkpoint: true,
+            startup_timeout: None,
         });
         manager
             .start_and_initialize("envd-component-test")
@@ -1049,6 +1106,7 @@ mod tests {
             gateway_auth: false,
             user_env: BTreeMap::new(),
             freeze_on_checkpoint: true,
+            startup_timeout: None,
         };
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("secret-token"));
@@ -1067,6 +1125,7 @@ mod tests {
             gateway_auth: false,
             user_env: BTreeMap::new(),
             freeze_on_checkpoint: true,
+            startup_timeout: None,
         };
         let mut manager = EnvdManager::new(config.clone());
         let mut rotated = config;

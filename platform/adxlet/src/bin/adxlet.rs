@@ -371,6 +371,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_labels = config.runtime_labels;
     let strict = config.require_runtime_accounting;
     validate_runtime_labels(&config.labels, &runtime_labels, strict)?;
+    let envd_startup_timeout = config
+        .runtime_profile
+        .as_ref()
+        .map(|profile| adx_core::envd::startup_timeout(&profile.env))
+        .transpose()?
+        .flatten()
+        .unwrap_or_default();
     let runtime_config = RuntimeConfig {
         runtime_profile: config.runtime_profile,
         checkpoint_runtime_binaries: config.checkpoint_runtime_binaries,
@@ -418,7 +425,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         execd_ready_poll_interval(),
         timeout,
         timeout,
-    )?;
+    )?
+    .with_envd_startup_timeout(envd_startup_timeout);
     let mut manager = Adxlet::new(
         config.node_id.clone(),
         runtime.clone(),

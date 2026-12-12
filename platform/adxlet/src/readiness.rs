@@ -12,6 +12,7 @@ pub struct ExecdReadiness {
     poll_interval: Duration,
     probe_timeout: Duration,
     ready_timeout: Duration,
+    envd_startup_timeout: Duration,
 }
 
 impl ExecdReadiness {
@@ -53,7 +54,14 @@ impl ExecdReadiness {
             poll_interval,
             probe_timeout,
             ready_timeout,
+            envd_startup_timeout: Duration::ZERO,
         })
+    }
+
+    /// Execd initializes envd before starting the workload's own readiness probes.
+    pub fn with_envd_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.envd_startup_timeout = timeout;
+        self
     }
 
     pub fn with_token(mut self, token: &str) -> Result<Self> {
@@ -129,7 +137,12 @@ impl Readiness for ExecdReadiness {
         } else {
             self.ready_timeout
         };
-        let ready_timeout = base_timeout + Duration::from_secs(5);
+        let envd_timeout = if record.spec.envd.is_some() {
+            self.envd_startup_timeout
+        } else {
+            Duration::ZERO
+        };
+        let ready_timeout = envd_timeout + base_timeout + Duration::from_secs(5);
         if self.client.uses_stream() {
             let ready = tokio::time::timeout(ready_timeout, async {
                 let status = self

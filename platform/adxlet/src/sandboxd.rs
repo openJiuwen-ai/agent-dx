@@ -811,13 +811,14 @@ pub(crate) fn build_start_request(
     envs.remove("ADX_RUNTIME_CONTROL_SECRET");
     // Privileged bootstrap settings come only from the trusted node profile;
     // the optional common service config owns enabling and instance credentials.
-    const ENVD_CONFIGURATION_KEYS: [&str; 6] = [
+    const ENVD_CONFIGURATION_KEYS: [&str; 7] = [
         "ADX_ENVD_PATH",
         "ADX_ENVD_SHA256",
         "ADX_ENVD_ARGS",
         "ADX_ENVD_DEFAULT_USER",
         "ADX_ENVD_DEFAULT_WORKDIR",
         "ADX_ENVD_FREEZE_ON_CHECKPOINT",
+        adx_core::envd::STARTUP_TIMEOUT_KEY,
     ];
     for key in ENVD_CONFIGURATION_KEYS.into_iter().chain([
         "ADX_ENVD_ACCESS_TOKEN",
@@ -1887,7 +1888,7 @@ mod tests {
         let profile: adx_core::runtime_profile::RuntimeProfile = serde_json::from_value(serde_json::json!({
             "rootfs":{"runtime_class":"runc","type":"local","path":"/opt/adx/runtime.img","readonly":false},
             "bootstrap":{"type":"erofs","root":"/opt/adx/runtime.img","target":"/__adx","entrypoint":["/__adx/usr/local/bin/adx-execd"]},
-            "env":{"ADX_ENVD_PATH":"/usr/local/bin/envd","ADX_ENVD_SHA256":"a".repeat(64),"ADX_ENVD_DEFAULT_USER":"user","ADX_ENVD_DEFAULT_WORKDIR":"/home/user","ADX_ENVD_FREEZE_ON_CHECKPOINT":"false"}
+            "env":{"ADX_ENVD_PATH":"/usr/local/bin/envd","ADX_ENVD_SHA256":"a".repeat(64),"ADX_ENVD_DEFAULT_USER":"user","ADX_ENVD_DEFAULT_WORKDIR":"/home/user","ADX_ENVD_FREEZE_ON_CHECKPOINT":"false","ADX_ENVD_STARTUP_TIMEOUT_SECONDS":"90"}
         })).unwrap();
         let mut spec = EnvironmentSpec {
             run_policy: None,
@@ -1898,6 +1899,7 @@ mod tests {
             lifecycle: Default::default(),
             env: [
                 ("ADX_ENVD_FREEZE_ON_CHECKPOINT".into(), "true".into()),
+                ("ADX_ENVD_STARTUP_TIMEOUT_SECONDS".into(), "300".into()),
                 ("ADX_ENVD_PATH".into(), "/untrusted/envd".into()),
                 ("ADX_ENVD_VERSION".into(), "untrusted".into()),
                 ("ADX_ENVD_ACCESS_TOKEN".into(), "untrusted".into()),
@@ -1924,6 +1926,7 @@ mod tests {
         assert!(!native.envs.contains_key("ADX_ENVD_PATH"));
         assert!(!native.envs.contains_key("ADX_ENVD_ACCESS_TOKEN"));
         assert!(!native.envs.contains_key("ADX_ENVD_FREEZE_ON_CHECKPOINT"));
+        assert!(!native.envs.contains_key("ADX_ENVD_STARTUP_TIMEOUT_SECONDS"));
         assert!(!native.envs.contains_key("ADX_ENVD_VERSION"));
         spec.envd = Some(adx_core::envd::EnvdServiceConfig {
             version: "0.9.0".into(),
@@ -1937,6 +1940,7 @@ mod tests {
         assert!(spec.compatibility.is_none());
         assert_eq!(compatible.envs["ADX_ENVD_ACCESS_TOKEN"], "t".repeat(32));
         assert_eq!(compatible.envs["ADX_ENVD_FREEZE_ON_CHECKPOINT"], "false");
+        assert_eq!(compatible.envs["ADX_ENVD_STARTUP_TIMEOUT_SECONDS"], "90");
         assert!(!compatible.envs.contains_key("ADX_ENVD_GATEWAY_AUTH"));
         spec.runtime_profile = None;
         assert!(start_request(&spec, "missing-profile-1", 1, &[], &Config::default()).is_err());

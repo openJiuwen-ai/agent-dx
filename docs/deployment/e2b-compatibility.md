@@ -201,6 +201,8 @@ E2B 入口保留最多 128 项、键 256 bytes、值 4096 bytes、总计 64KiB �
 
 模板 snapshotId、实际规格、profile 和 pause policy 在创建时固定，alias 改动只影响后续创建；Pause/Connect/clone 不回查当前 alias，恢复所需旧 profile/工件不可用则失败。暂停保留期复用原生策略，缺省 90000 秒，可配置 Forever/Shared，与原装 E2B 的无限保留存在差异。`autoPause:true` 的 autoPauseMemory 缺省为内存模式，显式 false 拒绝。secure 省略/null/true 沿用 envd 鉴权；false 为 400 / `capability_not_supported`，错类型/未知字段为 400。
 
+对于冷启动缓慢的 worker，可信 RuntimeProfile.env 可以设置 `ADX_ENVD_STARTUP_TIMEOUT_SECONDS`（1 至 300 秒）。Execd 从启动 envd 子进程后开始计时，监听就绪、单次初始化请求及服务确认共享一个限时；恢复时刷新 envd 也使用该限时。adxlet 在有 envd 的实例上为这个阶段另留时间，再等待工作负载 readiness。现有未配置的部署沿用 15 秒监听检查和单次 2 秒请求。调用方传入的工作负载环境变量无法设置该项。
+
 Execd 使用上游 envd 原有 `/freeze`、`/unfreeze`、`/init`，不修改 envd。`ADX_ENVD_FREEZE_ON_CHECKPOINT` 默认 true，由可信 profile 注入，可设 false。freeze 总限时 2 秒，保持 best-effort：204/no-op/部分冻结/超时不算完整冻结证明，但记录发送尝试以便回滚。重复同一 operation 复用结果，新 operation 重新准备；调用方断连不取消已接受的协作。`--no-cgroups` 不证明用户进程冻结。
 
 未开始 capture 的回滚，或已确认源继续运行的 checkpoint，须 `/unfreeze` 成功才报告 Running，失败为 Failed；已停止的源不额外解冻。未知 handoff 结果不授权重捕获或盲目解冻。恢复走 `/init`，保留 envd 进程/命令表，失败不发布路由。网关模式中的 envd 无 token，克隆只换发网关凭据，Execd 恢复 `/init` 不配置 accessToken；旧模式快照不能作为网关模式的克隆源，恢复也拒绝改变已有 auth mode。

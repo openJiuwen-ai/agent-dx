@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const CONFIG_ENV: &str = "ADX_WORKLOAD_PROBES";
 pub const MAX_FAILURE_BYTES: usize = 4096;
+pub const MAX_INIT_TIMEOUT_SECONDS: u64 = 86_400;
 pub const fn default_init_timeout() -> u64 {
     30
 }
@@ -90,7 +91,7 @@ pub struct ProbeConfig {
 }
 impl ProbeConfig {
     pub fn validate(&self) -> Result<()> {
-        if self.init_timeout_seconds == 0 || self.init_timeout_seconds > 86400 {
+        if self.init_timeout_seconds == 0 || self.init_timeout_seconds > MAX_INIT_TIMEOUT_SECONDS {
             return Err(Error::Invalid(
                 "init timeout must be between 1 and 86400 seconds".into(),
             ));
