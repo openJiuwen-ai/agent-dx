@@ -10,7 +10,7 @@ use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, MutexGuard, OwnedSemaphorePermit};
+use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tonic::transport::Channel;
 
 pub(super) struct LaneSessions {
@@ -52,7 +52,7 @@ impl OwnerHixlReader {
     #[allow(clippy::too_many_arguments)]
     async fn lane_session(
         &self,
-        mut current: MutexGuard<'_, Option<Wire>>,
+        current: &mut Option<Wire>,
         lane: usize,
         home: &str,
         client: &OwnerFilesClient<Channel>,
@@ -114,10 +114,11 @@ impl OwnerHixlReader {
         }
         let warm_lane = |lane: usize| async move {
             let result = async {
-                let current = tokio::time::timeout(remaining(deadline)?, lanes.wires[lane].lock())
-                    .await
-                    .map_err(|_| admission_timeout())?;
-                self.lane_session(current, lane, home, client, access, deadline, false)
+                let mut current =
+                    tokio::time::timeout(remaining(deadline)?, lanes.wires[lane].lock())
+                        .await
+                        .map_err(|_| admission_timeout())?;
+                self.lane_session(&mut current, lane, home, client, access, deadline, false)
                     .await
             }
             .await;
@@ -168,6 +169,7 @@ impl OwnerHixlReader {
         let mut ready = None;
         loop {
             let mut busy = FuturesUnordered::new();
+            let mut draining_budget = false;
             for offset in 0..pool.slots.len() {
                 let index = (start + offset) % pool.slots.len();
                 let lane = index % lanes.wires.len();
@@ -196,47 +198,68 @@ impl OwnerHixlReader {
                     }
                     continue;
                 };
-                let current = if guard.has_pending_read_release() || guard.write_window.is_some() {
-                    let same_wire = guard.session.as_ref().is_some_and(|old| {
-                        current
-                            .as_ref()
-                            .is_some_and(|active| Arc::ptr_eq(old, active))
-                    });
-                    // Pending tickets pin their original grant. Do not keep the target wire
-                    // locked while a Release or Abort goes to that grant.
-                    drop(current);
-                    let alternate = lanes.wires.len() > 1 && offset + 1 < pool.slots.len();
-                    let drained = match self
-                        .drain_slot(&mut guard, access, deadline, purpose, same_wire, alternate)
-                        .await
-                    {
-                        Ok(drained) => drained,
-                        Err(error) => {
-                            last_error = Some(error);
+                let mut current =
+                    if guard.has_pending_read_release() || guard.write_window.is_some() {
+                        let same_wire = guard.session.as_ref().is_some_and(|old| {
+                            current
+                                .as_ref()
+                                .is_some_and(|active| Arc::ptr_eq(old, active))
+                        });
+                        // Pending tickets pin their original grant. Do not keep the target wire
+                        // locked while a Release or Abort goes to that grant.
+                        drop(current);
+                        let alternate = lanes.wires.len() > 1 && offset + 1 < pool.slots.len();
+                        let drained = match self
+                            .drain_slot(&mut guard, access, deadline, purpose, same_wire, alternate)
+                            .await
+                        {
+                            Ok(drained) => drained,
+                            Err(error) => {
+                                last_error = Some(error);
+                                continue;
+                            }
+                        };
+                        if drained && same_wire {
+                            failed_wires[lane] = false;
+                        }
+                        if failed_wires[lane] && guard.write_window.is_none() {
                             continue;
                         }
+                        let Ok(current) = wire.try_lock() else {
+                            busy.push(wait());
+                            continue;
+                        };
+                        current
+                    } else {
+                        guard.session = None;
+                        if failed_wires[lane] {
+                            continue;
+                        }
+                        current
                     };
-                    if drained && same_wire {
-                        failed_wires[lane] = false;
-                    }
-                    if failed_wires[lane] && guard.write_window.is_none() {
-                        continue;
-                    }
-                    let Ok(current) = wire.try_lock() else {
-                        busy.push(wait());
-                        continue;
-                    };
-                    current
-                } else {
-                    guard.session = None;
-                    if failed_wires[lane] {
-                        continue;
-                    }
-                    current
-                };
                 let has_successor = guard.write_window.is_some();
+                // A full grant with known outcomes can be replaced once the old leases drop.
+                // Keep scanning: another lane may already be available or a parked ticket
+                // in a later slot may be the very reference preventing rotation.
+                if current.as_ref().is_some_and(|s| {
+                    !has_successor
+                        && s.write_budget.is_full()
+                        && Arc::strong_count(s) > 1
+                        && !must_rotate(s, access, true)
+                }) {
+                    draining_budget = true;
+                    continue;
+                }
                 let session = match self
-                    .lane_session(current, lane, home, client, access, deadline, has_successor)
+                    .lane_session(
+                        &mut current,
+                        lane,
+                        home,
+                        client,
+                        access,
+                        deadline,
+                        has_successor,
+                    )
                     .await
                 {
                     Ok(Some(session)) => session,
@@ -260,9 +283,20 @@ impl OwnerHixlReader {
                         "cannot move a pending ticket to another session",
                     ));
                 }
+                let reverse_credit = if matches!(purpose, LeaseUse::Reverse) {
+                    // Serialize session selection and allocation of its last receipt.
+                    let Some(credit) = session.write_budget.try_reserve() else {
+                        draining_budget = true;
+                        continue;
+                    };
+                    Some(credit)
+                } else {
+                    None
+                };
                 guard.touched = Some(Instant::now());
                 guard.session = Some(session.clone());
                 return Ok(Some(HomeLease {
+                    reverse_credit,
                     session,
                     guard,
                     flush: ParkedFlush {
@@ -273,6 +307,15 @@ impl OwnerHixlReader {
                     },
                     _permit: permit,
                 }));
+            }
+            if draining_budget {
+                // Only the rare grant rollover takes this path. Neither slot nor wire
+                // locks may be held while waiting for their owners (including cleanup).
+                drop(busy);
+                let budget = remaining(deadline)?;
+                tokio::time::sleep(budget.min(Duration::from_millis(1))).await;
+                remaining(deadline)?;
+                continue;
             }
             if !busy.is_empty() {
                 // Keep the FIFO handoff. Dropping these guards and trying the same
@@ -423,6 +466,7 @@ mod tests {
             OwnerFilesClient::new(Channel::from_static("http://127.0.0.1:1").connect_lazy());
         HomeSession {
             last_home_activity: Instant::now().into(),
+            local_generation: 1,
             lane: 0,
             reply: OwnerNegotiateHixlReply {
                 home_session_id: access.home_session_id.clone(),

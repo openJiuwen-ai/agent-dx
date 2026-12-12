@@ -42,6 +42,8 @@ pub const MAX_DIRECT_REGISTRATIONS: usize = 4000;
 const ERR_BYTES: usize = 512;
 /// Maximum descriptors in one native transfer batch. Mirrors `AFS_HIXL_MAX_BATCH_WINDOWS`.
 pub const MAX_BATCH_WINDOWS: usize = 64;
+/// Per-lane bound on async SDK request records, independent of descriptors per batch.
+pub const MAX_ASYNC_READ_DEPTH: usize = 64;
 
 /// Default fixed Host-window size.
 pub const DEFAULT_WINDOW_BYTES: usize = 4 * 1024 * 1024;
@@ -150,6 +152,13 @@ impl FabricMemOptions {
     }
 }
 
+/// Selects the local completion policy, not the SDK transfer verb.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferRole {
+    Accessor,
+    HomeDemand,
+}
+
 /// Parameters for one fixed HIXL runtime generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeOptions {
@@ -162,6 +171,10 @@ pub struct RuntimeOptions {
     pub export_slots: usize,
     pub transport: ReadTransport,
     pub fabric_mem_options: FabricMemOptions,
+    /// Maximum outstanding async FabricMem READ batches per lane; zero selects TransferSync.
+    pub fabric_mem_async_read_depth: usize,
+    /// Home-initiated READ and WRITE depth; zero uses TransferSync for both.
+    pub ownerfs_demand_async_depth: usize,
     /// Enable the native Device buffer pool. Required for HCCS relay and forbidden for FabricMem.
     pub buffer_pool: bool,
     pub buffer_pool_count: usize,
@@ -179,6 +192,8 @@ impl Default for RuntimeOptions {
             export_slots: DEFAULT_EXPORT_SLOTS,
             transport: ReadTransport::Roce,
             fabric_mem_options: FabricMemOptions::default(),
+            fabric_mem_async_read_depth: 0,
+            ownerfs_demand_async_depth: 0,
             buffer_pool: false,
             buffer_pool_count: 4,
             buffer_pool_size_mib: 8,
@@ -446,7 +461,6 @@ impl HixlError {
         }
     }
 
-    #[cfg(not(feature = "hixl"))]
     fn unsupported(phase: HixlPhase, message: impl Into<String>) -> Self {
         Self::new(
             phase,
@@ -541,6 +555,34 @@ struct NativeTransferWindow {
     len: usize,
 }
 
+/// Slot IDs, native descriptors and caller-owned output must stay associated until completion.
+#[cfg(any(feature = "hixl", test))]
+struct ReadPlan {
+    slots: Vec<usize>,
+    windows: Vec<NativeTransferWindow>,
+    addresses: Vec<u64>,
+    output: Vec<u8>,
+    owner_queue: Duration,
+}
+
+#[cfg(any(feature = "hixl", test))]
+impl ReadPlan {
+    fn finish<B: NativeBackend>(
+        self,
+        core: &mut RuntimeCore<B>,
+        timing: NativeReadTiming,
+    ) -> Result<PinnedRead, HixlError> {
+        core.pin_completed(
+            &self.slots,
+            &self.windows,
+            &self.addresses,
+            self.output,
+            self.owner_queue,
+            timing.sdk_transfer,
+        )
+    }
+}
+
 /// The only fakeable boundary in unit tests: every implementation below this
 /// trait represents the external CANN/HIXL/ACL side of the transport.
 #[cfg(any(feature = "hixl", test))]
@@ -567,11 +609,48 @@ trait NativeBackend: Send + 'static {
         addresses: &mut [u64],
         timeout_ms: u32,
     ) -> Result<NativeReadTiming, NativeCallError>;
+    #[cfg(feature = "hixl")]
+    fn submit_read(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        peer: &str,
+        timeout_ms: u32,
+    ) -> Result<u64, NativeCallError>;
+    #[cfg(feature = "hixl")]
+    fn poll_read(
+        &mut self,
+        id: u64,
+        addresses: &mut [u64],
+    ) -> Result<Option<NativeReadTiming>, NativeCallError>;
+    #[cfg(feature = "hixl")]
+    fn submit_write(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        peer: &str,
+        data: &[u8],
+        timeout: u32,
+    ) -> Result<u64, NativeCallError>;
+    #[cfg(feature = "hixl")]
+    fn poll_write(&mut self, id: u64) -> Result<bool, NativeCallError>;
     fn write_batch(
         &mut self,
         windows: &[NativeTransferWindow],
         peer: &str,
         bytes: &[u8],
+        timeout_ms: u32,
+    ) -> Result<(), NativeCallError>;
+    fn write_export(
+        &mut self,
+        peer: &str,
+        slot_id: u64,
+        generation: u64,
+        window: (u64, usize),
+        timeout_ms: u32,
+    ) -> Result<(), NativeCallError>;
+    fn write_exports(
+        &mut self,
+        peer: &str,
+        windows: &[(u64, u64, u64, usize)],
         timeout_ms: u32,
     ) -> Result<(), NativeCallError>;
     fn shutdown(&mut self) -> Result<(), NativeCallError>;
@@ -589,6 +668,7 @@ enum SlotState {
 #[derive(Clone, Debug)]
 struct ExportSlot {
     generation: u64,
+    length: usize,
     state: SlotState,
 }
 
@@ -674,6 +754,7 @@ impl<B: NativeBackend> RuntimeCore<B> {
             options.export_slots,
             ExportSlot {
                 generation: 0,
+                length: 0,
                 state: SlotState::Free,
             },
         );
@@ -896,6 +977,7 @@ impl<B: NativeBackend> RuntimeCore<B> {
                 ));
             }
         };
+        self.exports[slot_id].length = length;
         Ok(ExportWindow {
             slot_id: slot_id as u64,
             generation,
@@ -950,6 +1032,7 @@ impl<B: NativeBackend> RuntimeCore<B> {
                 error.message,
             ));
         }
+        self.exports[slot_index].length = 0;
         self.exports[slot_index].state = SlotState::Free;
         Ok(())
     }
@@ -1064,6 +1147,138 @@ impl<B: NativeBackend> RuntimeCore<B> {
         Ok(())
     }
 
+    fn write_export(
+        &mut self,
+        peer: &str,
+        slot_id: u64,
+        generation: u64,
+        window: (u64, usize),
+        deadline: Instant,
+    ) -> Result<(), HixlError> {
+        let phase = HixlPhase::WriteBatch;
+        self.ensure_direct_write(phase)?;
+        let length = self.validate_transfer(peer, &[window], phase)?;
+        let slot = usize::try_from(slot_id).ok().filter(|&index| {
+            self.exports.get(index).is_some_and(|export| {
+                export.state == SlotState::Active
+                    && export.generation == generation
+                    && length <= export.length
+            })
+        });
+        let Some(slot) = slot else {
+            return Err(HixlError::new(
+                phase,
+                HixlErrorKind::InvalidArgument,
+                None,
+                "direct WRITE source is not an active export of the requested generation and length",
+            ));
+        };
+        let timeout_ms = deadline_timeout_ms(deadline, phase)?;
+        self.backend
+            .write_export(peer, slot_id, generation, window, timeout_ms)
+            .map_err(|error| {
+                if !error.accepted {
+                    return map_native_error(phase, error, HixlErrorKind::NativeFailure);
+                }
+                self.quarantine_slot(false, slot);
+                let kind = if error.status == Some(HIXL_TIMEOUT) {
+                    HixlErrorKind::DeadlineExceeded
+                } else {
+                    HixlErrorKind::EnginePoisoned
+                };
+                HixlError::new(phase, kind, error.status, error.message).with_read_in_flight()
+            })
+    }
+
+    fn ensure_direct_write(&self, phase: HixlPhase) -> Result<(), HixlError> {
+        self.ensure_running(phase)?;
+        if !self.options.transport.is_fabric_mem()
+            || self.options.buffer_pool
+            || self.options.ownerfs_demand_async_depth != 0
+        {
+            return Err(HixlError::unsupported(
+                phase,
+                "direct export WRITE requires synchronous OwnerFs on registered Host FabricMem",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_exports(
+        &mut self,
+        peer: &str,
+        windows: &[(u64, u64, u64, usize)],
+        deadline: Instant,
+    ) -> Result<(), HixlError> {
+        let phase = HixlPhase::WriteBatch;
+        self.ensure_direct_write(phase)?;
+        validate_peer(peer, phase)?;
+        if !self.connected_peers.contains(peer) {
+            return Err(HixlError::new(
+                phase,
+                HixlErrorKind::InvalidState,
+                None,
+                "HIXL transfer peer is not connected",
+            ));
+        }
+        validate_export_write_count(windows.len())?;
+        // Bound stack storage by the ABI limit, independent of staging slots.
+        let mut sources = [0; MAX_BATCH_WINDOWS];
+        let mut destinations = [(0, 0); MAX_BATCH_WINDOWS];
+        let invalid =
+            |message| HixlError::new(phase, HixlErrorKind::InvalidArgument, None, message);
+        for (index, &(id, generation, address, length)) in windows.iter().enumerate() {
+            let Some(slot) = usize::try_from(id).ok().filter(|&slot| {
+                self.exports.get(slot).is_some_and(|export| {
+                    export.state == SlotState::Active
+                        && export.generation == generation
+                        && length != 0
+                        && length <= export.length
+                })
+            }) else {
+                return Err(invalid(
+                    "direct WRITE source is not an active export of the requested generation and length",
+                ));
+            };
+            if sources[..index].contains(&slot) {
+                return Err(invalid("direct WRITE repeats a source slot"));
+            }
+            let Some(end) = u64::try_from(length)
+                .ok()
+                .and_then(|length| address.checked_add(length))
+                .filter(|_| address != 0)
+            else {
+                return Err(invalid("direct WRITE destination range is invalid"));
+            };
+            if destinations[..index]
+                .iter()
+                .any(|&(start, stop)| address < stop && start < end)
+            {
+                return Err(invalid("direct WRITE destination ranges overlap"));
+            }
+            sources[index] = slot;
+            destinations[index] = (address, end);
+        }
+        let timeout_ms = deadline_timeout_ms(deadline, phase)?;
+        self.backend
+            .write_exports(peer, windows, timeout_ms)
+            .map_err(|error| {
+                if !error.accepted {
+                    return map_native_error(phase, error, HixlErrorKind::NativeFailure);
+                }
+                // Native only reports batch completion, not per-window completion.
+                for &slot in &sources[..windows.len()] {
+                    self.quarantine_slot(false, slot);
+                }
+                let kind = if error.status == Some(HIXL_TIMEOUT) {
+                    HixlErrorKind::DeadlineExceeded
+                } else {
+                    HixlErrorKind::EnginePoisoned
+                };
+                HixlError::new(phase, kind, error.status, error.message).with_read_in_flight()
+            })
+    }
+
     fn transfer_timeout(
         &mut self,
         deadline: Instant,
@@ -1093,17 +1308,13 @@ impl<B: NativeBackend> RuntimeCore<B> {
         HixlError::new(phase, kind, error.status, error.message).with_read_in_flight()
     }
 
-    /// One native READ call carrying every window in `windows`.  Each tuple is
-    /// `(remote_addr, length)`. The slots stay pinned on success so the caller
-    /// can copy them into `output` off this thread, then release them.
-    fn read_batch(
+    fn prepare_read(
         &mut self,
         peer: &str,
         windows: &[(u64, usize)],
         output: Vec<u8>,
-        deadline: Instant,
         owner_queue: Duration,
-    ) -> Result<PinnedRead, HixlError> {
+    ) -> Result<ReadPlan, HixlError> {
         let phase = HixlPhase::SubmitRead;
         let total = self.validate_transfer(peer, windows, phase)?;
         if !output.is_empty() || output.capacity() < total {
@@ -1115,20 +1326,32 @@ impl<B: NativeBackend> RuntimeCore<B> {
             ));
         }
         let (slots, native_windows) = self.reserve_transfer_slots(windows, phase)?;
-        let mut addresses = vec![0_u64; native_windows.len()];
-        let timeout_ms = self.transfer_timeout(deadline, phase, &slots)?;
-        let timing = self
-            .backend
-            .read_sync_batch(&native_windows, peer, &mut addresses, timeout_ms)
-            .map_err(|error| self.transfer_failure(&slots, phase, error))?;
-        self.pin_completed(
-            &slots,
-            &native_windows,
-            &addresses,
+        Ok(ReadPlan {
+            addresses: vec![0; slots.len()],
+            slots,
+            windows: native_windows,
             output,
             owner_queue,
-            timing.sdk_transfer,
-        )
+        })
+    }
+
+    /// Reads every window in one blocking SDK call; leave completed slots pinned for the caller.
+    fn read_batch(
+        &mut self,
+        peer: &str,
+        windows: &[(u64, usize)],
+        output: Vec<u8>,
+        deadline: Instant,
+        owner_queue: Duration,
+    ) -> Result<PinnedRead, HixlError> {
+        let phase = HixlPhase::SubmitRead;
+        let mut plan = self.prepare_read(peer, windows, output, owner_queue)?;
+        let timeout_ms = self.transfer_timeout(deadline, phase, &plan.slots)?;
+        let timing = self
+            .backend
+            .read_sync_batch(&plan.windows, peer, &mut plan.addresses, timeout_ms)
+            .map_err(|error| self.transfer_failure(&plan.slots, phase, error))?;
+        plan.finish(self, timing)
     }
 
     fn pin_completed(
@@ -1334,6 +1557,27 @@ fn validate_options(options: &RuntimeOptions) -> Result<usize, HixlError> {
                 message,
             )
         })?;
+    if options.ownerfs_demand_async_depth > options.receive_slots.min(4)
+        || (options.ownerfs_demand_async_depth != 0
+            && (options.buffer_pool || options.transport == ReadTransport::Hccs))
+    {
+        return Err(HixlError::new(
+            HixlPhase::Initialize,
+            HixlErrorKind::InvalidArgument,
+            None,
+            "Home async requires direct RoCE or HCCS FabricMem and depth no greater than four or the receive slot count",
+        ));
+    }
+    if options.fabric_mem_async_read_depth > options.receive_slots.min(MAX_ASYNC_READ_DEPTH)
+        || (options.fabric_mem_async_read_depth != 0 && !options.transport.is_fabric_mem())
+    {
+        return Err(HixlError::new(
+            HixlPhase::Initialize,
+            HixlErrorKind::InvalidArgument,
+            None,
+            "hixl.fabric_mem_async_read_depth requires FabricMem and cannot exceed 64 or the receive slot count",
+        ));
+    }
     if options.transport.is_fabric_mem() && options.device_listen_port.is_some() {
         return Err(HixlError::new(
             HixlPhase::Initialize,
@@ -1475,6 +1719,30 @@ fn map_native_error(
     HixlError::new(phase, kind, error.status, error.message)
 }
 
+#[cfg(any(feature = "hixl", test))]
+fn validate_export_write_count(count: usize) -> Result<(), HixlError> {
+    if !(1..=MAX_BATCH_WINDOWS).contains(&count) {
+        return Err(HixlError::new(
+            HixlPhase::WriteBatch,
+            HixlErrorKind::InvalidArgument,
+            None,
+            format!("direct WRITE window count must be 1..={MAX_BATCH_WINDOWS}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "hixl")]
+struct QueuedRead {
+    role: TransferRole,
+    peer: String,
+    windows: Vec<(u64, usize)>,
+    output: Vec<u8>,
+    queued_at: Instant,
+    deadline: Instant,
+    reply: SyncSender<Result<PinnedRead, HixlError>>,
+}
+
 #[cfg(feature = "hixl")]
 enum Command {
     Connect {
@@ -1491,18 +1759,26 @@ enum Command {
         slots: Vec<(u64, u64)>,
         reply: SyncSender<Result<(), HixlError>>,
     },
-    ReadBatch {
-        peer: String,
-        windows: Vec<(u64, usize)>,
-        output: Vec<u8>,
-        queued_at: Instant,
-        deadline: Instant,
-        reply: SyncSender<Result<PinnedRead, HixlError>>,
-    },
+    ReadBatch(QueuedRead),
     WriteBatch {
+        role: TransferRole,
         peer: String,
         windows: Vec<(u64, usize)>,
         bytes: Vec<u8>,
+        deadline: Instant,
+        reply: SyncSender<Result<(), HixlError>>,
+    },
+    WriteExport {
+        peer: String,
+        slot_id: u64,
+        generation: u64,
+        window: (u64, usize),
+        deadline: Instant,
+        reply: SyncSender<Result<(), HixlError>>,
+    },
+    WriteExports {
+        peer: String,
+        windows: Vec<(u64, u64, u64, usize)>,
         deadline: Instant,
         reply: SyncSender<Result<(), HixlError>>,
     },
@@ -1783,6 +2059,7 @@ impl HixlRuntime {
     /// order outside the owner thread and publish only a complete buffer.
     pub fn read_batch_timed_into(
         &self,
+        role: TransferRole,
         peer: &str,
         windows: &[(u64, usize)],
         output: Vec<u8>,
@@ -1790,7 +2067,7 @@ impl HixlRuntime {
     ) -> Result<HixlReadOutcome, HixlError> {
         #[cfg(not(feature = "hixl"))]
         {
-            let _ = (peer, windows, output, deadline);
+            let _ = (role, peer, windows, output, deadline);
             Err(HixlError::unsupported(
                 HixlPhase::SubmitRead,
                 "afs-transport was built without the hixl feature",
@@ -1801,14 +2078,15 @@ impl HixlRuntime {
             let (reply, receiver) = mpsc::sync_channel(1);
             let queued_at = Instant::now();
             self.send(
-                Command::ReadBatch {
+                Command::ReadBatch(QueuedRead {
+                    role,
                     peer: peer.to_owned(),
                     windows: windows.to_vec(),
                     output,
                     queued_at,
                     deadline,
                     reply,
-                },
+                }),
                 HixlPhase::SubmitRead,
             )?;
             let mut pinned = recv_reply(receiver, HixlPhase::CompleteRead)?;
@@ -1836,6 +2114,7 @@ impl HixlRuntime {
     /// Success reports transport completion only.
     pub fn write_batch(
         &self,
+        role: TransferRole,
         peer: &str,
         windows: &[(u64, usize)],
         bytes: Vec<u8>,
@@ -1843,7 +2122,7 @@ impl HixlRuntime {
     ) -> Result<(), HixlError> {
         #[cfg(not(feature = "hixl"))]
         {
-            let _ = (peer, windows, bytes, deadline);
+            let _ = (role, peer, windows, bytes, deadline);
             Err(HixlError::unsupported(
                 HixlPhase::WriteBatch,
                 "afs-transport was built without the hixl feature",
@@ -1854,6 +2133,7 @@ impl HixlRuntime {
             let (reply, receiver) = mpsc::sync_channel(1);
             self.send(
                 Command::WriteBatch {
+                    role,
                     peer: peer.to_owned(),
                     windows: windows.to_vec(),
                     bytes,
@@ -1863,6 +2143,98 @@ impl HixlRuntime {
                 HixlPhase::WriteBatch,
             )?;
             recv_reply(receiver, HixlPhase::WriteBatch)
+        }
+    }
+
+    /// Synchronously writes one peer window from the start of a registered
+    /// export slot. The caller retains responsibility for releasing the slot.
+    /// An error with `read_may_be_in_flight` fences the local generation; the
+    /// destination must also remain quarantined because DMA may still reach it.
+    ///
+    /// # Safety
+    ///
+    /// The source must be an exclusively owned, active reservation in this
+    /// runtime with at least `window.1` initialized bytes. Finish all writes
+    /// and relinquish mutable access before calling. Until definite completion
+    /// (success or an error without `read_may_be_in_flight`), neither the caller
+    /// nor any other party may mutate, release, reuse, or publish the source.
+    /// The peer destination must be a live, exclusively writable registered
+    /// window of at least that length, pinned for the same lifetime.
+    pub unsafe fn write_export(
+        &self,
+        peer: &str,
+        slot_id: u64,
+        generation: u64,
+        window: (u64, usize),
+        deadline: Instant,
+    ) -> Result<(), HixlError> {
+        let phase = HixlPhase::WriteBatch;
+        #[cfg(not(feature = "hixl"))]
+        {
+            let _ = (peer, slot_id, generation, window, deadline);
+            Err(HixlError::unsupported(
+                phase,
+                "afs-transport was built without the hixl feature",
+            ))
+        }
+        #[cfg(feature = "hixl")]
+        {
+            let (reply, receiver) = mpsc::sync_channel(1);
+            self.send(
+                Command::WriteExport {
+                    peer: peer.to_owned(),
+                    slot_id,
+                    generation,
+                    window,
+                    deadline,
+                    reply,
+                },
+                phase,
+            )?;
+            recv_reply(receiver, phase)
+        }
+    }
+
+    /// Synchronously writes the batch from registered export slots in one
+    /// native operation. Tuple fields are source slot, source generation, peer
+    /// address and byte count. Success leaves all reservations pinned.
+    ///
+    /// # Safety
+    ///
+    /// The safety contract of [`Self::write_export`] applies to every window.
+    /// Source and destination windows must be disjoint within their respective
+    /// sets. Until definite completion, all must remain valid and exclusive.
+    /// When `read_may_be_in_flight` is set, the local lane fences the sources;
+    /// the caller must quarantine all destinations, not just a subset.
+    pub unsafe fn write_exports(
+        &self,
+        peer: &str,
+        windows: &[(u64, u64, u64, usize)],
+        deadline: Instant,
+    ) -> Result<(), HixlError> {
+        let phase = HixlPhase::WriteBatch;
+        #[cfg(not(feature = "hixl"))]
+        {
+            let _ = (peer, windows, deadline);
+            Err(HixlError::unsupported(
+                phase,
+                "afs-transport was built without the hixl feature",
+            ))
+        }
+        #[cfg(feature = "hixl")]
+        {
+            validate_export_write_count(windows.len())?;
+            let (reply, receiver) = mpsc::sync_channel(1);
+            self.send(
+                Command::WriteExports {
+                    peer: peer.to_owned(),
+                    windows: windows.to_vec(),
+                    deadline,
+                    reply,
+                },
+                phase,
+            )?;
+            recv_reply(receiver, phase)
         }
     }
 
@@ -2019,7 +2391,8 @@ fn owner_loop<B: NativeBackend>(
     receiver: Receiver<Command>,
     status: Arc<RwLock<RuntimeStatus>>,
 ) {
-    while let Ok(command) = receiver.recv() {
+    let mut scheduler = async_owner::Scheduler::new(&core.options);
+    while let Some(command) = scheduler.next(&mut core, &status, &receiver) {
         let should_stop = match command {
             Command::Connect {
                 peer,
@@ -2047,15 +2420,22 @@ fn owner_loop<B: NativeBackend>(
                 let _ = reply.send(result);
                 false
             }
-            Command::ReadBatch {
-                peer,
-                windows,
-                output,
-                queued_at,
-                deadline,
-                reply,
-            } => {
-                let owner_queue = Instant::now().saturating_duration_since(queued_at);
+            Command::ReadBatch(read) => {
+                if scheduler.read_depth(read.role) != 0 {
+                    scheduler.reads.submit(&mut core, read);
+                    update_status(&status, core.status());
+                    continue;
+                }
+                let QueuedRead {
+                    role: _,
+                    peer,
+                    windows,
+                    output,
+                    queued_at,
+                    deadline,
+                    reply,
+                } = read;
+                let owner_queue = queued_at.elapsed();
                 let mut admitted = core.status();
                 if admitted.state == RuntimeState::Running {
                     admitted.receive_slots_in_use = admitted
@@ -2070,13 +2450,48 @@ fn owner_loop<B: NativeBackend>(
                 false
             }
             Command::WriteBatch {
+                role,
                 peer,
                 windows,
                 bytes,
                 deadline,
                 reply,
             } => {
+                if role == TransferRole::HomeDemand && scheduler.home_depth != 0 {
+                    let submitted = scheduler
+                        .writes
+                        .submit(&mut core, &windows, &peer, &bytes, deadline, reply);
+                    update_status(&status, core.status());
+                    if let Err((reply, error)) = submitted {
+                        let _ = reply.send(Err(error));
+                    }
+                    continue;
+                }
                 let result = core.write_batch(&peer, &windows, &bytes, deadline);
+                update_status(&status, core.status());
+                let _ = reply.send(result);
+                false
+            }
+            Command::WriteExport {
+                peer,
+                slot_id,
+                generation,
+                window,
+                deadline,
+                reply,
+            } => {
+                let result = core.write_export(&peer, slot_id, generation, window, deadline);
+                update_status(&status, core.status());
+                let _ = reply.send(result);
+                false
+            }
+            Command::WriteExports {
+                peer,
+                windows,
+                deadline,
+                reply,
+            } => {
+                let result = core.write_exports(&peer, &windows, deadline);
                 update_status(&status, core.status());
                 let _ = reply.send(result);
                 false
@@ -2111,6 +2526,25 @@ fn owner_loop<B: NativeBackend>(
         let _ = core.shutdown();
         update_status(&status, core.status());
     }
+}
+
+#[cfg(feature = "hixl")]
+mod async_ffi;
+#[cfg(feature = "hixl")]
+mod async_owner;
+#[cfg(feature = "hixl")]
+mod async_reads;
+#[cfg(feature = "hixl")]
+mod async_writes;
+/// Whether the loaded native module exports both synchronous FabricMem WRITE entrypoints.
+#[must_use]
+pub fn supports_fabric_snapshot_exports() -> bool {
+    #[cfg(feature = "hixl")]
+    {
+        ffi::export_write_api().is_ok() && ffi::export_writes_api().is_ok()
+    }
+    #[cfg(not(feature = "hixl"))]
+    false
 }
 
 #[cfg(feature = "hixl")]
@@ -2218,7 +2652,13 @@ impl NativeBackend for RealNative {
                 accepted: false,
             }
         })?;
+        if options.ownerfs_demand_async_depth != 0 {
+            ffi::write_api()?;
+        }
         let api = ffi::api()?;
+        if options.fabric_mem_async_read_depth != 0 || options.ownerfs_demand_async_depth != 0 {
+            ffi::async_api()?; // Check the extension before allocating device resources.
+        }
         let (buffer_pool_count, buffer_pool_size_mib) = options.buffer_pool_dims();
         let mut handle = std::ptr::null_mut();
         let mut hccs_domain_id = 0;
@@ -2384,6 +2824,23 @@ impl NativeBackend for RealNative {
         })
     }
 
+    fn submit_read(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        peer: &str,
+        timeout_ms: u32,
+    ) -> Result<u64, NativeCallError> {
+        self.async_submit(windows, peer, timeout_ms)
+    }
+
+    fn poll_read(
+        &mut self,
+        id: u64,
+        addresses: &mut [u64],
+    ) -> Result<Option<NativeReadTiming>, NativeCallError> {
+        self.async_poll(id, addresses)
+    }
+
     fn release_receives(&mut self, slot_ids: &[u64]) -> Result<(), NativeCallError> {
         let handle = self.handle.ok_or_else(native_not_initialized)?;
         let mut error = ErrorBuffer::default();
@@ -2399,6 +2856,20 @@ impl NativeBackend for RealNative {
             )
         };
         error.check_status(status, true)
+    }
+
+    fn submit_write(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        peer: &str,
+        data: &[u8],
+        timeout: u32,
+    ) -> Result<u64, NativeCallError> {
+        self.async_submit_write(windows, peer, data, timeout)
+    }
+
+    fn poll_write(&mut self, id: u64) -> Result<bool, NativeCallError> {
+        self.async_poll_write(id)
     }
 
     fn write_batch(
@@ -2424,6 +2895,84 @@ impl NativeBackend for RealNative {
                 descriptors.len(),
                 bytes.as_ptr(),
                 bytes.len(),
+                timeout_ms,
+                &mut dispatch_started,
+                error.ptr(),
+                ERR_BYTES,
+            )
+        };
+        error.check_status(status, dispatch_started != 0)
+    }
+
+    fn write_export(
+        &mut self,
+        peer: &str,
+        slot_id: u64,
+        generation: u64,
+        (remote_address, length): (u64, usize),
+        timeout_ms: u32,
+    ) -> Result<(), NativeCallError> {
+        let api = ffi::export_write_api()?;
+        let peer = native_peer(peer)?;
+        let handle = self.handle.ok_or_else(native_not_initialized)?;
+        let window = ffi::BatchWindow {
+            slot_id: 0, // The source slot and generation are separate ABI arguments.
+            remote_address,
+            length: length as u64, // RuntimeCore validated the range before dispatch.
+        };
+        let mut dispatch_started = 0_u32;
+        let mut error = ErrorBuffer::default();
+        // SAFETY: the owner checked the active source reservation and serializes
+        // native entry with other DMA. The caller keeps source and destination
+        // pinned and exclusive. Native fences and retains the source if dispatch
+        // cannot be proven complete. The descriptor is borrowed only for the call.
+        let status = unsafe {
+            (api.afs_hixl_write_export)(
+                handle.as_ptr(),
+                peer.as_ptr(),
+                slot_id,
+                generation,
+                &window,
+                timeout_ms,
+                &mut dispatch_started,
+                error.ptr(),
+                ERR_BYTES,
+            )
+        };
+        error.check_status(status, dispatch_started != 0)
+    }
+
+    fn write_exports(
+        &mut self,
+        peer: &str,
+        windows: &[(u64, u64, u64, usize)],
+        timeout_ms: u32,
+    ) -> Result<(), NativeCallError> {
+        let api = ffi::export_writes_api()?;
+        let peer = native_peer(peer)?;
+        let handle = self.handle.ok_or_else(native_not_initialized)?;
+        let descriptors: Vec<_> = windows
+            .iter()
+            .map(
+                |&(slot_id, generation, remote_address, length)| ffi::ExportWrite {
+                    slot_id,
+                    generation,
+                    remote_address,
+                    length,
+                },
+            )
+            .collect();
+        let mut dispatch_started = 0_u32;
+        let mut error = ErrorBuffer::default();
+        // SAFETY: the synchronous owner validated every source reservation;
+        // the caller keeps both sets pinned and exclusive. Native only borrows
+        // these descriptors for this call and fences after uncertain dispatch.
+        let status = unsafe {
+            (api.afs_hixl_write_exports)(
+                handle.as_ptr(),
+                peer.as_ptr(),
+                descriptors.as_ptr(),
+                descriptors.len(),
                 timeout_ms,
                 &mut dispatch_started,
                 error.ptr(),

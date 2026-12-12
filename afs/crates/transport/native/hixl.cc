@@ -11,6 +11,7 @@
 #include <hixl/hixl_types.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef AFS_HIXL_TEST_FAULT_INJECTION
 #include <thread>
@@ -94,6 +96,9 @@ struct HostSlot {
     hixl::MemHandle handle = nullptr;
     bool registered = false;
     bool in_use = false;
+    bool async_pending = false;
+    uint64_t export_generation = 0;
+    size_t export_length = 0;
     bool quarantined = false;
 };
 
@@ -101,6 +106,32 @@ struct BatchPlan {
     std::vector<size_t> slot_ids;
     std::vector<hixl::TransferOpDesc> descriptors;
 };
+
+using AsyncClock = std::chrono::steady_clock;
+
+struct PendingRead {
+    PendingRead(BatchPlan &&batch, const char *peer, AsyncClock::time_point expires)
+        : plan(std::move(batch)), remote(peer), deadline(expires) {}
+
+    BatchPlan plan;
+    hixl::AscendString remote;
+    hixl::TransferArgs args{};
+    hixl::TransferReq req{};
+    AsyncClock::time_point deadline;
+    AsyncClock::time_point sdk_start;
+};
+
+struct PendingBatchWrite {
+    PendingBatchWrite(BatchPlan &&batch, const char *peer, AsyncClock::time_point expires)
+        : plan(std::move(batch)), remote(peer), deadline(expires) {}
+
+    BatchPlan plan;
+    hixl::AscendString remote;
+    hixl::TransferArgs args{};
+    hixl::TransferReq req{};
+    AsyncClock::time_point deadline;
+};
+
 
 struct Runtime {
     // Keep the provider loaded until after the engine object is destroyed.
@@ -123,6 +154,11 @@ struct Runtime {
     size_t window_bytes = 0;
     std::vector<HostSlot> receive;
     std::vector<HostSlot> exports;
+    // Map nodes keep SDK inputs and the request handle stable until completion.
+    std::map<uint64_t, PendingRead> pending_reads;
+    uint64_t next_read_id = 1;
+    std::map<uint64_t, PendingBatchWrite> pending_writes;
+    uint64_t next_write_id = 1;
     std::set<std::string> peers;
 };
 
@@ -548,6 +584,30 @@ uint32_t plan_batch(Runtime *runtime,
     return kSuccess;
 }
 
+uint32_t validate_write_payload(const BatchPlan &plan, size_t len, char *error, size_t error_len) {
+    size_t remaining = len;
+    for (const auto &descriptor : plan.descriptors) {
+        if (descriptor.len > remaining) {
+            write_error(error, error_len, "HIXL batch WRITE payload is too short");
+            return kParamInvalid;
+        }
+        remaining -= descriptor.len;
+    }
+    if (remaining != 0) {
+        write_error(error, error_len, "HIXL batch WRITE payload is too long");
+        return kParamInvalid;
+    }
+    return kSuccess;
+}
+
+void stage_write(Runtime *runtime, const BatchPlan &plan, const uint8_t *bytes) noexcept {
+    for (size_t index = 0; index < plan.slot_ids.size(); ++index) {
+        const size_t length = static_cast<size_t>(plan.descriptors[index].len);
+        std::memcpy(runtime->receive[plan.slot_ids[index]].address, bytes, length);
+        bytes += length;
+    }
+}
+
 void reserve_batch(Runtime *runtime, const BatchPlan &plan) {
     for (size_t slot_id : plan.slot_ids) {
         runtime->receive[slot_id].in_use = true;
@@ -905,6 +965,8 @@ static uint32_t pin_export_slot(Runtime *runtime,
         return kResourceExhausted;
     }
     slot->in_use = true;
+    slot->export_generation = generation;
+    slot->export_length = len;
     out->slot_id = slot_id;
     out->generation = generation;
     out->address = reinterpret_cast<uint64_t>(slot->address);
@@ -963,7 +1025,13 @@ extern "C" uint32_t afs_hixl_release_export(void *opaque,
             write_error(error, error_len, "quarantined HIXL export cannot be reused");
             return kFailed;
         }
+        if (slot->export_generation != generation) {
+            write_error(error, error_len, "HIXL export generation does not match the active reservation");
+            return kParamInvalid;
+        }
         slot->in_use = false;
+        slot->export_generation = 0;
+        slot->export_length = 0;
         return kSuccess;
     } catch (const std::exception &exception) {
         write_error(error, error_len, exception.what());
@@ -1059,6 +1127,299 @@ extern "C" uint32_t afs_hixl_read_sync_batch(void *opaque,
     }
 }
 
+extern "C" uint32_t afs_hixl_submit_read(void *opaque,
+                                         const char *peer,
+                                         const afs_hixl_batch_window_t *windows,
+                                         size_t count,
+                                         uint32_t timeout_ms,
+                                         uint64_t *request_id,
+                                         uint32_t *dispatch_started,
+                                         char *error,
+                                         size_t error_len) {
+    const auto deadline = AsyncClock::now() + std::chrono::milliseconds(timeout_ms);
+    auto *runtime = static_cast<Runtime *>(opaque);
+    if (request_id != nullptr) { *request_id = 0; }
+    if (dispatch_started != nullptr) { *dispatch_started = 0; }
+    PendingRead *entered = nullptr;
+    try {
+        const auto checked = check_runtime(runtime, error, error_len);
+        if (checked != kSuccess) { return checked; }
+        if (runtime->relay) {
+            write_error(error, error_len, "HIXL async READ is unsupported with BufferPool relay");
+            return kUnsupported;
+        }
+        if (peer == nullptr || peer[0] == '\0' || request_id == nullptr || dispatch_started == nullptr ||
+            timeout_ms == 0 || timeout_ms > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            write_error(error, error_len, "invalid HIXL async READ submit arguments");
+            return kParamInvalid;
+        }
+        if (runtime->peers.find(peer) == runtime->peers.end()) {
+            write_error(error, error_len, "HIXL READ peer is not connected");
+            return kNotConnected;
+        }
+        const uint64_t id = runtime->next_read_id;
+        if (id == 0) {
+            write_error(error, error_len, "HIXL async READ request IDs exhausted");
+            return kResourceExhausted;
+        }
+        BatchPlan plan;
+        const auto planned = plan_batch(runtime, windows, count, plan, error, error_len);
+        if (planned != kSuccess) { return planned; }
+#ifdef AFS_HIXL_TEST_FAULT_INJECTION
+        inject_before_dispatch_for_test();
+#endif
+        const auto entry = runtime->pending_reads.try_emplace(id, std::move(plan), peer, deadline).first;
+        auto &read = entry->second;
+        const auto prepared = AsyncClock::now();
+        if (prepared >= read.deadline) {
+            runtime->pending_reads.erase(entry);
+            write_error(error, error_len, "HIXL async READ expired before dispatch");
+            return kTimeout;
+        }
+        runtime->next_read_id = id == std::numeric_limits<uint64_t>::max() ? 0 : id + 1;
+        reserve_batch(runtime, read.plan);
+        for (const auto slot_id : read.plan.slot_ids) {
+            runtime->receive[slot_id].async_pending = true;
+        }
+        entered = &read;
+        *dispatch_started = 1;
+        read.sdk_start = AsyncClock::now();
+        const auto status = runtime->engine.TransferAsync(read.remote, hixl::READ, read.plan.descriptors,
+                                                           read.args, read.req);
+        if (status != kSuccess) {
+            quarantine_slots(runtime, read.plan.slot_ids);
+            write_error(error, error_len, "HIXL async READ submission is uncertain; resources retained");
+            return status;
+        }
+        *request_id = id;
+        return kSuccess;
+    } catch (const std::exception &exception) {
+        write_error(error, error_len, exception.what());
+    } catch (...) {
+        write_error(error, error_len, "unknown exception submitting HIXL async READ");
+    }
+    if (entered != nullptr) {
+        quarantine_slots(runtime, entered->plan.slot_ids);
+    }
+    return kFailed;
+}
+
+extern "C" uint32_t afs_hixl_poll_read(void *opaque,
+                                       uint64_t request_id,
+                                       uint64_t *addresses,
+                                       size_t count,
+                                       uint32_t *complete,
+                                       uint64_t *sdk_transfer_ns,
+                                       char *error,
+                                       size_t error_len) {
+    auto *runtime = static_cast<Runtime *>(opaque);
+    if (complete != nullptr) { *complete = 0; }
+    if (sdk_transfer_ns != nullptr) { *sdk_transfer_ns = 0; }
+    PendingRead *entered = nullptr;
+    try {
+        const auto checked = check_runtime(runtime, error, error_len);
+        if (checked != kSuccess) { return checked; }
+        if (runtime->relay) {
+            write_error(error, error_len, "HIXL async READ is unsupported with BufferPool relay");
+            return kUnsupported;
+        }
+        if (request_id == 0 || addresses == nullptr || complete == nullptr || sdk_transfer_ns == nullptr) {
+            write_error(error, error_len, "invalid HIXL async READ poll arguments");
+            return kParamInvalid;
+        }
+        const auto entry = runtime->pending_reads.find(request_id);
+        if (entry == runtime->pending_reads.end() || count != entry->second.plan.slot_ids.size()) {
+            write_error(error, error_len, "unknown HIXL async READ request or incorrect address count");
+            return kParamInvalid;
+        }
+        auto &read = entry->second;
+        entered = &read;
+        // Check the status once even when the deadline has elapsed. Only a
+        // completion proves the slots are safe to read. WAITING after the
+        // deadline, including time spent in submit or this query, is uncertain.
+        hixl::TransferStatus state = hixl::TransferStatus::WAITING;
+        const auto status = runtime->engine.GetTransferStatus(read.req, state);
+        const auto observed = AsyncClock::now();
+        if (status != kSuccess) {
+            quarantine_slots(runtime, read.plan.slot_ids);
+            write_error(error, error_len, "HIXL async READ status query failed; resources retained");
+            return status;
+        }
+        if (state == hixl::TransferStatus::COMPLETED) {
+            pinned_addresses(runtime, read.plan.slot_ids, addresses);
+            for (const auto slot_id : read.plan.slot_ids) {
+                runtime->receive[slot_id].async_pending = false;
+            }
+            *sdk_transfer_ns = elapsed_nanoseconds(read.sdk_start, observed);
+            *complete = 1;
+            runtime->pending_reads.erase(entry);
+            return kSuccess;
+        }
+        if (state == hixl::TransferStatus::WAITING && observed < read.deadline) {
+            return kSuccess;
+        }
+        quarantine_slots(runtime, read.plan.slot_ids);
+        if (state == hixl::TransferStatus::WAITING || state == hixl::TransferStatus::TIMEOUT) {
+            write_error(error, error_len, "HIXL async READ timed out; resources retained");
+            return kTimeout;
+        }
+        write_error(error, error_len, "HIXL async READ failed; resources retained");
+        return kFailed;
+    } catch (const std::exception &exception) {
+        write_error(error, error_len, exception.what());
+    } catch (...) {
+        write_error(error, error_len, "unknown exception polling HIXL async READ");
+    }
+    if (entered != nullptr) {
+        quarantine_slots(runtime, entered->plan.slot_ids);
+    }
+    return kFailed;
+}
+
+extern "C" uint32_t afs_hixl_submit_write(void *opaque,
+                                          const char *peer,
+                                          const afs_hixl_batch_window_t *windows,
+                                          size_t count,
+                                          const uint8_t *bytes,
+                                          size_t len,
+                                          uint32_t timeout_ms,
+                                          uint64_t *request_id,
+                                          uint32_t *dispatch_started,
+                                          char *error,
+                                          size_t error_len) {
+    const auto deadline = AsyncClock::now() + std::chrono::milliseconds(timeout_ms);
+    auto *runtime = static_cast<Runtime *>(opaque);
+    if (request_id != nullptr) { *request_id = 0; }
+    if (dispatch_started != nullptr) { *dispatch_started = 0; }
+    PendingBatchWrite *entered = nullptr;
+    try {
+        auto status = check_runtime(runtime, error, error_len);
+        if (status != kSuccess) { return status; }
+        if (runtime->relay) {
+            write_error(error, error_len, "HIXL async WRITE is unsupported with BufferPool relay");
+            return kUnsupported;
+        }
+        if (peer == nullptr || peer[0] == '\0' || bytes == nullptr || len == 0 ||
+            request_id == nullptr || dispatch_started == nullptr ||
+            timeout_ms == 0 || timeout_ms > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            write_error(error, error_len, "invalid HIXL async WRITE submit arguments");
+            return kParamInvalid;
+        }
+        if (runtime->peers.find(peer) == runtime->peers.end()) {
+            write_error(error, error_len, "HIXL WRITE peer is not connected");
+            return kNotConnected;
+        }
+        const uint64_t id = runtime->next_write_id;
+        if (id == 0) {
+            write_error(error, error_len, "HIXL async WRITE request IDs exhausted");
+            return kResourceExhausted;
+        }
+        BatchPlan plan;
+        status = plan_batch(runtime, windows, count, plan, error, error_len);
+        if (status != kSuccess) { return status; }
+        status = validate_write_payload(plan, len, error, error_len);
+        if (status != kSuccess) { return status; }
+#ifdef AFS_HIXL_TEST_FAULT_INJECTION
+        inject_before_dispatch_for_test();
+#endif
+        const auto entry = runtime->pending_writes.try_emplace(id, std::move(plan), peer, deadline).first;
+        auto &write = entry->second;
+        // The owner is the only caller. Validated free slots cannot change
+        // during staging, and ownership is committed immediately before SDK entry.
+        stage_write(runtime, write.plan, bytes);
+        if (AsyncClock::now() >= write.deadline) {
+            runtime->pending_writes.erase(entry);
+            write_error(error, error_len, "HIXL async WRITE expired before dispatch");
+            return kTimeout;
+        }
+        runtime->next_write_id = id == std::numeric_limits<uint64_t>::max() ? 0 : id + 1;
+        reserve_batch(runtime, write.plan);
+        for (const auto slot_id : write.plan.slot_ids) {
+            runtime->receive[slot_id].async_pending = true;
+        }
+        entered = &write;
+        *dispatch_started = 1;
+        status = runtime->engine.TransferAsync(write.remote, hixl::WRITE, write.plan.descriptors,
+                                               write.args, write.req);
+        if (status != kSuccess) {
+            quarantine_slots(runtime, write.plan.slot_ids);
+            write_error(error, error_len, "HIXL async WRITE submission is uncertain; resources retained");
+            return status;
+        }
+        *request_id = id;
+        return kSuccess;
+    } catch (const std::exception &exception) {
+        write_error(error, error_len, exception.what());
+    } catch (...) {
+        write_error(error, error_len, "unknown exception submitting HIXL async WRITE");
+    }
+    if (entered != nullptr) {
+        quarantine_slots(runtime, entered->plan.slot_ids);
+    }
+    return kFailed;
+}
+
+extern "C" uint32_t afs_hixl_poll_write(void *opaque,
+                                        uint64_t request_id,
+                                        uint32_t *complete,
+                                        char *error,
+                                        size_t error_len) {
+    auto *runtime = static_cast<Runtime *>(opaque);
+    if (complete != nullptr) { *complete = 0; }
+    PendingBatchWrite *entered = nullptr;
+    try {
+        const auto checked = check_runtime(runtime, error, error_len);
+        if (checked != kSuccess) { return checked; }
+        if (runtime->relay) {
+            write_error(error, error_len, "HIXL async WRITE is unsupported with BufferPool relay");
+            return kUnsupported;
+        }
+        const auto entry = runtime->pending_writes.find(request_id);
+        if (entry == runtime->pending_writes.end() || complete == nullptr) {
+            write_error(error, error_len, "unknown HIXL async WRITE request or missing completion output");
+            return kParamInvalid;
+        }
+        auto &write = entry->second;
+        entered = &write;
+        // Match async READ: even after the deadline a confirmed completion
+        // proves safety; WAITING after the query does not.
+        hixl::TransferStatus state = hixl::TransferStatus::WAITING;
+        const auto status = runtime->engine.GetTransferStatus(write.req, state);
+        if (status != kSuccess) {
+            quarantine_slots(runtime, write.plan.slot_ids);
+            write_error(error, error_len, "HIXL async WRITE status query failed; resources retained");
+            return status;
+        }
+        if (state == hixl::TransferStatus::COMPLETED) {
+            for (const auto slot_id : write.plan.slot_ids) {
+                runtime->receive[slot_id].async_pending = false;
+            }
+            release_reservation(runtime, write.plan);
+            runtime->pending_writes.erase(entry);
+            *complete = 1;
+            return kSuccess;
+        }
+        if (state == hixl::TransferStatus::WAITING && AsyncClock::now() < write.deadline) {
+            return kSuccess;
+        }
+        quarantine_slots(runtime, write.plan.slot_ids);
+        if (state == hixl::TransferStatus::WAITING || state == hixl::TransferStatus::TIMEOUT) {
+            write_error(error, error_len, "HIXL async WRITE timed out; resources retained");
+            return kTimeout;
+        }
+        write_error(error, error_len, "HIXL async WRITE failed; resources retained");
+        return kFailed;
+    } catch (const std::exception &exception) {
+        write_error(error, error_len, exception.what());
+    } catch (...) {
+        write_error(error, error_len, "unknown exception polling HIXL async WRITE");
+    }
+    if (entered != nullptr) {
+        quarantine_slots(runtime, entered->plan.slot_ids);
+    }
+    return kFailed;
+}
+
 extern "C" uint32_t afs_hixl_write_batch(void *opaque,
                                           const char *peer,
                                           const afs_hixl_batch_window_t *windows,
@@ -1099,27 +1460,12 @@ extern "C" uint32_t afs_hixl_write_batch(void *opaque,
         }
         status = plan_batch(runtime, windows, count, plan, error, error_len);
         if (status != kSuccess) { return status; }
-        size_t remaining = len;
-        for (const auto &descriptor : plan.descriptors) {
-            if (descriptor.len > remaining) {
-                write_error(error, error_len, "HIXL batch WRITE payload is too short");
-                return kParamInvalid;
-            }
-            remaining -= descriptor.len;
-        }
-        if (remaining != 0) {
-            write_error(error, error_len, "HIXL batch WRITE payload is too long");
-            return kParamInvalid;
-        }
+        status = validate_write_payload(plan, len, error, error_len);
+        if (status != kSuccess) { return status; }
         const hixl::AscendString remote(peer);
         reserve_batch(runtime, plan);
         reserved = true;
-        size_t offset = 0;
-        for (size_t index = 0; index < count; ++index) {
-            const size_t length = static_cast<size_t>(windows[index].length);
-            std::memcpy(runtime->receive[plan.slot_ids[index]].address, bytes + offset, length);
-            offset += length;
-        }
+        stage_write(runtime, plan, bytes);
 #ifdef AFS_HIXL_TEST_FAULT_INJECTION
         inject_before_dispatch_for_test();
 #endif
@@ -1131,10 +1477,12 @@ extern "C" uint32_t afs_hixl_write_batch(void *opaque,
         }
         // After SDK entry, a failure does not prove that the engine or peer
         // stopped accessing the native-owned staging and export windows.
-        *dispatch_started = 1;
-        const auto millis = std::chrono::ceil<std::chrono::milliseconds>(available).count();
-        status = runtime->engine.TransferSync(remote, hixl::WRITE, plan.descriptors,
-                                              static_cast<int32_t>(millis));
+        {
+            *dispatch_started = 1;
+            const auto millis = std::chrono::ceil<std::chrono::milliseconds>(available).count();
+            status = runtime->engine.TransferSync(remote, hixl::WRITE, plan.descriptors,
+                                                  static_cast<int32_t>(millis));
+        }
         if (status != kSuccess) {
             quarantine_slots(runtime, plan.slot_ids);
             write_error(error, error_len, "HIXL batch WRITE outcome is uncertain; Host slots and engine retained");
@@ -1149,6 +1497,197 @@ extern "C" uint32_t afs_hixl_write_batch(void *opaque,
     } catch (...) {
         retain_or_release();
         write_error(error, error_len, "unknown exception during HIXL batch WRITE");
+        return kFailed;
+    }
+}
+
+extern "C" uint32_t afs_hixl_write_export(void *opaque,
+                                           const char *peer,
+                                           uint64_t slot_id,
+                                           uint64_t generation,
+                                           const afs_hixl_batch_window_t *window,
+                                           uint32_t timeout_ms,
+                                           uint32_t *dispatch_started,
+                                           char *error,
+                                           size_t error_len) {
+    if (dispatch_started == nullptr) {
+        write_error(error, error_len, "missing HIXL export WRITE dispatch output");
+        return kParamInvalid;
+    }
+    *dispatch_started = 0;
+    const auto deadline = AsyncClock::now() + std::chrono::milliseconds(timeout_ms);
+    auto *runtime = static_cast<Runtime *>(opaque);
+    HostSlot *slot = nullptr;
+    const auto fence_if_dispatched = [&]() noexcept {
+        if (*dispatch_started != 0) {
+            slot->quarantined = true;
+            runtime->poisoned = true;
+        }
+    };
+    try {
+        uint32_t status = check_runtime(runtime, error, error_len);
+        if (status != kSuccess) { return status; }
+        if (!runtime->fabric || !runtime->fabric_export.registered) {
+            write_error(error, error_len, "HIXL export WRITE requires registered FabricMem");
+            return kUnsupported;
+        }
+        if (peer == nullptr || peer[0] == '\0' || window == nullptr || generation == 0 ||
+            timeout_ms == 0 || timeout_ms > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            write_error(error, error_len, "invalid HIXL export WRITE arguments");
+            return kParamInvalid;
+        }
+        if (runtime->peers.find(peer) == runtime->peers.end()) {
+            write_error(error, error_len, "HIXL export WRITE peer is not connected");
+            return kNotConnected;
+        }
+        slot = get_slot(runtime->exports, slot_id, error, error_len);
+        if (slot == nullptr) { return kParamInvalid; }
+        if (!slot->in_use || slot->quarantined || slot->address == nullptr ||
+            slot->export_generation != generation || window->length == 0 ||
+            window->length > slot->export_length || window->length > slot->length) {
+            write_error(error, error_len, "HIXL export WRITE source does not match the active reservation");
+            return kParamInvalid;
+        }
+        if (window->remote_address == 0 || window->remote_address > std::numeric_limits<uintptr_t>::max() ||
+            window->length > std::numeric_limits<uintptr_t>::max() - static_cast<uintptr_t>(window->remote_address)) {
+            write_error(error, error_len, "HIXL export WRITE remote range is invalid");
+            return kParamInvalid;
+        }
+        const hixl::AscendString remote(peer);
+        const std::vector<hixl::TransferOpDesc> descriptors{{
+            reinterpret_cast<uintptr_t>(slot->address), window->remote_address, window->length}};
+        const auto available = deadline - AsyncClock::now();
+        if (available <= AsyncClock::duration::zero()) {
+            write_error(error, error_len, "HIXL export WRITE expired before dispatch");
+            return kTimeout;
+        }
+        const auto millis = std::chrono::ceil<std::chrono::milliseconds>(available).count();
+        *dispatch_started = 1;
+        status = runtime->engine.TransferSync(remote, hixl::WRITE, descriptors,
+                                                  static_cast<int32_t>(millis));
+        if (status != kSuccess) {
+            fence_if_dispatched();
+            write_error(error, error_len, "HIXL export WRITE outcome is uncertain; source and engine retained");
+        }
+        return status;
+    } catch (const std::exception &exception) {
+        fence_if_dispatched();
+        write_error(error, error_len, exception.what());
+        return kFailed;
+    } catch (...) {
+        fence_if_dispatched();
+        write_error(error, error_len, "unknown exception during HIXL export WRITE");
+        return kFailed;
+    }
+}
+
+extern "C" uint32_t afs_hixl_write_exports(void *opaque,
+                                           const char *peer,
+                                           const afs_hixl_export_write_t *windows,
+                                           size_t count,
+                                           uint32_t timeout_ms,
+                                           uint32_t *dispatch_started,
+                                           char *error,
+                                           size_t error_len) {
+    if (dispatch_started == nullptr) {
+        write_error(error, error_len, "missing HIXL export WRITE dispatch output");
+        return kParamInvalid;
+    }
+    *dispatch_started = 0;
+    const auto deadline = AsyncClock::now() + std::chrono::milliseconds(timeout_ms);
+    auto *runtime = static_cast<Runtime *>(opaque);
+    struct SourceRange {
+        HostSlot *slot;
+        uintptr_t begin;
+        uintptr_t end;
+    };
+    std::array<SourceRange, AFS_HIXL_MAX_BATCH_WINDOWS> sources{};
+    const auto fence_if_dispatched = [&]() noexcept {
+        if (*dispatch_started != 0) {
+            for (size_t index = 0; index < count; ++index) {
+                sources[index].slot->quarantined = true;
+            }
+            runtime->poisoned = true;
+        }
+    };
+    try {
+        uint32_t status = check_runtime(runtime, error, error_len);
+        if (status != kSuccess) { return status; }
+        if (!runtime->fabric || !runtime->fabric_export.registered) {
+            write_error(error, error_len, "HIXL export WRITE requires registered FabricMem");
+            return kUnsupported;
+        }
+        if (peer == nullptr || peer[0] == '\0' || windows == nullptr || count == 0 ||
+            count > AFS_HIXL_MAX_BATCH_WINDOWS || count > runtime->exports.size() ||
+            timeout_ms == 0 || timeout_ms > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+            write_error(error, error_len, "invalid HIXL export WRITE batch arguments");
+            return kParamInvalid;
+        }
+        if (runtime->peers.find(peer) == runtime->peers.end()) {
+            write_error(error, error_len, "HIXL export WRITE peer is not connected");
+            return kNotConnected;
+        }
+        std::vector<hixl::TransferOpDesc> descriptors;
+        descriptors.reserve(count);
+        uint64_t total_bytes = 0;
+        for (size_t index = 0; index < count; ++index) {
+            const auto &window = windows[index];
+            HostSlot *slot = get_slot(runtime->exports, window.slot_id, error, error_len);
+            if (slot == nullptr) { return kParamInvalid; }
+            if (!slot->in_use || slot->quarantined || slot->address == nullptr ||
+                window.generation == 0 || slot->export_generation != window.generation ||
+                window.length == 0 || window.length > slot->export_length || window.length > slot->length) {
+                write_error(error, error_len, "HIXL export WRITE source does not match the active reservation");
+                return kParamInvalid;
+            }
+            if (window.remote_address == 0 || window.remote_address > std::numeric_limits<uintptr_t>::max() ||
+                window.length > std::numeric_limits<uintptr_t>::max() - static_cast<uintptr_t>(window.remote_address)) {
+                write_error(error, error_len, "HIXL export WRITE remote range is invalid");
+                return kParamInvalid;
+            }
+            const auto begin = static_cast<uintptr_t>(window.remote_address);
+            const auto end = begin + static_cast<uintptr_t>(window.length);
+            for (size_t prior = 0; prior < index; ++prior) {
+                if (sources[prior].slot == slot) {
+                    write_error(error, error_len, "HIXL export WRITE batch repeats an export slot");
+                    return kParamInvalid;
+                }
+                if (begin < sources[prior].end && sources[prior].begin < end) {
+                    write_error(error, error_len, "HIXL export WRITE batch has overlapping remote ranges");
+                    return kParamInvalid;
+                }
+            }
+            if (window.length > std::numeric_limits<uint64_t>::max() - total_bytes) {
+                write_error(error, error_len, "HIXL export WRITE batch byte count overflows");
+                return kParamInvalid;
+            }
+            total_bytes += window.length;
+            sources[index] = SourceRange{slot, begin, end};
+            descriptors.push_back(hixl::TransferOpDesc{
+                reinterpret_cast<uintptr_t>(slot->address), begin, window.length});
+        }
+        const hixl::AscendString remote(peer);
+        const auto available = deadline - AsyncClock::now();
+        if (available <= AsyncClock::duration::zero()) {
+            write_error(error, error_len, "HIXL export WRITE expired before dispatch");
+            return kTimeout;
+        }
+        const auto millis = std::chrono::ceil<std::chrono::milliseconds>(available).count();
+        *dispatch_started = 1;
+        status = runtime->engine.TransferSync(remote, hixl::WRITE, descriptors,
+                                                  static_cast<int32_t>(millis));
+        if (status != kSuccess) {
+            fence_if_dispatched();
+            write_error(error, error_len, "HIXL export WRITE outcome is uncertain; sources and engine retained");
+        }
+        return status;
+    } catch (const std::exception &exception) {
+        fence_if_dispatched();
+        write_error(error, error_len, exception.what());
+        return kFailed;
+    } catch (...) {
+        fence_if_dispatched();
+        write_error(error, error_len, "unknown exception during HIXL export WRITE batch");
         return kFailed;
     }
 }
@@ -1173,8 +1712,8 @@ extern "C" uint32_t afs_hixl_release_receives(void *opaque,
             if (slot == nullptr) {
                 return kParamInvalid;
             }
-            if (!slot->in_use || slot->quarantined) {
-                write_error(error, error_len, "HIXL receive slot is not pinned");
+            if (!slot->in_use || slot->async_pending || slot->quarantined) {
+                write_error(error, error_len, "HIXL receive slot is not pinned by a completed READ");
                 return kParamInvalid;
             }
         }
@@ -1198,11 +1737,11 @@ extern "C" uint32_t afs_hixl_shutdown(void *opaque, char *error, size_t error_le
             write_error(error, error_len, "invalid HIXL runtime for shutdown");
             return kParamInvalid;
         }
-        if (runtime->fabric && runtime->poisoned) {
-            write_error(error, error_len, "HIXL FabricMem generation is quarantined; resources retained");
+        if (runtime->poisoned) {
+            write_error(error, error_len, "HIXL runtime generation is quarantined; resources retained");
             return AFS_HIXL_QUARANTINED;
         }
-        if (runtime->poisoned ||
+        if (!runtime->pending_reads.empty() || !runtime->pending_writes.empty() ||
             std::any_of(runtime->receive.begin(), runtime->receive.end(), [](const HostSlot &slot) { return slot.in_use; }) ||
             std::any_of(runtime->exports.begin(), runtime->exports.end(), [](const HostSlot &slot) { return slot.in_use; })) {
             write_error(error, error_len, "HIXL shutdown has not proved drain");

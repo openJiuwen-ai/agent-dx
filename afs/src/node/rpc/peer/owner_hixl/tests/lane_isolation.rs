@@ -712,6 +712,7 @@ async fn prewarm_makes_secondary_ready_for_foreground_while_primary_connect_is_b
         })
         .await;
     let request = FetchRequest {
+        purpose: FetchPurpose::Demand,
         home: "node-a".to_owned(),
         client: fixture.client.cloned_client().unwrap(),
         access: root_access(&grant()),
@@ -856,6 +857,7 @@ async fn stalled_foreground_release_leaves_time_for_secondary_read() {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(250);
     let request = FetchRequest {
+        purpose: FetchPurpose::Demand,
         home: "node-a".to_owned(),
         client,
         access,

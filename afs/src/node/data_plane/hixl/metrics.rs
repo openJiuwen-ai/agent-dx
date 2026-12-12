@@ -25,6 +25,10 @@ pub enum Operation {
     Authorize,
     Prepare,
     SourceRead,
+    SnapshotProfileFetch,
+    ReaderFinishOffload,
+    ReaderCopy,
+    ReaderReserve,
     Connect,
     Read,
     Validate,
@@ -43,6 +47,10 @@ impl Operation {
             Self::Authorize => "authorize",
             Self::Prepare => "prepare",
             Self::SourceRead => "source_read",
+            Self::SnapshotProfileFetch => "snapshot_profile_fetch",
+            Self::ReaderFinishOffload => "reader_finish_offload",
+            Self::ReaderCopy => "reader_copy",
+            Self::ReaderReserve => "reader_reserve",
             Self::Connect => "connect",
             Self::Read => "read",
             Self::Validate => "validate",
@@ -69,6 +77,7 @@ pub struct HixlMetrics {
     reader_native_batch_bytes: IntCounter,
     reader_native_batch_descriptors: Histogram,
     reader_native_batch_size_bytes: Histogram,
+    home_initiated: IntCounterVec,
     ownerfs_reads: IntCounterVec,
     allocated: IntGauge,
     relay_hbm_budget: IntGauge,
@@ -86,6 +95,10 @@ impl HixlMetrics {
                     "HIXL control, native READ and validation duration.",
                 ),
                 &["phase", "result"],
+            )?;
+            let home_initiated = IntCounterVec::new(
+                afs_metrics::Opts::new("afs_hixl_home_initiated_operations_total", "Completed Home-initiated file operations by lane and direction, excluding replays."),
+                &["operation", "lane"],
             )?;
             let payload = IntCounter::new(
                 "afs_hixl_validated_read_bytes_total",
@@ -183,6 +196,7 @@ impl HixlMetrics {
                 "Admitted or quarantined export slots.",
             )?;
             register_collector(registry, &duration)?;
+            register_collector(registry, &home_initiated)?;
             register_collector(registry, &payload)?;
             register_collector(registry, &lane_payload)?;
             register_collector(registry, &lane_read_duration)?;
@@ -217,6 +231,7 @@ impl HixlMetrics {
                 reader_native_batch_bytes,
                 reader_native_batch_descriptors,
                 reader_native_batch_size_bytes,
+                home_initiated,
                 ownerfs_reads,
                 allocated,
                 relay_hbm_budget,
@@ -225,6 +240,12 @@ impl HixlMetrics {
                 export_in_use,
             })
         })
+    }
+
+    pub(crate) fn record_home_initiated(&self, lane: usize, write: bool) {
+        self.home_initiated
+            .with_label_values(&[if write { "write" } else { "read" }, &lane.to_string()])
+            .inc();
     }
 
     pub fn observe(&self, operation: Operation, elapsed: std::time::Duration, success: bool) {

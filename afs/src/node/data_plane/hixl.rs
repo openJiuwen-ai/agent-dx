@@ -5,6 +5,7 @@ mod metrics;
 
 use afs_transport::hixl::{
     EngineInfo, HixlError, HixlErrorKind, HixlReadOutcome, HixlRuntime, HixlRuntimeGroup,
+    TransferRole,
 };
 pub(crate) use export::{ExportProvider, PendingExport, runtime_export_provider};
 pub use metrics::HixlMetrics;
@@ -12,6 +13,13 @@ pub(crate) use metrics::{Operation, observe_optional};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+/// The synchronous snapshot profile reserves at most eight slots and 32 MiB per request.
+pub(crate) fn snapshot_profile_limit(slot_bytes: usize, slots: usize) -> usize {
+    slot_bytes
+        .saturating_mul(slots.min(8))
+        .min(32 * 1024 * 1024)
+}
 
 pub(crate) fn runtime_error(error: HixlError) -> afs_error::Error {
     let code = match error.kind {
@@ -39,15 +47,55 @@ pub(crate) trait TransferLane: Send + Sync {
     /// filled output after all slots have been copied.
     fn read_batch_timed_into(
         &self,
+        role: TransferRole,
         peer: &str,
         windows: &[(u64, usize)],
         output: Vec<u8>,
         deadline: Instant,
     ) -> Result<HixlReadOutcome, HixlError>;
 
+    /// # Safety
+    /// The caller owns the initialized source reservation on this lane. No borrow or
+    /// writer may access it in flight. On uncertain completion it must never be reused.
+    unsafe fn write_export(
+        &self,
+        _peer: &str,
+        _id: u64,
+        _generation: u64,
+        _window: (u64, usize),
+        _deadline: Instant,
+    ) -> Result<(), HixlError> {
+        Err(HixlError {
+            phase: afs_transport::hixl::HixlPhase::WriteBatch,
+            native_status: None,
+            kind: HixlErrorKind::Unsupported,
+            message: "registered-source WRITE unsupported".into(),
+            read_may_be_in_flight: false,
+        })
+    }
+
+    /// # Safety
+    /// As for `write_export`, all source reservations must remain exclusive and pinned
+    /// until definite completion, including when only a prefix is transferred.
+    unsafe fn write_exports(
+        &self,
+        _peer: &str,
+        _windows: &[(u64, u64, u64, usize)],
+        _deadline: Instant,
+    ) -> Result<(), HixlError> {
+        Err(HixlError {
+            phase: afs_transport::hixl::HixlPhase::WriteBatch,
+            native_status: None,
+            kind: HixlErrorKind::Unsupported,
+            message: "registered multi-source WRITE unsupported".into(),
+            read_may_be_in_flight: false,
+        })
+    }
+
     /// Completes a native WRITE into the peer's still-reserved windows.
     fn write_batch(
         &self,
+        role: TransferRole,
         peer: &str,
         windows: &[(u64, usize)],
         bytes: Vec<u8>,
@@ -93,6 +141,28 @@ impl TransferRuntime for HixlRuntimeGroup {
 }
 
 impl TransferLane for HixlRuntime {
+    unsafe fn write_exports(
+        &self,
+        peer: &str,
+        windows: &[(u64, u64, u64, usize)],
+        deadline: Instant,
+    ) -> Result<(), HixlError> {
+        // SAFETY: the caller upholds the reservation ownership/completion contract above.
+        unsafe { HixlRuntime::write_exports(self, peer, windows, deadline) }
+    }
+
+    unsafe fn write_export(
+        &self,
+        peer: &str,
+        id: u64,
+        generation: u64,
+        window: (u64, usize),
+        deadline: Instant,
+    ) -> Result<(), HixlError> {
+        // SAFETY: the TransferLane caller retains exclusive ownership until this synchronous call completes.
+        unsafe { HixlRuntime::write_export(self, peer, id, generation, window, deadline) }
+    }
+
     fn connect(&self, peer: &str, deadline: Instant) -> Result<(), HixlError> {
         HixlRuntime::connect(self, peer, deadline)
     }
@@ -103,22 +173,24 @@ impl TransferLane for HixlRuntime {
 
     fn read_batch_timed_into(
         &self,
+        role: TransferRole,
         peer: &str,
         windows: &[(u64, usize)],
         output: Vec<u8>,
         deadline: Instant,
     ) -> Result<HixlReadOutcome, HixlError> {
-        self.read_batch_timed_into(peer, windows, output, deadline)
+        self.read_batch_timed_into(role, peer, windows, output, deadline)
     }
 
     fn write_batch(
         &self,
+        role: TransferRole,
         peer: &str,
         windows: &[(u64, usize)],
         bytes: Vec<u8>,
         deadline: Instant,
     ) -> Result<(), HixlError> {
-        HixlRuntime::write_batch(self, peer, windows, bytes, deadline)
+        HixlRuntime::write_batch(self, role, peer, windows, bytes, deadline)
     }
 }
 
@@ -263,7 +335,7 @@ pub(crate) async fn read_batch(
         .map_err(|error| ReadFailure::before_submit(runtime_error(error)))?;
     let started = Instant::now();
     let transfer = tokio::task::spawn_blocking(move || {
-        native.read_batch_timed_into(&engine, &windows, buffer, deadline)
+        native.read_batch_timed_into(TransferRole::Accessor, &engine, &windows, buffer, deadline)
     })
     .await;
     let elapsed = started.elapsed();
@@ -386,6 +458,14 @@ fn validation_pool() -> Option<&'static rayon_core::ThreadPool> {
 #[cfg(test)]
 mod tests {
     use super::{SlotChecksum, checked_slot_length};
+
+    #[test]
+    fn snapshot_profile_caps_both_slot_count_and_wire_bytes() {
+        let mib = 1024 * 1024;
+        assert_eq!(super::snapshot_profile_limit(mib, 2), 2 * mib);
+        assert_eq!(super::snapshot_profile_limit(mib, 12), 8 * mib);
+        assert_eq!(super::snapshot_profile_limit(8 * mib, 8), 32 * mib);
+    }
 
     #[test]
     fn invalid_slot_ranges_never_reach_the_native_read() {

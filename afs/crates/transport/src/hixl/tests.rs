@@ -14,6 +14,8 @@ static RECEIVED: [u8; 4] = *b"read";
 
 #[derive(Default)]
 struct FakeBackend {
+    #[cfg(feature = "hixl")]
+    async_control: Option<async_reads::Control>,
     connect_delay: Option<Duration>,
     connect_error: Option<NativeCallError>,
     sync_timeout_ms: u32,
@@ -24,6 +26,9 @@ struct FakeBackend {
     release_export_error: Option<NativeCallError>,
     sync_batches: Vec<Vec<NativeTransferWindow>>,
     writes: Vec<(Vec<NativeTransferWindow>, Vec<u8>)>,
+    export_writes: Vec<(u64, u64, u64, usize)>,
+    batched_exports: Vec<Vec<(u64, u64, u64, usize)>>,
+    export_write_error: Option<NativeCallError>,
     write_error: Option<NativeCallError>,
     sync_batch_error: Option<NativeCallError>,
     shutdown_calls: usize,
@@ -98,6 +103,54 @@ impl NativeBackend for FakeBackend {
         })
     }
 
+    #[cfg(feature = "hixl")]
+    fn submit_read(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        _: &str,
+        _: u32,
+    ) -> Result<u64, NativeCallError> {
+        Ok(self
+            .async_control
+            .as_mut()
+            .expect("unexpected async submit")
+            .submit(windows))
+    }
+
+    #[cfg(feature = "hixl")]
+    fn poll_read(
+        &mut self,
+        id: u64,
+        addresses: &mut [u64],
+    ) -> Result<Option<super::NativeReadTiming>, NativeCallError> {
+        if !self.async_control.as_ref().unwrap().ready(id)? {
+            return Ok(None);
+        }
+        self.fill_addresses(addresses);
+        Ok(Some(super::NativeReadTiming::default()))
+    }
+
+    #[cfg(feature = "hixl")]
+    fn submit_write(
+        &mut self,
+        windows: &[NativeTransferWindow],
+        _: &str,
+        bytes: &[u8],
+        _: u32,
+    ) -> Result<u64, NativeCallError> {
+        assert_eq!(bytes.len(), 4);
+        let id = self
+            .async_control
+            .as_mut()
+            .expect("unexpected async WRITE")
+            .submit(windows);
+        self.write_error.take().map_or(Ok(id), Err)
+    }
+    #[cfg(feature = "hixl")]
+    fn poll_write(&mut self, id: u64) -> Result<bool, NativeCallError> {
+        self.async_control.as_ref().unwrap().ready(id)
+    }
+
     fn write_batch(
         &mut self,
         windows: &[NativeTransferWindow],
@@ -107,6 +160,29 @@ impl NativeBackend for FakeBackend {
     ) -> Result<(), NativeCallError> {
         self.writes.push((windows.to_vec(), bytes.to_vec()));
         self.write_error.take().map_or(Ok(()), Err)
+    }
+
+    fn write_export(
+        &mut self,
+        _peer: &str,
+        slot_id: u64,
+        generation: u64,
+        (address, length): (u64, usize),
+        _timeout_ms: u32,
+    ) -> Result<(), NativeCallError> {
+        self.export_writes
+            .push((slot_id, generation, address, length));
+        self.export_write_error.take().map_or(Ok(()), Err)
+    }
+
+    fn write_exports(
+        &mut self,
+        _peer: &str,
+        windows: &[(u64, u64, u64, usize)],
+        _timeout_ms: u32,
+    ) -> Result<(), NativeCallError> {
+        self.batched_exports.push(windows.to_vec());
+        self.export_write_error.take().map_or(Ok(()), Err)
     }
 
     fn shutdown(&mut self) -> Result<(), NativeCallError> {
@@ -152,6 +228,7 @@ fn runtime_with_fake_backend(backend: FakeBackend, options: RuntimeOptions) -> H
 #[cfg(feature = "hixl")]
 fn read_one_slot(runtime: &HixlRuntime) -> Result<super::HixlReadOutcome, super::HixlError> {
     runtime.read_batch_timed_into(
+        super::TransferRole::Accessor,
         "peer",
         &[(0xfeed, RECEIVED.len())],
         Vec::with_capacity(RECEIVED.len()),
@@ -1307,7 +1384,13 @@ fn sync_batch_publishes_only_the_filled_buffer() {
     let output = runtime.prepare_read_batch_buffer(4).unwrap();
     assert!(output.is_empty());
     let outcome = runtime
-        .read_batch_timed_into("peer", &[(0xfeed, 4)], output, deadline)
+        .read_batch_timed_into(
+            super::TransferRole::Accessor,
+            "peer",
+            &[(0xfeed, 4)],
+            output,
+            deadline,
+        )
         .unwrap();
     assert_eq!(outcome.bytes, b"read");
     assert_eq!(runtime.status().receive_slots_in_use, 0);
@@ -1563,6 +1646,7 @@ fn write_batch_runs_through_the_owner_thread() {
     let runtime = runtime_with_fake_backend(FakeBackend::default(), options());
     runtime
         .write_batch(
+            super::TransferRole::Accessor,
             "peer",
             &[(0x1000, 4)],
             b"data".to_vec(),
@@ -1572,3 +1656,223 @@ fn write_batch_runs_through_the_owner_thread() {
     assert_eq!(runtime.status().receive_slots_in_use, 0);
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn export_write_validates_the_reserved_extent_and_keeps_the_slot_pinned() {
+    let mut opts = options();
+    opts.transport = super::ReadTransport::HccsFabric;
+    let mut core = connected_batch_core(RuntimeCore::new(FakeBackend::default(), opts).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let slot = core.reserve_export_slot(3, deadline).unwrap();
+    for (generation, length) in [(0, 3), (slot.generation, 4)] {
+        let error = core
+            .write_export("peer", slot.slot_id, generation, (0x2000, length), deadline)
+            .unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
+        assert!(!error.read_may_be_in_flight);
+    }
+    assert!(core.backend.export_writes.is_empty());
+    core.write_export("peer", slot.slot_id, slot.generation, (0x2000, 2), deadline)
+        .unwrap();
+    assert_eq!(
+        core.backend.export_writes,
+        [(slot.slot_id, slot.generation, 0x2000, 2)]
+    );
+    assert_eq!(core.status().receive_slots_in_use, 0);
+    assert_eq!(core.status().export_slots_in_use, 1);
+    core.release_export(slot.slot_id, slot.generation).unwrap();
+    let error = core
+        .write_export("peer", slot.slot_id, slot.generation, (0x2000, 2), deadline)
+        .unwrap_err();
+    assert!(!error.read_may_be_in_flight);
+    assert_eq!(core.backend.export_writes.len(), 1);
+}
+
+#[test]
+fn dispatched_export_write_failure_fences_release_and_shutdown() {
+    for accepted in [false, true] {
+        let mut opts = options();
+        opts.transport = super::ReadTransport::HccsFabric;
+        let backend = FakeBackend {
+            export_write_error: Some(NativeCallError {
+                status: Some(super::HIXL_TIMEOUT),
+                message: "injected export WRITE timeout".to_owned(),
+                accepted,
+            }),
+            ..FakeBackend::default()
+        };
+        let mut core = connected_batch_core(RuntimeCore::new(backend, opts).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let slot = core.reserve_export_slot(4, deadline).unwrap();
+        let error = core
+            .write_export("peer", slot.slot_id, slot.generation, (0x2000, 4), deadline)
+            .unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::DeadlineExceeded);
+        assert_eq!(error.read_may_be_in_flight, accepted);
+        if accepted {
+            assert_eq!(core.status().state, RuntimeState::Quarantined);
+            assert_eq!(core.status().quarantined_bytes, 4);
+            assert!(core.release_export(slot.slot_id, slot.generation).is_err());
+            assert!(core.shutdown().is_err());
+            assert_eq!(core.backend.shutdown_calls, 0);
+        } else {
+            core.release_export(slot.slot_id, slot.generation).unwrap();
+            core.shutdown().unwrap();
+        }
+    }
+}
+
+#[test]
+fn export_write_rejects_async_home_and_buffer_pool_profiles() {
+    for (transport, buffer_pool, owner_depth) in [
+        (super::ReadTransport::HccsFabric, false, 1),
+        (super::ReadTransport::Roce, true, 0),
+    ] {
+        let mut opts = options();
+        opts.transport = transport;
+        opts.buffer_pool = buffer_pool;
+        opts.ownerfs_demand_async_depth = owner_depth;
+        let mut core =
+            connected_batch_core(RuntimeCore::new(FakeBackend::default(), opts).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let slot = core.reserve_export_slot(4, deadline).unwrap();
+        let error = core
+            .write_export("peer", slot.slot_id, slot.generation, (0x2000, 4), deadline)
+            .unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::Unsupported);
+        assert!(!error.read_may_be_in_flight);
+        assert!(core.backend.export_writes.is_empty());
+    }
+}
+
+#[cfg(feature = "hixl")]
+#[test]
+fn export_write_runs_through_the_owner_thread() {
+    let mut source = [1_u8; 4];
+    let destination = [0_u8; 4];
+    let opts = RuntimeOptions {
+        transport: super::ReadTransport::HccsFabric,
+        ..options()
+    };
+    let backend = FakeBackend {
+        reserve_address: Some(source.as_mut_ptr().expose_provenance() as u64),
+        ..FakeBackend::default()
+    };
+    let runtime = runtime_with_fake_backend(backend, opts);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut reservations = runtime
+        .reserve_exports(vec![source.len()], deadline)
+        .unwrap();
+    let slot = reservations[0].window();
+    let id = (slot.slot_id, slot.generation);
+    // SAFETY: the fake export refers to the live, initialized source; both
+    // test buffers stay exclusive through the owner reply. The fake does no DMA.
+    unsafe {
+        runtime.write_export(
+            "peer",
+            id.0,
+            id.1,
+            (
+                destination.as_ptr().expose_provenance() as u64,
+                destination.len(),
+            ),
+            deadline,
+        )
+    }
+    .unwrap();
+    assert_eq!(runtime.status().receive_slots_in_use, 0);
+    assert_eq!(runtime.status().export_slots_in_use, 1);
+    reservations.clear();
+    // SAFETY: the source reservation is no longer accessible and the write completed.
+    unsafe { runtime.release_exports(vec![id]) }.unwrap();
+    runtime.shutdown().unwrap();
+}
+
+#[test]
+fn export_batch_validates_every_descriptor_before_one_dispatch() {
+    let opts = RuntimeOptions {
+        transport: super::ReadTransport::HccsFabric,
+        export_slots: 2,
+        ..options()
+    };
+    let mut core = connected_batch_core(RuntimeCore::new(FakeBackend::default(), opts).unwrap());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let a = core.reserve_export_slot(4, deadline).unwrap();
+    let b = core.reserve_export_slot(3, deadline).unwrap();
+    let first = (a.slot_id, a.generation, 0x2000, 4);
+    let valid = (b.slot_id, b.generation, 0x2004, 2);
+    for invalid in [
+        (a.slot_id, a.generation, 0x2004, 2),
+        (b.slot_id, 0, 0x2004, 2),
+        (b.slot_id, b.generation, 0x2004, 4),
+        (b.slot_id, b.generation, 0x2003, 2),
+        (b.slot_id, b.generation, u64::MAX, 2),
+    ] {
+        let error = core
+            .write_exports("peer", &[first, invalid], deadline)
+            .unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::InvalidArgument);
+        assert!(!error.read_may_be_in_flight);
+    }
+    assert!(core.backend.batched_exports.is_empty());
+    core.write_exports("peer", &[first, valid], deadline)
+        .unwrap();
+    assert_eq!(core.backend.batched_exports, vec![vec![first, valid]]);
+    assert_eq!(core.status().receive_slots_in_use, 0);
+    assert_eq!(core.status().export_slots_in_use, 2);
+}
+
+#[test]
+fn export_batch_fences_every_source_only_on_uncertain_dispatch() {
+    for accepted in [false, true] {
+        let opts = RuntimeOptions {
+            transport: super::ReadTransport::HccsFabric,
+            export_slots: 3,
+            ..options()
+        };
+        let backend = FakeBackend {
+            export_write_error: Some(NativeCallError {
+                status: Some(super::HIXL_TIMEOUT),
+                message: "injected batched export failure".to_owned(),
+                accepted,
+            }),
+            ..FakeBackend::default()
+        };
+        let mut core = connected_batch_core(RuntimeCore::new(backend, opts).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let a = core.reserve_export_slot(4, deadline).unwrap();
+        let b = core.reserve_export_slot(4, deadline).unwrap();
+        let unrelated = core.reserve_export_slot(4, deadline).unwrap();
+        let windows = [
+            (a.slot_id, a.generation, 0x2000, 4),
+            (b.slot_id, b.generation, 0x3000, 4),
+        ];
+        let error = core.write_exports("peer", &windows, deadline).unwrap_err();
+        assert_eq!(error.kind, HixlErrorKind::DeadlineExceeded);
+        assert_eq!(error.read_may_be_in_flight, accepted);
+        if accepted {
+            assert_eq!(core.status().state, RuntimeState::Quarantined);
+            assert_eq!(core.status().quarantined_bytes, 8);
+            for slot in [a, b] {
+                assert_eq!(
+                    core.exports[slot.slot_id as usize].state,
+                    super::SlotState::Quarantined
+                );
+                assert!(core.release_export(slot.slot_id, slot.generation).is_err());
+            }
+            assert_eq!(
+                core.exports[unrelated.slot_id as usize].state,
+                super::SlotState::Active
+            );
+            assert!(core.shutdown().is_err());
+        } else {
+            for slot in [a, b, unrelated] {
+                core.release_export(slot.slot_id, slot.generation).unwrap();
+            }
+            core.shutdown().unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "hixl")]
+mod async_reads;
