@@ -2860,6 +2860,438 @@ fn open_read(reader: u64, inode_id: &str, name: Option<&str>) -> crate::meta::df
     }
 }
 
+const RW_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn rw_versioned(head: &str) -> Vec<MetaEntity> {
+    let mut entities = vec![inode("i", 1, head), chunk(head)];
+    entities.extend(version(head, "i", head));
+    entities
+}
+
+fn rw_lease(owner: &str) -> MetaEntity {
+    MetaEntity::DfsWriteLease(WriteLease {
+        inode_id: InodeId::new("i"),
+        owner_node_id: owner.into(),
+        owner_session_id: format!("{owner}-session"),
+        lease_epoch: 17,
+        expires_at_unix_ms: now_unix_ms() + 30_000,
+    })
+}
+
+fn rw_name(target: &str) -> MetaEntity {
+    MetaEntity::DfsDentry(crate::dfs::Dentry {
+        key: crate::dfs::DentryKey {
+            namespace_id: NamespaceId::new("ns"),
+            parent_inode_id: InodeId::new("1"),
+            name: b"file".to_vec(),
+        },
+        inode_id: InodeId::new(target),
+    })
+}
+
+async fn rw_named_open(
+    service: &DfsService,
+    attempt: &str,
+) -> Result<Option<(crate::meta::dfs::OpenedForRead, WriteLease)>> {
+    service
+        .resolve_write_with_reader(
+            open_read(7, "i", Some("file")),
+            attempt,
+            OperationId::new(format!("resolve-{attempt}")),
+            30,
+            &NamespaceId::new("ns"),
+        )
+        .await
+}
+
+async fn rw_assert_protected(service: &DfsService, version: &str) {
+    let snap = service.readers.snapshot(
+        &[("n".into(), "s".into())].into(),
+        &BTreeMap::new(),
+        now_unix_ms(),
+        0,
+    );
+    assert!(
+        snap.references
+            .iter()
+            .any(|r| r.inode_id == Some(InodeId::new("i"))
+                && r.pinned_version == Some(FileVersionId::new(version))),
+        "the delivered reader must pin its exact version {version}"
+    );
+    let mut entities = rw_versioned("later");
+    entities.push(chunk(version));
+    entities.extend(self::version(version, "i", version));
+    let plan = plan_collection(&entities, &snap.references, now_unix_ms(), 0);
+    assert!(
+        !plan
+            .keys
+            .contains(&MetaKey::DfsFileVersion(FileVersionId::new(version))),
+        "collection would remove the handle's version {version}"
+    );
+}
+
+#[tokio::test]
+async fn rw_contract_gc_committed_before_registration_cannot_return_a_collected_inode() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let mut entities = rw_versioned("v1");
+        entities[0] = inode("i", 0, "v1");
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone()).with_gc_grace_ms(0);
+        report_no_readers(&service).await;
+        let (committed, after_commit) = tokio::sync::oneshot::channel();
+        let gc = async {
+            service
+                .collect_garbage("n".into(), "s".into(), 0, vec![])
+                .await
+                .unwrap();
+            assert!(!exists(&store, MetaKey::DfsInode(InodeId::new("i"))).await);
+            assert!(!exists(&store, MetaKey::DfsFileVersion(FileVersionId::new("v1"))).await);
+            committed.send(()).unwrap();
+        };
+        let open = async {
+            after_commit.await.unwrap();
+            let result = service
+                .resolve_write_with_reader(
+                    open_read(7, "i", None),
+                    "late",
+                    OperationId::new("resolve-late"),
+                    30,
+                    &NamespaceId::new("ns"),
+                )
+                .await;
+            assert!(
+                !matches!(result, Ok(Some(_))),
+                "collected inode was handed out"
+            );
+            assert!(!exists(&store, MetaKey::DfsWriteLease(InodeId::new("i"))).await);
+        };
+        tokio::join!(gc, open);
+    })
+    .await
+    .expect("GC-before-open deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_registration_after_gc_plan_rejects_its_commit() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let mut entities = rw_versioned("head");
+        entities.extend(version("older", "i", "old-chunk"));
+        entities.push(chunk("old-chunk"));
+        entities.push(rw_name("i"));
+        entities.push(rw_lease("owner"));
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone()).with_gc_grace_ms(0);
+        report_no_readers(&service).await;
+        let (planned, after_plan) = tokio::sync::oneshot::channel();
+        let (registered, after_open) = tokio::sync::oneshot::channel();
+        let gc = async {
+            let (since, captured) = store.read_view().await.unwrap().snapshot().unwrap();
+            let readers = service.readers.snapshot(
+                &[("n".into(), "s".into())].into(),
+                &BTreeMap::new(),
+                now_unix_ms(),
+                0,
+            );
+            let plan = plan_bounded(&captured, &readers.references, now_unix_ms(), 0, 64);
+            let old = MetaKey::DfsFileVersion(FileVersionId::new("older"));
+            assert!(plan.keys.contains(&old));
+            let mutations = vec![TxnMutation::Delete(old.clone())];
+            let mut guard = plan_guard(
+                since,
+                &captured,
+                now_unix_ms(),
+                &plan,
+                std::slice::from_ref(&old),
+                &mutations,
+            );
+            guard.readers = Some(crate::meta::store::ReaderGuard {
+                table: service.readers.clone(),
+                since: readers.since,
+                inodes: plan_reader_inodes(&plan),
+            });
+            planned.send(()).unwrap();
+            after_open.await.unwrap();
+            let accepted = service
+                .gc_commit_checked(
+                    vec![TxnCondition::DfsGcPlanStillValid(Arc::new(guard))],
+                    StoreOperation::DfsCollectGarbage,
+                    mutations,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !accepted,
+                "new registration on the planned inode must invalidate the GC batch"
+            );
+            assert!(exists(&store, old).await);
+        };
+        let open = async {
+            after_plan.await.unwrap();
+            let (result, lease) = rw_named_open(&service, "after-plan")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.registered);
+            assert_eq!(lease.owner_node_id, "owner");
+            rw_assert_protected(&service, "head").await;
+            registered.send(()).unwrap();
+        };
+        tokio::join!(gc, open);
+    })
+    .await
+    .expect("plan/register/commit deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_registration_rechecks_both_head_and_live_writer() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let mut entities = rw_versioned("v1");
+        entities.extend([rw_name("i"), rw_lease("previous")]);
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone()).with_gc_grace_ms(0);
+        report_no_readers(&service).await;
+        let move_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        service.set_reader_hook(Some(Arc::new({
+            let store = store.clone();
+            move || {
+                let store = store.clone();
+                let change = move_once.swap(false, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if change {
+                        let mut moved = rw_versioned("v2");
+                        moved.push(rw_lease("current"));
+                        put_entities(&store, "move-head-and-writer", moved).await;
+                    }
+                })
+            }
+        })));
+        let (result, lease) = rw_named_open(&service, "moving").await.unwrap().unwrap();
+        assert_eq!(
+            result.inode.unwrap().head_version,
+            Some(FileVersionId::new("v2"))
+        );
+        assert!(result.registered);
+        assert_eq!(lease.owner_node_id, "current");
+        rw_assert_protected(&service, "v2").await;
+    })
+    .await
+    .expect("post-insert validation deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_acquire_losing_its_registered_head_restarts_before_grant() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let mut entities = rw_versioned("v1");
+        entities.push(rw_name("i"));
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        service.set_rw_acquire_hook(Some(Arc::new({
+            let store = store.clone();
+            move || {
+                let store = store.clone();
+                let move_head = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if move_head {
+                        put_entities(&store, "move-before-lease-cas", rw_versioned("v2")).await;
+                    }
+                })
+            }
+        })));
+        let (result, lease) = rw_named_open(&service, "cas").await.unwrap().unwrap();
+        assert_eq!(
+            result.inode.unwrap().head_version,
+            Some(FileVersionId::new("v2")),
+            "grant was based on an obsolete registered head"
+        );
+        assert!(result.registered);
+        assert_eq!(lease.owner_node_id, "n");
+        rw_assert_protected(&service, "v2").await;
+    })
+    .await
+    .expect("acquire transaction deadline");
+}
+
+fn rw_local_lease(node: &str, session: &str, expires_at_unix_ms: u64) -> WriteLease {
+    WriteLease {
+        inode_id: InodeId::new("i"),
+        owner_node_id: node.into(),
+        owner_session_id: session.into(),
+        lease_epoch: 17,
+        expires_at_unix_ms,
+    }
+}
+
+#[tokio::test]
+async fn rw_contract_renewal_refreshes_only_the_near_expiry_local_owner() {
+    // A successful test finishes before even the shortest seeded lease expires.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        for (node, session, remaining_ms, extend) in [
+            ("peer", "peer-session", 4_500, false),
+            ("n", "different-session", 4_500, false),
+            ("n", "s", 60_000, false),
+            ("n", "s", 4_500, true),
+        ] {
+            let now = now_unix_ms();
+            let previous = rw_local_lease(node, session, now + remaining_ms);
+            let mut entities = rw_versioned("v1");
+            entities.extend([rw_name("i"), MetaEntity::DfsWriteLease(previous.clone())]);
+            let (store, _) = seeded_store(entities).await;
+            let service = DfsService::new(store.clone());
+            report_no_readers(&service).await;
+            let (opened, lease) = rw_named_open(&service, "refresh").await.unwrap().unwrap();
+            assert!(opened.registered);
+            assert_eq!(lease.lease_epoch, previous.lease_epoch);
+            assert_eq!(lease.owner_node_id, node);
+            assert_eq!(lease.owner_session_id, session);
+            if extend {
+                assert!(
+                    lease.expires_at_unix_ms >= now + 30_000,
+                    "combined open must return a fresh local lease without another OpenWrite"
+                );
+            } else {
+                assert_eq!(
+                    lease, previous,
+                    "leave foreign or sufficiently fresh leases alone"
+                );
+            }
+            let stored = store
+                .read(MetaRead::DfsWriteLease(InodeId::new("i")))
+                .await
+                .unwrap()
+                .entity;
+            assert_eq!(stored, Some(MetaEntity::DfsWriteLease(lease.clone())));
+            let (_, replay) = rw_named_open(&service, "refresh").await.unwrap().unwrap();
+            assert_eq!(replay, lease, "retry must not extend a second time");
+            rw_assert_protected(&service, "v1").await;
+        }
+    })
+    .await
+    .expect("same-owner renewal deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_renewal_losing_head_and_owner_cannot_extend_an_obsolete_lease() {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let previous = rw_local_lease("n", "s", now_unix_ms() + 4_500);
+        let mut entities = rw_versioned("v1");
+        entities.extend([rw_name("i"), MetaEntity::DfsWriteLease(previous)]);
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let replacement = rw_local_lease("peer", "peer-session", now_unix_ms() + 60_000);
+        service.set_rw_acquire_hook(Some(Arc::new({
+            let replacement = replacement.clone();
+            let store = store.clone();
+            move || {
+                let store = store.clone();
+                let lease = replacement.clone();
+                Box::pin(async move {
+                    let mut moved = rw_versioned("v2");
+                    moved.push(MetaEntity::DfsWriteLease(lease));
+                    put_entities(&store, "replace-before-renewal", moved).await;
+                })
+            }
+        })));
+        let (opened, lease) = rw_named_open(&service, "renew-race")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lease, replacement,
+            "losing renewal must return the new owner"
+        );
+        assert_eq!(
+            opened.inode.unwrap().head_version,
+            Some(FileVersionId::new("v2"))
+        );
+        rw_assert_protected(&service, "v2").await;
+    })
+    .await
+    .expect("replacement during conditional renewal deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_replayed_resolve_cannot_remove_the_delivered_pin() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let mut entities = rw_versioned("v1");
+        entities.extend([rw_name("i"), rw_lease("owner")]);
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        service.set_reader_hook(Some(Arc::new({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let pause = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    if pause {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+            }
+        })));
+        let delayed = rw_named_open(&service, "delayed");
+        let winning = async {
+            entered.notified().await;
+            let (result, _) = rw_named_open(&service, "winner").await.unwrap().unwrap();
+            assert!(result.registered);
+            rw_assert_protected(&service, "v1").await;
+            let mut moved = rw_versioned("v2");
+            moved.push(rw_name("another-inode"));
+            put_entities(&store, "rename-after-delivery", moved).await;
+            release.notify_one();
+        };
+        let (lost, ()) = tokio::join!(delayed, winning);
+        assert!(
+            !matches!(lost, Ok(Some(_))),
+            "obsolete name received a write authority"
+        );
+        rw_assert_protected(&service, "v1").await;
+    })
+    .await
+    .expect("replayed combined open deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_sealed_and_special_inodes_never_acquire_a_write_lease() {
+    tokio::time::timeout(RW_LIMIT, async {
+        for special in [false, true] {
+            let mut entities = rw_versioned("v1");
+            entities.push(rw_name("i"));
+            let MetaEntity::DfsInode(inode) = &mut entities[0] else {
+                unreachable!()
+            };
+            if special {
+                inode.kind = InodeKind::Special(crate::dfs::SpecialNodeKind::Fifo);
+            } else {
+                inode.xattrs.insert(
+                    crate::dfs::LAZY_FILE_DESCRIPTOR_XATTR.to_vec(),
+                    b"{}".to_vec(),
+                );
+            }
+            let (store, _) = seeded_store(entities).await;
+            let service = DfsService::new(store.clone());
+            report_no_readers(&service).await;
+            let answer = rw_named_open(&service, "type-check").await;
+            assert!(
+                answer.is_err(),
+                "ordinary writable open was allowed for special={special}"
+            );
+            assert!(!exists(&store, MetaKey::DfsWriteLease(InodeId::new("i"))).await);
+            assert_eq!(service.readers.len(), 0);
+        }
+    })
+    .await
+    .expect("write preflight deadline");
+}
+
 /// B2 with L1: an open registers the head before its validation view; a
 /// head that moves in between is registered again, so the open answers the
 /// new head registered and the old one unprotected by it.
@@ -3020,6 +3452,131 @@ async fn an_open_whose_head_never_settles_answers_unregistered() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), afs_error::META_DFS_READER_NOT_HEAD);
+}
+
+/// A dentry or caller session can move without changing either the inode or the
+/// old lease. These are independent conditions of the writer transaction.
+#[tokio::test]
+async fn rw_contract_acquire_losing_name_or_session_has_no_lease_effect() {
+    tokio::time::timeout(RW_LIMIT, async {
+        for change_session in [false, true] {
+            let mut entities = rw_versioned("v1");
+            entities.push(rw_name("i"));
+            let (store, _) = seeded_store(entities).await;
+            let service = DfsService::new(store.clone());
+            report_no_readers(&service).await;
+            let once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            service.set_rw_acquire_hook(Some(Arc::new({
+                let store = store.clone();
+                move || {
+                    let store = store.clone();
+                    let change = once.swap(false,std::sync::atomic::Ordering::SeqCst);
+                    Box::pin(async move {
+                        if change {
+                            if change_session {
+                                register(&store, "n", "new-session", std::time::Duration::from_secs(30), vec![]).await;
+                            } else {
+                                put_entities(&store, "moved-dentry", vec![rw_name("other")]).await;
+                            }
+                        }
+                    })
+                }
+            })));
+            let reply = rw_named_open(&service,"stale-conditions").await;
+            assert!(!matches!(reply, Ok(Some(_))), "a stale name or session acquired write authority");
+            assert!(!exists(&store, MetaKey::DfsWriteLease(InodeId::new("i"))).await,
+                "a losing conditional transaction left a lease behind, session race={change_session}");
+            assert_eq!(service.readers.len(),0);
+        }
+    }).await.expect("lease name and session condition deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_replayed_lease_never_certifies_a_lost_reader() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let mut entities = rw_versioned("v1");
+        entities.push(rw_name("i"));
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let operation = OperationId::new("potential-lost-reply");
+        let (first, first_lease) = service
+            .resolve_write_with_reader(
+                open_read(7, "i", Some("file")),
+                "first",
+                operation.clone(),
+                30,
+                &NamespaceId::new("ns"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.registered);
+        assert_eq!(first_lease.owner_node_id, "n");
+        service.release_readers("n", "s", &[7]).unwrap();
+        assert_eq!(service.readers.len(), 0);
+        let mut next = rw_versioned("v2");
+        next.push(rw_lease("replacement"));
+        put_entities(&store, "new-head-and-owner", next).await;
+        if let Ok(Some((reply, lease))) = service
+            .resolve_write_with_reader(
+                open_read(7, "i", Some("file")),
+                "replay",
+                operation,
+                30,
+                &NamespaceId::new("ns"),
+            )
+            .await
+        {
+            assert!(reply.registered);
+            assert_eq!(
+                reply.inode.unwrap().head_version,
+                Some(FileVersionId::new("v2"))
+            );
+            assert_eq!(lease.owner_node_id, "replacement");
+            rw_assert_protected(&service, "v2").await;
+        }
+    })
+    .await
+    .expect("lease outcome replay deadline");
+}
+
+#[tokio::test]
+async fn rw_contract_unlinked_open_defers_to_a_real_durable_pin() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let mut entities = rw_versioned("v1");
+        entities[0] = inode("i", 0, "v1");
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone()).with_gc_grace_ms(0);
+        report_no_readers(&service).await;
+        let reply = service
+            .resolve_write_with_reader(
+                open_read(7, "i", None),
+                "unlinked",
+                OperationId::new("unlinked-open"),
+                30,
+                &NamespaceId::new("ns"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            reply.is_none(),
+            "an unlinked head cannot support a soft read/write grant"
+        );
+        assert_eq!(service.readers.len(), 0);
+        assert!(!exists(&store, MetaKey::DfsWriteLease(InodeId::new("i"))).await);
+        let mut reference = update("open:durable-rw");
+        reference.publication = false;
+        reference.version_id = Some(FileVersionId::new("v1"));
+        service.update_gc_reference(reference).await.unwrap();
+        service
+            .collect_garbage("n".into(), "s".into(), 0, vec![])
+            .await
+            .unwrap();
+        assert!(exists(&store, MetaKey::DfsFileVersion(FileVersionId::new("v1"))).await);
+    })
+    .await
+    .expect("unlinked durable reference deadline");
 }
 
 /// R107: Create registers its handle as an in-memory reader of the new
@@ -3227,4 +3784,332 @@ async fn a_restart_preserves_a_live_reader_above_the_report_watermark() {
         .unwrap();
     assert!(closed.chunks.contains(&ChunkId::new("old")));
     assert!(!exists(&store, MetaKey::DfsFileVersion(FileVersionId::new("v1"))).await);
+}
+
+#[tokio::test]
+async fn rw_c1_delayed_named_open_preserves_the_successful_readers_gc_reference() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let key = crate::dfs::DentryKey {
+            namespace_id: NamespaceId::new("ns"),
+            parent_inode_id: InodeId::new("1"),
+            name: b"f".to_vec(),
+        };
+        let dentry = |id: &str| {
+            MetaEntity::DfsDentry(crate::dfs::Dentry {
+                key: key.clone(),
+                inode_id: InodeId::new(id),
+            })
+        };
+        let mut initial = vec![inode("i", 1, "v1"), chunk("old"), dentry("i")];
+        initial.extend(version("v1", "i", "old"));
+        let (store, _) = seeded_store(initial).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        service.set_reader_hook(Some(Arc::new({
+            let (entered, release) = (entered.clone(), release.clone());
+            move || {
+                let pause = first.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let (entered, release) = (entered.clone(), release.clone());
+                Box::pin(async move {
+                    if pause {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                })
+            }
+        })));
+        let delayed = service.open_file_read(open_read(7, "i", Some("f")));
+        let success = async {
+            entered.notified().await;
+            let accepted = service
+                .open_file_read(open_read(7, "i", Some("f")))
+                .await
+                .unwrap();
+            assert!(accepted.registered);
+            let mut moved = vec![inode("i", 1, "v2"), chunk("new"), dentry("other")];
+            moved.extend(version("v2", "i", "new"));
+            put_entities(&store, "moved-name", moved).await;
+            release.notify_one();
+        };
+        let (late, ()) = tokio::join!(delayed, success);
+        assert!(late.unwrap().inode.is_none());
+        let refs = service
+            .readers
+            .snapshot(&[("n".into(), "s".into())].into(), &BTreeMap::new(), 0, 0)
+            .references;
+        let mut entities = vec![inode("i", 1, "v2"), chunk("old"), chunk("new")];
+        entities.extend(version("v1", "i", "old"));
+        entities.extend(version("v2", "i", "new"));
+        let plan = plan_collection(&entities, &refs, 100, 0);
+        assert!(
+            !plan
+                .keys
+                .contains(&MetaKey::DfsFileVersion(FileVersionId::new("v1"))),
+            "the winning open must keep v1 out of the GC deletion plan"
+        );
+    })
+    .await
+    .expect("reader test deadline");
+}
+
+/// Holds the next write-lease transaction inside `compare_and_commit`, after
+/// the service has built it and before the store decides its conditions, until
+/// the wall clock passes `until_unix_ms`. Nothing else changes meanwhile.
+struct LeaseClockGate {
+    inner: Arc<crate::meta::store::Store>,
+    until_unix_ms: std::sync::Mutex<Option<u64>>,
+    held: std::sync::atomic::AtomicUsize,
+}
+
+impl LeaseClockGate {
+    fn new(inner: Arc<crate::meta::store::Store>, until_unix_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            until_unix_ms: std::sync::Mutex::new(Some(until_unix_ms)),
+            held: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+impl MetaStore for LeaseClockGate {
+    fn health(&self) -> crate::meta::store::MetaFuture<'_, ()> {
+        self.inner.health()
+    }
+    fn backend_readiness(
+        &self,
+    ) -> crate::meta::store::MetaFuture<'_, crate::meta::store::BackendReadiness> {
+        self.inner.backend_readiness()
+    }
+    fn read_view(&self) -> crate::meta::store::MetaFuture<'_, MetaReadView> {
+        self.inner.read_view()
+    }
+    fn read(
+        &self,
+        read: MetaRead,
+    ) -> crate::meta::store::MetaFuture<'_, crate::meta::store::MetaSnapshot> {
+        self.inner.read(read)
+    }
+    fn compare_and_commit(&self, txn: MetaTxn) -> crate::meta::store::MetaFuture<'_, TxnOutcome> {
+        let lease_txn = matches!(
+            txn.operation,
+            StoreOperation::DfsAcquireWriteLease | StoreOperation::DfsRenewWriteLease
+        );
+        let until = lease_txn
+            .then(|| self.until_unix_ms.lock().unwrap().take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(until) = until {
+                self.held.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Bounded by the caller's test deadline.
+                while now_unix_ms() <= until {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+            self.inner.compare_and_commit(txn).await
+        })
+    }
+    fn watch(
+        &self,
+        after_revision: crate::meta::store::StoreRevision,
+        limit: usize,
+    ) -> crate::meta::store::MetaFuture<'_, crate::meta::store::WatchBatch> {
+        self.inner.watch(after_revision, limit)
+    }
+    fn register_node_session(
+        &self,
+        request: RequestKey,
+        lease: crate::meta::store::NodeSessionLease,
+    ) -> crate::meta::store::MetaFuture<'_, TxnOutcome> {
+        self.inner.register_node_session(request, lease)
+    }
+    fn scan_roots_for_recovery<'a>(
+        &'a self,
+        home_node_id: &'a str,
+    ) -> crate::meta::store::MetaFuture<'a, crate::meta::store::RecoveryScan> {
+        self.inner.scan_roots_for_recovery(home_node_id)
+    }
+    fn scan_owner_roots_for_recovery<'a>(
+        &'a self,
+        home_node_id: &'a str,
+    ) -> crate::meta::store::MetaFuture<'a, crate::meta::store::OwnerRootScan> {
+        self.inner.scan_owner_roots_for_recovery(home_node_id)
+    }
+}
+
+/// The local lease is inside the 5 s renewal window and expires 300 ms from
+/// now; the gate holds the renewal past that point. Inode, head, dentry,
+/// Node session and lease record all stay unchanged.
+/// The raw store, the gate in front of it, a service over the gate and the
+/// expiring lease.
+type ExpiringLease = (
+    Arc<crate::meta::store::Store>,
+    Arc<LeaseClockGate>,
+    DfsService,
+    WriteLease,
+);
+
+async fn expiring_local_lease() -> ExpiringLease {
+    let previous = rw_local_lease("n", "s", now_unix_ms() + 300);
+    let mut entities = rw_versioned("v1");
+    entities.extend([rw_name("i"), MetaEntity::DfsWriteLease(previous.clone())]);
+    let (store, _) = seeded_store(entities).await;
+    let gate = LeaseClockGate::new(store.clone(), previous.expires_at_unix_ms + 20);
+    let service = DfsService::new(gate.clone());
+    report_no_readers(&service).await;
+    (store, gate, service, previous)
+}
+
+async fn assert_old_epoch_is_dead(
+    store: &crate::meta::store::Store,
+    service: &DfsService,
+    previous: &WriteLease,
+    granted: &WriteLease,
+) {
+    assert!(
+        granted.lease_epoch > previous.lease_epoch,
+        "an expired epoch {} was extended to {}",
+        previous.lease_epoch,
+        granted.expires_at_unix_ms
+    );
+    assert_eq!(
+        (
+            granted.owner_node_id.as_str(),
+            granted.owner_session_id.as_str()
+        ),
+        ("n", "s")
+    );
+    let stored = store
+        .read(MetaRead::DfsWriteLease(InodeId::new("i")))
+        .await
+        .unwrap()
+        .entity;
+    assert_eq!(stored, Some(MetaEntity::DfsWriteLease(granted.clone())));
+    // A write still carrying the old epoch is refused.
+    assert!(
+        service
+            .validate_write_lease("n", &InodeId::new("i"), previous)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn p1_combined_open_renewal_crossing_expiry_takes_a_new_epoch() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let (store, gate, service, previous) = expiring_local_lease().await;
+        let (opened, lease) = rw_named_open(&service, "cross-expiry")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.held.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(opened.registered);
+        assert_old_epoch_is_dead(&store, &service, &previous, &lease).await;
+        rw_assert_protected(&service, "v1").await;
+        let (_, replay) = rw_named_open(&service, "cross-expiry")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replay, lease, "a replay must not extend again");
+    })
+    .await
+    .expect("renewal crossing expiry deadline");
+}
+
+#[tokio::test]
+async fn p1_legacy_open_write_crossing_expiry_takes_a_new_epoch() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let (store, gate, service, previous) = expiring_local_lease().await;
+        let (_, lease) = service
+            .open_write(
+                "n".into(),
+                "s".into(),
+                OperationId::new("legacy-cross-expiry"),
+                InodeId::new("i"),
+                30,
+            )
+            .await
+            .unwrap();
+        assert_eq!(gate.held.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_old_epoch_is_dead(&store, &service, &previous, &lease).await;
+    })
+    .await
+    .expect("legacy acquire crossing expiry deadline");
+}
+
+#[tokio::test]
+async fn p1_renew_write_lease_crossing_expiry_is_refused() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let (store, gate, service, previous) = expiring_local_lease().await;
+        let renewed = service
+            .renew_write_lease(
+                "n".into(),
+                "s".into(),
+                OperationId::new("renew-cross-expiry"),
+                previous.clone(),
+                30,
+            )
+            .await;
+        assert_eq!(gate.held.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            renewed.is_err(),
+            "an expired epoch was renewed: {renewed:?}"
+        );
+        let stored = store
+            .read(MetaRead::DfsWriteLease(InodeId::new("i")))
+            .await
+            .unwrap()
+            .entity;
+        assert_eq!(stored, Some(MetaEntity::DfsWriteLease(previous)));
+    })
+    .await
+    .expect("renewal crossing expiry deadline");
+}
+
+/// Owner changes, head does not: the lease condition alone stops the renewal.
+#[tokio::test]
+async fn p1_renewal_losing_only_the_owner_returns_the_new_owner() {
+    tokio::time::timeout(RW_LIMIT, async {
+        let previous = rw_local_lease("n", "s", now_unix_ms() + 4_500);
+        let mut entities = rw_versioned("v1");
+        entities.extend([rw_name("i"), MetaEntity::DfsWriteLease(previous)]);
+        let (store, _) = seeded_store(entities).await;
+        let service = DfsService::new(store.clone());
+        report_no_readers(&service).await;
+        let replacement = rw_local_lease("peer", "peer-session", now_unix_ms() + 60_000);
+        service.set_rw_acquire_hook(Some(Arc::new({
+            let replacement = replacement.clone();
+            let store = store.clone();
+            move || {
+                let store = store.clone();
+                let lease = replacement.clone();
+                Box::pin(async move {
+                    put_entities(
+                        &store,
+                        "replace-owner-only",
+                        vec![MetaEntity::DfsWriteLease(lease)],
+                    )
+                    .await;
+                })
+            }
+        })));
+        let (opened, lease) = rw_named_open(&service, "owner-race")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lease, replacement,
+            "losing renewal must return the new owner"
+        );
+        assert!(opened.writer_elsewhere);
+        assert_eq!(
+            opened.inode.unwrap().head_version,
+            Some(FileVersionId::new("v1"))
+        );
+        rw_assert_protected(&service, "v1").await;
+    })
+    .await
+    .expect("owner-only replacement deadline");
 }

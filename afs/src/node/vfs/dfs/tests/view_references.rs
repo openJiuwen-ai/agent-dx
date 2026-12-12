@@ -8,10 +8,12 @@ use crate::node::read::holders::HolderRange;
 struct RecordingGc {
     /// Admitted `open:` references and the version each names.
     retained: Mutex<Vec<(String, Option<FileVersionId>)>>,
+    reported: Mutex<Vec<crate::node::gc::SoftReader>>,
     /// `open:` admissions that were refused.
     refused: Mutex<Vec<String>>,
     released: Mutex<Vec<String>>,
     refuse_open: std::sync::atomic::AtomicBool,
+    accept_soft: std::sync::atomic::AtomicBool,
     /// The Meta term `report_readers` answers (round 2 C-1).
     term: std::sync::atomic::AtomicU64,
     released_readers: Mutex<Vec<u64>>,
@@ -69,6 +71,9 @@ impl crate::node::gc::GcControl for RecordingGc {
         Ok(crate::dfs::GcState::default())
     }
     fn retain_reader(&self, _: u64, _: &InodeId, _: Option<&FileVersionId>) -> Result<u64> {
+        if self.accept_soft.load(Ordering::SeqCst) {
+            return Ok(self.term.load(Ordering::SeqCst));
+        }
         let code = if self.reader_not_head.load(Ordering::SeqCst) {
             afs_error::META_DFS_READER_NOT_HEAD
         } else {
@@ -83,7 +88,8 @@ impl crate::node::gc::GcControl for RecordingGc {
             .extend_from_slice(readers);
         Ok(())
     }
-    fn report_readers(&self, _: u64, _: u64, _: &[crate::node::gc::SoftReader]) -> Result<u64> {
+    fn report_readers(&self, _: u64, _: u64, live: &[crate::node::gc::SoftReader]) -> Result<u64> {
+        *self.reported.lock().unwrap() = live.to_vec();
         Ok(self.term.load(Ordering::SeqCst))
     }
 }
@@ -488,6 +494,27 @@ fn r94_a_shared_base_reference_ends_with_the_commit_after_a_dirty_close() {
     assert_eq!(fx.gc.live(&v3), 0);
 }
 
+#[test]
+fn rw_open_claiming_soft_registration_of_an_unlinked_inode_revalidates_durably() {
+    let fx = rw_fixture(3);
+    fx.meta.inode.lock().unwrap().attributes.nlink = 0;
+    *fx.meta.rw_reply.lock().unwrap() = Some((true, 3));
+    fx.meta
+        .open_read_replies
+        .lock()
+        .unwrap()
+        .push_back((false, 3, false));
+    fx.gc.refuse_open.store(true, Ordering::SeqCst);
+    let handle = fx.fs.open(&context(), fx.inode, libc::O_RDWR);
+    assert!(
+        handle.is_err(),
+        "a contradictory soft registration cannot deliver an unlinked inode"
+    );
+    assert_eq!(fx.meta.rw_calls.lock().unwrap().len(), 1);
+    assert_eq!(fx.meta.legacy_readers.lock().unwrap().len(), 1);
+    assert_eq!(fx.gc.refused.lock().unwrap().len(), 1);
+}
+
 /// B2: a read open whose single Meta call registered the head keeps that
 /// registration as its pin: no durable admission, released as a reader.
 #[test]
@@ -572,6 +599,47 @@ fn a_read_open_of_a_head_that_never_settles_pins_durably_and_succeeds() {
     assert_eq!(fx.gc.admissions(&fx.v1), before + 1, "pinned durably");
     assert_eq!(read_all(&fx.fs, handle), b"version-one");
     fx.fs.release(&context(), handle).unwrap();
+}
+
+#[test]
+fn rw_open_legacy_resolve_unlinked_requires_own_durable_pin() {
+    for refuse in [false, true] {
+        let fx = fixture();
+        fx.gc.term.store(3, Ordering::SeqCst);
+        fx.references.report_readers().unwrap();
+        fx.gc.accept_soft.store(true, Ordering::SeqCst);
+        let id = fx.meta.inode.lock().unwrap().inode_id.clone();
+        let shared_soft = fx.references.pin(&id, Some(&fx.v1)).unwrap();
+        assert_eq!(fx.gc.admissions(&fx.v1), 0);
+        assert_eq!(shared_soft.opened(), Some((&id, Some(&fx.v1))));
+        assert_eq!(fx.meta.inode.lock().unwrap().attributes.nlink, 1);
+        fx.meta
+            .open_read_replies
+            .lock()
+            .unwrap()
+            .push_back((true, 3, false));
+        fx.meta.unlink_at_resolve.store(true, Ordering::SeqCst);
+        fx.gc.refuse_open.store(refuse, Ordering::SeqCst);
+
+        let opened = fx.fs.open(&context(), fx.inode, libc::O_RDWR);
+        assert_eq!(fx.meta.inode.lock().unwrap().attributes.nlink, 0);
+        if refuse {
+            assert!(
+                opened.is_err(),
+                "refused durable admission must withhold the handle"
+            );
+            assert_eq!(fx.gc.refused.lock().unwrap().len(), 1);
+        } else {
+            let handle = opened.unwrap();
+            assert_eq!(
+                fx.gc.live(&fx.v1),
+                1,
+                "old soft pin cannot satisfy unlinked durable admission"
+            );
+            fx.fs.release(&context(), handle).unwrap();
+        }
+        drop(shared_soft);
+    }
 }
 
 /// R107: a created file's handle is registered in Meta's memory with the
@@ -755,4 +823,162 @@ fn h2_round3_sharing_off_reads_never_walk_layouts_for_holders() {
         0,
         "the VFS asked the holder registry"
     );
+}
+
+fn rw_fixture(term: u64) -> Fixture {
+    let fx = fixture();
+    fx.gc.term.store(term, Ordering::SeqCst);
+    fx.references.report_readers().unwrap();
+    *fx.meta.rw_capability.lock().unwrap() = Some(term);
+    fx
+}
+
+#[test]
+fn rw_open_adopts_the_one_rpc_reader_and_reports_it_to_a_new_term() {
+    let fx = rw_fixture(3);
+    *fx.meta.rw_reply.lock().unwrap() = Some((true, 3));
+    let handle = fx.fs.open(&context(), fx.inode, libc::O_RDWR).unwrap();
+    assert!(
+        fx.meta.legacy_readers.lock().unwrap().is_empty(),
+        "unexpected OpenFileRead"
+    );
+    assert_eq!(fx.meta.resolve_write_calls.load(Ordering::SeqCst), 0);
+    let calls = fx.meta.rw_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    fx.gc.term.store(4, Ordering::SeqCst);
+    fx.references.report_readers().unwrap();
+    let reported = fx.gc.reported.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1);
+    assert_eq!(reported[0].reader, calls[0]);
+    assert_eq!(reported[0].version.as_ref(), Some(&fx.v1));
+    fx.fs.release(&context(), handle).unwrap();
+    fx.references.flush().unwrap();
+    assert_eq!(*fx.gc.released_readers.lock().unwrap(), calls);
+}
+
+#[test]
+fn rw_open_old_meta_or_incomplete_registration_reopens_and_pins() {
+    // None in the reply represents an old protobuf response missing the registration.
+    for (capability, reply) in [
+        (None, None),
+        (Some(3), None),
+        (Some(3), Some((false, 3))),
+        (Some(3), Some((true, 2))),
+        (Some(3), Some((true, 4))),
+    ] {
+        let fx = rw_fixture(3);
+        *fx.meta.rw_capability.lock().unwrap() = capability;
+        *fx.meta.rw_reply.lock().unwrap() = reply;
+        fx.meta
+            .open_read_replies
+            .lock()
+            .unwrap()
+            .push_back((true, 3, false));
+        let handle = fx.fs.open(&context(), fx.inode, libc::O_RDWR).unwrap();
+        let combined = fx.meta.rw_calls.lock().unwrap().clone();
+        assert_eq!(
+            combined.len(),
+            usize::from(capability.is_some()),
+            "{capability:?} {reply:?}"
+        );
+        assert_eq!(fx.meta.resolve_write_calls.load(Ordering::SeqCst), 1);
+        let legacy = fx.meta.legacy_readers.lock().unwrap().clone();
+        assert_eq!(legacy.len(), 1);
+        fx.references.report_readers().unwrap();
+        let reported = fx.gc.reported.lock().unwrap().clone();
+        assert_eq!(reported.len(), 1);
+        assert_eq!(reported[0].reader, legacy[0]);
+        assert_eq!(reported[0].version.as_ref(), Some(&fx.v1));
+        fx.fs.release(&context(), handle).unwrap();
+    }
+}
+
+#[test]
+fn rw_open_unlinked_head_requires_successful_durable_admission() {
+    for refuse in [false, true] {
+        let fx = rw_fixture(3);
+        fx.meta.inode.lock().unwrap().attributes.nlink = 0;
+        fx.gc.reader_not_head.store(true, Ordering::SeqCst);
+        fx.gc.refuse_open.store(refuse, Ordering::SeqCst);
+        *fx.meta.rw_reply.lock().unwrap() = Some((false, 3));
+        fx.meta
+            .open_read_replies
+            .lock()
+            .unwrap()
+            .push_back((false, 3, false));
+        let opened = fx.fs.open(&context(), fx.inode, libc::O_RDWR);
+        assert_eq!(fx.meta.rw_calls.lock().unwrap().len(), 1);
+        assert_eq!(fx.meta.legacy_readers.lock().unwrap().len(), 1);
+        if refuse {
+            assert!(
+                opened.is_err(),
+                "durable rejection must withhold the handle"
+            );
+            assert_eq!(fx.gc.refused.lock().unwrap().len(), 1);
+        } else {
+            let handle = opened.unwrap();
+            assert_eq!(fx.gc.live(&fx.v1), 1);
+            fx.fs.release(&context(), handle).unwrap();
+        }
+    }
+}
+
+/// Replacing the contacted owner and publishing a new version are ordered
+/// synchronously by the failed owner connection. The second Meta call samples
+/// exactly the registrations held while its new reply is still outstanding.
+#[test]
+fn rw_open_handoff_keeps_first_pin_until_replacement_reply() {
+    struct HandOff(Box<dyn Fn() + Send + Sync>);
+    impl DfsRemoteOwnerFactory for HandOff {
+        fn connect(&self, _: DfsNodeLocation) -> Result<Arc<dyn RemoteDfsOwner>> {
+            (self.0)();
+            Err(stale("former owner no longer owns this file"))
+        }
+    }
+    let fx = rw_fixture(3);
+    *fx.meta.rw_reply.lock().unwrap() = Some((true, 3));
+    let old = fx.meta.inode.lock().unwrap().clone();
+    let next = publish_external_version_with_bytes(&fx.meta, &fx.fs, "handoff-v2", b"v2");
+    let replacement = std::mem::replace(&mut *fx.meta.inode.lock().unwrap(), old);
+    let local_lease = fx.meta.lease.lock().unwrap().clone();
+    {
+        let mut lease = fx.meta.lease.lock().unwrap();
+        lease.owner_node_id = "node-b".into();
+        lease.owner_session_id = "session-b".into();
+    }
+    let meta = fx.meta.clone();
+    let refs = fx.references.clone();
+    let gc = fx.gc.clone();
+    let previous = fx.v1.clone();
+    let remote = HandOff(Box::new(move || {
+        *meta.lease.lock().unwrap() = local_lease.clone();
+        *meta.inode.lock().unwrap() = replacement.clone();
+        let (refs, gc, previous) = (refs.clone(), gc.clone(), previous.clone());
+        *meta.rw_before_reply.lock().unwrap() = Some(Box::new(move || {
+            refs.report_readers().unwrap();
+            let seen = gc.reported.lock().unwrap();
+            assert_eq!(seen.len(), 1, "first pin must span the replacement RPC");
+            assert_eq!(seen[0].version.as_ref(), Some(&previous));
+        }));
+    }));
+    let fs = fx
+        .fs
+        .with_write_handoff_prototype(true)
+        .with_remote_owner_factory(Arc::new(remote));
+    let handle = fs.open(&context(), fx.inode, libc::O_RDWR).unwrap();
+    let ids = fx.meta.rw_calls.lock().unwrap().clone();
+    assert_eq!(
+        ids.len(),
+        2,
+        "handoff resolves again with a protected reader"
+    );
+    assert_ne!(ids[0], ids[1], "each attempt needs a distinct live pin");
+    assert!(fx.meta.rw_before_reply.lock().unwrap().is_none());
+    fx.references.flush().unwrap();
+    assert!(fx.gc.released_readers.lock().unwrap().contains(&ids[0]));
+    let live = fx.gc.reported.lock().unwrap().clone();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].reader, ids[1]);
+    assert_eq!(live[0].version.as_ref(), Some(&next));
+    fs.release(&context(), handle).unwrap();
 }

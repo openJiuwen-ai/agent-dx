@@ -297,6 +297,8 @@ fn register_node_reply(
     now_unix_ms: u64,
 ) -> RegisterNodeReply {
     RegisterNodeReply {
+        supports_write_reader: false,
+        write_reader_meta_term: None,
         node_id: session.node_id,
         lease_epoch: session.lease_epoch,
         expires_at_unix_ms: session.expires_at_unix_ms,

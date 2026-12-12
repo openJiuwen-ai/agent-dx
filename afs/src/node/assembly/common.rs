@@ -550,6 +550,10 @@ pub(super) fn node_state(
             None
         },
     ));
+    #[cfg(feature = "dfs")]
+    if let Some(meta) = &backends.dfs.meta {
+        let _ = meta.registration.set(Arc::downgrade(&readiness));
+    }
     readiness.set_allow_volatile_meta(cfg.allow_volatile_meta);
     if let Some(registration) = &registered_readiness {
         readiness.note_initial_registration_capability(registration);

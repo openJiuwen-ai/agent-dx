@@ -673,3 +673,20 @@ async fn mtls_rejects_server_signed_by_another_ca() {
     };
     assert_eq!(error.code(), afs_error::IO_UNAVAILABLE);
 }
+
+#[cfg(feature = "meta-redis")]
+#[tokio::test]
+#[ignore = "requires a dedicated Redis via AFS_TEST_REDIS_URL"]
+async fn redis_write_lease_publication() {
+    let _guard = REDIS_GATE.read().await;
+    let (_, open) = redis_pair(unique_prefix(), None);
+    super::tests::assert_renewal_publication(std::sync::Arc::new(open().await.unwrap())).await;
+}
+
+#[cfg(feature = "meta-etcd")]
+#[tokio::test]
+#[ignore = "requires a dedicated etcd via AFS_TEST_ETCD_ENDPOINTS"]
+async fn etcd_write_lease_publication() {
+    let (_, open) = etcd_pair(unique_prefix(), ETCD_TEST_MAX_REQUEST_BYTES);
+    super::tests::assert_renewal_publication(std::sync::Arc::new(open().await.unwrap())).await;
+}

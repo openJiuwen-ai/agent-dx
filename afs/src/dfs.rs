@@ -1148,6 +1148,15 @@ pub struct WriteLease {
     pub expires_at_unix_ms: u64,
 }
 
+impl WriteLease {
+    /// Node's foreground freshness window, also used when Meta prepares the
+    /// local owner's lease for a combined read/write open.
+    pub(crate) fn needs_sync_renewal_at(&self, now_ms: u64) -> bool {
+        const RENEW_BEFORE_EXPIRY_MS: u64 = 5_000;
+        self.expires_at_unix_ms <= now_ms.saturating_add(RENEW_BEFORE_EXPIRY_MS)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DfsReadGrant {
     pub namespace_id: NamespaceId,

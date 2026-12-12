@@ -469,6 +469,10 @@ AFS 不支持滚动升级或新旧版本混跑。以下任一变化都要整集�
 
 回滚只能用旧二进制配旧的完整数据目录与旧桶，不得让旧二进制打开新目录。
 
+#### DFS 读写打开能力协商
+
+Node 在每次注册成功时读取 `supports_write_reader` 与 `write_reader_meta_term`，默认使用旧 Meta 支持的两次调用。两端都支持时，普通文件的读写打开可以在解析写权时登记读者。合并请求把外层 `lease_seconds` 设为零，实际申请时长放在可选读者字段里。刚替换上的旧 Meta 会按已有协议观察写权，Node 收到缺少登记确认的回复后按旧路径重新打开。这项能力沿用当前协议 13 和现有持久格式。其他协议或格式变更仍按上面的停机步骤操作。
+
 #### 协议 12→13（OwnerFs workspace 磁盘配额）
 
 协议 13 同时改线协议和 Meta 持久格式：Node 间新增 `OwnerControl.WorkspaceQuota`（workspace 配额查询）与 `OwnerControl.WorkspaceQuotaUpdate`（动态调额转发），Meta 新增 `OwnerRoots.UpdateRootQuota`（调额落账）；`RootRecord` 增加 `quota_limit_bytes`，状态 image 升到 6、记录决策升到 5。旧 WAL／checkpoint 以 `STORAGE_FORMAT_INCOMPATIBLE` 拒绝，第 3 步必须新建 Meta 数据目录（Redis／etcd 用新前缀；系统未上线，不做迁移）。Node 的 OwnerFs 存储根与 catalog 格式不变。纯 OwnerFs 部署也要换版：它的 Node 同样带注册协议版本，协议 12 的 Node 会被协议 13 的 Meta 拒绝（`META_NODE_PROTOCOL_VERSION`），反之亦然。
