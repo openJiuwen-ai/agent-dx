@@ -166,9 +166,6 @@ impl OwnerPeerClient {
 
     pub(super) fn body_released(&self, handle: &[u8]) {
         if let Some(hixl) = &self.read_session {
-            if hixl.is_buffered_writer(handle) {
-                hixl.release_write_window(&self.runtime, handle);
-            }
             hixl.released(handle);
         }
     }

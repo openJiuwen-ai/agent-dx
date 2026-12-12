@@ -461,11 +461,10 @@ Node 的 `data_mode` 选择正文通道，gRPC 始终承载控制 RPC。`auto` �
 OwnerFs 继续通过 `RemoteFiles` 和 `OwnerPeerClient` 访问 Home。HIXL 客户端接入 OwnerFiles 的文件操作，
 授权、目录批量、数据新鲜度和写提交归 OwnerFs。控制 RPC 仍由 OwnerFiles 认证。
 `node/data_plane/hixl` 管理原生批量搬运、导出窗口和完整性校验，分别报告未提交、已完成或未知。
-未知结果隔离并保留槽位。一次 HIXL I/O 共用一个绝对期限。等待读或写超时后，后台任务继续持有
-尚未退役的槽。提交前超时会关掉 Commit 入口。Close 校验 peer、会话编号和 Home 代际，
-重启前的 Close 无法关闭同号新会话。
+未知结果隔离并保留槽位。一次 HIXL I/O 共用一个绝对期限。调用方等待超时不代表 DMA 已结束，
+也不代表写入未执行。Close 校验 peer、会话编号和 Home 代际，重启前的 Close 无法关闭同号新会话。
 
-HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。设备工作线程对每批 READ 或 WRITE 调用一次 `TransferSync`。
+HIXL 的链路、中转池和窗口内存分别由 `transport`、`buffer_pool` 和 `fabric_mem` 选择。默认 RoCE 直传注册普通 Host 窗口；RoCE 和 HCCS 均可使用 HIXL Buffer Pool 中转。HCCS FabricMem 直传要求 `transport = "hccs"`、`buffer_pool = false`、`fabric_mem = true`，并要求双方所有 lane 使用同一 super-pod 内的受支持 A3 设备。设备工作线程默认同步完成传输；直传模式可配置异步完成，Buffer Pool 只支持同步。
 
 Fabric 的接收和导出窗口优先使用 ADXL 分配的 Host Fabric 内存。版本条件为 CANN ≥ 9.0.0、HDK ≥ 25.5。主模块 `libafs_hixl.so` 从自身所在目录加载 `libafs_hixl_fabric.so`。普通 Host 和 Host Fabric 共用唯一的 OwnerFs HIXL 线协议 v1。`NegotiateHixl` 请求和应答均须显式携带有类型的 `memory_kind`，并在两端匹配；缺省、`unspecified`（`0`）和未知值均会被拒绝。Fabric 协商还须确认 HCCS、无中转池、相同 super-pod、lane 数及引擎代际。运行时健康状态报告实际窗口内存模式。
 
@@ -479,8 +478,7 @@ A3 Fabric 使用 ADXL 分配时，每条 lane 的 owner 线程把接收和导出
 
 Fabric 启动日志 `AFS_HIXL_NUMA` 保留 `source=sdk-managed|acl-vmm`，增加 `cpu_affinity=local|inherited` 与 `pci_node`（未知 PCI 节点或 ACL VMM 为 `-1`）。`local` 表示初始化期间应用了临时绑核，`inherited` 表示沿用原亲和。这个字段不测量物理页落点。
 
-Node 停机在退场广播前冻结 Home HIXL 新协商和新 Prepare，gRPC 继续处理已认证的 Release 和
-Prepare 携带的 `prior_release`。Home 等待已发布的导出槽归还，并确认在途 Prepare 完成或回滚。
+Node 停机在退场广播前冻结 Home HIXL 新协商和新传输，等待已准入的操作收尾。
 Home 排空超时后隔离 runtime 并保留未确认槽，返回 `NODE_TRANSFER_DRAIN_INCOMPLETE`。
 随后 Node 在服务与挂载收尾后等待 native HIXL runtime 清理。Runtime 仍校验本地接收槽和导出槽
 的占用与隔离状态，清理错误计入停机失败。HIXL 构建的进程级看门狗覆盖 SDK 清理和 C/C++ 退出处理器。
@@ -489,35 +487,21 @@ HIXL 缓冲写默认关闭。两端启用 `ownerfs_buffered_writes` 并由 Home 
 显式 HIXL 在可写或截断打开之前确认写能力，能力缺失时不向 Home 发送 `Open`。显式 HIXL 的 Create 与 `O_DIRECT` 返回不支持。
 默认每次读从 Home 获取当前数据，避免跨节点写入后重用旧字节或 EOF。只有数据不可变、打开期间授权稳定的
 部署才启用 `ownerfs_snapshot_reads`，允许只读句柄使用预读窗口和小文件目录批量。带 HIXL 的 Auto 路径也只在此选项开启时允许 gRPC OPEN 预取。
-Auto 写在发送 `PrepareWriteHixl` 或复用已授予的写槽之前，按本次缓冲写的正文长度选择通道。
+Auto 写在发布 Writer 源槽前，按本次缓冲写的正文长度选择通道。
 `[hixl].ownerfs_min_write_bytes` 默认 `524288` 字节、有效范围 `0..=1048576`；达到阈值才尝试 HIXL，
-低于阈值走原有 RDMA/gRPC 路径，即使已持有写槽。`0` 对所有非空缓冲写尝试 HIXL；显式 HIXL 不受此阈值限制。
-Writer 以 `PrepareWriteHixl` 申请 Home 的注册目标槽，绑定授权、句柄、偏移、长度、写选项及正文摘要。写摘要沿用会话协商的槽校验算法：优先 CRC32C（4 字节小端），否则使用 BLAKE3。Writer 和 Home 分别校验传输前后的有效字节；请求重放指纹只覆盖控制消息。
-Writer 向槽提交 native `WRITE`，确认设备完成后以同一票据调用 `CommitWriteHixl`。Home 复验写授权、内容并执行文件写入，按实际 `written` 返回结果。
-读端未收到窗口或目录批量 Prepare 的回包时，可用本地会话、`read_id` 和代次报告 `NotSubmitted`。Home 回收已发布的槽，并拒绝同 ID 的迟到 Prepare。
-Commit 重试复用原会话及 `write_id`。设备 WRITE 完成后，Writer 用剩余期限的一半重试 Commit，余下时间用于向 Home 查询同一票据的结果。Home 可回放已有回执（包括实际短写字节数），或封住尚未执行的 Commit 并回收槽。恢复请求本身不执行文件写入。无法取得确定回执时，应用仍得到写结果未知。关闭文件时，写槽清理跳过忙碌会话，等待总计最多 100 ms，并受请求超时配置约束。空闲回收继续处理剩余窗口。本节点按 Home 和文件身份停用可复用的读数据，包括批量切片与 Open 预取；同一读句柄在 Home 延迟写入完成后能看到新字节。设备结果未知时隔离槽位。持久化仍由文件 `Fsync` 契约处理。
+低于阈值走原有 RDMA/gRPC 路径。`0` 对所有非空缓冲写尝试 HIXL；显式 HIXL 不受此阈值限制。
+Writer 把正文复制到注册源槽，通过 Home 控制请求发布描述符、授权、句柄、偏移、写选项及正文摘要。Home 发起 native `READ`，等待传输完成，验证会话协商的 CRC32C（4 字节小端）或 BLAKE3 摘要，然后一次执行文件写入并返回实际写入字节数。槽装不下时不拆分写入，避免追加交错。
+控制请求重试使用同一会话、操作 ID 和相同描述符。Home 复用已有回执（包括实际短写字节数），不重复写入。无法确认文件写入结果时，不切换协议重试，并停用本节点对该 Home 文件的可复用读缓存。不能确认 DMA 已结束时隔离源槽；写成功不等于持久化，持久化仍由文件 `Fsync` 契约处理。
 
 DFS 的 `ChunkTransfer` 和 `ReplicaDataPlane` 继续接入 gRPC/RDMA。
 
-OwnerFs 每条设备 lane 对同一 Home 按需建立并复用一条控制会话。读与启用的 HIXL 缓冲写共用该会话，各自持有独立票据。`ownerfs_sessions_per_home` 是本节点到同一 Home 跨所有 lane 的在途读写窗口总预算，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。每条 lane 使用独立设备引擎和槽池。未知 READ 的隔离范围是故障 lane；Home 保留对应导出槽，其他 lane 仍可接受 Prepare。只有能够证明 DMA 完成或未提交的票据才能用于清理。
+OwnerFs 每条设备 lane 对同一 Home 按需建立并复用一条控制会话。`ownerfs_sessions_per_home` 是本节点到同一 Home 跨 lane 的在途窗口总预算，默认 `8`，范围 `1..=128`，启用 HIXL 时不得小于本地设备数。每条 lane 使用独立引擎和槽池。不能确认 DMA 已结束时，隔离故障 lane 并保留仍可能被访问的槽；其他健康 lane 可独立继续服务。
 
-启用快照读后，预读组目标大小是 `ownerfs_read_group_bytes`。默认 32 MiB 满组取回占用一个在途窗口名额，本地接收池和所选对端 lane 的导出池各需八个 4 MiB 槽。Home 在协商中公布
-各 lane 的总导出槽数。每条 lane 的导出池按 `export_slots_per_session × ownerfs_sessions_per_home` 配置，
-默认 `32 × 8 = 256`。每条 lane 的接收池和导出池各最多 4,096 槽。多个 Home 可共享同一 lane 的池，会话按需建立，不独占导出槽。reader 还受本地接收槽数
-和单次 64 个描述符的限制，读组最多 128 MiB。
-实际槽大小取两端窗口大小的较小值。同一打开认领窗口后，可复用其切片，本节点写入、setattr 或 `O_TRUNC` 打开使窗口失效。FUSE READ 完全落在窗口内时
-直接共享窗口内存，不再分配和拷贝。小文件另按目录批量取回：Home 用一次 `PrepareBatchHixl` 把
-同一目录下锚点之后的一串整文件装入导出槽（文件不跨槽），reader 按 file identity 与版本认领切片，
-认领四分之一后预取下一批。父目录路径失效时按已打开的文件句柄继续读取。驻留批量合计不超过
-`max(4 × ownerfs_read_group_bytes, ownerfs_read_group_host_budget_bytes / 2)`：空间不足时只淘汰
-1 秒内无人读取的批量或未被认领的预取批量，不挤掉其他目录正在读的批量；被丢弃的预取批量让其目录
-回到锚点重来。已发出的共享切片仍占用进程字节预算，直到最后一个引用释放。Reader 按 `session_idle_ms` 复用空闲会话。取回校验通过后，释放票据可暂存在该 lane 上，由同一会话的下一次 `PrepareReadHixl`／`PrepareBatchHixl` 的
-`prior_release` 携带，Home 在准入前先释放（被拒绝的 Prepare 同样生效，重放命中释放墓碑）。
-Home 发布导出槽时再次确认 read ID 的释放历史，回滚迟到重放自己占用的槽。
-10 ms 内没有下一次 Prepare，或会话要关闭时，reader 再单独发送。单独发送的已完成票据会保留到 Home 确认，同一代的会话在释放确认前不会因续用而关闭。传输失败、校验失败等路径仍立即
-单独释放。批量不需要时可关闭 `ownerfs_batch_read`，此时与没有批量时路径相同。
-Home 在窗口和目录批量 Prepare 时，使用普通缓冲定位读，按文件偏移经页缓存填充导出槽。
-reader 仍通过 HIXL 拉取导出槽中的数据并校验槽摘要。
+单文件按需读、快照读和顺序预读都用 `ReverseHixl`：Reader 发布接收槽描述，Home 校验文件访问权限，经页缓存读取，再发起 HIXL `WRITE`，回报已填充范围和摘要。Reader 核验后才发布数据。同步 HCCS FabricMem 可协商直接填充已注册槽的优化；协商不到该优化不改变传输方向。
+
+快照读组默认 32 MiB，最多 128 MiB 和 64 个描述符；一组占一个在途窗口名额，默认使用八个 4 MiB Reader 接收槽。实际槽大小受双方窗口上限约束。读窗口可共享切片，写入、setattr 或 `O_TRUNC` 打开使相关缓存失效。FUSE READ 完全落在窗口内时可直接共享窗口内存。
+
+小文件批读使用 `PushBatchHixl`。Home 从目录锚点开始按名称顺序选取、校验并打包整文件（文件不跨槽），然后 `WRITE` 至 Reader 接收槽。Reader 校验清单、边界和摘要，按文件身份和版本认领切片；父目录路径失效或未命中时按单文件路径读取。可通过 `ownerfs_batch_read` 关闭目录批读。驻留批量另受 `max(4 × ownerfs_read_group_bytes, ownerfs_read_group_host_budget_bytes / 2)` 限制；已发出的共享切片占用进程预算直到最后一个引用释放。Reader 按 `session_idle_ms` 复用空闲会话。
 
 所有启用 OwnerFs 或 DFS 权威能力的 Meta 都要求非空 `cluster_nodes` 和一种节点身份模式。
 无证书 Plain 直接从实际 TCP 对端 IP 推导 Node ID；证书模式同时验证证书链和客户端证书

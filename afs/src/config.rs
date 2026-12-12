@@ -33,7 +33,9 @@ mod tls;
 
 pub use outlet::{DEFAULT_MOUNT_OPTIONS, OutletConfig};
 
-pub use hixl::{HixlConfig, HixlDeviceConfig, HixlFabricMemUnfold, HixlTransport};
+pub use hixl::{
+    HixlConfig, HixlDeviceConfig, HixlFabricMemUnfold, HixlTransport, OwnerfsDemandCompletion,
+};
 #[cfg(feature = "ownerfs")]
 pub(crate) use hixl::{MAX_OWNERFS_HIXL_SESSIONS_PER_HOME, MAX_OWNERFS_HIXL_SLOTS_PER_POOL};
 pub use tls::node_id_for_ipv4;

@@ -30,9 +30,17 @@ typedef struct afs_hixl_batch_window {
     uint64_t length;
 } afs_hixl_batch_window_t;
 
+/* One active FabricMem export reservation and its remote WRITE destination. */
+typedef struct afs_hixl_export_write {
+    uint64_t slot_id;
+    uint64_t generation;
+    uint64_t remote_address;
+    size_t length;
+} afs_hixl_export_write_t;
+
 #define AFS_HIXL_MAX_BATCH_WINDOWS 64U
 
-/* Bridge status for a permanently retained Fabric generation. No operation,
+/* Bridge status for a permanently retained runtime generation. No operation,
  * including shutdown, may retry SDK work on this generation. */
 #define AFS_HIXL_QUARANTINED UINT32_MAX
 
@@ -119,6 +127,64 @@ uint32_t afs_hixl_read_sync_batch(void *runtime,
                                   char *error,
                                   size_t error_len);
 
+/* Optional ABI 3 extension for async READ on the same owner thread. Direct
+ * RoCE and HCCS FabricMem are supported; BufferPool relay is refused.
+ * Submit copies the descriptors and owns the SDK request. A successful submit
+ * returns a nonzero runtime-local ID; dispatch_started is set at SDK entry
+ * even on failure. timeout_ms is one deadline including submit and polling.
+ * Poll requires the submitted count. SUCCESS with complete == 0 leaves
+ * addresses untouched. SUCCESS with complete == 1 consumes the ID and returns
+ * addresses in descriptor order, pinned until afs_hixl_release_receives.
+ * An uncertain SDK outcome (including timeout while waiting) retains the
+ * request and quarantines the runtime. No cancel or cleanup is permitted. */
+uint32_t afs_hixl_submit_read(void *runtime,
+                              const char *peer,
+                              const afs_hixl_batch_window_t *windows,
+                              size_t count,
+                              uint32_t timeout_ms,
+                              uint64_t *request_id,
+                              uint32_t *dispatch_started,
+                              char *error,
+                              size_t error_len);
+
+uint32_t afs_hixl_poll_read(void *runtime,
+                            uint64_t request_id,
+                            uint64_t *addresses,
+                            size_t count,
+                            uint32_t *complete,
+                            uint64_t *sdk_transfer_ns,
+                            char *error,
+                            size_t error_len);
+
+/* Optional ABI 3 extension for async WRITE on the ACL owner thread. Direct
+ * RoCE and HCCS FabricMem are supported; BufferPool relay is refused.
+ * Submit copies the descriptors and payload into native storage.
+ * Successful submits return nonzero IDs and may be polled in any order.
+ * Pending writes own their staging slots; distinct requests need distinct
+ * slots. The caller must keep each remote destination valid through completion.
+ * dispatch_started is set at SDK entry, even on failure. timeout_ms covers
+ * submit and polling. An uncertain SDK outcome quarantines the generation,
+ * retaining all pending requests and their resources without retry or cleanup.
+ * Poll success with complete == 0 leaves the request pending. complete == 1
+ * consumes the ID and frees its staging slots. */
+uint32_t afs_hixl_submit_write(void *runtime,
+                               const char *peer,
+                               const afs_hixl_batch_window_t *windows,
+                               size_t count,
+                               const uint8_t *bytes,
+                               size_t len,
+                               uint32_t timeout_ms,
+                               uint64_t *request_id,
+                               uint32_t *dispatch_started,
+                               char *error,
+                               size_t error_len);
+
+uint32_t afs_hixl_poll_write(void *runtime,
+                             uint64_t request_id,
+                             uint32_t *complete,
+                             char *error,
+                             size_t error_len);
+
 /* Copies `bytes` into native Host slots, submits one WRITE and waits for
  * completion. Rust payload storage is never used by DMA. On failure after
  * dispatch_started is set, the slots and engine are retained. */
@@ -133,6 +199,37 @@ uint32_t afs_hixl_write_batch(void *runtime,
                               char *error,
                               size_t error_len);
 
+/* Synchronously writes from an active registered FabricMem export. The caller
+ * holds exclusive ownership of the source through the call. `window` supplies
+ * the remote address and length; its slot_id is ignored. Success means the
+ * whole range completed and leaves the source pinned. A pre-dispatch error
+ * leaves ownership unchanged. A post-entry error fences the runtime and retains
+ * the source and engine; the caller must quarantine rather than release. */
+uint32_t afs_hixl_write_export(void *runtime,
+                               const char *peer,
+                               uint64_t slot_id,
+                               uint64_t generation,
+                               const afs_hixl_batch_window_t *window,
+                               uint32_t timeout_ms,
+                               uint32_t *dispatch_started,
+                               char *error,
+                               size_t error_len);
+
+/* Optional ABI 3 extension. Writes directly from active registered exports in
+ * one synchronous SDK call. Sources must be distinct and exclusively held;
+ * remote destinations must be nonoverlapping and valid through completion.
+ * Success leaves sources pinned. A pre-dispatch error leaves ownership unchanged.
+ * A post-entry error fences the runtime and retains all sources and the engine;
+ * the caller must quarantine rather than release. */
+uint32_t afs_hixl_write_exports(void *runtime,
+                                const char *peer,
+                                const afs_hixl_export_write_t *windows,
+                                size_t count,
+                                uint32_t timeout_ms,
+                                uint32_t *dispatch_started,
+                                char *error,
+                                size_t error_len);
+
 /* Frees receive slots a completed READ left pinned.  Every slot must be pinned;
  * the call validates the whole array before changing any slot. */
 uint32_t afs_hixl_release_receives(void *runtime,
@@ -141,7 +238,7 @@ uint32_t afs_hixl_release_receives(void *runtime,
                                    char *error,
                                    size_t error_len);
 
-/* AFS_HIXL_QUARANTINED permanently blocks Fabric cleanup. Other failures may
+/* AFS_HIXL_QUARANTINED permanently blocks runtime cleanup. Other failures may
  * be retried after pending work drains or a retryable cleanup error clears. */
 uint32_t afs_hixl_shutdown(void *runtime, char *error, size_t error_len);
 

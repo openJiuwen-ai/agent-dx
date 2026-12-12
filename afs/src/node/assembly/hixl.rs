@@ -5,7 +5,7 @@
 //! any mount exists. The group is shut down when the Node stops.
 
 use crate::{
-    config::{Config, DataMode},
+    config::{Config, DataMode, OwnerfsDemandCompletion},
     node::{data_plane, rpc},
     runtime::BoxError,
 };
@@ -42,6 +42,8 @@ impl Hixl {
                     Ok(runtime) => Some(runtime),
                     Err(error)
                         if cfg.data_mode == DataMode::Auto
+                            && cfg.hixl.ownerfs_demand_completion
+                                == OwnerfsDemandCompletion::Sync
                             && error.kind == afs_transport::hixl::HixlErrorKind::Unsupported =>
                     {
                         afs_logging::warn!("ownerfs.hixl_startup_fallback"; "reason" => "local capability unsupported");
@@ -66,6 +68,7 @@ impl Hixl {
             };
             let reader = match &self.runtime {
                 Some(runtime) => {
+                    let (reverse_reads, reverse_writes) = cfg.ownerfs_hixl_reverse_policy();
                     let mut reader = rpc::peer::owner_hixl::OwnerHixlReader::new(
                         runtime.clone(),
                         cfg.id.clone(),
@@ -91,6 +94,8 @@ impl Hixl {
                         },
                         timeout,
                     )?
+                    .with_reverse_policy(reverse_reads, reverse_writes)
+                    .with_snapshot_profile(reverse_reads && cfg.hixl.supports_snapshot_push())
                     .with_owner_metrics(owner_metrics.clone());
                     if let Some(metrics) = &metrics {
                         reader = reader.with_metrics(metrics.clone());
@@ -138,10 +143,17 @@ pub(super) fn serve_home(
     let (Some(runtime), Some(ownerfs)) = (&state.hixl_runtime, &state.ownerfs) else {
         return Ok(None);
     };
+    let (reverse_reads, reverse_writes) = cfg.ownerfs_hixl_reverse_policy();
     let mut source =
         rpc::data::owner_hixl::OwnerHixlService::new(runtime.clone(), ownerfs.peer_executor()?)
             .with_owner_metrics(owner_metrics.clone())
-            .with_policy(&cfg.hixl.trusted_peers, cfg.hixl.ownerfs_buffered_writes);
+            .with_policy(&cfg.hixl.trusted_peers, cfg.hixl.ownerfs_buffered_writes)
+            .with_reverse_policy(reverse_reads, reverse_writes)
+            .with_snapshot_profile(
+                reverse_reads
+                    && cfg.hixl.supports_snapshot_push()
+                    && afs_transport::hixl::supports_fabric_snapshot_exports(),
+            );
     if let Some(metrics) = &state.hixl_metrics {
         source = source.with_metrics(metrics.clone());
     }
