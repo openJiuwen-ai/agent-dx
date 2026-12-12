@@ -58,6 +58,11 @@ class IndependentPipelineTests(unittest.TestCase):
         self.assertEqual(full["env"]["ADX_WITH_AFS"], base["env"]["ADX_WITH_AFS"])
         full_steps = {step["key"]: step for step in full["steps"]}
         self.assertEqual(full_steps["platform-e2e"]["env"]["ADX_E2E_PROFILE"], "full")
+        full_images = full_steps['platform-images']['plugins'][0]['kubernetes']['podSpec']['containers'][0]
+        full_e2e = full_steps['platform-e2e']['plugins'][0]['kubernetes']['podSpec']['containers'][0]
+        for name in ('OBS_ACCESS_KEY_ID', 'OBS_SECRET_ACCESS_KEY'):
+            self.assertIn(name, {entry['name'] for entry in full_images['env']})
+            self.assertNotIn(name, {entry['name'] for entry in full_e2e['env']})
         for name in ("sdk", "admin", "maintenance"):
             pipeline = yaml.safe_load((ROOT / f".buildkite/pipeline-{name}.yml").read_text())
             self.assertNotIn("ADX_WITH_AFS", pipeline.get("env", {}), name)
@@ -206,6 +211,37 @@ class IndependentPipelineTests(unittest.TestCase):
         self.assertIn("build/e2e/runsc_image.py", script)
         self.assertIn("sha512sum --check", script)
 
+    def test_full_defaults_to_obs_and_downloads_the_base_product_commit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.buildkite').mkdir()
+            tools = root / 'tools'
+            tools.mkdir()
+            (root / '.buildkite/obs-python.sh').write_text('export OBS_PYTHON="$OBS_PROBE"\n')
+            git = tools / 'git'
+            git.write_text('#!/bin/sh\n[ "$1" = rev-parse ] && echo "$BUILDKITE_COMMIT"\nexit 0\n')
+            git.chmod(0o755)
+            probe = tools / 'obs-probe'
+            probe.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$BUILDKITE_BUILD_ID" "$BUILDKITE_COMMIT" "$@" '
+                '> "$OBS_CALL"\nexit 31\n'
+            )
+            probe.chmod(0o755)
+            environment = {key: value for key, value in os.environ.items()
+                           if not key.startswith(('ADX_', 'BUILDKITE_'))}
+            environment.update(
+                PATH=str(tools) + os.pathsep + os.environ['PATH'], OBS_PROBE=str(probe),
+                OBS_CALL=str(root / 'obs-call'), ADX_E2E_IMAGE_REPOSITORY='fixture.invalid/adx',
+                ADX_BASE_PACKAGE_BUILD_ID='base-build', ADX_SDK_BUILD_ID='sdk-build',
+                BUILDKITE_COMMIT='b' * 40, ADX_E2E_ARTIFACT_COMMIT='a' * 40,
+            )
+            result = subprocess.run([BASH, str(ROOT / '.buildkite/package-e2e.sh')], cwd=root,
+                                    env=environment, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 31, result.stderr)
+            self.assertEqual((root / 'obs-call').read_text().splitlines(), [
+                'base-build', 'a' * 40, 'build/release/ci_transfer.py', 'download', 'release', 'out/buildkite',
+            ])
+
     def test_e2e_handoff_forwards_afs_mode_and_preserves_verifier_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -230,6 +266,7 @@ class IndependentPipelineTests(unittest.TestCase):
                 PATH=str(tools) + os.pathsep + env["PATH"],
                 ADX_E2E_IMAGE_REPOSITORY="fixture.invalid/adx",
                 ADX_BASE_PACKAGE_BUILD_ID="fixture-base",
+                ADX_BASE_ARTIFACT_TRANSPORT="buildkite",
                 ADX_SDK_BUILD_ID="fixture-sdk",
                 BUILDKITE_COMMIT="fixture-commit",
             )

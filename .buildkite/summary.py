@@ -23,7 +23,7 @@ def code(value):
     return '<code>' + html.escape(str(value)) + '</code>'
 
 
-def collect(root, stage, exit_code, commit, artifact_build=None, artifact_transport='buildkite', build_id=None):
+def collect(root, stage, exit_code, commit, artifact_build=None, artifact_transport='obs', build_id=None):
     # Base packaging and Full acceptance are independent Buildkite pipelines.
     # The Full image stage therefore starts its own summary, while the E2E job
     # still consumes and extends the image provenance from its preceding job.

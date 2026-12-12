@@ -174,5 +174,7 @@ if [[ ${ADX_COMPONENT_LOCAL:-0} != 1 && ${ADX_ARTIFACT_TRANSPORT:-obs} == obs ]]
   "$OBS_PYTHON" build/release/ci_transfer.py upload "$release_group" "${release_files[@]}"
 elif [[ ${ADX_COMPONENT_LOCAL:-0} != 1 && $ADX_BUILD_ARCH == amd64 ]]; then
   # Required archives belong to the command result, before publishing a successful summary.
-  buildkite-agent artifact upload 'out/buildkite/adx-release.tar.gz;out/buildkite/adx-execd.tar.gz;out/buildkite/backend.tar.gz'
+  buildkite_archives=(out/buildkite/adx-release.tar.gz out/buildkite/adx-execd.tar.gz)
+  if [[ ${#backend_args[@]} != 0 ]]; then buildkite_archives+=(out/buildkite/backend.tar.gz); fi
+  buildkite-agent artifact upload "$(IFS=';'; printf '%s' "${buildkite_archives[*]}")"
 fi

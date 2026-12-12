@@ -260,10 +260,11 @@ L0 cleanup stops services, verifies an empty backend and deletes the test namesp
 Collector outage/restart, complete trace and log rotation assertions remain in
 the broader profiles; L0 does not require their fault-injection evidence.
 
-L0 image composition downloads the base candidate once through OBS staging by
-default. Full keeps explicit base/SDK build IDs and its existing Buildkite input
-transport; `ADX_BASE_ARTIFACT_TRANSPORT=obs` can consume a new build's staged base
-candidate while that temporary prefix is retained.
+L0 and Full image composition download the base candidate through OBS staging
+by default. Full keeps explicit base/SDK build IDs and uses the recorded product
+commit when it differs from the harness. Select a Base candidate within the
+3-day staging window. Set `ADX_BASE_ARTIFACT_TRANSPORT=buildkite` explicitly to
+consume a candidate produced with Buildkite transport.
 
 The independent SDK and admin pipelines are convenient ways to build just one
 Python package. They share exactly the same package/test scripts with the base
